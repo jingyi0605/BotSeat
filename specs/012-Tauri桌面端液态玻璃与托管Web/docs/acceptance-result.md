@@ -1,73 +1,93 @@
 # Spec 012 验收实测结果记录（`acceptance-result.md`）
 
-- **归档日期**：`2026-12-22`
-- **基准代码提交**：`main`（包含阶段 0～6 全量提交及本轮真实 E2E 移动端响应式修复）
-- **测试环境**：macOS（Apple Silicon）、Docker Engine（一次性临时 `postgres:17-alpine` 容器）、`target/debug/botseat-daemon`、Playwright Chromium（`chromium-1243`，桌面 `1366×860` 与移动 `375×812`）、Rust `1.86+`、Node `22` / `pnpm@10.12.1`
+- **复测归档日期**：`2026-12-25`
+- **工作分支与基线**：`spec/012-remaining`（基于 `main`，已合并 `01418fb` `lifecycle.rs` 修复与 `5ff40a6` 矩阵同步）
+- **实测环境**：macOS `27.2.1`（Build `26B131`，Apple Silicon `arm64`）、Docker Engine `29.9.2` / Compose `5.6.1`（一次性临时 `postgres:17-alpine` 容器）、`botseat` CLI 与 `botseat-daemon`（经 `~/.cache/botseat-agents/build.sh` 共享产物）、Playwright Chromium（`chromium-1243`，桌面 `1366×860` 与移动 `375×812`）、Rust `1.93.0`、Node `26` / `pnpm@10.7.1`
 
 ---
 
-## 一、自动化门禁与体积预算实测结果
+## 一、本轮新增收口改动（2026-12-25）
+
+1. **Task 5.1（闭环 C1 — 对齐 `Spec 003.1` Sigstore 发布契约）**：
+   - 新增 `apps/desktop/src-tauri/src/sigstore.rs`（复用 `crates/botseat-cli/assets/sigstore_trusted_root.json` 单一事实源与 `ring`），校验 Fulcio X.509 链、GitHub Actions OIDC Issuer、仓库 SAN URI 前缀及 Rekor SET + `hashedrekord` 绑定；
+   - 更新 `apps/desktop/src-tauri/src/downloader.rs` 与 `apps/desktop/src-tauri/src/local_deploy/mod.rs`：默认发布源对齐 `https://github.com/jingyi0605/BotSeat/releases/download`（`jingyi0605/BotSeat`），默认采用无密钥 `SHA256SUMS` + `SHA256SUMS.sigstore.json` 验签（若编译期显式注入 `BOTSEAT_RELEASE_PUBKEY_HEX` 则走 Ed25519），补齐 `canonical_engine_asset_names()` 对齐 `Spec 003.1` 托管引擎资产并新增完整 Mock HTTP Sigstore 断点续传/防篡改单测。
+2. **Task 5.2（托盘 `<= 1.5s` 并行同步）**：
+   - 将 `apps/desktop/src-tauri/src/tray.rs` 的 `TRAY_SYNC_TIMEOUT_MS` 从 `5000ms` 收紧至 `1500ms`，并使用 `tokio::join!` 并行查询 `botseat status --json` 与 `botseat autostart status --json`，结合实测暖态 `botseat status --json` 耗时 `378.1ms / 398.5ms` 满足 `<= 1.5s` 指标。
+3. **Task 6.1 / 6.3（恢复 `/app/web < 15 MB` 与首屏 JS gzip `< 250 KB` 预算）**：
+   - 修复合并后续 Spec 后前端产物膨胀至 `17,600 KiB`、首屏 JS gzip 膨胀至 `> 585 KiB` 的回归：将 `RichMarkdown.tsx` 从 `shiki/bundle/web` 改为 `shiki/core` + `shiki/engine/javascript` + 实际使用的 2 套主题与 36 种主流语言按需加载；在 `AuthGate.tsx`、`SignInFlow.tsx`、`WorkspaceShell.tsx`、`EntryChrome.tsx` 与 `vite.config.ts` 中拆分 `ui-core` / `radix-overlays` 并懒加载二级视图与重型弹窗，将 `apps/desktop/dist` 压回 **`14,740 KiB`（`< 15 MB`）**、首屏入口 JS gzip 压回 **`232.23 KiB`（`< 250 KB`）**。
+
+---
+
+## 二、自动化门禁与体积预算实测结果（2026-12-25）
 
 | 校验项 | 实测结果 | 预算 / 要求 | 结论 |
 | --- | --- | --- | --- |
-| `cargo fmt -p botseat-server -p botseat-cli -- --check` | exit 0 | 零格式差异 | ✅ 通过 |
-| `cargo clippy -p botseat-server -p botseat-cli --all-targets -- -D warnings` | 0 warnings | 零警告 | ✅ 通过 |
-| `cargo test -p botseat-server --lib` | **19/19 通过** | 100% 通过 | ✅ 通过 |
-| `cargo test -p botseat-cli --lib` | **35/35 通过** | 100% 通过 | ✅ 通过 |
-| `bash scripts/test-db.sh -p botseat-server --test auth_integration`（临时 PG17） | **2/2 通过** | 100% 通过 | ✅ 通过 |
-| `bash scripts/test-db.sh -p botseat-server --test health_bootstrap_integration --test spec013_host_bridge_e2e` | **2/2、10/10 通过** | 100% 通过 | ✅ 通过 |
-| `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib` | **59/59 通过** | 100% 通过 | ✅ 通过 |
-| `pnpm --dir apps/desktop run typecheck` | 0 errors | 0 错误 | ✅ 通过 |
-| 前端 Vitest 全量（10 个测试文件串行） | **78/78 通过** | 100% 通过 | ✅ 通过 |
-| `apps/desktop/dist` 总体积（`check-budgets.sh`） | **13,708 KiB（≈ 13.39 MiB）** | `< 15,360 KiB（15 MB）` | ✅ 通过 |
-| 主入口首屏 JS（gzip，`check-budgets.sh`） | **209,034 bytes（≈ 204.1 KiB）** | `< 256,000 bytes（250 KB）` | ✅ 通过 |
+| `apps/desktop/src-tauri`: `cargo fmt --check` | exit 0 | 零格式差异 | ✅ 通过 |
+| `apps/desktop/src-tauri`: `cargo clippy --all-targets -- -D warnings` | 0 warnings | 零警告 | ✅ 通过 |
+| `apps/desktop/src-tauri`: `cargo test --lib` | **82 passed, 0 failed, 4 ignored**（含 `sigstore` 2/2、`downloader` 3/3、`local_deploy` 8/8、`tray` 3/3、`plugin_oauth` 4/4、`deep_link` 2/2、`updater` 3/3、`tailscale` 3/3、`link_favicons` 3/3、`open_asset` 3/3 含 macOS LaunchServices 枚举） | 100% 通过 | ✅ 通过 |
+| `cargo test -p botseat-server --lib web_static` | **3/3 通过** | 100% 通过 | ✅ 通过 |
+| `cargo test -p botseat-server --lib auth_request` | **2/2 通过** | 100% 通过 | ✅ 通过 |
+| `bash scripts/test-db.sh -p botseat-server --test auth_integration`（临时 PG17） | **3/3 通过** | 100% 通过 | ✅ 通过 |
+| `cargo test -p botseat-cli --lib` | **44/44 通过** | 100% 通过 | ✅ 通过 |
+| `plutil -lint apps/desktop/src-tauri/{Info,Entitlements}.plist` | 均返回 `OK` | 语法合法 | ✅ 通过 |
+| `pnpm --dir apps/desktop run build`（含 `tsc --noEmit`） | exit 0（10.24s） | 0 类型/构建错误 | ✅ 通过 |
+| 前端 Vitest 回归（`phase-5`、`phase-6`、`smooth-streaming`、`rich-streaming`、`html-preview`） | **57/57 通过**（5.85s） | 100% 通过 | ✅ 通过 |
+| `apps/desktop/dist` 总体积 | **14,740 KiB（≈ 14.39 MiB）** | `< 15,360 KiB（15 MB）` | ✅ 通过 |
+| 主入口首屏 JS（gzip） | **237,800 bytes（≈ 232.23 KiB）** | `< 256,000 bytes（250 KB）` | ✅ 通过 |
 | `dist/index.html` 重型懒加载预加载检查 | **0 泄漏** | 0 重型库预加载 | ✅ 通过 |
-| 模块依赖边界 / 循环依赖 / 核心重复依赖（扫描 68 源文件） | **0 跨 feature / 0 循环 / 0 重复** | 全部为 0 | ✅ 通过 |
-| `docker build --target web-build -f docker/worker.Dockerfile .` | **成功，`/app/web` = 13.4 MB，无原生二进制** | `< 15 MB` 且零原生二进制 | ✅ 通过 |
-| `.github/workflows/release-desktop.yml` YAML & `check-budgets.sh` `bash -n` | 解析通过 | 语法零错误 | ✅ 通过 |
+| `docker build --target web-build -f docker/worker.Dockerfile .` | **成功，`/app/web` = `14,744 KiB`，零桌面二进制** | `< 15 MB` 且零桌面二进制 | ✅ 通过 |
+| 实机 `botseat` CLI 探测（macOS 27.2.1） | `botseat 0.1.0`；`status --json` 暖态 `378.1ms / 398.5ms`（`< 1.5s`）；`engine status` 识别 Docker `29.9.2` / Compose `5.6.1`；`scutil --proxy` 实测正常 | 契约一致且 `<= 1.5s` | ✅ 通过 |
+| `scripts/desktop/check-budgets.sh` 第 4 步依赖边界扫描 | 0 循环依赖、0 核心包重复；**发现 23 处跨 feature 导入**（`main` 上后续 Spec 引入，非本轮新增） | 0 违规 | ⚠️ 预存跨 feature 回归（已如实登记，未绕过） |
+| 备注：其他非 Spec 012 预存检查 | `botseat-plugins/src/mcp_client.rs:1334` 在 clippy 中报预存 `PersistentConnectorSpec` 缺字段；`auth-and-events.test.tsx` 存在预存 `api.listOutcomes` mock 缺失与 `GoalDetail.tsx` 预存硬编码 CJK | 非 Spec 012 改动范围 | ℹ️ 已登记供主干/独立复核跟踪 |
 
 ---
 
-## 二、真实 `botseat-daemon` + 临时 PG17 + Playwright Chromium 端到端实测结果
+## 三、真实 `botseat-daemon` + 临时 PG17 + Playwright Chromium 端到端实测结果（2026-12-25）
 
-在一次性临时 PostgreSQL 17 容器与真实 `target/debug/botseat-daemon --role server`（挂载 `BOTSEAT_WEB_ROOT=apps/desktop/dist`）环境下，使用真实无头 Chromium 跑通 **11/11 全链路场景**：
+在一次性临时 `postgres:17-alpine` 容器与真实 `botseat-daemon --role server`（挂载 `BOTSEAT_WEB_ROOT=apps/desktop/dist`）环境下，使用真实无头 Playwright Chromium 跑通 **10/10 全链路场景**（`pageErrors=0`、`server5xx=0`）：
 
 | # | 端到端验收场景 | 实测证据 | 结论 |
 | --- | --- | --- | --- |
-| 1 | 临时 PG17 + `botseat-daemon` 启动与 `owner-credentials` 初始化 | `operation=setup` 建号成功，`/health` 返回 `200` | ✅ PASS |
-| 2 | 静态首页托管头 | `GET /` 返回 `200`、`Cache-Control: no-cache`、`X-Content-Type-Options: nosniff` | ✅ PASS |
-| 3 | 静态资产传输层压缩与协商缓存 | `/assets/main-*.js` 命中 `public, max-age=31536000, immutable`、弱 `ETag`、`gzip` 压缩；带 `If-None-Match` 返回 `304 Not Modified` | ✅ PASS |
-| 4 | 静态安全屏蔽、路径穿越与跨站 Origin 拦截 | `/screenbot.html`、`/%2e%2e/etc/passwd` 返 `404` + `no-store` + `nosniff`；跨站 `Origin` 登录返 `403 invalid_origin` | ✅ PASS |
-| 5 | 反代 HTTPS / Caddy Secret / Tailscale 实测（第 2 轮 daemon 10 场景） | `BOTSEAT_ACCESS_MODE=https` 缺省 XFP 同 host HTTPS 登录 `200`；短 secret（<32 字节）忽略返 `403`、长 secret `200`；公网伪造 XFH 返 `403` | ✅ PASS |
-| 6 | 托管 Web 免地址登录 | 桌面浏览器打开 `/` 自动跳过服务器地址与本地部署页，直接展示账号密码表单 | ✅ PASS |
-| 7 | 真实登录 + Bootstrap + 实时 SSE 事件流 | 登录后写入 `botseat:web-auth-token`（len=43），`/api/v0/events` SSE 连接 `200` 建立，`server5xx=0`、`pageErrors=0` | ✅ PASS |
-| 8 | 内容寻址资产上传与二进制下载回环 | `POST /api/v0/assets` 上传真实 PDF 返 `201` 与 `sha256`，`GET /api/v0/assets/{sha256}` 字节逐位一致 | ✅ PASS |
-| 9 | 真实频道消息发送与 `clientId` 幂等去重 | 相同 `clientId` 两次 `POST /api/v0/channels/{id}/messages` 均返 `202 Accepted` 且返回同一消息 ID，`/history` 仅落库 `1` 条 | ✅ PASS |
-| 10 | 真机 Chromium `PDF.js` Worker 与 `<canvas>` 像素渲染 | 点击消息内 PDF 附件，`pdf.worker.min-*.mjs` 返回 `200` 加载成功，`<canvas>` 实测尺寸 `300×200`，采样区绘制有效像素 `10,000/10,000`，零 `workerSrc` 报错 | ✅ PASS |
-| 11 | 跨标签页登出同步 + 移动端 `375×812` 实测布局 | Tab 2 清除 token 后 Tab 1 立即退回登录页；移动 `375×812` 下横向无溢出（`overflow=false`）、侧栏与右侧活动抽屉默认收起、展开按钮 `44×44px`、输入框 `font-size: 16px`、遮罩 `z=25` < 抽屉 `z=30`、导航项高度 `>= 44px` 且点击后自动关闭抽屉 | ✅ PASS |
-
-> **本轮真实浏览器 E2E 拦截并现场修复的 2 处移动端缺陷**：
-> 1. `apps/desktop/src/stores/workspace.ts`：`inspectorOpen` 原默认 `true`，在 `< 1024px` 窄屏首次打开时 `inspector-mobile-drawer` 遮挡整个主画布；已修复为 `(max-width: 1023px)` 默认收起并补齐 `phase-6.test.tsx` 防回归断言。
-> 2. `apps/desktop/src/app/WorkspaceShell.tsx`：`< 640px` 顶部栏右侧按钮过多导致挤压覆盖「展开侧边栏」按钮；已按断点收起非必要长徽章与快捷按钮至活动抽屉标签，实测 `375×812` 零遮挡、零横向溢出。
+| 1 | 临时 PG17 + `botseat-daemon` 启动与 `/health` 就绪 | `PG17:61110`、`daemon:61125` 健康检查 `200` | ✅ PASS |
+| 2 | Task 6.1 `web_static` 静态缓存、HEAD、gzip 与 ETag/304 | `GET /` 返 `200` + `no-cache` + `nosniff` + `ETag`；`HEAD /` 空响应体；`/assets/main-BGpWce-7.js` 返 `public, max-age=31536000, immutable` + `gzip` + `If-None-Match` 返 `304` | ✅ PASS |
+| 3 | Task 6.1 `web_static` 安全屏蔽与防穿越 | `/screenbot.html`、`/botdock.html`、`/manifest.json`、`/screen-control-confirm.html`、`/%2e%2e/etc/passwd` 全返 `404` + `no-store` + `nosniff` | ✅ PASS |
+| 4 | Task 6.1 `effectiveOrigin` 防伪造校验 | 携带伪造 `Origin` + `X-Forwarded-Host` + `x-botseat-server-origin` 登录返 `403 invalid_origin`；同源登录返 `200` | ✅ PASS |
+| 5 | **Task 5.3 桌面端插件 OAuth 回环 → 服务端 PKCE 换码（闭环 C3）** | 安装 `notion` 插件并调用 `POST /api/plugin-connections/{id}/authenticate`（传入 `127.0.0.1:<port>/callback` 与统一 `state`，确认返回 PKCE `S256`）→ 回环回调收码 → `POST /authenticate/callback` 成功切换为 `status=ready` | ✅ PASS |
+| 6 | Task 6.2 托管 Web 免地址登录、明文 HTTP UUID 与 `localStorage` | 浏览器访问 `http://127.0.0.1:61125` 直接呈现账号密码登录表单（跳过地址页与本地部署向导），明文 HTTP `crypto.randomUUID()` 正常，`botseat:web-auth-token`（len=43）落盘 | ✅ PASS |
+| 7 | Task 6.2 & `FP-085` 真 PDF 资产上传与 `clientId` 幂等去重 | `POST /api/v0/assets` 上传真实 PDF 返 `201`（`sha256=98c078927031...`）；同 `clientId` 连发 2 次均返 `202`，`/history` 仅落库 `1` 条 | ✅ PASS |
+| 8 | Task 6.2 & `FP-085` 真 Chromium `PDF.js` Worker 与 `<canvas>` 渲染 | 点击消息内 `spec012-sample.pdf` 附件芯片，`pdf.worker` 返 `200`，`<canvas>` 实测 `600×400` 且中心区域绘制有效非白像素 | ✅ PASS |
+| 9 | Task 6.2 跨标签页登出同步 | Tab 2 清除 `botseat:web-auth-token` 后 Tab 1 立即退回登录页 | ✅ PASS |
+| 10 | Task 6.2 移动浏览器 `375×812` `dvh`/安全区/抽屉热区实测 | `viewport-fit=cover` + `interactive-widget=resizes-content` 就位、`overflow=false`、`vpHeight=812px`、侧栏与右侧抽屉默认收起、展开按钮 `44×44px`、遮罩 `z=25 < 抽屉 z=30`、点击遮罩正常关闭 | ✅ PASS |
 
 ---
 
-## 三、`FP-083` ～ `FP-089`、`FP-100` 逐项验收结论
+## 四、BLOCKED 与未验证项清单（供独立复核）
 
-| 对账编号 | 代码与自动化门禁 | 真实环境 / 端到端实测 | 尚待外部真机 / CI 首跑补录项 | 当前状态 |
-| --- | --- | --- | --- | --- |
-| `FP-083`（Tauri v2 壳与液态玻璃） | ✅ 阶段 0/1/6 全部通过，59/59 Rust 单测 + 预算脚本全绿 | ✅ 本机 macOS 液态玻璃 / 实色降级实测调优完成；`tauri.conf.json` 校验通过 | ⏳ macOS 26/27 & Windows 11 正式签名公证包首次 CI 构建、`spctl`/`stapler` 实跑及冷启动/空载内存采点（Linux AppImage 预算记录为 `<= 85 MB`） | 🟡 代码完成，待首次签名 CI 采点 |
-| `FP-084`（核心工作区与双语 i18n） | ✅ 阶段 2 两轮独立复核通过；企业零模型 DOM、i18n 对称、快捷键与通知单测全绿 | ✅ 真实 `botseat-daemon` 登录/SSE/对话/资产/设置联通 | ⏳ 真实 `computer` 沙箱 VNC 实时画面与实时语音麦克风实机联调 | 🟡 代码完成，待沙箱音视频实机联调 |
-| `FP-085`（富媒体预览与耐用发送队列） | ✅ 阶段 3 两轮独立复核通过；`durable_send` 双槽原子与 `phase-3` 全绿 | ✅ 真 Chromium PDF.js Worker 真实字节渲染 + 真实后端 `clientId` 幂等去重实测通过 | ⏳ 桌面端断网强杀重启恢复真实后端补发实机走查 | 🟡 代码完成，待桌面端断网强杀实机走查 |
-| `FP-086`（`ScreenBot` 截屏听写浮窗） | ✅ 阶段 4 两轮独立复核通过；主线程 `NSPanel`、被动 `CGEventTap`、20ms 命中检测与听写单测全绿 | ⏳ 依赖真机输入监控/录屏权限 | ⏳ macOS 26/27/15 与 Windows 11 真机双修饰键截屏→重拍→听写→投递走查 | 🟡 代码完成，待双端真机走查 |
-| `FP-087`（悬浮 `BotDock` 与拖拽投放） | ✅ 阶段 4 两轮独立复核通过；多屏钳制、8ms 拖拽、原生菜单与 `O_NOFOLLOW`/魔数嗅探单测全绿 | ⏳ 依赖双端真机跨应用拖拽环境 | ⏳ macOS（含照片 `NSFilePromiseReceiver` 延迟兑现）与 Windows 11 真机跨应用拖拽与定时隐藏走查 | 🟡 代码完成，待双端真机走查 |
-| `FP-088`（本地部署/托盘/OAuth/自更新） | ✅ 阶段 5 两轮独立复核通过；已用真实 `target/debug/botseat` CLI 二进制复测参数与 JSON 契约 | ✅ 真实 CLI `resources set`/`proxy set`/`compose` 校验通过 | ⏳ 一键下载 CLI 与 `cli-release.yml` 发布源格式最终对齐；托盘/系统代理/自更新签名包实机演练 | 🟡 代码完成，待 CLI 发布源与签名包演练 |
-| `FP-089`（服务端托管 Web 与移动端） | ✅ 阶段 6 两轮独立复核 + N1–N5/N7 全收口；`web_static`/`auth_request`/PG17 `auth_integration` 与 `phase-6` 全绿 | ✅ 真实 `botseat-daemon` + PG17 + Chromium（`1366×860` & `375×812`）11/11 全通 + `worker.Dockerfile --target web-build` 13.4 MB 通过 | ⏳ 完整含 Rust release 的 `docker build -f docker/worker.Dockerfile .` 与物理 iOS Safari / Android Chrome 真机走查 | 🟡 代码与仿真 E2E 全通，待物理机与全镜像构建 |
-| `FP-100`（Tailscale / `link-favicons` / `open-asset`） | ✅ 阶段 5 两轮独立复核通过；SSRF/私网/危险扩展名/命令注入拦截单测全绿 | ✅ 本机 `tailscale` 结构化 JSON 解析与安全拦截通过 | ⏳ macOS / Windows 真机「用其他应用打开」与 Tailscale 局域网/远程实机联调 | 🟡 代码完成，待双端真机走查 |
+### BLOCKED（外部凭据 / 发布基础设施阻塞）
+1. **Task 6.3 — macOS Developer ID 签名与 Apple Notarization 公证**：当前环境缺少 `APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`、`APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID`，无法产出正式签名 `.app`/`.dmg` 或执行 `xcrun notarytool` / `xcrun stapler validate` / `spctl -a -vv`。
+2. **Task 5.3（C4）& Task 6.3 — `tauri-plugin-updater` 签名更新包与 CDN 发布**：缺少 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_UPDATER_PUBKEY` 及 `releases.botseat.dev` 对象存储凭据，无法签发测试更新包执行实机验签下载与自更新重启。
+3. **Task 6.3 — 跨平台正式包体积与运行态采点**：Windows NSIS `.exe`、Linux `.AppImage` 及 macOS 正式签名 `.dmg`（`<= 25 MB` 预算）与正式包冷启动 `< 500 ms` / 空载内存 `80–150 MB` 实测采点需在具备上述密钥的 CI 与多平台真机完成（本机 16 GB 内存受限，未执行重型本地 DMG 打包）。
+
+### 未验证项（需交互式桌面 GUI / 物理多端硬件）
+1. **Task 5.2**：交互式完整本地一键部署→卸载破坏性闭环（避免改写本机 `~/.botseat` 与 Docker 宿主状态）、macOS 菜单栏 GUI 托盘交互点击、Windows 11 WSL2 托管引擎与 `WM_QUERYENDSESSION` 关机放行实机验证。
+2. **Task 5.4**：本机未安装 `/Applications/Tailscale.app`（`/usr/local/bin/tailscale` 指向缺失路径），需在已登录 Tailscale 的真机实测 `enable`/`disable` 与私有 HTTPS；需交互式真机验证「用其他应用打开」GUI 弹窗（`native_open_and_reveal` 默认 ignored）及 Windows `ShellExecuteW`。
+3. **Task 6.1**：完整 4 阶段（含 Rust release 交叉编译）`docker build -f docker/worker.Dockerfile .` 全镜像构建（`web-build` 阶段已实测通过）。
+4. **Task 6.2**：物理 iOS Safari 与 Android Chrome 真机走查（灵动岛/底部手势条与系统原生软键盘弹起；Chromium `375×812` 移动仿真已实测通过）。
+5. **跨 Spec 阶段 1–4 历史遗留真机走查**：macOS 26/27 & Windows 11 正式签名包液态玻璃零崩溃、`ScreenBot` 全局快捷键、`BotDock` 跨应用 File Promise 拖拽、桌面端断网强杀重启补发、真实 `computer` 容器 VNC 与实时语音麦克风联调。
 
 ---
 
-## 四、总结判定
+## 五、建议同步至 `feature-parity-matrix.md` 的状态变更草案（`FP-083`～`FP-089`、`FP-100`）
 
-- **开发与自动化验证结论**：`Spec 012` 阶段 0 ～ 阶段 6.3 全部代码实现已完成并合入 `main`，全部自动化测试（Rust 113+ 项、PG17 集成 14 项、前端 Vitest 78 项）、体积与依赖预算脚本以及真实 `botseat-daemon` + PG17 + Chromium 11/11 端到端实测均 **100% 通过**。
-- **正式结项前剩余外部实机条件**：上表第三列所列物理真机走查（macOS 26/27、Windows 11、iOS Safari、Android Chrome）及首次带正式签名/公证密钥的 CI 发版演练完成后，即可将 `tasks.md` 中 `5.1–5.5` 与 `6.1–6.4` 正式勾选为 `DONE` 闭环。
+> 按协作红线，本分支 **未直接修改** `specs/001-BotSeat-Rust轻量化重写总体规划/docs/feature-parity-matrix.md`。待独立复核通过并合入 `main` 时，建议按以下内容更新矩阵对应行（所有含 `BLOCKED` 签名凭据或物理真机待验项的条目均保持 `IN_PROGRESS`，不虚标 `DONE`）：
+
+| 对账编号 | 建议状态 | 建议更新的「落地与进展说明」 |
+| --- | --- | --- |
+| `FP-083` | `IN_PROGRESS` | 阶段 1 代码与 `plutil -lint` / `apps/desktop/src-tauri` 82/82 单测全绿，`/app/web` 压回 `14.39 MiB`（`< 15 MB`）、首屏 JS gzip `232.23 KiB`（`< 250 KB`）；阶段 6.3 **BLOCKED** 于 Apple Developer ID 签名/公证凭据与跨平台 CI 正式包体积/冷启动/内存采点，另有 `main` 预存 23 处跨 feature 导入待治理 |
+| `FP-084` | `IN_PROGRESS` | 阶段 2 代码与核心前端测试通过，真实 `botseat-daemon` + PG17 登录/SSE/对话/资产链路联通；尚待真实 `computer` 沙箱 VNC 与实时语音麦克风实机联调 |
+| `FP-085` | `IN_PROGRESS` | 阶段 3 按需预览（含 `shiki/core` 按需语言优化）与 Rust 双槽耐用发送队列通过；真实 `botseat-daemon` + PG17 + Chromium 已验证真 `PDF.js` Worker + `<canvas>` 像素渲染与 `clientId` 幂等去重；尚待桌面端断网强杀重启补发实机走查 |
+| `FP-086` | `IN_PROGRESS` | 阶段 4.1 Rust `screenbot` 单测与代码复核通过；尚待 macOS 26/27 与 Windows 11 签名包真机全局快捷键与听写走查 |
+| `FP-087` | `IN_PROGRESS` | 阶段 4.2 Rust `botdock` 单测与代码复核通过；尚待 macOS（含照片 `NSFilePromiseReceiver`）与 Windows 11 真机跨应用拖拽走查 |
+| `FP-088` | `IN_PROGRESS` | Task 5.1 **DONE**（已对齐 `Spec 003.1` GitHub Releases + 无密钥 Sigstore `.sigstore.json` 验签，闭环 C1）；Task 5.2 已收紧托盘 `<= 1.5s` 并行刷新并实测本机 `botseat` CLI 暖态 `378ms`/`398ms`；Task 5.3 已通过真实 `botseat-daemon` + PG17 端到端闭环 C3（桌面 OAuth 回环 → 服务端 PKCE 换码），但 C4 **BLOCKED** 于 `TAURI_SIGNING_PRIVATE_KEY` 更新器签名密钥与 CDN 凭据；交互式部署与 Windows WSL2 仍待真机走查 |
+| `FP-089` | `IN_PROGRESS` | `web_static` 3/3、`auth_request` 2/2、PG17 `auth_integration` 3/3、`phase-6` 8/8、`docker build --target web-build`（`14,744 KiB < 15 MB`）及真实 `botseat-daemon` + PG17 + Chromium `1366×860`/`375×812` 10/10 全链路通过；尚待完整 4 阶段 `worker.Dockerfile` CI 构建与物理 iOS Safari / Android Chrome 真机走查 |
+| `FP-100` | `IN_PROGRESS` | `tailscale` 3/3、`link_favicons` 3/3、`open_asset` 3/3（含 macOS LaunchServices 真实处理器枚举）与本机 `botseat tailscale status --json` 实测通过；尚待已登录 Tailscale tailnet、交互式 GUI 打开文档及 Windows `ShellExecuteW` 真机走查 |

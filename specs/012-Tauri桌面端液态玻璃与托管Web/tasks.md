@@ -401,8 +401,8 @@
 
 ## 阶段 5：一键本地部署、托盘管理、CLI 校验下载与桌面辅助生态（`FP-088`、`FP-100`）
 
-- [ ] 5.1 实现 CLI 与托管引擎资产专用 HTTP Range 断点续传校验下载器（`VerifiedDownloader`）
-  - 状态：IN_PROGRESS（第 2 轮独立复核有条件通过：Range/`If-Range`/流式 SHA-256/Ed25519 `SHA256SUMS` 验签、编译期公钥 fail-closed 与原子换版代码已闭环；遗留条件 C1：待与 `.github/workflows/cli-release.yml` 对齐发布源/签名清单与注入 `BOTSEAT_RELEASE_PUBKEY_HEX`）
+- [x] 5.1 实现 CLI 与托管引擎资产专用 HTTP Range 断点续传校验下载器（`VerifiedDownloader`）
+  - 状态：DONE（2026-12-25 闭环 C1：新增 `apps/desktop/src-tauri/src/sigstore.rs` 共享 `crates/botseat-cli/assets/sigstore_trusted_root.json` 与 `ring`，将 `VerifiedDownloader` 及 `local_deploy_ensure_cli` 对齐 `Spec 003.1` `.github/workflows/cli-release.yml` 的官方 GitHub Releases `SHA256SUMS` + `SHA256SUMS.sigstore.json` 无密钥 Sigstore 验签与平台 CLI/引擎资产命名，同时保留 `BOTSEAT_RELEASE_PUBKEY_HEX` Ed25519 兼容；`sigstore` + `downloader` 全量 Mock HTTP 206 续传、`If-Range` 失配重置、断网重连、SHA-256 失配、伪造签名/错误仓库 SAN 与 404 校验材料拒装单测全绿且 `clippy -D warnings` 零警告）
   - 这一步到底做什么：编写桌面端专用于下载独立静态 `botseat` CLI 载体与托管引擎资产（Lima / WSL2）的可信下载引擎，支持 `.part` 临时文件 + `.part.meta.json`（`ETag`/`Last-Modified`）的 `Range` / `If-Range` 断点续传、断网重连续传、`200`/`416` 异常回退，以及全文件流式 SHA-256 摘要比对 + Ed25519 / Sigstore 签名强制校验 + 原子 `rename` 换版；对 `404`/`410` 校验材料直接报 `ASSET_VERIFICATION_FAILED` 并清场（应用自更新统一交由 5.3 的 `tauri-plugin-updater`，职责不重叠）。
   - 做完你能看到什么：下载独立静态 `botseat` CLI 或托管引擎资产时，中途断网重启能接着上次字节继续下，任何损坏或被篡改的包都会被死死拦住绝不落位。
   - 先依赖什么：1.4
@@ -422,7 +422,7 @@
   - 对应设计：`design.md` §3.2.5、§4.2.3、§6.4、`docs/ipc-and-ui-contracts.md` §5
 
 - [ ] 5.2 实现一键本地部署、本地服务管理（含个人 `voice-local` 白名单）、系统代理探测与系统托盘常驻
-  - 状态：IN_PROGRESS（第 2 轮独立复核代码级闭环并通过真实 `botseat` CLI 契约验证，含 C2 `ResourcesSection` 按沙箱与脏字段精准提交收口；待真机 Docker/Windows WSL 端到端走查补齐后勾 DONE）
+  - 状态：IN_PROGRESS（2026-12-25 复核并收紧 `tray.rs` 刷新超时至 `TRAY_SYNC_TIMEOUT_MS = 1500` 且以 `tokio::join!` 并行探测状态与自启；`local_deploy` 8/8、`tray` 3/3、`botseat-cli` 44/44 与 `phase-5.test.tsx` 8/8 全部通过，已在 macOS 27.2.1 实测真实 `botseat` CLI 暖态 `status --json` 耗时 `378.1ms / 398.5ms`（`< 1.5s`）、`engine status` 识别 Docker `29.9.2` / Compose `5.6.1` 及 `scutil --proxy`；尚待交互式破坏性全量部署/卸载演练、macOS GUI 托盘菜单点击及 Windows 11 WSL2 / `WM_QUERYENDSESSION` 真机走查）
   - 这一步到底做什么：实现 `LocalDeployManager`（对接 `Spec 003` 单静态 `botseat` CLI，支持 `--sandbox=none|docker|local-vm|e2b|daytona|boat|wuying` 自适应编排——`docker` 为 `worker` + `computer` 双容器，`none`/云沙箱为 `worker` 单容器，并按需附加 `caddy` / 个人模式 `voice-local` 白名单，企业模式禁用 `voice-local`；串行互斥锁、回环本机安装校验、Windows NTFS/ReFS 盘符选择与 `installation-location.json`、`stdin` 专递凭据 + `aho-corasick` 多模式口令脱敏与正则掩码、取消先发标记后超时强杀树、跨 WSL 重启续跑）；实现系统代理探测（macOS `scutil --proxy` / Windows 注册表）与本地容器/日志/自启/性能资源/代理配置管理界面；实现 macOS/Windows 系统托盘图标、1.5s 超时同步右键菜单、首次关窗提示、关窗常驻与 Windows `WM_QUERYENDSESSION` 关机放行。
   - 做完你能看到什么：没装 Docker 的普通用户点几下按钮就能在自己电脑跑起双容器 BotSeat 并自动登录；任务栏托盘实时显示状态、一键进「本地服务管理」看核心与按需容器（含个人 `voice-local`）指标与脱敏日志、调内存/CPU、配代理并一键测通，关窗口不掉线、系统关机不卡住。
   - 先依赖什么：2.4、5.1
@@ -445,7 +445,7 @@
   - 对应设计：`design.md` §2.3.5、§3.3.6、§5、§6.5
 
 - [ ] 5.3 实现桌面端插件 OAuth 回环回调、`botseat://` 深度链接与 `tauri-plugin-updater` 双轨自动更新
-  - 状态：IN_PROGRESS（第 2 轮独立复核代码级闭环；遗留跨 Spec/发布侧依赖：C3 服务端 `oauthCallbackMode=desktop` 换码接口待后端 Spec 补齐；C4 更新源发布与 `TAURI_SIGNING_PRIVATE_KEY` 公私钥注入并入阶段 6 正式打包流水线）
+  - 状态：BLOCKED（2026-12-25 闭环 C3：`plugin_oauth` 4/4、`deep_link` 2/2、`updater` 3/3 单测全绿，并已在真实 `botseat-daemon` + 临时 PG17 跑通 `POST /api/plugin-connections/{id}/authenticate` 统一 state + PKCE S256 → `127.0.0.1:<port>/callback` → `POST /authenticate/callback` → `status=ready` 端到端链路；卡点 C4：`tauri-plugin-updater` 签名测试包验签安装重启与更新源发布被缺少 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_UPDATER_PUBKEY` 及 `releases.botseat.dev` CDN 发布凭据阻塞）
   - 这一步到底做什么：在 Rust 宿主实现 `DesktopPluginOAuth`（`127.0.0.1:<port>/callback` 临时 HTTP 服务，5 分钟超时、最多 8 并发、严格安全响应头、恒定时间 `state` 校验，仅将授权码转交当前选中服务端换 Token）；打通 `botseat://` 深度链接白名单路由（含直达 `settings?id=local-services` 与 OAuth 回调）；实现 `DesktopUpdater` 统一封装 **`tauri-plugin-updater`**（`stable`/`beta` 双轨检测、内置验签与平台原生安装重启、错误分类、Markdown Release Notes 限长 64,000 字符；自更新后若 CLI 载体版本不一致由 `VerifiedDownloader` 独立核对换版，避免两套应用更新机制并行）。
   - 做完你能看到什么：桌面端里连接需要 OAuth 的插件可直接拉起浏览器授权回流成功；点击更新能看见清晰的中英文更新说明、通过单一稳定的 Tauri 更新器验签安装，更新后本地服务更新代理依然稳妥可用。
   - 先依赖什么：5.1、5.2
@@ -465,7 +465,7 @@
   - 对应设计：`design.md` §1.3、§3.2.6、§3.3.6、§5.1、§6.4
 
 - [ ] 5.4 实现 `FP-100` 桌面辅助能力：Tailscale 管理 IPC、`link-favicons` 抓取与 `open-asset` 外部打开
-  - 状态：IN_PROGRESS（第 2 轮独立复核代码级闭环：Tailscale 禁 Funnel 与全字段解析、`link-favicons` 全跳 SSRF 防护与消息链接芯片接入、`open-asset` Win32 `ShellExecuteW` 防注入与 macOS quarantine 均已通过；待双端真机打开文档与外部 Docker Tailscale 实测补齐）
+  - 状态：IN_PROGRESS（2026-12-25 复测：`tailscale` 3/3、`link_favicons` 3/3、`open_asset` 3/3 含 macOS LaunchServices 真实处理器枚举 `installed_handlers_are_opaque_and_scoped_to_extension` 全绿，并实测本机 `botseat tailscale status --json`；本机未安装 `/Applications/Tailscale.app`，尚待真实登录态 Tailscale tailnet 开关、交互式 GUI「用其他应用打开」窗口验收及 Windows `ShellExecuteW` 真机实测）
   - 这一步到底做什么：在 Rust 宿主补齐 `FP-100` 三项桌面端能力（仅限 `main` 窗体）：
     1. `local_server_tailscale_{status,enable,disable}`：受回环本机安装校验与串行锁保护，调用 `botseat tailscale {status,enable,disable} --json`，严禁开启 Funnel，并在「设置 → 服务器 → 远程访问」展示节点、路由归属与公开就绪度；
     2. `link_favicon_fetch`（`link-favicons`）：校验仅公网 `http`/`https`、DNS/IP 拦截私网/回环/metadata 防 SSRF、限制重定向 `<= 3`、体积 `<= 256 KiB`、超时 `<= 5 s`、校验安全图片 MIME 并落地 TTL 缓存；
@@ -493,7 +493,7 @@
 ### 阶段 5 检查
 
 - [ ] 5.5 阶段 5 检查点（本地部署、托盘、更新器与 `FP-100` 闭环）
-  - 状态：IN_PROGRESS（已完成 2 轮独立复核并达“有条件通过”：Rust 59/59、前端 72/72、Clippy 零警告、`dist` 13.38 MiB、首屏 JS gzip ≈ 201 KiB；所有 4 项 P0 与 C2 已关闭，残余跨 Spec/发布侧条件 C1/C3/C4 与真机 E2E 已登记待收尾闭环）
+  - 状态：IN_PROGRESS（2026-12-25 复核：5.1 已 DONE 且 C1/C2/C3 全部闭环，`apps/desktop/src-tauri` 82/82 单测 + `clippy -D warnings` 零警告；5.3 仍因 C4 缺少更新器签名密钥与 CDN 凭据标记 `BLOCKED`，5.2/5.4 尚余交互式部署/GUI 托盘/登录态 Tailscale/Windows 真机走查）
   - 这一步到底做什么：验收“CLI/引擎下载验签 → 一键本地部署 → 托盘与 `voice-local` 运维 → OAuth → `tauri-plugin-updater` 自更新 → `FP-100`（Tailscale/`link-favicons`/`open-asset`）”整条桌面端本地生态主链路。
   - 做完你能看到什么：桌面客户端已具备完整的个人自托管全生命周期与桌面原生辅助体验。
   - 先依赖什么：5.1、5.2、5.3、5.4
@@ -515,7 +515,7 @@
 ## 阶段 6：服务端托管 Web 端、移动 `dvh` 安全区适配与正式打包验收（`FP-083`、`FP-089`）
 
 - [ ] 6.1 实现 `crates/botseat-server` 静态托管（`web_static.rs`）、`effectiveOrigin` 反代校验与 `worker` 镜像集成
-  - 状态：IN_PROGRESS（已完成 2 轮独立复核并闭环 `web_static.rs` 全异步/ETag-304/gzip、`auth_request.rs` `https` 映射/fail-closed/32 字节 secret、Compose 环境变量与真实 `botseat-daemon` + PG17 E2E 及 `worker.Dockerfile --target web-build` 13.4 MB 实测；完整含 Rust release 的 `docker build` 待发版流水线补齐）
+  - 状态：IN_PROGRESS（2026-12-25 复测：`web_static` 3/3、`auth_request` 2/2、临时 PG17 `auth_integration` 3/3 全绿；真实 `botseat-daemon` + PG17 端到端通过静态缓存/HEAD/gzip/ETag-304/屏蔽桌面浮窗与穿越 404/伪造头 `403 invalid_origin`；`docker build --target web-build -f docker/worker.Dockerfile .` 通过且 `/app/web` 体积压回 `14,744 KiB`（`< 15 MB`，零桌面二进制）；完整 4 阶段含 Rust release 的 `docker build -f docker/worker.Dockerfile .` 留待 CI 构建机执行）
   - 这一步到底做什么：在 `crates/botseat-server` 新增 `web_static.rs` 挂载于鉴权中间件之前（保留路径放行、`/` → `index.html`、路径穿越/出界软链与桌面浮窗 HTML 屏蔽返 `404`、分层 `Cache-Control` 与 `nosniff`、`BOTSEAT_WEB_ROOT` 缺失安全回退纯 API）；完善 `auth_request.rs` 的 `effectiveOrigin` 计算（直连、Caddy `x-botseat-proxy`、`BOTSEAT_ACCESS_MODE=proxy|tailscale` 放行同源，清除伪造转发头，跨站返 `403`）；在 `docker/worker.Dockerfile` 增加独立 `web-build` 阶段将静态产物打包至 `/app/web` 并默认设 `BOTSEAT_WEB_ROOT=/app/web`。
   - 做完你能看到什么：构建并启动 `worker` 容器后，直接用浏览器访问 `http://127.0.0.1:8787` 或经 Caddy/Tailscale 反代的 HTTPS 地址就能立刻打开完整 Web 端，且静态资源命中长缓存、跨站登录请求被精准挡住。
   - 先依赖什么：2.4、3.1
@@ -538,7 +538,7 @@
   - 对应设计：`design.md` §2.3.6、§3.2.7、§3.3.7、§6.6、`docs/ipc-and-ui-contracts.md` §6.1
 
 - [ ] 6.2 实现托管 Web 免地址登录、非安全 HTTP 兼容与移动浏览器 `100dvh`/安全区响应式适配
-  - 状态：IN_PROGRESS（已完成 2 轮独立复核并闭环 `--z-backdrop`/`--bg-scrim` 遮罩、移动端抽屉自动收起、`bs-touch-target`、`AttachmentPreviewModal` 全屏安全区、`--app-vh` 单次扣减防双重挤压，以及真实 `botseat-daemon` + PG17 + Chromium `1366×860` / `375×812` 11/11 全链路实测与移动端右侧抽屉/顶部栏重叠修复；物理 iOS Safari / Android Chrome 真机走查待实机补齐）
+  - 状态：IN_PROGRESS（2026-12-25 复测：`phase-6.test.tsx` 8/8 通过，真实 `botseat-daemon` + 临时 PG17 + Playwright Chromium `1366×860` / `375×812` 10/10 全链路通过（免地址登录、明文 HTTP `crypto.randomUUID`、SSE、PDF 上传与 `clientId` 幂等、真 `PDF.js` Worker + `<canvas>` `600×400` 像素渲染、跨标签登出同步、移动 `375×812` 零溢出 + `44×44px` 触控热区 + 遮罩 `z=25 < 抽屉 z=30`）；物理 iOS Safari / Android Chrome 真机走查仍待实机补齐）
   - 这一步到底做什么：在前端落地统一 `isHostedWebMode()` 判定（锁定 `API_BASE = window.location.origin`，跳过服务器地址/本地部署页直达账号密码登录并识别个人/企业空间，隐藏桌面专属设置项与版本误报）；实现 `localStorage` 令牌持久化与跨标签页 `storage` 同步登出；补齐非安全 HTTP 上下文 `crypto.randomUUID` polyfill 与麦克风安全上下文降级提示；完成移动浏览器 `<meta viewport>`（`viewport-fit=cover, interactive-widget=resizes-content`）、`100dvh` + `visualViewport` 软键盘防遮挡、`env(safe-area-inset-*)` 灵动岛/手势条适配、窄屏抽屉式侧边栏与 `>= 44×44px` 触控热区。
   - 做完你能看到什么：电脑浏览器和手机浏览器（iOS Safari / Android Chrome）打开服务器地址都免填地址直接输账号密码登录，局域网 HTTP 也能正常登录聊天不报错，手机端弹起输入法时输入框稳稳贴在键盘上方不被挡住。
   - 先依赖什么：6.1
@@ -562,7 +562,7 @@
   - 对应设计：`design.md` §2.3.6、§4.2.4、§6.6、`docs/ipc-and-ui-contracts.md` §6.2
 
 - [ ] 6.3 跨平台正式打包、macOS Developer ID 签名与 Apple 公证及质量预算门禁
-  - 状态：IN_PROGRESS（已完成 2 轮独立复核并闭环 `tauri.conf.json` 目标收窄、`create-release` 串行建草稿、`TAURI_UPDATER_PUBKEY` 绝对路径注入、macOS DMG `notarytool`+`stapler`、CDN 同步更新包与 `latest.json` 重写、全平台 `check-budgets.sh` 门禁；Linux AppImage 因内含 WebKitGTK 运行时预算单独放宽至 `<= 85 MB`，macOS DMG / Windows NSIS 严守 `<= 25 MB`；首次正式签名密钥与公证演练待 CI 首跑补齐）
+  - 状态：BLOCKED（2026-12-25 已将 `/app/web` 体积自 `17,600 KiB` 优化回 `14,740 KiB`（`< 15 MB`）、首屏入口 JS gzip 自 `> 585 KiB` 优化回 `232.23 KiB`（`< 250 KB`），零重型库预加载、零循环依赖、零核心包重复且 `plutil -lint` 双 plist 通过；同时记录 `main` 上其他后续 Spec 新增的 23 处跨 feature 导入使 `check-budgets.sh` 第 4 步报红；卡点：缺少 Apple Developer ID 证书与公证凭据〔`APPLE_CERTIFICATE`/`APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`〕、`TAURI_SIGNING_PRIVATE_KEY` 签名密钥及 Windows/Linux CI 构建机，无法完成正式签名 DMG / `spctl` / `stapler` / NSIS / AppImage 打包与正式包冷启动/空载内存采点）
   - 这一步到底做什么：配置 Tauri v2 跨平台发布流水线（延续 `dev.botseat.desktop` 标识与完备 `Info.plist`/`entitlements`），产出 macOS Developer ID 签名并经 Apple Notarization 公证的 DMG/ZIP、Windows NSIS 安装包与 Linux AppImage，加入自动化体积/冷启动/首屏耗时/内存/零重复模块与依赖边界门禁检查并归档发布说明。
   - 做完你能看到什么：三端正式安装包一键编出，macOS DMG 在干净机器与 macOS 26/27 上双击安装无 Gatekeeper 拦截且稳定运行，体积、首屏耗时和内存全部严守轻量化红线。
   - 先依赖什么：4.3、5.5、6.2
@@ -585,7 +585,7 @@
 ### 最终检查
 
 - [ ] 6.4 最终检查点（`Spec 012` 全量验收，覆盖 `FP-083` ～ `FP-089`、`FP-100`）
-  - 状态：IN_PROGRESS（已完成 `docs/acceptance-checklist.md` 与 `docs/acceptance-result.md` 归档，并记录全部自动化门禁与真实 `botseat-daemon` + PG17 + Chromium 11/11 实测证据；待物理 macOS 26/27、Windows 11、iOS/Android 真机走查及首次带正式签名/公证密钥 CI 首跑补齐后勾选结项）
+  - 状态：IN_PROGRESS（2026-12-25 已更新 `docs/acceptance-checklist.md` 与 `docs/acceptance-result.md` 归档最新实测证据、BLOCKED 清单、未验证清单及 `FP-083`～`FP-089`/`FP-100` 状态变更建议；等待独立复核并补齐签名/公证凭据与跨平台物理真机走查后方可结项）
   - 这一步到底做什么：对照 `requirements.md`、`design.md` §7.4 验证映射表和 `FP-083` ～ `FP-089`、`FP-100` 逐项核对实测证据，把真机视觉、macOS 26/27 零崩溃、预算数据与自动化测试结果写入验收记录。
   - 做完你能看到什么：一份证据完备的 `acceptance-result.md`，证明轻量化 Tauri 液态玻璃桌面端与托管 Web 端已达到正式交付标准。
   - 先依赖什么：6.3
