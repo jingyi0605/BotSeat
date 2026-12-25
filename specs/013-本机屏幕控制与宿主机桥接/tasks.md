@@ -315,14 +315,13 @@
   - 对应设计：`design.md` §3.3.4、§3.3.5、§6.1、§6.6
 
 - [ ] 4.3 在 Tauri v2 桌面端实现 macOS 与 Windows 原生 `HostScreenPlatform`、防截屏控屏边框与倒计时确认浮层（并预留 Linux 后端）
-  - 状态：BLOCKED
-  - 阻塞原因：等待与并行开发中的 `Spec 012`（`apps/desktop/src-tauri/`）汇合后挂载原生抓屏（ScreenCaptureKit/DXGI）、输入注入（CGEvent/SendInput）、无障碍树（AXUIElement/UIA）及防截屏/倒计时浮层（`NSGlassEffectView`+`NSWindowSharingNone` / `WDA_EXCLUDEFROMCAPTURE`）；本隔离工作树严格遵守并行边界，不修改 `apps/`。
+  - 状态：BLOCKED（代码实现与 macOS 原生实机验证已通过子规格 [`Spec 013.1：桌面端宿主机桥接接入`](../013.1-桌面端宿主机桥接接入/README.md) 完成，详见 `specs/013.1-桌面端宿主机桥接接入/docs/20261225-实机端到端验收记录.md`；因当前无可用 Windows 真机，`Spec 013.1` 任务 `5.3` 保持 `BLOCKED`，待 Windows 真机复测后勾选完成）
   - 这一步到底做什么：将已完整落地在 `crates/botseat-host-bridge/src/screen/` 的 `HostScreenPlatform` / `ConfirmResponder` Trait 与 `ScreenController` 挂载到 `apps/desktop/src-tauri` 原生壳（macOS ScreenCaptureKit/CGEvent/AXUIElement/`NSGlassEffectView` + `NSWindowSharingNone`、Windows DXGI/SendInput/UIA/`WDA_EXCLUDEFROMCAPTURE`、Linux X11 可插拔适配）。
-  - 当前边界与实机验证说明：所有平台无关的纯 Rust 屏幕控制状态机、250 KB JPEG 编码、128×72 像素差分、稳定性检测、隐私涂黑（Fail-Closed）、4 类风控守卫（Fail-Closed）、急停接管、语音代次及 `HostScreenPlatform` / `ConfirmResponder` Trait 已在 `crates/botseat-host-bridge/src/screen/` 完整实现并通过全部自动化测试；`/v1/screen/*`（`voice-session`/`sync-frame`/`ax-list`）的宿主机 `HostBridgeWorker` 分发消费以及需要 TCC 屏幕录制/辅助功能弹窗、Windows/Linux 原生图形 API 的宿主窗口绑定与真机实测，统一留待 `4.3` 与 `Spec 012` `apps/desktop/` 汇合挂载原生桌面壳时接线与复测。
+  - 当前边界与实机验证说明：共享纯 Rust 控屏引擎、`/v1/screen/*`（`voice-session`/`sync-frame`/`ax-list`）的 `HostBridgeWorker` 分发消费、`apps/desktop/src-tauri/src/host_screen/`（macOS/Windows/Linux 原生实现、防截屏边框浮窗与高风险倒计时确认窗）以及 macOS 本机实机验证（TCC/CoreGraphics Retina 缩放/`screencapture`/窗口列表/AX）均已在 `Spec 013.1` 落地并通过；仅 Windows 真机实测（`Spec 013.1` 任务 `5.3`）因缺少 Windows 设备保持 `BLOCKED`。
   - 先依赖什么：4.1、4.2、`Spec 012`（Tauri v2 桌面宿主合并）
   - 主要改哪里：
-    - 已就绪共享引擎与 Trait：`crates/botseat-host-bridge/src/screen/{platform.rs,controller.rs,confirmation.rs,frame_stream.rs,capture_budget.rs,privacy_mask.rs,stability.rs}`
-    - 待 Spec 012 汇合挂载：`apps/desktop/src-tauri/src/host_screen/`
+    - 共享引擎与 Trait：`crates/botseat-host-bridge/src/screen/{platform.rs,controller.rs,confirmation.rs,frame_stream.rs,capture_budget.rs,privacy_mask.rs,stability.rs}`
+    - 已接入 Tauri v2 桌面原生实现：`apps/desktop/src-tauri/src/host_screen/{mod.rs,overlay.rs,confirm.rs,macos.rs,windows.rs,linux.rs}`
   - 怎么验证：
     - `cargo test -p botseat-host-bridge --test screen_controller`（引擎闭环）；待与 Spec 012 汇合后在 macOS/Windows 真机按清单实测防截屏浮层与 TCC 授权引导。
   - 对应需求：`requirements.md` 需求 1、需求 2（`FP-090`）、非功能需求 1.2、2.1、2.3、3.1
@@ -402,10 +401,10 @@
 ### 最终检查
 
 - [ ] 5.4 最终检查点：`Spec 013` 全量对账（`FP-090` ～ `FP-095`、`FP-098`）与合规安全终验
-  - 状态：IN_PROGRESS（核心共享引擎与服务端/宿主机通道 `FP-091`/`092`/`095`/`098` 已通过第 2 轮独立复核 `dd762a74-4e4c-4b46-b22e-dae87827d881` 裁决 `Conditional Go`〔0 P0 / 0 P1〕并完成放行订正合入 `main`；仅任务 `4.3` / `FP-090` 桌面原生抓屏/注入/浮层 `BLOCKED` 待与并行 `Spec 012` `apps/desktop/` 汇合挂载后整体结案）
+  - 状态：IN_PROGRESS（核心共享引擎、服务端/Worker 真实对话宿主机工具链、Tauri v2 桌面端接入与 macOS 实机验证均已通过 [`Spec 013.1`](../013.1-桌面端宿主机桥接接入/README.md) 闭环，详见 [`20261225-实机端到端验收记录.md`](../013.1-桌面端宿主机桥接接入/docs/20261225-实机端到端验收记录.md)；仅 `Spec 013.1` 任务 `5.3` Windows 真机实测处于 `BLOCKED`，等待真实 Windows 设备复测后彻底勾选封板）
   - 这一步到底做什么：汇总阶段 1～5 的全部单元测试、PG17 集成测试、`cargo fmt`、`cargo clippy`、`cargo deny` 与 `botseat-core` 依赖树核验结果，交由独立 Agent 复核闭环；并如实标注真机验证边界：
     - **已实机验证项（macOS 本机 + 一次性 PG17 容器）**：真实 `IOPlatformUUID` 读取与原子 `0600` 硬链接持久化、真实 PG17 同指纹事务去重合并与清理、跨用户抢占防护、纯出站 1-RTT 中继与断连复位、6 类级联吊销（当前 E2E 重点验证中继即时断开与活跃出口切回广播）、真实 `botseat-browser-network.v1` 12 字节帧 WS 双向隧道与 Public-Only/多云电脑流隔离/企业高隔离反扩散拦截、真实 `sqlite3` 生成的 Chrome DB v24 跨平台（macOS AES-128-CBC / Windows 注入密钥路径+AES-256-GCM+`v20` 拒斥 / Linux）解密与 `zeroize`、真实 OS `setsid` 进程组撤权杀树、1.5 MiB 双向真实流式传输（SHA-256 逐字节校验）+ 256 MiB 边界握手与 `413` 超限拒绝 + `O_NOFOLLOW` 防符号链接逃逸、Spec 007 全量回归绿灯。
-    - **平台/并行边界受限项（待汇合 Spec 012 `apps/desktop/` 及 Windows/Linux/移动端实机复测）**：`HostBridgeWorker` 对 `/v1/screen/*`（`voice-session`/`sync-frame`/`ax-list`）的宿主机分发消费接线、macOS ScreenCaptureKit/CGEvent/AXUIElement TCC 授权弹窗与 `NSGlassEffectView` 防截屏边框、Windows DXGI/SendInput/UIA/DPAPI 原生系统调用、Linux X11/SecretService 原生调用及 Spec 014 Android/iOS 真机前台共享联调。
+    - **平台/设备边界受限项（仅剩跨机实测）**：Windows 真机原生控屏/DPAPI 实测（`Spec 013.1` 任务 `5.3` `BLOCKED`，待接入真实 Windows 宿主机复测）、Linux X11/SecretService 原生调用及 Spec 014 Android/iOS 真机前台共享联调。
   - 先依赖什么：1.4、2.3、3.3、4.4、5.1、5.2、5.3
   - 主要改哪里：本 Spec 全部测试验证与状态回写
   - 怎么验证：
@@ -419,7 +418,7 @@
 
 | 对账编号 | 能力摘要 | 裁决 | 覆盖任务 | 验证方式 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-090` | 跨平台 Rust 本机屏幕控制闭环（共享纯 Rust 屏幕控制引擎、协议与服务端流已验收；桌面原生抓屏/注入/浮层待与 `Spec 012` `apps/desktop` 汇合挂接） | `KEEP` | `4.1`、`4.2`、`4.3`（`BLOCKED`）、`4.4`、`5.4` | `host_screen`/`screen_controller` 单测、`spec013_host_bridge_e2e` PG17 集成测试、`botseat-computer` 工具门控单测（桌面端原生抓屏/注入/浮层待与 `Spec 012` `apps/desktop/` 汇合真机复测） | `IN_PROGRESS` |
+| `FP-090` | 跨平台 Rust 本机屏幕控制闭环（共享纯 Rust 引擎、服务端帧流与 `Spec 013.1` Tauri v2 桌面端 macOS/Windows 原生实现、防截屏边框浮窗、倒计时确认窗与真实对话 `HostScreen` 均已落地；macOS 真机已实测通过，Windows 真机待复测） | `KEEP` | `4.1`、`4.2`、`4.3`（`BLOCKED`）、`4.4`、`5.4` | `host_screen`/`screen_controller` 单测、`spec013_host_bridge_e2e` 与 `spec013_1_desktop_host_bridge_e2e` PG17 集成测试、`apps/desktop/src-tauri` macOS 实机抓屏/AX/窗口隐私/Retina 缩放验收（Windows 真机归 `Spec 013.1` 任务 `5.3` `BLOCKED`） | `IN_PROGRESS` |
 | `FP-091` | 宿主机注册、硬件指纹稳定 `machineId`、同机去重合并、设备类型区分、一键清理、内部路由（`observe`/`preferred`/`register`）、纯出站中继、`NativeActionReceipts` 与 `HostMachineGrant` 授权/秒级级联吊销 | `KEEP` | `1.1`、`1.2`、`1.3`、`1.4`、`2.1`、`2.2`、`2.3`、`5.4` | `machine_identity` 单测（含 macOS 真实 `IOPlatformUUID`）、`spec013_host_bridge_e2e` PG17 集成与跨用户抢占防护/长轮询断连恢复/6 类级联吊销测试 | `DONE` |
 | `FP-092` | 桌面端（macOS/Windows/Linux）与移动端（Android/iOS）浏览器网络出口注册、二进制多路复用隧道、Public-Only 策略、Epoch Fencing、重试探测（`browser-network/retry`）、手动切换与状态协同 | `KEEP` | `3.1`、`3.2`、`3.3`、`5.4` | `browser_network_provider` 单测、`spec013_host_bridge_e2e` 真实 12 字节帧 WS 双向隧道、多云电脑流 ID 隔离、企业高隔离云电脑运行时拦截、Public-Only/Epoch Fencing/failover/failback 与吊销广播 E2E、Spec 007 回归 | `DONE` |
 | `FP-093` | macOS iMessage 白名单收发桥接（`imessage-bridge`） | `DEFER` | `5.3`（边界核验，首期不实现） | 静态核验无残留表与工具、`capabilities_extensibility` 扩展位兼容性单测 | `DEFER` |

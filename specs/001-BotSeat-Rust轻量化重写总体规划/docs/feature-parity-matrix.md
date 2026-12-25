@@ -31,6 +31,7 @@
 | `FP-098` | 宿主机 Shell 执行与文件互传（`ListMachines`/`CopyToBox`/`CopyFromBox`、`host/jobs`、`256 MiB` 上限） | **`Spec 013`** | **`KEEP`**（复核补齐） | 补齐现有已上线宿主机桥接工具链与授权门禁 |
 | `FP-099` | `T3 Code` 插件个人模式集成 | **`Spec 010`** | **`KEEP`**（用户拍板保留） | 纳入 `Spec 010` 个人模式内置连接器清单 |
 | `FP-100` | 桌面端 Tailscale 管理 IPC、链接图标抓取（`link-favicons`）与“用其他应用打开”（`open-asset`） | **`Spec 012`** | **`KEEP`**（复核补齐） | 补齐现有桌面端完整本地辅助能力 |
+| `FP-101` | 个人 WhatsApp 账号原生连接器与可复用常驻连接器运行时（`botseat-computer` 监督长生命周期 stdio 进程/崩溃自动重启/私有状态目录、长轮询事件游标去重与例程唤醒、`openclaw/wacli v0.26.0` 多架构 SHA-256 锁定、桌面端扫码配对、18 工具 + `read_result`、按联系人/聊天群组/全账号唤醒、企业离职交接严格隔离） | **`Spec 010.5`** | **`KEEP`**（原生恢复） | Pipedream/Composio 不支持个人 WhatsApp 扫码与新消息唤醒，2026-12-25 从 `FP-075` 独立拆出由 `Spec 010.5` 原生实现 |
 
 ---
 
@@ -203,13 +204,13 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-090` | 本机屏幕控制闭环（共享纯 Rust 屏幕控制引擎、协议与服务端流已验收；桌面原生抓屏/注入/浮层待与 `Spec 012` `apps/desktop` 汇合挂接） | 演进能力 | `KEEP` | macOS/Windows 本机控屏权限校验、确认拦截与紧急中断实测（引擎/协议/服务端已自动化验收，原生桌面壳待与 `Spec 012` 汇合真机复测） | `IN_PROGRESS` |
-| `FP-091` | 宿主机注册、硬件指纹稳定 `machineId`（防重装重复记录）、设备类型区分（电脑/手机）、一键清理离线重复设备与 `HostMachineGrant` 权限授予/吊销 | 基础 + 演进 | `KEEP` | 同机重注册去重、授权范围校验与实时吊销黑盒测试 | `DONE` |
-| `FP-092` | 移动设备与宿主机浏览器网络出口注册及状态协同（配合新跨平台移动端与桌面端） | 演进能力 | `KEEP` | 设备注册与浏览器网络出口隧道端到端测试 | `DONE` |
+| `FP-090` | 本机屏幕控制闭环（共享纯 Rust 引擎、服务端帧流与 `Spec 013.1` Tauri v2 桌面端 macOS/Windows 原生实现、防截屏边框浮窗、倒计时确认窗与真实对话 `HostScreen` 工具均已落地；macOS 真机抓屏/AX/窗口隐私/Retina 缩放已实测通过，Windows 真机待复测） | 演进能力 | `KEEP` | macOS 原生抓屏/TCC/AX/窗口枚举与全链路 PG17 E2E 已验收（见 `Spec 013.1` 验收记录）；Windows 真机 `SendInput`/`WDA_EXCLUDEFROMCAPTURE` 标记 `BLOCKED` 待实机复测 | `IN_PROGRESS` |
+| `FP-091` | 宿主机注册、硬件指纹稳定 `machineId`（防重装重复记录）、Tauri v2 桌面端自动注册/心跳/出站长轮询、手动连接电脑桥接地址（`POST /api/v0/machines` + 设置页表单）、设备类型区分、一键清理离线重复设备与 `HostMachineGrant` 权限授予/吊销 | 基础 + 演进 | `KEEP` | 同机重注册去重、Tauri 桌面自动注册与手动桥接直连、授权范围校验与实时吊销黑盒测试（`Spec 013` + `Spec 013.1`） | `DONE` |
+| `FP-092` | 移动设备与宿主机浏览器网络出口注册及状态协同（Tauri v2 桌面端 `BrowserNetworkProviderEngine` + `NetworkConsentStore` + 5 秒网卡监听 + 设置页“共享此电脑的网络连接”开关已实装；移动端归 `Spec 014`） | 演进能力 | `KEEP` | 桌面端开关 UI 单测 + `botseat-browser-network.v1` 12 字节帧隧道 PG17 端到端验收（`Spec 013` + `Spec 013.1`） | `DONE` |
 | `FP-093` | macOS iMessage 白名单收发桥接（`imessage-bridge`） | 基础桥接 | `DEFER` | 首期延后，作为二期/可选插件能力 | `DEFER` |
 | `FP-094` | macOS 通讯录本地读取桥接（`contacts`） | 基础桥接 | `DEFER` | 随 `FP-093` 一并首期延后 | `DEFER` |
-| `FP-095` | 宿主机 Chrome Cookie 本地提取桥接（`chrome-cookies`） | 基础桥接 | `KEEP` | 宿主机授权读取、加密传输与安全清理黑盒测试 | `DONE` |
-| `FP-098` | 宿主机 Shell 执行与文件互传（`ListMachines`、`CopyToBox`、`CopyFromBox`、`host/jobs`、`256 MiB` 单文件上限与 `HostMachineGrant` 授权校验） | 基础桥接 | `KEEP` | 宿主机命令执行、256 MiB 上下传边界与授权吊销即时中止黑盒测试 | `DONE` |
+| `FP-095` | 宿主机 Chrome Cookie 本地提取桥接（`chrome-cookies` + Tauri v2 桌面端 `DesktopCookieKeyProvider` + 真实对话 `RequestCookieOriginApproval` 审批门禁与内存零落盘） | 基础桥接 | `KEEP` | 宿主机授权读取、审批门禁、加密解密、`zeroize` 与 DB 零明文泄漏 PG17 黑盒测试（Windows DPAPI 真机归 `Spec 013.1` 任务 `5.3` `BLOCKED`） | `DONE` |
+| `FP-098` | 宿主机 Shell 执行与文件互传（`ListMachines`、`Shell(machineId)`、`AwaitShell`、`CopyToBox`、`CopyFromBox`、`host/jobs`、`256 MiB` 单文件上限与 `HostMachineGrant` 吊销即时杀进程树） | 基础桥接 | `KEEP` | 真实对话宿主机命令执行、256 MiB 上下传边界与授权吊销即时杀死真实 OS 进程树 PG17 黑盒测试（`Spec 013` + `Spec 013.1`） | `DONE` |
 
 ---
 
