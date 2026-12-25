@@ -828,6 +828,20 @@ impl PersistentConnectorSupervisor {
                 return Err(err);
             }
 
+            // MCP 2025-03-26 handshake: send `notifications/initialized` notification (no id).
+            if let Some(tx) = {
+                let guard = managed.inner.lock().await;
+                guard.child.as_ref().map(|c| c.stdin_tx.clone())
+            } {
+                let _ = tx.send(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/initialized",
+                    })
+                    .to_string(),
+                );
+            }
+
             Ok(())
         })
     }
@@ -1013,16 +1027,60 @@ impl McpTransport for SupervisedConnectorTransport {
     }
 
     async fn list_tools(&self) -> Result<Vec<DiscoveredMcpTool>, McpClientError> {
-        let res = self
-            .supervisor
-            .list_tools(&self.spec, Some(self.timeout.as_millis() as u64))
-            .await
-            .map_err(map_core_err)?;
-        let tools_val = res
-            .get("tools")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        serde_json::from_value(tools_val).map_err(|e| McpClientError::Transport(e.to_string()))
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::BTreeSet::new();
+        let mut pages = 0usize;
+        let mut all_tools = Vec::new();
+        let mut index_by_name = std::collections::HashMap::<String, usize>::new();
+        loop {
+            pages += 1;
+            if pages > crate::mcp_client::MAX_MCP_TOOL_PAGES {
+                return Err(McpClientError::Transport(
+                    "MCP server exceeded maximum tools/list pagination pages".to_owned(),
+                ));
+            }
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let managed = self
+                .supervisor
+                .ensure_started(&self.spec)
+                .await
+                .map_err(map_core_err)?;
+            let res = self
+                .supervisor
+                .rpc_call(&managed, "tools/list", params, self.timeout)
+                .await
+                .map_err(map_core_err)?;
+            let (page_tools, next_cursor) = crate::mcp_client::parse_tools_list_page_repaired(res)?;
+            for tool in page_tools {
+                if let Some(&idx) = index_by_name.get(&tool.name) {
+                    all_tools[idx] = tool;
+                } else {
+                    index_by_name.insert(tool.name.clone(), all_tools.len());
+                    all_tools.push(tool);
+                }
+                if all_tools.len() > crate::mcp_client::MAX_MCP_TOOLS {
+                    return Err(McpClientError::Transport(
+                        "MCP server exceeded maximum 10,000 tools limit".to_owned(),
+                    ));
+                }
+            }
+            match next_cursor {
+                Some(next) if !next.is_empty() => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Err(McpClientError::Transport(
+                            "MCP server returned a repeated tools/list pagination cursor"
+                                .to_owned(),
+                        ));
+                    }
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+        Ok(all_tools)
     }
 
     async fn call_tool(
@@ -1091,6 +1149,9 @@ async fn terminate_child_gracefully(child: &mut tokio::process::Child) -> Option
 
 fn is_forbidden_plugin_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
+    if upper.starts_with("BOTSEAT_RUNTIME_") {
+        return false;
+    }
     upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
         || upper.starts_with("BOTSEAT_")

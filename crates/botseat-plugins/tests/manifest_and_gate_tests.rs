@@ -50,6 +50,8 @@ fn sample_manifest() -> PluginManifest {
             endpoint: Some("https://mcp.example.com/mcp".to_owned()),
             command: None,
             args: Vec::new(),
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
                 fields: vec![PluginFieldDef {
@@ -343,6 +345,8 @@ fn host_gate_blocks_all_host_tools_and_enforces_research_readonly() {
         endpoint: None,
         command: Some("botseat-connector".to_owned()),
         args: vec!["wechat".to_owned()],
+        cwd: None,
+        env: std::collections::BTreeMap::new(),
         persistent_state: true,
         setup: None,
         tools: Vec::new(),
@@ -530,6 +534,8 @@ proptest! {
             endpoint: None,
             command: Some("cmd".to_owned()),
             args: Vec::new(),
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: None,
             tools: Vec::new(),

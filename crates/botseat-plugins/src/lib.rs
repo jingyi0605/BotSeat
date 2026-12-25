@@ -18,6 +18,8 @@ pub mod manifest;
 pub mod mcp_client;
 pub mod notifications;
 pub mod openapi;
+pub mod package_cache;
+pub mod package_import;
 pub mod permission_gate;
 pub mod redactor;
 pub mod storage;

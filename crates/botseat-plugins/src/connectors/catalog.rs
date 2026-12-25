@@ -216,6 +216,8 @@ fn notify_manifest(
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec![key.to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
                 instructions_i18n: Default::default(),
@@ -291,6 +293,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["wechat".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: true,
             setup: None,
             tools: vec![
@@ -389,6 +393,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                 endpoint: None,
                 command: Some("botseat-connector".to_owned()),
                 args: vec!["whatsapp".to_owned()],
+                cwd: None,
+                env: std::collections::BTreeMap::new(),
                 persistent_state: true,
                 setup: Some(ConnectorSetupDef {
                     fields: vec![
@@ -505,6 +511,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["feishu-bot".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: true,
             setup: Some(ConnectorSetupDef {
                 instructions_i18n: Default::default(),
@@ -619,6 +627,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["dingtalk-bot".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: true,
             setup: Some(ConnectorSetupDef {
                 instructions_i18n: Default::default(),
@@ -754,6 +764,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                 url: "https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/download/v1.0.68/dws-darwin-arm64.tar.gz".to_owned(),
                 sha256: "f517d980bdaf18bfc8b1ae92707419d8ddcbb876b4565bbf7ef235d7db79a0fb".to_owned(),
                 max_bytes: 50 * 1024 * 1024,
+                optional: false,
+                sources: std::collections::BTreeMap::new(),
             },
             RuntimeAssetPin {
                 name: "dws-darwin-amd64".to_owned(),
@@ -761,6 +773,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                 url: "https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/download/v1.0.68/dws-darwin-amd64.tar.gz".to_owned(),
                 sha256: "92e49a50147d2295c129962db709ed906b88294d5975b963203eb5f72fd78c75".to_owned(),
                 max_bytes: 50 * 1024 * 1024,
+                optional: false,
+                sources: std::collections::BTreeMap::new(),
             },
             RuntimeAssetPin {
                 name: "dws-linux-arm64".to_owned(),
@@ -768,6 +782,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                 url: "https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/download/v1.0.68/dws-linux-arm64.tar.gz".to_owned(),
                 sha256: "bdcc2eb51d7c5d29f0dd88a527eab2d54bb3c09f042c721c0adfb5dd641f7556".to_owned(),
                 max_bytes: 50 * 1024 * 1024,
+                optional: false,
+                sources: std::collections::BTreeMap::new(),
             },
             RuntimeAssetPin {
                 name: "dws-linux-amd64".to_owned(),
@@ -775,6 +791,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                 url: "https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/download/v1.0.68/dws-linux-amd64.tar.gz".to_owned(),
                 sha256: "45be0f60c75a95d1287727ea0bfb8b2257a193106d9b008808813ce2ff167645".to_owned(),
                 max_bytes: 50 * 1024 * 1024,
+                optional: false,
+                sources: std::collections::BTreeMap::new(),
             },
         ],
     });
@@ -807,6 +825,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["email".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
                 instructions_i18n: Default::default(),
@@ -1024,6 +1044,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: Some("botseat://bitwarden".to_owned()),
             command: None,
             args: Vec::new(),
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -1084,6 +1106,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: Some("https://mcp.notion.com/mcp".to_owned()),
             command: None,
             args: Vec::new(),
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: None,
             tools: vec![
@@ -1147,6 +1171,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: Some("https://api.githubcopilot.com/mcp/".to_owned()),
             command: None,
             args: Vec::new(),
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
                 instructions_i18n: Default::default(),
@@ -1205,6 +1231,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["webdav-nas".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -1318,6 +1346,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["google-drive".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -1393,6 +1423,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: Some("botseat://google-calendar".to_owned()),
             command: None,
             args: Vec::new(),
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
                 instructions_i18n: Default::default(),
@@ -1444,6 +1476,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["onedrive".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -1518,6 +1552,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["synology-nas".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -1594,6 +1630,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["fnos-nas".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -1671,6 +1709,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["smb-nas".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -1750,6 +1790,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["nfs-nas".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -1827,6 +1869,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["baidu-netdisk".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -1901,6 +1945,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["aliyun-drive".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -1975,6 +2021,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["dropbox".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -2049,6 +2097,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["box-drive".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -2123,6 +2173,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["alist-drive".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -2200,6 +2252,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["nextcloud-nas".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -2276,6 +2330,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["s3-storage".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -2354,6 +2410,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["siyuan".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -2410,6 +2468,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["home-assistant".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -2489,6 +2549,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: None,
             args: Vec::new(),
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),
@@ -2558,6 +2620,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["codex-host".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
                 instructions_i18n: Default::default(),
@@ -2625,6 +2689,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["amap".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
                 instructions_i18n: Default::default(),
@@ -2673,6 +2739,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["openstreetmap".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: None,
             tools: osm_tool_defs(),
@@ -2877,6 +2945,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             endpoint: None,
             command: Some("botseat-connector".to_owned()),
             args: vec!["t3-code".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
  instructions_i18n: Default::default(),

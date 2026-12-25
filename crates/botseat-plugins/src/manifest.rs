@@ -309,6 +309,10 @@ pub struct PluginConnectorDef {
     pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub persistent_state: bool,
     #[serde(default)]
@@ -346,14 +350,44 @@ pub struct PluginSkillDef {
     pub agents: Vec<String>,
 }
 
+fn default_runtime_asset_format() -> String {
+    "file".to_owned()
+}
+
+/// Platform-specific downloadable source for a managed runtime prerequisite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeAssetSource {
+    pub url: String,
+    pub sha256: String,
+    #[serde(alias = "bytes")]
+    pub max_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_extracted_bytes: Option<u64>,
+    #[serde(default = "default_runtime_asset_format")]
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub executable: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeAssetPin {
     pub name: String,
+    #[serde(default)]
     pub version: String,
+    #[serde(default)]
     pub url: String,
+    #[serde(default)]
     pub sha256: String,
+    #[serde(default)]
     pub max_bytes: u64,
+    #[serde(default)]
+    pub optional: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, RuntimeAssetSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -628,42 +662,102 @@ pub fn validate_manifest(
         }
     }
 
-    // Validate runtime assets
+    // Validate runtime assets (supports both legacy flat URL pins and multi-platform `sources` map)
     for asset in &manifest.runtime_assets {
-        if asset.name.trim().is_empty() || asset.version.trim().is_empty() {
+        if asset.name.trim().is_empty() {
             return Err(CoreError::validation(
                 "invalid_manifest",
-                "Runtime asset name and version must not be empty",
+                "Runtime asset name must not be empty",
             ));
         }
-        if !HEX_64_RE.is_match(&asset.sha256) {
-            return Err(CoreError::validation(
-                "invalid_manifest",
-                format!(
-                    "Runtime asset '{}' sha256 must be a 64-character hex string",
-                    asset.name
-                ),
-            ));
+        if !asset.sources.is_empty() {
+            for (platform, src) in &asset.sources {
+                if platform.trim().is_empty() {
+                    return Err(CoreError::validation(
+                        "invalid_manifest",
+                        format!("Runtime asset '{}' has empty platform key", asset.name),
+                    ));
+                }
+                if !HEX_64_RE.is_match(&src.sha256) {
+                    return Err(CoreError::validation(
+                        "invalid_manifest",
+                        format!(
+                            "Runtime asset '{}' ({platform}) sha256 must be a 64-character hex string",
+                            asset.name
+                        ),
+                    ));
+                }
+                if src.max_bytes == 0 || src.max_bytes > 512 * 1024 * 1024 {
+                    return Err(CoreError::validation(
+                        "invalid_manifest",
+                        format!(
+                            "Runtime asset '{}' ({platform}) has invalid maxBytes",
+                            asset.name
+                        ),
+                    ));
+                }
+                if !matches!(src.format.as_str(), "file" | "tar.gz") {
+                    return Err(CoreError::validation(
+                        "invalid_manifest",
+                        format!(
+                            "Runtime asset '{}' ({platform}) format must be 'file' or 'tar.gz'",
+                            asset.name
+                        ),
+                    ));
+                }
+                if let Some(ref rel) = src.path {
+                    safe_package_path(rel)?;
+                }
+                let parsed = Url::parse(&src.url).map_err(|e| {
+                    CoreError::validation(
+                        "invalid_manifest",
+                        format!("Invalid runtime asset URL '{}': {e}", src.url),
+                    )
+                })?;
+                if parsed.scheme() != "https" {
+                    return Err(CoreError::validation(
+                        "invalid_manifest",
+                        format!("Runtime asset '{}' URL must use https", asset.name),
+                    ));
+                }
+                validate_url_no_embedded_secrets(&parsed)?;
+            }
+        } else {
+            if asset.version.trim().is_empty() {
+                return Err(CoreError::validation(
+                    "invalid_manifest",
+                    "Runtime asset version must not be empty",
+                ));
+            }
+            if !HEX_64_RE.is_match(&asset.sha256) {
+                return Err(CoreError::validation(
+                    "invalid_manifest",
+                    format!(
+                        "Runtime asset '{}' sha256 must be a 64-character hex string",
+                        asset.name
+                    ),
+                ));
+            }
+            if asset.max_bytes == 0 || asset.max_bytes > 512 * 1024 * 1024 {
+                return Err(CoreError::validation(
+                    "invalid_manifest",
+                    format!("Runtime asset '{}' has invalid maxBytes", asset.name),
+                ));
+            }
+            let parsed = Url::parse(&asset.url).map_err(|e| {
+                CoreError::validation(
+                    "invalid_manifest",
+                    format!("Invalid runtime asset URL '{}': {e}", asset.url),
+                )
+            })?;
+            if parsed.scheme() != "https" {
+                return Err(CoreError::validation(
+                    "invalid_manifest",
+                    format!("Runtime asset '{}' URL must use https", asset.name),
+                ));
+            }
+            validate_url_no_embedded_secrets(&parsed)?;
         }
-        if asset.max_bytes == 0 || asset.max_bytes > 512 * 1024 * 1024 {
-            return Err(CoreError::validation(
-                "invalid_manifest",
-                format!("Runtime asset '{}' has invalid maxBytes", asset.name),
-            ));
-        }
-        let parsed = Url::parse(&asset.url).map_err(|e| {
-            CoreError::validation(
-                "invalid_manifest",
-                format!("Invalid runtime asset URL '{}': {e}", asset.url),
-            )
-        })?;
-        if parsed.scheme() != "https" {
-            return Err(CoreError::validation(
-                "invalid_manifest",
-                format!("Runtime asset '{}' URL must use https", asset.name),
-            ));
-        }
-        validate_url_no_embedded_secrets(&parsed)?;
     }
 
     Ok(())
@@ -733,19 +827,29 @@ fn validate_connector(
             ConnectorAuth::None | ConnectorAuth::Oauth | ConnectorAuth::Token,
         ) => {
             if let Some(endpoint) = &conn.endpoint {
-                let parsed = Url::parse(endpoint).map_err(|e| {
-                    CoreError::validation(
-                        "invalid_manifest",
-                        format!("Invalid connector endpoint URL: {e}"),
-                    )
-                })?;
-                if !matches!(parsed.scheme(), "http" | "https") {
-                    return Err(CoreError::validation(
-                        "invalid_manifest",
-                        "HTTP connector endpoint must use http or https scheme",
-                    ));
+                let trimmed = endpoint.trim();
+                let is_whole_placeholder = trimmed.starts_with("${")
+                    && trimmed.ends_with('}')
+                    && trimmed[2..trimmed.len() - 1]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !is_whole_placeholder {
+                    let placeholder_re = Regex::new(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}").unwrap();
+                    let sample = placeholder_re.replace_all(trimmed, "placeholder");
+                    let parsed = Url::parse(&sample).map_err(|e| {
+                        CoreError::validation(
+                            "invalid_manifest",
+                            format!("Invalid connector endpoint URL: {e}"),
+                        )
+                    })?;
+                    if !matches!(parsed.scheme(), "http" | "https") {
+                        return Err(CoreError::validation(
+                            "invalid_manifest",
+                            "HTTP connector endpoint must use http or https scheme",
+                        ));
+                    }
+                    validate_url_no_embedded_secrets(&parsed)?;
                 }
-                validate_url_no_embedded_secrets(&parsed)?;
             }
         }
         (ConnectorTransport::Stdio, ConnectorAuth::None | ConnectorAuth::Oauth) => {
@@ -1031,15 +1135,20 @@ pub fn validate_package_files(
         }
     }
 
-    // Verify skill referenced files exist and fit size cap
+    // Verify skill referenced files exist (supports both direct file path and `<dir>/SKILL.md`)
     for skill in &manifest.skills {
         if let Some(path) = &skill.path {
-            let bytes = normalized.get(path).ok_or_else(|| {
-                CoreError::validation(
-                    "invalid_manifest",
-                    format!("Skill '{}' references missing file '{path}'", skill.slug),
-                )
-            })?;
+            let trimmed = path.trim().trim_end_matches('/');
+            let nested = format!("{trimmed}/SKILL.md");
+            let bytes = normalized
+                .get(trimmed)
+                .or_else(|| normalized.get(&nested))
+                .ok_or_else(|| {
+                    CoreError::validation(
+                        "invalid_manifest",
+                        format!("Skill '{}' references missing file '{path}'", skill.slug),
+                    )
+                })?;
             if bytes.len() > MAX_SKILL_BYTES {
                 return Err(CoreError::validation(
                     "invalid_manifest",
@@ -1304,6 +1413,12 @@ pub fn verify_runtime_asset_bytes(pin: &RuntimeAssetPin, bytes: &[u8]) -> Result
         ));
     }
     Ok(())
+}
+
+/// Return the canonical JSON Schema for `PluginManifest` (`Spec 010.6`).
+pub fn plugin_manifest_json_schema() -> Value {
+    let schema = schemars::schema_for!(PluginManifest);
+    serde_json::to_value(schema).unwrap_or_else(|_| serde_json::json!({}))
 }
 
 /// Compute lowercase hexadecimal SHA-256 digest of a byte slice.

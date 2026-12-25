@@ -220,6 +220,73 @@ impl Spec010PluginRepo {
         rows.iter().map(row_to_installation).collect()
     }
 
+    pub async fn set_installation_package_archive(
+        &self,
+        plugin_key: &str,
+        archive: Option<&[u8]>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE plugin_installations
+            SET previous_package_archive = COALESCE(package_archive, previous_package_archive),
+                package_archive = $2,
+                updated_at = now()
+            WHERE plugin_key = $1
+            "#,
+        )
+        .bind(plugin_key)
+        .bind(archive)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_installation_package_archive(
+        &self,
+        plugin_key: &str,
+    ) -> Result<Option<Vec<u8>>, DbError> {
+        let row =
+            sqlx::query("SELECT package_archive FROM plugin_installations WHERE plugin_key = $1")
+                .bind(plugin_key)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.and_then(|r| {
+            r.try_get::<Option<Vec<u8>>, _>("package_archive")
+                .ok()
+                .flatten()
+        }))
+    }
+
+    pub async fn restore_previous_installation_package_archive(
+        &self,
+        plugin_key: &str,
+    ) -> Result<Option<Vec<u8>>, DbError> {
+        let row = sqlx::query(
+            "SELECT previous_package_archive FROM plugin_installations WHERE plugin_key = $1",
+        )
+        .bind(plugin_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        let prev = row.and_then(|r| {
+            r.try_get::<Option<Vec<u8>>, _>("previous_package_archive")
+                .ok()
+                .flatten()
+        });
+        sqlx::query(
+            r#"
+            UPDATE plugin_installations
+            SET package_archive = previous_package_archive,
+                previous_package_archive = NULL,
+                updated_at = now()
+            WHERE plugin_key = $1
+            "#,
+        )
+        .bind(plugin_key)
+        .execute(&self.pool)
+        .await?;
+        Ok(prev)
+    }
+
     /// Uninstall a plugin and clean up its connections, process secrets, and synced skills atomically.
     pub async fn uninstall_plugin(&self, plugin_key: &str) -> Result<bool, DbError> {
         let mut tx = self.pool.begin().await?;
@@ -373,6 +440,38 @@ impl Spec010PluginRepo {
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn set_draft_package_archive(
+        &self,
+        id: Uuid,
+        archive: Option<&[u8]>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE plugin_drafts
+            SET package_archive = $2,
+                updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .bind(archive)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_draft_package_archive(&self, id: Uuid) -> Result<Option<Vec<u8>>, DbError> {
+        let row = sqlx::query("SELECT package_archive FROM plugin_drafts WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.and_then(|r| {
+            r.try_get::<Option<Vec<u8>>, _>("package_archive")
+                .ok()
+                .flatten()
+        }))
     }
 
     // -------------------------------------------------------------------------

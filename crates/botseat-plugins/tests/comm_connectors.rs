@@ -155,6 +155,8 @@ async fn feishu_dingtalk_and_email_connectors_e2e() {
         url: "https://releases.botseat.dev/dws.tar.gz".into(),
         sha256: sha256_hex_bytes(dws_bytes),
         max_bytes: 1024,
+        optional: false,
+        sources: std::collections::BTreeMap::new(),
     };
     assert!(DingTalkClient::verify_dws_binary(&good_pin, dws_bytes).is_ok());
     assert_eq!(
