@@ -17,9 +17,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::messages::body::{
-    iso_ms, message_body, message_date, message_ms_sql, wire_attachment,
-};
+use crate::messages::body::{iso_ms, message_body, message_date, message_ms_sql, wire_attachment};
 use crate::messages::{
     DEFAULT_NATIVE_CMD_TIMEOUT, NativeCmdError, NativeCommandRunner, SystemCommandRunner, sql_text,
     sqlite_query_readonly,
@@ -338,7 +336,10 @@ impl MacMessages {
         };
         let key = message_ms_sql("m.date");
         let below = match &before {
-            Some(c) => format!(" AND ({key}<{} OR ({key}={} AND m.ROWID<{}))", c.ms, c.ms, c.id),
+            Some(c) => format!(
+                " AND ({key}<{} OR ({key}={} AND m.ROWID<{}))",
+                c.ms, c.ms, c.id
+            ),
             None => String::new(),
         };
         let sql = format!(
@@ -354,9 +355,8 @@ impl MacMessages {
         let total = if let Some(first) = rows.first() {
             val_i64(first.get("total")).unwrap_or(0)
         } else {
-            let cnt_sql = format!(
-                "SELECT COUNT(*) total {IN_CHAT_SQL} WHERE {scope} AND NOT {TAPBACK_SQL}"
-            );
+            let cnt_sql =
+                format!("SELECT COUNT(*) total {IN_CHAT_SQL} WHERE {scope} AND NOT {TAPBACK_SQL}");
             self.query(&cnt_sql, cancel)
                 .await?
                 .first()
@@ -378,10 +378,7 @@ impl MacMessages {
     ) -> Result<Value, CoreError> {
         let limit = clamped_limit(args.get("limit"), 25, 100)?;
         let before = parse_cursor(args.get("before"))?;
-        let query_str = require_str(
-            args.get("query").unwrap_or(&Value::Null),
-            "query",
-        )?;
+        let query_str = require_str(args.get("query").unwrap_or(&Value::Null), "query")?;
         let needle = query_str.to_lowercase();
         let schema = self.schema(cancel).await?;
         let item_type_guard = if schema.message_cols.contains("item_type") {
@@ -616,7 +613,10 @@ impl MacMessages {
                 .await
                 .map_err(NativeCmdError::into_core_error)?;
             let jpg_bytes = tokio::fs::read(&target).await.map_err(|e| {
-                CoreError::unavailable("attachment_read_failed", format!("Read converted JPEG: {e}"))
+                CoreError::unavailable(
+                    "attachment_read_failed",
+                    format!("Read converted JPEG: {e}"),
+                )
             })?;
             let out_name = replace_heic_extension(&base_name);
             return Ok(json!({
@@ -656,7 +656,10 @@ impl MacMessages {
         if let Some(ref chat_id) = send.chat_id {
             let rows = self
                 .query(
-                    &format!("SELECT guid FROM chat WHERE guid={} LIMIT 1", sql_text(chat_id)),
+                    &format!(
+                        "SELECT guid FROM chat WHERE guid={} LIMIT 1",
+                        sql_text(chat_id)
+                    ),
                     cancel,
                 )
                 .await
@@ -694,10 +697,12 @@ impl MacMessages {
                 )
                 .await;
             }
-            let dir = self.outbox.join(format!("send-{}", Uuid::now_v7().simple()));
-            tokio::fs::create_dir_all(&dir)
-                .await
-                .map_err(|e| NativeCmdError::new("outbox_failed", format!("Create send dir: {e}")))?;
+            let dir = self
+                .outbox
+                .join(format!("send-{}", Uuid::now_v7().simple()));
+            tokio::fs::create_dir_all(&dir).await.map_err(|e| {
+                NativeCmdError::new("outbox_failed", format!("Create send dir: {e}"))
+            })?;
             staged_dir = Some(dir.clone());
 
             for (idx, file) in attachments.iter().enumerate() {
@@ -715,11 +720,9 @@ impl MacMessages {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = tokio::fs::set_permissions(
-                        &path,
-                        std::fs::Permissions::from_mode(0o600),
-                    )
-                    .await;
+                    let _ =
+                        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                            .await;
                 }
                 staged_paths.push(path.to_string_lossy().into_owned());
                 staged_meta.push(json!({
@@ -937,8 +940,8 @@ impl MacMessages {
 
         let mut items = Vec::with_capacity(ordered.len());
         for row in &ordered {
-            let date =
-                message_date(row.get("date")).unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned());
+            let date = message_date(row.get("date"))
+                .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned());
             let item_type = val_i64(row.get("itemType")).unwrap_or(0);
             let handle = row
                 .get("handle")
@@ -1141,7 +1144,11 @@ fn require_str<'a>(val: &'a Value, key: &str) -> Result<&'a str, CoreError> {
     Ok(s)
 }
 
-fn clamped_limit(val: Option<&Value>, default_val: usize, max_val: usize) -> Result<usize, CoreError> {
+fn clamped_limit(
+    val: Option<&Value>,
+    default_val: usize,
+    max_val: usize,
+) -> Result<usize, CoreError> {
     match val {
         None | Some(Value::Null) => Ok(default_val),
         Some(Value::Number(n)) => {
@@ -1165,10 +1172,16 @@ fn parse_cursor(val: Option<&Value>) -> Result<Option<PagingCursor>, CoreError> 
         return Ok(None);
     };
     let Some(obj) = v.as_object() else {
-        return Err(CoreError::validation("invalid_cursor", "Invalid paging cursor"));
+        return Err(CoreError::validation(
+            "invalid_cursor",
+            "Invalid paging cursor",
+        ));
     };
     let Some(id) = obj.get("id").and_then(Value::as_i64) else {
-        return Err(CoreError::validation("invalid_cursor", "Invalid paging cursor"));
+        return Err(CoreError::validation(
+            "invalid_cursor",
+            "Invalid paging cursor",
+        ));
     };
     let ms = iso_ms(obj.get("date"), "before.date")?;
     Ok(Some(PagingCursor { ms, id }))
@@ -1181,7 +1194,8 @@ fn take_with_budget(items: Vec<Value>, limit: usize) -> (Vec<Value>, Option<&'st
         if taken.len() >= limit {
             return (taken, Some("limit"));
         }
-        let sz = serde_json::to_string(&item).map_or(0, |s| s.len()) + usize::from(!taken.is_empty());
+        let sz =
+            serde_json::to_string(&item).map_or(0, |s| s.len()) + usize::from(!taken.is_empty());
         if !taken.is_empty() && chars + sz > RESULT_CHAR_BUDGET {
             return (taken, Some("bytes"));
         }

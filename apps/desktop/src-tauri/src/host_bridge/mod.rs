@@ -857,16 +857,16 @@ impl DesktopHostBridgeManager {
             }
         };
 
-        let msg_snap = self
-            .messages_cap_slot
-            .read()
-            .await
-            .clone()
-            .unwrap_or(HostMessagesCapability {
-                supported: self.messages_handler.is_platform_supported(),
-                enabled: self.messages_handler.is_enabled(),
-                permissions: Default::default(),
-            });
+        let msg_snap =
+            self.messages_cap_slot
+                .read()
+                .await
+                .clone()
+                .unwrap_or(HostMessagesCapability {
+                    supported: self.messages_handler.is_platform_supported(),
+                    enabled: self.messages_handler.is_enabled(),
+                    permissions: Default::default(),
+                });
 
         DesktopHostBridgeStatusView {
             machine_id: self.identity.machine_id.to_string(),

@@ -1094,7 +1094,7 @@ impl HostMachineGrantsRepo {
     ) -> Result<Option<MachineMessagesSettingsView>, DbError> {
         let row = sqlx::query(
             r#"
-            SELECT capabilities, messages_send_without_asking
+            SELECT capabilities, messages_send_without_asking, messages_allowed_recipients
             FROM host_machines
             WHERE machine_id = $1
             "#,
@@ -1106,29 +1106,12 @@ impl HostMachineGrantsRepo {
             return Ok(None);
         };
         let caps_json: Value = row.try_get("capabilities")?;
-        let caps: HostMachineCapabilities =
-            serde_json::from_value(caps_json).unwrap_or_default();
+        let caps: HostMachineCapabilities = serde_json::from_value(caps_json).unwrap_or_default();
         let msg_cap = caps.messages().unwrap_or_default();
         let send_without_asking: bool = row.try_get("messages_send_without_asking")?;
-
-        let rec_rows = sqlx::query(
-            r#"
-            SELECT recipient, recipient_name
-            FROM messages_allowed_recipients
-            WHERE machine_id = $1
-            ORDER BY created_at ASC, recipient ASC
-            "#,
-        )
-        .bind(machine_id)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut allowed_recipients = Vec::with_capacity(rec_rows.len());
-        for rr in rec_rows {
-            allowed_recipients.push(MessagesAllowedRecipientView {
-                recipient: rr.try_get("recipient")?,
-                recipient_name: rr.try_get("recipient_name")?,
-            });
-        }
+        let raw_list: Value = row.try_get("messages_allowed_recipients")?;
+        let allowed_recipients: Vec<MessagesAllowedRecipientView> =
+            serde_json::from_value(raw_list).unwrap_or_default();
 
         Ok(Some(MachineMessagesSettingsView {
             machine_id,
@@ -1147,36 +1130,49 @@ impl HostMachineGrantsRepo {
         remove_recipient: Option<&str>,
     ) -> Result<Option<MachineMessagesSettingsView>, DbError> {
         let mut tx = self.pool.begin().await?;
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM host_machines WHERE machine_id = $1)")
-                .bind(machine_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !exists {
+        let row = sqlx::query(
+            r#"
+            SELECT messages_send_without_asking, messages_allowed_recipients
+            FROM host_machines
+            WHERE machine_id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(machine_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
             tx.commit().await?;
             return Ok(None);
-        }
+        };
 
-        if let Some(flag) = send_without_asking {
-            sqlx::query(
-                "UPDATE host_machines SET messages_send_without_asking = $2, updated_at = now() WHERE machine_id = $1",
-            )
-            .bind(machine_id)
-            .bind(flag)
-            .execute(&mut *tx)
-            .await?;
+        let mut flag: bool = row.try_get("messages_send_without_asking")?;
+        if let Some(next_flag) = send_without_asking {
+            flag = next_flag;
         }
+        let raw_list: Value = row.try_get("messages_allowed_recipients")?;
+        let mut list: Vec<MessagesAllowedRecipientView> =
+            serde_json::from_value(raw_list).unwrap_or_default();
         if let Some(raw_rec) = remove_recipient {
             let norm = normalize_messages_recipient_key(raw_rec);
-            sqlx::query(
-                "DELETE FROM messages_allowed_recipients WHERE machine_id = $1 AND (recipient = $2 OR recipient = $3)",
-            )
-            .bind(machine_id)
-            .bind(raw_rec)
-            .bind(&norm)
-            .execute(&mut *tx)
-            .await?;
+            list.retain(|entry| entry.recipient != raw_rec && entry.recipient != norm);
         }
+        let next_json = serde_json::to_value(&list).unwrap_or_else(|_| serde_json::json!([]));
+
+        sqlx::query(
+            r#"
+            UPDATE host_machines
+            SET messages_send_without_asking = $2,
+                messages_allowed_recipients = $3,
+                updated_at = now()
+            WHERE machine_id = $1
+            "#,
+        )
+        .bind(machine_id)
+        .bind(flag)
+        .bind(&next_json)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         self.get_messages_settings(machine_id).await
     }
@@ -1189,7 +1185,7 @@ impl HostMachineGrantsRepo {
     ) -> Result<bool, DbError> {
         let row = sqlx::query(
             r#"
-            SELECT capabilities, messages_send_without_asking
+            SELECT capabilities, messages_send_without_asking, messages_allowed_recipients
             FROM host_machines
             WHERE machine_id = $1 AND enabled = true
             "#,
@@ -1201,8 +1197,7 @@ impl HostMachineGrantsRepo {
             return Ok(false);
         };
         let caps_json: Value = row.try_get("capabilities")?;
-        let caps: HostMachineCapabilities =
-            serde_json::from_value(caps_json).unwrap_or_default();
+        let caps: HostMachineCapabilities = serde_json::from_value(caps_json).unwrap_or_default();
         let msg_cap = caps.messages().unwrap_or_default();
         if !msg_cap.supported || !msg_cap.enabled {
             return Ok(false);
@@ -1215,14 +1210,10 @@ impl HostMachineGrantsRepo {
             return Ok(false);
         };
         let key = normalize_messages_recipient_key(rec);
-        let allowed: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM messages_allowed_recipients WHERE machine_id = $1 AND recipient = $2)",
-        )
-        .bind(machine_id)
-        .bind(&key)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(allowed)
+        let raw_list: Value = row.try_get("messages_allowed_recipients")?;
+        let list: Vec<MessagesAllowedRecipientView> =
+            serde_json::from_value(raw_list).unwrap_or_default();
+        Ok(list.iter().any(|entry| entry.recipient == key))
     }
 
     /// Upsert an allowed recipient handle for `machine_id`.
@@ -1233,37 +1224,57 @@ impl HostMachineGrantsRepo {
         recipient_name: Option<&str>,
     ) -> Result<(), DbError> {
         let key = normalize_messages_recipient_key(recipient);
-        sqlx::query(
-            r#"
-            INSERT INTO messages_allowed_recipients (machine_id, recipient, recipient_name)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (machine_id, recipient) DO UPDATE
-            SET recipient_name = COALESCE(EXCLUDED.recipient_name, messages_allowed_recipients.recipient_name)
-            "#,
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT messages_allowed_recipients FROM host_machines WHERE machine_id = $1 FOR UPDATE",
         )
         .bind(machine_id)
-        .bind(&key)
-        .bind(recipient_name)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(());
+        };
+        let raw_list: Value = row.try_get("messages_allowed_recipients")?;
+        let mut list: Vec<MessagesAllowedRecipientView> =
+            serde_json::from_value(raw_list).unwrap_or_default();
+        if let Some(existing) = list.iter_mut().find(|e| e.recipient == key) {
+            if let Some(name) = recipient_name {
+                existing.recipient_name = Some(name.to_owned());
+            }
+        } else {
+            list.push(MessagesAllowedRecipientView {
+                recipient: key,
+                recipient_name: recipient_name.map(str::to_owned),
+            });
+        }
+        let next_json = serde_json::to_value(&list).unwrap_or_else(|_| serde_json::json!([]));
+        sqlx::query(
+            "UPDATE host_machines SET messages_allowed_recipients = $2, updated_at = now() WHERE machine_id = $1",
+        )
+        .bind(machine_id)
+        .bind(&next_json)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
     /// Clear all auto-send rules (`messages_send_without_asking = false` and all allowed recipients)
     /// when a host flips its Messages toggle (`requirements.md` 需求 4.7).
     pub async fn clear_messages_send_rules(&self, machine_id: Uuid) -> Result<(), DbError> {
-        let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "UPDATE host_machines SET messages_send_without_asking = false, updated_at = now() WHERE machine_id = $1",
+            r#"
+            UPDATE host_machines
+            SET messages_send_without_asking = false,
+                messages_allowed_recipients = '[]'::jsonb,
+                updated_at = now()
+            WHERE machine_id = $1
+            "#,
         )
         .bind(machine_id)
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await?;
-        sqlx::query("DELETE FROM messages_allowed_recipients WHERE machine_id = $1")
-            .bind(machine_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
         Ok(())
     }
 }

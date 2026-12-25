@@ -260,9 +260,9 @@ pub fn is_valid_sendable_email(value: &str) -> bool {
     if local.is_empty() || domain.is_empty() || domain.contains('@') {
         return false;
     }
-    let local_ok = local.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
-    });
+    let local_ok = local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'));
     let domain_ok = domain
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
@@ -272,9 +272,9 @@ pub fn is_valid_sendable_email(value: &str) -> bool {
 /// Validate a macOS Messages chat GUID (`^(?:any|iMessage|SMS|RCS);([+-]);[A-Za-z0-9._@;+-]+$`).
 pub fn is_valid_chat_guid(value: &str) -> bool {
     if value.is_empty()
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b';' | b'+' | b'-'))
+        || !value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b';' | b'+' | b'-')
+        })
     {
         return false;
     }
@@ -524,7 +524,7 @@ pub fn validate_messages_send_files(
 }
 
 fn is_valid_standard_base64(s: &str) -> bool {
-    if !s.len().is_multiple_of(4) {
+    if s.len().rem_euclid(4) != 0 {
         return false;
     }
     if s.is_empty() {

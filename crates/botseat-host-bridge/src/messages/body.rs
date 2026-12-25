@@ -216,11 +216,7 @@ impl<'a> TypedStreamReader<'a> {
     fn read_integer(&mut self, signed: bool, supplied: Option<i8>) -> Result<i64, &'static str> {
         let h = self.head(supplied)?;
         if !(FIRST_TAG..=LAST_TAG).contains(&h) {
-            return Ok(if signed {
-                h as i64
-            } else {
-                (h as u8) as i64
-            });
+            return Ok(if signed { h as i64 } else { (h as u8) as i64 });
         }
         match h {
             TAG_INTEGER_2 => {
@@ -346,7 +342,11 @@ impl<'a> TypedStreamReader<'a> {
     }
 
     fn read_value_inner(&mut self, encoding: &str) -> Result<TsValue, &'static str> {
-        let first = encoding.as_bytes().first().copied().ok_or("Empty encoding")?;
+        let first = encoding
+            .as_bytes()
+            .first()
+            .copied()
+            .ok_or("Empty encoding")?;
         match first {
             b'C' | b'B' => Ok(TsValue::Int(self.exact(1)?[0] as i64)),
             b'c' => Ok(TsValue::Int((self.exact(1)?[0] as i8) as i64)),
@@ -645,11 +645,7 @@ impl<'a> TypedStreamReader<'a> {
 }
 
 fn slice_utf16(s: &str, start_u16: usize, len_u16: usize) -> String {
-    let units: Vec<u16> = s
-        .encode_utf16()
-        .skip(start_u16)
-        .take(len_u16)
-        .collect();
+    let units: Vec<u16> = s.encode_utf16().skip(start_u16).take(len_u16).collect();
     String::from_utf16_lossy(&units)
 }
 
@@ -949,7 +945,7 @@ pub fn message_body(text: Option<&str>, body_hex: Option<&str>) -> MessageBody {
     if let Some(hex_str) = body_hex
         && !hex_str.is_empty()
         && hex_str.len() <= MAX_ATTRIBUTED_BODY_HEX_LEN
-        && hex_str.len().is_multiple_of(2)
+        && hex_str.len().rem_euclid(2) == 0
         && let Ok(bytes) = hex::decode(hex_str)
     {
         if bytes.starts_with(b"bplist00") {

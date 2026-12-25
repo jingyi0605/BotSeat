@@ -105,14 +105,20 @@ impl NativeCommandRunner for SystemCommandRunner {
         }
 
         let mut child = cmd.spawn().map_err(|e| {
-            NativeCmdError::new("native_command_failed", format!("Failed to spawn {program}: {e}"))
+            NativeCmdError::new(
+                "native_command_failed",
+                format!("Failed to spawn {program}: {e}"),
+            )
         })?;
 
         if let Some(input) = stdin_bytes
             && let Some(mut stdin) = child.stdin.take()
         {
             stdin.write_all(input).await.map_err(|e| {
-                NativeCmdError::new("native_command_failed", format!("Failed writing stdin: {e}"))
+                NativeCmdError::new(
+                    "native_command_failed",
+                    format!("Failed writing stdin: {e}"),
+                )
             })?;
             drop(stdin);
         }
@@ -198,11 +204,7 @@ pub async fn sqlite_query_readonly(
             .replace('#', "%23")
     );
     let script = format!(".timeout 5000\nPRAGMA query_only = ON;\n{sql};\n");
-    let args = vec![
-        "-readonly".to_owned(),
-        "-json".to_owned(),
-        uri,
-    ];
+    let args = vec!["-readonly".to_owned(), "-json".to_owned(), uri];
     let stdout = runner
         .run(
             sqlite_bin,

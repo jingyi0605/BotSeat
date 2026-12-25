@@ -301,14 +301,8 @@ impl MacContacts {
             )
         })?;
 
-        let region = raw
-            .get("region")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let total = raw
-            .get("total")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
+        let region = raw.get("region").and_then(Value::as_str).map(str::to_owned);
+        let total = raw.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
         let raw_contacts = raw
             .get("contacts")
             .and_then(Value::as_array)
@@ -398,7 +392,10 @@ impl MacContacts {
         if requested.is_empty() {
             return BTreeMap::new();
         }
-        let Ok(res) = self.query_raw(json!({ "handles": requested }), cancel).await else {
+        let Ok(res) = self
+            .query_raw(json!({ "handles": requested }), cancel)
+            .await
+        else {
             return BTreeMap::new();
         };
 
@@ -489,7 +486,10 @@ mod tests {
             .to_string(),
         });
         let contacts = MacContacts::new(runner);
-        let res = contacts.find("User", &CancellationToken::new()).await.unwrap();
+        let res = contacts
+            .find("User", &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(res.contacts.len(), 200);
         assert_eq!(res.total, 205);
         assert_eq!(res.truncated.as_deref(), Some("count"));

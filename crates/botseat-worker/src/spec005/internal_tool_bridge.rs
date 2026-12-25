@@ -305,17 +305,6 @@ pub fn build_internal_tool_plan_with_frozen(
     push_builtin("CheckIMessagePermissions");
     push_builtin("FindContacts");
     push_builtin("SendIMessage");
-    for untrusted_name in [
-        "FindIMessageChats",
-        "ChatItems",
-        "SearchIMessages",
-        "IMessageActivity",
-        "FetchIMessageAttachment",
-    ] {
-        if !builtin_tools.iter().any(|t| t.name == untrusted_name) {
-            builtin_tools.push(contract_tool(untrusted_name, "builtin", false, true));
-        }
-    }
 
     // Saved credential providers (`Spec 010.4` — Tier 3 builtin, zero-plaintext)
     push_builtin("GetCredentialProviderStatus");
@@ -333,6 +322,18 @@ pub fn build_internal_tool_plan_with_frozen(
     push_builtin("AuthenticateMcpServer");
     push_builtin("AddMcpServer");
     push_builtin("RestartMcpServers");
+
+    for untrusted_name in [
+        "FindIMessageChats",
+        "ChatItems",
+        "SearchIMessages",
+        "IMessageActivity",
+        "FetchIMessageAttachment",
+    ] {
+        if !builtin_tools.iter().any(|t| t.name == untrusted_name) {
+            builtin_tools.push(contract_tool(untrusted_name, "builtin", false, true));
+        }
+    }
 
     builtin_tools.sort_by(|a, b| a.name.cmp(&b.name));
 

@@ -191,7 +191,8 @@ fn action_receipts_enforce_three_state_idempotency_and_crash_recovery() {
 }
 
 #[tokio::test]
-async fn capabilities_extensibility_rejects_unregistered_tools_and_supports_messages_registration() {
+async fn capabilities_extensibility_rejects_unregistered_tools_and_supports_messages_registration()
+{
     let dispatcher = Arc::new(HostBridgeDispatcher::new());
     for unregistered in ["SendIMessage", "ReadIMessages", "FindContacts"] {
         let err = dispatcher

@@ -95,7 +95,10 @@ impl MessagesAccess {
         let Some(first) = rows.first() else {
             return Some(MessagesGrantState::NotAsked);
         };
-        let auth_val = first.get("auth_value").and_then(|v| v.as_i64()).unwrap_or(0);
+        let auth_val = first
+            .get("auth_value")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         if auth_val == 2 {
             Some(MessagesGrantState::Granted)
         } else {
@@ -237,7 +240,8 @@ impl MessagesAccess {
                 }
                 "automation" => {
                     if current.automation == MessagesGrantState::Denied {
-                        self.open_system_settings("Privacy_Automation", cancel).await;
+                        self.open_system_settings("Privacy_Automation", cancel)
+                            .await;
                     } else {
                         let res = self
                             .runner

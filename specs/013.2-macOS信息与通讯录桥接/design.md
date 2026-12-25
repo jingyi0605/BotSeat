@@ -105,16 +105,10 @@ flowchart LR
 
 #### 3.2.2 PG17 表结构增量（`0009_imessage_bridge.sql`）
 
-- `host_machines` 新增列：`messages_send_without_asking BOOLEAN NOT NULL DEFAULT false`
-- 新增表 `messages_allowed_recipients`：
-
-| 字段 | 类型 | 必填 | 说明 | 约束 |
-| --- | --- | --- | --- | --- |
-| `machine_id` | `UUID` | 是 | 关联 `host_machines(machine_id)` | `ON DELETE CASCADE`，联合主键 |
-| `recipient` | `TEXT` | 是 | 归一化收件人句柄（邮箱小写 / E.164） | 联合主键 |
-| `recipient_name` | `TEXT` | 否 | 展示名称（最长 80 字符） | 可空 |
-| `created_at` | `TIMESTAMPTZ` | 是 | 创建时间 | 默认 `now()` |
-
+- 保持既有 84 张物理表不变量（零新增表、不破坏 Portable Archive 拓扑顺序）：
+- `host_machines` 新增列：
+  - `messages_send_without_asking BOOLEAN NOT NULL DEFAULT false`
+  - `messages_allowed_recipients JSONB NOT NULL DEFAULT '[]'::jsonb`（元素为 `{ "recipient": string, "recipientName"?: string }`，按 `machine_id` 随宿主行原子级联删除，写操作在 `FOR UPDATE` 行锁事务中完成）
 - `approval_requests.kind` CHECK 约束扩展增加 `'imessage_send'`。
 
 ### 3.3 接口契约

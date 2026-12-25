@@ -261,7 +261,9 @@ impl HostCapabilityHandler for MacMessagesCapabilityHandler {
                 Ok(res)
             }
             "FetchIMessageAttachment" => {
-                self.messages.fetch_attachment(&req.arguments, &cancel).await
+                self.messages
+                    .fetch_attachment(&req.arguments, &cancel)
+                    .await
             }
             "SendIMessage" | MESSAGES_SEND_FILES_TOOL => {
                 if req.tool == MESSAGES_SEND_FILES_TOOL {
@@ -287,26 +289,26 @@ impl HostCapabilityHandler for MacMessagesCapabilityHandler {
                 let send_res = self.messages.send_message(&req.arguments, &cancel).await;
                 match send_res {
                     Ok(val) => {
-                        self.access.note_automation(MessagesGrantState::Granted).await;
-                        if use_local_receipt
-                            && let Some(ref receipts) = self.receipts
-                        {
+                        self.access
+                            .note_automation(MessagesGrantState::Granted)
+                            .await;
+                        if use_local_receipt && let Some(ref receipts) = self.receipts {
                             let _ = receipts.mark_completed(&req.bot_id, &req.call_id, val.clone());
                         }
                         Ok(val)
                     }
                     Err(err) => {
                         if err.code == "automation_denied" {
-                            self.access.note_automation(MessagesGrantState::Denied).await;
+                            self.access
+                                .note_automation(MessagesGrantState::Denied)
+                                .await;
                             // Automation was refused before anything was sent; remove/abort receipt so retry works after grant.
                             return Err(CoreError::forbidden(
                                 "automation_denied",
                                 "This Mac has not granted BotSeat Automation for Messages.",
                             ));
                         }
-                        if use_local_receipt
-                            && let Some(ref receipts) = self.receipts
-                        {
+                        if use_local_receipt && let Some(ref receipts) = self.receipts {
                             let _ = receipts.mark_uncertain(&req.bot_id, &req.call_id);
                         }
                         Err(err.into_core_error())
@@ -397,7 +399,8 @@ mod tests {
     #[tokio::test]
     async fn send_imessage_uses_receipts_idempotency_and_handles_automation_denied() {
         let tmp = tempfile::tempdir().unwrap();
-        let receipts = Arc::new(NativeActionReceipts::open(tmp.path().join("receipts.json")).unwrap());
+        let receipts =
+            Arc::new(NativeActionReceipts::open(tmp.path().join("receipts.json")).unwrap());
         let runner = Arc::new(FakeSendRunner {
             response: "submitted".to_owned(),
             calls: AtomicUsize::new(0),

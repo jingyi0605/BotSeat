@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::ServiceExt;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use base64::Engine as _;
@@ -115,9 +116,6 @@ impl NativeCommandRunner for TestMacRunner {
         }
         if program == "/usr/bin/osascript" {
             let joined = args.join(" ");
-            if joined.contains("CNContactStore.authorizationStatusForEntityType") {
-                return Ok("3\n".to_owned());
-            }
             if joined.contains("predicateForContactsMatching") {
                 return Ok(json!({
                     "kind": "find-contacts",
@@ -131,6 +129,9 @@ impl NativeCommandRunner for TestMacRunner {
                     "total": 1
                 })
                 .to_string());
+            }
+            if joined.contains("CNContactStore.authorizationStatusForEntityType") {
+                return Ok("3\n".to_owned());
             }
             if joined.contains("tell application \"Messages\"") {
                 self.send_calls.fetch_add(1, Ordering::SeqCst);
@@ -199,8 +200,12 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
 
     // Create bot (and its owner DM) + a group channel
     let bot_res = response_json(
-        app.send(json_req("POST", "/api/v0/bots", json!({ "name": "MsgBot" })))
-            .await,
+        app.send(json_req(
+            "POST",
+            "/api/v0/bots",
+            json!({ "name": "MsgBot" }),
+        ))
+        .await,
     )
     .await;
     let bot_id = bot_res["bot"]["id"].as_str().unwrap().to_owned();
@@ -210,8 +215,8 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
     let group_res = response_json(
         app.send(json_req(
             "POST",
-            "/api/v0/groups",
-            json!({ "name": "Ops Room", "botIds": [bot_id] }),
+            "/api/v0/channels",
+            json!({ "name": "Ops Room", "memberBotIds": [bot_id] }),
         ))
         .await,
     )
@@ -285,8 +290,13 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
         .unwrap();
 
     let worker = Arc::new(
-        HostBridgeWorker::new(client.clone(), machine_id, "Studio Mac", Arc::new(dispatcher))
-            .with_messages_capability(msg_cap_enabled.clone()),
+        HostBridgeWorker::new(
+            client.clone(),
+            machine_id,
+            "Studio Mac",
+            Arc::new(dispatcher),
+        )
+        .with_messages_capability(msg_cap_enabled.clone()),
     );
     let cancel = CancellationToken::new();
     let w_clone = Arc::clone(&worker);
@@ -328,7 +338,10 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
     )
     .await;
     assert_eq!(contacts["result"]["contacts"][0]["name"], "Maya Chen");
-    assert_eq!(contacts["result"]["contacts"][0]["phones"][0], "+14155550134");
+    assert_eq!(
+        contacts["result"]["contacts"][0]["phones"][0],
+        "+14155550134"
+    );
 
     let chats = response_json(
         app.send(internal_tool_req(
@@ -357,7 +370,10 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
         .await,
     )
     .await;
-    assert_eq!(items["result"]["items"][0]["body"]["text"], "Let us review the Q4 spec");
+    assert_eq!(
+        items["result"]["items"][0]["body"]["text"],
+        "Let us review the Q4 spec"
+    );
 
     let searched = response_json(
         app.send(internal_tool_req(
@@ -550,7 +566,10 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
         .await,
     )
     .await;
-    assert_eq!(settings["allowedRecipients"][0]["recipient"], "+14155550134");
+    assert_eq!(
+        settings["allowedRecipients"][0]["recipient"],
+        "+14155550134"
+    );
 
     let patched = response_json(
         app.send(json_req(
@@ -600,20 +619,24 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
         .await
         .unwrap()
         .unwrap();
-    let grant = grants_repo
-        .insert_grant(
-            machine_row.id,
-            &machine_row.owner_user_id,
-            "bot",
-            &bot_id,
-            &["*".to_owned()],
-            false,
-            false,
-            false,
-            None,
-        )
-        .await
-        .unwrap();
+    let grant_id = Uuid::now_v7();
+    let now = chrono::Utc::now();
+    let grant = botseat_core::models::HostMachineGrant {
+        id: grant_id,
+        machine_id: machine_row.id,
+        owner_user_id: machine_row.owner_user_id.clone(),
+        scope_type: "bot".to_owned(),
+        scope_id: bot_id.clone(),
+        allowed_capabilities: vec!["*".to_owned()],
+        allow_browser_egress: false,
+        allow_host_shell: false,
+        allow_file_transfer: false,
+        expires_at: None,
+        revoked_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    grants_repo.insert_grant(&grant).await.unwrap();
     // Active grant allows call
     let ok_with_grant = app
         .send(internal_tool_req(
@@ -629,7 +652,7 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
 
     // Revoke grant -> immediate 403 env_host_machine_unauthorized!
     grants_repo
-        .revoke_grant(grant.id, &machine_row.owner_user_id)
+        .revoke_grant(grant_id, &machine_row.owner_user_id)
         .await
         .unwrap();
     let after_revoke = app
@@ -644,7 +667,10 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
         .await;
     assert_eq!(after_revoke.status(), StatusCode::FORBIDDEN);
     let revoke_body = response_json(after_revoke).await;
-    assert_eq!(revoke_body["error"]["code"], "env_host_machine_unauthorized");
+    assert_eq!(
+        revoke_body["error"]["code"],
+        "env_host_machine_unauthorized"
+    );
 
     // 6. Non-macOS host explicitly reports messages_platform_unsupported
     let linux_mid = Uuid::now_v7();

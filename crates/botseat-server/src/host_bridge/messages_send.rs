@@ -414,9 +414,7 @@ async fn resolve_owner_dm_channel(
         source_kind,
         Some(ChannelKind::Group | ChannelKind::ExternalDm) | None
     );
-    if !routed_to_dm
-        && let Some(cid) = source_channel_id
-    {
+    if !routed_to_dm && let Some(cid) = source_channel_id {
         return Ok((cid, false));
     }
 
@@ -833,9 +831,17 @@ pub async fn mutate_imessage_send_core(
     }
 
     let stored: StoredIMessageSend = serde_json::from_value(
-        metadata.get("imessage").cloned().unwrap_or_else(|| json!({})),
+        metadata
+            .get("imessage")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
     )
-    .map_err(|e| ApiError::conflict("imessage_send_unavailable", format!("Invalid card data: {e}")))?;
+    .map_err(|e| {
+        ApiError::conflict(
+            "imessage_send_unavailable",
+            format!("Invalid card data: {e}"),
+        )
+    })?;
 
     if action == "allow" {
         if !stored.allowable || stored.to.is_none() {
@@ -926,7 +932,10 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
         .ok_or_else(|| ApiError::conflict("imessage_send_unavailable", "Missing sender bot"))?;
     let metadata: Value = row.try_get("metadata")?;
     let stored: StoredIMessageSend = serde_json::from_value(
-        metadata.get("imessage").cloned().unwrap_or_else(|| json!({})),
+        metadata
+            .get("imessage")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
     )
     .map_err(|e| ApiError::conflict("imessage_send_unavailable", e.to_string()))?;
 
@@ -947,7 +956,8 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
     };
 
     let online_set = state.host_bridge.relay.online_machine_ids().await;
-    if !machine.enabled || (machine.transport != "bridge" && !online_set.contains(&machine.machine_id))
+    if !machine.enabled
+        || (machine.transport != "bridge" && !online_set.contains(&machine.machine_id))
     {
         return reopen_imessage_send(
             state,
@@ -1134,9 +1144,13 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
                 .await;
             }
             let detail = if !stored.attachments.is_empty()
-                && (code == "capability_unsupported" || lower.contains("unknown desktop capability"))
+                && (code == "capability_unsupported"
+                    || lower.contains("unknown desktop capability"))
             {
-                format!("Update BotSeat on {} to send attachments.", stored.machine_label)
+                format!(
+                    "Update BotSeat on {} to send attachments.",
+                    stored.machine_label
+                )
             } else {
                 reason
             };
@@ -1241,11 +1255,12 @@ async fn settle_imessage_send(
         .execute(&mut *tx)
         .await?;
 
-    let row =
-        sqlx::query("SELECT channel_id, sender_bot_id, metadata FROM channel_messages WHERE id = $1")
-            .bind(message_id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let row = sqlx::query(
+        "SELECT channel_id, sender_bot_id, metadata FROM channel_messages WHERE id = $1",
+    )
+    .bind(message_id)
+    .fetch_one(&mut *tx)
+    .await?;
     let channel_id: Uuid = row.try_get("channel_id")?;
     let sender_bot_id: Option<Uuid> = row.try_get("sender_bot_id")?;
     let mut metadata: Value = row.try_get("metadata")?;
@@ -1261,7 +1276,10 @@ async fn settle_imessage_send(
     }
 
     let stored: StoredIMessageSend = serde_json::from_value(
-        metadata.get("imessage").cloned().unwrap_or_else(|| json!({})),
+        metadata
+            .get("imessage")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
     )
     .unwrap_or(StoredIMessageSend {
         text: String::new(),

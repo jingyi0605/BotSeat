@@ -5188,14 +5188,13 @@ pub async fn post_internal_tool_call(
                 .get("machineId")
                 .and_then(Value::as_str)
                 .and_then(|s| Uuid::parse_str(s.trim()).ok());
-            let machine =
-                crate::host_bridge::messages_send::select_and_authorize_messages_machine(
-                    &state,
-                    &bot,
-                    explicit_mid,
-                    &req.tool_name,
-                )
-                .await?;
+            let machine = crate::host_bridge::messages_send::select_and_authorize_messages_machine(
+                &state,
+                &bot,
+                explicit_mid,
+                &req.tool_name,
+            )
+            .await?;
             let call_id = format!("msg-{}", new_uuid_v7().simple());
             let result = crate::host_bridge::messages_send::forward_messages_capability(
                 &state,
