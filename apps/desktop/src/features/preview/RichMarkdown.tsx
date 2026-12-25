@@ -1,7 +1,7 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Check, Copy, ExternalLink, Globe, ZoomIn, ZoomOut } from "lucide-react";
-import { Button, MarkdownText } from "../../components/ui";
+import { Button, lazyWithRetry, MarkdownText } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { hostBridge, type HostBridge } from "../../lib/host-bridge";
@@ -9,16 +9,16 @@ import type { AppearanceMode, Locale } from "../../lib/theme";
 import type { PreviewDocumentTarget } from "../../lib/types";
 import type { RichSkeletonKind } from "../rich/RichBlockSkeleton";
 
-const LazyRichBlockSkeleton = lazy(() =>
+const LazyRichBlockSkeleton = lazyWithRetry(() =>
   import("../rich/RichBlockSkeleton").then((m) => ({ default: m.RichBlockSkeleton })),
 );
-const LazyChartBlock = lazy(() =>
+const LazyChartBlock = lazyWithRetry(() =>
   import("../rich/ChartBlock").then((m) => ({ default: m.ChartBlock })),
 );
-const LazyDataTableBlock = lazy(() =>
+const LazyDataTableBlock = lazyWithRetry(() =>
   import("../rich/DataTableBlock").then((m) => ({ default: m.DataTableBlock })),
 );
-const LazyHtmlPreviewBlock = lazy(() =>
+const LazyHtmlPreviewBlock = lazyWithRetry(() =>
   import("../rich/HtmlPreviewBlock").then((m) => ({ default: m.HtmlPreviewBlock })),
 );
 

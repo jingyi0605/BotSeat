@@ -1,6 +1,6 @@
 # Spec 012 验收实测结果记录（`acceptance-result.md`）
 
-- **复测归档日期**：`2026-12-25`（含独立复核第 1 轮整改全量复测）
+- **复测归档日期**：`2026-12-26`（含独立复核第 1 轮整改与第 2 轮最终收口全量复测）
 - **工作分支与基线**：`spec/012-remaining`（基于 `main`，已合并 `01418fb` `lifecycle.rs` 修复与 `5ff40a6` 矩阵同步）
 - **实测环境**：macOS `27.2.1`（Build `26B131`，Apple Silicon `arm64`）、Docker Engine `29.9.2` / Compose `5.6.1`（一次性临时 `postgres:17-alpine` 容器）、`botseat` CLI 与 `botseat-daemon`（经 `~/.cache/botseat-agents/build.sh` 共享产物）、Playwright Chromium（`chromium-1243`，桌面 `1366×860` 与移动 `375×812`）、Rust `1.93.0`、Node `26` / `pnpm@10.7.1`
 
@@ -26,7 +26,13 @@
    - `crates/botseat-server/src/auth/routes.rs`：`POST /api/auth/sign-out` 补齐 `validate_effective_origin`（含 `ConnectInfo` peer IP），并在 PG17 `auth_integration` 验证跨站 `Origin` 返 `403 invalid_origin` 且不吊销会话、同源返 `200` 级联吊销；
    - `RichMarkdown.tsx`：将 `SHIKI_LANG_LOADERS` 改为 `{ id, load }` 规范语言 ID 映射（修复 `terraform -> hcl`、`bash/sh/shell/zsh -> shellscript`），按 `entry.id` 判重避免重复加载，初始化失败重置 `shikiHighlighterPromise = null`，并新增覆盖全部 52 个语言键的 Vitest 测试；
    - 新增 `ChunkErrorBoundary.tsx`（含 `lazyWithRetry`），包裹 `main.tsx` 根节点以及 `AuthGate.tsx`、`SignInFlow.tsx`、`WorkspaceShell.tsx` 全部 10 处 `React.lazy` 边界，并新增动态 `import()` 失败恢复测试；
-   - 保持 `apps/desktop/dist` 体积 **`14,748 KiB`（`< 15 MB`）** 与首屏入口 JS gzip **`232.94 KiB`（`< 250 KB`）**、零重型库预加载；将可复现端到端脚本与实测日志提交为 [`docs/verify-hosted-web-e2e.mjs`](verify-hosted-web-e2e.mjs) 与 [`docs/verify-hosted-web-e2e-run.txt`](verify-hosted-web-e2e-run.txt)。
+   - 保持 `apps/desktop/dist` 体积 **`14,748 KiB`（`< 15 MB`）** 与首屏入口 JS gzip **`237,523 bytes`（`231.96 KiB < 250 KB`）**、零重型库预加载；将可复现端到端脚本与实测日志提交为 [`docs/verify-hosted-web-e2e.mjs`](verify-hosted-web-e2e.mjs) 与 [`docs/verify-hosted-web-e2e-run.txt`](verify-hosted-web-e2e-run.txt)。
+6. **独立复核第 2 轮收口（6 项 Minor 整改，2026-12-26）**：
+   - `link_favicons.rs`：缺少 `rel` 的前置 `<link>` 标签改为 `continue` 不再中断图标发现；缓存目录加固为 `0o700`、`.meta.json`/`.miss.json` 均以 `0o600` 原子写入，且 `.miss.json` 仅保存静态 `errorCode`（不落盘原始上游错误信息或域名/URL）；
+   - `local_deploy/mod.rs`：`cli_version_needs_reconcile` 改为完整 SemVer 解析并仅在 `installed < expected` 时提示升级（永不静默降级用户已手动 `botseat update` 的新版 CLI）；`parse_cli_version_output` 严格要求可选 `v` 后首字符为 ASCII 数字（正确解析 `"botseat version 0.1.0"` 并拒斥异常文本）；
+   - `downloader.rs`：新增 `normalize_release_tag` 统一规范单前导 `v` 标签（`"0.1.0"` 与 `"v0.1.0"` 指向一致的 `/v0.1.0/` 发布 URL 与 Sigstore 身份），`manifest_digest` 改用恒定时间 `ct_eq` 比对；
+   - `apps/desktop/src-tauri/Cargo.toml` & `Cargo.lock`：移除未直接使用的 `ring = "0.17"` 依赖，并同步更新 `docs/acceptance-checklist.md` 指向 `crates/botseat-sigstore` 及最新预算数据；
+   - `ChatView.tsx`、`RichMarkdown.tsx`、`AttachmentPreviewModal.tsx`：将其余 6 处次级 `React.lazy` 全部切为 `lazyWithRetry`，确保点击重试真正重新发起动态 `import()`。
 
 ---
 
@@ -40,13 +46,13 @@
 | `apps/desktop/src-tauri`: `cargo clippy --all-targets -- -D warnings` | 0 warnings | 零警告 | ✅ 通过 |
 | `cargo test -p botseat-sigstore --all-targets` | **4/4 通过**（有效期/退役 CA/Rekor `validFor`/跨版本回放/非发布工作流/Rekor 与 X.509 加固负例） | 100% 通过 | ✅ 通过 |
 | `cargo test -p botseat-cli --lib release::verify` | **2/2 通过** | 100% 通过 | ✅ 通过 |
-| `apps/desktop/src-tauri`: `cargo test --lib` | **81 passed, 2 failed（预存）, 4 ignored**（`downloader` 4/4、`local_deploy` 9/9、`tray` 3/3、`link_favicons` 4/4、`plugin_oauth` 4/4、`deep_link` 2/2、`updater` 3/3、`tailscale` 3/3、`open_asset` 3/3 全绿；2 例失败为预存无显示会话 `host_screen` 显示器枚举测试） | 本 Spec 相关 100% 通过 | ⚠️ 含 2 例预存 `host_screen` 无头显示器失败（见已知遗留） |
+| `apps/desktop/src-tauri`: `cargo test --lib -- --skip host_screen` | **82 passed, 0 failed, 4 ignored, 2 filtered out**（`downloader` 5/5、`local_deploy` 9/9、`tray` 3/3、`link_favicons` 4/4、`plugin_oauth` 4/4、`deep_link` 2/2、`updater` 3/3、`tailscale` 3/3、`open_asset` 3/3 全绿；被过滤的 2 例为预存无显示会话 `host_screen` 显示器枚举失败测试） | 本 Spec 相关 100% 通过 | ⚠️ 含 2 例预存 `host_screen` 无头显示器失败（见已知遗留） |
 | `BOTSEAT_AUTO_PRUNE_TARGET=0 bash scripts/test-db.sh -p botseat-server --test auth_integration`（临时 PG17） | **3/3 通过**（含 `POST /api/auth/sign-out` 跨站 `403 invalid_origin` 与同源 `200`） | 100% 通过 | ✅ 通过 |
 | `plutil -lint apps/desktop/src-tauri/{Info,Entitlements}.plist` | 均返回 `OK` | 语法合法 | ✅ 通过 |
-| `pnpm --dir apps/desktop exec tsc --noEmit` + `pnpm --dir apps/desktop run build` | exit 0（8.19s） | 0 类型/构建错误 | ✅ 通过 |
+| `pnpm --dir apps/desktop exec tsc --noEmit` + `pnpm --dir apps/desktop run build` | exit 0（8.30s） | 0 类型/构建错误 | ✅ 通过 |
 | 前端 Vitest 回归（`phase-5` 9/9、`phase-6` 8/8、`rich-streaming` 9/9，含 52 语言 Shiki 与 `ChunkErrorBoundary` 重试） | **26/26 通过** | 100% 通过 | ✅ 通过 |
 | `apps/desktop/dist` 总体积 | **14,748 KiB（≈ 14.40 MiB）** | `< 15,360 KiB（15 MB）` | ✅ 通过 |
-| 主入口首屏 JS（gzip，含 `index.html` 全部 modulepreload） | **238,532 bytes（≈ 232.94 KiB）** | `< 256,000 bytes（250 KB）` | ✅ 通过 |
+| 主入口首屏 JS（gzip，含 `index.html` 全部 modulepreload） | **237,523 bytes（≈ 231.96 KiB）** | `< 256,000 bytes（250 KB）` | ✅ 通过 |
 | `dist/index.html` 重型懒加载预加载检查 | **0 泄漏** | 0 重型库预加载 | ✅ 通过 |
 | `docker build --target web-build -f docker/worker.Dockerfile .` | **通过，`/app/web` = `14,744 KiB`，零桌面二进制** | `< 15 MB` 且零桌面二进制 | ✅ 通过 |
 | 实机 `botseat` CLI 探测（macOS 27.2.1） | `botseat 0.1.0`；`status --json` 暖态 `378.1ms / 398.5ms`（`< 1.5s`）；`engine status` 识别 Docker `29.9.2` / Compose `5.6.1`；`scutil --proxy` 正常 | 契约一致且 `<= 1.5s` | ✅ 通过 |
@@ -99,11 +105,19 @@
 
 | 对账编号 | 建议状态 | 建议更新的「落地与进展说明」 |
 | --- | --- | --- |
-| `FP-083` | `IN_PROGRESS` | 阶段 1 代码与 `plutil -lint` / `apps/desktop/src-tauri` 81 项非 `host_screen` 单测全绿，`/app/web` 压回 `14.40 MiB`（`< 15 MB`）、首屏 JS gzip `232.94 KiB`（`< 250 KB`），`ChunkErrorBoundary` 覆盖全部 10 处懒加载；阶段 6.3 **BLOCKED** 于 Apple Developer ID 签名/公证凭据与跨平台 CI 正式包体积/冷启动/内存采点；存在 23 处预存跨 feature 导入与 2 例预存无头 `host_screen` 测试待治理 |
+| `FP-083` | `IN_PROGRESS` | 阶段 1 代码与 `plutil -lint` / `apps/desktop/src-tauri` 82 项非 `host_screen` 单测全绿，`/app/web` 压回 `14.40 MiB`（`< 15 MB`）、首屏 JS gzip `231.96 KiB`（`< 250 KB`），`ChunkErrorBoundary` + `lazyWithRetry` 覆盖全部懒加载入口；阶段 6.3 **BLOCKED** 于 Apple Developer ID 签名/公证凭据与跨平台 CI 正式包体积/冷启动/内存采点；存在 23 处预存跨 feature 导入与 2 例预存无头 `host_screen` 测试待治理 |
 | `FP-084` | `IN_PROGRESS` | 阶段 2 代码与核心前端测试通过，真实 `botseat-daemon` + PG17 登录/SSE/对话/资产链路联通；尚待真实 `computer` 沙箱 VNC 与实时语音麦克风实机联调 |
 | `FP-085` | `IN_PROGRESS` | 阶段 3 按需预览（`shiki/core` 52 个语言键全通过）与 Rust 双槽耐用发送队列通过；真实 `botseat-daemon` + PG17 + Chromium 已验证真 `PDF.js` Worker + `<canvas>` 像素渲染与 `clientId` 幂等去重；尚待桌面端断网强杀重启补发实机走查 |
 | `FP-086` | `IN_PROGRESS` | 阶段 4.1 Rust `screenbot` 单测与代码复核通过；尚待 macOS 26/27 与 Windows 11 签名包真机全局快捷键与听写走查 |
 | `FP-087` | `IN_PROGRESS` | 阶段 4.2 Rust `botdock` 单测与代码复核通过；尚待 macOS（含照片 `NSFilePromiseReceiver`）与 Windows 11 真机跨应用拖拽走查 |
 | `FP-088` | `IN_PROGRESS` | Task 5.1 **DONE**（已抽离共享 `crates/botseat-sigstore` 强制有效期/退役 CA/精确 `cli-release.yml@refs/tags/<ver>` 身份/Rekor 与 X.509 加固，修复独立分支原始字节验签）；Task 5.2 已完成异步进程树终止、托盘代次防乱序、忙碌态禁用、退出文案同步、RAM/磁盘/容器引擎预检及 9 阶段 CLI NDJSON 对齐；Task 5.3 已闭环 C3（桌面 OAuth 回环 → 服务端 PKCE）并实现 CLI 版本核对同步，但 C4 **BLOCKED** 于 `TAURI_SIGNING_PRIVATE_KEY` 更新器签名密钥与 CDN 凭据；交互式部署与 Windows WSL2 仍待真机走查 |
 | `FP-089` | `IN_PROGRESS` | `web_static`、`auth_request`、PG17 `auth_integration` 3/3（含 `POST /api/auth/sign-out` 跨站 `403 invalid_origin`）、`phase-6` 8/8、`docker build --target web-build` 及可复现脚本 `docs/verify-hosted-web-e2e.mjs` 10/10 全链路通过；尚待完整 4 阶段 `worker.Dockerfile` CI 构建与物理 iOS Safari / Android Chrome 真机走查 |
-| `FP-100` | `IN_PROGRESS` | `tailscale` 3/3、`link_favicons` 4/4（含 SSRF 保护的 `<link rel="icon">` HTML 发现与 15 分钟负缓存）、`open_asset` 3/3（含 macOS LaunchServices 真实处理器枚举）与本机 `botseat tailscale status --json` 实测通过；尚待已登录 Tailscale tailnet、交互式 GUI 打开文档及 Windows `ShellExecuteW` 真机走查 |
+| `FP-100` | `IN_PROGRESS` | `tailscale` 3/3、`link_favicons` 4/4（含 SSRF 保护的 `<link rel="icon">` HTML 发现、跳过无 `rel` 前置 `<link>`、`0o700`/`0o600` 缓存权限隔离与仅静态错误码 15 分钟负缓存）、`open_asset` 3/3（含 macOS LaunchServices 真实处理器枚举）与本机 `botseat tailscale status --json` 实测通过；尚待已登录 Tailscale tailnet、交互式 GUI 打开文档及 Windows `ShellExecuteW` 真机走查 |
+
+---
+
+## 六、并行分支合并重叠文件说明（供合入 `main` 统筹）
+
+- 与 `.wt/spec010-8` 重叠：`Cargo.lock`、`Cargo.toml`、`apps/desktop/src/i18n/{en-US,zh-CN}.ts`
+- 与 `.wt/spec013-2` 重叠：`apps/desktop/src-tauri/src/lib.rs`、`apps/desktop/src/lib/host-bridge.ts`
+- 与 `.wt/spec014-rest` 重叠：`Cargo.lock`

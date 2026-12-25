@@ -309,14 +309,14 @@ impl VerifiedDownloader {
     where
         F: FnMut(DownloadProgress),
     {
-        validate_safe_release_token(version, "version")?;
+        let release_tag = normalize_release_tag(version)?;
         validate_safe_release_token(asset_name, "asset_name")?;
 
         let base = release_base_url.trim_end_matches('/');
         let sig_file = self.signature_filename();
-        let sums_url = format!("{base}/{version}/SHA256SUMS");
-        let sig_url = format!("{base}/{version}/{sig_file}");
-        let asset_url = format!("{base}/{version}/{asset_name}");
+        let sums_url = format!("{base}/{release_tag}/SHA256SUMS");
+        let sig_url = format!("{base}/{release_tag}/{sig_file}");
+        let asset_url = format!("{base}/{release_tag}/{asset_name}");
 
         let sums_parsed = Self::validate_download_url(&sums_url)?;
         let sig_parsed = Self::validate_download_url(&sig_url)?;
@@ -327,7 +327,7 @@ impl VerifiedDownloader {
         let sig_bytes = self
             .fetch_verification_material(&sig_parsed, sig_file)
             .await?;
-        self.verify_payload_signature(&sums_bytes, &sig_bytes, Some(version))?;
+        self.verify_payload_signature(&sums_bytes, &sig_bytes, Some(&release_tag))?;
 
         let sums_text = std::str::from_utf8(&sums_bytes).map_err(|_| {
             DesktopError::new(
@@ -350,7 +350,7 @@ impl VerifiedDownloader {
             executable,
             sha256sums_url: Some(sums_url),
             asset_name: Some(asset_name.to_string()),
-            version: Some(version.to_string()),
+            version: Some(release_tag),
         };
         self.download_verified_with_manifest(
             &spec,
@@ -674,7 +674,10 @@ impl VerifiedDownloader {
             }
             let sums_text = std::str::from_utf8(&sums_bytes).unwrap_or("");
             let manifest_digest = parse_sha256sums_entry(sums_text, asset_name);
-            if manifest_digest.as_deref() != Some(actual_sha.as_str()) {
+            let digest_matches = manifest_digest.as_deref().is_some_and(|d| {
+                d.len() == actual_sha.len() && bool::from(d.as_bytes().ct_eq(actual_sha.as_bytes()))
+            });
+            if !digest_matches {
                 Self::cleanup_part(&part_path, &meta_path);
                 return Err(DesktopError::new(
                     "ASSET_VERIFICATION_FAILED",
@@ -772,6 +775,19 @@ pub fn validate_safe_release_token(raw: &str, field: &str) -> DesktopResult<()> 
         )));
     }
     Ok(())
+}
+
+/// Normalizes a release version token into a canonical single-`v` GitHub Release tag
+/// (`"0.1.0"` -> `"v0.1.0"`, `"v0.1.0"` -> `"v0.1.0"`), matching `SigstoreIdentity::cli_release`.
+pub fn normalize_release_tag(version: &str) -> DesktopResult<String> {
+    validate_safe_release_token(version, "version")?;
+    let bare = version.trim().trim_start_matches(['v', 'V']);
+    if bare.is_empty() {
+        return Err(DesktopError::invalid_input(format!(
+            "Invalid release version '{version}'"
+        )));
+    }
+    Ok(format!("v{bare}"))
 }
 
 /// Parses a standard `SHA256SUMS` manifest (`<64-hex>  <filename>`) for the given asset name.
@@ -1766,8 +1782,33 @@ mod tests {
             .unwrap_err();
         assert_eq!(err_hex.code, "ASSET_VERIFICATION_FAILED");
 
-        // 6) Official release downloader initializes cleanly from embedded Sigstore Public Good root
+        // 6) Bare "0.1.0" normalizes to the exact same `/v0.1.0/` tag URL and Sigstore identity
+        let dest_bare = dir.path().join("bin").join("botseat-bare-version");
+        let ok_bare = downloader
+            .download_signed_release_asset(
+                &base_url,
+                "0.1.0",
+                asset_name,
+                dest_bare.clone(),
+                true,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_bare.sha256, payload_sha);
+        assert_eq!(fs::read(&dest_bare).unwrap(), payload);
+
+        // 7) Official release downloader initializes cleanly from embedded Sigstore Public Good root
         assert!(VerifiedDownloader::for_official_releases(dir.path().to_path_buf()).is_ok());
+    }
+
+    #[test]
+    fn normalize_release_tag_normalizes_bare_and_prefixed_versions() {
+        assert_eq!(normalize_release_tag("0.1.0").unwrap(), "v0.1.0");
+        assert_eq!(normalize_release_tag("v0.1.0").unwrap(), "v0.1.0");
+        assert_eq!(normalize_release_tag("vv0.1.0").unwrap(), "v0.1.0");
+        assert!(normalize_release_tag("v").is_err());
+        assert!(normalize_release_tag("../v0.1.0").is_err());
     }
 
     #[test]

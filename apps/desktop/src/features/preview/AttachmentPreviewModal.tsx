@@ -1,5 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -13,7 +13,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { Button, Input, Spinner } from "../../components/ui";
+import { Button, Input, lazyWithRetry, Spinner } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { classifyAttachmentKind } from "../../lib/attachments";
@@ -29,7 +29,7 @@ import "./preview.css";
 export { PDF_WORKER_SRC } from "./PdfView";
 export { sanitizeDocxHtml } from "./docx-html";
 
-const HtmlView = lazy(() =>
+const HtmlView = lazyWithRetry(() =>
   import("../rich/HtmlPreviewBlock").then((m) => ({ default: m.HtmlPreviewBlock })),
 );
 

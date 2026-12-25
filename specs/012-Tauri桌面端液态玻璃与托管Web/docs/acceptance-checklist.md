@@ -21,8 +21,8 @@
 
 ## 二、质量与性能预算红线清单
 
-- [x] `/app/web`（`apps/desktop/dist`）总体积 `< 15 MB`（`15,360 KiB`）—— 2026-12-25 实测 **`14,740 KiB`（Docker `web-build` 实测 `14,744 KiB`）**
-- [x] 主入口首屏 JS（gzip）`< 250 KB`（`256,000 bytes`）—— 2026-12-25 实测 **`237,800 bytes`（`232.23 KiB`）**
+- [x] `/app/web`（`apps/desktop/dist`）总体积 `< 15 MB`（`15,360 KiB`）—— 2026-12-25 实测 **`14,748 KiB`（Docker `web-build` 实测 `14,744 KiB`）**
+- [x] 主入口首屏 JS（gzip）`< 250 KB`（`256,000 bytes`）—— 2026-12-25 实测 **`237,523 bytes`（`231.96 KiB`）**
 - [x] `dist/index.html` 零重型懒加载库预加载（无 `katex` / `mermaid` / `shiki` / `pdf` / `xlsx` / `mammoth` / `rfb` / `demo-adapter`）
 - [x] 零循环依赖、零重复核心运行时包（`react` / `react-dom` / `lucide-react` / `zod`）
 - [ ] 零跨 feature 违规依赖 —— **未通过（预存回归）**：`main` 上后续 Spec（`memory`/`storage`/`voice`/`activity`/`plugins`）新增 23 处跨 feature 导入，需独立治理
@@ -35,7 +35,7 @@
 
 ## 三、外部与跨 Spec 边界检查
 
-- **CLI 与托管引擎发布源对齐（阶段 5 C1 — 已闭环）**：`apps/desktop/src-tauri/src/sigstore.rs` 与 `downloader.rs` 已对齐 `Spec 003.1`（`.github/workflows/cli-release.yml`）的 GitHub Releases 路径（`https://github.com/jingyi0605/BotSeat/releases/download`）、平台 CLI/引擎资产命名及无密钥 Sigstore `SHA256SUMS.sigstore.json` 验签（共享 `crates/botseat-cli/assets/sigstore_trusted_root.json`）。
+- **CLI 与托管引擎发布源对齐（阶段 5 C1 — 已闭环）**：共享 crate `crates/botseat-sigstore` 与 `apps/desktop/src-tauri/src/downloader.rs` 已对齐 `Spec 003.1`（`.github/workflows/cli-release.yml`）的 GitHub Releases 路径（`https://github.com/jingyi0605/BotSeat/releases/download`）、平台 CLI 资产命名、精确标签身份（`cli-release.yml@refs/tags/<ver>`）、证书/可信根有效期窗口及无密钥 Sigstore `SHA256SUMS.sigstore.json` 验签（共享 `crates/botseat-cli/assets/sigstore_trusted_root.json`；托管引擎资产由 `botseat` CLI 侧 `crates/botseat-cli/src/release/assets.rs` 下载验签）。
 - **桌面端插件 OAuth 服务端换码（阶段 5 C3 — 已闭环）**：已通过真实 `botseat-daemon` + 临时 PG17 端到端验证 `POST /api/plugin-connections/{id}/authenticate`（接收桌面回环 `redirectUri` 与统一 `state`、下发 PKCE `S256`）→ `127.0.0.1:<port>/callback` → `POST /api/plugin-connections/{id}/authenticate/callback` → `status=ready`。
 - **桌面端自更新签名发布（阶段 5 C4 — BLOCKED）**：待配置 `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_UPDATER_PUBKEY` 及 `releases.botseat.dev` CDN 发布凭据后完成签名更新包安装重启演练。
 - **对接 `Spec 013`（本机控屏）**：桌面端 `ws_viewer_screen_stream` 已统一走 `resolve_request_origin`，企业空间已强制返回 `screen_space_unsupported`。

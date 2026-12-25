@@ -28,7 +28,6 @@ const DIRECT_ICON_EXTENSIONS: &[&str] = &[".ico", ".png", ".svg", ".webp", ".jpg
 struct FaviconNegativeCacheMeta {
     fetched_at_secs: u64,
     error_code: String,
-    error_message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,19 +275,20 @@ fn read_valid_cache(cache_dir: &Path, key: &str) -> Option<FaviconResult> {
     })
 }
 
-fn write_cache_atomic(
-    cache_dir: &Path,
-    key: &str,
-    host: &str,
-    mime_type: &str,
-    ext: &str,
-    bytes: &[u8],
-) -> DesktopResult<PathBuf> {
+fn ensure_private_cache_dir(cache_dir: &Path) -> DesktopResult<()> {
     fs::create_dir_all(cache_dir)
         .map_err(|e| DesktopError::storage(format!("Failed to create favicon cache dir: {e}")))?;
-    let img_path = cache_dir.join(format!("{key}.{ext}"));
-    let img_tmp = cache_dir.join(format!("{key}.{ext}.next"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            DesktopError::storage(format!("Failed setting favicon cache dir permissions: {e}"))
+        })?;
+    }
+    Ok(())
+}
 
+fn write_private_atomic(dest: &Path, tmp: &Path, bytes: &[u8], label: &str) -> DesktopResult<()> {
     {
         let mut opts = OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -298,15 +298,35 @@ fn write_cache_atomic(
             opts.mode(0o600);
         }
         let mut f = opts
-            .open(&img_tmp)
-            .map_err(|e| DesktopError::storage(format!("Failed to write favicon cache: {e}")))?;
+            .open(tmp)
+            .map_err(|e| DesktopError::storage(format!("Failed to write {label}: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         f.write_all(bytes)
-            .map_err(|e| DesktopError::storage(format!("Failed to write favicon bytes: {e}")))?;
+            .map_err(|e| DesktopError::storage(format!("Failed to write {label} bytes: {e}")))?;
         f.sync_all()
-            .map_err(|e| DesktopError::storage(format!("Failed to fsync favicon: {e}")))?;
+            .map_err(|e| DesktopError::storage(format!("Failed to fsync {label}: {e}")))?;
     }
-    fs::rename(&img_tmp, &img_path)
-        .map_err(|e| DesktopError::storage(format!("Failed to commit favicon cache: {e}")))?;
+    fs::rename(tmp, dest)
+        .map_err(|e| DesktopError::storage(format!("Failed to commit {label}: {e}")))?;
+    Ok(())
+}
+
+fn write_cache_atomic(
+    cache_dir: &Path,
+    key: &str,
+    host: &str,
+    mime_type: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> DesktopResult<PathBuf> {
+    ensure_private_cache_dir(cache_dir)?;
+    let img_path = cache_dir.join(format!("{key}.{ext}"));
+    let img_tmp = cache_dir.join(format!("{key}.{ext}.next"));
+    write_private_atomic(&img_path, &img_tmp, bytes, "favicon cache")?;
 
     let meta = FaviconCacheMeta {
         host: host.to_ascii_lowercase(),
@@ -319,10 +339,7 @@ fn write_cache_atomic(
     let meta_tmp = cache_dir.join(format!("{key}.meta.json.next"));
     let meta_bytes = serde_json::to_vec(&meta)
         .map_err(|e| DesktopError::storage(format!("Failed to encode favicon meta: {e}")))?;
-    fs::write(&meta_tmp, meta_bytes)
-        .map_err(|e| DesktopError::storage(format!("Failed to write favicon meta: {e}")))?;
-    fs::rename(&meta_tmp, &meta_path)
-        .map_err(|e| DesktopError::storage(format!("Failed to commit favicon meta: {e}")))?;
+    write_private_atomic(&meta_path, &meta_tmp, &meta_bytes, "favicon meta")?;
 
     Ok(img_path)
 }
@@ -383,7 +400,9 @@ pub fn extract_html_icon_href(html: &str) -> Option<String> {
         let tag_body = &html[after..after + rel_end];
         cursor = after + rel_end + 1;
 
-        let rel_val = extract_html_attr(tag_body, "rel")?;
+        let Some(rel_val) = extract_html_attr(tag_body, "rel") else {
+            continue;
+        };
         let is_icon = rel_val.split_whitespace().any(|tok| {
             tok.eq_ignore_ascii_case("icon") || tok.eq_ignore_ascii_case("apple-touch-icon")
         });
@@ -461,33 +480,35 @@ fn read_valid_negative_cache(cache_dir: &Path, key: &str) -> Option<DesktopError
     if now_secs().saturating_sub(meta.fetched_at_secs) > NEGATIVE_CACHE_TTL_SECS {
         return None;
     }
-    let code: &'static str = match meta.error_code.as_str() {
-        "FAVICON_HTTP_ERROR" => "FAVICON_HTTP_ERROR",
-        "FAVICON_FETCH_FAILED" => "FAVICON_FETCH_FAILED",
-        "FAVICON_TIMEOUT" => "FAVICON_TIMEOUT",
-        "FAVICON_TOO_LARGE" => "FAVICON_TOO_LARGE",
-        "UNSUPPORTED_FAVICON_MIME" => "UNSUPPORTED_FAVICON_MIME",
-        "UNSAFE_FAVICON_SVG" => "UNSAFE_FAVICON_SVG",
-        "TOO_MANY_REDIRECTS" => "TOO_MANY_REDIRECTS",
-        "DNS_ERROR" => "DNS_ERROR",
-        _ => "FAVICON_FETCH_FAILED",
+    let (code, message): (&'static str, &'static str) = match meta.error_code.as_str() {
+        "FAVICON_HTTP_ERROR" => ("FAVICON_HTTP_ERROR", "Cached favicon HTTP error"),
+        "FAVICON_FETCH_FAILED" => ("FAVICON_FETCH_FAILED", "Cached favicon fetch failure"),
+        "FAVICON_TIMEOUT" => ("FAVICON_TIMEOUT", "Cached favicon timeout"),
+        "FAVICON_TOO_LARGE" => ("FAVICON_TOO_LARGE", "Cached favicon size limit error"),
+        "UNSUPPORTED_FAVICON_MIME" => (
+            "UNSUPPORTED_FAVICON_MIME",
+            "Cached unsupported favicon MIME",
+        ),
+        "UNSAFE_FAVICON_SVG" => ("UNSAFE_FAVICON_SVG", "Cached unsafe favicon SVG"),
+        "TOO_MANY_REDIRECTS" => ("TOO_MANY_REDIRECTS", "Cached favicon redirect limit error"),
+        "DNS_ERROR" => ("DNS_ERROR", "Cached favicon DNS error"),
+        _ => ("FAVICON_FETCH_FAILED", "Cached favicon fetch failure"),
     };
-    Some(DesktopError::new(code, meta.error_message))
+    Some(DesktopError::new(code, message))
 }
 
 fn write_negative_cache(cache_dir: &Path, key: &str, err: &DesktopError) {
-    let _ = fs::create_dir_all(cache_dir);
+    if ensure_private_cache_dir(cache_dir).is_err() {
+        return;
+    }
     let meta = FaviconNegativeCacheMeta {
         fetched_at_secs: now_secs(),
         error_code: err.code.to_string(),
-        error_message: err.message.clone(),
     };
     if let Ok(bytes) = serde_json::to_vec(&meta) {
         let path = cache_dir.join(format!("{key}.miss.json"));
         let tmp = cache_dir.join(format!("{key}.miss.json.next"));
-        if fs::write(&tmp, bytes).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-        }
+        let _ = write_private_atomic(&path, &tmp, &bytes, "favicon miss cache");
     }
 }
 
@@ -952,5 +973,51 @@ mod tests {
             after_first,
             "second fetch must hit negative TTL cache without touching network"
         );
+
+        // 4. HTML discovery skips earlier rel-less <link> tags and still finds <link rel="icon">
+        let html_with_rel_less = r#"
+            <html><head>
+              <link href="/preload.css" as="style">
+              <link rel="stylesheet" href="/app.css">
+              <link rel="icon" href="/assets/brand-logo.png">
+            </head></html>
+        "#;
+        assert_eq!(
+            extract_html_icon_href(html_with_rel_less).as_deref(),
+            Some("/assets/brand-logo.png")
+        );
+
+        // 5. Privacy & permissions: cache dir is 0o700, .meta.json and .miss.json are 0o600,
+        //    and .miss.json stores only static errorCode (no raw error text / hostnames).
+        let miss_file = fs::read_dir(cache3.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().ends_with(".miss.json"))
+            .expect("expected .miss.json file");
+        let miss_raw = fs::read_to_string(miss_file.path()).unwrap();
+        assert!(!miss_raw.contains("127.0.0.1"));
+        assert!(!miss_raw.contains("errorMessage"));
+        assert!(miss_raw.contains("FAVICON_HTTP_ERROR"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(cache3.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                dir_mode & 0o077,
+                0,
+                "cache dir must not be group/world readable"
+            );
+            let miss_mode = fs::metadata(miss_file.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(miss_mode, 0o600, ".miss.json must be 0o600");
+
+            let meta_file = fs::read_dir(cache1.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .find(|e| e.file_name().to_string_lossy().ends_with(".meta.json"))
+                .expect("expected .meta.json file");
+            let meta_mode = fs::metadata(meta_file.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(meta_mode, 0o600, ".meta.json must be 0o600");
+        }
     }
 }
