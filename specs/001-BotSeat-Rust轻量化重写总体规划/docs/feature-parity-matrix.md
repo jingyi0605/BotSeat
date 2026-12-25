@@ -177,9 +177,9 @@
 | --- | --- | --- | --- | --- | --- |
 | `FP-077` | 个人/企业分服连接与多端身份隔离（地址页“连接到企业”接 Hub；断连暂停受影响任务、绝不自动回退个人服务器；切回个人不带走企业任务/凭据/费用） | 企业双仓 | `KEEP` | 企业 E2E（模拟 Hub 断连、切服状态清理校验） | `DONE` |
 | `FP-078` | 企业统一模型治理与只读 Token 用量（全端隐藏全部模型配置入口，禁止自定义模型，语音/生图/后台任务全走 Hub 网关，仅展示本人只读 Token 用量） | 企业双仓 | `KEEP` | 企业空间调用模型修改接口返回 403、只读用量脱敏校验 | `DONE` |
-| `FP-079` | 企业目录、企业频道绑定、跨员工 Outcome 委派与自动接单规则（转派保留原始发起人范围、出站协作脱敏器） | 企业双仓 | `KEEP` | 跨员工委派、自动接单、脱敏不传私聊/记忆校验 | `DONE` |
-| `FP-080` | 机器人所有权数据隔离与离职交接两阶段协议（`freeze` → `export` → `stage-import` → `activate` → `finalize` / `rollback`；递增 `ownershipEpoch`；旧会话失效；不含个人 Bot/私聊/`personal_private`/原 Outcome 验收权） | 企业双仓 | `KEEP` | 离职交接全流程 + 回滚 + 旧凭据与越权验收拦截测试 | `DONE` |
-| `FP-081` | 角色模板、Outcome 工作流模板提交审核与企业技能/知识资产闭环（`TemplateProvenance` 策略校验、企业技能安装、知识文件挂载） | 企业双仓 | `KEEP` | 模板导入、策略撤销拦截与企业知识作用域校验 | `DONE` |
+| `FP-079` | 企业目录、企业频道绑定、跨员工 Outcome 委派与自动接单规则（转派保留原始发起人范围、出站协作脱敏器）；桌面端企业协作界面（`Spec 011.1`：企业协作中心的委派收发/验收/转派、同事目录、企业频道、自动接单规则，仅企业空间显示） | 企业双仓 | `KEEP` | 跨员工委派、自动接单、脱敏不传私聊/记忆校验；`Spec 011.1` 桌面端：8 个面板的 82 个前端组件/单元测试与 PG17 黑盒形状校验通过；**真实 Hub 双账号委派往返标记 `BLOCKED`（未取得测试 Hub，未验证）**；已知缺口：服务端仅处理 `delegation.received`，发送方出站记录不会被 Hub 事件推进，跨实例真实往返可能无法走到验收（详见 `Spec 011.1` 验收记录 §3.5） | `IN_PROGRESS` |
+| `FP-080` | 机器人所有权数据隔离与离职交接两阶段协议（`freeze` → `export` → `stage-import` → `activate` → `finalize` / `rollback`；递增 `ownershipEpoch`；旧会话失效；不含个人 Bot/私聊/`personal_private`/原 Outcome 验收权）；桌面端接收人交接状态面板（`Spec 011.1`：`staged`/`activated`/`cancelled`/`rolled_back` 阶段、生效后打开私聊、最小交接清单续接，新增 `GET /api/enterprise/handover/incoming`） | 企业双仓 | `KEEP` | 离职交接全流程 + 回滚 + 旧凭据与越权验收拦截测试；`Spec 011.1` 桌面端：PG17 黑盒验证接收方可见、来源员工不可见、不暴露包摘要，前端组件测试通过；**真实 Hub 触发的交接联调标记 `BLOCKED`（未验证）** | `IN_PROGRESS` |
+| `FP-081` | 角色模板、Outcome 工作流模板提交审核与企业技能/知识资产闭环（`TemplateProvenance` 策略校验、企业技能安装、知识文件挂载）；桌面端模板中心、模板提交向导（白名单门禁）、我的提交、知识文件与企业技能安装/卸载（`Spec 011.1`，新增 `POST /api/enterprise/templates/{id}/preflight` 必经预检） | 企业双仓 | `KEEP` | 模板导入、策略撤销拦截与企业知识作用域校验；`Spec 011.1` 桌面端：预检无副作用 PG17 黑盒与前端组件测试通过；**真实 Hub 模板实例化与技能安装标记 `BLOCKED`（未验证）** | `IN_PROGRESS` |
 | `FP-082` | 企业版插件中心 Hub 权限联动、运行时拦截、企业私有插件包下载与内网 HTTP-MCP 集成 | 企业双仓 | `KEEP` | Hub 策略禁用插件实时生效与内网 MCP 连通测试 | `DONE` |
 | `FP-097` | 原 OutcomeGo Hub 双向协议向前兼容层（`OUTCOMEGO_*` / `x-outcomego-*` 双前缀、双发模式与旧 TS 跨代交接；2026-12-22 正式取消免实现，仅保留新代单前缀 `BOTSEAT_*` / `x-botseat-hub-*`） | 企业双仓 | `CANCELLED` | 2026-12-22 决议废止旧 Hub 过渡兼容，单前缀回归由 `FP-077` 覆盖 | `CANCELLED` |
 
