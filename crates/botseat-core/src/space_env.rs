@@ -63,6 +63,7 @@ pub enum SandboxProviderKind {
     None,
     #[default]
     Docker,
+    OsSandbox,
     LocalVm,
     Wuying,
     E2b,
@@ -75,6 +76,7 @@ impl SandboxProviderKind {
         match self {
             Self::None => "none",
             Self::Docker => "docker",
+            Self::OsSandbox => "os-sandbox",
             Self::LocalVm => "local-vm",
             Self::Wuying => "wuying",
             Self::E2b => "e2b",
@@ -87,6 +89,7 @@ impl SandboxProviderKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "none" => Some(Self::None),
             "docker" => Some(Self::Docker),
+            "os-sandbox" | "os_sandbox" => Some(Self::OsSandbox),
             "local-vm" => Some(Self::LocalVm),
             "wuying" => Some(Self::Wuying),
             "e2b" => Some(Self::E2b),
@@ -99,6 +102,11 @@ impl SandboxProviderKind {
     /// Whether this sandbox mode requires a local `computer` Docker Compose container.
     pub const fn requires_local_computer_container(&self) -> bool {
         matches!(self, Self::Docker)
+    }
+
+    /// Whether local desktop installation should default to container-free native execution.
+    pub const fn prefers_native_engine(&self) -> bool {
+        !self.requires_local_computer_container()
     }
 
     /// Whether this sandbox mode provisions remote/cloud sandboxes on demand.
@@ -121,7 +129,7 @@ impl FromStr for SandboxProviderKind {
             CoreError::validation(
                 "invalid_sandbox_provider",
                 format!(
-                    "Unsupported BOTSEAT_SANDBOX_PROVIDER '{s}'; expected one of: none, docker, local-vm, wuying, e2b, daytona, boat"
+                    "Unsupported BOTSEAT_SANDBOX_PROVIDER '{s}'; expected one of: none, docker, os-sandbox, local-vm, wuying, e2b, daytona, boat"
                 ),
             )
         })
@@ -372,10 +380,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_all_seven_sandbox_providers_and_rejects_invalid() {
+    fn parses_all_sandbox_providers_and_rejects_invalid() {
         let cases = [
             ("none", SandboxProviderKind::None),
             ("docker", SandboxProviderKind::Docker),
+            ("os-sandbox", SandboxProviderKind::OsSandbox),
             ("local-vm", SandboxProviderKind::LocalVm),
             ("wuying", SandboxProviderKind::Wuying),
             ("e2b", SandboxProviderKind::E2b),
@@ -395,6 +404,11 @@ mod tests {
             let deserialized: SandboxProviderKind = serde_json::from_str(&serialized).unwrap();
             assert_eq!(deserialized, expected);
         }
+
+        assert!(!SandboxProviderKind::OsSandbox.requires_local_computer_container());
+        assert!(!SandboxProviderKind::OsSandbox.is_cloud_provider());
+        assert!(SandboxProviderKind::OsSandbox.prefers_native_engine());
+        assert!(!SandboxProviderKind::Docker.prefers_native_engine());
 
         let err =
             SpaceEnvResolver::resolve(map_of(&[("BOTSEAT_SANDBOX_PROVIDER", "appcontainer")]))

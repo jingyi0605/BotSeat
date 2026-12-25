@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/botseat-core",
+    "crates/botseat-os-sandbox",
     "crates/botseat-db",
     "crates/botseat-cli",
     "crates/botseat-server",
@@ -21,6 +22,7 @@ license = "MIT"
 
 [workspace.dependencies]
 botseat-core = { version = "0.1.0", path = "crates/botseat-core" }
+botseat-os-sandbox = { version = "0.1.0", path = "crates/botseat-os-sandbox" }
 botseat-db = { version = "0.1.0", path = "crates/botseat-db" }
 botseat-computer = { version = "0.1.0", path = "crates/botseat-computer" }
 botseat-messaging = { version = "0.1.0", path = "crates/botseat-messaging" }

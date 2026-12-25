@@ -19,6 +19,7 @@ pub mod memory;
 pub mod model_governance;
 pub mod models;
 pub mod network_policy;
+pub mod os_sandbox;
 pub mod outcome;
 pub mod plugins;
 pub mod prompt_sections;

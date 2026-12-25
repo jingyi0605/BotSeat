@@ -93,10 +93,20 @@ pub struct ManagedSkillsBundle {
 /// Reconstructible tool plan frozen into `context_sessions.prompt_snapshot.prefixFreeze`
 /// so transient capability fluctuations (e.g. temporary sandbox disconnect) never mutate
 /// Layer 0 top-level `tools` mid-epoch.
+fn default_true_cap() -> bool {
+    true
+}
+
+/// Deterministic frozen tool plan persisted per Compaction Epoch so top-level `tools` and
+/// Layer 0/1 prompts stay byte-identical across turns (`Spec 004.2`, `Spec 007.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrozenToolPlan {
     pub has_sandbox: bool,
+    #[serde(default = "default_true_cap")]
+    pub supports_browser: bool,
+    #[serde(default = "default_true_cap")]
+    pub supports_screen: bool,
     pub has_web_search: bool,
     pub has_channel: bool,
     pub is_primary_bot: bool,

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::CoreError;
+use crate::os_sandbox::OsSandboxPolicy;
 
 /// Hard single-file transfer limit: 256 MiB (`268,435,456` bytes).
 pub const MAX_HOST_FILE_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
@@ -47,6 +48,10 @@ pub struct HostShellJobRequest {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Optional OS-native sandbox policy (`Spec 007.2`). When `None`, preserves legacy host shell
+    /// behavior without any additional sandbox layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_policy: Option<OsSandboxPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

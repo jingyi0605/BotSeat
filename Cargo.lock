@@ -642,6 +642,20 @@ dependencies = [
  "uuid",
 ]
 
+
+[[package]]
+name = "botseat-os-sandbox"
+version = "0.1.0"
+dependencies = [
+ "botseat-core",
+ "libc",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
+]
 [[package]]
 name = "botseat-plugins"
 version = "0.1.0"
