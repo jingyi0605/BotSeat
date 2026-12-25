@@ -3,7 +3,14 @@ use url::Url;
 use crate::error::{DesktopError, DesktopResult};
 
 pub const ALLOWED_SANDBOX_PROVIDERS: &[&str] = &[
-    "none", "docker", "local-vm", "e2b", "daytona", "boat", "wuying",
+    "none",
+    "os-sandbox",
+    "docker",
+    "local-vm",
+    "e2b",
+    "daytona",
+    "boat",
+    "wuying",
 ];
 
 pub const CORE_SERVICES: &[&str] = &["worker", "computer", "caddy"];

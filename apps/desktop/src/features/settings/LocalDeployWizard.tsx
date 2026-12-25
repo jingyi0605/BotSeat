@@ -29,8 +29,9 @@ import type { Locale } from "../../lib/theme";
 import type { SandboxMode } from "../../lib/types";
 
 const SANDBOX_OPTIONS: SandboxMode[] = [
-  "docker",
+  "os-sandbox",
   "none",
+  "docker",
   "local-vm",
   "e2b",
   "daytona",
@@ -68,8 +69,8 @@ export function LocalDeployWizard({
   const t = (key: AppMessageKey) => translate(locale, key);
 
   const [preflight, setPreflight] = useState<EnginePreflightSnapshot | null>(null);
-  const [engine, setEngine] = useState<"auto" | "external" | "managed">("auto");
-  const [sandboxProvider, setSandboxProvider] = useState<SandboxMode>("docker");
+  const [engine, setEngine] = useState<"native" | "auto" | "external" | "managed">("native");
+  const [sandboxProvider, setSandboxProvider] = useState<SandboxMode>("os-sandbox");
   const [apiPort, setApiPort] = useState("8787");
   const [installDir, setInstallDir] = useState("");
   const [ownerUsername, setOwnerUsername] = useState("owner");
@@ -279,7 +280,7 @@ export function LocalDeployWizard({
         <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>{actionRequired}</span>
-            {actionRequired.toLowerCase().includes("wsl") && (
+            {engine !== "native" && actionRequired.toLowerCase().includes("wsl") && (
               <Button
                 type="button"
                 variant="secondary"
@@ -345,6 +346,34 @@ export function LocalDeployWizard({
       )}
 
       <form onSubmit={(e) => void handleStart(e)} className="space-y-3.5">
+        <div className="space-y-1.5">
+          <div className="text-caption font-medium text-[var(--text-secondary)]">
+            {t("localDeployCloudComputerLabel")}
+          </div>
+          <SegmentedControl<"native" | "docker">
+            ariaLabel={t("localDeployCloudComputerLabel")}
+            size="xs"
+            value={sandboxProvider === "docker" ? "docker" : "native"}
+            onChange={(mode) => {
+              if (mode === "native") {
+                setEngine("native");
+                if (sandboxProvider === "docker") {
+                  setSandboxProvider("os-sandbox");
+                }
+              } else {
+                setSandboxProvider("docker");
+                if (engine === "native") {
+                  setEngine("auto");
+                }
+              }
+            }}
+            options={[
+              { value: "native", label: t("localDeployCloudComputerOff") },
+              { value: "docker", label: t("localDeployCloudComputerDocker") },
+            ]}
+          />
+        </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <Input
             label={t("localDeployOwnerUserLabel")}
@@ -383,12 +412,18 @@ export function LocalDeployWizard({
           <div className="text-caption font-medium text-[var(--text-secondary)]">
             {t("localDeployEngineLabel")}
           </div>
-          <SegmentedControl<"auto" | "external" | "managed">
+          <SegmentedControl<"native" | "auto" | "external" | "managed">
             ariaLabel={t("localDeployEngineLabel")}
             size="xs"
             value={engine}
-            onChange={setEngine}
+            onChange={(next) => {
+              setEngine(next);
+              if (next === "native" && sandboxProvider === "docker") {
+                setSandboxProvider("os-sandbox");
+              }
+            }}
             options={[
+              { value: "native", label: t("localDeployEngineNative") },
               { value: "auto", label: t("localDeployEngineAuto") },
               { value: "external", label: t("localDeployEngineExternal") },
               { value: "managed", label: t("localDeployEngineManaged") },
@@ -407,9 +442,20 @@ export function LocalDeployWizard({
                 type="button"
                 size="xs"
                 variant={sandboxProvider === mode ? "primary" : "secondary"}
-                onClick={() => setSandboxProvider(mode)}
+                onClick={() => {
+                  setSandboxProvider(mode);
+                  if (mode === "docker") {
+                    if (engine === "native") setEngine("auto");
+                  } else if (engine === "auto") {
+                    setEngine("native");
+                  }
+                }}
               >
-                {mode === "none" ? t("settingsServerSandboxNone") : mode}
+                {mode === "none"
+                  ? t("settingsServerSandboxNone")
+                  : mode === "os-sandbox"
+                    ? t("localDeploySandboxOsSandbox")
+                    : mode}
               </Button>
             ))}
           </div>

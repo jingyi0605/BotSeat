@@ -320,6 +320,25 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     expect(pwdInput.value).toBe("");
   });
 
+  it("defaults LocalDeployWizard to container-free native install when cloud computer is not enabled", async () => {
+    const bridge = createMockBridge();
+    render(<LocalDeployWizard locale="en-US" bridge={bridge} />);
+
+    const pwdInput = screen.getByLabelText(/Initial Owner Password/i) as HTMLInputElement;
+    fireEvent.change(pwdInput, { target: { value: "NativeStrongPass1!" } });
+    fireEvent.click(screen.getByRole("button", { name: /Start Local Deploy/i }));
+
+    await waitFor(() => {
+      expect(bridge.localDeployStart).toHaveBeenCalledWith(
+        expect.objectContaining({
+          engine: "native",
+          sandboxProvider: "os-sandbox",
+          ownerPassword: "NativeStrongPass1!",
+        }),
+      );
+    });
+  });
+
   it("renders live container metrics, blocks voice-local in Enterprise, disables external Docker autostart, and confirms purge", async () => {
     const bridge = createMockBridge();
 

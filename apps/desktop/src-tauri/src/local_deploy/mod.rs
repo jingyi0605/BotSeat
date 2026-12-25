@@ -57,8 +57,8 @@ impl Default for LocalInstallMeta {
         Self {
             installed: false,
             api_port: DEFAULT_LOCAL_API_PORT,
-            sandbox_provider: "docker".to_string(),
-            engine: "auto".to_string(),
+            sandbox_provider: "os-sandbox".to_string(),
+            engine: "native".to_string(),
             install_dir: String::new(),
             updated_at_ms: 0,
         }
@@ -1086,6 +1086,7 @@ pub async fn local_deploy_engines(
     window: WebviewWindow,
     manager: State<'_, LocalDeployManager>,
     api_port: Option<u16>,
+    include_container_engines: Option<bool>,
 ) -> DesktopResult<EnginePreflightSnapshot> {
     ensure_main_window(&window, "local_deploy_engines")?;
     let (cli_path, cli_available) = manager.resolve_cli_path();
@@ -1102,7 +1103,10 @@ pub async fn local_deploy_engines(
     .await
     .unwrap_or_default();
 
-    let (external_engine, managed_engine) = if cli_available {
+    // Spec 007.2 Property 1: Do NOT invoke `docker` / `limactl` / `wsl.exe` when opening the
+    // wizard in default container-free native mode; only probe container engines when requested.
+    let probe_containers = include_container_engines.unwrap_or(false);
+    let (external_engine, managed_engine) = if cli_available && probe_containers {
         let ext = manager
             .run_cli(
                 &[
@@ -1255,9 +1259,9 @@ pub async fn local_deploy_start(
     let _guard = manager.try_acquire_mutation_lock()?;
 
     let engine = request.engine.trim().to_ascii_lowercase();
-    if !matches!(engine.as_str(), "auto" | "external" | "managed") {
+    if !matches!(engine.as_str(), "auto" | "native" | "external" | "managed") {
         return Err(DesktopError::invalid_input(
-            "Engine must be auto, external, or managed",
+            "Engine must be auto, native, external, or managed",
         ));
     }
     let sandbox = validate_sandbox_provider(&request.sandbox_provider)?;

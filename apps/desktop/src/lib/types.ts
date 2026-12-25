@@ -1453,7 +1453,7 @@ export interface PluginSkillInput {
 // Spec 012 Task 2.3 — Settings, VNC Takeover, Live Voice, Shortcuts & Notify
 // ============================================================================
 
-export type SandboxMode = "none" | "docker" | "local-vm" | "e2b" | "daytona" | "boat" | "wuying";
+export type SandboxMode = "none" | "os-sandbox" | "docker" | "local-vm" | "e2b" | "daytona" | "boat" | "wuying";
 
 export interface ModelProviderItem {
   id: string;

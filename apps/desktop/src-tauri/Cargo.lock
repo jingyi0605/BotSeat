@@ -412,6 +412,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "botseat-core",
+ "botseat-os-sandbox",
  "bytes",
  "chrono",
  "futures-util",
@@ -437,6 +438,19 @@ dependencies = [
  "url",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "botseat-os-sandbox"
+version = "0.1.0"
+dependencies = [
+ "botseat-core",
+ "libc",
+ "serde",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
