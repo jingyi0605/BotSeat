@@ -86,6 +86,9 @@ import { SettingsModal, type SettingsTabId } from "../features/settings/Settings
 import { resolveDeepLinkTab } from "../features/settings/settingsNavigation";
 import { LibraryView } from "../features/workspace/LibraryView";
 import { PluginCenterModal, type PluginCenterView } from "../features/workspace/PluginsView";
+import { EnterpriseCenterModal } from "../features/enterprise/EnterpriseCenterModal";
+import { useEnterpriseBadge } from "../features/enterprise/useEnterpriseBadge";
+import { entTranslate } from "../i18n/enterprise";
 import { RoutinesView } from "../features/workspace/RoutinesView";
 import { useSidebarLayout } from "../features/workspace/useSidebarLayout";
 import {
@@ -678,6 +681,7 @@ export function WorkspaceShell({
     clearedChannelSeq,
     routineEventSeq,
     goalEventSeq,
+    enterpriseEventSeq,
     setActiveSection,
     selectBot,
     selectChannel,
@@ -740,6 +744,7 @@ export function WorkspaceShell({
   const [connectHover, setConnectHover] = useState(false);
   const [connectFocus, setConnectFocus] = useState(false);
   const [pluginsOpen, setPluginsOpen] = useState(false);
+  const [enterpriseCenterOpen, setEnterpriseCenterOpen] = useState(false);
   const [pluginsInitialView, setPluginsInitialView] = useState<PluginCenterView>("featured");
   const [storageComposerRefreshSeq, setStorageComposerRefreshSeq] = useState(0);
   const connectExpanded = pluginsOpen || connectHover || connectFocus;
@@ -839,6 +844,13 @@ export function WorkspaceShell({
     session?.spaceKind === "enterprise" ||
     snapshot?.spaceContext.spaceType === "enterprise" ||
     Boolean(snapshot?.capabilities.modelSettingsHidden);
+  // Personal spaces never mount the enterprise center and never poll its endpoints.
+  const enterpriseRefresh = enterpriseEventSeq + reconnectSeq;
+  const enterpriseBadge = useEnterpriseBadge(
+    enterprisePaused ? null : api,
+    isEnterprise,
+    enterpriseRefresh,
+  );
 
   const selectedChannel =
     snapshot?.channels.find((c) => c.id === selectedChannelId) ?? snapshot?.channels[0] ?? null;
@@ -1759,6 +1771,19 @@ export function WorkspaceShell({
                 >
                   {t("navLibrary")}
                 </DropdownMenuItem>
+                {isEnterprise && (
+                  <DropdownMenuItem
+                    icon={<Building2 strokeWidth={1.75} />}
+                    data-testid="account-menu-enterprise"
+                    onSelect={() => {
+                      setEnterpriseCenterOpen(true);
+                      closeSidebarOnMobile();
+                    }}
+                  >
+                    {entTranslate(locale, "centerTitle")}
+                    {enterpriseBadge > 0 ? ` · ${enterpriseBadge}` : ""}
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem
                   icon={<RefreshCw strokeWidth={1.75} />}
                   onSelect={() => void refreshSnapshot()}
@@ -2190,6 +2215,23 @@ export function WorkspaceShell({
           )}
         </>
       )}
+
+      {/* Enterprise collaboration center (enterprise spaces only) */}
+      <EnterpriseCenterModal
+        open={enterpriseCenterOpen}
+        onOpenChange={setEnterpriseCenterOpen}
+        isEnterprise={isEnterprise}
+        api={api}
+        locale={locale}
+        bots={snapshot?.bots ?? []}
+        enterprisePaused={enterprisePaused}
+        refreshSeq={enterpriseRefresh}
+        onOpenBot={(botId) => {
+          selectBot(botId);
+          setActiveSection("chat");
+        }}
+        onChanged={() => void refreshSnapshot()}
+      />
 
       {/* Floating Plugin Center */}
       <PluginCenterModal

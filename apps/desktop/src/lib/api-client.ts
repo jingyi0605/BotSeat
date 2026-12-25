@@ -489,6 +489,13 @@ export interface WorkspaceApi {
   desktopRunner?(runner: DesktopRunner): Promise<{ ids: string[]; assigned: string[] }>;
   desktopJob?(id: string, action: DesktopJobAction, receipt?: DesktopJobProof, bytes?: ArrayBuffer): Promise<DesktopJobResult>;
   getBaseUrl?(): string;
+  /**
+   * Generic authenticated JSON request. Used by the enterprise collaboration center
+   * (Spec 011.1); absent on the demo adapter, which therefore never reaches `/api/enterprise/*`.
+   */
+  requestJson?<T = unknown>(path: string, init?: RequestInit): Promise<T>;
+  /** Generic authenticated request returning the raw `Response` (multipart upload / binary download). */
+  requestRaw?(path: string, init?: RequestInit): Promise<Response>;
   // Spec 004 core endpoints
   getAuthConfig(): Promise<AuthConfigResponse>;
   login(username: string, password: string, action?: "login" | "setup"): Promise<LoginResponse>;
@@ -1137,6 +1144,49 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     }
 
     return parsed as T;
+  }
+
+  async requestJson<T = unknown>(path: string, init: RequestInit = {}): Promise<T> {
+    return this.request<T>(path, init);
+  }
+
+  async requestRaw(path: string, init: RequestInit = {}): Promise<Response> {
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        ...init,
+        credentials: "include",
+        headers: {
+          ...(this.buildHeaders() as Record<string, string>),
+          ...(init.headers as Record<string, string> | undefined),
+        },
+      });
+    } catch (err) {
+      throw new BotSeatApiError({
+        code: "network_unreachable",
+        message: err instanceof Error ? err.message : "Network request failed",
+        status: 0,
+      });
+    }
+    if (response.status === 401) this.onUnauthorized?.();
+    if (!response.ok) {
+      const text = await response.text();
+      type ErrBody = { code?: string; message?: string; details?: unknown };
+      let errObj: ErrBody | null = null;
+      try {
+        const parsed = JSON.parse(text) as { error?: ErrBody };
+        errObj = parsed.error ?? null;
+      } catch {
+        errObj = null;
+      }
+      throw new BotSeatApiError({
+        code: errObj?.code ?? `http_${response.status}`,
+        message: errObj?.message ?? (text || `Request failed (${response.status})`),
+        status: response.status,
+        details: errObj?.details,
+      });
+    }
+    return response;
   }
 
   async getAuthConfig(): Promise<AuthConfigResponse> {
