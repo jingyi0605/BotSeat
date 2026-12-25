@@ -1866,22 +1866,23 @@ mod author_tests {
     #[test]
     fn builtin_plugin_cards_expose_botseat_author() {
         let email = find_builtin_manifest("email").expect("built-in email plugin");
-        let card = plugin_card(&email, false, &[], false, false);
+        let card = plugin_card(&email, false, &[], false, false, false);
         assert_eq!(card["author"], "BotSeat");
+        assert_eq!(card["thirdParty"], false);
     }
 
     #[test]
     fn dingtalk_workspace_card_marks_connected_when_dws_is_connected() {
         let dt = find_builtin_manifest("dingtalk-workspace").expect("built-in dingtalk-workspace");
-        let disconnected = plugin_card(&dt, true, &[], false, false);
+        let disconnected = plugin_card(&dt, true, &[], false, false, false);
         assert_eq!(disconnected["connected"], false);
         assert!(disconnected["connectionStatus"].is_null());
 
-        let connected = plugin_card(&dt, true, &[], false, true);
+        let connected = plugin_card(&dt, true, &[], false, true, false);
         assert_eq!(connected["connected"], true);
         assert_eq!(connected["connectionStatus"], "ready");
 
-        let uninstalled = plugin_card(&dt, false, &[], false, true);
+        let uninstalled = plugin_card(&dt, false, &[], false, true, false);
         assert_eq!(uninstalled["connected"], false);
         assert!(uninstalled["connectionStatus"].is_null());
     }
