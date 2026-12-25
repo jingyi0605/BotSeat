@@ -4,6 +4,7 @@ import { Laptop, Monitor, Server } from "lucide-react";
 import { Button } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import { hostBridge, type BrowserNetworkSharingView } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
 import type {
   BrowserNetworkConfigView,
@@ -61,6 +62,29 @@ export function BrowserNetworkSection({
   const [testing, setTesting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [sharing, setSharing] = useState<BrowserNetworkSharingView | null>(null);
+  const [sharingBusy, setSharingBusy] = useState(false);
+
+  useEffect(() => {
+    if (isHostedWeb || !hostBridge.isDesktop) return;
+    let active = true;
+    const syncLocal = async () => {
+      try {
+        const next = await hostBridge.getBrowserNetworkSharingStatus?.();
+        if (active && next) setSharing(next);
+      } catch {
+        // Ignore transient IPC unavailability
+      }
+    };
+    void syncLocal();
+    const unsub = hostBridge.subscribeHostBridgeStatus?.((st) => {
+      if (active) setSharing(st.browserNetwork);
+    });
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [isHostedWeb]);
 
   useEffect(() => {
     if (!api?.getBrowserNetworkSettings) return;
@@ -332,16 +356,31 @@ export function BrowserNetworkSection({
 
         {!isHostedWeb ? (
           <label
-            className="bn-share bn-share-disabled"
-            title={t("settingsUnimplementedSpec013Hint")}
+            className={`bn-share${!sharing?.connected || sharingBusy ? " bn-share-disabled" : ""}`}
+            title={sharing?.lastError ?? undefined}
           >
             <span>{t("settingsCloudBrowserNetShareHost")}</span>
             <input
               type="checkbox"
               aria-label={t("settingsCloudBrowserNetShareHost")}
-              checked={false}
-              disabled
-              onChange={() => {}}
+              checked={Boolean(sharing?.sharingAllowed)}
+              disabled={!sharing?.connected || sharingBusy}
+              onChange={(e) => {
+                const enabled = e.target.checked;
+                setSharingBusy(true);
+                setError(null);
+                void hostBridge
+                  .setBrowserNetworkSharing?.(enabled)
+                  .then((next) => {
+                    if (next) setSharing(next);
+                    return api?.getBrowserNetworkSettings?.(computerId ?? undefined);
+                  })
+                  .then((refreshed) => {
+                    if (refreshed) setView(refreshed);
+                  })
+                  .catch((err) => setError((err as Error)?.message || String(err)))
+                  .finally(() => setSharingBusy(false));
+              }}
               className="bn-switch"
             />
           </label>

@@ -45,6 +45,8 @@ export default defineConfig({
         main: resolve(__dirname, "index.html"),
         screenbot: resolve(__dirname, "screenbot.html"),
         botdock: resolve(__dirname, "botdock.html"),
+        "screen-control-overlay": resolve(__dirname, "screen-control-overlay.html"),
+        "screen-control-confirm": resolve(__dirname, "screen-control-confirm.html"),
       },
       output: {
         manualChunks(id) {

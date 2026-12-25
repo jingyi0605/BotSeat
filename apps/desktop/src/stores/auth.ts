@@ -211,6 +211,9 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       setEnterprisePaused(false);
       setSession(null);
       setDemoApis({});
+      if (bridge.isDesktop) {
+        void bridge.stopHostBridge?.().catch(() => {});
+      }
       if (clearStoredToken && active && active.mode === "live") {
         // Clear BOTH the user-partitioned scope and the server-level `"session"` scope
         // so desktop Keyring never resurrects an expired/signed-out credential on next probe.
@@ -302,6 +305,16 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         setProbedConfig(params.config);
         setProbedServerUrl(params.serverUrl);
         setConnectToEnterprise(spaceKind === "enterprise");
+
+        if (bridge.isDesktop && params.serverUrl) {
+          void bridge
+            .configureHostBridge?.({
+              serverUrl: params.serverUrl,
+              spaceKind,
+              token: params.token,
+            })
+            .catch(() => {});
+        }
       }
       setSession({
         mode: params.mode,

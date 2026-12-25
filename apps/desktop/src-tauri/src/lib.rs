@@ -7,6 +7,8 @@ pub mod downloader;
 pub mod durable_send;
 pub mod error;
 pub mod glass;
+pub mod host_bridge;
+pub mod host_screen;
 pub mod link_favicons;
 pub mod local_deploy;
 pub mod migration;
@@ -75,6 +77,18 @@ pub fn run() {
                     }
                     _ => {}
                 }
+            } else if win.label() == window::HOST_SCREEN_CONFIRM_LABEL
+                && matches!(
+                    event,
+                    WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+                )
+            {
+                if let Some(mgr) = win
+                    .app_handle()
+                    .try_state::<host_bridge::DesktopHostBridgeManager>()
+                {
+                    mgr.cancel_active_screen_confirm();
+                }
             }
         })
         .setup(|app| {
@@ -91,6 +105,8 @@ pub fn run() {
             let plugin_oauth = plugin_oauth::DesktopPluginOAuth::default();
             let deep_link_state = deep_link::DeepLinkState::default();
             let updater_state = updater::DesktopUpdaterState::default();
+            let host_bridge_manager =
+                host_bridge::DesktopHostBridgeManager::from_app(app.handle(), &prefs_store);
 
             if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
                 if let Err(err) = glass::apply_window_glass(&main_win, &prefs_store) {
@@ -114,6 +130,7 @@ pub fn run() {
             app.manage(plugin_oauth);
             app.manage(deep_link_state);
             app.manage(updater_state);
+            app.manage(host_bridge_manager);
 
             // Initialize system tray (macOS monochrome template icon / Windows taskbar + shutdown hook)
             tray::init_system_tray(app.handle());
@@ -284,6 +301,18 @@ pub fn run() {
             link_favicons::link_favicon_fetch,
             open_asset::open_asset,
             open_asset::asset_applications,
+            host_bridge::host_bridge_configure,
+            host_bridge::host_bridge_stop,
+            host_bridge::host_bridge_status,
+            host_bridge::browser_network_sharing_status,
+            host_bridge::browser_network_set_sharing,
+            host_bridge::host_screen_set_enabled,
+            host_bridge::host_screen_request_permission,
+            host_bridge::host_screen_overlay_ready,
+            host_bridge::host_screen_stop,
+            host_bridge::host_screen_resume,
+            host_bridge::host_screen_confirm_ready,
+            host_bridge::host_screen_confirm_respond,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             document_job::document_device_name,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -296,6 +325,9 @@ pub fn run() {
         if let RunEvent::ExitRequested { .. } = event {
             if let Some(ctrl) = app_handle.try_state::<tray::TrayController>() {
                 ctrl.mark_quitting();
+            }
+            if let Some(hb) = app_handle.try_state::<host_bridge::DesktopHostBridgeManager>() {
+                tauri::async_runtime::block_on(hb.stop());
             }
         }
     });

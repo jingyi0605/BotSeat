@@ -3,7 +3,7 @@ import { Monitor, Smartphone, Trash2 } from "lucide-react";
 import { Badge, Banner, Button, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
-import type { HostBridge } from "../../lib/host-bridge";
+import type { DesktopHostBridgeStatusView, HostBridge } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
 import type {
   AutomationWebhookPublicUrlCheck,
@@ -87,15 +87,43 @@ export function ServerSection({
   const [pluginWebhookDraft, setPluginWebhookDraft] = useState("");
   const [pluginWebhookBusy, setPluginWebhookBusy] = useState(false);
 
-  // Enrolled devices
+  // Enrolled devices & manual bridge address
   const [machines, setMachines] = useState<HostMachinePublicView[]>([]);
   const [machinesBusy, setMachinesBusy] = useState(false);
+  const [localBridgeStatus, setLocalBridgeStatus] = useState<DesktopHostBridgeStatusView | null>(
+    null,
+  );
+  const [manualBridgeDraft, setManualBridgeDraft] = useState("");
+  const [manualBridgeBusy, setManualBridgeBusy] = useState(false);
+  const [manualBridgeError, setManualBridgeError] = useState<string | null>(null);
+  const [manualBridgeSaved, setManualBridgeSaved] = useState(false);
 
   const loadMachines = useCallback(async () => {
     if (!api?.listMachines) return;
     const list = await api.listMachines().catch(() => []);
     setMachines(list);
   }, [api]);
+
+  useEffect(() => {
+    if (isHostedWeb || !bridge.isDesktop) return;
+    let active = true;
+    void bridge
+      .getHostBridgeStatus?.()
+      .then((st) => {
+        if (active && st) setLocalBridgeStatus(st);
+      })
+      .catch(() => {});
+    const unsub = bridge.subscribeHostBridgeStatus?.((st) => {
+      if (active) {
+        setLocalBridgeStatus(st);
+        void loadMachines();
+      }
+    });
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [bridge, isHostedWeb, loadMachines]);
 
   useEffect(() => {
     if (!api) return;
@@ -472,6 +500,17 @@ export function ServerSection({
           {t("settingsServerDevicesSection")}
         </SectionLabel>
         <SettingsGroup>
+          {!isHostedWeb && localBridgeStatus && !localBridgeStatus.connected ? (
+            <div role="status" className="py-2 text-[12px] text-[var(--text-secondary)]">
+              {localBridgeStatus.error
+                ? localBridgeStatus.error
+                : localBridgeStatus.configured
+                  ? locale === "zh-CN"
+                    ? "正在连接本机宿主机桥接…"
+                    : "Connecting this computer…"
+                  : null}
+            </div>
+          ) : null}
           {machines.length === 0 ? (
             <div className="py-3 text-[12px] text-[var(--text-tertiary)]">
               {t("settingsServerDevicesEmpty")}
@@ -533,28 +572,66 @@ export function ServerSection({
         </SettingsGroup>
       </div>
 
-      {/* 8. Advanced (Manual Bridge URL & Box Display — Unimplemented) */}
+      {/* 8. Advanced (Manual Bridge URL & Box Display) */}
       <div>
         <SectionLabel>{t("settingsServerAdvancedSection")}</SectionLabel>
         <SettingsGroup>
           <SettingsRow
             stackControl
             title={t("settingsServerManualBridgeTitle")}
-            description={t("settingsServerManualBridgeDesc")}
-            unimplemented
-            unimplementedReasonKey="settingsUnimplementedBackendHint"
+            description={
+              manualBridgeError
+                ? manualBridgeError
+                : manualBridgeSaved
+                  ? `${t("settingsSavedFeedback")} · ${t("settingsServerManualBridgeDesc")}`
+                  : t("settingsServerManualBridgeDesc")
+            }
             locale={locale}
             control={
-              <div className="flex items-center gap-2">
+              <form
+                className="flex items-center gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = manualBridgeDraft.trim();
+                  if (!trimmed || !api?.registerManualMachine || manualBridgeBusy) return;
+                  setManualBridgeBusy(true);
+                  setManualBridgeError(null);
+                  setManualBridgeSaved(false);
+                  void api
+                    .registerManualMachine(trimmed)
+                    .then(() => {
+                      setManualBridgeDraft("");
+                      setManualBridgeSaved(true);
+                      return loadMachines();
+                    })
+                    .catch((err) => {
+                      setManualBridgeError((err as Error)?.message || String(err));
+                    })
+                    .finally(() => setManualBridgeBusy(false));
+                }}
+              >
                 <input
-                  disabled
+                  aria-label={t("settingsServerManualBridgeTitle")}
+                  type="url"
+                  value={manualBridgeDraft}
+                  onChange={(e) => {
+                    setManualBridgeDraft(e.target.value);
+                    setManualBridgeError(null);
+                    setManualBridgeSaved(false);
+                  }}
                   placeholder="http://computer.local:port"
-                  className="bs-settings-input w-[200px]"
+                  className="bs-settings-input w-[220px]"
                 />
-                <Button variant="secondary" size="xs" disabled>
+                <Button
+                  type="submit"
+                  variant="secondary"
+                  size="xs"
+                  loading={manualBridgeBusy}
+                  disabled={!manualBridgeDraft.trim() || !api?.registerManualMachine}
+                >
                   {t("settingsSaveBtn")}
                 </Button>
-              </div>
+              </form>
             }
           />
           <SettingsRow

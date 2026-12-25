@@ -163,6 +163,7 @@ async function webStagingPrunePrefix(prefix: string, keepKeys: Set<string>): Pro
 
 export interface HostPrefs {
   localComputerControl?: Record<string, number>;
+  hostScreenEnabled?: boolean;
   locale: Locale;
   theme: AppearanceMode;
   accent: AccentColor;
@@ -412,6 +413,33 @@ export interface AssetApplication {
   icon: string | null;
 }
 
+export interface BrowserNetworkSharingView {
+  supported: boolean;
+  connected: boolean;
+  sharingAllowed: boolean;
+  providing: boolean;
+  serverUrl: string | null;
+  deploymentId: string | null;
+  activeStreams: number;
+  lastError: string | null;
+}
+
+export interface DesktopHostBridgeStatusView {
+  machineId: string;
+  label: string;
+  configured: boolean;
+  connected: boolean;
+  spaceKind: SpaceKind | null;
+  error: string | null;
+  screenEnabled: boolean;
+  screenSessionState: "idle" | "active" | "stopped";
+  screenPermissions: {
+    screenRecording: boolean;
+    accessibility: boolean;
+  };
+  browserNetwork: BrowserNetworkSharingView;
+}
+
 export interface HostBridge {
   readonly isDesktop: boolean;
   readonly isHostedWeb: boolean;
@@ -636,6 +664,22 @@ export interface HostBridge {
   takePendingDeepLink?(): Promise<DeepLinkRouteEvent | null>;
   subscribeDeepLink?(cb: (route: DeepLinkRouteEvent) => void): () => void;
   subscribeTrayFirstHide?(cb: () => void): () => void;
+  // Spec 013.1 — Desktop Host Bridge, Browser Network Sharing & Local Screen Control
+  configureHostBridge?(req: {
+    serverUrl: string;
+    spaceKind: SpaceKind;
+    token?: string | null;
+    label?: string | null;
+  }): Promise<DesktopHostBridgeStatusView | null>;
+  stopHostBridge?(): Promise<void>;
+  getHostBridgeStatus?(): Promise<DesktopHostBridgeStatusView | null>;
+  subscribeHostBridgeStatus?(cb: (status: DesktopHostBridgeStatusView) => void): () => void;
+  getBrowserNetworkSharingStatus?(): Promise<BrowserNetworkSharingView | null>;
+  setBrowserNetworkSharing?(enabled: boolean): Promise<BrowserNetworkSharingView>;
+  setHostScreenEnabled?(enabled: boolean): Promise<DesktopHostBridgeStatusView | null>;
+  requestHostScreenPermission?(
+    permission: "screenRecording" | "accessibility",
+  ): Promise<DesktopHostBridgeStatusView | null>;
 }
 
 export const hostBridge: HostBridge = {
@@ -1497,5 +1541,64 @@ export const hostBridge: HostBridge = {
       disposed = true;
       unsub?.();
     };
+  },
+
+  async configureHostBridge(req): Promise<DesktopHostBridgeStatusView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<DesktopHostBridgeStatusView>("host_bridge_configure", {
+      req: {
+        serverUrl: req.serverUrl,
+        spaceKind: req.spaceKind,
+        token: req.token ?? null,
+        label: req.label ?? null,
+      },
+    });
+  },
+
+  async stopHostBridge(): Promise<void> {
+    if (!isTauriDesktop()) return;
+    await invoke<void>("host_bridge_stop");
+  },
+
+  async getHostBridgeStatus(): Promise<DesktopHostBridgeStatusView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<DesktopHostBridgeStatusView>("host_bridge_status");
+  },
+
+  subscribeHostBridgeStatus(cb): () => void {
+    if (!isTauriDesktop()) return () => {};
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    void listen<DesktopHostBridgeStatusView>("host-bridge:status-changed", (ev) => {
+      if (!disposed) cb(ev.payload);
+    }).then((u) => {
+      if (disposed) u();
+      else unsub = u;
+    });
+    return () => {
+      disposed = true;
+      unsub?.();
+    };
+  },
+
+  async getBrowserNetworkSharingStatus(): Promise<BrowserNetworkSharingView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<BrowserNetworkSharingView>("browser_network_sharing_status");
+  },
+
+  async setBrowserNetworkSharing(enabled: boolean): Promise<BrowserNetworkSharingView> {
+    return invoke<BrowserNetworkSharingView>("browser_network_set_sharing", { enabled });
+  },
+
+  async setHostScreenEnabled(enabled: boolean): Promise<DesktopHostBridgeStatusView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<DesktopHostBridgeStatusView>("host_screen_set_enabled", { enabled });
+  },
+
+  async requestHostScreenPermission(
+    permission: "screenRecording" | "accessibility",
+  ): Promise<DesktopHostBridgeStatusView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<DesktopHostBridgeStatusView>("host_screen_request_permission", { permission });
   },
 };

@@ -15,6 +15,7 @@ import {
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import { BotSeatApiError, type WorkspaceApi } from "../../lib/api-client";
+import { hostBridge, type DesktopHostBridgeStatusView } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
 import type {
   CloudComputerTelemetryItem,
@@ -738,6 +739,26 @@ export function CloudComputersSection({
   const control = useContext(LocalControl);
   const [savingControl, setSavingControl] = useState(false);
   const [controlError, setControlError] = useState("");
+  const [hostStatus, setHostStatus] = useState<DesktopHostBridgeStatusView | null>(null);
+  const [permBusy, setPermBusy] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isHostedWeb || !hostBridge.isDesktop) return;
+    let active = true;
+    void hostBridge
+      .getHostBridgeStatus?.()
+      .then((st) => {
+        if (active && st) setHostStatus(st);
+      })
+      .catch(() => {});
+    const unsub = hostBridge.subscribeHostBridgeStatus?.((st) => {
+      if (active) setHostStatus(st);
+    });
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [isHostedWeb]);
   const [computers, setComputers] = useState<ExecutionEnvironmentView[]>([]);
   const [telemetry, setTelemetry] = useState<Record<string, CloudComputerTelemetryItem>>({});
   const [testResults, setTestResults] = useState<Record<string, ExecutionEnvironmentTestResult>>(
@@ -1119,20 +1140,22 @@ export function CloudComputersSection({
               stackControl
               anchor="computers"
               title={t("settingsYourComputerCurrentTitle")}
-              description={t("settingsYourComputerCurrentDesc")}
-              unimplemented
-              unimplementedReasonKey="settingsUnimplementedSpec013Hint"
+              description={
+                hostStatus
+                  ? `${hostStatus.connected ? t("settingsCloudOnline") : t("settingsCloudOffline")} · ${hostStatus.machineId}`
+                  : t("settingsYourComputerCurrentDesc")
+              }
               locale={locale}
               control={
                 <div className="flex items-center gap-2">
                   <input
-                    disabled
-                    value={settings?.localComputer?.deviceName ?? "Local Computer"}
-                    className="bs-settings-input w-[180px]"
+                    readOnly
+                    aria-label={t("settingsYourComputerCurrentTitle")}
+                    value={
+                      hostStatus?.label ?? settings?.localComputer?.deviceName ?? "Local Computer"
+                    }
+                    className="bs-settings-input w-[200px]"
                   />
-                  <Button variant="secondary" size="xs" disabled>
-                    {t("settingsSaveBtn")}
-                  </Button>
                 </div>
               }
             />
@@ -1193,14 +1216,22 @@ export function CloudComputersSection({
                   locale={locale}
                   control={
                     <Switch
-                      checked={control.after != null}
-                      disabled={!control.ready || !control.setEnabled || savingControl}
+                      checked={
+                        hostStatus ? hostStatus.screenEnabled : control.after != null
+                      }
+                      disabled={(!hostStatus && (!control.ready || !control.setEnabled)) || savingControl}
                       ariaLabel={t("settingsYourComputerScreenToggle")}
                       onCheckedChange={async (value) => {
                         setSavingControl(true);
                         setControlError("");
                         try {
-                          await control.setEnabled?.(value);
+                          if (hostBridge.isDesktop && hostBridge.setHostScreenEnabled) {
+                            const updated = await hostBridge.setHostScreenEnabled(value);
+                            if (updated) setHostStatus(updated);
+                          }
+                          if (control.setEnabled) {
+                            await control.setEnabled(value);
+                          }
                         } catch (err) {
                           setControlError((err as Error)?.message || String(err));
                         } finally {
@@ -1213,13 +1244,51 @@ export function CloudComputersSection({
                 {controlError && <p role="alert">{controlError}</p>}
                 <SettingsRow
                   title={t("settingsYourComputerScreenPerms")}
-                  unimplemented
-                  unimplementedReasonKey="settingsUnimplementedSpec013Hint"
+                  description={
+                    hostStatus
+                      ? locale === "zh-CN"
+                        ? `屏幕录制：${hostStatus.screenPermissions.screenRecording ? "已授权" : "未授权"} · 辅助功能：${hostStatus.screenPermissions.accessibility ? "已授权" : "未授权"}`
+                        : `Screen Recording: ${hostStatus.screenPermissions.screenRecording ? "Granted" : "Not granted"} · Accessibility: ${hostStatus.screenPermissions.accessibility ? "Granted" : "Not granted"}`
+                      : undefined
+                  }
                   locale={locale}
                   control={
-                    <Button variant="secondary" size="xs" disabled>
-                      {t("settingsManageBtn")}
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        loading={permBusy === "screenRecording"}
+                        disabled={!hostBridge.isDesktop || permBusy !== null}
+                        onClick={() => {
+                          setPermBusy("screenRecording");
+                          void hostBridge
+                            .requestHostScreenPermission?.("screenRecording")
+                            .then((st) => {
+                              if (st) setHostStatus(st);
+                            })
+                            .finally(() => setPermBusy(null));
+                        }}
+                      >
+                        {locale === "zh-CN" ? "屏幕录制权限" : "Screen Recording"}
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        loading={permBusy === "accessibility"}
+                        disabled={!hostBridge.isDesktop || permBusy !== null}
+                        onClick={() => {
+                          setPermBusy("accessibility");
+                          void hostBridge
+                            .requestHostScreenPermission?.("accessibility")
+                            .then((st) => {
+                              if (st) setHostStatus(st);
+                            })
+                            .finally(() => setPermBusy(null));
+                        }}
+                      >
+                        {locale === "zh-CN" ? "辅助功能权限" : "Accessibility"}
+                      </Button>
+                    </div>
                   }
                 />
               </SettingsGroup>

@@ -8,6 +8,9 @@ pub const SCREENBOT_WINDOW_LABEL: &str = "screenbot";
 pub const BOTDOCK_CAPSULE_LABEL: &str = "botdock-capsule";
 pub const BOTDOCK_INVITATION_LABEL: &str = "botdock-invitation";
 pub const BOTDOCK_COMPOSER_LABEL: &str = "botdock-composer";
+pub const HOST_SCREEN_OVERLAY_LABEL: &str = "host-screen-overlay";
+pub const HOST_SCREEN_BORDER_LABEL: &str = "host-screen-border";
+pub const HOST_SCREEN_CONFIRM_LABEL: &str = "host-screen-confirm";
 
 pub const REGISTERED_WINDOW_LABELS: &[&str] = &[
     MAIN_WINDOW_LABEL,
@@ -15,7 +18,9 @@ pub const REGISTERED_WINDOW_LABELS: &[&str] = &[
     BOTDOCK_CAPSULE_LABEL,
     BOTDOCK_INVITATION_LABEL,
     BOTDOCK_COMPOSER_LABEL,
-    "host-screen-confirm",
+    HOST_SCREEN_OVERLAY_LABEL,
+    HOST_SCREEN_BORDER_LABEL,
+    HOST_SCREEN_CONFIRM_LABEL,
 ];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -196,6 +201,56 @@ pub fn configure_overlay_panel_window(window: &WebviewWindow, focusable: bool) {
     }
 }
 
+/// Marks an overlay or confirmation window as capture-proof so screenshots sent to models
+/// never include the control border, status pill, or confirmation dialog (`FP-090`):
+/// - macOS: `NSWindowSharingNone` (`setSharingType: 0`)
+/// - Windows: `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` (`0x00000011`)
+pub fn set_window_capture_excluded(window: &WebviewWindow, excluded: bool) {
+    let _ = window.set_content_protected(excluded);
+
+    #[cfg(target_os = "macos")]
+    {
+        let win_clone = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            use objc2::msg_send;
+            use objc2::runtime::AnyObject;
+
+            if let Ok(raw) = win_clone.ns_window() {
+                let ns_win = raw as *mut AnyObject;
+                if !ns_win.is_null() {
+                    unsafe {
+                        // NSWindowSharingNone = 0, NSWindowSharingReadOnly = 1
+                        let sharing_type: usize = if excluded { 0 } else { 1 };
+                        let _: () = msg_send![ns_win, setSharingType: sharing_type];
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WINDOW_DISPLAY_AFFINITY,
+        };
+        const WDA_NONE: u32 = 0x0000_0000;
+        const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+
+        if let Ok(raw) = window.hwnd() {
+            let hwnd = HWND(raw.0 as *mut _);
+            let affinity = WINDOW_DISPLAY_AFFINITY(if excluded {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            });
+            unsafe {
+                let _ = SetWindowDisplayAffinity(hwnd, affinity);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,11 +264,15 @@ mod tests {
             "botdock-capsule",
             "botdock-invitation",
             "botdock-composer",
+            "host-screen-overlay",
+            "host-screen-border",
             "host-screen-confirm",
             "unknown",
         ] {
             let err = ensure_main_window_label(overlay, "auth_store_read").unwrap_err();
             assert_eq!(err.code, "FORBIDDEN_WINDOW");
+            let hb_err = ensure_main_window_label(overlay, "host_bridge_configure").unwrap_err();
+            assert_eq!(hb_err.code, "FORBIDDEN_WINDOW");
         }
     }
 

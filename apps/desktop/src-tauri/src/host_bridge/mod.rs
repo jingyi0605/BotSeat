@@ -1,0 +1,1196 @@
+//! Production Tauri v2 host bridge runtime manager (`Spec 013.1`, `FP-090`/`091`/`092`/`095`/`098`):
+//! - Resolves/persists hardware-fingerprint stable `machineId` (`0600` atomic file)
+//! - Auto-enrolls on live sign-in, runs `HostBridgeWorker` outbound long-poll with reconnect backoff
+//! - Wires `ChromeCookieCollector` (macOS Keychain / Windows DPAPI / Linux Secret Service)
+//! - Wires `ScreenController` + native `DesktopHostScreenPlatform` + capture-proof overlays/confirm
+//! - Runs `BrowserNetworkProviderEngine` + `NetworkConsentStore` + 5s `DesktopNetworkWatcher`
+//! - Exposes optional local HTTP bridge (`BOTSEAT_HOST_BRIDGE_PORT`) for manual bridge testing
+//! - Immediately aborts shell process trees, file transfers, browser tunnel & screen control on sign-out/revoke/quit.
+
+pub mod cookies;
+pub mod local_bridge;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use botseat_core::enums::HostDeviceKind;
+use botseat_core::host_bridge::{
+    DEFAULT_STREAM_WINDOW, HostScreenCapability, HostScreenPermissions, ScreenSessionState,
+};
+use botseat_host_bridge::browser_network::{
+    BrowserNetworkProviderConfig, BrowserNetworkProviderEngine, DesktopNetworkWatcher,
+    NetworkConsentStore,
+};
+use botseat_host_bridge::chrome_cookies::ChromeCookieCollector;
+use botseat_host_bridge::enrollment::EnrollRequestPayload;
+use botseat_host_bridge::screen::{
+    HostScreenFrameStream, ScreenController, ScreenControllerConfig, ScreenStreamPublishConfig,
+    UserInputEvent,
+};
+use botseat_host_bridge::{
+    HostBridgeDispatcher, HostBridgeWorker, HostCapabilityHandler, IdentityResolveOptions,
+    MachineEnrollmentClient, NativeActionReceipts, ResolvedMachineIdentity,
+    SystemHardwareIdProvider, resolve_or_persist_machine_identity,
+};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tokio::sync::{Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use self::cookies::DesktopCookieKeyProvider;
+use self::local_bridge::{LocalBridgeConfig, spawn_local_bridge_server};
+use crate::error::{DesktopError, DesktopResult};
+use crate::host_screen::DesktopHostScreenPlatform;
+use crate::prefs::{DesktopPrefsPatch, PrefsStore};
+use crate::window::{
+    HOST_SCREEN_BORDER_LABEL, HOST_SCREEN_CONFIRM_LABEL, HOST_SCREEN_OVERLAY_LABEL,
+    MAIN_WINDOW_LABEL, ensure_main_window, ensure_window_in,
+};
+
+pub const EVENT_HOST_BRIDGE_STATUS_CHANGED: &str = "host-bridge:status-changed";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenPermissionsView {
+    pub screen_recording: bool,
+    pub accessibility: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserNetworkSharingView {
+    pub supported: bool,
+    pub connected: bool,
+    pub sharing_allowed: bool,
+    pub providing: bool,
+    pub server_url: Option<String>,
+    pub deployment_id: Option<String>,
+    pub active_streams: usize,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopHostBridgeStatusView {
+    pub machine_id: String,
+    pub label: String,
+    pub configured: bool,
+    pub connected: bool,
+    pub space_kind: Option<String>,
+    pub error: Option<String>,
+    pub screen_enabled: bool,
+    pub screen_session_state: String,
+    pub screen_permissions: ScreenPermissionsView,
+    pub browser_network: BrowserNetworkSharingView,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostBridgeConfigureRequest {
+    pub server_url: String,
+    pub space_kind: String, // "personal" | "enterprise"
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SessionConfig {
+    server_url: String,
+    is_enterprise: bool,
+    token: Option<String>,
+    label: String,
+}
+
+struct ActiveConnectionRuntime {
+    server_url: String,
+    client: MachineEnrollmentClient,
+    deployment_id: Option<Uuid>,
+    bn_cancel: Option<CancellationToken>,
+    bn_engine: Option<Arc<BrowserNetworkProviderEngine>>,
+    screen_stream_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct ManagerState {
+    generation: u64,
+    session: Option<SessionConfig>,
+    loop_cancel: Option<CancellationToken>,
+    connected: bool,
+    last_error: Option<String>,
+    active_conn: Option<ActiveConnectionRuntime>,
+    screen_enabled: bool,
+}
+
+pub struct DesktopHostBridgeManager {
+    app: AppHandle,
+    identity: ResolvedMachineIdentity,
+    default_label: String,
+    consent_store: Arc<NetworkConsentStore>,
+    receipts: Arc<NativeActionReceipts>,
+    screen_platform: Arc<DesktopHostScreenPlatform>,
+    screen_controller: Arc<ScreenController>,
+    screen_cap_slot: Arc<RwLock<Option<HostScreenCapability>>>,
+    state: Arc<Mutex<ManagerState>>,
+}
+
+impl DesktopHostBridgeManager {
+    pub fn from_app(app: &AppHandle, prefs: &PrefsStore) -> Self {
+        let app_data = app
+            .path()
+            .app_data_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("botseat-desktop"));
+        let isolated = std::env::args().any(|a| a.starts_with("--user-data-dir"));
+        let opts = IdentityResolveOptions {
+            app_data_path: Some(app_data.clone()),
+            user_data_path: if isolated {
+                app_data.join("isolated-identity")
+            } else {
+                app_data.clone()
+            },
+            explicit_user_data_dir_flag: isolated,
+        };
+        let identity = resolve_or_persist_machine_identity(&opts, &SystemHardwareIdProvider)
+            .unwrap_or_else(|err| {
+                tracing::warn!("Fallback machine identity after error: {err}");
+                ResolvedMachineIdentity {
+                    machine_id: Uuid::now_v7(),
+                    hardware_fingerprint: None,
+                    is_isolated: true,
+                    identity_path: app_data.join("machine-id"),
+                }
+            });
+
+        let default_label = detect_host_label();
+        let consent_store = Arc::new(
+            NetworkConsentStore::open(app_data.join("browser-network-consent.json"))
+                .expect("consent store path must initialize"),
+        );
+        let receipts = Arc::new(
+            NativeActionReceipts::open(app_data.join("host-action-receipts.json"))
+                .expect("receipts store path must initialize"),
+        );
+
+        let screen_platform = Arc::new(DesktopHostScreenPlatform::new(app.clone()));
+        let screen_frame_stream = Arc::new(HostScreenFrameStream::new(false));
+        let screen_cfg =
+            ScreenControllerConfig::new(identity.machine_id.to_string(), default_label.clone());
+        let screen_controller = Arc::new(
+            ScreenController::new(screen_cfg, screen_platform.clone())
+                .with_confirm_responder(screen_platform.confirm_responder().clone())
+                .with_frame_stream(screen_frame_stream),
+        );
+        screen_platform.attach_controller(&screen_controller);
+
+        let initial_screen_enabled = prefs.get().host_screen_enabled;
+        let ctrl_init = Arc::clone(&screen_controller);
+        tauri::async_runtime::spawn(async move {
+            ctrl_init.set_screen_enabled(initial_screen_enabled).await;
+        });
+
+        let manager = Self {
+            app: app.clone(),
+            identity,
+            default_label,
+            consent_store,
+            receipts,
+            screen_platform,
+            screen_controller,
+            screen_cap_slot: Arc::new(RwLock::new(None)),
+            state: Arc::new(Mutex::new(ManagerState {
+                generation: 0,
+                session: None,
+                loop_cancel: None,
+                connected: false,
+                last_error: None,
+                active_conn: None,
+                screen_enabled: initial_screen_enabled,
+            })),
+        };
+
+        // Optional local HTTP manual bridge listener (enabled only if explicitly requested via env)
+        if let Ok(port_str) = std::env::var("BOTSEAT_HOST_BRIDGE_PORT")
+            && let Ok(port) = port_str.trim().parse::<u16>()
+            && port > 0
+        {
+            let token = std::env::var("BOTSEAT_HOST_BRIDGE_TOKEN")
+                .or_else(|_| std::env::var("BOTSEAT_CONTROL_TOKEN"))
+                .unwrap_or_default();
+            let host = std::env::var("BOTSEAT_HOST_BRIDGE_HOST")
+                .unwrap_or_else(|_| "127.0.0.1".to_owned());
+            if let Ok(addr) = format!("{host}:{port}").parse::<SocketAddr>() {
+                let dummy_client =
+                    MachineEnrollmentClient::new("http://127.0.0.1:9").expect("valid dummy url");
+                let dispatcher = manager.build_dispatcher(false);
+                let worker = Arc::new(
+                    HostBridgeWorker::new(
+                        dummy_client,
+                        manager.identity.machine_id,
+                        manager.default_label.clone(),
+                        dispatcher,
+                    )
+                    .with_screen_controller(Arc::clone(&manager.screen_controller)),
+                );
+                let mid = manager.identity.machine_id;
+                let lbl = manager.default_label.clone();
+                tauri::async_runtime::spawn(async move {
+                    match spawn_local_bridge_server(
+                        LocalBridgeConfig {
+                            bind_addr: addr,
+                            bearer_token: token,
+                            machine_id: mid,
+                            label: lbl,
+                        },
+                        worker,
+                        CancellationToken::new(),
+                    )
+                    .await
+                    {
+                        Ok(bound) => {
+                            tracing::info!("Local manual host bridge listening on http://{bound}");
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed starting local manual host bridge: {e}");
+                        }
+                    }
+                });
+            }
+        }
+
+        manager
+    }
+
+    pub fn machine_id(&self) -> Uuid {
+        self.identity.machine_id
+    }
+
+    pub fn screen_platform(&self) -> &Arc<DesktopHostScreenPlatform> {
+        &self.screen_platform
+    }
+
+    pub fn screen_controller(&self) -> &Arc<ScreenController> {
+        &self.screen_controller
+    }
+
+    fn build_dispatcher(&self, is_enterprise: bool) -> Arc<HostBridgeDispatcher> {
+        let mut dispatcher = HostBridgeDispatcher::new().with_receipts(Arc::clone(&self.receipts));
+
+        if let Some(chrome_root) = ChromeCookieCollector::default_chrome_root() {
+            let collector = Arc::new(ChromeCookieCollector::new(
+                chrome_root,
+                Arc::new(DesktopCookieKeyProvider),
+            ));
+            dispatcher.register_capability("RequestCookieOriginApproval", collector);
+        }
+
+        if !is_enterprise {
+            let screen_handler: Arc<dyn HostCapabilityHandler> =
+                Arc::clone(&self.screen_controller) as Arc<dyn HostCapabilityHandler>;
+            dispatcher.register_capability("HostScreen", screen_handler);
+        }
+
+        Arc::new(dispatcher)
+    }
+
+    async fn compute_screen_capability(
+        &self,
+        is_enterprise: bool,
+        screen_enabled: bool,
+    ) -> Option<HostScreenCapability> {
+        if is_enterprise {
+            return None;
+        }
+        let perms = DesktopHostScreenPlatform::permissions_snapshot_sync();
+        Some(HostScreenCapability {
+            enabled: screen_enabled,
+            permissions: HostScreenPermissions {
+                screen_recording: perms.screen_recording,
+                accessibility: perms.accessibility,
+            },
+            routes_ready: Some(true),
+        })
+    }
+
+    /// Start or reconfigure the outbound host bridge loop for an authenticated live server session.
+    pub async fn configure(
+        &self,
+        req: HostBridgeConfigureRequest,
+    ) -> DesktopResult<DesktopHostBridgeStatusView> {
+        let normalized_url = normalize_http_origin(&req.server_url)?;
+        let is_enterprise = req.space_kind.eq_ignore_ascii_case("enterprise");
+        let label = req
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.default_label.clone());
+
+        let (gen_id, cancel_token, screen_enabled) = {
+            let mut st = self.state.lock().await;
+            let same_session = st.session.as_ref().is_some_and(|s| {
+                s.server_url == normalized_url
+                    && s.is_enterprise == is_enterprise
+                    && s.token == req.token
+                    && s.label == label
+            });
+            if same_session && st.loop_cancel.as_ref().is_some_and(|c| !c.is_cancelled()) {
+                drop(st);
+                return Ok(self.status().await);
+            }
+
+            // Tear down any previous connection cleanly
+            if let Some(prev_cancel) = st.loop_cancel.take() {
+                prev_cancel.cancel();
+            }
+            if let Some(mut active) = st.active_conn.take() {
+                if let Some(bn) = active.bn_cancel.take() {
+                    bn.cancel();
+                }
+                if let Some(h) = active.screen_stream_handle.take() {
+                    h.abort();
+                }
+                let client = active.client;
+                tauri::async_runtime::spawn(async move {
+                    let _ = client.disconnect().await;
+                });
+            }
+
+            st.generation += 1;
+            st.connected = false;
+            st.last_error = None;
+            st.session = Some(SessionConfig {
+                server_url: normalized_url.clone(),
+                is_enterprise,
+                token: req.token.clone(),
+                label: label.clone(),
+            });
+            let tok = CancellationToken::new();
+            st.loop_cancel = Some(tok.clone());
+            (st.generation, tok, st.screen_enabled)
+        };
+
+        let cap = self
+            .compute_screen_capability(is_enterprise, screen_enabled)
+            .await;
+        *self.screen_cap_slot.write().await = cap;
+        self.screen_controller
+            .set_screen_enabled(!is_enterprise && screen_enabled)
+            .await;
+
+        let runner = HostBridgeRunnerContext {
+            app: self.app.clone(),
+            identity: self.identity.clone(),
+            consent_store: Arc::clone(&self.consent_store),
+            screen_controller: Arc::clone(&self.screen_controller),
+            screen_cap_slot: Arc::clone(&self.screen_cap_slot),
+            dispatcher: self.build_dispatcher(is_enterprise),
+            state: Arc::clone(&self.state),
+        };
+        let cfg = SessionConfig {
+            server_url: normalized_url,
+            is_enterprise,
+            token: req.token,
+            label,
+        };
+
+        tauri::async_runtime::spawn(async move {
+            runner.run_reconnect_loop(gen_id, cfg, cancel_token).await;
+        });
+
+        let status = self.status().await;
+        self.emit_status(&status);
+        Ok(status)
+    }
+
+    /// Stop all host bridge activity (on sign-out, server switch, or app quit).
+    pub async fn stop(&self) {
+        let active_client = {
+            let mut st = self.state.lock().await;
+            st.generation += 1;
+            st.session = None;
+            st.connected = false;
+            st.last_error = None;
+            if let Some(c) = st.loop_cancel.take() {
+                c.cancel();
+            }
+            if let Some(mut active) = st.active_conn.take() {
+                if let Some(bn) = active.bn_cancel.take() {
+                    bn.cancel();
+                }
+                if let Some(h) = active.screen_stream_handle.take() {
+                    h.abort();
+                }
+                Some(active.client)
+            } else {
+                None
+            }
+        };
+
+        self.screen_controller.on_relay_disconnected().await;
+        self.screen_platform.overlay().hide_all();
+        self.screen_platform.confirm_responder().cancel_active();
+
+        if let Some(client) = active_client {
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.disconnect()).await;
+        }
+        let status = self.status().await;
+        self.emit_status(&status);
+    }
+
+    /// Toggle "Share this computer's network connection" (`FP-092`) for the currently connected server.
+    pub async fn set_browser_network_sharing(
+        &self,
+        enabled: bool,
+    ) -> DesktopResult<BrowserNetworkSharingView> {
+        let (server_url, deployment_id, client, was_running_cancel) = {
+            let mut st = self.state.lock().await;
+            let Some(ref mut active) = st.active_conn else {
+                return Err(DesktopError::invalid_input(
+                    "Connect this computer to a BotSeat server first.",
+                ));
+            };
+            let Some(dep_id) = active.deployment_id else {
+                return Err(DesktopError::invalid_input(
+                    "Server browser-network deployment identity is not ready yet.",
+                ));
+            };
+            let prev_cancel = if !enabled {
+                active.bn_engine = None;
+                active.bn_cancel.take()
+            } else {
+                None
+            };
+            (
+                active.server_url.clone(),
+                dep_id,
+                active.client.clone(),
+                prev_cancel,
+            )
+        };
+
+        if let Some(c) = was_running_cancel {
+            c.cancel();
+        }
+
+        self.consent_store
+            .set_consent(&server_url, deployment_id, enabled)
+            .map_err(|e| DesktopError::storage(e.to_string()))?;
+
+        if enabled
+            && let Some(creds) = client.credentials().await
+            && let Some(conn_id) = creds.connection_id
+        {
+            let mut st = self.state.lock().await;
+            if let Some(ref mut active) = st.active_conn
+                && active.server_url == server_url
+                && active.deployment_id == Some(deployment_id)
+            {
+                if let Some(old) = active.bn_cancel.take() {
+                    old.cancel();
+                }
+                let (bn_cancel, bn_engine) = spawn_browser_network_provider(
+                    BrowserNetworkProviderConfig {
+                        server_url: server_url.clone(),
+                        machine_id: creds.machine_id,
+                        credential: creds.credential,
+                        connection_id: conn_id,
+                        deployment_id,
+                        max_window: DEFAULT_STREAM_WINDOW,
+                    },
+                    Arc::clone(&self.consent_store),
+                );
+                active.bn_cancel = Some(bn_cancel);
+                active.bn_engine = Some(bn_engine);
+            }
+        }
+
+        let status = self.status().await;
+        self.emit_status(&status);
+        Ok(status.browser_network)
+    }
+
+    pub fn cancel_active_screen_confirm(&self) {
+        self.screen_platform.confirm_responder().cancel_active();
+    }
+
+    /// Toggle local screen control (`FP-090`) and immediately report a heartbeat.
+    pub async fn set_host_screen_enabled(
+        &self,
+        prefs: &PrefsStore,
+        enabled: bool,
+    ) -> DesktopResult<DesktopHostBridgeStatusView> {
+        let _ = prefs.update(DesktopPrefsPatch {
+            host_screen_enabled: Some(enabled),
+            ..Default::default()
+        })?;
+
+        let (is_enterprise, client_opt, server_url_opt, label, need_stream_start) = {
+            let mut st = self.state.lock().await;
+            st.screen_enabled = enabled;
+            let is_ent = st
+                .session
+                .as_ref()
+                .map(|s| s.is_enterprise)
+                .unwrap_or(false);
+            let lbl = st
+                .session
+                .as_ref()
+                .map(|s| s.label.clone())
+                .unwrap_or_else(|| self.default_label.clone());
+            let mut need_start = false;
+            let mut srv_url = None;
+            let mut cli = None;
+            if let Some(ref mut active) = st.active_conn {
+                cli = Some(active.client.clone());
+                srv_url = Some(active.server_url.clone());
+                if is_ent || !enabled {
+                    if let Some(handle) = active.screen_stream_handle.take() {
+                        handle.abort();
+                    }
+                } else if active.screen_stream_handle.is_none() {
+                    need_start = true;
+                }
+            }
+            (is_ent, cli, srv_url, lbl, need_start)
+        };
+
+        self.screen_controller
+            .set_screen_enabled(!is_enterprise && enabled)
+            .await;
+        let cap = self.compute_screen_capability(is_enterprise, enabled).await;
+        *self.screen_cap_slot.write().await = cap.clone();
+
+        if need_stream_start
+            && let (Some(client), Some(server_url)) = (&client_opt, &server_url_opt)
+            && let Some(creds) = client.credentials().await
+            && let Some(conn_id) = creds.connection_id
+        {
+            let publish_cfg = ScreenStreamPublishConfig {
+                server_url: server_url.clone(),
+                machine_id: creds.machine_id,
+                credential: creds.credential,
+                connection_id: conn_id,
+            };
+            if let Ok(handle) = self
+                .screen_controller
+                .frame_stream()
+                .connect_outbound(&publish_cfg)
+                .await
+            {
+                let mut st = self.state.lock().await;
+                if st.screen_enabled
+                    && !is_enterprise
+                    && let Some(ref mut active) = st.active_conn
+                    && active.server_url == *server_url
+                {
+                    if let Some(prev) = active.screen_stream_handle.replace(handle) {
+                        prev.abort();
+                    }
+                } else {
+                    handle.abort();
+                }
+            }
+        }
+
+        if let Some(client) = client_opt {
+            let _ = client.heartbeat(&label, cap.as_ref()).await;
+        }
+
+        let status = self.status().await;
+        self.emit_status(&status);
+        Ok(status)
+    }
+
+    /// Trigger macOS TCC permission guidance and immediately push updated capabilities via heartbeat.
+    pub async fn request_host_screen_permission(
+        &self,
+        permission: &str,
+    ) -> DesktopResult<DesktopHostBridgeStatusView> {
+        let perm = permission.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            DesktopHostScreenPlatform::request_permission_sync(&perm)
+        })
+        .await;
+
+        let (is_enterprise, screen_enabled, client_opt, label) = {
+            let st = self.state.lock().await;
+            (
+                st.session
+                    .as_ref()
+                    .map(|s| s.is_enterprise)
+                    .unwrap_or(false),
+                st.screen_enabled,
+                st.active_conn.as_ref().map(|a| a.client.clone()),
+                st.session
+                    .as_ref()
+                    .map(|s| s.label.clone())
+                    .unwrap_or_else(|| self.default_label.clone()),
+            )
+        };
+        let cap = self
+            .compute_screen_capability(is_enterprise, screen_enabled)
+            .await;
+        *self.screen_cap_slot.write().await = cap.clone();
+        if let Some(client) = client_opt {
+            let _ = client.heartbeat(&label, cap.as_ref()).await;
+        }
+
+        let status = self.status().await;
+        self.emit_status(&status);
+        Ok(status)
+    }
+
+    pub async fn status(&self) -> DesktopHostBridgeStatusView {
+        let perms = DesktopHostScreenPlatform::permissions_snapshot_sync();
+        let screen_state = self.screen_controller.session_state().await;
+        let (configured, connected, space_kind, label, error, screen_enabled, bn_info) = {
+            let st = self.state.lock().await;
+            let configured = st.session.is_some();
+            let space_kind = st.session.as_ref().map(|s| {
+                if s.is_enterprise {
+                    "enterprise"
+                } else {
+                    "personal"
+                }
+                .to_owned()
+            });
+            let label = st
+                .session
+                .as_ref()
+                .map(|s| s.label.clone())
+                .unwrap_or_else(|| self.default_label.clone());
+            let bn = st
+                .active_conn
+                .as_ref()
+                .map(|a| (a.server_url.clone(), a.deployment_id, a.bn_engine.clone()));
+            (
+                configured,
+                st.connected,
+                space_kind,
+                label,
+                st.last_error.clone(),
+                st.screen_enabled,
+                bn,
+            )
+        };
+
+        let browser_network = if let Some((srv_url, dep_id, engine_opt)) = bn_info {
+            let allowed = dep_id
+                .and_then(|d| self.consent_store.is_consented(&srv_url, d).ok())
+                .unwrap_or(false);
+            let (providing, active_streams, bn_err) = if let Some(eng) = engine_opt {
+                let s = eng.status().await;
+                (s.connected, s.active_streams, s.last_error)
+            } else {
+                (false, 0, None)
+            };
+            BrowserNetworkSharingView {
+                supported: true,
+                connected: connected && dep_id.is_some(),
+                sharing_allowed: allowed,
+                providing,
+                server_url: Some(srv_url),
+                deployment_id: dep_id.map(|d| d.to_string()),
+                active_streams,
+                last_error: bn_err,
+            }
+        } else {
+            BrowserNetworkSharingView {
+                supported: true,
+                connected: false,
+                sharing_allowed: false,
+                providing: false,
+                server_url: None,
+                deployment_id: None,
+                active_streams: 0,
+                last_error: None,
+            }
+        };
+
+        DesktopHostBridgeStatusView {
+            machine_id: self.identity.machine_id.to_string(),
+            label,
+            configured,
+            connected,
+            space_kind,
+            error,
+            screen_enabled,
+            screen_session_state: match screen_state {
+                ScreenSessionState::Idle => "idle".to_owned(),
+                ScreenSessionState::Active => "active".to_owned(),
+                ScreenSessionState::Stopped => "stopped".to_owned(),
+            },
+            screen_permissions: ScreenPermissionsView {
+                screen_recording: perms.screen_recording,
+                accessibility: perms.accessibility,
+            },
+            browser_network,
+        }
+    }
+
+    fn emit_status(&self, status: &DesktopHostBridgeStatusView) {
+        if let Some(main_win) = self.app.get_webview_window(MAIN_WINDOW_LABEL) {
+            let _ = main_win.emit(EVENT_HOST_BRIDGE_STATUS_CHANGED, status);
+        }
+    }
+}
+
+struct HostBridgeRunnerContext {
+    app: AppHandle,
+    identity: ResolvedMachineIdentity,
+    consent_store: Arc<NetworkConsentStore>,
+    screen_controller: Arc<ScreenController>,
+    screen_cap_slot: Arc<RwLock<Option<HostScreenCapability>>>,
+    dispatcher: Arc<HostBridgeDispatcher>,
+    state: Arc<Mutex<ManagerState>>,
+}
+
+impl HostBridgeRunnerContext {
+    async fn run_reconnect_loop(self, gen_id: u64, cfg: SessionConfig, cancel: CancellationToken) {
+        let mut backoff_secs = 2u64;
+
+        while !cancel.is_cancelled() {
+            let res = self.run_single_session(gen_id, &cfg, cancel.clone()).await;
+            if cancel.is_cancelled() {
+                break;
+            }
+            let err_msg = res.err().map(|e| e.message().to_owned());
+            {
+                let mut st = self.state.lock().await;
+                if st.generation != gen_id {
+                    break;
+                }
+                st.connected = false;
+                st.last_error = err_msg;
+                if let Some(mut active) = st.active_conn.take() {
+                    if let Some(bn) = active.bn_cancel.take() {
+                        bn.cancel();
+                    }
+                    if let Some(h) = active.screen_stream_handle.take() {
+                        h.abort();
+                    }
+                }
+            }
+            self.emit_main_status_hint().await;
+
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+            }
+            backoff_secs = (backoff_secs * 2).min(15);
+        }
+    }
+
+    async fn run_single_session(
+        &self,
+        gen_id: u64,
+        cfg: &SessionConfig,
+        cancel: CancellationToken,
+    ) -> Result<(), botseat_core::CoreError> {
+        let client = MachineEnrollmentClient::new(&cfg.server_url)?;
+        let owner_token = cfg.token.as_deref().unwrap_or("");
+        let creds = client
+            .enroll(
+                owner_token,
+                &EnrollRequestPayload {
+                    machine_id: self.identity.machine_id,
+                    label: cfg.label.clone(),
+                    device_kind: HostDeviceKind::Desktop,
+                    hardware_fingerprint: self.identity.hardware_fingerprint.clone(),
+                },
+            )
+            .await?;
+
+        let conn_id = client.connect().await?;
+        let dep_id = client.fetch_browser_network_identity().await.ok();
+
+        // Start BrowserNetworkProviderEngine automatically if user previously consented for (serverUrl, deploymentId)
+        let mut bn_cancel = None;
+        let mut bn_engine = None;
+        if let Some(did) = dep_id
+            && self
+                .consent_store
+                .is_consented(&cfg.server_url, did)
+                .unwrap_or(false)
+        {
+            let (c, eng) = spawn_browser_network_provider(
+                BrowserNetworkProviderConfig {
+                    server_url: cfg.server_url.clone(),
+                    machine_id: creds.machine_id,
+                    credential: creds.credential.clone(),
+                    connection_id: conn_id,
+                    deployment_id: did,
+                    max_window: DEFAULT_STREAM_WINDOW,
+                },
+                Arc::clone(&self.consent_store),
+            );
+            bn_cancel = Some(c);
+            bn_engine = Some(eng);
+        }
+
+        // Start outbound screen stream publisher in personal space when screen control is enabled
+        let mut screen_stream_handle = None;
+        if !cfg.is_enterprise {
+            let cap_enabled = self
+                .screen_cap_slot
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|c| c.enabled);
+            if cap_enabled {
+                let publish_cfg = ScreenStreamPublishConfig {
+                    server_url: cfg.server_url.clone(),
+                    machine_id: creds.machine_id,
+                    credential: creds.credential.clone(),
+                    connection_id: conn_id,
+                };
+                if let Ok(handle) = self
+                    .screen_controller
+                    .frame_stream()
+                    .connect_outbound(&publish_cfg)
+                    .await
+                {
+                    screen_stream_handle = Some(handle);
+                }
+            }
+        }
+
+        {
+            let mut st = self.state.lock().await;
+            if st.generation != gen_id {
+                if let Some(c) = bn_cancel {
+                    c.cancel();
+                }
+                if let Some(h) = screen_stream_handle {
+                    h.abort();
+                }
+                let _ = client.disconnect().await;
+                return Ok(());
+            }
+            st.connected = true;
+            st.last_error = None;
+            st.active_conn = Some(ActiveConnectionRuntime {
+                server_url: cfg.server_url.clone(),
+                client: client.clone(),
+                deployment_id: dep_id,
+                bn_cancel,
+                bn_engine,
+                screen_stream_handle,
+            });
+        }
+
+        self.emit_main_status_hint().await;
+
+        let mut worker = HostBridgeWorker::new(
+            client.clone(),
+            creds.machine_id,
+            cfg.label.clone(),
+            Arc::clone(&self.dispatcher),
+        )
+        .with_screen_capability_handle(Arc::clone(&self.screen_cap_slot));
+
+        if !cfg.is_enterprise {
+            worker = worker.with_screen_controller(Arc::clone(&self.screen_controller));
+        }
+
+        let res = worker.run(cancel).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.disconnect()).await;
+        res
+    }
+
+    async fn emit_main_status_hint(&self) {
+        if let Some(mgr) = self.app.try_state::<DesktopHostBridgeManager>() {
+            let status = mgr.status().await;
+            mgr.emit_status(&status);
+        }
+    }
+}
+
+fn spawn_browser_network_provider(
+    cfg: BrowserNetworkProviderConfig,
+    consent_store: Arc<NetworkConsentStore>,
+) -> (CancellationToken, Arc<BrowserNetworkProviderEngine>) {
+    let cancel = CancellationToken::new();
+    let engine = Arc::new(BrowserNetworkProviderEngine::new(cfg));
+
+    // Main reconnect loop + 5-second desktop network interface change watcher (`FP-092`)
+    let eng_run = Arc::clone(&engine);
+    let cancel_run = cancel.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut backoff = 2u64;
+        while !cancel_run.is_cancelled() {
+            let session_cancel = cancel_run.child_token();
+            let watch_cancel = session_cancel.clone();
+            let watcher_task = tauri::async_runtime::spawn(async move {
+                let watcher = DesktopNetworkWatcher::new(Duration::from_secs(5));
+                watcher.watch(sample_non_loopback_addrs, watch_cancel).await;
+            });
+
+            let _ = eng_run
+                .run_session(Some(&consent_store), session_cancel.clone())
+                .await;
+            session_cancel.cancel();
+            watcher_task.abort();
+
+            if cancel_run.is_cancelled() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel_run.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+            }
+            backoff = (backoff * 2).min(15);
+        }
+    });
+
+    (cancel, engine)
+}
+
+fn sample_non_loopback_addrs() -> Vec<String> {
+    let mut addrs = Vec::new();
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("1.1.1.1:80").is_ok()
+        && let Ok(local) = sock.local_addr()
+        && !local.ip().is_loopback()
+    {
+        addrs.push(local.ip().to_string());
+    }
+    if let Ok(sock) = std::net::UdpSocket::bind("[::]:0")
+        && sock.connect("[2606:4700:4700::1111]:80").is_ok()
+        && let Ok(local) = sock.local_addr()
+        && !local.ip().is_loopback()
+    {
+        addrs.push(local.ip().to_string());
+    }
+    addrs
+}
+
+fn normalize_http_origin(raw: &str) -> DesktopResult<String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| DesktopError::invalid_input("Invalid server URL for host bridge"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(DesktopError::invalid_input(
+            "Host bridge server URL must use http:// or https://",
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| DesktopError::invalid_input("Host bridge server URL missing host"))?;
+    let origin = match parsed.port() {
+        Some(p) => format!("{}://{}:{}", parsed.scheme(), host, p),
+        None => format!("{}://{}", parsed.scheme(), host),
+    };
+    Ok(origin)
+}
+
+fn detect_host_label() -> String {
+    if let Ok(env_name) = std::env::var("BOTSEAT_HOST_LABEL")
+        && !env_name.trim().is_empty()
+    {
+        return env_name.trim().to_owned();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            && out.status.success()
+        {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("hostname").output()
+        && out.status.success()
+    {
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    "BotSeat Desktop".to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Tauri IPC commands (strict window-label isolation via `window.rs`)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn host_bridge_configure(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+    req: HostBridgeConfigureRequest,
+) -> DesktopResult<DesktopHostBridgeStatusView> {
+    ensure_main_window(&window, "host_bridge_configure")?;
+    mgr.configure(req).await
+}
+
+#[tauri::command]
+pub async fn host_bridge_stop(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+) -> DesktopResult<()> {
+    ensure_main_window(&window, "host_bridge_stop")?;
+    mgr.stop().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn host_bridge_status(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+) -> DesktopResult<DesktopHostBridgeStatusView> {
+    ensure_main_window(&window, "host_bridge_status")?;
+    Ok(mgr.status().await)
+}
+
+#[tauri::command]
+pub async fn browser_network_sharing_status(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+) -> DesktopResult<BrowserNetworkSharingView> {
+    ensure_main_window(&window, "browser_network_sharing_status")?;
+    Ok(mgr.status().await.browser_network)
+}
+
+#[tauri::command]
+pub async fn browser_network_set_sharing(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+    enabled: bool,
+) -> DesktopResult<BrowserNetworkSharingView> {
+    ensure_main_window(&window, "browser_network_set_sharing")?;
+    mgr.set_browser_network_sharing(enabled).await
+}
+
+#[tauri::command]
+pub async fn host_screen_set_enabled(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+    prefs: State<'_, PrefsStore>,
+    enabled: bool,
+) -> DesktopResult<DesktopHostBridgeStatusView> {
+    ensure_main_window(&window, "host_screen_set_enabled")?;
+    mgr.set_host_screen_enabled(&prefs, enabled).await
+}
+
+#[tauri::command]
+pub async fn host_screen_request_permission(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+    permission: String,
+) -> DesktopResult<DesktopHostBridgeStatusView> {
+    ensure_main_window(&window, "host_screen_request_permission")?;
+    mgr.request_host_screen_permission(&permission).await
+}
+
+#[tauri::command]
+pub fn host_screen_overlay_ready(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+) -> DesktopResult<()> {
+    ensure_window_in(
+        &window,
+        &[
+            MAIN_WINDOW_LABEL,
+            HOST_SCREEN_OVERLAY_LABEL,
+            HOST_SCREEN_BORDER_LABEL,
+        ],
+        "host_screen_overlay_ready",
+    )?;
+    mgr.screen_platform().overlay().on_overlay_ready();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn host_screen_stop(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+) -> DesktopResult<()> {
+    ensure_window_in(
+        &window,
+        &[MAIN_WINDOW_LABEL, HOST_SCREEN_OVERLAY_LABEL],
+        "host_screen_stop",
+    )?;
+    mgr.screen_controller()
+        .handle_user_input_event(UserInputEvent::OverlayStopClicked)
+        .await;
+    let status = mgr.status().await;
+    mgr.emit_status(&status);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn host_screen_resume(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+) -> DesktopResult<()> {
+    ensure_window_in(
+        &window,
+        &[MAIN_WINDOW_LABEL, HOST_SCREEN_OVERLAY_LABEL],
+        "host_screen_resume",
+    )?;
+    mgr.screen_controller().resume_from_stopped().await;
+    let status = mgr.status().await;
+    mgr.emit_status(&status);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn host_screen_confirm_ready(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+) -> DesktopResult<()> {
+    ensure_window_in(
+        &window,
+        &[MAIN_WINDOW_LABEL, HOST_SCREEN_CONFIRM_LABEL],
+        "host_screen_confirm_ready",
+    )?;
+    mgr.screen_platform().confirm_responder().on_window_ready();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn host_screen_confirm_respond(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+    request_id: String,
+    confirmed: bool,
+) -> DesktopResult<bool> {
+    ensure_window_in(
+        &window,
+        &[MAIN_WINDOW_LABEL, HOST_SCREEN_CONFIRM_LABEL],
+        "host_screen_confirm_respond",
+    )?;
+    Ok(mgr
+        .screen_platform()
+        .confirm_responder()
+        .respond(&request_id, confirmed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_valid_http_and_https_origins() {
+        assert_eq!(
+            normalize_http_origin("http://127.0.0.1:8787/api/v0").unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            normalize_http_origin("https://botseat.example.com/").unwrap(),
+            "https://botseat.example.com"
+        );
+        assert!(normalize_http_origin("ftp://example.com").is_err());
+        assert!(normalize_http_origin("not-a-url").is_err());
+    }
+}
