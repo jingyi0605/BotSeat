@@ -296,9 +296,41 @@ impl Spec010PluginRepo {
         Ok(prev)
     }
 
-    /// Uninstall a plugin and clean up its connections, process secrets, and synced skills atomically.
+    /// Uninstall a plugin and clean up its connections, credential approvals, process secrets, and synced skills atomically.
     pub async fn uninstall_plugin(&self, plugin_key: &str) -> Result<bool, DbError> {
         let mut tx = self.pool.begin().await?;
+        let _: i64 = sqlx::query_scalar(
+            r#"
+            WITH revoked AS (
+                UPDATE approval_requests
+                SET status = 'denied',
+                    read_lease_digest = NULL,
+                    decision_payload = jsonb_build_object('revokedReason', 'plugin_uninstalled'::text),
+                    decided_at = now(),
+                    updated_at = now()
+                WHERE kind = $1
+                  AND request_payload->>'connectionId' IN (
+                      SELECT id::text FROM plugin_connections WHERE plugin_key = $2
+                  )
+                  AND (
+                      status IN ('pending', 'approval_pending', 'verification_pending')
+                      OR (status = 'approved' AND consumed_at IS NULL)
+                  )
+                RETURNING message_id
+            ),
+            updated_cards AS (
+                UPDATE channel_messages
+                SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{cardState}', '"rejected"'::jsonb, true),
+                    updated_at = now()
+                WHERE id IN (SELECT message_id FROM revoked WHERE message_id IS NOT NULL)
+            )
+            SELECT COUNT(*)::bigint FROM revoked
+            "#,
+        )
+        .bind(ApprovalKind::BitwardenRead.as_str())
+        .bind(plugin_key)
+        .fetch_one(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM plugin_connections WHERE plugin_key = $1")
             .bind(plugin_key)
             .execute(&mut *tx)
@@ -2291,34 +2323,45 @@ impl Spec010PluginRepo {
     }
 
     /// Revoke all pending or approved-but-unconsumed `bitwarden_read` approvals tied to a
-    /// credential provider connection (invoked on disconnect, delete, or reconfiguration).
+    /// credential provider connection (invoked on disconnect, delete, reconfigure, or uninstall)
+    /// and atomically synchronize their DM approval cards (`metadata.cardState = "rejected"`).
     pub async fn revoke_credential_approvals_for_connection(
         &self,
         connection_id: Uuid,
         reason: &str,
     ) -> Result<u64, DbError> {
-        let res = sqlx::query(
+        let count: i64 = sqlx::query_scalar(
             r#"
-            UPDATE approval_requests
-            SET status = 'denied',
-                read_lease_digest = NULL,
-                decision_payload = jsonb_build_object('revokedReason', $2::text),
-                decided_at = now(),
-                updated_at = now()
-            WHERE kind = $1
-              AND request_payload->>'connectionId' = $3
-              AND (
-                  status IN ('pending', 'approval_pending', 'verification_pending')
-                  OR (status = 'approved' AND consumed_at IS NULL)
-              )
+            WITH revoked AS (
+                UPDATE approval_requests
+                SET status = 'denied',
+                    read_lease_digest = NULL,
+                    decision_payload = jsonb_build_object('revokedReason', $2::text),
+                    decided_at = now(),
+                    updated_at = now()
+                WHERE kind = $1
+                  AND request_payload->>'connectionId' = $3
+                  AND (
+                      status IN ('pending', 'approval_pending', 'verification_pending')
+                      OR (status = 'approved' AND consumed_at IS NULL)
+                  )
+                RETURNING message_id
+            ),
+            updated_cards AS (
+                UPDATE channel_messages
+                SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{cardState}', '"rejected"'::jsonb, true),
+                    updated_at = now()
+                WHERE id IN (SELECT message_id FROM revoked WHERE message_id IS NOT NULL)
+            )
+            SELECT COUNT(*)::bigint FROM revoked
             "#,
         )
         .bind(ApprovalKind::BitwardenRead.as_str())
         .bind(reason)
         .bind(connection_id.to_string())
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(res.rows_affected())
+        Ok(count.max(0) as u64)
     }
 
     /// Atomically verify and consume a single-use `bitwarden_read` approval matching

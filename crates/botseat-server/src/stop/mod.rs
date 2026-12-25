@@ -395,6 +395,11 @@ pub async fn stop_subagents_recursive(
                 .await
                 .map_err(|e| e.to_string())?;
                 tx.commit().await.map_err(|e| e.to_string())?;
+                if let Some(child_run_id) = current_run_id {
+                    state
+                        .plugins
+                        .purge_run_leases(parent_bot_id, Some(child_run_id));
+                }
                 state.wakeup.notify();
             }
 

@@ -249,15 +249,17 @@ impl PluginServerState {
         before.saturating_sub(leases.len())
     }
 
-    /// Purge all active secure-fill leases scoped to a bot turn on turn end or cancel.
+    /// Purge active secure-fill leases scoped to a bot turn on turn end or cancel.
+    /// When `run_id` is `Some(rid)`, only leases bound to `Some(rid)` are purged (preserving
+    /// unrelated HTTP-issued leases with `run_id == None`); `None` purges all leases for `bot_id`.
     pub fn purge_run_leases(&self, bot_id: Uuid, run_id: Option<Uuid>) -> usize {
         let mut leases = self.secure_fill_leases.lock().expect("secure_fill_leases");
         let before = leases.len();
         leases.retain(|_, l| {
             let matches_bot = l.bot_id == Some(bot_id);
             let matches_run = match run_id {
-                Some(rid) => l.run_id == Some(rid) || (matches_bot && l.run_id.is_none()),
-                None => matches_bot,
+                Some(rid) => l.run_id == Some(rid),
+                None => true,
             };
             !(matches_bot && matches_run)
         });

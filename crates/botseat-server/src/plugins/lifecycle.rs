@@ -719,6 +719,13 @@ pub(crate) async fn cleanup_persistent_plugin_on_uninstall(
             {
                 tracing::warn!(connection_id = %conn.id, error = %err, "Failed cancelling pending notifications during plugin uninstall");
             }
+            state.plugins.purge_connection_leases(conn.id);
+            if let Err(err) = repo
+                .revoke_credential_approvals_for_connection(conn.id, "plugin_uninstalled")
+                .await
+            {
+                tracing::warn!(connection_id = %conn.id, error = %err, "Failed revoking credential approvals during plugin uninstall");
+            }
         }
     }
     if key == "whatsapp" {

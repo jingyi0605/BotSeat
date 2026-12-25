@@ -6175,6 +6175,12 @@ pub async fn post_internal_tool_call(
                     ApiError::bad_request("missing_plugin_id", "UninstallPlugin requires plugin_id")
                 })?;
             let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            crate::plugins::lifecycle::cleanup_persistent_plugin_on_uninstall(
+                &state,
+                &plugins_repo,
+                plugin_id,
+            )
+            .await;
             let removed = plugins_repo.uninstall_plugin(plugin_id).await?;
             state.wakeup.notify();
             Ok(Json(json!({
@@ -6645,16 +6651,19 @@ pub async fn post_internal_tool_call(
         //  `RequestCredentialReadApproval`, `ReadCredential`)
         // --------------------------------------------------------------------
         "GetCredentialProviderStatus" => {
-            if effective_is_subagent && effective_subagent_type.as_deref() != Some("computerUse") {
+            if effective_is_subagent
+                && normalize_subagent_type(effective_subagent_type.as_deref())
+                    != botseat_core::subagent::SubagentType::ComputerUse
+            {
                 return Err(ApiError::forbidden(
                     "credential_tool_forbidden",
                     "Credential status queries are available only to the user-facing agent or computerUse subagent",
                 ));
             }
-            if matches!(effective_origin.as_deref(), Some("routine" | "automation")) {
+            if is_background_automation_origin(effective_origin.as_deref()) {
                 return Err(ApiError::forbidden(
                     "credential_tool_forbidden",
-                    "Background routine runs cannot query credential providers",
+                    "Background automation runs cannot query credential providers",
                 ));
             }
             let cred_auth = crate::auth::AuthContext {
@@ -6677,16 +6686,19 @@ pub async fn post_internal_tool_call(
         }
 
         "ListCredentials" => {
-            if effective_is_subagent && effective_subagent_type.as_deref() != Some("computerUse") {
+            if effective_is_subagent
+                && normalize_subagent_type(effective_subagent_type.as_deref())
+                    != botseat_core::subagent::SubagentType::ComputerUse
+            {
                 return Err(ApiError::forbidden(
                     "credential_tool_forbidden",
                     "Credential listings are available only to the user-facing agent or computerUse subagent",
                 ));
             }
-            if matches!(effective_origin.as_deref(), Some("routine" | "automation")) {
+            if is_background_automation_origin(effective_origin.as_deref()) {
                 return Err(ApiError::forbidden(
                     "credential_tool_forbidden",
-                    "Background routine runs cannot list saved credentials",
+                    "Background automation runs cannot list saved credentials",
                 ));
             }
             let cred_auth = crate::auth::AuthContext {
@@ -6728,16 +6740,19 @@ pub async fn post_internal_tool_call(
         }
 
         "RequestCredentialReadApproval" => {
-            if effective_is_subagent && effective_subagent_type.as_deref() != Some("computerUse") {
+            if effective_is_subagent
+                && normalize_subagent_type(effective_subagent_type.as_deref())
+                    != botseat_core::subagent::SubagentType::ComputerUse
+            {
                 return Err(ApiError::forbidden(
                     "credential_tool_forbidden",
                     "Credential approval requests are available only to the user-facing agent or computerUse subagent",
                 ));
             }
-            if matches!(effective_origin.as_deref(), Some("routine" | "automation")) {
+            if is_background_automation_origin(effective_origin.as_deref()) {
                 return Err(ApiError::forbidden(
                     "credential_tool_forbidden",
-                    "Background routine runs cannot request interactive credential approvals",
+                    "Background automation runs cannot request interactive credential approvals",
                 ));
             }
             let conn_id_str = req
@@ -6855,16 +6870,19 @@ pub async fn post_internal_tool_call(
         }
 
         "ReadCredential" => {
-            if effective_is_subagent && effective_subagent_type.as_deref() != Some("computerUse") {
+            if effective_is_subagent
+                && normalize_subagent_type(effective_subagent_type.as_deref())
+                    != botseat_core::subagent::SubagentType::ComputerUse
+            {
                 return Err(ApiError::forbidden(
                     "credential_tool_forbidden",
                     "Credential reads are available only to the user-facing agent or computerUse subagent",
                 ));
             }
-            if matches!(effective_origin.as_deref(), Some("routine" | "automation")) {
+            if is_background_automation_origin(effective_origin.as_deref()) {
                 return Err(ApiError::forbidden(
                     "credential_tool_forbidden",
-                    "Background routine runs cannot read credentials",
+                    "Background automation runs cannot read credentials",
                 ));
             }
             let conn_id_str = req

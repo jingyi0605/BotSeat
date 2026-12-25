@@ -105,6 +105,9 @@ pub async fn cancel_run(state: &AppState, auth: &AuthContext, run_id: Uuid) -> A
             .await?;
         }
         tx.commit().await?;
+        if first_stop {
+            state.plugins.purge_run_leases(bot_id, Some(run_id));
+        }
         state.wakeup.notify();
     }
 

@@ -263,6 +263,11 @@ pub async fn stop_channel_round(
         .await?;
 
         tx.commit().await?;
+        for (run_id, bot_id, _, _) in &member_runs {
+            if stopped_run_ids.contains(run_id) {
+                state.plugins.purge_run_leases(*bot_id, Some(*run_id));
+            }
+        }
         state.wakeup.notify();
     }
 

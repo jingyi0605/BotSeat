@@ -219,6 +219,9 @@ pub async fn stop_channel_branch(
         )
         .await?;
         tx.commit().await?;
+        for (run_id, bot_id, _, _) in &runs {
+            state.plugins.purge_run_leases(*bot_id, Some(*run_id));
+        }
         state.wakeup.notify();
     }
 
@@ -431,6 +434,7 @@ pub async fn stop_bot(state: &AppState, auth: &AuthContext, bot_id: Uuid) -> Api
         }
 
         tx.commit().await?;
+        state.plugins.purge_run_leases(bot_id, None);
         state.wakeup.notify();
     }
 

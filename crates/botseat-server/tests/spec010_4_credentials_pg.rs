@@ -1124,7 +1124,298 @@ async fn bitwarden_and_onepassword_full_decrypt_approval_status_and_secure_fill_
         );
     }
 
-    // (f) Disconnecting connection automatically revokes approved-unconsumed credential approvals
+    // (f) Round-2 Regressions:
+    // (f1) Background origins `curation` & `voice_digest_silent` blocked with 403;
+    //      `computer_use` alias normalized to `SubagentType::ComputerUse` and allowed.
+    for bg_origin in ["curation", "voice_digest_silent"] {
+        for tool_name in [
+            "GetCredentialProviderStatus",
+            "ListCredentials",
+            "RequestCredentialReadApproval",
+            "ReadCredential",
+        ] {
+            let resp_bg = app
+                .send(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/internal/tools/call")
+                        .header(
+                            "authorization",
+                            format!(
+                                "Bearer {}",
+                                app.state.config.control_token.as_deref().unwrap_or("")
+                            ),
+                        )
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "botId": bot_id,
+                                "channelId": dm_channel_id,
+                                "toolName": tool_name,
+                                "arguments": {},
+                                "runOrigin": bg_origin
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(
+                resp_bg.status(),
+                StatusCode::FORBIDDEN,
+                "origin '{bg_origin}' must be blocked from {tool_name}"
+            );
+        }
+    }
+    let resp_cu = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/internal/tools/call")
+                .header(
+                    "authorization",
+                    format!(
+                        "Bearer {}",
+                        app.state.config.control_token.as_deref().unwrap_or("")
+                    ),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "botId": bot_id,
+                        "channelId": dm_channel_id,
+                        "toolName": "GetCredentialProviderStatus",
+                        "arguments": {},
+                        "isSubagent": true,
+                        "subagentType": "computer_use"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(resp_cu.status(), StatusCode::OK);
+    let cu_body = response_json(resp_cu).await;
+    assert!(
+        cu_body["providers"].is_array(),
+        "computer_use alias must be allowed on GetCredentialProviderStatus: {cu_body}"
+    );
+
+    // (f2) Cancelling a run (`POST /api/v0/runs/:id/cancel`) purges its run-scoped SecureFillLease
+    //      while preserving an unrelated HTTP-issued (`run_id = None`) lease on the same bot;
+    //      `POST /api/v0/bots/:id/stop` purges all remaining bot-scoped leases.
+    let cancel_run_id = new_uuid_v7();
+    sqlx::query(
+        "INSERT INTO runs (id, bot_id, channel_id, origin, status) VALUES ($1, $2, $3, 'user', 'running')",
+    )
+    .bind(cancel_run_id)
+    .bind(bot_id)
+    .bind(dm_channel_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let (st_cr_req, cr_req) = call_internal_tool_with_run(
+        &app,
+        bot_id,
+        dm_channel_id,
+        Some(cancel_run_id),
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "itemTitle": "Corp Portal Login",
+            "targetHostname": "portal.corp.test",
+            "fields": ["password"]
+        }),
+    )
+    .await;
+    assert_eq!(st_cr_req, StatusCode::OK);
+    let cr_app_id = cr_req["approvalId"].as_str().unwrap().to_owned();
+    let (st_cr_app, _) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/approvals/{cr_app_id}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_cr_app, StatusCode::OK);
+    let (st_cr_read, cr_read) = call_internal_tool_with_run(
+        &app,
+        bot_id,
+        dm_channel_id,
+        Some(cancel_run_id),
+        "ReadCredential",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "approvalId": cr_app_id,
+            "field": "password"
+        }),
+    )
+    .await;
+    assert_eq!(st_cr_read, StatusCode::OK);
+    let cancel_run_ref = cr_read["browserReference"].as_str().unwrap().to_owned();
+
+    // Mint an unrelated `run_id = None` lease on the same bot
+    let (st_http_req, http_req) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "itemTitle": "Corp Portal Login",
+            "targetHostname": "portal.corp.test",
+            "fields": ["username"]
+        }),
+    )
+    .await;
+    assert_eq!(st_http_req, StatusCode::OK);
+    let http_app_id = http_req["approvalId"].as_str().unwrap().to_owned();
+    let (st_http_app, _) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/approvals/{http_app_id}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_http_app, StatusCode::OK);
+    let (st_http_read, http_read) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "ReadCredential",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "approvalId": http_app_id,
+            "field": "username"
+        }),
+    )
+    .await;
+    assert_eq!(st_http_read, StatusCode::OK);
+    let http_no_run_ref = http_read["browserReference"].as_str().unwrap().to_owned();
+
+    // Cancel `cancel_run_id` -> its lease MUST be purged immediately
+    let (st_cancel, cancel_out) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/runs/{cancel_run_id}/cancel"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_cancel, StatusCode::OK, "{cancel_out}");
+    let (st_after_cancel, after_cancel) =
+        resolve_secure_fill(&app, bot_id, Some(cancel_run_id), vec![cancel_run_ref]).await;
+    assert_eq!(st_after_cancel, StatusCode::OK);
+    assert!(
+        after_cancel["resolved"].as_object().unwrap().is_empty(),
+        "cancelled run's SecureFillLease must be purged immediately: {after_cancel}"
+    );
+
+    // Unrelated `run_id = None` lease MUST survive single-run cancel (`purge_run_leases(bot, Some(rid))`),
+    // then be purged by full `POST /api/v0/bots/:id/stop`.
+    let survived_after_cancel = app.state.plugins.resolve_secure_fill_references(
+        bot_id,
+        &owner_id,
+        None,
+        std::slice::from_ref(&http_no_run_ref),
+        false,
+    );
+    assert_eq!(
+        survived_after_cancel
+            .get(&http_no_run_ref)
+            .map(|r| r.value.as_str()),
+        Some(bw_secret_user),
+        "unrelated run_id=None lease must NOT be purged by single-run cancel"
+    );
+    let (st_stop_bot, stop_bot_out) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/bots/{bot_id}/stop"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_stop_bot, StatusCode::OK, "{stop_bot_out}");
+    let (st_after_bot_stop, after_bot_stop) =
+        resolve_secure_fill(&app, bot_id, None, vec![http_no_run_ref]).await;
+    assert_eq!(st_after_bot_stop, StatusCode::OK);
+    assert!(
+        after_bot_stop["resolved"].as_object().unwrap().is_empty(),
+        "bot stop must purge remaining bot-scoped leases: {after_bot_stop}"
+    );
+
+    // (f3) Reconfigure connection (`PUT /configuration`) revokes approvals & marks DM card `rejected`
+    let (st_reconf_req, reconf_req) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "itemTitle": "Corp Portal Login",
+            "targetHostname": "portal.corp.test",
+            "fields": ["password"]
+        }),
+    )
+    .await;
+    assert_eq!(st_reconf_req, StatusCode::OK);
+    let reconf_app_id = reconf_req["approvalId"].as_str().unwrap().to_owned();
+    let reconf_msg_id: Uuid =
+        sqlx::query_scalar("SELECT message_id FROM approval_requests WHERE id = $1::uuid")
+            .bind(&reconf_app_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    let (st_reconf, reconf_out) = send_authed_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v0/plugin-connections/{bw_conn_id}/configuration"),
+        &cookie,
+        Some(json!({
+            "values": {
+                "BW_SERVER_URL": bw_mock_url,
+                "BW_EMAIL": bw_email,
+                "BW_ALLOW_LOCAL_TEST_HTTP": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_reconf, StatusCode::OK, "{reconf_out}");
+    let reconf_status: String =
+        sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1::uuid")
+            .bind(&reconf_app_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(reconf_status, "denied");
+    let reconf_card_state: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(reconf_msg_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(reconf_card_state, "rejected");
+
+    // Re-verify connection back to Ready before testing disconnect
+    let (st_retest_1, retest_1) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{bw_conn_id}/test"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_retest_1, StatusCode::OK, "{retest_1}");
+
+    // (f4) Disconnecting connection automatically revokes approved-unconsumed credential approvals
+    //      AND marks their DM approval card `cardState = "rejected"`
     let (st_disc_req, disc_req) = call_internal_tool(
         &app,
         bot_id,
@@ -1141,6 +1432,12 @@ async fn bitwarden_and_onepassword_full_decrypt_approval_status_and_secure_fill_
     .await;
     assert_eq!(st_disc_req, StatusCode::OK);
     let disc_app_id = disc_req["approvalId"].as_str().unwrap().to_owned();
+    let disc_msg_id: Uuid =
+        sqlx::query_scalar("SELECT message_id FROM approval_requests WHERE id = $1::uuid")
+            .bind(&disc_app_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
     let (st_disc_app, _) = send_authed_json(
         &app,
         Method::POST,
@@ -1166,6 +1463,190 @@ async fn bitwarden_and_onepassword_full_decrypt_approval_status_and_secure_fill_
             .await
             .unwrap();
     assert_eq!(revoked_status, "denied");
+    let disc_card_state: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(disc_msg_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(disc_card_state, "rejected");
+
+    // Re-verify connection back to Ready before testing connection delete
+    let (st_retest_2, retest_2) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{bw_conn_id}/test"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_retest_2, StatusCode::OK, "{retest_2}");
+
+    // (f5) Deleting connection (`DELETE /account`) revokes approvals & marks DM card `rejected`
+    let (st_del_req, del_req) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "itemTitle": "Corp Portal Login",
+            "targetHostname": "portal.corp.test",
+            "fields": ["password"]
+        }),
+    )
+    .await;
+    assert_eq!(st_del_req, StatusCode::OK);
+    let del_app_id = del_req["approvalId"].as_str().unwrap().to_owned();
+    let del_msg_id: Uuid =
+        sqlx::query_scalar("SELECT message_id FROM approval_requests WHERE id = $1::uuid")
+            .bind(&del_app_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    let (st_del_conn, del_conn_out) = send_authed_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v0/plugin-connections/{bw_conn_id}/account"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_del_conn, StatusCode::OK, "{del_conn_out}");
+    let del_status: String =
+        sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1::uuid")
+            .bind(&del_app_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(del_status, "denied");
+    let del_card_state: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(del_msg_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(del_card_state, "rejected");
+
+    // (f6) Uninstalling a plugin (`DELETE /api/plugins/:key`) purges active leases, revokes
+    //      pending/approved credential approvals, and sets their DM card `cardState = "rejected"`.
+    let op_manifest = botseat_plugins::connectors::catalog::find_builtin_manifest("1password")
+        .expect("builtin 1password manifest");
+    repo.upsert_installation(&botseat_core::models::PluginInstallation {
+        id: new_uuid_v7(),
+        plugin_key: "1password".to_owned(),
+        version: op_manifest.version.clone(),
+        source_id: None,
+        status: botseat_core::enums::PluginInstallationStatus::Installed,
+        install_path: "plugins/1password".to_owned(),
+        manifest: serde_json::to_value(&op_manifest).unwrap(),
+        sha256: "spec0104-test-sha".to_owned(),
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    // Mint an active SecureFillLease on `op_conn_id`
+    let (st_un_req1, un_req1) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": op_conn_id,
+            "vaultId": "vault-prod",
+            "itemId": "op-item-billing",
+            "itemTitle": "Billing Console",
+            "targetHostname": "billing.corp.test",
+            "fields": ["password"]
+        }),
+    )
+    .await;
+    assert_eq!(st_un_req1, StatusCode::OK);
+    let un_app_id1 = un_req1["approvalId"].as_str().unwrap().to_owned();
+    let (st_un_app1, _) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/approvals/{un_app_id1}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_un_app1, StatusCode::OK);
+    let (st_un_read1, un_read1) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "ReadCredential",
+        json!({
+            "connectionId": op_conn_id,
+            "vaultId": "vault-prod",
+            "itemId": "op-item-billing",
+            "approvalId": un_app_id1,
+            "field": "password"
+        }),
+    )
+    .await;
+    assert_eq!(st_un_read1, StatusCode::OK);
+    let uninstall_lease_ref = un_read1["browserReference"].as_str().unwrap().to_owned();
+
+    // Also create a pending approval on `op_conn_id` to verify DB revocation + DM card update
+    let (st_un_req2, un_req2) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": op_conn_id,
+            "vaultId": "vault-prod",
+            "itemId": "op-item-billing",
+            "itemTitle": "Billing Console",
+            "targetHostname": "billing.corp.test",
+            "fields": ["username"]
+        }),
+    )
+    .await;
+    assert_eq!(st_un_req2, StatusCode::OK);
+    let un_app_id2 = un_req2["approvalId"].as_str().unwrap().to_owned();
+    let un_msg_id2: Uuid =
+        sqlx::query_scalar("SELECT message_id FROM approval_requests WHERE id = $1::uuid")
+            .bind(&un_app_id2)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+
+    let (st_uninstall, uninstall_out) = send_authed_json(
+        &app,
+        Method::DELETE,
+        "/api/plugins/1password",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_uninstall, StatusCode::OK, "{uninstall_out}");
+    assert_eq!(uninstall_out["uninstalled"], json!(true));
+    let (st_after_un, after_un) =
+        resolve_secure_fill(&app, bot_id, None, vec![uninstall_lease_ref]).await;
+    assert_eq!(st_after_un, StatusCode::OK);
+    assert!(
+        after_un["resolved"].as_object().unwrap().is_empty(),
+        "plugin uninstall must purge active SecureFillLeases: {after_un}"
+    );
+    let un_status2: String =
+        sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1::uuid")
+            .bind(&un_app_id2)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(un_status2, "denied");
+    let un_card_state2: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(un_msg_id2)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(un_card_state2, "rejected");
 
     // (g) 1Password test_connection with missing credentials transitions status to Error (not stale Ready)
     let broken_op_id = new_uuid_v7();
