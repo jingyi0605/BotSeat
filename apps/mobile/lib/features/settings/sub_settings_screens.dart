@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/settings/settings_screen.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
@@ -61,9 +64,33 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
               trailing: CapsuleToggle(
                 key: const ValueKey<String>('notifications-master'),
                 value: master,
-                onChanged: (v) => controller.updateSettings((c) => c.copyWith(botNotifications: v)),
+                onChanged: (v) {
+                  controller.updateSettings((c) => c.copyWith(botNotifications: v));
+                  final live = LiveBackendService.maybeOf(controller);
+                  if (controller.isLive && live != null) {
+                    unawaited(live.pushAndShare.updatePreferences(enabled: v));
+                  }
+                },
               ),
             ),
+            if (controller.isLive)
+              GroupedRow(
+                icon: BotSeatIcons.phone,
+                title: s.tr('设备推送令牌', 'Device Push Registration'),
+                subtitle: LiveBackendService.maybeOf(controller)?.pushAndShare.lastRegistration != null
+                    ? s.tr('已向服务端注册（APNs / FCM）', 'Registered with server (APNs / FCM)')
+                    : s.tr('点击重新同步本机推送令牌', 'Tap to sync device push token'),
+                onTap: () {
+                  final live = LiveBackendService.maybeOf(controller);
+                  final scope = controller.activeSpace?.id ?? '';
+                  if (live != null && scope.length == 64) {
+                    unawaited(live.pushAndShare.syncNativePushToken(
+                      installationId: live.installationId,
+                      notificationScope: scope,
+                    ));
+                  }
+                },
+              ),
           ],
         ),
         GroupedSection(

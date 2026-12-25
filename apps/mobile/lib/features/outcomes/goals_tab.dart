@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
@@ -51,6 +54,13 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
           return;
         }
       case NeedsMeKind.todo:
+        if (item.id.startsWith('inbox-ha-')) {
+          final wid = item.id.substring('inbox-ha-'.length);
+          if (store.humanActionById(wid) != null) {
+            _push(HumanActionScreen(humanActionId: wid));
+            return;
+          }
+        }
         break;
     }
     showNotice(s.tr('该事项正在同步，请稍后再试', 'This item is still syncing — try again shortly'), error: true);
@@ -58,17 +68,24 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
 
   void _postpone(OutcomesStore store, TodoEntry todo, PostponeOption option) {
     final s = S.of(context);
+    final app = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(app);
     final before = todo.due;
     final after = store.postponeTodo(todo.id, option);
     if (after == before) {
       showNotice(s.tr('原期限更晚，已保持不变', 'The current due date is later — kept unchanged'));
     } else {
+      if (app.isLive && live != null) {
+        unawaited(live.outcomes.postponeTodo(store, todo, after));
+      }
       showNotice(s.tr('已延期到 ${_dueLabel(after, store.now, s)}', 'Postponed to ${_dueLabel(after, store.now, s)}'));
     }
   }
 
   Future<void> _todoMore(OutcomesStore store, TodoEntry todo) async {
     final s = S.of(context);
+    final app = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(app);
     final choice = await showOptionSheet<String>(
       context,
       title: s.text(todo.title),
@@ -79,11 +96,20 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
     );
     if (!mounted || choice == null) return;
     if (choice == 'convert') {
+      if (app.isLive && live != null) {
+        await live.outcomes.convertTodo(store, todo);
+        if (mounted) showNotice(s.tr('已转为目标「${s.text(todo.title)}」', 'Converted to goal "${s.text(todo.title)}"'));
+        return;
+      }
       final record = store.convertTodo(todo.id);
       showNotice(s.tr('已转为目标「${s.text(record.title)}」', 'Converted to goal "${s.text(record.title)}"'));
     } else {
-      store.completeTodo(todo.id);
-      showNotice(s.tr('已完成', 'Done'));
+      if (app.isLive && live != null) {
+        await live.outcomes.completeTodo(store, todo);
+      } else {
+        store.completeTodo(todo.id);
+      }
+      if (mounted) showNotice(s.tr('已完成', 'Done'));
     }
   }
 
@@ -219,7 +245,12 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                 dueLabel: _dueLabel(t.due, store.now, s),
                 dueSoon: !t.due.isAfter(DateTime(store.now.year, store.now.month, store.now.day, 23, 59)),
                 onComplete: () {
-                  store.completeTodo(t.id);
+                  final live = LiveBackendService.maybeOf(app);
+                  if (app.isLive && live != null) {
+                    unawaited(live.outcomes.completeTodo(store, t));
+                  } else {
+                    store.completeTodo(t.id);
+                  }
                   showNotice(s.tr('已完成「${s.text(t.title)}」', 'Completed "${s.text(t.title)}"'));
                 },
                 onPostpone: (o) => _postpone(store, t, o),
@@ -352,7 +383,13 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                               label: s.tr('确认处理 r${w.revision}', 'Acknowledge r${w.revision}'),
                               primary: true,
                               onTap: () {
-                                store.acknowledgePluginWork(w.id);
+                                final app = AppScope.of(context);
+                                final live = LiveBackendService.maybeOf(app);
+                                if (app.isLive && live != null) {
+                                  unawaited(live.outcomes.acknowledgePluginWork(store, w));
+                                } else {
+                                  store.acknowledgePluginWork(w.id);
+                                }
                                 showNotice(s.tr('已确认 ${s.text(w.plugin)} r${w.revision}', 'Acknowledged ${s.text(w.plugin)} r${w.revision}'));
                               },
                             ),

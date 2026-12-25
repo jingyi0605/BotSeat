@@ -10,6 +10,7 @@ import '../features/bot_details/bot_details_screen.dart';
 import '../features/bot_details/bot_memory_and_library_screens.dart';
 import '../features/bot_details/bot_settings_screen.dart';
 import '../features/chat/chat_screen.dart';
+import '../features/computer/computer_viewer_screen.dart';
 import '../features/conversation/conversation_profile_screen.dart';
 import '../features/conversation/create_conversation_screen.dart';
 import '../features/directory/directory_screen.dart';
@@ -26,8 +27,10 @@ import '../features/settings/model_settings_screen.dart';
 import '../features/settings/settings_screen.dart';
 import '../features/settings/sub_settings_screens.dart';
 import '../features/settings/token_usage_screen.dart';
+import '../features/share/share_target_screen.dart';
 import '../features/sidebar/sidebar_screen.dart';
 import '../live/live_backend_service.dart';
+import '../live/live_push_and_share_service.dart';
 import '../state/app_state.dart';
 import 'app_routes.dart';
 
@@ -201,7 +204,7 @@ abstract final class AppRouter {
       case AppRoutes.botComputer:
         return SpatialDepthPageRoute<void>(
           settings: settings,
-          builder: (_) => BotDetailsScreen(botId: match.id ?? 'bot-researcher'),
+          builder: (_) => ComputerViewerScreen(botId: match.id ?? 'bot-researcher'),
         );
 
       case AppRoutes.routines:
@@ -230,6 +233,15 @@ abstract final class AppRouter {
         return SpatialDepthPageRoute<void>(
           settings: settings,
           builder: (_) => const MarketplaceScreen(),
+        );
+
+      case AppRoutes.share:
+        return SpatialDepthPageRoute<void>(
+          settings: settings,
+          fullscreenDialog: true,
+          builder: (_) => ShareTargetScreen(
+            initialPayload: args is SharedPayload ? args : null,
+          ),
         );
 
       case AppRoutes.mediaViewer:

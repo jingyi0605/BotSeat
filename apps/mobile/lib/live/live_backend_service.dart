@@ -11,8 +11,13 @@ import '../bridge/types.dart' as ffi_types;
 import '../design_system/design_system.dart';
 import '../features/auth/sign_in_screen.dart';
 import '../features/outbox/outbox_store.dart' as ui_outbox;
+import '../features/outcomes/outcomes_store.dart';
 import '../l10n/app_strings.dart';
 import '../state/app_state.dart';
+import 'live_computer_service.dart';
+import 'live_outcomes_service.dart';
+import 'live_plugins_service.dart';
+import 'live_push_and_share_service.dart';
 
 /// Bridges the Flutter Liquid Glass UI ([AppController]) to the real BotSeat
 /// backend via `crates/botseat-mobile-ffi` (Rust Core encrypted storage,
@@ -30,6 +35,11 @@ class LiveBackendService extends ChangeNotifier {
   static LiveBackendService? maybeOf(AppController controller) => _attached[controller];
 
   final AppController controller;
+  late final LiveOutcomeGateway outcomes = LiveOutcomeGateway(controller: controller);
+  late final LivePluginsGateway plugins = LivePluginsGateway(controller: controller);
+  late final LivePushAndShareGateway pushAndShare = LivePushAndShareGateway(controller: controller);
+  late final LiveComputerGateway computer = LiveComputerGateway(controller: controller);
+  String _installationId = 'mobile-device-default';
 
   bool _coreReady = false;
   ffi_types.SyncState _syncState = ffi_types.SyncState.hydratingCache;
@@ -51,9 +61,15 @@ class LiveBackendService extends ChangeNotifier {
   Future<ffi_types.MobileHandshake> ensureCoreReady() async {
     final hs = await BotSeatRustLoader.bootstrapCore();
     _coreReady = true;
+    final mid = hs.machineId;
+    if (mid != null && mid.isNotEmpty) {
+      _installationId = mid;
+    }
     notifyListeners();
     return hs;
   }
+
+  String get installationId => _installationId;
 
   /// Cold-start boot: initializes Rust Core and restores any saved real-server
   /// space session. Returns `true` if a signed-in session was restored, or
@@ -150,6 +166,20 @@ class LiveBackendService extends ChangeNotifier {
 
       // Catch any newly discovered group avatars after `_syncGroups`.
       unawaited(_prefetchAvatars());
+
+      // Report active foreground presence and register native push token if available.
+      final activeSpaceId = controller.activeSpace?.id;
+      unawaited(pushAndShare.updatePresence(
+        clientId: _installationId,
+        active: true,
+        activeChannelId: _activeChannelId,
+      ));
+      if (activeSpaceId != null && activeSpaceId.length == 64) {
+        unawaited(pushAndShare.syncNativePushToken(
+          installationId: _installationId,
+          notificationScope: activeSpaceId,
+        ));
+      }
 
       final activeChannel = _activeChannelId;
       if (activeChannel != null) {
@@ -248,6 +278,11 @@ class LiveBackendService extends ChangeNotifier {
   Future<void> loadChannelHistory(String channelId) async {
     _activeChannelId = channelId;
     if (!controller.isLive) return;
+    unawaited(pushAndShare.updatePresence(
+      clientId: _installationId,
+      active: true,
+      activeChannelId: channelId,
+    ));
     try {
       final raw = await ffi.apiRequest(
         method: 'GET',
@@ -435,7 +470,16 @@ class LiveBackendService extends ChangeNotifier {
   }
 
   void clearActiveChannel(String channelId) {
-    if (_activeChannelId == channelId) _activeChannelId = null;
+    if (_activeChannelId == channelId) {
+      _activeChannelId = null;
+      if (controller.isLive) {
+        unawaited(pushAndShare.updatePresence(
+          clientId: _installationId,
+          active: true,
+          activeChannelId: null,
+        ));
+      }
+    }
   }
 
   /// Sends a user message via Rust Core's durable UUIDv7 outbox & immediate POST.
@@ -1097,34 +1141,7 @@ class LiveBackendService extends ChangeNotifier {
   }
 
   Future<void> _syncOutcomes() async {
-    try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/outcomes');
-      final decoded = jsonDecode(raw);
-      final list = decoded is Map
-          ? (decoded['outcomes'] as List? ?? decoded['items'] as List? ?? const <dynamic>[])
-          : (decoded is List ? decoded : const <dynamic>[]);
-      final outcomes = <OutcomeSummary>[
-        for (final o in list.whereType<Map>())
-          OutcomeSummary(
-            id: (o['id'] ?? '').toString(),
-            title: LocalizedText.same((o['title'] ?? '未命名目标').toString()),
-            status: LocalizedText.same((o['status'] ?? 'running').toString()),
-            stepsDone: (o['completedSteps'] as num?)?.toInt() ?? 0,
-            stepsTotal: ((o['totalSteps'] as num?)?.toInt() ?? 1).clamp(1, 99),
-            due: _formatIsoShort(o['dueAt']?.toString()),
-            botId: o['botId']?.toString(),
-          ),
-      ];
-      controller.applyOutcomes(
-        outcomes,
-        OutcomeStats(
-          needsMe: controller.needsMeCount,
-          inProgress: outcomes.length,
-          dueThisWeek: outcomes.length,
-          doneThisWeek: 0,
-        ),
-      );
-    } catch (_) {}
+    await outcomes.syncWorkspace(OutcomesStore.of(controller));
   }
 
   Future<void> _syncSchedule() async {
@@ -1176,29 +1193,7 @@ class LiveBackendService extends ChangeNotifier {
 
   Future<void> _syncPlugins() async {
     try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/plugins');
-      final decoded = jsonDecode(raw);
-      final list = decoded is Map
-          ? (decoded['plugins'] as List? ?? decoded['items'] as List? ?? const <dynamic>[])
-          : (decoded is List ? decoded : const <dynamic>[]);
-      final plugins = <PluginItem>[
-        for (final p in list.whereType<Map>())
-          PluginItem(
-            id: (p['key'] ?? p['id'] ?? '').toString(),
-            name: LocalizedText.same((p['name'] ?? p['key'] ?? 'Plugin').toString()),
-            description: LocalizedText.same((p['description'] ?? '').toString()),
-            category: LocalizedText.same((p['category'] ?? 'Tools').toString()),
-            state: p['installed'] == true
-                ? (p['connected'] == true ? PluginConnectionState.connected : PluginConnectionState.installed)
-                : PluginConnectionState.notInstalled,
-          ),
-      ];
-      controller.applyPlugins(plugins);
-      controller.updateSettings(
-        (cur) => cur.copyWith(
-          installedPlugins: plugins.where((p) => p.state != PluginConnectionState.notInstalled).length,
-        ),
-      );
+      await plugins.listPlugins();
     } catch (_) {}
   }
 

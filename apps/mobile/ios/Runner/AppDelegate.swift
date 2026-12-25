@@ -7,12 +7,21 @@ import WebKit
   private let keychainBridge = KeychainBridge()
   private let migrationBridge = LegacyStoreMigrationBridge()
   private let hapticsBridge = HapticsBridge()
+  private var apnsDeviceTokenHex: String?
+  private static let appGroupId = "group.dev.botseat.mobile"
 
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func application(
+    _ application: UIApplication,
+    didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+  ) {
+    apnsDeviceTokenHex = deviceToken.map { String(format: "%02x", $0) }.joined()
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
@@ -31,6 +40,27 @@ import WebKit
         return
       }
       self.hapticsBridge.handle(call, result: result)
+    }
+    let pushAndShareChannel = FlutterMethodChannel(
+      name: "com.botseat.mobile/push_and_share",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    pushAndShareChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self else {
+        result(FlutterError(code: "disposed", message: "AppDelegate released", details: nil))
+        return
+      }
+      switch call.method {
+      case "getPushToken":
+        result(self.apnsDeviceTokenHex)
+      case "getPendingSharePayload":
+        result(self.readPendingAppGroupShare())
+      case "clearPendingSharePayload":
+        self.clearPendingAppGroupShare()
+        result(true)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
     }
     let channel = FlutterMethodChannel(
       name: "com.botseat.mobile/platform_security",
@@ -72,6 +102,26 @@ import WebKit
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  private func readPendingAppGroupShare() -> [String: Any]? {
+    guard
+      let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupId)
+    else { return nil }
+    let manifestUrl = container.appendingPathComponent("PendingShare/manifest.json")
+    guard
+      let data = try? Data(contentsOf: manifestUrl),
+      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return nil }
+    return json
+  }
+
+  private func clearPendingAppGroupShare() {
+    guard
+      let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupId)
+    else { return }
+    let dir = container.appendingPathComponent("PendingShare", isDirectory: true)
+    try? FileManager.default.removeItem(at: dir)
   }
 }
 

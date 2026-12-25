@@ -4,7 +4,10 @@ import 'dart:convert';
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
+import 'package:botseat_mobile/live/live_plugins_service.dart';
 import 'package:botseat_mobile/state/app_state.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 enum PluginsTab { catalog, installed }
@@ -202,9 +205,14 @@ class _PluginsScreenState extends State<PluginsScreen> {
   }
 
   void _primaryAction(BuildContext context, AppController controller, PluginItem p) {
+    final live = LiveBackendService.maybeOf(controller);
     switch (p.state) {
       case PluginConnectionState.notInstalled:
-        controller.setPluginState(p.id, PluginConnectionState.installed);
+        if (controller.isLive && live != null) {
+          unawaited(live.plugins.installPlugin(p.id));
+        } else {
+          controller.setPluginState(p.id, PluginConnectionState.installed);
+        }
         playHaptic(HapticEffect.success);
       case PluginConnectionState.needsScan:
       case PluginConnectionState.expired:
@@ -495,20 +503,198 @@ class PluginDetailSheet extends StatefulWidget {
   State<PluginDetailSheet> createState() => _PluginDetailSheetState();
 }
 
-class _PluginDetailSheetState extends State<PluginDetailSheet> {
+class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindingObserver {
   bool _testing = false;
   String? _testResult;
   bool _showQr = false;
+  bool _showOAuthForm = false;
+  bool _busy = false;
+  String? _error;
+  String? _activeConnectionId;
+  PluginDeviceLinkState? _deviceLink;
+  PluginOAuthStartResult? _oauthSession;
+  final TextEditingController _oauthEndpointCtrl = TextEditingController(text: 'https://accounts.google.com/o/oauth2/v2/auth');
+  final TextEditingController _oauthClientIdCtrl = TextEditingController();
+  final TextEditingController _oauthRedirectCtrl = TextEditingController(text: 'http://127.0.0.1:8787/api/v0/plugins/oauth/callback');
+  final TextEditingController _oauthScopeCtrl = TextEditingController();
+  final TextEditingController _manualCallbackCtrl = TextEditingController();
   final Map<String, bool> _botAccess = <String, bool>{};
   Timer? _timer;
+  Timer? _pollTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Stop device-link polling immediately when backgrounded (Spec 014 §4.1).
+    if (state != AppLifecycleState.resumed) {
+      _stopQrPolling();
+    }
+  }
+
+  void _stopQrPolling() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+  }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
+    _stopQrPolling();
+    _oauthEndpointCtrl.dispose();
+    _oauthClientIdCtrl.dispose();
+    _oauthRedirectCtrl.dispose();
+    _oauthScopeCtrl.dispose();
+    _manualCallbackCtrl.dispose();
     super.dispose();
   }
 
-  void _runToolTest() {
+  Future<void> _startQrDeviceLink(AppController controller, LiveBackendService live) async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final conn = await live.plugins.ensureConnection(widget.pluginId);
+      _activeConnectionId = conn.id;
+      final dl = await live.plugins.pollDeviceLink(conn.id, action: 'start');
+      if (!mounted) return;
+      setState(() {
+        _showQr = true;
+        _deviceLink = dl;
+        _busy = false;
+      });
+      _startQrPolling(live, conn.id, dl.sessionId);
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = FfiSignInDelegate.formatMobileError(err);
+        });
+      }
+    }
+  }
+
+  void _startQrPolling(LiveBackendService live, String connectionId, String sessionId) {
+    _stopQrPolling();
+    _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
+      if (!mounted) {
+        _stopQrPolling();
+        return;
+      }
+      try {
+        final next = await live.plugins.pollDeviceLink(connectionId, action: 'poll', sessionId: sessionId);
+        if (!mounted) {
+          _stopQrPolling();
+          return;
+        }
+        setState(() => _deviceLink = next);
+        if (next.isTerminal) {
+          _stopQrPolling();
+        }
+      } catch (err) {
+        _stopQrPolling();
+        if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
+      }
+    });
+  }
+
+  Future<void> _startLiveOAuth(LiveBackendService live) async {
+    if (_oauthEndpointCtrl.text.trim().isEmpty || _oauthClientIdCtrl.text.trim().isEmpty) {
+      setState(() => _error = 'Authorization endpoint and Client ID are required');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final conn = await live.plugins.ensureConnection(widget.pluginId);
+      _activeConnectionId = conn.id;
+      final res = await live.plugins.startOAuth(
+        conn.id,
+        authorizationEndpoint: _oauthEndpointCtrl.text,
+        clientId: _oauthClientIdCtrl.text,
+        redirectUri: _oauthRedirectCtrl.text,
+        scope: _oauthScopeCtrl.text,
+      );
+      if (mounted) {
+        setState(() {
+          _oauthSession = res;
+          _busy = false;
+        });
+      }
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = FfiSignInDelegate.formatMobileError(err);
+        });
+      }
+    }
+  }
+
+  Future<void> _submitManualCallback(LiveBackendService live) async {
+    final cb = _manualCallbackCtrl.text.trim();
+    if (cb.isEmpty) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final connId = _activeConnectionId ?? (await live.plugins.ensureConnection(widget.pluginId)).id;
+      await live.plugins.submitManualAuth(connId, callbackUrl: cb);
+      // Clear callback URL / secret immediately so credentials are never retained in UI state.
+      _manualCallbackCtrl.clear();
+      if (mounted) {
+        setState(() {
+          _oauthSession = null;
+          _showOAuthForm = false;
+          _busy = false;
+        });
+      }
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = FfiSignInDelegate.formatMobileError(err);
+        });
+      }
+    }
+  }
+
+  Future<void> _runToolTest(AppController controller) async {
+    final live = LiveBackendService.maybeOf(controller);
+    if (controller.isLive && live != null) {
+      setState(() {
+        _testing = true;
+        _testResult = null;
+        _error = null;
+      });
+      try {
+        final conn = await live.plugins.ensureConnection(widget.pluginId);
+        final res = await live.plugins.testConnection(conn.id);
+        if (mounted) {
+          setState(() {
+            _testing = false;
+            _testResult = res.ok ? 'ok' : res.message;
+          });
+        }
+      } catch (err) {
+        if (mounted) {
+          setState(() {
+            _testing = false;
+            _error = FfiSignInDelegate.formatMobileError(err);
+          });
+        }
+      }
+      return;
+    }
     _timer?.cancel();
     setState(() {
       _testing = true;
@@ -536,20 +722,39 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
     final installed = plugin.state != PluginConnectionState.notInstalled;
     final qr = PluginVisuals.isQrPairing(plugin) && plugin.state != PluginConnectionState.connected;
 
+    final live = LiveBackendService.maybeOf(controller);
+    final liveConns = live?.plugins.connectionsFor(plugin.id) ?? const <PluginConnectionSummary>[];
+
     final actions = <Widget>[];
     if (!installed) {
       actions.add(PrimaryActionPill(
         key: const ValueKey<String>('plugin-detail-install'),
         label: s.install,
         expand: true,
-        onPressed: () => controller.setPluginState(plugin.id, PluginConnectionState.installed),
+        onPressed: _busy
+            ? null
+            : () {
+                if (controller.isLive && live != null) {
+                  unawaited(live.plugins.installPlugin(plugin.id));
+                } else {
+                  controller.setPluginState(plugin.id, PluginConnectionState.installed);
+                }
+              },
       ));
     } else if (plugin.state == PluginConnectionState.expired) {
       actions.add(PrimaryActionPill(
         key: const ValueKey<String>('plugin-detail-reauth'),
         label: s.tr('重新授权', 'Reauthorize'),
         expand: true,
-        onPressed: () => controller.setPluginState(plugin.id, PluginConnectionState.connected, accounts: plugin.accounts == 0 ? 1 : plugin.accounts),
+        onPressed: _busy
+            ? null
+            : () {
+                if (controller.isLive && live != null) {
+                  setState(() => _showOAuthForm = true);
+                } else {
+                  controller.setPluginState(plugin.id, PluginConnectionState.connected, accounts: plugin.accounts == 0 ? 1 : plugin.accounts);
+                }
+              },
       ));
     } else if (plugin.state == PluginConnectionState.connected) {
       actions.add(PrimaryActionPill(
@@ -557,7 +762,17 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
         label: s.tr('断开全部账号', 'Disconnect all'),
         secondary: true,
         expand: true,
-        onPressed: () => controller.setPluginState(plugin.id, PluginConnectionState.installed, accounts: 0),
+        onPressed: _busy
+            ? null
+            : () async {
+                if (controller.isLive && live != null) {
+                  for (final c in liveConns) {
+                    await live.plugins.disconnectConnection(c.id);
+                  }
+                } else {
+                  controller.setPluginState(plugin.id, PluginConnectionState.installed, accounts: 0);
+                }
+              },
       ));
     }
 
@@ -572,6 +787,11 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
           child: Text(s.text(plugin.description), style: theme.typography.body.copyWith(color: p.text2)),
         ),
         Padding(padding: const EdgeInsets.symmetric(horizontal: 20), child: PluginStateLine(plugin: plugin)),
+        if (_error != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 6, 20, 0),
+            child: Text(_error!, style: theme.typography.caption.copyWith(color: p.danger)),
+          ),
         if (installed && qr)
           GroupedSection(
             header: s.tr('扫码连接', 'Scan to connect'),
@@ -583,7 +803,15 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
                   icon: BotSeatIcons.camera,
                   title: s.tr('生成配对二维码', 'Show pairing QR code'),
                   showChevron: true,
-                  onTap: () => setState(() => _showQr = true),
+                  onTap: _busy
+                      ? null
+                      : () {
+                          if (controller.isLive && live != null) {
+                            unawaited(_startQrDeviceLink(controller, live));
+                          } else {
+                            setState(() => _showQr = true);
+                          }
+                        },
                 ),
               if (_showQr) ...<Widget>[
                 Padding(
@@ -595,39 +823,157 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
                       height: 168,
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(color: const Color(0xFFFFFFFF), borderRadius: BorderRadius.circular(14)),
-                      child: CustomPaint(painter: _QrPreviewPainter(seed: plugin.id.hashCode)),
+                      child: _deviceLink?.qrPngBytes != null
+                          ? Image.memory(_deviceLink!.qrPngBytes!, fit: BoxFit.contain)
+                          : CustomPaint(painter: _QrPreviewPainter(seed: plugin.id.hashCode)),
                     ),
                   ),
                 ),
+                if (_deviceLink != null)
+                  GroupedRow(
+                    title: s.tr(
+                      '配对状态：${_deviceLink!.status}（第 ${_deviceLink!.challengeGeneration} 次）',
+                      'Pairing: ${_deviceLink!.status} (gen ${_deviceLink!.challengeGeneration})',
+                    ),
+                    subtitle: _deviceLink!.sessionExpiresAt == null ? null : 'Session: ${_deviceLink!.sessionId}',
+                  ),
                 GroupedRow(
                   key: const ValueKey<String>('plugin-qr-confirm'),
                   icon: BotSeatIcons.checkCircle,
-                  title: s.tr('我已扫码，开始同步', 'Scanned — start syncing'),
+                  title: controller.isLive
+                      ? s.tr('刷新配对状态', 'Refresh pairing status')
+                      : s.tr('我已扫码，开始同步', 'Scanned — start syncing'),
                   onTap: () {
-                    controller.setPluginState(plugin.id, PluginConnectionState.connected, accounts: plugin.accounts + 1);
-                    setState(() => _showQr = false);
+                    if (controller.isLive && live != null && _activeConnectionId != null) {
+                      unawaited(live.plugins.pollDeviceLink(
+                        _activeConnectionId!,
+                        action: 'poll',
+                        sessionId: _deviceLink?.sessionId,
+                      ).then((dl) {
+                        if (mounted) setState(() => _deviceLink = dl);
+                      }));
+                    } else {
+                      controller.setPluginState(plugin.id, PluginConnectionState.connected, accounts: plugin.accounts + 1);
+                      setState(() => _showQr = false);
+                    }
                   },
                 ),
+                if (controller.isLive && live != null && _activeConnectionId != null)
+                  GroupedRow(
+                    key: const ValueKey<String>('plugin-qr-cancel'),
+                    icon: BotSeatIcons.close,
+                    title: s.tr('取消扫码配对', 'Cancel pairing'),
+                    onTap: () {
+                      _stopQrPolling();
+                      unawaited(live.plugins.cancelDeviceLink(_activeConnectionId!));
+                      setState(() {
+                        _showQr = false;
+                        _deviceLink = null;
+                      });
+                    },
+                  ),
               ],
             ],
           ),
         if (installed && !qr)
           GroupedSection(
-            header: s.tr('账号（${plugin.accounts}）', 'Accounts (${plugin.accounts})'),
+            header: s.tr('账号（${controller.isLive ? liveConns.length : plugin.accounts}）',
+                'Accounts (${controller.isLive ? liveConns.length : plugin.accounts})'),
             children: <Widget>[
-              for (var i = 0; i < plugin.accounts; i++)
-                GroupedRow(
-                  key: ValueKey<String>('plugin-account-$i'),
-                  icon: BotSeatIcons.person,
-                  title: s.tr('账号 ${i + 1}', 'Account ${i + 1}'),
-                  subtitle: plugin.state == PluginConnectionState.expired ? s.tr('登录已过期', 'Sign-in expired') : s.tr('已授权', 'Authorized'),
-                ),
+              if (controller.isLive)
+                for (var i = 0; i < liveConns.length; i++)
+                  GroupedRow(
+                    key: ValueKey<String>('plugin-account-$i'),
+                    icon: BotSeatIcons.person,
+                    title: liveConns[i].accountLabel,
+                    subtitle: liveConns[i].lastError ?? liveConns[i].status,
+                  )
+              else
+                for (var i = 0; i < plugin.accounts; i++)
+                  GroupedRow(
+                    key: ValueKey<String>('plugin-account-$i'),
+                    icon: BotSeatIcons.person,
+                    title: s.tr('账号 ${i + 1}', 'Account ${i + 1}'),
+                    subtitle: plugin.state == PluginConnectionState.expired ? s.tr('登录已过期', 'Sign-in expired') : s.tr('已授权', 'Authorized'),
+                  ),
               GroupedRow(
                 key: const ValueKey<String>('plugin-add-account'),
                 icon: BotSeatIcons.plus,
                 title: s.tr('添加账号（OAuth 授权）', 'Add account (OAuth)'),
-                onTap: () => controller.setPluginState(plugin.id, PluginConnectionState.connected, accounts: plugin.accounts + 1),
+                onTap: () {
+                  if (controller.isLive && live != null) {
+                    setState(() => _showOAuthForm = !_showOAuthForm);
+                  } else {
+                    controller.setPluginState(plugin.id, PluginConnectionState.connected, accounts: plugin.accounts + 1);
+                  }
+                },
               ),
+              if (controller.isLive && live != null && _showOAuthForm) ...<Widget>[
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      ShellTextField(
+                        fieldKey: const ValueKey<String>('plugin-oauth-endpoint'),
+                        controller: _oauthEndpointCtrl,
+                        placeholder: s.tr('OAuth 授权地址', 'Authorization endpoint URL'),
+                      ),
+                      const SizedBox(height: 6),
+                      ShellTextField(
+                        fieldKey: const ValueKey<String>('plugin-oauth-client-id'),
+                        controller: _oauthClientIdCtrl,
+                        placeholder: s.tr('Client ID', 'Client ID'),
+                      ),
+                      const SizedBox(height: 6),
+                      ShellTextField(
+                        fieldKey: const ValueKey<String>('plugin-oauth-redirect'),
+                        controller: _oauthRedirectCtrl,
+                        placeholder: s.tr('回调地址 (redirect_uri)', 'Redirect URI'),
+                      ),
+                      const SizedBox(height: 6),
+                      ShellTextField(
+                        fieldKey: const ValueKey<String>('plugin-oauth-scope'),
+                        controller: _oauthScopeCtrl,
+                        placeholder: s.tr('权限范围 Scope（可选）', 'Scope (optional)'),
+                      ),
+                      const SizedBox(height: 8),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: BotSeatMetrics.cardInset),
+                        child: PrimaryActionPill(
+                          key: const ValueKey<String>('plugin-oauth-start-btn'),
+                          label: s.tr('生成 OAuth 授权链接', 'Start OAuth (PKCE)'),
+                          onPressed: _busy ? null : () => _startLiveOAuth(live),
+                        ),
+                      ),
+                      if (_oauthSession != null) ...<Widget>[
+                        const SizedBox(height: 10),
+                        GroupedRow(
+                          title: s.tr('已生成授权链接（点击复制）', 'Authorization URL ready (tap to copy)'),
+                          subtitle: _oauthSession!.authorizationUrl,
+                          onTap: () => Clipboard.setData(ClipboardData(text: _oauthSession!.authorizationUrl)),
+                        ),
+                      ],
+                      const SizedBox(height: 8),
+                      ShellTextField(
+                        fieldKey: const ValueKey<String>('plugin-oauth-manual-callback'),
+                        controller: _manualCallbackCtrl,
+                        placeholder: s.tr('粘贴浏览器回调 URL 完成授权', 'Paste callback URL to finish OAuth'),
+                      ),
+                      const SizedBox(height: 8),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: BotSeatMetrics.cardInset),
+                        child: PrimaryActionPill(
+                          key: const ValueKey<String>('plugin-oauth-submit-callback'),
+                          label: s.tr('提交手动回调', 'Complete Manual Callback'),
+                          secondary: true,
+                          onPressed: _busy ? null : () => _submitManualCallback(live),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ],
           ),
         if (installed)
@@ -642,8 +988,8 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
                     ? s.tr('正在调用…', 'Calling…')
                     : _testResult == null
                         ? (plugin.toolsCount == null ? null : s.tr('${plugin.toolsCount} 个工具', '${plugin.toolsCount} tools'))
-                        : s.tr('测试通过 · 返回正常', 'Passed · response OK'),
-                onTap: _testing ? null : _runToolTest,
+                        : (_testResult == 'ok' ? s.tr('测试通过 · 返回正常', 'Passed · response OK') : _testResult),
+                onTap: _testing ? null : () => _runToolTest(controller),
               ),
             ],
           ),
@@ -660,7 +1006,12 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
                   trailing: CapsuleToggle(
                     key: ValueKey<String>('plugin-access-${bot.id}'),
                     value: _botAccess[bot.id] ?? bot.pinned,
-                    onChanged: (v) => setState(() => _botAccess[bot.id] = v),
+                    onChanged: (v) {
+                      setState(() => _botAccess[bot.id] = v);
+                      if (controller.isLive && live != null && liveConns.isNotEmpty) {
+                        unawaited(live.plugins.saveStorageBotAccess(liveConns.first.id, bot.id, v));
+                      }
+                    },
                   ),
                 ),
             ],
@@ -753,12 +1104,37 @@ class _CustomMcpSheetState extends State<CustomMcpSheet> {
     super.dispose();
   }
 
-  void _submit() {
+  bool _submitting = false;
+
+  Future<void> _submit() async {
+    if (_submitting) return;
     final s = S.of(context);
     final (name, error) = CustomMcpSheet.parse(_json.text, s);
     if (error != null || name == null) {
       setState(() => _error = error);
       playHaptic(HapticEffect.error);
+      return;
+    }
+    final controller = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (controller.isLive && live != null) {
+      setState(() {
+        _submitting = true;
+        _error = null;
+      });
+      try {
+        await live.plugins.addCustomMcp(_json.text);
+        if (!mounted) return;
+        playHaptic(HapticEffect.success);
+        Navigator.of(context).pop(null);
+      } catch (err) {
+        if (mounted) {
+          setState(() {
+            _submitting = false;
+            _error = FfiSignInDelegate.formatMobileError(err);
+          });
+        }
+      }
       return;
     }
     playHaptic(HapticEffect.success);

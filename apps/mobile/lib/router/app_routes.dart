@@ -29,6 +29,7 @@ abstract final class AppRoutes {
   static const String routineEditor = '/routines/editor';
   static const String calendarSettings = '/calendar-settings';
   static const String marketplace = '/marketplace';
+  static const String share = '/share';
   static const String mediaViewer = '/media-viewer';
   static const String documentViewer = '/document-viewer';
   static const String stage1Harness = '/dev/stage1-harness';
@@ -62,6 +63,7 @@ abstract final class AppRoutes {
     routineEditor,
     calendarSettings,
     marketplace,
+    share,
     mediaViewer,
     documentViewer,
     stage1Harness,
