@@ -1069,7 +1069,23 @@ async fn github_topic_botseat_plugin_marketplace_discovery_detail_install_and_in
     let app = TestApp::new_personal().await;
     let cookie = login_owner(&app).await;
 
-    // 1. Browse online marketplace -> GitHub community plugin tagged `botseat-plugin` appears
+    // 1. Browse online marketplace (both full and `source=github_community` filter)
+    let (st, dir_gh_only) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory?source=github_community",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "github-only directory failed: {dir_gh_only}"
+    );
+    assert_eq!(dir_gh_only["sources"], json!(["github_community"]));
+    assert_eq!(dir_gh_only["items"].as_array().unwrap().len(), 1);
+
     let (st, dir) = send_json(
         &app,
         Method::GET,
@@ -1168,7 +1184,23 @@ async fn github_topic_botseat_plugin_marketplace_discovery_detail_install_and_in
         "Shanghai, Bob! init=True cwd_ok=True"
     );
 
-    // 6. Marketplace listing now marks the GitHub community plugin as installed
+    // 6. Marketplace listing now marks the GitHub community plugin as installed,
+    //    and `GET /api/v0/plugins` marks it `thirdParty: true` while built-ins are `thirdParty: false`.
+    let (st_plugins, plugins_resp) =
+        send_json(&app, Method::GET, "/api/v0/plugins", &cookie, None).await;
+    assert_eq!(st_plugins, StatusCode::OK);
+    let cards = plugins_resp["plugins"].as_array().unwrap();
+    let gh_installed_card = cards
+        .iter()
+        .find(|p| p["key"] == "gh-weather-helper")
+        .expect("installed community plugin must appear in GET /api/v0/plugins");
+    assert_eq!(gh_installed_card["thirdParty"], true);
+    let builtin_card = cards
+        .iter()
+        .find(|p| p["key"] == "email")
+        .expect("builtin email plugin must appear");
+    assert_eq!(builtin_card["thirdParty"], false);
+
     let (st_after, dir_after) = send_json(
         &app,
         Method::GET,

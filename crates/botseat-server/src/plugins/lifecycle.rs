@@ -113,6 +113,7 @@ pub async fn list_plugins(
                 &connections,
                 is_locked(&m.key),
                 dingtalk_connected,
+                false,
             )
         })
         .collect();
@@ -128,6 +129,7 @@ pub async fn list_plugins(
                 &connections,
                 locked,
                 dingtalk_connected,
+                true,
             ));
         }
     }
@@ -218,6 +220,7 @@ fn plugin_card(
     connections: &[PluginConnection],
     enterprise_locked: bool,
     dingtalk_connected: bool,
+    third_party: bool,
 ) -> Value {
     let auth_kind = if m.connections.iter().any(|c| c.device_link.is_some()) {
         "qr"
@@ -282,6 +285,7 @@ fn plugin_card(
         "description": m.description,
         "personalModeOnly": m.personal_mode_only,
         "author": m.author,
+        "thirdParty": third_party,
         "enterpriseLocked": enterprise_locked,
         "installed": installed,
         "logoUrl": m.icon_data_url,

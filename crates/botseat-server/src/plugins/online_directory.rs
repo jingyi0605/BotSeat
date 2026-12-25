@@ -148,6 +148,8 @@ pub struct OnlineDirectoryQuery {
     pub q: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
+    /// Optional single-source filter (e.g. `"github_community"` for the BotSeat Plugins view).
+    pub source: Option<String>,
 }
 
 /// Composite paging state across sources, serialized as URL-safe base64 JSON.
@@ -207,6 +209,12 @@ pub async fn get_online_directory(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let limit = query.limit.unwrap_or(24).clamp(6, 50);
+    let source_filter = query
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let only_github = source_filter == Some("github_community");
 
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let installed_keys: BTreeSet<String> = repo
@@ -238,13 +246,17 @@ pub async fn get_online_directory(
             (c.r, c.m, c.g)
         }
     };
-    let want_registry = !cjk_query && (first_page || reg_cursor.is_some());
+    let want_registry = !only_github && !cjk_query && (first_page || reg_cursor.is_some());
     let ms_page_size = if cjk_query {
         limit
     } else {
         (limit / 2).clamp(6, 24)
     };
-    let gh_page_size = (limit / 2).clamp(6, 12);
+    let gh_page_size = if only_github {
+        limit.min(30)
+    } else {
+        (limit / 2).clamp(6, 12)
+    };
 
     let q_ref = q_trimmed.as_deref();
     let (reg_res, ms_res, gh_res) = tokio::join!(
@@ -256,6 +268,9 @@ pub async fn get_online_directory(
             }
         },
         async {
+            if only_github {
+                return None;
+            }
             match ms_page {
                 Some(page) => Some(online_modelscope::fetch_list(q_ref, page, ms_page_size).await),
                 None => None,
@@ -317,7 +332,7 @@ pub async fn get_online_directory(
         }
         _ => {}
     }
-    if first_page {
+    if first_page && !only_github {
         items.extend(
             managed_apps(
                 &state,
