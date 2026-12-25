@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:botseat_mobile/bridge/error.dart' as ffi_err;
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
@@ -251,11 +252,15 @@ class _ComputerViewerScreenState extends State<ComputerViewerScreen> with Widget
       );
       unawaited(_fetchLatestFrame());
     } catch (err) {
+      final isLeaseLost = err is ffi_err.MobileError &&
+          (err.httpStatus == 409 ||
+              err.code.contains('stale') ||
+              err.code.contains('required'));
       final msg = FfiSignInDelegate.formatMobileError(err);
       if (mounted) {
         setState(() {
           // Preempted / stale generation -> immediately drop back to read-only without replay.
-          if (msg.contains('409') || msg.contains('stale') || msg.contains('required')) {
+          if (isLeaseLost || msg.contains('409') || msg.contains('stale') || msg.contains('required')) {
             _hasControl = false;
           }
           _error = msg;

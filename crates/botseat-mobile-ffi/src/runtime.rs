@@ -525,8 +525,19 @@ impl MobileCoreRuntime {
         let token = self
             .storage
             .load_session_token(&session.space_partition_key)?;
+        let instance_id = self
+            .storage
+            .get_persisted_machine_id()?
+            .unwrap_or_else(|| "mobile-client".to_owned());
         self.voice
-            .start_session(&self.http, &session, token.as_deref(), req)
+            .start_session(
+                &self.http,
+                &session,
+                token.as_deref(),
+                &self.platform,
+                &instance_id,
+                req,
+            )
             .await
     }
 

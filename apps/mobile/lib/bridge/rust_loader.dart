@@ -175,12 +175,13 @@ class BotSeatRustLoader {
   static Future<MobileHandshake> bootstrapCore({
     String? customDataDir,
     Uint8List? customMasterKey,
+    String? customRawHardwareId,
     String? overrideLibPath,
   }) async {
     await ensureInitialized(overridePath: overrideLibPath);
     final dirPath = customDataDir ?? await getAppSupportDir();
     final masterKey = customMasterKey ?? await getOrCreateMasterKey();
-    final rawHw = await getRawHardwareId();
+    final rawHw = customRawHardwareId ?? await getRawHardwareId();
     final platform = Platform.isIOS
         ? 'ios'
         : Platform.isAndroid

@@ -46,6 +46,7 @@ const List<String> kSmokePaths = <String>[
   '/routines/editor?id=rt-price&bot=bot-researcher',
   AppRoutes.calendarSettings,
   AppRoutes.marketplace,
+  AppRoutes.share,
   AppRoutes.mediaViewer,
   AppRoutes.documentViewer,
   AppRoutes.stage1Harness,

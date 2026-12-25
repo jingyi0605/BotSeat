@@ -92,6 +92,7 @@ pub struct MobileOpusEncoder {
     #[cfg(botseat_native_libopus)]
     raw: *mut opus_ffi::OpusEncoder,
     sample_rate: u32,
+    #[cfg_attr(not(botseat_native_libopus), allow(dead_code))]
     frame_samples: usize,
 }
 
@@ -202,6 +203,7 @@ pub struct MobileOpusDecoder {
     #[cfg(botseat_native_libopus)]
     raw: *mut opus_ffi::OpusDecoder,
     sample_rate: u32,
+    #[cfg_attr(not(botseat_native_libopus), allow(dead_code))]
     frame_samples: usize,
 }
 
@@ -554,6 +556,8 @@ impl MobileVoiceManager {
         http: &MobileHttpClient,
         session: &MobileSpaceSession,
         token: Option<&str>,
+        client_platform: &str,
+        client_instance_id: &str,
         req: StartLiveVoiceRequest,
     ) -> Result<VoiceSessionHandleDto, MobileError> {
         let token = token.ok_or_else(|| {
@@ -566,14 +570,24 @@ impl MobileVoiceManager {
         // Stop any existing voice session before creating a new one
         self.stop_local_only();
 
-        let clamped_silence = req.end_silence_ms.clamp(500, 2500);
-        let create_body = json!({
-            "conversationId": req.conversation_id,
+        let primary_bot_id = req.bot_ids.first().cloned().ok_or_else(|| {
+            MobileError::validation(
+                "missing_voice_bot_id",
+                "实时语音需要至少指定一个机器人。",
+                "bot_ids must contain at least one bot UUID",
+            )
+        })?;
+        let mut create_body = json!({
+            "botId": primary_bot_id,
             "channelId": req.conversation_id,
-            "botIds": req.bot_ids,
-            "inputMode": if req.input_mode == "push_to_talk" { "push_to_talk" } else { "open_mic" },
-            "endSilenceMs": clamped_silence,
+            "clientPlatform": client_platform,
+            "clientInstanceId": client_instance_id,
         });
+        if req.bot_ids.len() > 1
+            && let Some(obj) = create_body.as_object_mut()
+        {
+            obj.insert("participantBotIds".to_owned(), json!(req.bot_ids));
+        }
 
         let (_status, created) = http
             .request_json(

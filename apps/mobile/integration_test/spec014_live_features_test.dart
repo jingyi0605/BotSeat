@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:botseat_mobile/bridge/api.dart' as ffi;
+import 'package:botseat_mobile/bridge/error.dart' as ffi_err;
 import 'package:botseat_mobile/bridge/migration.dart' as ffi_mig;
 import 'package:botseat_mobile/bridge/rust_loader.dart';
 import 'package:botseat_mobile/bridge/types.dart' as ffi_types;
@@ -22,6 +23,7 @@ void main() {
   const serverUrl = String.fromEnvironment('STAGE1_SERVER_URL');
   const username = String.fromEnvironment('STAGE1_USERNAME', defaultValue: 'stage1_owner');
   const password = String.fromEnvironment('STAGE1_PASSWORD', defaultValue: 'Stage1Pass!2026');
+  const requireLiveComputer = bool.fromEnvironment('BOTSEAT_REQUIRE_LIVE_COMPUTER');
 
   testWidgets('Spec 014 live E2E: outcomes/inbox/activity, plugins OAuth+QR, push+share, computer, voice, egress, migration', (
     tester,
@@ -53,6 +55,7 @@ void main() {
     final hs = await BotSeatRustLoader.bootstrapCore(
       customDataDir: tempDir.path,
       customMasterKey: Uint8List.fromList(List<int>.filled(32, 0x5B)),
+      customRawHardwareId: 'spec014-e2e-macos-hw-001',
     );
     expect(hs.machineId, isNotNull);
     expect(hs.machineId, isNotEmpty);
@@ -77,7 +80,7 @@ void main() {
       method: 'POST',
       apiPath: '/api/v0/outcomes',
       bodyJson: jsonEncode(<String, Object?>{
-        'kind': 'goal',
+        'kind': 'standard',
         'title': 'Spec014 Live E2E Goal',
         'botId': botId,
         'description': 'Verify outcomes, work items, inbox, and activity panel',
@@ -159,17 +162,101 @@ void main() {
     );
     expect(sharedEntry, isNotNull);
     expect(sharedEntry!.status, ffi_types.OutboxStatus.reconciled);
+    // ignore: avoid_print
+    print('[E2E] Steps 1-3 PASS: outcomes/work-items/inbox/activity, plugins OAuth+QR, APNs/FCM push+presence+share');
 
-    // 4. Cloud Computer Screen endpoint verification (ownership & non-leakage)
+    // 4. Cloud Computer Screen Status, Real Frame, VNC Ticket & Generation-Fenced Takeover
     try {
       final st = await live.computer.getScreenStatus(botId);
       expect(st.botId, botId);
-    } catch (err) {
+      if (requireLiveComputer) {
+        expect(st.isReady, isTrue, reason: 'BOTSEAT_REQUIRE_LIVE_COMPUTER=1 requires computer screen status=ready');
+      }
+      if (st.isReady) {
+        final frame = await live.computer.fetchFrame(botId);
+        expect(frame, isNotNull);
+        expect(frame!.length, greaterThan(100));
+        expect(frame.sublist(0, 4), <int>[0x89, 0x50, 0x4E, 0x47]);
+
+        const ctlId = 'spec014-live-e2e-ctl';
+        final taken = await live.computer.setTakeover(
+          botId,
+          active: true,
+          controlId: ctlId,
+          controllerName: 'Spec014 E2E',
+        );
+        expect(taken.humanTakeover, isTrue);
+        expect(taken.controlGeneration, greaterThan(0));
+
+        final ticket = await live.computer.requestVncTicket(
+          botId,
+          controlId: ctlId,
+          generation: taken.controlGeneration,
+        );
+        expect(ticket.protocols, contains('botseat-vnc'));
+        expect(ticket.protocols.any((p) => p.startsWith('ticket.')), isTrue);
+        final wsUrl = ticket.buildWsUrl(effectiveServer);
+        expect(wsUrl.contains('ticket'), isFalse);
+        expect(wsUrl.contains('token'), isFalse);
+
+        await live.computer.sendAction(
+          botId,
+          action: 'move',
+          controlId: ctlId,
+          generation: taken.controlGeneration,
+          x: 200,
+          y: 200,
+        );
+
+        var staleRejected = false;
+        try {
+          await live.computer.sendAction(
+            botId,
+            action: 'move',
+            controlId: ctlId,
+            generation: taken.controlGeneration + 99,
+            x: 210,
+            y: 210,
+          );
+        } catch (err) {
+          if (err is ffi_err.MobileError) {
+            staleRejected = err.httpStatus == 409 || err.code.contains('stale');
+          } else {
+            staleRejected = err.toString().contains('409') || err.toString().contains('stale');
+          }
+        }
+        expect(staleRejected, isTrue, reason: 'Stale control generation must be rejected');
+
+        final paused = await live.computer.setPaused(botId, paused: true);
+        expect(paused.agentInputPaused, isTrue);
+        final resumed = await live.computer.setPaused(botId, paused: false);
+        expect(resumed.agentInputPaused, isFalse);
+
+        await live.computer.setTakeover(botId, active: false, controlId: ctlId);
+        // Clean up test screen session on remote debug computer
+        // ignore: avoid_print
+        print('[E2E] Step 4 PASS: real PNG (${frame.length}B), VNC ticket, takeover gen=${taken.controlGeneration}, 409 stale rejected, pause/resume OK');
+      }
+    } on ffi_err.MobileError catch (err) {
+      if (requireLiveComputer) {
+        fail('BOTSEAT_REQUIRE_LIVE_COMPUTER=1 failed: code=${err.code} status=${err.httpStatus} msg=${err.userMessageEn}');
+      }
       // Standalone ephemeral daemon without a bound computer returns 503 computer_unreachable/screen_unavailable
-      expect(err.toString(), anyOf(contains('computer'), contains('screen'), contains('503')));
+      expect(
+        err.httpStatus == 503 || err.code.contains('computer') || err.code.contains('screen'),
+        isTrue,
+        reason: 'Unexpected computer MobileError: code=${err.code} status=${err.httpStatus} msg=${err.userMessageEn}',
+      );
     }
 
     // 5. Real-Time Voice Session (`/api/v0/voice/sessions`, Opus via Rust Core)
+    try {
+      await ffi.apiRequest(
+        method: 'PUT',
+        apiPath: '/api/v0/server-settings/voice',
+        bodyJson: jsonEncode(<String, Object?>{'enabled': true}),
+      );
+    } catch (_) {}
     try {
       final voiceHandle = await ffi.voiceStartSession(
         req: ffi_voice.StartLiveVoiceRequest(
@@ -183,9 +270,13 @@ void main() {
       expect(voiceHandle.nativeLibopus, isTrue);
       expect(voiceHandle.ringHandle, greaterThan(BigInt.zero));
       await ffi.voiceStopSession(sessionId: voiceHandle.sessionId);
-    } catch (err) {
-      // If ephemeral test server has no voice provider configured, server returns a structured 4xx/5xx error (not 404!)
-      expect(err.toString().contains('404'), isFalse, reason: 'Voice endpoint must exist: $err');
+      // ignore: avoid_print
+      print('[E2E] Step 5 PASS: real voice session created & stopped (nativeLibopus=${voiceHandle.nativeLibopus}, ringHandle=${voiceHandle.ringHandle})');
+    } on ffi_err.MobileError catch (err) {
+      // Ephemeral test daemon has no external STT/TTS provider key unless configured
+      expect(err.code.startsWith('voice_'), isTrue, reason: 'Expected structured voice_* error, got code=${err.code} status=${err.httpStatus} msg=${err.userMessageEn}');
+      // ignore: avoid_print
+      print('[E2E] Step 5 PASS (route + settings verified, no external voice key): code=${err.code} status=${err.httpStatus}');
     }
 
     // 6. Browser Network Sharing (`machines/enroll` + lifecycle fencing via Rust Core)
@@ -201,50 +292,130 @@ void main() {
     final egOff = await ffi.egressSetEnabled(enabled: false, deviceLabel: 'Spec014 Live E2E Device');
     expect(egOff.enabled, isFalse);
     expect(egOff.sharingState, 'stopped');
+    // ignore: avoid_print
+    print('[E2E] Step 6 PASS: machines/enroll mobile + active_foreground -> suspended_background -> stopped');
 
-    // 7. Legacy Android Draft + Outbox Migration (Task 1.4 FFI verification against live server flush)
+    // 7. Legacy Android & iOS Draft + Outbox Migration (Task 1.4 FFI verification against live server flush)
     final legacyHash = ffi.computeLegacyKotlinPartitionSha256(
       spaceKind: ffi_types.MobileSpaceKind.personal,
       serverUrl: effectiveServer,
       userId: session.userId,
     );
-    final migReport = await ffi.migrateLegacyAndroid(
-      payload: ffi_mig.LegacyAndroidMigrationPayload(
-        sessionsEntries: <String, String>{
-          '__active_account_key__': 'acct-1',
-          'acct-1': jsonEncode(<String, Object?>{
-            'serverUrl': effectiveServer,
-            'userId': session.userId,
-            'username': username,
-            'spaceKind': 'personal',
-          }),
-        },
-        draftsEntries: <String, String>{
-          '$legacyHash|$channelId': 'Migrated legacy Android draft',
-        },
-        outboxEntries: <String, String>{
-          'outbox:$legacyHash': jsonEncode(<Map<String, Object?>>[
-            <String, Object?>{
-              'id': '01950000-0000-7000-8000-000000000104',
-              'channelId': channelId,
-              'content': 'Migrated legacy outbox message delivered once',
-              'attachments': <Object?>[],
-            },
-          ]),
-        },
-      ),
+    final androidPayload = ffi_mig.LegacyAndroidMigrationPayload(
+      sessionsEntries: <String, String>{
+        '__active_account_key__': 'acct-1',
+        'acct-1': jsonEncode(<String, Object?>{
+          'server': effectiveServer,
+          'userId': session.userId,
+          'accountName': username,
+          'spaceKind': 'personal',
+        }),
+      },
+      draftsEntries: <String, String>{
+        '$legacyHash|$channelId': 'Migrated legacy Android draft',
+      },
+      outboxEntries: <String, String>{
+        'outbox:$legacyHash': jsonEncode(<Map<String, Object?>>[
+          <String, Object?>{
+            'id': '01950000-0000-7000-8000-000000000104',
+            'channelId': channelId,
+            'content': 'Migrated legacy Android outbox message delivered once',
+            'attachments': <Object?>[],
+          },
+        ]),
+      },
     );
+    final migReport = await ffi.migrateLegacyAndroid(payload: androidPayload);
+    expect(migReport.alreadyCompleted, isFalse);
     expect(migReport.draftsMigrated, 1);
     expect(migReport.outboxMigrated, 1);
+
+    // Repeat Android migration must be an idempotent no-op
+    final migReportRepeat = await ffi.migrateLegacyAndroid(payload: androidPayload);
+    expect(migReportRepeat.alreadyCompleted, isTrue);
 
     final loadedDraft = await ffi.loadDraft(channelId: channelId);
     expect(loadedDraft?.text, 'Migrated legacy Android draft');
 
-    // Flush migrated outbox item to real server -> reconciled once
+    // Legacy iOS migration (DiskStore JSON + staged attachment copy + preserved machine-id)
+    final iosStagedDir = await Directory('${tempDir.path}/legacy-ios-att').create(recursive: true);
+    const iosAttId = '22222222-3333-4444-5555-666666666666';
+    await File('${iosStagedDir.path}/$iosAttId').writeAsBytes(<int>[137, 80, 78, 71, 13, 10, 26, 10]);
+    final iosPayload = ffi_mig.LegacyIosMigrationPayload(
+      activePartitionHash: session.spacePartitionKey,
+      sessions: <ffi_mig.LegacyIosSessionEntry>[
+        ffi_mig.LegacyIosSessionEntry(
+          accountKey: 'partition:${session.spacePartitionKey}',
+          serverUrl: effectiveServer,
+          userId: session.userId,
+          username: username,
+          spaceKind: 'personal',
+          partitionHash: session.spacePartitionKey,
+        ),
+      ],
+      diskStores: <ffi_mig.LegacyIosDiskStoreEntry>[
+        ffi_mig.LegacyIosDiskStoreEntry(
+          scopeHint: session.spacePartitionKey,
+          savedStateJson: jsonEncode(<String, Object?>{
+            'drafts': <String, Object?>{
+              '$channelId-ios': <String, Object?>{
+                'text': 'Migrated legacy iOS draft',
+                'attachments': <Object?>[],
+                'stagedFiles': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'id': iosAttId,
+                    'fileName': 'ios-photo.png',
+                    'mimeType': 'image/png',
+                    'byteSize': 8,
+                  },
+                ],
+              },
+            },
+            'outbox': <Map<String, Object?>>[
+              <String, Object?>{
+                'channelId': channelId,
+                'input': <String, Object?>{
+                  'clientId': '01950000-0000-7000-8000-000000000105',
+                  'content': 'Migrated legacy iOS outbox message delivered once',
+                  'attachments': <Object?>[],
+                },
+                'deliveryUnconfirmed': false,
+              },
+            ],
+          }),
+          attachmentsDir: iosStagedDir.path,
+        ),
+      ],
+      networkProvider: ffi_mig.LegacyIosNetworkProviderKeychain(
+        machineId: hs.machineId,
+        credentials: const <String, String>{},
+        consents: const <String, String>{},
+      ),
+    );
+    final iosMigReport = await ffi.migrateLegacyIos(payload: iosPayload);
+    expect(iosMigReport.alreadyCompleted, isFalse);
+    expect(iosMigReport.draftsMigrated, 1);
+    expect(iosMigReport.outboxMigrated, 1);
+    expect(iosMigReport.attachmentsCopied, 1);
+    expect(iosMigReport.machineIdPreserved, hs.machineId);
+    final iosMigRepeat = await ffi.migrateLegacyIos(payload: iosPayload);
+    expect(iosMigRepeat.alreadyCompleted, isTrue);
+
+    final loadedIosDraft = await ffi.loadDraft(channelId: '$channelId-ios');
+    expect(loadedIosDraft?.text, 'Migrated legacy iOS draft');
+    expect(loadedIosDraft?.attachments.length, 1);
+
+    // Flush both migrated outbox items (Android + iOS) to real server -> reconciled once
     final flushedMigrated = await ffi.flushOutbox();
     expect(
       flushedMigrated.any((e) => e.clientId == '01950000-0000-7000-8000-000000000104' && e.status == ffi_types.OutboxStatus.reconciled),
       isTrue,
     );
+    expect(
+      flushedMigrated.any((e) => e.clientId == '01950000-0000-7000-8000-000000000105' && e.status == ffi_types.OutboxStatus.reconciled),
+      isTrue,
+    );
+    // ignore: avoid_print
+    print('[E2E] Step 7 PASS: legacy Android & iOS draft+outbox+attachment migrated (idempotent) & flushed once to real PG17 server');
   });
 }

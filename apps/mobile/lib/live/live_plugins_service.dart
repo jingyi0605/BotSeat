@@ -157,12 +157,12 @@ class LivePluginsGateway {
     return plugins;
   }
 
-  /// Installs a plugin via `POST /api/v0/plugins/{key}/install` and reads back authoritative state.
+  /// Installs a plugin via `POST /api/v0/plugins/install` and reads back authoritative state.
   Future<void> installPlugin(String pluginKey) async {
     await ffi.apiRequest(
       method: 'POST',
-      apiPath: '/api/v0/plugins/$pluginKey/install',
-      bodyJson: jsonEncode(<String, Object?>{}),
+      apiPath: '/api/v0/plugins/install',
+      bodyJson: jsonEncode(<String, Object?>{'pluginKey': pluginKey}),
     );
     await listPlugins();
   }

@@ -343,7 +343,7 @@ class LiveOutcomeGateway {
 
   Future<void> _syncPluginWork(OutcomesStore store) async {
     try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/plugin-work');
+      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/plugin-work?includeAll=true');
       final decoded = jsonDecode(raw);
       final list = decoded is Map
           ? (decoded['items'] as List? ?? decoded['work'] as List? ?? const <dynamic>[])
@@ -678,7 +678,7 @@ class LiveOutcomeGateway {
       method: 'POST',
       apiPath: '/api/v0/outcomes/${todo.id}/convert',
       bodyJson: jsonEncode(<String, Object?>{
-        'targetKind': 'goal',
+        'targetKind': 'standard',
         'expectedRevision': todo.serverRevision,
         'autoPlan': true,
         'clientRequestId': _nextClientRequestId('todo-convert'),
