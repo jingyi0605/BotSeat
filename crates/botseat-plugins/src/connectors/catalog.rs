@@ -1131,7 +1131,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         runtime_assets: Vec::new(),
     });
 
-    // 5b. 1Password (replicated from OutcomeGo/packages/plugins/1password + Connect Server support)
+    // 5b. 1Password (native Rust Connect Server + official `op` CLI Service Account connector)
     list.push(PluginManifest {
         schema_version: 1,
         key: "1password".to_owned(),
@@ -3368,15 +3368,6 @@ pub fn builtin_plugin_package_files(
             files.insert(
                 "skills/1password/SKILL.md".to_owned(),
                 include_str!("../../plugins/1password/skills/1password/SKILL.md").to_owned(),
-            );
-            files.insert(
-                "skills/1password/scripts/ensure-cli.sh".to_owned(),
-                include_str!("../../plugins/1password/skills/1password/scripts/ensure-cli.sh")
-                    .to_owned(),
-            );
-            files.insert(
-                "skills/1password/scripts/op.sh".to_owned(),
-                include_str!("../../plugins/1password/skills/1password/scripts/op.sh").to_owned(),
             );
         }
         "email" => {

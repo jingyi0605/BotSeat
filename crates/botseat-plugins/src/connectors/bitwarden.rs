@@ -76,6 +76,15 @@ fn zeroize_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Wipe a `String`'s UTF-8 buffer using volatile writes before clearing its length.
+pub fn zeroize_string(s: &mut String) {
+    // SAFETY: writing zero bytes (`0x00`, valid ASCII UTF-8) across the initialized buffer
+    // preserves UTF-8 validity, and `clear()` resets len to 0 afterwards.
+    let bytes = unsafe { s.as_bytes_mut() };
+    zeroize_bytes(bytes);
+    s.clear();
+}
+
 /// 64-byte Bitwarden symmetric key pair (`enc_key`, optional `mac_key`) zeroed on drop.
 #[derive(Clone)]
 pub struct SymmetricKey {
@@ -113,7 +122,7 @@ pub enum BitwardenKdfParams {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BitwardenVaultConfig {
     pub server_url: String,
@@ -124,6 +133,26 @@ pub struct BitwardenVaultConfig {
     /// Allow loopback/LAN HTTP only for local testing (production strictly enforces HTTPS origin).
     #[serde(default)]
     pub allow_local_test_http: bool,
+}
+
+impl Drop for BitwardenVaultConfig {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.client_secret);
+        zeroize_string(&mut self.master_password);
+    }
+}
+
+impl std::fmt::Debug for BitwardenVaultConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BitwardenVaultConfig")
+            .field("server_url", &self.server_url)
+            .field("email", &self.email)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("master_password", &"[REDACTED]")
+            .field("allow_local_test_http", &self.allow_local_test_http)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,11 +171,27 @@ pub struct BitwardenVerifyResult {
     pub login_count: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BitwardenFetchedCredential {
     pub item_id: String,
     pub field: String,
     pub value: String,
+}
+
+impl Drop for BitwardenFetchedCredential {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.value);
+    }
+}
+
+impl std::fmt::Debug for BitwardenFetchedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BitwardenFetchedCredential")
+            .field("item_id", &self.item_id)
+            .field("field", &self.field)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
 }
 
 // =============================================================================
@@ -690,14 +735,39 @@ struct AuthenticatedVaultSession {
     sync_body: Option<Value>,
 }
 
+impl Drop for AuthenticatedVaultSession {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.access_token);
+    }
+}
+
+impl std::fmt::Debug for AuthenticatedVaultSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthenticatedVaultSession")
+            .field("access_token", &"[REDACTED]")
+            .field("user_key", &self.user_key)
+            .field("org_key_count", &self.org_keys.len())
+            .field("profile_email", &self.profile_email)
+            .finish()
+    }
+}
+
 // =============================================================================
 // BitwardenVaultClient
 // =============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BitwardenVaultClient {
     config: BitwardenVaultConfig,
     client: reqwest::Client,
+}
+
+impl std::fmt::Debug for BitwardenVaultClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BitwardenVaultClient")
+            .field("config", &self.config)
+            .finish()
+    }
 }
 
 impl BitwardenVaultClient {
@@ -976,6 +1046,7 @@ impl BitwardenVaultClient {
         Ok(BitwardenVerifyResult {
             email: session
                 .profile_email
+                .clone()
                 .unwrap_or_else(|| self.config.email.trim().to_owned()),
             login_count,
         })
@@ -1284,5 +1355,83 @@ mod tests {
         // Steam Guard 5-char output
         let steam = generate_totp_code_at(&format!("steam://{seed_b32}"), 59).unwrap();
         assert_eq!(steam.len(), 5);
+    }
+
+    #[test]
+    fn independent_golden_vectors_pbkdf2_argon2id_hkdf_and_encstring_type0_type2() {
+        // 1. PBKDF2-HMAC-SHA256 (verified independently with Python hashlib.pbkdf2_hmac)
+        let pbkdf2_mk = derive_master_key(
+            "correct-horse-battery-staple",
+            "Alice@Example.COM",
+            BitwardenKdfParams::Pbkdf2Sha256 { iterations: 1000 },
+        )
+        .expect("pbkdf2 golden");
+        assert_eq!(
+            hex::encode(pbkdf2_mk),
+            "99039e13d5e294e477dfca8432654d8f5aa62497ac9664b25efbce0be8c05489"
+        );
+
+        // 2. HKDF-Expand (verified independently with RFC 5869 HMAC-SHA256(mk, info||0x01))
+        let stretched = stretch_master_key(&pbkdf2_mk).expect("hkdf golden");
+        assert_eq!(
+            hex::encode(stretched.enc_key),
+            "454c4c1170f0a25f189d5eccda508682a22325f9d5a9a2a205b24c5beac172ed"
+        );
+        assert_eq!(
+            hex::encode(stretched.mac_key.unwrap()),
+            "50ba5c65b33d6efd22d35b1b8329817bfc6e2a174ffbbd88ad23f16c251f66ab"
+        );
+
+        // 3. EncString Type 0 & Type 2 (verified independently with OpenSSL AES-256-CBC + HMAC-SHA256)
+        let type0_golden =
+            "0.AAECAwQFBgcICQoLDA0ODw==|poBIsXN35oxcT2Uqrx6gCiJRoKP91r6KiQrZHjyxBpc=";
+        let type2_golden = "2.AAECAwQFBgcICQoLDA0ODw==|poBIsXN35oxcT2Uqrx6gCiJRoKP91r6KiQrZHjyxBpc=|M5TEsdRwiHJy/D6KOzsNTe9JxFBei0xnchV+wJNzvMM=";
+        assert_eq!(
+            decrypt_enc_string_utf8(type0_golden, &stretched).expect("type 0 golden"),
+            "golden-bitwarden-secret-2026"
+        );
+        assert_eq!(
+            decrypt_enc_string_utf8(type2_golden, &stretched).expect("type 2 golden"),
+            "golden-bitwarden-secret-2026"
+        );
+
+        // 4. Argon2id (verified independently with Node crypto.argon2Sync, salt=SHA-256("user@vault.local"))
+        let argon_mk = derive_master_key(
+            "argon-pass",
+            "User@Vault.Local",
+            BitwardenKdfParams::Argon2id {
+                iterations: 2,
+                memory_mb: 16,
+                parallelism: 1,
+            },
+        )
+        .expect("argon2id golden");
+        assert_eq!(
+            hex::encode(argon_mk),
+            "fd4b539528e9b163ae22b31e848fd5612f72bc8e1de5da4bae3ba1ae48de2597"
+        );
+
+        // 5. Secret-bearing structs redact Debug output
+        let cfg = BitwardenVaultConfig {
+            server_url: "https://vault.example.com".to_owned(),
+            email: "alice@example.com".to_owned(),
+            client_id: "user.cid".to_owned(),
+            client_secret: "TOP_SECRET_CLIENT".to_owned(),
+            master_password: "  leading-space-pw  ".to_owned(),
+            allow_local_test_http: false,
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("TOP_SECRET_CLIENT"));
+        assert!(!dbg.contains("leading-space-pw"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let cred = BitwardenFetchedCredential {
+            item_id: "item-1".to_owned(),
+            field: "password".to_owned(),
+            value: "PLAIN_PW_VALUE".to_owned(),
+        };
+        let cred_dbg = format!("{cred:?}");
+        assert!(!cred_dbg.contains("PLAIN_PW_VALUE"));
+        assert!(cred_dbg.contains("[REDACTED]"));
     }
 }

@@ -31,7 +31,7 @@ use crate::connectors::siyuan::SiYuanClient;
 use crate::host_gate::{DiscoveredMcpTool, McpToolAnnotations};
 use crate::notifications::{NotificationCategory, PluginNotificationDeliveryInput};
 
-/// Read a string value from `values`, `secrets`, or process `env`.
+/// Read a trimmed string value from `values`, `secrets`, or process `env`.
 fn get_cfg(values: &Value, secrets: &Value, key: &str) -> Option<String> {
     values
         .get(key)
@@ -46,6 +46,17 @@ fn get_cfg(values: &Value, secrets: &Value, key: &str) -> Option<String> {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
         })
+}
+
+/// Read a raw string secret preserving leading/trailing whitespace (e.g. `BW_MASTER_PASSWORD`).
+fn get_cfg_raw(values: &Value, secrets: &Value, key: &str) -> Option<String> {
+    values
+        .get(key)
+        .or_else(|| secrets.get(key))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| std::env::var(key).ok().filter(|s| !s.is_empty()))
 }
 
 fn missing_cfg(plugin_key: &str, field: &str) -> CoreError {
@@ -549,7 +560,7 @@ pub async fn dispatch_builtin_connector_tool(
                     .ok_or_else(|| missing_cfg(plugin_key, "BW_CLIENT_ID"))?;
                 let client_secret = get_cfg(values, secrets, "BW_CLIENT_SECRET")
                     .ok_or_else(|| missing_cfg(plugin_key, "BW_CLIENT_SECRET"))?;
-                let master_password = get_cfg(values, secrets, "BW_MASTER_PASSWORD")
+                let master_password = get_cfg_raw(values, secrets, "BW_MASTER_PASSWORD")
                     .ok_or_else(|| missing_cfg(plugin_key, "BW_MASTER_PASSWORD"))?;
                 let allow_local_test_http = values
                     .get("BW_ALLOW_LOCAL_TEST_HTTP")
@@ -1013,5 +1024,19 @@ mod tests {
         let dn_reqs = ding_notify_captured.lock().unwrap().join("\n");
         assert!(dn_reqs.contains("Mac Studio：192 GB"), "got: {dn_reqs}");
         assert!(!dn_reqs.contains("```chart"));
+    }
+
+    #[test]
+    fn get_cfg_raw_preserves_secret_whitespace() {
+        let values = json!({});
+        let secrets = json!({ "BW_MASTER_PASSWORD": "  pass with spaces  " });
+        assert_eq!(
+            get_cfg_raw(&values, &secrets, "BW_MASTER_PASSWORD").as_deref(),
+            Some("  pass with spaces  ")
+        );
+        assert_eq!(
+            get_cfg(&values, &secrets, "BW_MASTER_PASSWORD").as_deref(),
+            Some("pass with spaces")
+        );
     }
 }

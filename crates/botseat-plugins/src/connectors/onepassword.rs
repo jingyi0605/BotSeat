@@ -1,4 +1,4 @@
-//! Real 1Password connector client (`Spec 010.4`, replicated from `OutcomeGo/packages/plugins/1password`).
+//! Native Rust 1Password connector client (`Spec 010.4`).
 //!
 //! Supports two production modes under a single unified read-only interface:
 //! 1. **Service Account (`OP_SERVICE_ACCOUNT_TOKEN`)**: executes the official `op` CLI with an
@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 
-use crate::connectors::bitwarden::{extract_normalized_hostname, generate_totp_code};
+use crate::connectors::bitwarden::{
+    extract_normalized_hostname, generate_totp_code, zeroize_string,
+};
 use crate::redactor::redact_text;
 use crate::url_guard::validate_self_hosted_endpoint;
 
@@ -25,13 +27,13 @@ const MAX_CLI_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SEARCH_RESULTS: usize = 100;
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OnePasswordConfig {
-    /// Official 1Password Service Account token (`ops_...`), matching `OutcomeGo`.
+    /// Official 1Password Service Account token (`ops_...`).
     #[serde(default)]
     pub service_account_token: Option<String>,
-    /// Optional explicit path to the `op` CLI binary (defaults to managed cache / `PATH`).
+    /// Optional explicit path to the `op` CLI binary (defaults to local managed path / `PATH`).
     #[serde(default)]
     pub cli_path: Option<String>,
     /// Optional self-hosted 1Password Connect Server base URL (`https://connect.example.com`).
@@ -43,6 +45,35 @@ pub struct OnePasswordConfig {
     /// Allow loopback/LAN HTTP for Connect Server (required for self-hosted LAN & local tests).
     #[serde(default)]
     pub allow_local_test_http: bool,
+}
+
+impl Drop for OnePasswordConfig {
+    fn drop(&mut self) {
+        if let Some(ref mut tok) = self.service_account_token {
+            zeroize_string(tok);
+        }
+        if let Some(ref mut tok) = self.connect_token {
+            zeroize_string(tok);
+        }
+    }
+}
+
+impl std::fmt::Debug for OnePasswordConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnePasswordConfig")
+            .field(
+                "service_account_token",
+                &self.service_account_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("cli_path", &self.cli_path)
+            .field("connect_host", &self.connect_host)
+            .field(
+                "connect_token",
+                &self.connect_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allow_local_test_http", &self.allow_local_test_http)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +96,7 @@ pub struct OnePasswordVerifyResult {
     pub login_count: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OnePasswordFetchedCredential {
     pub vault_id: String,
     pub item_id: String,
@@ -73,7 +104,24 @@ pub struct OnePasswordFetchedCredential {
     pub value: String,
 }
 
-#[derive(Debug, Clone)]
+impl Drop for OnePasswordFetchedCredential {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.value);
+    }
+}
+
+impl std::fmt::Debug for OnePasswordFetchedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnePasswordFetchedCredential")
+            .field("vault_id", &self.vault_id)
+            .field("item_id", &self.item_id)
+            .field("field", &self.field)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 enum OnePasswordBackend {
     ServiceAccountCli {
         token: String,
@@ -84,6 +132,32 @@ enum OnePasswordBackend {
         token: String,
         http: reqwest::Client,
     },
+}
+
+impl Drop for OnePasswordBackend {
+    fn drop(&mut self) {
+        match self {
+            OnePasswordBackend::ServiceAccountCli { token, .. }
+            | OnePasswordBackend::ConnectRest { token, .. } => zeroize_string(token),
+        }
+    }
+}
+
+impl std::fmt::Debug for OnePasswordBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OnePasswordBackend::ServiceAccountCli { cli_path, .. } => f
+                .debug_struct("ServiceAccountCli")
+                .field("token", &"[REDACTED]")
+                .field("cli_path", cli_path)
+                .finish(),
+            OnePasswordBackend::ConnectRest { host, .. } => f
+                .debug_struct("ConnectRest")
+                .field("host", host)
+                .field("token", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -341,10 +415,23 @@ impl OnePasswordClient {
                 "Only read-only Login fields (username, password, totp) are permitted",
             ));
         }
-        if item_id.trim().is_empty() {
+        let item_id = item_id.trim();
+        let vault_id = vault_id.trim();
+        if item_id.is_empty()
+            || item_id.starts_with('-')
+            || item_id.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
             return Err(CoreError::validation(
                 "onepassword_invalid_item",
-                "1Password itemId is required",
+                "1Password itemId must be a non-empty identifier and cannot start with '-'",
+            ));
+        }
+        if !vault_id.is_empty()
+            && (vault_id.starts_with('-') || vault_id.bytes().any(|b| b < 0x20 || b == 0x7f))
+        {
+            return Err(CoreError::validation(
+                "onepassword_invalid_vault",
+                "1Password vaultId cannot start with '-' or contain control characters",
             ));
         }
 
@@ -646,7 +733,7 @@ fn resolve_op_cli_binary(explicit: Option<&str>) -> Result<PathBuf, CoreError> {
             return Ok(pb);
         }
     }
-    // Check managed install directories matching OutcomeGo ensure-cli.sh
+    // Check BotSeat-managed local CLI installation directories
     if let Ok(cli_dir) = std::env::var("BOTSEAT_OP_CLI_DIR") {
         let managed = PathBuf::from(cli_dir.trim()).join("op");
         if managed.is_file() {
@@ -654,9 +741,13 @@ fn resolve_op_cli_binary(explicit: Option<&str>) -> Result<PathBuf, CoreError> {
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        let managed = PathBuf::from(home).join(".local/share/botseat/1password-cli/2.40.0/op");
+        let managed = PathBuf::from(&home).join(".local/share/botseat/bin/op");
         if managed.is_file() {
             return Ok(managed);
+        }
+        let versioned = PathBuf::from(home).join(".local/share/botseat/1password-cli/2.40.0/op");
+        if versioned.is_file() {
+            return Ok(versioned);
         }
     }
     let workspace_managed =
@@ -675,7 +766,7 @@ fn resolve_op_cli_binary(explicit: Option<&str>) -> Result<PathBuf, CoreError> {
     }
     Err(CoreError::unavailable(
         "onepassword_cli_unavailable",
-        "1Password CLI (`op`) is not installed. Run the 1password skill ensure-cli.sh installer or install `op` on PATH, or configure 1Password Connect (OP_CONNECT_HOST + OP_CONNECT_TOKEN).",
+        "1Password CLI (`op`) is not installed. Install `op` on PATH (or set BOTSEAT_OP_CLI_PATH), or configure 1Password Connect (OP_CONNECT_HOST + OP_CONNECT_TOKEN).",
     ))
 }
 
@@ -985,5 +1076,39 @@ esac
         let err = bad_client.verify_connection().await.unwrap_err();
         assert_eq!(err.code(), "onepassword_auth_failed");
         assert!(!err.message().contains("ops_wrong_secret_leak_check"));
+
+        // Leading '-' in item_id or vault_id must be rejected to prevent CLI flag injection
+        let flag_item = client
+            .fetch_approved_login_field("v-1", "--reveal", "password")
+            .await
+            .unwrap_err();
+        assert_eq!(flag_item.code(), "onepassword_invalid_item");
+
+        let flag_vault = client
+            .fetch_approved_login_field("--account=evil", "i-1", "password")
+            .await
+            .unwrap_err();
+        assert_eq!(flag_vault.code(), "onepassword_invalid_vault");
+
+        // Secret-bearing structs must redact Debug output
+        let cfg = OnePasswordConfig {
+            service_account_token: Some("ops_super_secret_token".to_owned()),
+            cli_path: None,
+            connect_host: Some("https://connect.example.com".to_owned()),
+            connect_token: Some("connect_secret_jwt".to_owned()),
+            allow_local_test_http: false,
+        };
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(!cfg_dbg.contains("ops_super_secret_token"));
+        assert!(!cfg_dbg.contains("connect_secret_jwt"));
+        assert!(cfg_dbg.contains("[REDACTED]"));
+
+        let cli_dbg = format!("{client:?}");
+        assert!(!cli_dbg.contains("ops_test_token_secret_999"));
+        assert!(cli_dbg.contains("[REDACTED]"));
+
+        let pw_dbg = format!("{pw:?}");
+        assert!(!pw_dbg.contains("CliPass#42"));
+        assert!(pw_dbg.contains("[REDACTED]"));
     }
 }
