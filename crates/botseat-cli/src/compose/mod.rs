@@ -44,6 +44,7 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       - "${{BOTSEAT_BIND_HOST:-127.0.0.1}}:${{BOTSEAT_API_PORT:-8787}}:${{BOTSEAT_PORT:-8787}}"
     environment:
       BOTSEAT_PORT: "${{BOTSEAT_PORT:-8787}}"
+      BOTSEAT_RELEASE_VERSION: "${{BOTSEAT_VERSION:-0.1.0}}"
       BOTSEAT_SERVER_KIND: "${{BOTSEAT_SERVER_KIND:-personal}}"
       BOTSEAT_DB_MODE: "${{BOTSEAT_DB_MODE:-embedded}}"
       DATABASE_URL: "${{DATABASE_URL:-}}"
@@ -60,13 +61,16 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       BOTSEAT_COMPUTER_CONTROL_TOKEN: "${{BOTSEAT_COMPUTER_CONTROL_TOKEN:-${{BOTSEAT_CONTROL_TOKEN}}}}"
       BOTSEAT_COMPUTER_NAME: "${{BOTSEAT_COMPUTER_NAME:-}}"
       BOTSEAT_COMPUTER_VIEWER_PORT_BASE: "${{BOTSEAT_COMPUTER_VIEWER_PORT_BASE:-}}"
+      BOTSEAT_VOICE_MODELS_DIR: "/voice-models"
+      BOTSEAT_VOICE_LOCAL_URL: "${{BOTSEAT_VOICE_LOCAL_URL:-http://voice-local:8795}}"
+      BOTSEAT_VOICE_LOCAL_TOKEN: "${{BOTSEAT_VOICE_LOCAL_TOKEN:-}}"
       BOTSEAT_UPDATE_CHANNEL: "${{BOTSEAT_UPDATE_CHANNEL:-stable}}"
       BOTSEAT_HUB_URL: "${{BOTSEAT_HUB_URL:-}}"
       BOTSEAT_ENTERPRISE_ID: "${{BOTSEAT_ENTERPRISE_ID:-}}"
       BOTSEAT_HUB_INSTANCE_TOKEN: "${{BOTSEAT_HUB_INSTANCE_TOKEN:-}}"
       HTTP_PROXY: "${{HTTP_PROXY:-}}"
       HTTPS_PROXY: "${{HTTPS_PROXY:-}}"
-      NO_PROXY: "${{NO_PROXY:-127.0.0.1,localhost,::1,worker,computer}}"
+      NO_PROXY: "${{NO_PROXY:-127.0.0.1,localhost,::1,worker,computer,voice-local}}"
     volumes:
       - botseat_worker_pg:/data/postgres
       - botseat_assets:/data/assets
@@ -99,9 +103,9 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       BOTSEAT_VIEWER_PUBLIC_PORT_BASE: "${{BOTSEAT_VIEWER_PUBLIC_PORT_BASE:-6200}}"
       HTTP_PROXY: "${{HTTP_PROXY:-}}"
       HTTPS_PROXY: "${{HTTPS_PROXY:-}}"
-      NO_PROXY: "${{NO_PROXY:-127.0.0.1,localhost,::1,worker,computer}}"
+      NO_PROXY: "${{NO_PROXY:-127.0.0.1,localhost,::1,worker,computer,voice-local}}"
     volumes:
-      - botseat_agent_data:/home/box/agent-data
+      - botseat_agent_data:/home/box/sand-data
       - botseat_workspace:/workspace
       - botseat_computer_home:/home/box
       - botseat_computer_local:/usr/local
@@ -132,8 +136,11 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
     image: {prefix}/botseat-voice-local:${{BOTSEAT_VERSION:-latest}}
     profiles: ["voice-local"]
     restart: unless-stopped
+    environment:
+      BOTSEAT_VOICE_LOCAL_TOKEN: "${{BOTSEAT_VOICE_LOCAL_TOKEN:-}}"
+      VOICE_MODELS_DIR: "/models"
     volumes:
-      - botseat_voice_models:/voice-models
+      - botseat_voice_models:/models
 
 volumes:
   botseat_worker_pg:
@@ -579,6 +586,16 @@ mod tests {
                 vec!["worker", "caddy", "voice-local"]
             );
         }
+    }
+
+    #[test]
+    fn canonical_deploy_compose_yaml_is_valid() {
+        let deploy_compose = include_str!("../../../../deploy/compose.yaml");
+        validate_compose_yaml(deploy_compose).unwrap();
+        assert!(deploy_compose.contains("botseat-worker:"));
+        assert!(deploy_compose.contains("botseat-computer:"));
+        assert!(deploy_compose.contains("botseat-voice-local:"));
+        assert!(deploy_compose.contains("BOTSEAT_RELEASE_VERSION:"));
     }
 
     #[test]

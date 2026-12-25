@@ -119,7 +119,7 @@ pub async fn run(ctx: &CommandContext, cmd: &TailscaleCommand) -> CliResult<Stri
                 format!("https://{}:{port}", node.dns_name)
             };
 
-            let provider = provider_for_kind(manifest.engine.kind);
+            let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
             let project = ComposeProject::from_installation(&ctx.paths, &manifest);
 
             let enable_res: CliResult<()> = async {
@@ -359,7 +359,7 @@ pub async fn run(ctx: &CommandContext, cmd: &TailscaleCommand) -> CliResult<Stri
             write_env_file(&ctx.paths.env_file(), &file_env)?;
 
             // Recreate stack so worker picks up cleared public URL immediately.
-            let provider = provider_for_kind(manifest.engine.kind);
+            let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
             let project = ComposeProject::from_installation(&ctx.paths, &manifest);
             let _ = project.up(provider.as_ref(), ctx.runner.as_ref());
 

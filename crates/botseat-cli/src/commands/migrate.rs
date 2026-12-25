@@ -218,7 +218,7 @@ async fn start_embedded_pg_maintenance_bridge(
     ctx: &CommandContext,
 ) -> CliResult<EmbeddedPgBridgeGuard> {
     let manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
-    let provider = provider_for_kind(manifest.engine.kind);
+    let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     let project = ComposeProject::from_installation(&ctx.paths, &manifest);
 
     // Stop live stack cleanly before mounting embedded PG17 data volume in PG-only maintenance mode.

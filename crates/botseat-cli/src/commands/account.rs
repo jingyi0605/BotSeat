@@ -57,7 +57,7 @@ pub async fn run(ctx: &CommandContext, cmd: &AccountCommand) -> CliResult<String
                 "password": new_password,
             });
 
-            let provider = provider_for_kind(manifest.engine.kind);
+            let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
             let project = ComposeProject::from_installation(&ctx.paths, &manifest);
             let mut spec = provider.compose_command(
                 &ctx.paths,

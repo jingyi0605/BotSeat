@@ -12,13 +12,34 @@ use uuid::Uuid;
 
 use crate::compose::ComposeProject;
 use crate::config::atomic::ensure_dir_0700;
+use crate::config::env::read_env_file;
 use crate::config::manifest::{
     EngineKind, EngineRecoveryLog, EngineRecoveryPhase, InstallationManifest,
 };
 use crate::config::paths::InstallationPaths;
-use crate::engine::{EngineProvider, provider_for_kind};
+use crate::engine::managed::{ManagedLimaEngine, to_wsl_guest_path};
+use crate::engine::{EngineProvider, provider_for_kind_with_port};
 use crate::errors::{CliError, CliResult, DeployErrorCode};
 use crate::process::{CommandRunner, CommandSpec};
+
+fn configured_api_port(paths: &InstallationPaths) -> u16 {
+    read_env_file(&paths.env_file())
+        .ok()
+        .and_then(|env| {
+            env.get("BOTSEAT_API_PORT")
+                .and_then(|s| s.parse::<u16>().ok())
+        })
+        .unwrap_or(8787)
+}
+
+fn container_mount_path(provider: &dyn EngineProvider, host_path: &std::path::Path) -> String {
+    let raw = host_path.display().to_string();
+    if provider.kind() == EngineKind::ManagedWsl {
+        to_wsl_guest_path(&raw)
+    } else {
+        raw
+    }
+}
 
 /// Execute a managed engine upgrade with two-phase recovery journaling.
 pub fn upgrade_managed_engine(
@@ -38,7 +59,8 @@ pub fn upgrade_managed_engine(
             "`botseat engine upgrade` requires `--yes` to proceed.",
         ));
     }
-    let provider = provider_for_kind(manifest.engine.kind);
+    let api_port = configured_api_port(paths);
+    let provider = provider_for_kind_with_port(manifest.engine.kind, paths, api_port);
     let project = ComposeProject::from_installation(paths, manifest);
     let from_version = manifest
         .engine
@@ -48,7 +70,8 @@ pub fn upgrade_managed_engine(
         .unwrap_or_else(|| "unknown".to_owned());
 
     let backup_dir_name = format!("engine-backup-{}", &Uuid::new_v4().to_string()[..8]);
-    let backup_dir = paths.root.join(&backup_dir_name);
+    ensure_dir_0700(&paths.backups_dir())?;
+    let backup_dir = paths.backups_dir().join(&backup_dir_name);
     ensure_dir_0700(&backup_dir)?;
 
     // Prepare phase: inventory project volumes before entering quiescing journal.
@@ -79,7 +102,7 @@ pub fn upgrade_managed_engine(
             )));
         }
         backup_volumes(provider.as_ref(), runner, &volumes, &backup_dir)?;
-        checkpoint_engine(manifest.engine.kind, &backup_dir, runner)?;
+        checkpoint_engine(manifest.engine.kind, paths, &backup_dir, runner)?;
         Ok(())
     })();
 
@@ -96,7 +119,14 @@ pub fn upgrade_managed_engine(
     journal.write(&paths.engine_recovery_file())?;
 
     let replace_res: CliResult<()> = (|| {
-        replace_engine_asset(manifest.engine.kind, target_version, runner)?;
+        replace_engine_asset(
+            manifest.engine.kind,
+            paths,
+            target_version,
+            api_port,
+            &backup_dir,
+            runner,
+        )?;
         provider.ensure_ready(runner)?;
         restore_volumes(provider.as_ref(), runner, &volumes, &backup_dir)?;
         let up_out = project.up(provider.as_ref(), runner)?;
@@ -179,12 +209,13 @@ fn perform_engine_restore(
     journal: &EngineRecoveryLog,
     runner: &dyn CommandRunner,
 ) -> CliResult<()> {
-    let provider = provider_for_kind(journal.engine_kind);
+    let api_port = configured_api_port(paths);
+    let provider = provider_for_kind_with_port(journal.engine_kind, paths, api_port);
     let project = ComposeProject::from_installation(paths, manifest);
     let backup_dir = std::path::PathBuf::from(&journal.backup_dir);
 
     if journal.phase == EngineRecoveryPhase::Replacing {
-        restore_engine_checkpoint(journal.engine_kind, &backup_dir, runner)?;
+        restore_engine_checkpoint(journal.engine_kind, paths, &backup_dir, runner)?;
         provider.ensure_ready(runner)?;
         restore_volumes(provider.as_ref(), runner, &journal.volumes, &backup_dir)?;
     }
@@ -236,6 +267,7 @@ fn backup_volumes(
     volumes: &[String],
     backup_dir: &std::path::Path,
 ) -> CliResult<()> {
+    let guest_backup_dir = container_mount_path(provider, backup_dir);
     for vol in volumes {
         let out = provider.run_docker(
             runner,
@@ -245,7 +277,7 @@ fn backup_volumes(
                 "-v".to_owned(),
                 format!("{vol}:/src:ro"),
                 "-v".to_owned(),
-                format!("{}:/dst", backup_dir.display()),
+                format!("{guest_backup_dir}:/dst"),
                 "alpine:3".to_owned(),
                 "tar".to_owned(),
                 "-czf".to_owned(),
@@ -271,6 +303,7 @@ fn restore_volumes(
     volumes: &[String],
     backup_dir: &std::path::Path,
 ) -> CliResult<()> {
+    let guest_backup_dir = container_mount_path(provider, backup_dir);
     for vol in volumes {
         let out = provider.run_docker(
             runner,
@@ -280,7 +313,7 @@ fn restore_volumes(
                 "-v".to_owned(),
                 format!("{vol}:/dst"),
                 "-v".to_owned(),
-                format!("{}:/src:ro", backup_dir.display()),
+                format!("{guest_backup_dir}:/src:ro"),
                 "alpine:3".to_owned(),
                 "tar".to_owned(),
                 "-xzf".to_owned(),
@@ -299,29 +332,47 @@ fn restore_volumes(
     Ok(())
 }
 
+fn lima_cmd(paths: &InstallationPaths, runner: &dyn CommandRunner, args: &[&str]) -> CommandSpec {
+    let private = paths.lima_executable();
+    let prog = if private.is_file() || runner.supports_detached_worker() {
+        private.display().to_string()
+    } else {
+        "limactl".to_owned()
+    };
+    let mut spec = CommandSpec::new(prog).args(args.iter().copied());
+    if private.is_file() || runner.supports_detached_worker() {
+        spec = spec.env("LIMA_HOME", paths.lima_home_dir().display().to_string());
+    }
+    spec.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT")
+}
+
 /// Checkpoint managed engine configuration/rootfs without using `limactl snapshot`
 /// (macOS Apple `vz` driver does not support Lima snapshots; volumes are archived separately).
 fn checkpoint_engine(
     kind: EngineKind,
+    paths: &InstallationPaths,
     backup_dir: &std::path::Path,
     runner: &dyn CommandRunner,
 ) -> CliResult<()> {
     match kind {
         EngineKind::ManagedLima => {
-            // Persist current Lima VM template/config YAML into backup_dir and stop VM cleanly.
             let cfg_out = runner.run(
-                &CommandSpec::new("limactl")
-                    .args(["list", "--json", "botseat-lima"])
+                &lima_cmd(paths, runner, &["list", "--json", "botseat-lima"])
                     .timeout(Some(std::time::Duration::from_secs(15))),
             )?;
             let meta_path = backup_dir.join("lima-checkpoint.json");
             crate::config::atomic::write_atomic_0600(&meta_path, cfg_out.stdout.as_bytes())?;
             let tpl_backup = backup_dir.join("lima-prev-template.yaml");
-            let tpl_src = std::env::var("HOME")
+            let private_yaml = paths.lima_instance_dir("botseat-lima").join("lima.yaml");
+            let legacy_yaml = std::env::var("HOME")
                 .ok()
                 .map(|h| std::path::PathBuf::from(h).join(".lima/botseat-lima/lima.yaml"));
-            if let Some(src) = tpl_src
-                && src.is_file()
+            let src_opt = if private_yaml.is_file() {
+                Some(private_yaml)
+            } else {
+                legacy_yaml.filter(|p| p.is_file())
+            };
+            if let Some(src) = src_opt
                 && let Ok(bytes) = std::fs::read(&src)
             {
                 let _ = crate::config::atomic::write_atomic_0600(&tpl_backup, &bytes);
@@ -332,8 +383,7 @@ fn checkpoint_engine(
                 );
             }
             let stop_out = runner.run(
-                &CommandSpec::new("limactl")
-                    .args(["stop", "botseat-lima"])
+                &lima_cmd(paths, runner, &["stop", "botseat-lima"])
                     .timeout(Some(std::time::Duration::from_secs(60))),
             )?;
             if !stop_out.success() {
@@ -368,35 +418,44 @@ fn checkpoint_engine(
 
 fn replace_engine_asset(
     kind: EngineKind,
+    paths: &InstallationPaths,
     target_version: &str,
+    api_port: u16,
+    backup_dir: &std::path::Path,
     runner: &dyn CommandRunner,
 ) -> CliResult<()> {
     match kind {
         EngineKind::ManagedLima => {
             let _ = runner.run(
-                &CommandSpec::new("limactl")
-                    .args(["delete", "--force", "botseat-lima"])
+                &lima_cmd(paths, runner, &["delete", "--force", "botseat-lima"])
                     .timeout(Some(std::time::Duration::from_secs(60))),
             );
-            let tpl_path =
-                std::env::temp_dir().join(format!("botseat-lima-upgrade-{target_version}.yaml"));
-            let tpl = format!(
-                "# BotSeat Managed Engine {target_version}\n{}",
-                crate::engine::managed::default_lima_vz_template()
-            );
-            let _ = std::fs::write(&tpl_path, tpl);
+            let (cfg_path, cleanup_temp) = if runner.supports_detached_worker() {
+                let lima = ManagedLimaEngine::new(paths.clone()).with_api_port(api_port);
+                lima.extract_and_verify_runtime_replace(runner, backup_dir)?;
+                (lima.write_lima_vz_config()?, false)
+            } else {
+                let tpl_path = std::env::temp_dir()
+                    .join(format!("botseat-lima-upgrade-{target_version}.yaml"));
+                let tpl = format!(
+                    "# BotSeat Managed Engine {target_version}\n{}",
+                    crate::engine::managed::default_lima_vz_template()
+                );
+                let _ = std::fs::write(&tpl_path, tpl);
+                (tpl_path, true)
+            };
+            let cfg_str = cfg_path.display().to_string();
             let out = runner.run(
-                &CommandSpec::new("limactl")
-                    .args([
-                        "create",
-                        "--tty=false",
-                        "--name",
-                        "botseat-lima",
-                        &tpl_path.display().to_string(),
-                    ])
-                    .timeout(Some(std::time::Duration::from_secs(300))),
+                &lima_cmd(
+                    paths,
+                    runner,
+                    &["create", "--tty=false", "--name", "botseat-lima", &cfg_str],
+                )
+                .timeout(Some(std::time::Duration::from_secs(300))),
             )?;
-            let _ = std::fs::remove_file(&tpl_path);
+            if cleanup_temp {
+                let _ = std::fs::remove_file(&cfg_path);
+            }
             if !out.success() {
                 return Err(CliError::new(
                     DeployErrorCode::EngineStartFailed,
@@ -416,19 +475,17 @@ fn replace_engine_asset(
                     .args(["--unregister", "botseat-engine"])
                     .timeout(Some(std::time::Duration::from_secs(60))),
             );
-            let install_root = std::env::var("LOCALAPPDATA")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| std::env::temp_dir())
-                .join("BotSeat")
-                .join("wsl-engine");
-            let rootfs_tar = install_root.join(format!("botseat-engine-{target_version}.tar"));
+            let install_root = paths.wsl_data_dir();
+            let _ = ensure_dir_0700(&install_root);
+            let rootfs_archive = crate::engine::managed::ManagedWslEngine::new(paths.clone())
+                .resolve_rootfs_archive();
             let out = runner.run(
                 &CommandSpec::new("wsl.exe")
                     .args([
                         "--import",
                         "botseat-engine",
                         &install_root.display().to_string(),
-                        &rootfs_tar.display().to_string(),
+                        &rootfs_archive.display().to_string(),
                         "--version",
                         "2",
                     ])
@@ -448,16 +505,24 @@ fn replace_engine_asset(
 
 fn restore_engine_checkpoint(
     kind: EngineKind,
+    paths: &InstallationPaths,
     backup_dir: &std::path::Path,
     runner: &dyn CommandRunner,
 ) -> CliResult<()> {
     match kind {
         EngineKind::ManagedLima => {
             let _ = runner.run(
-                &CommandSpec::new("limactl")
-                    .args(["delete", "--force", "botseat-lima"])
+                &lima_cmd(paths, runner, &["delete", "--force", "botseat-lima"])
                     .timeout(Some(std::time::Duration::from_secs(60))),
             );
+            let prev_runtime = backup_dir.join("lima-runtime-prev");
+            if prev_runtime.exists() {
+                let current_runtime = paths.lima_runtime_dir();
+                if current_runtime.exists() {
+                    let _ = std::fs::remove_dir_all(&current_runtime);
+                }
+                let _ = std::fs::rename(&prev_runtime, &current_runtime);
+            }
             let tpl_backup = backup_dir.join("lima-prev-template.yaml");
             let tpl_arg = if tpl_backup.is_file() {
                 tpl_backup.display().to_string()
@@ -470,9 +535,12 @@ fn restore_engine_checkpoint(
                 fallback.display().to_string()
             };
             let out = runner.run(
-                &CommandSpec::new("limactl")
-                    .args(["create", "--tty=false", "--name", "botseat-lima", &tpl_arg])
-                    .timeout(Some(std::time::Duration::from_secs(300))),
+                &lima_cmd(
+                    paths,
+                    runner,
+                    &["create", "--tty=false", "--name", "botseat-lima", &tpl_arg],
+                )
+                .timeout(Some(std::time::Duration::from_secs(300))),
             )?;
             if !out.success() {
                 return Err(CliError::unknown(format!(
@@ -498,7 +566,7 @@ fn restore_engine_checkpoint(
                     .args([
                         "--import",
                         "botseat-engine",
-                        &backup_dir.display().to_string(),
+                        &paths.wsl_data_dir().display().to_string(),
                         &backup_dir.join("botseat-engine.tar").display().to_string(),
                         "--version",
                         "2",

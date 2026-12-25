@@ -121,6 +121,18 @@ pub trait EngineProvider: Send + Sync {
 pub fn resolve_engine_provider(
     selector: EngineSelector,
     manifest: Option<&InstallationManifest>,
+    paths: &InstallationPaths,
+    runner: &dyn CommandRunner,
+) -> CliResult<Arc<dyn EngineProvider>> {
+    resolve_engine_provider_with_port(selector, manifest, paths, managed::DEFAULT_API_PORT, runner)
+}
+
+/// Resolve the active `EngineProvider` with an explicit API port for managed Lima port-forwarding.
+pub fn resolve_engine_provider_with_port(
+    selector: EngineSelector,
+    manifest: Option<&InstallationManifest>,
+    paths: &InstallationPaths,
+    api_port: u16,
     runner: &dyn CommandRunner,
 ) -> CliResult<Arc<dyn EngineProvider>> {
     if let Some(m) = manifest {
@@ -140,12 +152,12 @@ pub fn resolve_engine_provider(
             }
             _ => {}
         }
-        return Ok(provider_for_kind(locked));
+        return Ok(provider_for_kind_with_port(locked, paths, api_port));
     }
 
     match selector {
         EngineSelector::External => Ok(Arc::new(external::ExternalEngine)),
-        EngineSelector::Managed => Ok(default_managed_provider()?),
+        EngineSelector::Managed => Ok(default_managed_provider_with_port(paths, api_port)?),
         EngineSelector::Auto => {
             let ext = external::ExternalEngine;
             if let Ok(det) = ext.detect(runner)
@@ -153,7 +165,7 @@ pub fn resolve_engine_provider(
             {
                 return Ok(Arc::new(ext));
             }
-            if let Ok(managed) = default_managed_provider() {
+            if let Ok(managed) = default_managed_provider_with_port(paths, api_port) {
                 return Ok(managed);
             }
             Ok(Arc::new(ext))
@@ -161,19 +173,38 @@ pub fn resolve_engine_provider(
     }
 }
 
-pub fn provider_for_kind(kind: EngineKind) -> Arc<dyn EngineProvider> {
+pub fn provider_for_kind(kind: EngineKind, paths: &InstallationPaths) -> Arc<dyn EngineProvider> {
+    provider_for_kind_with_port(kind, paths, managed::DEFAULT_API_PORT)
+}
+
+pub fn provider_for_kind_with_port(
+    kind: EngineKind,
+    paths: &InstallationPaths,
+    api_port: u16,
+) -> Arc<dyn EngineProvider> {
     match kind {
         EngineKind::External => Arc::new(external::ExternalEngine),
-        EngineKind::ManagedLima => Arc::new(managed::ManagedLimaEngine::default()),
-        EngineKind::ManagedWsl => Arc::new(managed::ManagedWslEngine::default()),
+        EngineKind::ManagedLima => {
+            Arc::new(managed::ManagedLimaEngine::new(paths.clone()).with_api_port(api_port))
+        }
+        EngineKind::ManagedWsl => Arc::new(managed::ManagedWslEngine::new(paths.clone())),
     }
 }
 
-pub fn default_managed_provider() -> CliResult<Arc<dyn EngineProvider>> {
+pub fn default_managed_provider(paths: &InstallationPaths) -> CliResult<Arc<dyn EngineProvider>> {
+    default_managed_provider_with_port(paths, managed::DEFAULT_API_PORT)
+}
+
+pub fn default_managed_provider_with_port(
+    paths: &InstallationPaths,
+    api_port: u16,
+) -> CliResult<Arc<dyn EngineProvider>> {
     if cfg!(target_os = "macos") {
-        Ok(Arc::new(managed::ManagedLimaEngine::default()))
+        Ok(Arc::new(
+            managed::ManagedLimaEngine::new(paths.clone()).with_api_port(api_port),
+        ))
     } else if cfg!(target_os = "windows") {
-        Ok(Arc::new(managed::ManagedWslEngine::default()))
+        Ok(Arc::new(managed::ManagedWslEngine::new(paths.clone())))
     } else {
         Err(CliError::new(
             DeployErrorCode::EngineUnavailable,
@@ -321,9 +352,11 @@ mod tests {
             EngineKind::External,
         );
         let runner = MockCommandRunner::new();
-        let err = resolve_engine_provider(EngineSelector::Managed, Some(&manifest), &runner)
-            .err()
-            .expect("must refuse switching locked engine");
+        let paths = InstallationPaths::new(std::env::temp_dir().join("botseat-test-engine"));
+        let err =
+            resolve_engine_provider(EngineSelector::Managed, Some(&manifest), &paths, &runner)
+                .err()
+                .expect("must refuse switching locked engine");
         assert_eq!(err.exit_code(), 2);
     }
 }

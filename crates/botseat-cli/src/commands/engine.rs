@@ -3,19 +3,25 @@
 
 use crate::args::{EngineCommand, EngineSubcommand};
 use crate::commands::CommandContext;
-use crate::config::manifest::InstallationManifest;
-use crate::engine::managed::enable_wsl_feature;
+use crate::config::env::read_env_file;
+use crate::config::manifest::{EngineKind, InstallationManifest};
+use crate::engine::managed::{enable_wsl_feature, ensure_managed_engine_assets, to_wsl_guest_path};
 use crate::engine::upgrade::{rollback_managed_engine, upgrade_managed_engine};
-use crate::engine::{provider_for_kind, resolve_engine_provider};
+use crate::engine::{EngineState, provider_for_kind_with_port, resolve_engine_provider};
 use crate::errors::{CliError, CliResult};
 use crate::guards::lock::{OperationLockGuard, ensure_no_pending_engine_recovery};
+use crate::release::assets::EngineAssetConfig;
 
 pub async fn run(ctx: &CommandContext, cmd: &EngineCommand) -> CliResult<String> {
     match &cmd.action {
         EngineSubcommand::Status { json, engine } => {
             let manifest = InstallationManifest::read_optional(&ctx.paths.manifest_file())?;
-            let provider =
-                resolve_engine_provider(*engine, manifest.as_ref(), ctx.runner.as_ref())?;
+            let provider = resolve_engine_provider(
+                *engine,
+                manifest.as_ref(),
+                &ctx.paths,
+                ctx.runner.as_ref(),
+            )?;
             let det = provider.detect(ctx.runner.as_ref())?;
             if *json {
                 Ok(serde_json::to_string_pretty(&det)?)
@@ -29,7 +35,10 @@ pub async fn run(ctx: &CommandContext, cmd: &EngineCommand) -> CliResult<String>
                 ))
             }
         }
-        EngineSubcommand::Start => {
+        EngineSubcommand::Start {
+            release_base_url,
+            allow_unsigned,
+        } => {
             ensure_no_pending_engine_recovery(&ctx.paths)?;
             let manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
             if !manifest.engine.kind.is_managed() {
@@ -37,7 +46,28 @@ pub async fn run(ctx: &CommandContext, cmd: &EngineCommand) -> CliResult<String>
                     "`botseat engine start` is only supported for managed engines (Lima / WSL2).",
                 ));
             }
-            let provider = provider_for_kind(manifest.engine.kind);
+            let api_port = read_env_file(&ctx.paths.env_file())
+                .ok()
+                .and_then(|env| {
+                    env.get("BOTSEAT_API_PORT")
+                        .and_then(|s| s.parse::<u16>().ok())
+                })
+                .unwrap_or(8787);
+            let provider = provider_for_kind_with_port(manifest.engine.kind, &ctx.paths, api_port);
+            if (ctx.runner.supports_detached_worker() || release_base_url.is_some())
+                && provider
+                    .detect(ctx.runner.as_ref())
+                    .is_ok_and(|d| d.state == EngineState::NeedsSetup)
+            {
+                let asset_cfg = EngineAssetConfig::from_inputs(
+                    Some(&manifest.repository),
+                    Some(&manifest.version),
+                    release_base_url.as_deref(),
+                    &ctx.env,
+                    *allow_unsigned,
+                );
+                ensure_managed_engine_assets(manifest.engine.kind, &ctx.paths, &asset_cfg).await?;
+            }
             let det = provider.ensure_ready(ctx.runner.as_ref())?;
             Ok(format!(
                 "Managed engine `{}` is {}.",
@@ -48,17 +78,41 @@ pub async fn run(ctx: &CommandContext, cmd: &EngineCommand) -> CliResult<String>
         EngineSubcommand::Stop => {
             ensure_no_pending_engine_recovery(&ctx.paths)?;
             let manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
-            let provider = provider_for_kind(manifest.engine.kind);
+            let api_port = read_env_file(&ctx.paths.env_file())
+                .ok()
+                .and_then(|env| {
+                    env.get("BOTSEAT_API_PORT")
+                        .and_then(|s| s.parse::<u16>().ok())
+                })
+                .unwrap_or(8787);
+            let provider = provider_for_kind_with_port(manifest.engine.kind, &ctx.paths, api_port);
             provider.stop(ctx.runner.as_ref())?;
             Ok(format!(
                 "Managed engine `{}` stopped.",
                 manifest.engine.kind.as_str()
             ))
         }
-        EngineSubcommand::Upgrade { version, yes } => {
+        EngineSubcommand::Upgrade {
+            version,
+            release_base_url,
+            allow_unsigned,
+            yes,
+        } => {
             ensure_no_pending_engine_recovery(&ctx.paths)?;
             let _lock = OperationLockGuard::acquire(&ctx.paths, "engine-upgrade")?;
             let mut manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
+            if manifest.engine.kind.is_managed()
+                && (ctx.runner.supports_detached_worker() || release_base_url.is_some())
+            {
+                let asset_cfg = EngineAssetConfig::from_inputs(
+                    Some(&manifest.repository),
+                    Some(version),
+                    release_base_url.as_deref(),
+                    &ctx.env,
+                    *allow_unsigned,
+                );
+                ensure_managed_engine_assets(manifest.engine.kind, &ctx.paths, &asset_cfg).await?;
+            }
             upgrade_managed_engine(
                 &ctx.paths,
                 &mut manifest,
@@ -97,7 +151,14 @@ pub async fn run(ctx: &CommandContext, cmd: &EngineCommand) -> CliResult<String>
                     "`botseat engine remove` requires `--purge-data` to confirm deleting the managed engine VM/distro.",
                 ));
             }
-            let provider = provider_for_kind(manifest.engine.kind);
+            let api_port = read_env_file(&ctx.paths.env_file())
+                .ok()
+                .and_then(|env| {
+                    env.get("BOTSEAT_API_PORT")
+                        .and_then(|s| s.parse::<u16>().ok())
+                })
+                .unwrap_or(8787);
+            let provider = provider_for_kind_with_port(manifest.engine.kind, &ctx.paths, api_port);
             provider.remove(ctx.runner.as_ref(), true)?;
             Ok(format!(
                 "Managed engine `{}` removed.",
@@ -114,6 +175,7 @@ pub async fn run(ctx: &CommandContext, cmd: &EngineCommand) -> CliResult<String>
             let provider = resolve_engine_provider(
                 crate::args::EngineSelector::Auto,
                 manifest.as_ref(),
+                &ctx.paths,
                 ctx.runner.as_ref(),
             )?;
             let mut forwarded = args.clone();
@@ -129,11 +191,21 @@ pub async fn run(ctx: &CommandContext, cmd: &EngineCommand) -> CliResult<String>
                 ];
                 if ctx.paths.env_file().is_file() {
                     compose_args.push("--env-file".to_owned());
-                    compose_args.push(ctx.paths.env_file().display().to_string());
+                    let env_path = ctx.paths.env_file().display().to_string();
+                    compose_args.push(if provider.kind() == EngineKind::ManagedWsl {
+                        to_wsl_guest_path(&env_path)
+                    } else {
+                        env_path
+                    });
                 }
                 if ctx.paths.compose_file().is_file() {
                     compose_args.push("-f".to_owned());
-                    compose_args.push(ctx.paths.compose_file().display().to_string());
+                    let compose_path = ctx.paths.compose_file().display().to_string();
+                    compose_args.push(if provider.kind() == EngineKind::ManagedWsl {
+                        to_wsl_guest_path(&compose_path)
+                    } else {
+                        compose_path
+                    });
                 }
                 compose_args.extend(rest);
                 forwarded = compose_args;

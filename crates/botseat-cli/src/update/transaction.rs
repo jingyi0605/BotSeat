@@ -35,8 +35,8 @@ use crate::release::image_pull::{
 };
 use crate::release::verify::{verify_binary_release, verify_compose_release};
 use crate::release::{
-    check_version_policy, checksums_release_urls, cli_binary_release_urls, compose_release_urls,
-    download_with_fallback, parse_semver_lenient, signature_release_urls,
+    check_version_policy, checksums_release_urls, cli_binary_release_urls, download_with_fallback,
+    parse_semver_lenient,
 };
 use crate::update::cli_promote::maybe_promote_staged_cli;
 use crate::update::durable::{
@@ -275,7 +275,7 @@ pub async fn run_update_worker(
         stream_to_stdout,
     )?;
 
-    let provider = provider_for_kind(manifest.engine.kind);
+    let provider = provider_for_kind(manifest.engine.kind, paths);
     let project = ComposeProject::from_installation(paths, &manifest);
     project.check_no_legacy_volume_conflict(provider.as_ref(), runner, &resolved)?;
 
@@ -430,9 +430,19 @@ pub async fn run_update_worker(
         format!("Downloading and verifying BotSeat {target_version} release"),
     )?;
 
+    let release_base_override = process_env
+        .get("BOTSEAT_RELEASE_BASE_URL")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let compose_urls = match &args.compose_url {
         Some(u) => vec![u.clone()],
-        None => compose_release_urls(&repo_eff, &target_version),
+        None => crate::release::compose_release_urls_with_base(
+            &repo_eff,
+            &target_version,
+            release_base_override,
+        ),
     };
     let compose_bytes = download_with_fallback(&compose_urls, Duration::from_secs(30))
         .await
@@ -448,7 +458,11 @@ pub async fn run_update_worker(
                 format!("{digest}  compose.yaml\n").into_bytes()
             } else {
                 download_with_fallback(
-                    &checksums_release_urls(&repo_eff, &target_version),
+                    &crate::release::checksums_release_urls_with_base(
+                        &repo_eff,
+                        &target_version,
+                        release_base_override,
+                    ),
                     Duration::from_secs(20),
                 )
                 .await?
@@ -462,7 +476,11 @@ pub async fn run_update_worker(
     } else {
         let sig_urls = match &args.signature_url {
             Some(u) => vec![u.clone()],
-            None => signature_release_urls(&repo_eff, &target_version),
+            None => crate::release::signature_release_urls_with_base(
+                &repo_eff,
+                &target_version,
+                release_base_override,
+            ),
         };
         Some(download_with_fallback(&sig_urls, Duration::from_secs(20)).await?)
     };
@@ -526,16 +544,28 @@ pub async fn run_update_worker(
         format!("Pulling BotSeat {target_version} container images"),
     )?;
     let mut extra_pull_files = vec![paths.compose_next_file().display().to_string()];
-    if manifest.engine.kind.is_managed() {
+    let mut auto_mirror_override: Option<std::path::PathBuf> = None;
+    if manifest.engine.kind.is_managed()
+        && String::from_utf8_lossy(&compose_bytes).contains("ghcr.io/jingyi0605")
+    {
         let fastest =
             select_fastest_image_prefix(DEFAULT_IMAGE_MIRRORS, Duration::from_secs(3)).await;
-        if let Ok(ov_path) =
-            write_compose_image_override(paths, &compose_bytes, &fastest, &target_version)
+        if fastest != DEFAULT_IMAGE_MIRRORS[0]
+            && let Ok(ov_path) =
+                write_compose_image_override(paths, &compose_bytes, &fastest, &target_version)
         {
             extra_pull_files.push(ov_path.display().to_string());
+            auto_mirror_override = Some(ov_path);
         }
     }
-    let pull_out = project.pull(provider.as_ref(), runner, &extra_pull_files)?;
+    let mut pull_out = project.pull(provider.as_ref(), runner, &extra_pull_files)?;
+    if !pull_out.success()
+        && let Some(ov_path) = auto_mirror_override
+    {
+        let _ = std::fs::remove_file(&ov_path);
+        let fallback_files = vec![paths.compose_next_file().display().to_string()];
+        pull_out = project.pull(provider.as_ref(), runner, &fallback_files)?;
+    }
     if !pull_out.success() {
         let _ = std::fs::remove_file(paths.compose_next_file());
         let err = CliError::new(

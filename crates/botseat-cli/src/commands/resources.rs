@@ -47,7 +47,7 @@ pub async fn run(ctx: &CommandContext, cmd: &ResourcesCommand) -> CliResult<Stri
     let manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
     let mut file_env = read_env_file(&ctx.paths.env_file())?;
     let host = detect_host_resources(&ctx.paths.root);
-    let provider = provider_for_kind(manifest.engine.kind);
+    let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     let det = provider.detect(ctx.runner.as_ref()).ok();
 
     let current_engine_mem = file_env
@@ -171,8 +171,11 @@ pub async fn run(ctx: &CommandContext, cmd: &ResourcesCommand) -> CliResult<Stri
             // Snapshot previous files (including `.wslconfig` / `lima.yaml`) for automatic rollback.
             let old_env_bytes = std::fs::read(ctx.paths.env_file()).ok();
             let old_local_compose = std::fs::read(ctx.paths.compose_local_file()).ok();
-            let engine_cfg_path =
-                managed_engine_resource_config_path(&ctx.env, manifest.engine.kind);
+            let engine_cfg_path = managed_engine_resource_config_path_for_paths(
+                &ctx.paths,
+                &ctx.env,
+                manifest.engine.kind,
+            );
             let old_engine_cfg_bytes = engine_cfg_path.as_ref().and_then(|p| std::fs::read(p).ok());
 
             let comp_mem_str = format_bytes_docker(new_computer_mem);
@@ -346,6 +349,20 @@ pub async fn run(ctx: &CommandContext, cmd: &ResourcesCommand) -> CliResult<Stri
             }
         }
     }
+}
+
+pub fn managed_engine_resource_config_path_for_paths(
+    paths: &crate::config::paths::InstallationPaths,
+    env: &std::collections::BTreeMap<String, String>,
+    kind: EngineKind,
+) -> Option<std::path::PathBuf> {
+    if kind == EngineKind::ManagedLima {
+        let private_yaml = paths.lima_instance_dir("botseat-lima").join("lima.yaml");
+        if private_yaml.is_file() || paths.lima_home_dir().is_dir() {
+            return Some(private_yaml);
+        }
+    }
+    managed_engine_resource_config_path(env, kind)
 }
 
 pub fn managed_engine_resource_config_path(

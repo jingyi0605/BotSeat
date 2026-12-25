@@ -156,12 +156,14 @@ impl From<SandboxProviderArg> for SandboxProviderKind {
     }
 }
 
-#[derive(Debug, Args, Clone, Default)]
+#[derive(Debug, Args, Clone)]
 pub struct InstallArgs {
     #[arg(long)]
     pub version: Option<String>,
     #[arg(long)]
     pub repository: Option<String>,
+    #[arg(long = "release-base-url")]
+    pub release_base_url: Option<String>,
     #[arg(long = "compose-url")]
     pub compose_url: Option<String>,
     #[arg(long = "checksum-url")]
@@ -172,8 +174,12 @@ pub struct InstallArgs {
     pub project_name: Option<String>,
     #[arg(long = "image-prefix")]
     pub image_prefix: Option<String>,
+    #[arg(long, value_enum, default_value = "auto")]
+    pub engine: EngineSelector,
     #[arg(long, value_enum)]
     pub sandbox: Option<SandboxProviderArg>,
+    #[arg(long = "api-port")]
+    pub api_port: Option<u16>,
     #[arg(long = "allow-prerelease")]
     pub allow_prerelease: bool,
     #[arg(long = "allow-unsigned")]
@@ -182,6 +188,28 @@ pub struct InstallArgs {
     pub advanced: bool,
     #[arg(long = "no-setup")]
     pub no_setup: bool,
+}
+
+impl Default for InstallArgs {
+    fn default() -> Self {
+        Self {
+            version: None,
+            repository: None,
+            release_base_url: None,
+            compose_url: None,
+            checksum_url: None,
+            signature_url: None,
+            project_name: None,
+            image_prefix: None,
+            engine: EngineSelector::Auto,
+            sandbox: None,
+            api_port: None,
+            allow_prerelease: false,
+            allow_unsigned: false,
+            advanced: false,
+            no_setup: false,
+        }
+    }
 }
 
 #[derive(Debug, Args, Clone, Default)]
@@ -225,6 +253,8 @@ pub struct BootstrapArgs {
     pub accept_low_memory: bool,
     #[arg(long)]
     pub repository: Option<String>,
+    #[arg(long = "release-base-url")]
+    pub release_base_url: Option<String>,
     #[arg(long = "compose-url")]
     pub compose_url: Option<String>,
     #[arg(long = "checksum-url")]
@@ -502,11 +532,20 @@ pub enum EngineSubcommand {
         #[arg(long, value_enum, default_value = "auto")]
         engine: EngineSelector,
     },
-    Start,
+    Start {
+        #[arg(long = "release-base-url")]
+        release_base_url: Option<String>,
+        #[arg(long = "allow-unsigned")]
+        allow_unsigned: bool,
+    },
     Stop,
     Upgrade {
         #[arg(long)]
         version: String,
+        #[arg(long = "release-base-url")]
+        release_base_url: Option<String>,
+        #[arg(long = "allow-unsigned")]
+        allow_unsigned: bool,
         #[arg(short = 'y', long = "yes")]
         yes: bool,
     },
@@ -705,7 +744,7 @@ pub enum ParsedOutcome {
     Execute {
         dir: Option<PathBuf>,
         language: Language,
-        command: Command,
+        command: Box<Command>,
     },
 }
 
@@ -792,7 +831,7 @@ pub fn parse_args(argv: &[String], env: &BTreeMap<String, String>) -> CliResult<
         Some(cmd) => Ok(ParsedOutcome::Execute {
             dir: parsed.dir,
             language: resolved_lang,
-            command: cmd,
+            command: Box::new(cmd),
         }),
     }
 }
@@ -970,10 +1009,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             ok,
-            ParsedOutcome::Execute {
-                command: Command::Account(_),
-                ..
-            }
+            ParsedOutcome::Execute { command, .. } if matches!(*command, Command::Account(_))
         ));
     }
 

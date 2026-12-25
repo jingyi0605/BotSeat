@@ -33,19 +33,22 @@ use crate::config::manifest::{
     DEFAULT_PROJECT_NAME, DEFAULT_REPOSITORY, DeployState, InstallationManifest,
 };
 use crate::control_api::ControlApiClient;
+use crate::engine::managed::ensure_managed_engine_assets;
 use crate::engine::{
-    default_memory_limits, default_worker_concurrency, detect_host_resources,
-    resolve_engine_provider,
+    EngineState, default_memory_limits, default_worker_concurrency, detect_host_resources,
+    resolve_engine_provider_with_port,
 };
 use crate::errors::{ActionRequired, CliError, CliResult, DeployErrorCode};
 use crate::guards::lock::{OperationLockGuard, ensure_no_pending_engine_recovery};
 use crate::redaction::SensitiveRedactor;
+use crate::release::assets::EngineAssetConfig;
 use crate::release::image_pull::{
     DEFAULT_IMAGE_MIRRORS, select_fastest_image_prefix, write_compose_image_override,
 };
 use crate::release::verify::{sha256_hex, verify_compose_release};
 use crate::release::{
-    checksums_release_urls, compose_release_urls, download_with_fallback, signature_release_urls,
+    checksums_release_urls_with_base, compose_release_urls_with_base, download_with_fallback,
+    signature_release_urls_with_base,
 };
 use crate::update::durable::emit_stdout_line_flushed;
 
@@ -442,9 +445,11 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
 
             let existing_manifest =
                 InstallationManifest::read_optional(&ctx.paths.manifest_file())?;
-            let provider = resolve_engine_provider(
+            let provider = resolve_engine_provider_with_port(
                 args.engine,
                 existing_manifest.as_ref(),
+                &ctx.paths,
+                api_port,
                 ctx.runner.as_ref(),
             )?;
             chosen_provider = Some(provider.clone());
@@ -457,6 +462,34 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 ),
             );
 
+            let version = args
+                .version
+                .clone()
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+            let repo = args
+                .repository
+                .as_deref()
+                .or_else(|| {
+                    ctx.env
+                        .get("BOTSEAT_REPOSITORY")
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(DEFAULT_REPOSITORY);
+            let release_base_override = args
+                .release_base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ctx.env
+                        .get("BOTSEAT_RELEASE_BASE_URL")
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+
             // Stage 2: engine
             current_stage = "engine";
             check_cancel(cancel_file.as_deref())?;
@@ -466,6 +499,24 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                     "started",
                     "Ensuring managed container engine is ready",
                 );
+                if (ctx.runner.supports_detached_worker() || release_base_override.is_some())
+                    && provider
+                        .detect(ctx.runner.as_ref())
+                        .is_ok_and(|d| d.state == EngineState::NeedsSetup)
+                {
+                    emitter.emit_log(
+                        Some("engine"),
+                        "Downloading and verifying managed container engine assets",
+                    );
+                    let asset_cfg = EngineAssetConfig::from_inputs(
+                        Some(repo),
+                        Some(&version),
+                        release_base_override,
+                        &ctx.env,
+                        args.allow_unsigned,
+                    );
+                    ensure_managed_engine_assets(provider.kind(), &ctx.paths, &asset_cfg).await?;
+                }
                 let det = provider.ensure_ready(ctx.runner.as_ref())?;
                 emitter.emit_stage(
                     "engine",
@@ -489,15 +540,10 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 "started",
                 "Fetching and verifying dual-container Compose release",
             );
-            let version = args
-                .version
-                .clone()
-                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
-            let repo = args.repository.as_deref().unwrap_or(DEFAULT_REPOSITORY);
 
             let compose_urls = match &args.compose_url {
                 Some(u) => vec![u.clone()],
-                None => compose_release_urls(repo, &version),
+                None => compose_release_urls_with_base(repo, &version, release_base_override),
             };
             emitter.emit_log(
                 Some("release"),
@@ -517,7 +563,7 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 }
                 None => String::from_utf8_lossy(
                     &download_with_fallback(
-                        &checksums_release_urls(repo, &version),
+                        &checksums_release_urls_with_base(repo, &version, release_base_override),
                         Duration::from_secs(20),
                     )
                     .await?,
@@ -530,7 +576,7 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
             } else {
                 let sig_urls = match &args.signature_url {
                     Some(su) => vec![su.clone()],
-                    None => signature_release_urls(repo, &version),
+                    None => signature_release_urls_with_base(repo, &version, release_base_override),
                 };
                 Some(download_with_fallback(&sig_urls, Duration::from_secs(20)).await?)
             };
@@ -663,14 +709,17 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
             )?;
 
             let mut extra_pull_files = Vec::new();
-            if provider.kind().is_managed() {
+            let mut auto_mirror_override: Option<std::path::PathBuf> = None;
+            if provider.kind().is_managed() && compose_yaml.contains("ghcr.io/jingyi0605") {
                 let fastest =
                     select_fastest_image_prefix(DEFAULT_IMAGE_MIRRORS, Duration::from_secs(3))
                         .await;
-                if let Ok(ov_path) =
-                    write_compose_image_override(&ctx.paths, &compose_bytes, &fastest, &version)
+                if fastest != DEFAULT_IMAGE_MIRRORS[0]
+                    && let Ok(ov_path) =
+                        write_compose_image_override(&ctx.paths, &compose_bytes, &fastest, &version)
                 {
                     extra_pull_files.push(ov_path.display().to_string());
+                    auto_mirror_override = Some(ov_path);
                 }
             }
 
@@ -692,6 +741,10 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                     break;
                 }
                 last_pull_err = pull_out.stderr.trim().to_owned();
+                if let Some(ov_path) = auto_mirror_override.take() {
+                    let _ = std::fs::remove_file(&ov_path);
+                    extra_pull_files.clear();
+                }
                 if attempt < PULL_MAX_ATTEMPTS {
                     emitter.emit_pull_retry(
                         attempt,

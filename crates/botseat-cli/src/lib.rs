@@ -53,7 +53,8 @@ fn handle_desktop_prepare(
         )));
     }
     let manifest = InstallationManifest::read_optional(&paths.manifest_file())?;
-    let provider = resolve_engine_provider(EngineSelector::Auto, manifest.as_ref(), runner)?;
+    let provider =
+        resolve_engine_provider(EngineSelector::Auto, manifest.as_ref(), &paths, runner)?;
     let det = provider.detect(runner)?;
     if det.state != EngineState::Ready {
         return Err(CliError::new(
@@ -159,7 +160,7 @@ pub fn run_cli_sync(
                 }
             };
 
-            match rt.block_on(dispatch(&ctx, &command)) {
+            match rt.block_on(dispatch(&ctx, command.as_ref())) {
                 Ok(out) => CliExecution {
                     exit_code: EXIT_OK,
                     stdout: out,
@@ -211,7 +212,7 @@ pub async fn run_cli_async(
                 stream_stdout: false,
                 manage_os_services: false,
             };
-            dispatch(&ctx, &command).await
+            dispatch(&ctx, command.as_ref()).await
         }
     }
 }

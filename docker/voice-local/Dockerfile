@@ -29,8 +29,8 @@ COPY catalog.json /app/catalog.json
 COPY runtime.py /app/runtime.py
 COPY server.py /app/server.py
 
-RUN groupadd --gid 1000 voice && \
-    useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin voice && \
+RUN groupadd --gid 1000 botseat-voice && \
+    useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin botseat-voice && \
     mkdir -p /models && \
     chown -R 1000:1000 /app /models
 

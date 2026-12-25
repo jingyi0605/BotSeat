@@ -1,6 +1,7 @@
 //! Release version/channel policy, official GitHub release URLs, SHA256SUMS + Sigstore verification,
 //! and managed-engine multi-mirror image pull speed probing.
 
+pub mod assets;
 pub mod image_pull;
 pub mod verify;
 
@@ -12,8 +13,15 @@ use semver::Version;
 use crate::config::manifest::DEFAULT_REPOSITORY;
 use crate::errors::{CliError, CliResult, DeployErrorCode};
 
-/// Official GitHub release download URL for `compose.yaml` (no untrusted third-party proxies by default).
-pub fn compose_release_urls(repository: &str, version: &str) -> Vec<String> {
+/// Resolve the base URL for release assets (custom override or official GitHub Releases).
+pub fn release_base_url(
+    repository: &str,
+    version: &str,
+    base_url_override: Option<&str>,
+) -> String {
+    if let Some(base) = base_url_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return base.trim_end_matches('/').to_owned();
+    }
     let repo = if repository.trim().is_empty() {
         DEFAULT_REPOSITORY
     } else {
@@ -24,23 +32,53 @@ pub fn compose_release_urls(repository: &str, version: &str) -> Vec<String> {
     } else {
         format!("v{version}")
     };
+    format!("https://github.com/{repo}/releases/download/{tag}")
+}
+
+/// Official GitHub release download URL for `compose.yaml` (no untrusted third-party proxies by default).
+pub fn compose_release_urls(repository: &str, version: &str) -> Vec<String> {
+    compose_release_urls_with_base(repository, version, None)
+}
+
+pub fn compose_release_urls_with_base(
+    repository: &str,
+    version: &str,
+    base_url_override: Option<&str>,
+) -> Vec<String> {
     vec![format!(
-        "https://github.com/{repo}/releases/download/{tag}/compose.yaml"
+        "{}/compose.yaml",
+        release_base_url(repository, version, base_url_override)
     )]
 }
 
 pub fn checksums_release_urls(repository: &str, version: &str) -> Vec<String> {
-    compose_release_urls(repository, version)
-        .into_iter()
-        .map(|u| u.replace("compose.yaml", "SHA256SUMS"))
-        .collect()
+    checksums_release_urls_with_base(repository, version, None)
+}
+
+pub fn checksums_release_urls_with_base(
+    repository: &str,
+    version: &str,
+    base_url_override: Option<&str>,
+) -> Vec<String> {
+    vec![format!(
+        "{}/SHA256SUMS",
+        release_base_url(repository, version, base_url_override)
+    )]
 }
 
 pub fn signature_release_urls(repository: &str, version: &str) -> Vec<String> {
-    compose_release_urls(repository, version)
-        .into_iter()
-        .map(|u| u.replace("compose.yaml", "compose.yaml.sigstore.json"))
-        .collect()
+    signature_release_urls_with_base(repository, version, None)
+}
+
+pub fn signature_release_urls_with_base(
+    repository: &str,
+    version: &str,
+    base_url_override: Option<&str>,
+) -> Vec<String> {
+    vec![format!(
+        "{}/compose.yaml.sigstore.json",
+        release_base_url(repository, version, base_url_override)
+    )]
 }
 
 /// Download URLs for platform-specific single-static `botseat` CLI binary & Sigstore bundle.
@@ -151,8 +189,14 @@ pub async fn download_with_fallback(urls: &[String], timeout: Duration) -> CliRe
 
     let mut last_err = String::new();
     for url in urls {
-        if let Some(path) = url.strip_prefix("file://") {
-            match std::fs::read(path) {
+        if url.starts_with("file://") {
+            let local_path = reqwest::Url::parse(url)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .unwrap_or_else(|| {
+                    std::path::PathBuf::from(url.strip_prefix("file://").unwrap_or(url))
+                });
+            match std::fs::read(&local_path) {
                 Ok(bytes) => return Ok(bytes),
                 Err(e) => {
                     last_err = format!("{url}: {e}");

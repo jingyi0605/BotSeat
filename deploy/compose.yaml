@@ -1,0 +1,123 @@
+# Canonical BotSeat release Compose definition (Spec 003 / Spec 003.1).
+# Default core deployment runs strictly 2 containers: `worker` + `computer`.
+# Non-docker BYO sandbox modes (`COMPOSE_PROFILES=worker-only`) run only `worker`.
+# Release CI pins `worker`, `computer`, and `voice-local` to immutable `@sha256:...` digests.
+
+services:
+  worker:
+    image: ${BOTSEAT_IMAGE_PREFIX:-ghcr.io/jingyi0605}/botseat-worker:${BOTSEAT_VERSION:-latest}
+    restart: unless-stopped
+    stop_grace_period: 60s
+    ports:
+      - "${BOTSEAT_BIND_HOST:-127.0.0.1}:${BOTSEAT_API_PORT:-8787}:${BOTSEAT_PORT:-8787}"
+    environment:
+      BOTSEAT_PORT: "${BOTSEAT_PORT:-8787}"
+      BOTSEAT_RELEASE_VERSION: "${BOTSEAT_VERSION:-0.1.0}"
+      BOTSEAT_SERVER_KIND: "${BOTSEAT_SERVER_KIND:-personal}"
+      BOTSEAT_DB_MODE: "${BOTSEAT_DB_MODE:-embedded}"
+      DATABASE_URL: "${DATABASE_URL:-}"
+      BOTSEAT_ACCESS_MODE: "${BOTSEAT_ACCESS_MODE:-local}"
+      BOTSEAT_PUBLIC_URL: "${BOTSEAT_PUBLIC_URL:-}"
+      BOTSEAT_PROXY_SECRET: "${BOTSEAT_PROXY_SECRET:-}"
+      BOTSEAT_AUTH_SECRET: "${BOTSEAT_AUTH_SECRET}"
+      BOTSEAT_CONTROL_TOKEN: "${BOTSEAT_CONTROL_TOKEN}"
+      BOTSEAT_SESSION_SECRET: "${BOTSEAT_SESSION_SECRET}"
+      BOTSEAT_ENCRYPTION_SECRET: "${BOTSEAT_ENCRYPTION_SECRET}"
+      BOTSEAT_WORKER_CONCURRENCY: "${BOTSEAT_WORKER_CONCURRENCY:-4}"
+      BOTSEAT_SANDBOX_PROVIDER: "${BOTSEAT_SANDBOX_PROVIDER:-docker}"
+      BOTSEAT_COMPUTER_URL: "${BOTSEAT_COMPUTER_URL:-}"
+      BOTSEAT_COMPUTER_CONTROL_TOKEN: "${BOTSEAT_COMPUTER_CONTROL_TOKEN:-${BOTSEAT_CONTROL_TOKEN}}"
+      BOTSEAT_COMPUTER_NAME: "${BOTSEAT_COMPUTER_NAME:-}"
+      BOTSEAT_COMPUTER_VIEWER_PORT_BASE: "${BOTSEAT_COMPUTER_VIEWER_PORT_BASE:-}"
+      BOTSEAT_VOICE_MODELS_DIR: "/voice-models"
+      BOTSEAT_VOICE_LOCAL_URL: "${BOTSEAT_VOICE_LOCAL_URL:-http://voice-local:8795}"
+      BOTSEAT_VOICE_LOCAL_TOKEN: "${BOTSEAT_VOICE_LOCAL_TOKEN:-}"
+      BOTSEAT_UPDATE_CHANNEL: "${BOTSEAT_UPDATE_CHANNEL:-stable}"
+      BOTSEAT_HUB_URL: "${BOTSEAT_HUB_URL:-}"
+      BOTSEAT_ENTERPRISE_ID: "${BOTSEAT_ENTERPRISE_ID:-}"
+      BOTSEAT_HUB_INSTANCE_TOKEN: "${BOTSEAT_HUB_INSTANCE_TOKEN:-}"
+      HTTP_PROXY: "${HTTP_PROXY:-}"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+      NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost,::1,worker,computer,voice-local}"
+    volumes:
+      - botseat_worker_pg:/data/postgres
+      - botseat_assets:/data/assets
+      - botseat_agent_data:/data/agent-data
+      - botseat_workspace:/workspace:ro
+      - botseat_voice_models:/voice-models:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${BOTSEAT_PORT:-8787}/api/v0/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  computer:
+    image: ${BOTSEAT_IMAGE_PREFIX:-ghcr.io/jingyi0605}/botseat-computer:${BOTSEAT_VERSION:-latest}
+    profiles: ["direct", "docker"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: "${BOTSEAT_COMPUTER_MEMORY_LIMIT:-4g}"
+    memswap_limit: "${BOTSEAT_COMPUTER_MEMORY_LIMIT:-4g}"
+    ports:
+      - "${BOTSEAT_VIEWER_BIND_HOST:-127.0.0.1}:${BOTSEAT_VIEWER_PORT_START:-6200}-${BOTSEAT_VIEWER_PORT_END:-6299}:6200-6299"
+    environment:
+      BOTSEAT_CONTROL_TOKEN: "${BOTSEAT_CONTROL_TOKEN}"
+      BOTSEAT_WORKER_INTERNAL_URL: "${BOTSEAT_WORKER_INTERNAL_URL:-http://worker:${BOTSEAT_PORT:-8787}}"
+      BOTSEAT_COMPUTER_MEMORY_LIMIT: "${BOTSEAT_COMPUTER_MEMORY_LIMIT:-4g}"
+      DESKTOP_MEMORY_LIMIT: "${DESKTOP_MEMORY_LIMIT:-2g}"
+      BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL: "${BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL:-}"
+      BOTSEAT_COMPUTER_ID: "${BOTSEAT_COMPUTER_ID:-}"
+      BOTSEAT_BROWSER_TUNNEL_FAIL_CLOSED: "${BOTSEAT_BROWSER_TUNNEL_FAIL_CLOSED:-1}"
+      BOTSEAT_VIEWER_PUBLIC_PORT_BASE: "${BOTSEAT_VIEWER_PUBLIC_PORT_BASE:-6200}"
+      HTTP_PROXY: "${HTTP_PROXY:-}"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+      NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost,::1,worker,computer,voice-local}"
+    volumes:
+      - botseat_agent_data:/home/box/sand-data
+      - botseat_workspace:/workspace
+      - botseat_computer_home:/home/box
+      - botseat_computer_local:/usr/local
+      - botseat_box_store:/var/lib/botseat-box
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8790/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["https"]
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      BOTSEAT_PUBLIC_DOMAIN: "${BOTSEAT_PUBLIC_DOMAIN:-}"
+      BOTSEAT_PORT: "${BOTSEAT_PORT:-8787}"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - worker
+
+  voice-local:
+    image: ${BOTSEAT_IMAGE_PREFIX:-ghcr.io/jingyi0605}/botseat-voice-local:${BOTSEAT_VERSION:-latest}
+    profiles: ["voice-local"]
+    restart: unless-stopped
+    environment:
+      BOTSEAT_VOICE_LOCAL_TOKEN: "${BOTSEAT_VOICE_LOCAL_TOKEN:-}"
+      VOICE_MODELS_DIR: "/models"
+    volumes:
+      - botseat_voice_models:/models
+
+volumes:
+  botseat_worker_pg:
+  botseat_assets:
+  botseat_agent_data:
+  botseat_workspace:
+  botseat_voice_models:
+  botseat_computer_home:
+  botseat_computer_local:
+  botseat_box_store:
+  caddy_data:
+  caddy_config:

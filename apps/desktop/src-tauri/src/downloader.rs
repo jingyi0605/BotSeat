@@ -654,7 +654,7 @@ pub fn parse_sha256sums_entry(manifest: &str, asset_name: &str) -> Option<String
 pub fn canonical_cli_asset_name() -> &'static str {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        "botseat-darwin-aarch64"
+        "botseat-darwin-arm64"
     }
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
@@ -666,7 +666,7 @@ pub fn canonical_cli_asset_name() -> &'static str {
     }
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
     {
-        "botseat-windows-aarch64.exe"
+        "botseat-windows-x86_64.exe"
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {

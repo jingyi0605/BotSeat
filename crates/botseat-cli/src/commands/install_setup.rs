@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::time::Duration;
 
-use crate::args::{EngineSelector, InstallArgs, SetupArgs};
+use crate::args::{InstallArgs, SetupArgs};
 use crate::commands::CommandContext;
 use crate::compose::ComposeProject;
 use crate::config::atomic::{ensure_dir_0700, write_atomic_0600};
@@ -21,18 +21,21 @@ use crate::config::manifest::{
     DEFAULT_PROJECT_NAME, DEFAULT_REPOSITORY, InstallationManifest, validate_project_name,
 };
 use crate::control_api::ControlApiClient;
+use crate::engine::managed::ensure_managed_engine_assets;
 use crate::engine::{
-    default_memory_limits, default_worker_concurrency, detect_host_resources, provider_for_kind,
-    resolve_engine_provider,
+    EngineState, default_memory_limits, default_worker_concurrency, detect_host_resources,
+    provider_for_kind, resolve_engine_provider_with_port,
 };
 use crate::errors::{CliError, CliResult, DeployErrorCode};
 use crate::guards::lock::{OperationLockGuard, ensure_no_pending_engine_recovery};
+use crate::release::assets::EngineAssetConfig;
 use crate::release::image_pull::{
     DEFAULT_IMAGE_MIRRORS, select_fastest_image_prefix, write_compose_image_override,
 };
 use crate::release::verify::{sha256_hex, verify_compose_release};
 use crate::release::{
-    checksums_release_urls, compose_release_urls, download_with_fallback, signature_release_urls,
+    checksums_release_urls_with_base, compose_release_urls_with_base, download_with_fallback,
+    signature_release_urls_with_base,
 };
 
 /// Supported 6 remote access modes (Spec 003 Requirement 9.1).
@@ -236,7 +239,17 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         .version
         .clone()
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
-    let repo = args.repository.as_deref().unwrap_or(DEFAULT_REPOSITORY);
+    let repo = args
+        .repository
+        .as_deref()
+        .or_else(|| {
+            ctx.env
+                .get("BOTSEAT_REPOSITORY")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(DEFAULT_REPOSITORY);
 
     let prior_manifest = InstallationManifest::read_optional(&ctx.paths.manifest_file())?;
     let prior_env_bytes = std::fs::read(ctx.paths.env_file()).ok();
@@ -244,17 +257,64 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
     let prior_manifest_bytes = std::fs::read(ctx.paths.manifest_file()).ok();
     let prior_env_map = read_env_file(&ctx.paths.env_file()).unwrap_or_default();
 
-    let provider = resolve_engine_provider(
-        EngineSelector::Auto,
+    // P1-6: Collect interactive wizard answers up front so a custom API port is forwarded
+    // before the managed Lima VM configuration is written.
+    let wizard_answers = if !args.no_setup {
+        Some(read_wizard_answers(ctx, args.advanced))
+    } else {
+        None
+    };
+
+    let release_base_override = args
+        .release_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ctx.env
+                .get("BOTSEAT_RELEASE_BASE_URL")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let initial_api_port = args
+        .api_port
+        .or_else(|| wizard_answers.as_ref().and_then(|a| a.api_port))
+        .or_else(|| {
+            prior_env_map
+                .get("BOTSEAT_API_PORT")
+                .and_then(|s| s.parse::<u16>().ok())
+        })
+        .unwrap_or(8787);
+
+    let provider = resolve_engine_provider_with_port(
+        args.engine,
         prior_manifest.as_ref(),
+        &ctx.paths,
+        initial_api_port,
         ctx.runner.as_ref(),
     )?;
+    if provider.kind().is_managed()
+        && (ctx.runner.supports_detached_worker() || release_base_override.is_some())
+        && provider
+            .detect(ctx.runner.as_ref())
+            .is_ok_and(|d| d.state == EngineState::NeedsSetup)
+    {
+        let asset_cfg = EngineAssetConfig::from_inputs(
+            Some(repo),
+            Some(&version),
+            release_base_override,
+            &ctx.env,
+            args.allow_unsigned,
+        );
+        ensure_managed_engine_assets(provider.kind(), &ctx.paths, &asset_cfg).await?;
+    }
     provider.ensure_ready(ctx.runner.as_ref())?;
 
     // P1-5: Always download & verify release Compose from compose_url or official GitHub release URLs.
     let compose_urls = match &args.compose_url {
         Some(u) => vec![u.clone()],
-        None => compose_release_urls(repo, &version),
+        None => compose_release_urls_with_base(repo, &version, release_base_override),
     };
     let compose_bytes = download_with_fallback(&compose_urls, Duration::from_secs(30)).await?;
     let sums = match &args.checksum_url {
@@ -267,7 +327,7 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         }
         None => String::from_utf8_lossy(
             &download_with_fallback(
-                &checksums_release_urls(repo, &version),
+                &checksums_release_urls_with_base(repo, &version, release_base_override),
                 Duration::from_secs(20),
             )
             .await?,
@@ -279,7 +339,7 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
     } else {
         let urls = match &args.signature_url {
             Some(su) => vec![su.clone()],
-            None => signature_release_urls(repo, &version),
+            None => signature_release_urls_with_base(repo, &version, release_base_override),
         };
         Some(download_with_fallback(&urls, Duration::from_secs(20)).await?)
     };
@@ -305,7 +365,7 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
     let concurrency = default_worker_concurrency(host.cpu_cores);
     let mut env_map = generate_initial_env(
         &version,
-        8787,
+        initial_api_port,
         comp_mem,
         desk_mem,
         concurrency,
@@ -342,9 +402,8 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         }
     }
 
-    // P1-6: Unless `--no-setup`, apply interactive wizard answers.
-    if !args.no_setup {
-        let ans = read_wizard_answers(ctx, args.advanced);
+    // P1-6: Apply interactive wizard answers collected earlier.
+    if let Some(ans) = &wizard_answers {
         if let Some(port) = ans.api_port {
             env_map.insert("BOTSEAT_API_PORT".to_owned(), port.to_string());
         }
@@ -395,20 +454,17 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
             &resolved,
         )?;
 
-        let mut extra_pull = Vec::new();
+        let mut auto_mirror_override: Option<std::path::PathBuf> = None;
         if let Some(prefix) = &args.image_prefix {
-            if let Ok(ov) =
-                write_compose_image_override(&ctx.paths, &compose_bytes, prefix, &version)
-            {
-                extra_pull.push(ov.display().to_string());
-            }
-        } else if provider.kind().is_managed() {
+            let _ = write_compose_image_override(&ctx.paths, &compose_bytes, prefix, &version);
+        } else if provider.kind().is_managed() && compose_yaml.contains("ghcr.io/jingyi0605") {
             let fastest =
                 select_fastest_image_prefix(DEFAULT_IMAGE_MIRRORS, Duration::from_secs(3)).await;
-            if let Ok(ov) =
-                write_compose_image_override(&ctx.paths, &compose_bytes, &fastest, &version)
+            if fastest != DEFAULT_IMAGE_MIRRORS[0]
+                && let Ok(ov) =
+                    write_compose_image_override(&ctx.paths, &compose_bytes, &fastest, &version)
             {
-                extra_pull.push(ov.display().to_string());
+                auto_mirror_override = Some(ov);
             }
         }
 
@@ -417,7 +473,14 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         } else {
             "single-container worker"
         };
-        let pull = project.pull(provider.as_ref(), ctx.runner.as_ref(), &extra_pull)?;
+        let mut pull = project.pull(provider.as_ref(), ctx.runner.as_ref(), &[])?;
+        if !pull.success()
+            && let Some(ov_path) = auto_mirror_override
+        {
+            // Fall back to canonical registry in compose.yaml if an auto-probed mirror rejects pulls.
+            let _ = std::fs::remove_file(&ov_path);
+            pull = project.pull(provider.as_ref(), ctx.runner.as_ref(), &[])?;
+        }
         if !pull.success() {
             return Err(CliError::new(
                 DeployErrorCode::ImagePullFailed,
@@ -544,7 +607,7 @@ pub async fn run_setup(ctx: &CommandContext, args: &SetupArgs) -> CliResult<Stri
     write_env_file(&ctx.paths.env_file(), &env_map)?;
 
     // P1-6: Apply `.env` changes to running stack via `compose up -d --remove-orphans`, rolling back on failure.
-    let provider = provider_for_kind(manifest.engine.kind);
+    let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     let project = ComposeProject::from_installation(&ctx.paths, &manifest);
     let up = project.up(provider.as_ref(), ctx.runner.as_ref())?;
     if !up.success() {

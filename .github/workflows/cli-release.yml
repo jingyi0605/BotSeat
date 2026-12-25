@@ -1,17 +1,89 @@
-name: CLI Release Build
+name: CLI & Container Release
+
+# Pushing a tag `v<version>` (matching Cargo.toml workspace.package.version) builds, verifies,
+# signs, and publishes all release artifacts to GHCR and GitHub Releases:
+#   - Multi-arch GHCR images (`botseat-worker`, `botseat-computer`, `botseat-voice-local`)
+#   - Anonymous pull verification (`verify-images`, zero registry login)
+#   - Digest-pinned `compose.yaml`
+#   - Single-static `botseat` CLI binaries (5 targets)
+#   - Signed managed engine assets (macOS Lima arm64/x86_64 + Windows x64 WSL2 rootfs)
+#   - Installer scripts (`install.sh`, `install.ps1`)
+#   - Unified `SHA256SUMS` and keyless Cosign `.sigstore.json` bundles
+#
+# Running via `workflow_dispatch` on a branch is a safe dry run: everything builds and smoke-tests
+# locally, and artifacts are uploaded to the workflow run, while NOTHING is pushed to GHCR, signed
+# with OIDC, or published to GitHub Releases.
 
 on:
   push:
     tags:
-      - "v*"
+      - "v[0-9]+.[0-9]+.[0-9]+*"
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cli-release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  quality:
+  meta:
+    name: Resolve Release Metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
+      image_prefix: ${{ steps.v.outputs.image_prefix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '
+            /^\[workspace\.package\]/ { in_ws=1; next }
+            /^\[/ { in_ws=0 }
+            in_ws && /^version[[:space:]]*=/ {
+              gsub(/^[^"]*"|".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          test -n "$version" || { echo "Failed to read workspace.package.version from Cargo.toml" >&2; exit 1; }
+
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            expected_tag="v$version"
+            if [ "$GITHUB_REF_NAME" != "$expected_tag" ]; then
+              echo "Tag $GITHUB_REF_NAME does not match Cargo.toml workspace version ($expected_tag)" >&2
+              exit 1
+            fi
+            publish=true
+          else
+            publish=false
+          fi
+
+          owner_lower=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          prefix="ghcr.io/$owner_lower"
+
+          grep -q "DEFAULT_REPOSITORY: &str = \"$GITHUB_REPOSITORY\"" crates/botseat-cli/src/config/manifest.rs \
+            || echo "::warning::DEFAULT_REPOSITORY in manifest.rs differs from $GITHUB_REPOSITORY"
+
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "image_prefix=$prefix"
+          } >> "$GITHUB_OUTPUT"
+
+  quality:
+    name: Quality & Script Gates
+    needs: [meta]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -23,6 +95,10 @@ jobs:
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -38,8 +114,108 @@ jobs:
       - name: Run botseat-cli tests
         run: cargo test -p botseat-cli --all-targets
 
+      - name: Verify release scripts, installers, and THIRD-PARTY-NOTICES
+        run: |
+          bash -n scripts/release/install.sh
+          bash -n scripts/release/smoke-image.sh
+          node scripts/release/build-windows-engine.mjs --verify-notices
+          node --test scripts/release/test-release-scripts.mjs
+
+  images:
+    name: Build Image (${{ matrix.image }} / ${{ matrix.arch }})
+    needs: [meta]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        image: [worker, computer, voice-local]
+        arch: [amd64, arm64]
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+          - { image: worker, context: ., file: docker/worker.Dockerfile }
+          - { image: computer, context: ., file: docker/computer.Dockerfile }
+          - { image: voice-local, context: docker/voice-local, file: docker/voice-local/Dockerfile }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space for heavy image builds
+        if: matrix.image == 'computer' || matrix.image == 'worker'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        if: needs.meta.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push architecture image by digest (release tag)
+        id: build_push
+        if: needs.meta.outputs.publish == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+
+      - name: Build & smoke-test architecture image locally (dry run)
+        if: needs.meta.outputs.publish != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          sbom: false
+          tags: botseat-dryrun-${{ matrix.image }}:local
+          load: true
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+
+      - name: Smoke-test dry-run image
+        if: needs.meta.outputs.publish != 'true'
+        run: bash scripts/release/smoke-image.sh "${{ matrix.image }}" "botseat-dryrun-${{ matrix.image }}:local"
+
+      - name: Record immutable architecture digest
+        if: needs.meta.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.build_push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Invalid image digest: $DIGEST" >&2; exit 1; }
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+          echo "| ${{ matrix.image }} | ${{ matrix.arch }} | \`$DIGEST\` |" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: needs.meta.outputs.publish == 'true'
+        with:
+          name: digests-${{ matrix.image }}-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 1
+
   build-cli:
-    needs: quality
+    name: Build CLI (${{ matrix.artifact }})
+    needs: [quality]
     strategy:
       fail-fast: false
       matrix:
@@ -56,13 +232,13 @@ jobs:
             artifact: botseat-linux-aarch64
             use_musl: true
             cross: false
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             bin: botseat
             artifact: botseat-darwin-arm64
             use_musl: false
             cross: false
-          - os: macos-14
+          - os: macos-15
             target: x86_64-apple-darwin
             bin: botseat
             artifact: botseat-darwin-x86_64
@@ -148,152 +324,281 @@ jobs:
           Write-Host ("Cold start timings (ms): {0}, median={1:N2}ms" -f (($times | ForEach-Object { "{0:N2}" -f $_ }) -join ", "), $median)
           if ($median -ge 20.0) { throw ("Cold start too slow: {0:N2}ms" -f $median) }
 
-      - name: Package artifact and SHA256SUM
+      - name: Package CLI artifact
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
-          (cd dist && shasum -a 256 "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256")
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: dist/*
+          name: cli-${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  windows-engine:
+    name: Build Windows x64 WSL2 Engine Rootfs
+    needs: [meta]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build deterministic Windows WSL2 rootfs archive
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/windows-engine"
+          mkdir -p "$stage"
+          docker buildx build --platform linux/amd64 \
+            --secret id=build_ca,src=/etc/ssl/certs/ca-certificates.crt \
+            --file engine-assets/windows-x64.Dockerfile \
+            --output "type=tar,dest=$stage/rootfs.tar" engine-assets
+          sudo "$(command -v node)" scripts/release/build-windows-engine.mjs \
+            --windows-rootfs "$stage/rootfs.tar" "$stage/staged"
+          sudo chown -R "$(id -u):$(id -g)" "$stage/staged"
+          mkdir -p dist/windows-engine
+          cp "$stage/staged/botseat-engine-windows-x86_64.tar.gz" \
+             "$stage/staged/engine-components.json" \
+             dist/windows-engine/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-windows-x86_64
+          compression-level: 0
+          path: dist/windows-engine/*
+          if-no-files-found: error
+          retention-days: 7
+
+  macos-engine:
+    name: Build macOS Managed Lima Engine (${{ matrix.arch }})
+    needs: [meta]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { arch: arm64, runner: macos-15, primary: true }
+          - { arch: x86_64, runner: macos-15-intel, primary: false }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Restore macOS Developer ID signing certificate (when configured)
+        env:
+          PUBLISH: ${{ needs.meta.outputs.publish }}
+          MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_CERTIFICATE_BASE64" ] || [ -z "$MACOS_CERTIFICATE_PASSWORD" ] || [ -z "$MACOS_SIGNING_IDENTITY" ]; then
+            if [ "$PUBLISH" = "true" ]; then
+              echo "::error::MACOS_CERTIFICATE_BASE64, MACOS_CERTIFICATE_PASSWORD, and vars.MACOS_SIGNING_IDENTITY are required to sign macOS engine assets for a real release."
+              exit 1
+            fi
+            echo "::warning::macOS Developer ID credentials not configured; using ad-hoc signing for dry run."
+            echo "BOTSEAT_MACOS_ADHOC_SIGN=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          umask 077
+          signing_keychain="$RUNNER_TEMP/BotSeat-engine-signing.keychain-db"
+          signing_keychain_password="$(openssl rand -hex 32)"
+          signing_certificate="$RUNNER_TEMP/BotSeat-engine-signing.p12"
+          printf '%s' "$MACOS_CERTIFICATE_BASE64" | base64 --decode > "$signing_certificate"
+          security create-keychain -p "$signing_keychain_password" "$signing_keychain"
+          security set-keychain-settings -lut 21600 "$signing_keychain"
+          security unlock-keychain -p "$signing_keychain_password" "$signing_keychain"
+          security import "$signing_certificate" \
+            -k "$signing_keychain" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "$signing_keychain_password" \
+            "$signing_keychain"
+          existing_keychains="$(security list-keychains -d user | tr -d '"')"
+          security list-keychains -d user -s "$signing_keychain" $existing_keychains
+          echo "CSC_KEYCHAIN=$signing_keychain" >> "$GITHUB_ENV"
+      - name: Build and sign macOS managed Lima engine assets
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ env.BOTSEAT_MACOS_ADHOC_SIGN == '1' && '-' || vars.MACOS_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/macos-engine-${{ matrix.arch }}"
+          node scripts/release/build-macos-engine.mjs "${{ matrix.arch }}" "$stage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-macos-${{ matrix.arch }}
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/macos-engine-${{ matrix.arch }}/botseat-engine-darwin-*
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: matrix.primary
+        with:
+          name: engine-macos-components
+          path: ${{ runner.temp }}/macos-engine-${{ matrix.arch }}/engine-components-macos.json
+          if-no-files-found: error
+          retention-days: 7
+
+  merge-images:
+    name: Merge Multi-Arch Image (${{ matrix.image }})
+    needs: [meta, quality, images, build-cli, windows-engine, macos-engine]
+    if: ${{ success() && needs.meta.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        image: [worker, computer, voice-local]
+    env:
+      IMAGE: ${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }}
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digests-${{ matrix.image }}-*
+          path: /tmp/digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create multi-architecture OCI index
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          [ "$(ls | wc -l)" -eq 2 ] || { echo "Expected 2 architecture digests, found: $(ls)" >&2; exit 1; }
+          docker buildx imagetools create -t "$IMAGE:$VERSION" $(printf "$IMAGE@sha256:%s " *)
+      - name: Record multi-arch index digest
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Unexpected index digest: $digest" >&2; exit 1; }
+          mkdir -p out
+          printf '%s\n' "$digest" > "out/botseat-${{ matrix.image }}.digest"
+          echo "$IMAGE@$digest"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-digest-${{ matrix.image }}
+          path: out/*.digest
+          if-no-files-found: error
+
+  verify-images:
+    name: Verify Anonymous GHCR Image Pull
+    needs: [meta, merge-images]
+    if: ${{ !cancelled() && needs.meta.outputs.publish == 'true' && needs.merge-images.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-digest-*
+          path: digests
+          merge-multiple: true
+      - name: Pull all 3 release images anonymously (zero credentials)
+        env:
+          PREFIX: ${{ needs.meta.outputs.image_prefix }}
+        run: |
+          set -euo pipefail
+          for image in worker computer voice-local; do
+            digest=$(cat "digests/botseat-$image.digest")
+            if ! docker pull "$PREFIX/botseat-$image@$digest"; then
+              echo "::error::Anonymous pull of $PREFIX/botseat-$image failed. Make the GHCR package public: ${GITHUB_SERVER_URL}/users/${GITHUB_REPOSITORY_OWNER}/packages/container/botseat-$image/settings"
+              exit 1
+            fi
+          done
 
   release:
-    needs: build-cli
+    name: Assemble, Sign & Publish Release
+    needs: [meta, quality, images, build-cli, windows-engine, macos-engine, merge-images, verify-images]
+    if: >-
+      ${{ !cancelled()
+      && needs.meta.result == 'success'
+      && needs.quality.result == 'success'
+      && needs.images.result == 'success'
+      && needs.build-cli.result == 'success'
+      && needs.windows-engine.result == 'success'
+      && needs.macos-engine.result == 'success'
+      && (needs.meta.outputs.publish != 'true' || (needs.merge-images.result == 'success' && needs.verify-images.result == 'success')) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
       id-token: write
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
-      - name: Download all platform CLI artifacts
+      - name: Download CLI binaries
         uses: actions/download-artifact@v4
         with:
+          pattern: cli-*
           path: release-bundle
           merge-multiple: true
 
-      - name: Generate canonical dual-container compose.yaml
-        shell: bash
+      - name: Download managed engine assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: engine-*
+          path: release-bundle
+          merge-multiple: true
+
+      - name: Download multi-arch image digests (release tag only)
+        if: needs.meta.outputs.publish == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: image-digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Render digest-pinned compose.yaml and copy installers & notices
+        env:
+          PUBLISH: ${{ needs.meta.outputs.publish }}
         run: |
-          cat > release-bundle/compose.yaml << 'EOF'
-          services:
-            worker:
-              image: ghcr.io/jingyi0605/botseat-worker:${BOTSEAT_VERSION:-latest}
-              restart: unless-stopped
-              stop_grace_period: 60s
-              ports:
-                - "${BOTSEAT_BIND_HOST:-127.0.0.1}:${BOTSEAT_API_PORT:-8787}:${BOTSEAT_PORT:-8787}"
-              environment:
-                BOTSEAT_PORT: "${BOTSEAT_PORT:-8787}"
-                BOTSEAT_SERVER_KIND: "${BOTSEAT_SERVER_KIND:-personal}"
-                BOTSEAT_DB_MODE: "${BOTSEAT_DB_MODE:-embedded}"
-                DATABASE_URL: "${DATABASE_URL:-}"
-                BOTSEAT_ACCESS_MODE: "${BOTSEAT_ACCESS_MODE:-local}"
-                BOTSEAT_AUTH_SECRET: "${BOTSEAT_AUTH_SECRET}"
-                BOTSEAT_CONTROL_TOKEN: "${BOTSEAT_CONTROL_TOKEN}"
-                BOTSEAT_SESSION_SECRET: "${BOTSEAT_SESSION_SECRET}"
-                BOTSEAT_ENCRYPTION_SECRET: "${BOTSEAT_ENCRYPTION_SECRET}"
-                BOTSEAT_WORKER_CONCURRENCY: "${BOTSEAT_WORKER_CONCURRENCY:-4}"
-                BOTSEAT_COMPUTER_URL: "http://computer:8790"
-                BOTSEAT_UPDATE_CHANNEL: "${BOTSEAT_UPDATE_CHANNEL:-stable}"
-                BOTSEAT_HUB_URL: "${BOTSEAT_HUB_URL:-}"
-                BOTSEAT_ENTERPRISE_ID: "${BOTSEAT_ENTERPRISE_ID:-}"
-                BOTSEAT_HUB_INSTANCE_TOKEN: "${BOTSEAT_HUB_INSTANCE_TOKEN:-}"
-                HTTP_PROXY: "${HTTP_PROXY:-}"
-                HTTPS_PROXY: "${HTTPS_PROXY:-}"
-                NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost,::1,worker,computer}"
-              volumes:
-                - botseat_worker_pg:/data/postgres
-                - botseat_assets:/data/assets
-                - botseat_agent_data:/data/agent-data
-                - botseat_workspace:/workspace:ro
-                - botseat_voice_models:/voice-models:ro
-              depends_on:
-                - computer
-              healthcheck:
-                test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${BOTSEAT_PORT:-8787}/api/v0/health || exit 1"]
-                interval: 10s
-                timeout: 5s
-                retries: 12
-
-            computer:
-              image: ghcr.io/jingyi0605/botseat-computer:${BOTSEAT_VERSION:-latest}
-              restart: unless-stopped
-              stop_grace_period: 30s
-              mem_limit: "${BOTSEAT_COMPUTER_MEMORY_LIMIT:-4g}"
-              memswap_limit: "${BOTSEAT_COMPUTER_MEMORY_LIMIT:-4g}"
-              ports:
-                - "${BOTSEAT_VIEWER_BIND_HOST:-127.0.0.1}:${BOTSEAT_VIEWER_PORT_START:-6200}-${BOTSEAT_VIEWER_PORT_END:-6299}:6200-6299"
-              environment:
-                BOTSEAT_CONTROL_TOKEN: "${BOTSEAT_CONTROL_TOKEN}"
-                BOTSEAT_COMPUTER_MEMORY_LIMIT: "${BOTSEAT_COMPUTER_MEMORY_LIMIT:-4g}"
-                DESKTOP_MEMORY_LIMIT: "${DESKTOP_MEMORY_LIMIT:-2g}"
-                HTTP_PROXY: "${HTTP_PROXY:-}"
-                HTTPS_PROXY: "${HTTPS_PROXY:-}"
-                NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost,::1,worker,computer}"
-              volumes:
-                - botseat_agent_data:/home/box/agent-data
-                - botseat_workspace:/workspace
-                - botseat_computer_home:/home/box
-                - botseat_computer_local:/usr/local
-                - botseat_box_store:/var/lib/botseat-box
-              healthcheck:
-                test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8790/health || exit 1"]
-                interval: 10s
-                timeout: 5s
-                retries: 12
-
-            caddy:
-              image: caddy:2-alpine
-              profiles: ["https"]
-              restart: unless-stopped
-              ports:
-                - "80:80"
-                - "443:443"
-              environment:
-                BOTSEAT_PUBLIC_DOMAIN: "${BOTSEAT_PUBLIC_DOMAIN:-}"
-                BOTSEAT_PORT: "${BOTSEAT_PORT:-8787}"
-              volumes:
-                - caddy_data:/data
-                - caddy_config:/config
-              depends_on:
-                - worker
-
-            voice-local:
-              image: ghcr.io/jingyi0605/botseat-voice-local:${BOTSEAT_VERSION:-latest}
-              profiles: ["voice-local"]
-              restart: unless-stopped
-              volumes:
-                - botseat_voice_models:/voice-models
-
-          volumes:
-            botseat_worker_pg:
-            botseat_assets:
-            botseat_agent_data:
-            botseat_workspace:
-            botseat_voice_models:
-            botseat_computer_home:
-            botseat_computer_local:
-            botseat_box_store:
-            caddy_data:
-            caddy_config:
-          EOF
-          sed -i 's/^          //' release-bundle/compose.yaml
+          set -euo pipefail
+          if [ "$PUBLISH" = "true" ]; then
+            node scripts/release/render-release-compose.mjs deploy/compose.yaml release-bundle/compose.yaml digests
+          else
+            node scripts/release/render-release-compose.mjs deploy/compose.yaml release-bundle/compose.yaml --allow-unpinned
+          fi
+          cp scripts/release/install.sh release-bundle/install.sh
+          cp scripts/release/install.ps1 release-bundle/install.ps1
+          cp THIRD-PARTY-NOTICES release-bundle/THIRD-PARTY-NOTICES
+          chmod 0755 release-bundle/install.sh
 
       - name: Assemble unified SHA256SUMS
         shell: bash
         run: |
-          rm -f release-bundle/*.sha256
+          set -euo pipefail
           ASSETS=(
             compose.yaml
+            install.sh
+            install.ps1
+            THIRD-PARTY-NOTICES
             botseat-linux-x86_64
             botseat-linux-aarch64
             botseat-darwin-arm64
             botseat-darwin-x86_64
             botseat-windows-x86_64.exe
+            botseat-engine-darwin-arm64.tar.gz
+            botseat-engine-darwin-arm64.qcow2
+            botseat-engine-darwin-x86_64.tar.gz
+            botseat-engine-darwin-x86_64.qcow2
+            botseat-engine-windows-x86_64.tar.gz
           )
           (
             cd release-bundle
@@ -305,36 +610,65 @@ jobs:
           )
 
       - name: Install Cosign for keyless Sigstore signing
+        if: needs.meta.outputs.publish == 'true'
         uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: "v2.6.1"
 
       - name: Sign release assets with Sigstore OIDC bundles
+        if: needs.meta.outputs.publish == 'true'
         shell: bash
         run: |
+          set -euo pipefail
           cd release-bundle
           for asset in \
             compose.yaml \
+            install.sh \
+            install.ps1 \
+            THIRD-PARTY-NOTICES \
             SHA256SUMS \
             botseat-linux-x86_64 \
             botseat-linux-aarch64 \
             botseat-darwin-arm64 \
             botseat-darwin-x86_64 \
-            botseat-windows-x86_64.exe
+            botseat-windows-x86_64.exe \
+            botseat-engine-darwin-arm64.tar.gz \
+            botseat-engine-darwin-arm64.qcow2 \
+            botseat-engine-darwin-x86_64.tar.gz \
+            botseat-engine-darwin-x86_64.qcow2 \
+            botseat-engine-windows-x86_64.tar.gz
           do
-            cosign sign-blob --yes --bundle "${asset}.sigstore.json" "${asset}"
+            cosign sign-blob --yes --new-bundle-format=true --use-signing-config=false --bundle "${asset}.sigstore.json" "${asset}"
+            jq -e '(.messageSignature.signature | type == "string" and length > 0) and (.verificationMaterial.tlogEntries[0].inclusionPromise.signedEntryTimestamp | type == "string" and length > 0)' "${asset}.sigstore.json" >/dev/null
           done
 
-      - name: Upload unified release bundle artifact
+      - name: Upload release bundle artifact (excluding huge engine binaries from duplicate dry-run upload)
         uses: actions/upload-artifact@v4
         with:
           name: botseat-release-bundle
-          path: release-bundle/*
+          path: |
+            release-bundle/compose.yaml
+            release-bundle/install.sh
+            release-bundle/install.ps1
+            release-bundle/THIRD-PARTY-NOTICES
+            release-bundle/SHA256SUMS
+            release-bundle/botseat-linux-*
+            release-bundle/botseat-darwin-*
+            release-bundle/botseat-windows-*
+            release-bundle/*.sigstore.json
+            release-bundle/engine-components*.json
+          if-no-files-found: error
 
       - name: Publish GitHub Release assets on version tags
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: needs.meta.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: |
             release-bundle/compose.yaml
+            release-bundle/install.sh
+            release-bundle/install.ps1
+            release-bundle/THIRD-PARTY-NOTICES
             release-bundle/SHA256SUMS
             release-bundle/botseat-*
             release-bundle/*.sigstore.json
+            release-bundle/engine-components*.json

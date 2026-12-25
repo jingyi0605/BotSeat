@@ -51,7 +51,7 @@ pub async fn run_start(ctx: &CommandContext) -> CliResult<String> {
     let file_env = read_env_file(&ctx.paths.env_file())?;
     let resolved = SpaceEnvResolver::resolve(&ctx.env, &file_env)?;
 
-    let provider = provider_for_kind(manifest.engine.kind);
+    let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     provider.ensure_ready(ctx.runner.as_ref())?;
 
     let project = ComposeProject::from_installation(&ctx.paths, &manifest);
@@ -158,7 +158,7 @@ pub async fn run_stop(ctx: &CommandContext) -> CliResult<String> {
     let _lock = OperationLockGuard::acquire(&ctx.paths, "stop")?;
 
     let manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
-    let provider = provider_for_kind(manifest.engine.kind);
+    let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     let project = ComposeProject::from_installation(&ctx.paths, &manifest);
 
     // Synchronize stop timeout with Compose stop_grace_period (`worker`: 60s, `computer`: 30s).
@@ -197,7 +197,7 @@ pub async fn run_restart(ctx: &CommandContext, args: &RestartArgs) -> CliResult<
         )));
     }
 
-    let provider = provider_for_kind(manifest.engine.kind);
+    let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     provider.ensure_ready(ctx.runner.as_ref())?;
     let project = ComposeProject::from_installation(&ctx.paths, &manifest);
 
@@ -281,7 +281,7 @@ pub async fn run_logs(ctx: &CommandContext, args: &LogsArgs) -> CliResult<String
         }
     }
 
-    let provider = provider_for_kind(manifest.engine.kind);
+    let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     let project = ComposeProject::from_installation(&ctx.paths, &manifest);
 
     let mut cmd_args = vec![
@@ -355,7 +355,7 @@ pub async fn run_logs(ctx: &CommandContext, args: &LogsArgs) -> CliResult<String
 
 pub async fn run_containers(ctx: &CommandContext, args: &ContainersArgs) -> CliResult<String> {
     let manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
-    let provider = provider_for_kind(manifest.engine.kind);
+    let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     let det = provider.detect(ctx.runner.as_ref())?;
     let engine_running = det.state == EngineState::Ready;
 
@@ -599,7 +599,7 @@ pub async fn run_uninstall(ctx: &CommandContext, args: &UninstallArgs) -> CliRes
     let _lock = OperationLockGuard::acquire(&ctx.paths, "uninstall")?;
 
     let mut manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
-    let provider = provider_for_kind(manifest.engine.kind);
+    let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     let project = ComposeProject::from_installation(&ctx.paths, &manifest);
 
     let _ = project.down(provider.as_ref(), ctx.runner.as_ref(), args.purge);

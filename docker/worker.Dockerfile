@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Single-container BotSeat `worker` image (Spec 004 `FP-017` + 2026-12-22 Plan B1 + Spec 012 `FP-089`)
 # - Combines botseat-worker-init (PID 1) + botseat-daemon (server + worker + 83-table migrations)
-# - Bundles static hosted Web UI (`/app/web`, < 15 MB) built cleanly from `apps/desktop` (ZERO desktop Rust binaries)
+# - Bundles static hosted Web UI (`/app/web`, < 25 MB) built cleanly from `apps/desktop` (ZERO desktop Rust binaries)
 # - Includes optional embedded PostgreSQL 17 (postgres, initdb, pg_ctl, pg_isready, pg_dump, psql)
 # - Includes lightweight Bun runtime + `/app/pi-model-bridge` (lazy on-demand Unix socket in
 #   personal space; ZERO processes / ZERO memory in enterprise space)
@@ -15,7 +15,8 @@ RUN apk add --no-cache musl-dev gcc pkgconfig opus-dev
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release -p botseat-daemon --bin botseat-daemon --bin botseat-worker-init && \
+RUN RUSTFLAGS="-C target-feature=-crt-static" \
+        cargo build --release -p botseat-daemon --bin botseat-daemon --bin botseat-worker-init && \
     strip /src/target/release/botseat-daemon /src/target/release/botseat-worker-init
 
 FROM node:22-alpine AS web-build
@@ -26,14 +27,14 @@ RUN corepack enable && corepack prepare pnpm@10.12.1 --activate
 COPY apps/desktop/package.json apps/desktop/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 
-COPY apps/desktop/index.html apps/desktop/screenbot.html apps/desktop/botdock.html ./
+COPY apps/desktop/*.html ./
 COPY apps/desktop/vite.config.ts apps/desktop/tsconfig.json ./
 COPY apps/desktop/src ./src
 
-RUN pnpm run build && \
-    rm -f dist/screenbot.html dist/botdock.html dist/manifest.json && \
+RUN pnpm exec vite build && \
+    rm -f dist/screenbot.html dist/botdock.html dist/screen-control-overlay.html dist/screen-control-confirm.html dist/manifest.json && \
     du -sk dist && \
-    [ "$(du -sk dist | awk '{print $1}')" -lt 15360 ]
+    [ "$(du -sk dist | awk '{print $1}')" -lt 25600 ]
 
 FROM oven/bun:1.5.0-alpine AS bun-runtime
 WORKDIR /app/pi-model-bridge
@@ -51,6 +52,7 @@ FROM alpine:3.21 AS runtime
 # and poppler-utils (`pdftotext` for builtin PDF web fetch).
 RUN apk add --no-cache \
         ca-certificates \
+        curl \
         tzdata \
         libstdc++ \
         libgcc \

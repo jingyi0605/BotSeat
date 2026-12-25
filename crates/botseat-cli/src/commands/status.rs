@@ -73,8 +73,12 @@ pub async fn run(ctx: &CommandContext, args: &StatusArgs) -> CliResult<String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8787);
 
-    let provider =
-        resolve_engine_provider(EngineSelector::Auto, manifest.as_ref(), ctx.runner.as_ref())?;
+    let provider = resolve_engine_provider(
+        EngineSelector::Auto,
+        manifest.as_ref(),
+        &ctx.paths,
+        ctx.runner.as_ref(),
+    )?;
     let engine = provider.detect(ctx.runner.as_ref())?;
 
     // Check active update state strictly read-only.

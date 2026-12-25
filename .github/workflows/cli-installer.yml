@@ -1,0 +1,70 @@
+name: CLI Installer & Release Scripts
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "crates/botseat-cli/**"
+      - "deploy/compose.yaml"
+      - "engine-assets/**"
+      - "scripts/release/**"
+      - "THIRD-PARTY-NOTICES"
+      - ".github/workflows/cli-installer.yml"
+  pull_request:
+    paths:
+      - "crates/botseat-cli/**"
+      - "deploy/compose.yaml"
+      - "engine-assets/**"
+      - "scripts/release/**"
+      - "THIRD-PARTY-NOTICES"
+      - ".github/workflows/cli-installer.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer-regression:
+    name: CLI & Installer Regression (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run botseat-cli tests
+        run: cargo test -p botseat-cli --all-targets
+
+      - name: Run release scripts and installer tests
+        run: |
+          node scripts/release/build-windows-engine.mjs --verify-notices
+          node --test scripts/release/test-release-scripts.mjs
+
+      - name: Verify install.ps1 syntax on Windows PowerShell
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "scripts/release/install.ps1"),
+            [ref]$null,
+            [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          Write-Host "install.ps1 PowerShell parser check passed."

@@ -1,11 +1,26 @@
 # Exclude heavy local build artifacts, Git metadata, worktrees, and docs from Docker build context
 target/
+target-*/
+**/target/
+**/target-*/
+**/node_modules/
+**/dist/
+apps/desktop/src-tauri/gen/
+.vite/
+*.tsbuildinfo
 .git/
 .wt/
+.codingns/
+.idea/
+.vscode/
+.DS_Store
 docs/
 specs/
 tests/
 scripts/
+engine-assets/
+data/
+output/
 *.log
 .env
 .env.*

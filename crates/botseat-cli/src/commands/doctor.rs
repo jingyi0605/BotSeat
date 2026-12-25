@@ -344,8 +344,12 @@ pub async fn run(ctx: &CommandContext, args: &DoctorArgs) -> CliResult<String> {
     }
 
     // 6. Engine & Compose version (>= v2.20).
-    let provider =
-        resolve_engine_provider(EngineSelector::Auto, manifest.as_ref(), ctx.runner.as_ref())?;
+    let provider = resolve_engine_provider(
+        EngineSelector::Auto,
+        manifest.as_ref(),
+        &ctx.paths,
+        ctx.runner.as_ref(),
+    )?;
     let eng = provider.detect(ctx.runner.as_ref())?;
     let compose_ver_ok = eng
         .compose_version

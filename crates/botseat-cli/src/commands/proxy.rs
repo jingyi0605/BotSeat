@@ -188,7 +188,7 @@ pub async fn run(ctx: &CommandContext, cmd: &ProxyCommand) -> CliResult<String> 
             }
 
             let manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
-            let provider = provider_for_kind(manifest.engine.kind);
+            let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
             let old_proxy_bytes = std::fs::read(ctx.paths.proxy_file()).ok();
             let old_env_bytes = std::fs::read(ctx.paths.env_file()).ok();
             let mut file_env = read_env_file(&ctx.paths.env_file())?;

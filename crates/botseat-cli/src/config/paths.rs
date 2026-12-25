@@ -149,6 +149,42 @@ impl InstallationPaths {
         self.root.join("logs")
     }
 
+    pub fn engine_dir(&self) -> PathBuf {
+        self.root.join("engine")
+    }
+
+    pub fn engine_assets_dir(&self) -> PathBuf {
+        self.engine_dir().join("assets")
+    }
+
+    pub fn lima_runtime_dir(&self) -> PathBuf {
+        self.engine_dir().join("lima-runtime")
+    }
+
+    pub fn lima_executable(&self) -> PathBuf {
+        self.lima_runtime_dir().join("bin").join("limactl")
+    }
+
+    pub fn lima_home_dir(&self) -> PathBuf {
+        self.engine_dir().join("lima")
+    }
+
+    pub fn lima_instance_dir(&self, instance_name: &str) -> PathBuf {
+        self.lima_home_dir().join(instance_name)
+    }
+
+    pub fn lima_owner_file(&self) -> PathBuf {
+        self.lima_home_dir().join("botseat-instance.json")
+    }
+
+    pub fn lima_config_file(&self) -> PathBuf {
+        self.engine_dir().join("lima-config.yaml")
+    }
+
+    pub fn wsl_data_dir(&self) -> PathBuf {
+        self.engine_dir().join("wsl")
+    }
+
     pub fn is_installed(&self) -> bool {
         self.manifest_file().is_file() && self.env_file().is_file()
     }
