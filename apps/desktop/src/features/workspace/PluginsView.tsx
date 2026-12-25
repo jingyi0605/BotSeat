@@ -18,6 +18,8 @@ import {
   HelpCircle,
   LayoutGrid,
   Lock,
+  Hammer,
+  Library,
   PackageCheck,
   Pencil,
   Plus,
@@ -72,6 +74,7 @@ import {
   setCachedDingTalkStatus,
 } from "../plugins/DingTalkWorkspacePanel";
 import { PluginToastContext, usePluginToast } from "../plugins/PluginToast";
+import { PluginDevPage } from "../plugins/PluginDevPage";
 import {
   formatOnlineCount,
   isOnlineStatsCapped,
@@ -91,6 +94,8 @@ export type PluginCenterView =
   | "explore"
   | "installed"
   | "skills"
+  | "develop"
+  | "sources"
   | `category:${PluginCategoryId}`;
 
 export interface PluginsViewProps {
@@ -145,6 +150,7 @@ export function PluginsView({
   }, [initialView]);
   const [query, setQuery] = useState("");
   const [plugins, setPlugins] = useState<PluginItem[] | null>(null);
+  const [allowCustomSources, setAllowCustomSources] = useState<boolean | undefined>(undefined);
   const [skills, setSkills] = useState<PluginSkillSummary[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -258,6 +264,7 @@ export function PluginsView({
       const cachedDt = getCachedDingTalkStatus(api);
       const nextPlugins = applyDingTalkStatus(center.plugins, cachedDt);
       setPlugins(nextPlugins);
+      setAllowCustomSources(center.allowCustomPluginSources);
       setSkills(skillList);
       setLoadError(null);
 
@@ -412,6 +419,8 @@ export function PluginsView({
     }
     if (view === "installed") return { title: t("pcNavInstalled"), desc: t("pcInstalledDesc") };
     if (view === "skills") return { title: t("pcNavSkills"), desc: t("pcSkillsDesc") };
+    if (view === "develop") return { title: t("pcNavDevelop"), desc: t("pcDevelopDesc") };
+    if (view === "sources") return { title: t("pcNavSources"), desc: t("pcSourcesDesc") };
     const meta = categoryMeta(view.slice("category:".length) as PluginCategoryId);
     return { title: t(meta.label), desc: t(meta.description) };
   })();
@@ -582,6 +591,18 @@ export function PluginsView({
     if (view === "explore") return renderExplore();
     if (view === "installed") return renderInstalled();
     if (view === "skills") return renderSkills();
+    if (view === "develop" || view === "sources") {
+      return (
+        <PluginDevPage
+          kind={view}
+          api={api}
+          bridge={bridge}
+          locale={locale}
+          disabled={enterprisePaused}
+          onCatalogChanged={reload}
+        />
+      );
+    }
 
     const category = view.slice("category:".length) as PluginCategoryId;
     return renderGrid(
@@ -1057,6 +1078,12 @@ export function PluginsView({
           installedList.length,
         )}
         {navItem("skills", <Wand2 strokeWidth={1.75} />, t("pcNavSkills"), skills.length)}
+        {(allowCustomSources ?? !isEnterprise) && api?.importPluginFiles ? (
+          <>
+            {navItem("develop", <Hammer strokeWidth={1.75} />, t("pcNavDevelop"))}
+            {navItem("sources", <Library strokeWidth={1.75} />, t("pcNavSources"))}
+          </>
+        ) : null}
         <div className="mt-auto pt-3">
           <button
             type="button"

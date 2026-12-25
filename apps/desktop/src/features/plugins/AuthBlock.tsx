@@ -24,8 +24,25 @@ export interface AuthBlockProps {
 
 const WEB_OAUTH_CALLBACK_MSG_TYPE = "botseat:plugin-oauth-callback";
 
+const GOOGLE_AUTHORIZATION_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
+
+/** Default OAuth scopes for built-in Google plugins. */
+export function defaultOAuthScope(pluginKey: string): string {
+  if (pluginKey === "google-calendar") {
+    return "https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.events.readonly";
+  }
+  if (pluginKey === "google-drive") return "https://www.googleapis.com/auth/drive";
+  return "";
+}
+
+function isGooglePlugin(pluginKey: string): boolean {
+  return pluginKey === "google-calendar" || pluginKey === "google-drive";
+}
+
 function defaultOAuthEndpoint(pluginKey: string, connector: PluginConnectorSummary | null): string {
   if (pluginKey === "notion") return "https://api.notion.com/v1/oauth/authorize";
+  if (isGooglePlugin(pluginKey)) return GOOGLE_AUTHORIZATION_ENDPOINT;
   if (connector?.endpoint) {
     return `${connector.endpoint.replace(/\/+$/, "")}/authorize`;
   }
@@ -34,6 +51,7 @@ function defaultOAuthEndpoint(pluginKey: string, connector: PluginConnectorSumma
 
 function defaultTokenEndpoint(pluginKey: string): string {
   if (pluginKey === "notion") return "https://api.notion.com/v1/oauth/token";
+  if (isGooglePlugin(pluginKey)) return GOOGLE_TOKEN_ENDPOINT;
   return "";
 }
 
@@ -86,10 +104,14 @@ export function AuthBlock({
   const [clientId, setClientId] = useState(() =>
     typeof connection.values.OAUTH_CLIENT_ID === "string" && connection.values.OAUTH_CLIENT_ID
       ? connection.values.OAUTH_CLIENT_ID
-      : "",
+      : typeof connection.values.GOOGLE_CLIENT_ID === "string"
+        ? connection.values.GOOGLE_CLIENT_ID
+        : "",
   );
   const [scope, setScope] = useState(() =>
-    typeof connection.values.OAUTH_SCOPE === "string" ? connection.values.OAUTH_SCOPE : "",
+    typeof connection.values.OAUTH_SCOPE === "string" && connection.values.OAUTH_SCOPE
+      ? connection.values.OAUTH_SCOPE
+      : defaultOAuthScope(connection.pluginKey),
   );
 
   const mountedRef = useRef(true);
