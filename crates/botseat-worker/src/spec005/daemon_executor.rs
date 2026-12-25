@@ -895,6 +895,115 @@ impl CustomToolHandler for ChannelSendToUserHandler {
         sandbox: &dyn SandboxExecutionDriver,
         sandbox_handle: Option<&SandboxInstanceHandle>,
     ) -> Result<Option<ToolExecutionOutput>, CoreError> {
+        // Spec 010.4: Route all `bitwarden:*` and `1password:*` credential plugin tools through
+        // the authoritative server-side internal credential tools (per-read approval gate +
+        // real decryption + SecureFillLease), preventing dead-ends or wrong generic approvals.
+        let bare_tool_name = tool_name
+            .rsplit_once(':')
+            .map(|(_, bare)| bare)
+            .unwrap_or(tool_name);
+        if matches!(
+            bare_tool_name,
+            "search_bitwarden_items"
+                | "request_bitwarden_read_approval"
+                | "read_bitwarden_credential"
+                | "search_1password_items"
+                | "request_1password_read_approval"
+                | "read_1password_credential"
+        ) {
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    format!("Internal server URL is not configured to invoke {tool_name}"),
+                ));
+            };
+            let (mapped_tool, mapped_args) = match bare_tool_name {
+                "search_bitwarden_items" | "search_1password_items" => {
+                    let provider = if bare_tool_name == "search_1password_items" {
+                        "1password"
+                    } else {
+                        "bitwarden"
+                    };
+                    let mut m = args.as_object().cloned().unwrap_or_default();
+                    if !m.contains_key("site")
+                        && let Some(h) = m.get("hostname").cloned()
+                    {
+                        m.insert("site".to_owned(), h);
+                    }
+                    m.insert("provider".to_owned(), Value::String(provider.to_owned()));
+                    ("ListCredentials", Value::Object(m))
+                }
+                "request_bitwarden_read_approval" | "request_1password_read_approval" => {
+                    ("RequestCredentialReadApproval", args.clone())
+                }
+                "read_bitwarden_credential" | "read_1password_credential" => {
+                    ("ReadCredential", args.clone())
+                }
+                _ => unreachable!(),
+            };
+            let out = client
+                .call_tool(&self.internal_ctx, mapped_tool, &mapped_args)
+                .await?;
+            return Ok(Some(ToolExecutionOutput::text(out)));
+        }
+
+        // Spec 010.4: Block credential references from ever entering Shell or browser_run_code.
+        if matches!(tool_name, "Shell" | "browser_run_code")
+            && contains_credential_reference_value(args)
+        {
+            return Err(CoreError::forbidden(
+                "credential_reference_forbidden",
+                format!(
+                    "Credential references ($BOTSEAT_CREDENTIAL_*) are forbidden in {tool_name}; pass them verbatim only to browser_type, browser_fill_form, or Computer type."
+                ),
+            ));
+        }
+
+        // Spec 010.4: Secure browser-fill resolution for `browser_type` & `browser_fill_form`.
+        // Plaintext exists ONLY in memory between `botseat-server` -> `botseat-computer` CDP
+        // and is redacted from all outputs/errors; the original opaque reference stays in
+        // `messages`, `run_items`, `event_log`, and `modelReplayLog`.
+        if matches!(tool_name, "browser_type" | "browser_fill_form")
+            && contains_credential_reference_value(args)
+        {
+            let Some(handle) = sandbox_handle else {
+                return Err(CoreError::unavailable(
+                    "sandbox_unavailable",
+                    format!("{tool_name} requires an active cloud computer sandbox"),
+                ));
+            };
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to resolve secure-fill credential references",
+                ));
+            };
+            return self
+                .handle_secure_browser_fill(tool_name, args, cfg, sandbox, handle, client)
+                .await
+                .map(Some);
+        }
+
+        // Spec 010.4: Secure desktop `Computer` type action resolution.
+        if tool_name == "Computer" && contains_credential_reference_value(args) {
+            let Some(handle) = sandbox_handle else {
+                return Err(CoreError::unavailable(
+                    "sandbox_unavailable",
+                    "Computer requires an active cloud computer sandbox",
+                ));
+            };
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to resolve secure-fill credential references",
+                ));
+            };
+            return self
+                .handle_secure_computer_type(args, cfg, sandbox, handle, client)
+                .await
+                .map(Some);
+        }
+
         if tool_name == "UpdateAvatar"
             && self
                 .internal_descriptors
@@ -1108,7 +1217,330 @@ impl CustomToolHandler for ChannelSendToUserHandler {
     }
 }
 
+fn normalize_credential_reference(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = if let Some(s) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        s
+    } else if let Some(s) = trimmed.strip_prefix('$') {
+        s
+    } else {
+        return None;
+    };
+    if (inner.starts_with("BOTSEAT_CREDENTIAL_") || inner.starts_with("BOTSEAT_BITWARDEN_"))
+        && inner.len() > "BOTSEAT_CREDENTIAL_".len()
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        Some(format!("${inner}"))
+    } else {
+        None
+    }
+}
+
+fn contains_credential_reference_value(value: &Value) -> bool {
+    match value {
+        Value::String(s) => {
+            s.contains("$BOTSEAT_CREDENTIAL_")
+                || s.contains("${BOTSEAT_CREDENTIAL_")
+                || s.contains("$BOTSEAT_BITWARDEN_")
+                || s.contains("${BOTSEAT_BITWARDEN_")
+        }
+        Value::Array(arr) => arr.iter().any(contains_credential_reference_value),
+        Value::Object(map) => map.values().any(contains_credential_reference_value),
+        _ => false,
+    }
+}
+
+fn redact_credential_strings(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_owned();
+    for s in secrets {
+        if !s.is_empty() {
+            out = out.replace(s, "[REDACTED]");
+        }
+    }
+    out
+}
+
 impl ChannelSendToUserHandler {
+    async fn handle_secure_browser_fill(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        cfg: &AgentTurnConfig,
+        sandbox: &dyn SandboxExecutionDriver,
+        handle: &SandboxInstanceHandle,
+        client: &InternalToolsHttpClient,
+    ) -> Result<ToolExecutionOutput, CoreError> {
+        let mut refs: Vec<String> = Vec::new();
+        if tool_name == "browser_type"
+            && let Some(text) = args.get("text").and_then(Value::as_str)
+        {
+            if let Some(norm) = normalize_credential_reference(text) {
+                refs.push(norm);
+            } else if contains_credential_reference_value(&Value::String(text.to_owned())) {
+                return Err(CoreError::forbidden(
+                    "credential_reference_invalid",
+                    "Pass the exact $BOTSEAT_CREDENTIAL_* browserReference verbatim as browser_type.text without embedding or modifying it",
+                ));
+            }
+        } else if tool_name == "browser_fill_form"
+            && let Some(fields) = args.get("fields").and_then(Value::as_array)
+        {
+            for field in fields {
+                if let Some(val) = field.get("value").and_then(Value::as_str) {
+                    if let Some(norm) = normalize_credential_reference(val) {
+                        if !refs.contains(&norm) {
+                            refs.push(norm);
+                        }
+                    } else if contains_credential_reference_value(&Value::String(val.to_owned())) {
+                        return Err(CoreError::forbidden(
+                            "credential_reference_invalid",
+                            "Pass each $BOTSEAT_CREDENTIAL_* browserReference verbatim as browser_fill_form.fields[].value without embedding or modifying it",
+                        ));
+                    }
+                }
+            }
+        }
+
+        if refs.is_empty() {
+            return Err(CoreError::forbidden(
+                "credential_reference_invalid",
+                "Credential references are only supported in browser_type.text and browser_fill_form.fields[].value",
+            ));
+        }
+
+        let resolved_map = client
+            .resolve_secure_fill(self.internal_ctx.bot_id, &refs, false)
+            .await?;
+        for r in &refs {
+            if !resolved_map.contains_key(r) {
+                return Err(CoreError::forbidden(
+                    "credential_reference_expired",
+                    "Credential reference is unavailable, expired, or does not belong to this bot",
+                ));
+            }
+        }
+
+        // Verify all references agree on target hostname when specified
+        let mut expected_hostname: Option<String> = None;
+        let mut secret_values: Vec<String> = Vec::new();
+        for entry in resolved_map.values() {
+            if !entry.value.is_empty() && !secret_values.contains(&entry.value) {
+                secret_values.push(entry.value.clone());
+            }
+            let h = entry.target_hostname.trim().to_ascii_lowercase();
+            if !h.is_empty() {
+                if let Some(ref prev) = expected_hostname {
+                    if prev != &h {
+                        return Err(CoreError::forbidden(
+                            "credential_hostname_mismatch",
+                            "Cannot combine credential references approved for different target hostnames in one browser call",
+                        ));
+                    }
+                } else {
+                    expected_hostname = Some(h);
+                }
+            }
+        }
+
+        let _ = cfg;
+        let mut resolved_args = args.clone();
+        if let Some(obj) = resolved_args.as_object_mut() {
+            if tool_name == "browser_type"
+                && let Some(text) = obj.get("text").and_then(Value::as_str).map(str::to_owned)
+                && let Some(norm) = normalize_credential_reference(&text)
+                && let Some(entry) = resolved_map.get(&norm)
+            {
+                obj.insert("text".to_owned(), Value::String(entry.value.clone()));
+            } else if tool_name == "browser_fill_form"
+                && let Some(fields) = obj.get_mut("fields").and_then(Value::as_array_mut)
+            {
+                for field in fields.iter_mut() {
+                    if let Some(fobj) = field.as_object_mut()
+                        && let Some(val) =
+                            fobj.get("value").and_then(Value::as_str).map(str::to_owned)
+                        && let Some(norm) = normalize_credential_reference(&val)
+                        && let Some(entry) = resolved_map.get(&norm)
+                    {
+                        fobj.insert("value".to_owned(), Value::String(entry.value.clone()));
+                    }
+                }
+            }
+            obj.insert("__secretFill".to_owned(), Value::Bool(true));
+            obj.insert(
+                "__secretValues".to_owned(),
+                Value::Array(secret_values.iter().cloned().map(Value::String).collect()),
+            );
+            if let Some(host) = expected_hostname {
+                obj.insert("__expectedHostname".to_owned(), Value::String(host));
+            }
+        }
+
+        match sandbox
+            .browser_call(handle, tool_name, &resolved_args)
+            .await
+        {
+            Ok(out) => {
+                let safe = redact_credential_strings(&out.to_string(), &secret_values);
+                Ok(ToolExecutionOutput::text(safe))
+            }
+            Err(err) => {
+                let safe_msg = redact_credential_strings(err.message(), &secret_values);
+                Err(CoreError::unavailable(err.code(), safe_msg))
+            }
+        }
+    }
+
+    async fn handle_secure_computer_type(
+        &self,
+        args: &Value,
+        cfg: &AgentTurnConfig,
+        sandbox: &dyn SandboxExecutionDriver,
+        handle: &SandboxInstanceHandle,
+        client: &InternalToolsHttpClient,
+    ) -> Result<ToolExecutionOutput, CoreError> {
+        let mut refs: Vec<String> = Vec::new();
+        let mut collect_from_action = |act: &Value| -> Result<(), CoreError> {
+            if act.get("action").and_then(Value::as_str) == Some("type")
+                && let Some(text) = act.get("text").and_then(Value::as_str)
+            {
+                if let Some(norm) = normalize_credential_reference(text) {
+                    if !refs.contains(&norm) {
+                        refs.push(norm);
+                    }
+                } else if contains_credential_reference_value(&Value::String(text.to_owned())) {
+                    return Err(CoreError::forbidden(
+                        "credential_reference_invalid",
+                        "Pass the exact $BOTSEAT_CREDENTIAL_* reference verbatim as Computer type text",
+                    ));
+                }
+            }
+            Ok(())
+        };
+        if let Some(actions) = args.get("actions").and_then(Value::as_array) {
+            for act in actions {
+                collect_from_action(act)?;
+            }
+        } else {
+            collect_from_action(args)?;
+        }
+        if refs.is_empty() {
+            return Err(CoreError::forbidden(
+                "credential_reference_invalid",
+                "Credential references in Computer are permitted only in 'type' action text",
+            ));
+        }
+
+        let resolved_map = client
+            .resolve_secure_fill(self.internal_ctx.bot_id, &refs, false)
+            .await?;
+        for r in &refs {
+            if !resolved_map.contains_key(r) {
+                return Err(CoreError::forbidden(
+                    "credential_reference_expired",
+                    "Credential reference is unavailable, expired, or does not belong to this bot",
+                ));
+            }
+        }
+        let mut expected_hostname: Option<String> = None;
+        let mut secret_values: Vec<String> = Vec::new();
+        for entry in resolved_map.values() {
+            if !entry.value.is_empty() && !secret_values.contains(&entry.value) {
+                secret_values.push(entry.value.clone());
+            }
+            let h = entry.target_hostname.trim().to_ascii_lowercase();
+            if !h.is_empty() {
+                if let Some(ref prev) = expected_hostname {
+                    if prev != &h {
+                        return Err(CoreError::forbidden(
+                            "credential_hostname_mismatch",
+                            "Cannot combine credential references approved for different target hostnames in one Computer action",
+                        ));
+                    }
+                } else {
+                    expected_hostname = Some(h);
+                }
+            }
+        }
+        // Fail-closed hostname verification: prevent bypassing browser_fill_form's hostname gate
+        // by passing the same credential reference to desktop `Computer(action="type")`.
+        if let Some(ref expected) = expected_hostname {
+            let probe = sandbox
+                .browser_call(
+                    handle,
+                    "browser_run_code",
+                    &serde_json::json!({
+                        "code": "(location && location.hostname) ? String(location.hostname) : ''"
+                    }),
+                )
+                .await
+                .map_err(|_| {
+                    CoreError::forbidden(
+                        "credential_hostname_mismatch",
+                        format!(
+                            "Cannot verify active browser hostname matches approved target '{expected}' before typing credential via Computer"
+                        ),
+                    )
+                })?;
+            let actual = probe
+                .get("data")
+                .and_then(|d| d.get("result"))
+                .and_then(|r| r.get("value"))
+                .or_else(|| probe.get("result").and_then(|r| r.get("value")))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let expected_norm = expected.trim_end_matches('.');
+            if actual.is_empty() || actual != expected_norm {
+                return Err(CoreError::forbidden(
+                    "credential_hostname_mismatch",
+                    format!(
+                        "Active browser hostname '{actual}' does not match approved target '{expected_norm}'"
+                    ),
+                ));
+            }
+        }
+
+        let _ = cfg;
+        let mut resolved_args = args.clone();
+        let replace_in_action = |act: &mut Value| {
+            if let Some(obj) = act.as_object_mut()
+                && obj.get("action").and_then(Value::as_str) == Some("type")
+                && let Some(text) = obj.get("text").and_then(Value::as_str).map(str::to_owned)
+                && let Some(norm) = normalize_credential_reference(&text)
+                && let Some(entry) = resolved_map.get(&norm)
+            {
+                obj.insert("text".to_owned(), Value::String(entry.value.clone()));
+            }
+        };
+        if let Some(actions) = resolved_args
+            .get_mut("actions")
+            .and_then(Value::as_array_mut)
+        {
+            for act in actions.iter_mut() {
+                replace_in_action(act);
+            }
+        } else {
+            replace_in_action(&mut resolved_args);
+        }
+
+        if let Err(err) = sandbox.screen_actions(handle, &resolved_args).await {
+            let safe_msg = redact_credential_strings(err.message(), &secret_values);
+            return Err(CoreError::unavailable(err.code(), safe_msg));
+        }
+        Ok(ToolExecutionOutput::text(
+            serde_json::json!({
+                "ok": true,
+                "secretFill": true,
+                "message": "Typed approved credential reference into focused desktop input"
+            })
+            .to_string(),
+        ))
+    }
+
     async fn fetch_avatar_url_bytes(&self, raw_url: &str) -> Result<Vec<u8>, CoreError> {
         let parsed = reqwest::Url::parse(raw_url).map_err(|e| {
             CoreError::validation(

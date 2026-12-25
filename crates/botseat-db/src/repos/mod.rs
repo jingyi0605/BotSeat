@@ -70,7 +70,9 @@ pub use spec005_routines::{
     CreateRoutineInput, RoutineTimezoneRecalcUpdate, Spec005RoutineRepo, UpdateRoutineInput,
 };
 pub use spec005_skills::{Spec005SkillRepo, normalize_skill_slug};
-pub use spec010_plugins::{InboundReceiptOutcome, Spec010PluginRepo};
+pub use spec010_plugins::{
+    ConsumeCredentialApprovalOutcome, InboundReceiptOutcome, Spec010PluginRepo,
+};
 pub use spec011_assets::Spec011AssetsRepo;
 pub use spec011_collab::Spec011CollabRepo;
 pub use spec011_handover::{

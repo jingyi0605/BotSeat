@@ -11,11 +11,17 @@ pub mod home_assistant;
 mod locales;
 pub mod maps;
 pub mod notify_shared;
+pub mod onepassword;
 pub mod productivity;
 pub mod siyuan;
 pub mod whatsapp;
 
-pub use bitwarden::{BitwardenFetchedCredential, BitwardenVaultClient, BitwardenVaultConfig};
+pub use bitwarden::{
+    BitwardenFetchedCredential, BitwardenKdfParams, BitwardenLoginItemMeta, BitwardenVaultClient,
+    BitwardenVaultConfig, BitwardenVerifyResult, SymmetricKey, decrypt_enc_string_bytes,
+    decrypt_enc_string_utf8, decrypt_symmetric_key, derive_master_key, encrypt_enc_string_type2,
+    extract_normalized_hostname, generate_totp_code, generate_totp_code_at, stretch_master_key,
+};
 pub use catalog::{
     ALL_BUILTIN_PLUGIN_KEYS, ALL_NOTIFICATION_PLUGIN_KEYS, FEATURED_PLUGIN_KEYS, PLUGIN_CATEGORIES,
     PluginUsageTip, builtin_plugin_catalog, builtin_plugin_package_files,
@@ -44,6 +50,10 @@ pub use maps::{
 pub use notify_shared::{
     NotificationChannelKind, NotificationChannelRequest, build_notification_channel_request,
     deliver_outbound_notification,
+};
+pub use onepassword::{
+    OnePasswordClient, OnePasswordConfig, OnePasswordFetchedCredential, OnePasswordLoginItemMeta,
+    OnePasswordVerifyResult,
 };
 pub use productivity::{T3CodeClient, WebDavClient};
 pub use siyuan::{

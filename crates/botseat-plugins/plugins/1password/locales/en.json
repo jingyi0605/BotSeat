@@ -1,0 +1,19 @@
+{
+  "setup": {
+    "instructions": "Configure either OP_SERVICE_ACCOUNT_TOKEN (from 1Password.com Developer -> Service Accounts, read-only vault access) or self-hosted OP_CONNECT_HOST + OP_CONNECT_TOKEN.",
+    "fields": {
+      "OP_SERVICE_ACCOUNT_TOKEN": {
+        "label": "Service account token",
+        "description": "Shown once when you create a 1Password Service Account (ops_...) with read-only access to dedicated bot vaults."
+      },
+      "OP_CONNECT_HOST": {
+        "label": "Connect Server URL (optional)",
+        "description": "Optional self-hosted 1Password Connect Server origin (e.g. https://connect.example.com) when not using a Service Account token."
+      },
+      "OP_CONNECT_TOKEN": {
+        "label": "Connect Server Token (optional)",
+        "description": "Access token for your self-hosted 1Password Connect Server."
+      }
+    }
+  }
+}

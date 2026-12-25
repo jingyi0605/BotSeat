@@ -968,6 +968,145 @@ function buildToolContracts(upstreamRev) {
     },
   };
 
+  // Saved credential providers (Bitwarden / Vaultwarden & 1Password — Tier 3 builtin, zero-plaintext)
+  tools.GetCredentialProviderStatus = {
+    name: "GetCredentialProviderStatus",
+    description:
+      "Read the user's current saved-credential provider status across connected Bitwarden/Vaultwarden and 1Password vaults. Call this when the user asks whether their password manager, vault, Bitwarden, or 1Password connection is connected, how many saved logins exist, or whether renewal needs attention. Returns only provider-neutral counts and health metadata, never secret values, item titles, sites, item IDs, vault IDs, tokens, or fill authority.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  };
+
+  tools.ListCredentials = {
+    name: "ListCredentials",
+    description:
+      "Search connected Bitwarden/Vaultwarden and 1Password Login items by website URL/domain (`site`) or service/title (`query`). Returns only non-secret metadata (provider, connectionId, accountLabel, vaultId, itemId, title, uris), never usernames, passwords, TOTP codes, or tokens. If several items match, let the owner choose before requesting read approval.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        site: {
+          type: "string",
+          description:
+            "Current website URL or exact hostname. Always pass this when signing into a live website.",
+        },
+        query: {
+          type: "string",
+          description: "Optional service or title search keyword when no website URL is available.",
+        },
+        provider: {
+          type: "string",
+          enum: ["bitwarden", "1password"],
+          description: "Optional provider filter ('bitwarden' or '1password').",
+        },
+      },
+      additionalProperties: false,
+    },
+  };
+
+  tools.RequestCredentialReadApproval = {
+    name: "RequestCredentialReadApproval",
+    description:
+      "Request per-read owner approval before reading Login fields (`username`, `password`, or `totp`) from a connected Bitwarden/Vaultwarden or 1Password item. Sends an approval card to the owner showing the source instance, item title, target hostname, and requested fields. Never invent or guess credentials if denied.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        connectionId: {
+          type: "string",
+          description: "Connected Bitwarden or 1Password instance UUID returned by ListCredentials.",
+        },
+        itemId: {
+          type: "string",
+          description: "Target Login item ID returned by ListCredentials.",
+        },
+        vaultId: {
+          type: "string",
+          description: "1Password vault ID returned by ListCredentials (required for 1Password Connect items).",
+        },
+        itemTitle: {
+          type: "string",
+          description: "Human-readable Login item title shown to the owner on the approval card.",
+        },
+        targetHostname: {
+          type: "string",
+          description: "Exact target website hostname where the credential will be filled.",
+        },
+        fields: {
+          type: "array",
+          minItems: 1,
+          maxItems: 3,
+          items: {
+            type: "string",
+            enum: ["username", "password", "totp"],
+          },
+          description: "Login fields to request approval for (subset of username, password, totp).",
+        },
+        taskScopeId: {
+          type: "string",
+          description: "Optional task scope identifier binding the approval to this login attempt.",
+        },
+        ttlSeconds: {
+          type: "integer",
+          minimum: 30,
+          maximum: 1800,
+          description: "Optional approval expiration window in seconds (default 300).",
+        },
+      },
+      required: ["connectionId", "itemId", "itemTitle", "targetHostname", "fields"],
+      additionalProperties: false,
+    },
+  };
+
+  tools.ReadCredential = {
+    name: "ReadCredential",
+    description:
+      "Read owner-approved Login field(s) (`username`, `password`, or `totp`) from Bitwarden/Vaultwarden or 1Password with real decryption into an ephemeral server-side secure-fill lease. Never returns plaintext; returns ONLY opaque `browserReference` token(s) (`$BOTSEAT_CREDENTIAL_...`). Pass each `browserReference` verbatim as `browser_type.text` or `browser_fill_form.fields[].value`. Never pass references to `browser_run_code` or `Shell`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        connectionId: {
+          type: "string",
+          description: "Approved Bitwarden or 1Password instance UUID.",
+        },
+        itemId: {
+          type: "string",
+          description: "Approved Login item ID.",
+        },
+        vaultId: {
+          type: "string",
+          description: "1Password vault ID (for 1Password items).",
+        },
+        field: {
+          type: "string",
+          enum: ["username", "password", "totp"],
+          description: "Single Login field to read.",
+        },
+        fields: {
+          type: "array",
+          minItems: 1,
+          maxItems: 3,
+          items: {
+            type: "string",
+            enum: ["username", "password", "totp"],
+          },
+          description: "Multiple approved Login fields to read in one atomic step.",
+        },
+        approvalId: {
+          type: "string",
+          description: "Optional approvalId returned by RequestCredentialReadApproval.",
+        },
+        taskScopeId: {
+          type: "string",
+          description: "Optional taskScopeId matching RequestCredentialReadApproval.",
+        },
+      },
+      required: ["connectionId", "itemId"],
+      additionalProperties: false,
+    },
+  };
+
   // Group task board & coordination tools
   tools.ListGroupTasks = {
     name: "ListGroupTasks",

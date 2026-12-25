@@ -302,6 +302,12 @@ pub fn build_internal_tool_plan_with_frozen(
         push_builtin("UpdateComputerNetworkPolicy");
     }
 
+    // Saved credential providers (`Spec 010.4` — Tier 3 builtin, zero-plaintext)
+    push_builtin("GetCredentialProviderStatus");
+    push_builtin("ListCredentials");
+    push_builtin("RequestCredentialReadApproval");
+    push_builtin("ReadCredential");
+
     // Plugin & MCP management (unified under `builtin` namespace)
     push_builtin("DraftExternalMessage");
     push_builtin("SearchPlugins");
@@ -667,6 +673,16 @@ pub(crate) fn rich_markdown_guidance(include_html_preview: bool) -> String {
     sections.join("\n")
 }
 
+/// Ephemeral resolved credential entry returned from `POST /api/internal/secure-fill/resolve`.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedSecureFillEntry {
+    pub value: String,
+    pub field: String,
+    pub target_hostname: String,
+    pub provider: String,
+}
+
 /// HTTP client invoking `botseat-server`'s unified `POST /api/internal/tools/call` endpoint.
 #[derive(Clone)]
 pub struct InternalToolsHttpClient {
@@ -836,6 +852,62 @@ impl InternalToolsHttpClient {
             out.extend_from_slice(&bytes);
         }
         Ok((out, sha_header))
+    }
+
+    /// Resolve opaque `$BOTSEAT_CREDENTIAL_*` secure-fill references strictly in memory from
+    /// `botseat-server` (`POST /api/internal/secure-fill/resolve`). Never logs or persists values.
+    pub async fn resolve_secure_fill(
+        &self,
+        bot_id: Uuid,
+        references: &[String],
+        consume: bool,
+    ) -> Result<std::collections::HashMap<String, ResolvedSecureFillEntry>, CoreError> {
+        let url = format!("{}/api/internal/secure-fill/resolve", self.base_url);
+        let mut req = self.http.post(&url).json(&json!({
+            "botId": bot_id,
+            "references": references,
+            "consume": consume,
+        }));
+        if let Some(tok) = self
+            .control_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.map_err(|e| {
+            CoreError::unavailable(
+                "secure_fill_transport_error",
+                format!("Failed resolving secure-fill reference: {e}"),
+            )
+        })?;
+        let status = resp.status();
+        let body_text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(CoreError::forbidden(
+                "credential_reference_expired",
+                format!(
+                    "Secure-fill reference resolution failed (HTTP {})",
+                    status.as_u16()
+                ),
+            ));
+        }
+        let parsed: Value = serde_json::from_str(&body_text).map_err(|_| {
+            CoreError::unavailable(
+                "secure_fill_invalid_response",
+                "Invalid JSON from secure-fill resolver",
+            )
+        })?;
+        let mut out = std::collections::HashMap::new();
+        if let Some(obj) = parsed.get("resolved").and_then(Value::as_object) {
+            for (k, v) in obj {
+                if let Ok(entry) = serde_json::from_value::<ResolvedSecureFillEntry>(v.clone()) {
+                    out.insert(k.clone(), entry);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Stage and dispatch a `CopyFromBox` transfer directly over the server's 256 MiB binary

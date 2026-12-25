@@ -48,12 +48,131 @@ pub struct BrowserToolExecutor<'a> {
     cdp: &'a NativeCdpClient,
 }
 
+fn redact_secrets_in_str(input: &str, secrets: &[String]) -> String {
+    let mut out = input.to_owned();
+    for s in secrets {
+        if !s.is_empty() {
+            out = out.replace(s, "[REDACTED]");
+        }
+    }
+    out
+}
+
+fn redact_secrets_in_value(val: &mut Value, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            *s = redact_secrets_in_str(s, secrets);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                redact_secrets_in_value(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_secrets_in_value(v, secrets);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_secret_values(args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = args.get("__secretValues").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str()
+                && !s.is_empty()
+            {
+                out.push(s.to_owned());
+            }
+        }
+    }
+    if args
+        .get("__secretFill")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && let Some(t) = args.get("text").and_then(Value::as_str)
+        && !t.is_empty()
+        && !out.iter().any(|x| x == t)
+    {
+        out.push(t.to_owned());
+    }
+    out
+}
+
+fn contains_credential_ref_marker(text: &str) -> bool {
+    text.contains("$BOTSEAT_CREDENTIAL_")
+        || text.contains("${BOTSEAT_CREDENTIAL_")
+        || text.contains("$BOTSEAT_BITWARDEN_")
+        || text.contains("${BOTSEAT_BITWARDEN_")
+}
+
 impl<'a> BrowserToolExecutor<'a> {
     pub fn new(cdp: &'a NativeCdpClient) -> Self {
         Self { cdp }
     }
 
+    async fn verify_expected_hostname(&self, args: &Value) -> Result<(), String> {
+        let Some(expected) = args
+            .get("__expectedHostname")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        let eval = self
+            .cdp
+            .send_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "(location && location.hostname) ? String(location.hostname) : ''",
+                    "returnByValue": true
+                }),
+            )
+            .await?;
+        let actual = eval
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let expected_norm = expected.trim_end_matches('.').to_ascii_lowercase();
+        if actual.is_empty() || actual != expected_norm {
+            return Err(format!(
+                "credential_hostname_mismatch: active page hostname '{actual}' does not match approved target '{expected_norm}'"
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn execute(&self, req: &BrowserToolRequest) -> Result<BrowserToolResult, String> {
+        let secrets = collect_secret_values(&req.args);
+        let res = self.execute_inner(req, &secrets).await;
+        match res {
+            Ok(mut data) => {
+                redact_secrets_in_value(&mut data, &secrets);
+                Ok(BrowserToolResult {
+                    tool: req.tool.clone(),
+                    ok: true,
+                    data,
+                })
+            }
+            Err(err) => Err(redact_secrets_in_str(&err, &secrets)),
+        }
+    }
+
+    async fn execute_inner(
+        &self,
+        req: &BrowserToolRequest,
+        _secrets: &[String],
+    ) -> Result<Value, String> {
         let data = match req.tool.as_str() {
             "browser_navigate" => {
                 let url = req
@@ -189,14 +308,81 @@ impl<'a> BrowserToolExecutor<'a> {
                     .await?
             }
             "browser_type" => {
+                self.verify_expected_hostname(&req.args).await?;
                 let text = req
                     .args
                     .get("text")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "browser_type requires 'text'".to_owned())?;
-                self.cdp
+                if contains_credential_ref_marker(text) {
+                    return Err(
+                        "credential_reference_expired: unresolved credential reference cannot be typed literally"
+                            .to_owned(),
+                    );
+                }
+                let secret_fill = req
+                    .args
+                    .get("__secretFill")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(target_sel) = req
+                    .args
+                    .get("selector")
+                    .or_else(|| req.args.get("ref"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let focus_expr = format!(
+                        r#"(() => {{
+                            const q = {sel};
+                            let el = null;
+                            try {{ el = document.querySelector(q); }} catch (_) {{}}
+                            if (!el) el = document.getElementById(q) || document.querySelector('[name=' + JSON.stringify(q) + ']');
+                            if (el) {{ el.focus(); return true; }}
+                            return false;
+                        }})()"#,
+                        sel =
+                            serde_json::to_string(target_sel).unwrap_or_else(|_| "\"\"".to_owned())
+                    );
+                    let _ = self
+                        .cdp
+                        .send_command(
+                            "Runtime.evaluate",
+                            json!({ "expression": focus_expr, "returnByValue": true }),
+                        )
+                        .await;
+                }
+                let raw = self
+                    .cdp
                     .send_command("Input.insertText", json!({ "text": text }))
-                    .await?
+                    .await?;
+                if req
+                    .args
+                    .get("submit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    let _ = self
+                        .cdp
+                        .send_command(
+                            "Input.dispatchKeyEvent",
+                            json!({ "type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
+                        )
+                        .await;
+                    let _ = self
+                        .cdp
+                        .send_command(
+                            "Input.dispatchKeyEvent",
+                            json!({ "type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
+                        )
+                        .await;
+                }
+                if secret_fill {
+                    json!({ "typed": true, "secretFill": true })
+                } else {
+                    raw
+                }
             }
             "browser_press_key" => {
                 let key = req
@@ -218,20 +404,113 @@ impl<'a> BrowserToolExecutor<'a> {
                     .await?
             }
             "browser_fill_form" => {
+                self.verify_expected_hostname(&req.args).await?;
                 let fields = req
                     .args
                     .get("fields")
                     .cloned()
                     .unwrap_or_else(|| Value::Array(Vec::new()));
+                if let Some(arr) = fields.as_array() {
+                    for f in arr {
+                        if let Some(v) = f.get("value").and_then(Value::as_str)
+                            && contains_credential_ref_marker(v)
+                        {
+                            return Err(
+                                "credential_reference_expired: unresolved credential reference cannot be filled literally"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+                let submit_form = req
+                    .args
+                    .get("submit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let fields_json =
+                    serde_json::to_string(&fields).unwrap_or_else(|_| "[]".to_owned());
                 let expr = format!(
-                    "(() => {{ const fields = {fields}; return {{ filled: fields.length }}; }})()"
+                    r#"(() => {{
+                        const fields = {fields_json};
+                        const findEl = (f) => {{
+                            if (f.selector) {{
+                                try {{ const e = document.querySelector(f.selector); if (e) return e; }} catch (_) {{}}
+                            }}
+                            if (f.id) {{
+                                const e = document.getElementById(f.id); if (e) return e;
+                            }}
+                            if (f.name) {{
+                                const e = document.querySelector('[name=' + JSON.stringify(f.name) + ']'); if (e) return e;
+                            }}
+                            if (f.ref) {{
+                                try {{ const e = document.querySelector(f.ref); if (e) return e; }} catch (_) {{}}
+                                const byId = document.getElementById(f.ref); if (byId) return byId;
+                                const byName = document.querySelector('[name=' + JSON.stringify(f.ref) + ']'); if (byName) return byName;
+                                const byAria = document.querySelector('[aria-label=' + JSON.stringify(f.ref) + ']'); if (byAria) return byAria;
+                            }}
+                            if (f.label) {{
+                                const lbl = Array.from(document.querySelectorAll('label')).find(
+                                    (l) => (l.textContent || '').trim().toLowerCase().includes(String(f.label).toLowerCase())
+                                );
+                                if (lbl) {{
+                                    if (lbl.htmlFor) {{ const e = document.getElementById(lbl.htmlFor); if (e) return e; }}
+                                    const nested = lbl.querySelector('input,textarea,select');
+                                    if (nested) return nested;
+                                }}
+                            }}
+                            if (f.type) {{
+                                const e = document.querySelector('input[type=' + JSON.stringify(f.type) + ']'); if (e) return e;
+                            }}
+                            return null;
+                        }};
+                        const setNativeValue = (el, val) => {{
+                            const proto = el.tagName === 'TEXTAREA'
+                                ? window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype
+                                : el.tagName === 'SELECT'
+                                    ? window.HTMLSelectElement && window.HTMLSelectElement.prototype
+                                    : window.HTMLInputElement && window.HTMLInputElement.prototype;
+                            const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+                            if (desc && desc.set) desc.set.call(el, val);
+                            else el.value = val;
+                        }};
+                        let filled = 0;
+                        let lastEl = null;
+                        const results = [];
+                        for (let i = 0; i < fields.length; i++) {{
+                            const f = fields[i] || {{}};
+                            const el = findEl(f);
+                            if (!el) {{
+                                results.push({{ index: i, matched: false }});
+                                continue;
+                            }}
+                            el.focus();
+                            setNativeValue(el, f.value == null ? '' : String(f.value));
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            filled += 1;
+                            lastEl = el;
+                            results.push({{ index: i, matched: true, tagName: el.tagName, inputType: el.type || null }});
+                        }}
+                        let submitted = false;
+                        if ({submit_form} && lastEl && lastEl.form) {{
+                            if (typeof lastEl.form.requestSubmit === 'function') lastEl.form.requestSubmit();
+                            else lastEl.form.submit();
+                            submitted = true;
+                        }}
+                        return {{ filled, total: fields.length, results, submitted }};
+                    }})()"#
                 );
-                self.cdp
+                let eval = self
+                    .cdp
                     .send_command(
                         "Runtime.evaluate",
                         json!({ "expression": expr, "returnByValue": true }),
                     )
-                    .await?
+                    .await?;
+                eval.get("result")
+                    .and_then(|r| r.get("value"))
+                    .cloned()
+                    .unwrap_or(eval)
             }
             "browser_select_option" => {
                 let selector = req
@@ -353,6 +632,12 @@ impl<'a> BrowserToolExecutor<'a> {
                     .get("code")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "browser_run_code requires 'code'".to_owned())?;
+                if contains_credential_ref_marker(code) {
+                    return Err(
+                        "credential_reference_forbidden: credential references cannot be passed to browser_run_code"
+                            .to_owned(),
+                    );
+                }
                 self.cdp
                     .send_command(
                         "Runtime.evaluate",
@@ -365,10 +650,6 @@ impl<'a> BrowserToolExecutor<'a> {
             }
         };
 
-        Ok(BrowserToolResult {
-            tool: req.tool.clone(),
-            ok: true,
-            data,
-        })
+        Ok(data)
     }
 }

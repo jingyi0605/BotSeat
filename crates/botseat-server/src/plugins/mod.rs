@@ -76,16 +76,32 @@ pub struct PreparedFileTransfer {
     pub created_at: DateTime<Utc>,
 }
 
-/// Ephemeral server-side secure-fill lease holding a real Bitwarden credential
-/// fetched after owner approval so plaintext NEVER leaves the server boundary.
+/// Ephemeral server-side secure-fill lease holding a real decrypted Bitwarden or 1Password
+/// credential fetched after owner approval so plaintext NEVER leaves the server-to-computer
+/// secure-fill boundary.
 #[derive(Debug, Clone)]
 pub struct SecureFillLease {
+    pub reference: String,
+    pub handle: String,
     pub owner_user_id: String,
+    pub bot_id: Option<Uuid>,
+    pub provider: String,
     pub connection_id: Uuid,
     pub item_id: String,
+    pub target_hostname: String,
     pub field: String,
     pub value: String,
     pub expires_at: DateTime<Utc>,
+}
+
+/// Ephemeral resolved secret returned strictly over `/api/internal/secure-fill/resolve`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedSecureFill {
+    pub value: String,
+    pub field: String,
+    pub target_hostname: String,
+    pub provider: String,
 }
 
 /// Shared in-process state for Spec 010 plugin routes & runtime gates.
@@ -114,6 +130,49 @@ impl PluginServerState {
             file_transfers: Mutex::new(HashMap::new()),
             secure_fill_leases: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn insert_secure_fill_lease(&self, lease: SecureFillLease) {
+        let now = Utc::now();
+        let mut leases = self.secure_fill_leases.lock().expect("secure_fill_leases");
+        leases.retain(|_, l| l.expires_at > now);
+        leases.insert(lease.reference.clone(), lease.clone());
+        leases.insert(lease.handle.clone(), lease);
+    }
+
+    pub fn resolve_secure_fill_references(
+        &self,
+        bot_id: Uuid,
+        references: &[String],
+        consume: bool,
+    ) -> HashMap<String, ResolvedSecureFill> {
+        let now = Utc::now();
+        let mut leases = self.secure_fill_leases.lock().expect("secure_fill_leases");
+        leases.retain(|_, l| l.expires_at > now);
+
+        let mut resolved = HashMap::new();
+        for raw_ref in references {
+            let trimmed = raw_ref.trim();
+            if let Some(lease) = leases.get(trimmed).cloned() {
+                if lease.bot_id.is_some_and(|bound| bound != bot_id) {
+                    continue;
+                }
+                resolved.insert(
+                    trimmed.to_owned(),
+                    ResolvedSecureFill {
+                        value: lease.value.clone(),
+                        field: lease.field.clone(),
+                        target_hostname: lease.target_hostname.clone(),
+                        provider: lease.provider.clone(),
+                    },
+                );
+                if consume {
+                    leases.remove(&lease.reference);
+                    leases.remove(&lease.handle);
+                }
+            }
+        }
+        resolved
     }
 
     pub fn with_policy_hook(policy_hook: Arc<dyn EnterprisePluginPolicyHook>) -> Self {
@@ -986,6 +1045,22 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
             post(drafts_and_bitwarden::read_bitwarden_credential),
         )
         .route(
+            "/api/credentials/status",
+            get(drafts_and_bitwarden::get_credential_provider_status),
+        )
+        .route(
+            "/api/credentials/search",
+            post(drafts_and_bitwarden::search_credentials),
+        )
+        .route(
+            "/api/credentials/request-approval",
+            post(drafts_and_bitwarden::request_credential_approval),
+        )
+        .route(
+            "/api/credentials/read",
+            post(drafts_and_bitwarden::read_credential),
+        )
+        .route(
             "/api/approvals/{id}/approve",
             post(drafts_and_bitwarden::approve_approval_request),
         )
@@ -1080,5 +1155,9 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/internal/dingtalk/exec",
             post(dingtalk::post_internal_dingtalk_exec),
+        )
+        .route(
+            "/api/internal/secure-fill/resolve",
+            post(drafts_and_bitwarden::post_internal_secure_fill_resolve),
         )
 }

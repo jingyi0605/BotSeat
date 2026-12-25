@@ -81,7 +81,7 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
         // 1. Check `approval_requests`
         if let Some(row) = sqlx::query(
             r#"
-            SELECT id, kind, status, request_payload, expires_at
+            SELECT id, kind, status, request_payload, expires_at, message_id
             FROM approval_requests
             WHERE id = $1
             FOR UPDATE
@@ -95,6 +95,7 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
             let status: String = row.try_get("status")?;
             let request_payload: Value = row.try_get("request_payload")?;
             let expires_at: Option<chrono::DateTime<Utc>> = row.try_get("expires_at")?;
+            let message_id: Option<Uuid> = row.try_get("message_id")?;
 
             let target_status = match action {
                 PanelApprovalAction::Approve => "approved",
@@ -159,11 +160,21 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
                 ));
             }
 
+            let read_lease_digest =
+                if kind == "bitwarden_read" && action == PanelApprovalAction::Approve {
+                    Some(botseat_plugins::manifest::sha256_hex_bytes(
+                        format!("{approval_id}:{actor_user_id}:{}", Uuid::new_v4()).as_bytes(),
+                    ))
+                } else {
+                    None
+                };
+
             sqlx::query(
                 r#"
                 UPDATE approval_requests
                 SET status = $2,
-                    decision_payload = $3,
+                    read_lease_digest = COALESCE($3, read_lease_digest),
+                    decision_payload = $4,
                     decided_at = now(),
                     updated_at = now()
                 WHERE id = $1
@@ -171,6 +182,7 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
             )
             .bind(approval_id)
             .bind(target_status)
+            .bind(&read_lease_digest)
             .bind(json!({
                 "action": action.as_str(),
                 "decidedBy": actor_user_id,
@@ -178,6 +190,26 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
             }))
             .execute(&mut *tx)
             .await?;
+
+            if let Some(msg_id) = message_id {
+                let card_state = if action == PanelApprovalAction::Approve {
+                    "\"approved\""
+                } else {
+                    "\"rejected\""
+                };
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE channel_messages
+                    SET metadata = jsonb_set(metadata, '{cardState}', $2::jsonb, true),
+                        updated_at = now()
+                    WHERE id = $1
+                    "#,
+                )
+                .bind(msg_id)
+                .bind(card_state)
+                .execute(&mut *tx)
+                .await;
+            }
 
             tx.commit().await?;
 

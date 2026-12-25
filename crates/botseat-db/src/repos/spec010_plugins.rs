@@ -47,6 +47,15 @@ pub enum InboundReceiptOutcome {
     Conflict { existing_hash: String },
 }
 
+/// Outcome of atomically consuming one or more approved Login fields on a credential read approval.
+#[derive(Debug, Clone)]
+pub enum ConsumeCredentialApprovalOutcome {
+    Consumed(Box<ApprovalRequest>),
+    NotFound,
+    FieldNotApproved(String),
+    FieldAlreadyConsumed(String),
+}
+
 /// Complete Spec 010 repository facade over Domain 7 tables `59..71`.
 #[derive(Debug, Clone)]
 pub struct Spec010PluginRepo {
@@ -2332,6 +2341,165 @@ impl Spec010PluginRepo {
         .fetch_optional(&self.pool)
         .await?;
         row.as_ref().map(row_to_approval).transpose()
+    }
+
+    /// Atomically verify and consume one or more approved Login fields on a `bitwarden_read`
+    /// approval (shared by Bitwarden and 1Password). Marks `status = 'consumed'` once all
+    /// approved fields have been consumed or when `consume_entire_approval` is true.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn consume_credential_approval_fields(
+        &self,
+        owner_user_id: &str,
+        connection_id: Uuid,
+        item_id: &str,
+        requested_fields: &[String],
+        approval_id: Option<Uuid>,
+        task_scope_id: Option<&str>,
+        expected_digest: Option<&str>,
+        bot_id: Option<Uuid>,
+        run_id: Option<Uuid>,
+        consume_entire_approval: bool,
+    ) -> Result<ConsumeCredentialApprovalOutcome, DbError> {
+        if requested_fields.is_empty() {
+            return Ok(ConsumeCredentialApprovalOutcome::NotFound);
+        }
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                   status, policy_version, read_lease_digest, request_payload, decision_payload,
+                   expires_at, decided_at, consumed_at, created_at, updated_at
+            FROM approval_requests
+            WHERE kind = $1
+              AND owner_user_id = $2
+              AND status = 'approved'
+              AND (expires_at IS NULL OR expires_at > now())
+              AND request_payload->>'connectionId' = $3
+              AND request_payload->>'itemId' = $4
+              AND ($5::uuid IS NULL OR id = $5)
+              AND ($6::text IS NULL OR request_payload->>'taskScopeId' = $6)
+              AND ($7::text IS NULL OR read_lease_digest = $7)
+              AND (bot_id IS NULL OR bot_id = $8)
+              AND ($9::uuid IS NULL OR run_id IS NULL OR run_id = $9)
+              AND read_lease_digest IS NOT NULL
+              AND read_lease_digest <> ''
+            ORDER BY decided_at DESC NULLS LAST
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+            "#,
+        )
+        .bind(ApprovalKind::BitwardenRead.as_str())
+        .bind(owner_user_id)
+        .bind(connection_id.to_string())
+        .bind(item_id)
+        .bind(approval_id)
+        .bind(task_scope_id)
+        .bind(expected_digest)
+        .bind(bot_id)
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(ConsumeCredentialApprovalOutcome::NotFound);
+        };
+        let approval = row_to_approval(&row)?;
+
+        let allowed_fields: Vec<String> = approval
+            .request_payload
+            .get("fields")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for f in requested_fields {
+            if !allowed_fields.contains(f) {
+                tx.rollback().await?;
+                return Ok(ConsumeCredentialApprovalOutcome::FieldNotApproved(
+                    f.clone(),
+                ));
+            }
+        }
+
+        let mut decision_obj = approval
+            .decision_payload
+            .clone()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let mut consumed_fields: Vec<String> = decision_obj
+            .get("consumedFields")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for f in requested_fields {
+            if consumed_fields.contains(f) {
+                tx.rollback().await?;
+                return Ok(ConsumeCredentialApprovalOutcome::FieldAlreadyConsumed(
+                    f.clone(),
+                ));
+            }
+        }
+        for f in requested_fields {
+            if !consumed_fields.contains(f) {
+                consumed_fields.push(f.clone());
+            }
+        }
+        decision_obj.insert(
+            "consumedFields".to_owned(),
+            serde_json::json!(consumed_fields),
+        );
+        let new_decision = Value::Object(decision_obj);
+        let all_consumed =
+            consume_entire_approval || allowed_fields.iter().all(|af| consumed_fields.contains(af));
+
+        let updated_row = if all_consumed {
+            sqlx::query(
+                r#"
+                UPDATE approval_requests
+                SET status = 'consumed',
+                    consumed_at = now(),
+                    decision_payload = $2,
+                    updated_at = now()
+                WHERE id = $1
+                RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                          status, policy_version, read_lease_digest, request_payload, decision_payload,
+                          expires_at, decided_at, consumed_at, created_at, updated_at
+                "#,
+            )
+            .bind(approval.id)
+            .bind(&new_decision)
+            .fetch_one(&mut *tx)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE approval_requests
+                SET decision_payload = $2,
+                    updated_at = now()
+                WHERE id = $1
+                RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                          status, policy_version, read_lease_digest, request_payload, decision_payload,
+                          expires_at, decided_at, consumed_at, created_at, updated_at
+                "#,
+            )
+            .bind(approval.id)
+            .bind(&new_decision)
+            .fetch_one(&mut *tx)
+            .await?
+        };
+        let updated = row_to_approval(&updated_row)?;
+        tx.commit().await?;
+        Ok(ConsumeCredentialApprovalOutcome::Consumed(Box::new(
+            updated,
+        )))
     }
 
     /// Expire overdue pending/approved approval requests using DB clock.

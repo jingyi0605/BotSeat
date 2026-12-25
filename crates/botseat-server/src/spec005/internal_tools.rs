@@ -6640,6 +6640,310 @@ pub async fn post_internal_tool_call(
         }
 
         // --------------------------------------------------------------------
+        // Saved Credential Providers (Bitwarden / Vaultwarden & 1Password, `Spec 010.4`)
+        // (`GetCredentialProviderStatus`, `ListCredentials`,
+        //  `RequestCredentialReadApproval`, `ReadCredential`)
+        // --------------------------------------------------------------------
+        "GetCredentialProviderStatus" => {
+            let cred_auth = crate::auth::AuthContext {
+                user_id: bot.owner_user_id.clone(),
+                username: None,
+                session_id: None,
+                source: botseat_core::enums::SessionSource::Local,
+                is_owner: true,
+                explicit_bearer: false,
+                enterprise_id: state.config.space_env.enterprise_id.clone(),
+                space_type: bot.space_type,
+                policy_state: botseat_core::enums::SpacePolicyState::Active,
+                actor_ownership_epoch: Some(bot.ownership_epoch),
+            };
+            let out = crate::plugins::drafts_and_bitwarden::credential_provider_status_core(
+                &state, &cred_auth,
+            )
+            .await?;
+            Ok(Json(out))
+        }
+
+        "ListCredentials" => {
+            let cred_auth = crate::auth::AuthContext {
+                user_id: bot.owner_user_id.clone(),
+                username: None,
+                session_id: None,
+                source: botseat_core::enums::SessionSource::Local,
+                is_owner: true,
+                explicit_bearer: false,
+                enterprise_id: state.config.space_env.enterprise_id.clone(),
+                space_type: bot.space_type,
+                policy_state: botseat_core::enums::SpacePolicyState::Active,
+                actor_ownership_epoch: Some(bot.ownership_epoch),
+            };
+            let site = req
+                .arguments
+                .get("site")
+                .or_else(|| req.arguments.get("hostname"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let query = req
+                .arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let provider = req
+                .arguments
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let out = crate::plugins::drafts_and_bitwarden::list_credentials_core(
+                &state, &cred_auth, site, query, provider,
+            )
+            .await?;
+            Ok(Json(out))
+        }
+
+        "RequestCredentialReadApproval" => {
+            if effective_is_subagent && effective_subagent_type.as_deref() != Some("computerUse") {
+                return Err(ApiError::forbidden(
+                    "credential_tool_forbidden",
+                    "Credential approval requests are available only to the user-facing agent or computerUse subagent",
+                ));
+            }
+            if matches!(effective_origin.as_deref(), Some("routine" | "automation")) {
+                return Err(ApiError::forbidden(
+                    "credential_tool_forbidden",
+                    "Background routine runs cannot request interactive credential approvals",
+                ));
+            }
+            let conn_id_str = req
+                .arguments
+                .get("connectionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_connection_id",
+                        "RequestCredentialReadApproval requires 'connectionId'",
+                    )
+                })?;
+            let connection_id = Uuid::parse_str(conn_id_str).map_err(|_| {
+                ApiError::bad_request("invalid_connection_id", "Invalid connectionId UUID")
+            })?;
+            let item_id = req
+                .arguments
+                .get("itemId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_item_id",
+                        "RequestCredentialReadApproval requires 'itemId'",
+                    )
+                })?
+                .to_owned();
+            let item_title = req
+                .arguments
+                .get("itemTitle")
+                .or_else(|| req.arguments.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_item_title",
+                        "RequestCredentialReadApproval requires 'itemTitle'",
+                    )
+                })?
+                .to_owned();
+            let target_hostname = req
+                .arguments
+                .get("targetHostname")
+                .or_else(|| req.arguments.get("hostname"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_target_hostname",
+                        "RequestCredentialReadApproval requires 'targetHostname'",
+                    )
+                })?
+                .to_owned();
+            let fields: Vec<String> = req
+                .arguments
+                .get("fields")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_owned()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cred_auth = crate::auth::AuthContext {
+                user_id: bot.owner_user_id.clone(),
+                username: None,
+                session_id: None,
+                source: botseat_core::enums::SessionSource::Local,
+                is_owner: true,
+                explicit_bearer: false,
+                enterprise_id: state.config.space_env.enterprise_id.clone(),
+                space_type: bot.space_type,
+                policy_state: botseat_core::enums::SpacePolicyState::Active,
+                actor_ownership_epoch: Some(bot.ownership_epoch),
+            };
+            let body = crate::plugins::drafts_and_bitwarden::BitwardenApprovalRequestBody {
+                connection_id,
+                item_id,
+                vault_id: req
+                    .arguments
+                    .get("vaultId")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+                item_title,
+                target_hostname,
+                fields,
+                task_scope_id: req
+                    .arguments
+                    .get("taskScopeId")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_default(),
+                bot_id: Some(bot.id),
+                run_id: req.run_id,
+                channel_id: effective_channel_id,
+                source_call_id: req
+                    .arguments
+                    .get("sourceCallId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                ttl_seconds: req.arguments.get("ttlSeconds").and_then(Value::as_i64),
+            };
+            let out = crate::plugins::drafts_and_bitwarden::request_credential_approval_core(
+                &state, &cred_auth, body,
+            )
+            .await?;
+            Ok(Json(out))
+        }
+
+        "ReadCredential" => {
+            if effective_is_subagent && effective_subagent_type.as_deref() != Some("computerUse") {
+                return Err(ApiError::forbidden(
+                    "credential_tool_forbidden",
+                    "Credential reads are available only to the user-facing agent or computerUse subagent",
+                ));
+            }
+            if matches!(effective_origin.as_deref(), Some("routine" | "automation")) {
+                return Err(ApiError::forbidden(
+                    "credential_tool_forbidden",
+                    "Background routine runs cannot read credentials",
+                ));
+            }
+            let conn_id_str = req
+                .arguments
+                .get("connectionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_connection_id",
+                        "ReadCredential requires 'connectionId'",
+                    )
+                })?;
+            let connection_id = Uuid::parse_str(conn_id_str).map_err(|_| {
+                ApiError::bad_request("invalid_connection_id", "Invalid connectionId UUID")
+            })?;
+            let item_id = req
+                .arguments
+                .get("itemId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("missing_item_id", "ReadCredential requires 'itemId'")
+                })?
+                .to_owned();
+            let approval_id = req
+                .arguments
+                .get("approvalId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Uuid::parse_str)
+                .transpose()
+                .map_err(|_| {
+                    ApiError::bad_request("invalid_approval_id", "Invalid approvalId UUID")
+                })?;
+            let field = req
+                .arguments
+                .get("field")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let fields: Vec<String> = req
+                .arguments
+                .get("fields")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_owned()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cred_auth = crate::auth::AuthContext {
+                user_id: bot.owner_user_id.clone(),
+                username: None,
+                session_id: None,
+                source: botseat_core::enums::SessionSource::Local,
+                is_owner: true,
+                explicit_bearer: false,
+                enterprise_id: state.config.space_env.enterprise_id.clone(),
+                space_type: bot.space_type,
+                policy_state: botseat_core::enums::SpacePolicyState::Active,
+                actor_ownership_epoch: Some(bot.ownership_epoch),
+            };
+            let body = crate::plugins::drafts_and_bitwarden::BitwardenReadRequest {
+                connection_id,
+                item_id,
+                vault_id: req
+                    .arguments
+                    .get("vaultId")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+                field,
+                fields,
+                approval_id,
+                task_scope_id: req
+                    .arguments
+                    .get("taskScopeId")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_default(),
+                read_lease_digest: String::new(),
+                bot_id: Some(bot.id),
+                // Interactive approvals are typically requested in Turn 1 (run_1) and consumed
+                // after owner approval in Turn 2 (run_2); scope is enforced by owner_user_id,
+                // bot_id, connection_id, item_id, approval_id/task_scope_id, TTL, and single-use.
+                run_id: None,
+            };
+            // Internal authenticated worker calls verify PG17 approval (which already requires non-empty
+            // owner-stamped read_lease_digest) and consume only the requested field(s) so multi-field
+            // approvals (e.g. ["username", "password"]) can be read cleanly across calls or in one batch.
+            let out = crate::plugins::drafts_and_bitwarden::read_credential_core(
+                &state, &cred_auth, body, false, false,
+            )
+            .await?;
+            Ok(Json(out))
+        }
+
+        // --------------------------------------------------------------------
         // Enterprise Hub-Governed Templates & Skills (`Spec 011` / `Spec 004.2`)
         // (`SearchEnterpriseTemplates`, `GetEnterpriseTemplate`,
         //  `InstallEnterpriseTemplate`, `InstallEnterpriseSkill`, `InvokeEnterpriseTemplate`)

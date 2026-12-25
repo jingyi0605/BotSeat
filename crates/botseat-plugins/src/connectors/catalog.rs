@@ -46,6 +46,7 @@ pub const ALL_BUILTIN_PLUGIN_KEYS: &[&str] = &[
     "dingtalk-workspace",
     "email",
     "bitwarden",
+    "1password",
     "notion",
     "github",
     "webdav-nas",
@@ -1024,14 +1025,14 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
     list.push(PluginManifest {
         schema_version: 1,
         key: "bitwarden".to_owned(),
-        version: "1.0.0".to_owned(),
+        version: "1.1.0".to_owned(),
         name: PluginLocalizedText {
             en: "Bitwarden / Vaultwarden".to_owned(),
             zh_cn: Some("Bitwarden / Vaultwarden 密码库".to_owned()),
         },
         description: PluginLocalizedText {
-            en: "Multi-instance read-only vault search with per-read owner approval gate".to_owned(),
-            zh_cn: Some("多实例只读登录项检索，每次读取均强制经过主人审批门禁".to_owned()),
+            en: "Multi-instance read-only vault search with pure-Rust EncString decryption, per-read owner approval gate, and zero-plaintext browser fill".to_owned(),
+            zh_cn: Some("多实例只读登录项检索与纯 Rust EncString 真解密，每次读取均经主人审批并通过安全填充写入浏览器".to_owned()),
         },
         components: vec![ComponentKind::Mcp, ComponentKind::Skills],
         icon_data_url: None,
@@ -1048,18 +1049,66 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             env: std::collections::BTreeMap::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
- instructions_i18n: Default::default(),
+                instructions_i18n: Default::default(),
                 fields: vec![
                     field("BW_SERVER_URL", "Server Origin (HTTPS)", true, false),
                     field("BW_EMAIL", "Account Email", true, false),
-                    field("BW_CLIENT_ID", "API Client ID", true, false),
+                    field("BW_CLIENT_ID", "API Client ID", true, true),
                     field("BW_CLIENT_SECRET", "API Client Secret", true, true),
                     field("BW_MASTER_PASSWORD", "Master Password", true, true),
                 ],
-                instructions: Some("BW_SERVER_URL must be a pure https:// origin.".to_owned()),
+                instructions: Some("BW_SERVER_URL must be a pure https:// origin. BotSeat verifies API key login, master password unlock, and vault sync before marking Ready.".to_owned()),
             }),
             tools: vec![
-                tool("search_bitwarden_items", "Search login items without secrets", ToolRisk::Read, false),
+                tool_with_schema(
+                    "search_bitwarden_items",
+                    "Search Bitwarden/Vaultwarden login item metadata (title and URIs) across connected instances without returning secrets",
+                    ToolRisk::Read,
+                    false,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "hostname": { "type": "string", "description": "Target website URL or exact hostname" },
+                            "query": { "type": "string", "description": "Optional title or service keyword" }
+                        }
+                    }),
+                ),
+                tool_with_schema(
+                    "request_bitwarden_read_approval",
+                    "Request owner approval to read specific Login fields (username, password, totp) for one Bitwarden item and target hostname",
+                    ToolRisk::Write,
+                    false,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "connectionId": { "type": "string", "description": "Connected Bitwarden instance UUID" },
+                            "itemId": { "type": "string", "description": "Bitwarden Login item UUID" },
+                            "itemTitle": { "type": "string", "description": "Human-readable item title" },
+                            "targetHostname": { "type": "string", "description": "Target website hostname where credential will be filled" },
+                            "fields": {
+                                "type": "array",
+                                "items": { "type": "string", "enum": ["username", "password", "totp"] }
+                            }
+                        },
+                        "required": ["connectionId", "itemId", "itemTitle", "targetHostname", "fields"]
+                    }),
+                ),
+                tool_with_schema(
+                    "read_bitwarden_credential",
+                    "Read an owner-approved Bitwarden Login field with real EncString decryption into an ephemeral secure-fill lease. Returns ONLY an opaque browserReference ($BOTSEAT_CREDENTIAL_...) for browser_type / browser_fill_form, never plaintext.",
+                    ToolRisk::Read,
+                    false,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "connectionId": { "type": "string", "description": "Connected Bitwarden instance UUID" },
+                            "itemId": { "type": "string", "description": "Approved Bitwarden Login item UUID" },
+                            "field": { "type": "string", "enum": ["username", "password", "totp"] },
+                            "approvalId": { "type": "string", "description": "Optional approval request UUID" }
+                        },
+                        "required": ["connectionId", "itemId", "field"]
+                    }),
+                ),
             ],
             events: None,
             drafts: None,
@@ -1072,9 +1121,119 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         skills: vec![PluginSkillDef {
             slug: "bitwarden-readonly-login".to_owned(),
             name: "Bitwarden Approval Login".to_owned(),
-            description: Some("Always request owner approval before reading any login credential".to_owned()),
+            description: Some("Always search metadata first, request per-item owner approval, and pass the opaque browserReference verbatim to browser_type or browser_fill_form".to_owned()),
             path: None,
-            content: Some("# Bitwarden\nSearch items first, let owner pick among candidates, and request per-item approval.".to_owned()),
+            content: Some("# Bitwarden / Vaultwarden\n1. Call `ListCredentials` (or `bitwarden:search_bitwarden_items`) with the target `site` hostname to obtain non-secret metadata.\n2. Before reading any `username`, `password`, or `totp`, call `RequestCredentialReadApproval`.\n3. After owner approval, call `ReadCredential` to obtain an opaque `$BOTSEAT_CREDENTIAL_...` `browserReference`.\n4. Pass that exact `browserReference` verbatim to `browser_type.text` or `browser_fill_form.fields[].value`. Never pass credential references to `browser_run_code` or `Shell`.".to_owned()),
+            agents: Vec::new(),
+        }],
+        setup_fields: Vec::new(),
+        upstream: None,
+        runtime_assets: Vec::new(),
+    });
+
+    // 5b. 1Password (replicated from OutcomeGo/packages/plugins/1password + Connect Server support)
+    list.push(PluginManifest {
+        schema_version: 1,
+        key: "1password".to_owned(),
+        version: "2.0.2".to_owned(),
+        name: PluginLocalizedText {
+            en: "1Password".to_owned(),
+            zh_cn: Some("1Password 密码库".to_owned()),
+        },
+        description: PluginLocalizedText {
+            en: "Bots sign in to websites with logins and one-time codes from shared 1Password vaults (Service Account CLI or Connect Server) under per-read approval and zero-plaintext browser fill".to_owned(),
+            zh_cn: Some("使用 1Password 共享保管库（服务账户或 Connect 服务）的登录信息与一次性验证码，经按次主人审批与安全填充登录网站".to_owned()),
+        },
+        components: vec![ComponentKind::Mcp, ComponentKind::Skills],
+        icon_data_url: None,
+        personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
+        connections: vec![PluginConnectorDef {
+            id: "1password".to_owned(),
+            transport: ConnectorTransport::Builtin,
+            auth: ConnectorAuth::None,
+            endpoint: Some("botseat://1password".to_owned()),
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
+            persistent_state: false,
+            setup: Some(ConnectorSetupDef {
+                instructions_i18n: Default::default(),
+                fields: vec![
+                    field("OP_SERVICE_ACCOUNT_TOKEN", "Service account token", false, true),
+                    field("OP_CONNECT_HOST", "Connect Server URL (optional)", false, false),
+                    field("OP_CONNECT_TOKEN", "Connect Server Token (optional)", false, true),
+                ],
+                instructions: Some("Configure either OP_SERVICE_ACCOUNT_TOKEN (from 1Password.com Developer -> Service Accounts, read-only vault access) or self-hosted OP_CONNECT_HOST + OP_CONNECT_TOKEN.".to_owned()),
+            }),
+            tools: vec![
+                tool_with_schema(
+                    "search_1password_items",
+                    "Search 1Password Login item metadata (title, vaultId, and URIs) across shared vaults without returning secrets",
+                    ToolRisk::Read,
+                    false,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "hostname": { "type": "string", "description": "Target website URL or exact hostname" },
+                            "query": { "type": "string", "description": "Optional title or service keyword" }
+                        }
+                    }),
+                ),
+                tool_with_schema(
+                    "request_1password_read_approval",
+                    "Request owner approval to read specific Login fields (username, password, totp) for one 1Password item and target hostname",
+                    ToolRisk::Write,
+                    false,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "connectionId": { "type": "string", "description": "Connected 1Password instance UUID" },
+                            "vaultId": { "type": "string", "description": "1Password vault ID" },
+                            "itemId": { "type": "string", "description": "1Password Login item ID" },
+                            "itemTitle": { "type": "string", "description": "Human-readable item title" },
+                            "targetHostname": { "type": "string", "description": "Target website hostname where credential will be filled" },
+                            "fields": {
+                                "type": "array",
+                                "items": { "type": "string", "enum": ["username", "password", "totp"] }
+                            }
+                        },
+                        "required": ["connectionId", "itemId", "itemTitle", "targetHostname", "fields"]
+                    }),
+                ),
+                tool_with_schema(
+                    "read_1password_credential",
+                    "Read an owner-approved 1Password Login field (username, password, totp) into an ephemeral secure-fill lease. Returns ONLY an opaque browserReference ($BOTSEAT_CREDENTIAL_...) for browser_type / browser_fill_form, never plaintext.",
+                    ToolRisk::Read,
+                    false,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "connectionId": { "type": "string", "description": "Connected 1Password instance UUID" },
+                            "vaultId": { "type": "string", "description": "1Password vault ID" },
+                            "itemId": { "type": "string", "description": "Approved 1Password Login item ID" },
+                            "field": { "type": "string", "enum": ["username", "password", "totp"] },
+                            "approvalId": { "type": "string", "description": "Optional approval request UUID" }
+                        },
+                        "required": ["connectionId", "itemId", "field"]
+                    }),
+                ),
+            ],
+            events: None,
+            drafts: None,
+            notifications: None,
+            messaging: None,
+            device_link: None,
+            work_tracking: None,
+            storage: None,
+        }],
+        skills: vec![PluginSkillDef {
+            slug: "1password".to_owned(),
+            name: "1Password".to_owned(),
+            description: Some("Sign in to websites with the user's saved 1Password logins and one-time codes under per-read approval and secure browser fill.".to_owned()),
+            path: Some("skills/1password/SKILL.md".to_owned()),
+            content: Some(include_str!("../../plugins/1password/skills/1password/SKILL.md").to_owned()),
             agents: Vec::new(),
         }],
         setup_fields: Vec::new(),
@@ -3205,6 +3364,21 @@ pub fn builtin_plugin_package_files(
                 .to_owned(),
             );
         }
+        "1password" => {
+            files.insert(
+                "skills/1password/SKILL.md".to_owned(),
+                include_str!("../../plugins/1password/skills/1password/SKILL.md").to_owned(),
+            );
+            files.insert(
+                "skills/1password/scripts/ensure-cli.sh".to_owned(),
+                include_str!("../../plugins/1password/skills/1password/scripts/ensure-cli.sh")
+                    .to_owned(),
+            );
+            files.insert(
+                "skills/1password/scripts/op.sh".to_owned(),
+                include_str!("../../plugins/1password/skills/1password/scripts/op.sh").to_owned(),
+            );
+        }
         "email" => {
             files.insert(
                 "skills/email-mailbox/SKILL.md".to_owned(),
@@ -3254,7 +3428,7 @@ pub fn plugin_category(plugin_key: &str) -> &'static str {
         | "synology-nas" | "fnos-nas" | "smb-nas" | "nfs-nas" => "storage",
         "home-assistant" => "smart_home",
         "amap" | "openstreetmap" => "maps",
-        "bitwarden" => "security",
+        "bitwarden" | "1password" => "security",
         _ => "custom",
     }
 }

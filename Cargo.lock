@@ -594,6 +594,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "botseat-computer",
  "botseat-core",
  "botseat-db",
  "botseat-messaging",
@@ -763,6 +764,7 @@ name = "botseat-plugins"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "argon2",
  "async-imap",
  "async-trait",
  "axum",
@@ -773,6 +775,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "hkdf",
  "lettre",
  "libc",
  "mail-builder",

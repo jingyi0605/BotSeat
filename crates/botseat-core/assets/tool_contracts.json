@@ -1099,8 +1099,9 @@
       "name": "FindTools"
     },
     "GetCredentialProviderStatus": {
-      "description": "Read the user's current saved-credential provider status from the connected desktop. Call this when the user asks whether their password manager, vault, saved credentials, or 1Password connection is connected, how many saved items exist, or whether renewal needs attention. Never infer status from chat history or the filesystem. The tool returns only provider-neutral counts and health metadata, never secret values, item titles or sites, provider item IDs, vault IDs, tokens, or fill authority.",
+      "description": "Read the user's current saved-credential provider status across connected Bitwarden/Vaultwarden and 1Password vaults. Call this when the user asks whether their password manager, vault, Bitwarden, or 1Password connection is connected, how many saved logins exist, or whether renewal needs attention. Returns only provider-neutral counts and health metadata, never secret values, item titles, sites, item IDs, vault IDs, tokens, or fill authority.",
       "inputSchema": {
+        "additionalProperties": false,
         "properties": {},
         "type": "object"
       },
@@ -1488,15 +1489,24 @@
       "name": "ListAgents"
     },
     "ListCredentials": {
-      "description": "Search connected 1Password logins by website/domain or service name. Returns titles and sites, never credential values. Matching saved logins fill automatically in the live browser. If several match, choose the appropriate login from the task context; ask only when the choice cannot be determined. Use secure forms when no saved login is available.",
+      "description": "Search connected Bitwarden/Vaultwarden and 1Password Login items by website URL/domain (`site`) or service/title (`query`). Returns only non-secret metadata (provider, connectionId, accountLabel, vaultId, itemId, title, uris), never usernames, passwords, TOTP codes, or tokens. If several items match, let the owner choose before requesting read approval.",
       "inputSchema": {
+        "additionalProperties": false,
         "properties": {
+          "provider": {
+            "description": "Optional provider filter ('bitwarden' or '1password').",
+            "enum": [
+              "bitwarden",
+              "1password"
+            ],
+            "type": "string"
+          },
           "query": {
-            "description": "Optional service/name search when no website URL is available, e.g. reform or stripe.",
+            "description": "Optional service or title search keyword when no website URL is available.",
             "type": "string"
           },
           "site": {
-            "description": "Current website URL or domain. Always pass this when a browser login is blocked; only credentials allowed for that live site are returned.",
+            "description": "Current website URL or exact hostname. Always pass this when signing into a live website.",
             "type": "string"
           }
         },
@@ -1728,6 +1738,63 @@
         "type": "object"
       },
       "name": "ReadChannelAttachment"
+    },
+    "ReadCredential": {
+      "description": "Read owner-approved Login field(s) (`username`, `password`, or `totp`) from Bitwarden/Vaultwarden or 1Password with real decryption into an ephemeral server-side secure-fill lease. Never returns plaintext; returns ONLY opaque `browserReference` token(s) (`$BOTSEAT_CREDENTIAL_...`). Pass each `browserReference` verbatim as `browser_type.text` or `browser_fill_form.fields[].value`. Never pass references to `browser_run_code` or `Shell`.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "approvalId": {
+            "description": "Optional approvalId returned by RequestCredentialReadApproval.",
+            "type": "string"
+          },
+          "connectionId": {
+            "description": "Approved Bitwarden or 1Password instance UUID.",
+            "type": "string"
+          },
+          "field": {
+            "description": "Single Login field to read.",
+            "enum": [
+              "username",
+              "password",
+              "totp"
+            ],
+            "type": "string"
+          },
+          "fields": {
+            "description": "Multiple approved Login fields to read in one atomic step.",
+            "items": {
+              "enum": [
+                "username",
+                "password",
+                "totp"
+              ],
+              "type": "string"
+            },
+            "maxItems": 3,
+            "minItems": 1,
+            "type": "array"
+          },
+          "itemId": {
+            "description": "Approved Login item ID.",
+            "type": "string"
+          },
+          "taskScopeId": {
+            "description": "Optional taskScopeId matching RequestCredentialReadApproval.",
+            "type": "string"
+          },
+          "vaultId": {
+            "description": "1Password vault ID (for 1Password items).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connectionId",
+          "itemId"
+        ],
+        "type": "object"
+      },
+      "name": "ReadCredential"
     },
     "ReadFile": {
       "description": "Read a text file or inspect an image file (png/jpg/webp/gif) inside the cloud computer sandbox workspace.",
@@ -2002,6 +2069,67 @@
         "type": "object"
       },
       "name": "RequestCookieOriginApproval"
+    },
+    "RequestCredentialReadApproval": {
+      "description": "Request per-read owner approval before reading Login fields (`username`, `password`, or `totp`) from a connected Bitwarden/Vaultwarden or 1Password item. Sends an approval card to the owner showing the source instance, item title, target hostname, and requested fields. Never invent or guess credentials if denied.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "connectionId": {
+            "description": "Connected Bitwarden or 1Password instance UUID returned by ListCredentials.",
+            "type": "string"
+          },
+          "fields": {
+            "description": "Login fields to request approval for (subset of username, password, totp).",
+            "items": {
+              "enum": [
+                "username",
+                "password",
+                "totp"
+              ],
+              "type": "string"
+            },
+            "maxItems": 3,
+            "minItems": 1,
+            "type": "array"
+          },
+          "itemId": {
+            "description": "Target Login item ID returned by ListCredentials.",
+            "type": "string"
+          },
+          "itemTitle": {
+            "description": "Human-readable Login item title shown to the owner on the approval card.",
+            "type": "string"
+          },
+          "targetHostname": {
+            "description": "Exact target website hostname where the credential will be filled.",
+            "type": "string"
+          },
+          "taskScopeId": {
+            "description": "Optional task scope identifier binding the approval to this login attempt.",
+            "type": "string"
+          },
+          "ttlSeconds": {
+            "description": "Optional approval expiration window in seconds (default 300).",
+            "maximum": 1800,
+            "minimum": 30,
+            "type": "integer"
+          },
+          "vaultId": {
+            "description": "1Password vault ID returned by ListCredentials (required for 1Password Connect items).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connectionId",
+          "itemId",
+          "itemTitle",
+          "targetHostname",
+          "fields"
+        ],
+        "type": "object"
+      },
+      "name": "RequestCredentialReadApproval"
     },
     "RequestUserForm": {
       "description": "Show the user the Secure Form for a step where a page needs THEM to type something, such as a login, a checkout address, or a phone number. Multi-step sign-ins (email first, password only after Continue) get ONE form PER STEP. Request only the fields visible on the live page right now, because a next-step field sits hidden in the DOM until the site reveals it, its fill comes back fillFailed, and the value the user typed into your form is lost. Advance the page yourself after resuming (e.g. click Continue), then request the next step with a new form. On submit the HOST fills the live box browser directly. By default it never clicks the site's own submit button, so you do that after resuming, unless you opt in with submitAfterFill for one-shot code steps. Your turn ends when you call this; you are resumed with a receipt once the user submits or dismisses. The receipt is status-only. Per field it says filled / fill failed / not filled, and NO submitted value is ever returned to you or enters this conversation. For secret fields the receipt IS the verification. Recover from a failed secret fill by re-asking with a new form (fresh target) or with request_box_help, never by taking a screenshot to see what landed (structured snapshots redact secret values; a screenshot is raw page pixels and redacts nothing). Verify non-secret outcomes on the page itself (fresh snapshot), or re-ask. Give each field a target (an [ref=eN] from the latest browser snapshot, a CSS selector, or a field label) so the host knows where to fill; secret fields require one. A browser subagent's report includes the [ref=eN] values. Always pass the destination domain from the browser bar. Fields inside iframes (cross-origin ones included) and shadow roots are reachable: send the form for them instead of predicting a failure. The host PREFLIGHTS targeted fields before showing the card: if all are structurally unreachable it refuses up front with per-field reasons and the user never typed, so treat that as final and call request_box_help; if only some are, the card shows without them and the result names them. Use this instead of asking for credentials in chat, and instead of request_box_help when the step is just typing; the box handoff stays for passkeys, 3DS prompts, QR codes, device approvals, and custom widgets a form cannot express.",

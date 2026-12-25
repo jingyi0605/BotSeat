@@ -221,6 +221,7 @@ pub async fn put_connection_configuration(
         "GOTIFY_SERVER_URL",
         "NTFY_SERVER_URL",
         "BARK_SERVER_URL",
+        "OP_CONNECT_HOST",
     ] {
         if let Some(raw_url) = req.values.get(url_key).and_then(Value::as_str)
             && !raw_url.trim().is_empty()
@@ -596,6 +597,89 @@ pub async fn connect_connection(
     }
 
     // Spec 010.3: Probe real native IMAP login for built-in email connections (unless HTTP gateway test mode)
+    if conn.plugin_key == "bitwarden" {
+        let client =
+            match crate::plugins::drafts_and_bitwarden::build_bitwarden_client_for_connection(
+                &conn, &secrets,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = repo
+                        .update_connection_state(
+                            id,
+                            PluginConnectionStatus::Error,
+                            &cfg,
+                            None,
+                            Some("Bitwarden vault credentials are incomplete"),
+                        )
+                        .await;
+                    return Err(err);
+                }
+            };
+        match client.verify_connection().await {
+            Ok(ver) => {
+                if let Some(obj) = cfg.as_object_mut() {
+                    obj.insert("lastLoginCount".to_owned(), json!(ver.login_count));
+                    obj.insert("verifiedEmail".to_owned(), json!(ver.email));
+                }
+            }
+            Err(err) => {
+                let _ = repo
+                    .update_connection_state(
+                        id,
+                        PluginConnectionStatus::Error,
+                        &cfg,
+                        None,
+                        Some(err.message()),
+                    )
+                    .await;
+                return Err(ApiError::from(err));
+            }
+        }
+    }
+
+    if conn.plugin_key == "1password" {
+        let client =
+            match crate::plugins::drafts_and_bitwarden::build_onepassword_client_for_connection(
+                &conn, &secrets,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = repo
+                        .update_connection_state(
+                            id,
+                            PluginConnectionStatus::Error,
+                            &cfg,
+                            None,
+                            Some("1Password credentials are incomplete"),
+                        )
+                        .await;
+                    return Err(err);
+                }
+            };
+        match client.verify_connection().await {
+            Ok(ver) => {
+                if let Some(obj) = cfg.as_object_mut() {
+                    obj.insert("lastLoginCount".to_owned(), json!(ver.login_count));
+                    obj.insert("lastVaultCount".to_owned(), json!(ver.vault_count));
+                    obj.insert("mode".to_owned(), json!(ver.mode));
+                }
+            }
+            Err(err) => {
+                let _ = repo
+                    .update_connection_state(
+                        id,
+                        PluginConnectionStatus::Error,
+                        &cfg,
+                        None,
+                        Some(err.message()),
+                    )
+                    .await;
+                return Err(ApiError::from(err));
+            }
+        }
+    }
+
     if conn.plugin_key == "email"
         && resolve_http_mcp_endpoint(&cfg, conn_def.as_ref(), manifest.as_ref(), &secrets).is_none()
         && !email_uses_http_gateway(&cfg)
@@ -847,7 +931,7 @@ pub async fn test_connection(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     let repo = Spec010PluginRepo::new(state.pool.clone());
-    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+    let mut conn = repo.get_connection(id).await?.ok_or_else(|| {
         ApiError::not_found(
             "plugin_connection_unavailable",
             "Plugin connection not found",
@@ -876,6 +960,99 @@ pub async fn test_connection(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         validate_bitwarden_url(raw_url, allow_local_test)?;
+        let bw_secrets = repo
+            .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let client =
+            match crate::plugins::drafts_and_bitwarden::build_bitwarden_client_for_connection(
+                &conn,
+                &bw_secrets,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = repo
+                        .update_connection_state(
+                            id,
+                            PluginConnectionStatus::Error,
+                            &conn.config,
+                            None,
+                            Some("Bitwarden vault credentials are incomplete"),
+                        )
+                        .await;
+                    return Err(err);
+                }
+            };
+        match client.verify_connection().await {
+            Ok(ver) => {
+                if let Some(obj) = conn.config.as_object_mut() {
+                    obj.insert("lastLoginCount".to_owned(), json!(ver.login_count));
+                    obj.insert("verifiedEmail".to_owned(), json!(ver.email));
+                }
+                let _ = repo
+                    .update_connection_state(
+                        id,
+                        PluginConnectionStatus::Ready,
+                        &conn.config,
+                        None,
+                        None,
+                    )
+                    .await;
+            }
+            Err(err) => {
+                let _ = repo
+                    .update_connection_state(
+                        id,
+                        PluginConnectionStatus::Error,
+                        &conn.config,
+                        None,
+                        Some(err.message()),
+                    )
+                    .await;
+                return Err(ApiError::from(err));
+            }
+        }
+    }
+
+    if conn.plugin_key == "1password" {
+        let op_secrets = repo
+            .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let client = crate::plugins::drafts_and_bitwarden::build_onepassword_client_for_connection(
+            &conn,
+            &op_secrets,
+        )?;
+        match client.verify_connection().await {
+            Ok(ver) => {
+                if let Some(obj) = conn.config.as_object_mut() {
+                    obj.insert("lastLoginCount".to_owned(), json!(ver.login_count));
+                    obj.insert("lastVaultCount".to_owned(), json!(ver.vault_count));
+                    obj.insert("mode".to_owned(), json!(ver.mode));
+                }
+                let _ = repo
+                    .update_connection_state(
+                        id,
+                        PluginConnectionStatus::Ready,
+                        &conn.config,
+                        None,
+                        None,
+                    )
+                    .await;
+            }
+            Err(err) => {
+                let _ = repo
+                    .update_connection_state(
+                        id,
+                        PluginConnectionStatus::Error,
+                        &conn.config,
+                        None,
+                        Some(err.message()),
+                    )
+                    .await;
+                return Err(ApiError::from(err));
+            }
+        }
     }
 
     if conn.plugin_key == crate::spec005::external_calendar::GOOGLE_CALENDAR_PLUGIN_KEY

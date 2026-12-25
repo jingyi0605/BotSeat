@@ -13,6 +13,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::connectors::bitwarden::{BitwardenVaultClient, BitwardenVaultConfig};
 use crate::connectors::catalog::find_builtin_manifest;
 use crate::connectors::codex_host::{CodexHostClient, resolve_codex_host_config};
 use crate::connectors::comm::{
@@ -24,6 +25,7 @@ use crate::connectors::maps::{AmapClient, OsmClient};
 use crate::connectors::notify_shared::{
     NotificationChannelKind, build_notification_channel_request, deliver_outbound_notification,
 };
+use crate::connectors::onepassword::{OnePasswordClient, OnePasswordConfig};
 use crate::connectors::productivity::{T3CodeClient, WebDavClient};
 use crate::connectors::siyuan::SiYuanClient;
 use crate::host_gate::{DiscoveredMcpTool, McpToolAnnotations};
@@ -537,6 +539,86 @@ pub async fn dispatch_builtin_connector_tool(
                 OsmClient::with_endpoints(geocoder_url, nearby_url, router_url, nominatim_base)?;
             client.dispatch_tool(tool_name, args).await
         }
+        "bitwarden" => match tool_name {
+            "search_bitwarden_items" => {
+                let server_url = get_cfg(values, secrets, "BW_SERVER_URL")
+                    .ok_or_else(|| missing_cfg(plugin_key, "BW_SERVER_URL"))?;
+                let email = get_cfg(values, secrets, "BW_EMAIL")
+                    .ok_or_else(|| missing_cfg(plugin_key, "BW_EMAIL"))?;
+                let client_id = get_cfg(values, secrets, "BW_CLIENT_ID")
+                    .ok_or_else(|| missing_cfg(plugin_key, "BW_CLIENT_ID"))?;
+                let client_secret = get_cfg(values, secrets, "BW_CLIENT_SECRET")
+                    .ok_or_else(|| missing_cfg(plugin_key, "BW_CLIENT_SECRET"))?;
+                let master_password = get_cfg(values, secrets, "BW_MASTER_PASSWORD")
+                    .ok_or_else(|| missing_cfg(plugin_key, "BW_MASTER_PASSWORD"))?;
+                let allow_local_test_http = values
+                    .get("BW_ALLOW_LOCAL_TEST_HTTP")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let client = BitwardenVaultClient::new(BitwardenVaultConfig {
+                    server_url,
+                    email,
+                    client_id,
+                    client_secret,
+                    master_password,
+                    allow_local_test_http,
+                })?;
+                let hostname = args
+                    .get("hostname")
+                    .or_else(|| args.get("site"))
+                    .and_then(Value::as_str);
+                let query = args.get("query").and_then(Value::as_str);
+                let items = client.search_login_items(hostname, query).await?;
+                Ok(json!({
+                    "items": items,
+                    "requiresUserChoice": items.len() > 1,
+                }))
+            }
+            "request_bitwarden_read_approval" | "read_bitwarden_credential" => {
+                Err(CoreError::forbidden(
+                    "bitwarden_approval_gate_required",
+                    "Bitwarden approval and credential reads must execute through BotSeat's server-side per-read approval gate (RequestCredentialReadApproval / ReadCredential)",
+                ))
+            }
+            _ => Err(CoreError::not_found(
+                "plugin_tool_not_found",
+                format!("Bitwarden connector tool '{tool_name}' is not supported"),
+            )),
+        },
+        "1password" => match tool_name {
+            "search_1password_items" => {
+                let client = OnePasswordClient::new(OnePasswordConfig {
+                    service_account_token: get_cfg(values, secrets, "OP_SERVICE_ACCOUNT_TOKEN"),
+                    cli_path: get_cfg(values, secrets, "BOTSEAT_OP_CLI_PATH"),
+                    connect_host: get_cfg(values, secrets, "OP_CONNECT_HOST"),
+                    connect_token: get_cfg(values, secrets, "OP_CONNECT_TOKEN"),
+                    allow_local_test_http: values
+                        .get("OP_ALLOW_LOCAL_TEST_HTTP")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                })?;
+                let hostname = args
+                    .get("hostname")
+                    .or_else(|| args.get("site"))
+                    .and_then(Value::as_str);
+                let query = args.get("query").and_then(Value::as_str);
+                let items = client.search_login_items(hostname, query).await?;
+                Ok(json!({
+                    "items": items,
+                    "requiresUserChoice": items.len() > 1,
+                }))
+            }
+            "request_1password_read_approval" | "read_1password_credential" => {
+                Err(CoreError::forbidden(
+                    "onepassword_approval_gate_required",
+                    "1Password approval and credential reads must execute through BotSeat's server-side per-read approval gate (RequestCredentialReadApproval / ReadCredential)",
+                ))
+            }
+            _ => Err(CoreError::not_found(
+                "plugin_tool_not_found",
+                format!("1Password connector tool '{tool_name}' is not supported"),
+            )),
+        },
         "t3-code" => {
             let base = get_cfg(values, secrets, "T3_CODE_BASE_URL")
                 .ok_or_else(|| missing_cfg(plugin_key, "T3_CODE_BASE_URL"))?;

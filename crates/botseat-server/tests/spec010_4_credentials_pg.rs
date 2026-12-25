@@ -1,0 +1,882 @@
+//! Spec 010.4 PG17 integration tests:
+//! - Bitwarden / Vaultwarden real pure-Rust KDF + EncString Type 2 decryption + TOTP + `/api/sync`
+//! - 1Password Connect Server REST + Service Account `op` CLI verification, search, and approved read
+//! - `GetCredentialProviderStatus` (provider-neutral counts only, zero secrets/titles/IDs)
+//! - `ListCredentials` (unified non-secret search across Bitwarden & 1Password)
+//! - `RequestCredentialReadApproval` (creates PG17 approval + DM card) & `ReadCredential`
+//!   (single/multi-field atomic consume, 403 on unapproved/denied/reused/wrong-bot, zero plaintext)
+//! - `POST /api/internal/secure-fill/resolve` (botId binding, TTL, zero leakage)
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use botseat_core::enums::{PasswordAlgo, PluginConnectionStatus};
+use botseat_core::ids::new_uuid_v7;
+use botseat_core::models::{PluginConnection, User};
+use botseat_db::{IdentityRepo, Spec010PluginRepo, hash_password_argon2id};
+use botseat_plugins::connectors::{
+    BitwardenKdfParams, SymmetricKey, derive_master_key, encrypt_enc_string_type2,
+    stretch_master_key,
+};
+use chrono::Utc;
+use common::{TestApp, response_json};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+async fn spawn_mock(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+async fn setup_owner_and_bot(app: &TestApp) -> (String, String, Uuid, Uuid) {
+    let now = Utc::now();
+    let owner_id = "owner-s0104-pg".to_owned();
+    let pwd_hash = hash_password_argon2id("StrongPassword!1234").unwrap();
+    IdentityRepo::new(app.pool.clone())
+        .upsert_user(&User {
+            id: owner_id.clone(),
+            username: Some("cred_owner".to_owned()),
+            display_name: Some("Cred Owner".to_owned()),
+            email: Some("cred_owner@example.com".to_owned()),
+            account_source: "local".to_owned(),
+            password_hash: Some(pwd_hash),
+            password_algo: PasswordAlgo::Argon2id,
+            is_shadow: false,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let login = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "cred_owner",
+                        "password": "StrongPassword!1234"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let bot_resp = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v0/bots")
+                .header("cookie", &cookie)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "VaultBot",
+                        "description": "Credential test bot"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bot_resp.status(), StatusCode::CREATED);
+    let bot_json = response_json(bot_resp).await;
+    let bot_id = Uuid::parse_str(bot_json["bot"]["id"].as_str().unwrap()).unwrap();
+    let dm_channel_id = Uuid::parse_str(bot_json["dmChannelId"].as_str().unwrap()).unwrap();
+    (owner_id, cookie, bot_id, dm_channel_id)
+}
+
+async fn send_authed_json(
+    app: &TestApp,
+    method: Method,
+    uri: &str,
+    cookie: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("cookie", cookie);
+    let req = if let Some(v) = body {
+        b = b.header("content-type", "application/json");
+        b.body(Body::from(v.to_string())).unwrap()
+    } else {
+        b.body(Body::empty()).unwrap()
+    };
+    let resp = app.send(req).await;
+    let st = resp.status();
+    let json = response_json(resp).await;
+    (st, json)
+}
+
+async fn call_internal_tool(
+    app: &TestApp,
+    bot_id: Uuid,
+    channel_id: Uuid,
+    tool_name: &str,
+    arguments: Value,
+) -> (StatusCode, Value) {
+    call_internal_tool_with_run(app, bot_id, channel_id, None, tool_name, arguments).await
+}
+
+async fn call_internal_tool_with_run(
+    app: &TestApp,
+    bot_id: Uuid,
+    channel_id: Uuid,
+    run_id: Option<Uuid>,
+    tool_name: &str,
+    arguments: Value,
+) -> (StatusCode, Value) {
+    let mut payload = json!({
+        "toolName": tool_name,
+        "botId": bot_id,
+        "channelId": channel_id,
+        "runOrigin": "user",
+        "arguments": arguments,
+    });
+    if let Some(rid) = run_id {
+        payload["runId"] = json!(rid);
+    }
+    let resp = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/internal/tools/call")
+                .header(
+                    "authorization",
+                    format!(
+                        "Bearer {}",
+                        app.state.config.control_token.as_deref().unwrap_or("")
+                    ),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await;
+    let st = resp.status();
+    let json = response_json(resp).await;
+    (st, json)
+}
+
+async fn resolve_secure_fill(
+    app: &TestApp,
+    bot_id: Uuid,
+    references: Vec<String>,
+) -> (StatusCode, Value) {
+    let resp = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/internal/secure-fill/resolve")
+                .header(
+                    "authorization",
+                    format!(
+                        "Bearer {}",
+                        app.state.config.control_token.as_deref().unwrap_or("")
+                    ),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "botId": bot_id,
+                        "references": references,
+                        "consume": false,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    let st = resp.status();
+    let json = response_json(resp).await;
+    (st, json)
+}
+
+#[tokio::test]
+async fn bitwarden_and_onepassword_full_decrypt_approval_status_and_secure_fill_loop() {
+    let app = TestApp::new_personal().await;
+    let (owner_id, cookie, bot_id, dm_channel_id) = setup_owner_and_bot(&app).await;
+    let repo = Spec010PluginRepo::new(app.pool.clone());
+    let now = Utc::now();
+
+    // 1. Real encrypted Vaultwarden mock (PBKDF2 + HKDF-Expand + EncString Type 2 + Per-Cipher Key + TOTP)
+    let master_pw = "VaultMaster!2026#KeepSecret";
+    let bw_email = "vault-owner@corp.test";
+    let bw_secret_user = "alice-bw-login";
+    let bw_secret_pass = "BW_Super_Secret_Pass_9911!";
+    let bw_totp_seed =
+        "otpauth://totp/Portal:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=6&period=30";
+
+    let mk = derive_master_key(
+        master_pw,
+        bw_email,
+        BitwardenKdfParams::Pbkdf2Sha256 { iterations: 2000 },
+    )
+    .unwrap();
+    let stretched = stretch_master_key(&mk).unwrap();
+    let user_key = SymmetricKey {
+        enc_key: [0x51u8; 32],
+        mac_key: Some([0x62u8; 32]),
+    };
+    let mut raw_user_key = [0u8; 64];
+    raw_user_key[..32].copy_from_slice(&user_key.enc_key);
+    raw_user_key[32..].copy_from_slice(user_key.mac_key.as_ref().unwrap());
+    let protected_user_key = encrypt_enc_string_type2(&stretched, &raw_user_key).unwrap();
+
+    // Per-cipher symmetric key wrapped by user_key
+    let cipher_key = SymmetricKey {
+        enc_key: [0x73u8; 32],
+        mac_key: Some([0x84u8; 32]),
+    };
+    let mut raw_cipher_key = [0u8; 64];
+    raw_cipher_key[..32].copy_from_slice(&cipher_key.enc_key);
+    raw_cipher_key[32..].copy_from_slice(cipher_key.mac_key.as_ref().unwrap());
+    let enc_cipher_key = encrypt_enc_string_type2(&user_key, &raw_cipher_key).unwrap();
+
+    let enc_name = encrypt_enc_string_type2(&cipher_key, b"Corp Portal Login").unwrap();
+    let enc_uri =
+        encrypt_enc_string_type2(&cipher_key, b"https://portal.corp.test/signin").unwrap();
+    let enc_user = encrypt_enc_string_type2(&cipher_key, bw_secret_user.as_bytes()).unwrap();
+    let enc_pass = encrypt_enc_string_type2(&cipher_key, bw_secret_pass.as_bytes()).unwrap();
+    let enc_totp = encrypt_enc_string_type2(&cipher_key, bw_totp_seed.as_bytes()).unwrap();
+
+    let tok_key = protected_user_key.clone();
+    let sync_key = protected_user_key.clone();
+    let sync_ck = enc_cipher_key.clone();
+    let sync_name = enc_name.clone();
+    let sync_uri = enc_uri.clone();
+    let get_ck = enc_cipher_key.clone();
+    let get_name = enc_name.clone();
+    let get_u = enc_user.clone();
+    let get_p = enc_pass.clone();
+    let get_t = enc_totp.clone();
+
+    let bw_mock_url = spawn_mock(
+        Router::new()
+            .route(
+                "/identity/connect/token",
+                post(move || {
+                    let k = tok_key.clone();
+                    async move {
+                        Json(json!({
+                            "access_token": "bw-access-tok-0104",
+                            "Kdf": 0,
+                            "KdfIterations": 2000,
+                            "Key": k
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/sync",
+                get(move || {
+                    let k = sync_key.clone();
+                    let ck = sync_ck.clone();
+                    let n = sync_name.clone();
+                    let u = sync_uri.clone();
+                    async move {
+                        Json(json!({
+                            "profile": { "email": bw_email, "key": k },
+                            "ciphers": [{
+                                "id": "cipher-portal-1",
+                                "type": 1,
+                                "key": ck,
+                                "name": n,
+                                "login": {
+                                    "uris": [{ "uri": u }]
+                                }
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/ciphers/cipher-portal-1",
+                get(move || {
+                    let ck = get_ck.clone();
+                    let n = get_name.clone();
+                    let u = get_u.clone();
+                    let p = get_p.clone();
+                    let t = get_t.clone();
+                    async move {
+                        Json(json!({
+                            "id": "cipher-portal-1",
+                            "type": 1,
+                            "key": ck,
+                            "name": n,
+                            "login": {
+                                "username": u,
+                                "password": p,
+                                "totp": t
+                            }
+                        }))
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    // 2. Real 1Password Connect Server mock
+    let op_secret_user = "bob-1p-login";
+    let op_secret_pass = "OP_Super_Secret_Pass_8822!";
+    let op_mock_url = spawn_mock(
+        Router::new()
+            .route(
+                "/v1/vaults",
+                get(|| async { Json(json!([{ "id": "vault-prod", "name": "Prod Vault" }])) }),
+            )
+            .route(
+                "/v1/vaults/vault-prod/items",
+                get(|| async {
+                    Json(json!([{
+                        "id": "op-item-billing",
+                        "title": "Billing Console",
+                        "category": "LOGIN",
+                        "vault": { "id": "vault-prod", "name": "Prod Vault" },
+                        "urls": [{ "href": "https://billing.corp.test/login" }]
+                    }]))
+                }),
+            )
+            .route(
+                "/v1/vaults/vault-prod/items/op-item-billing",
+                get(move || async move {
+                    Json(json!({
+                        "id": "op-item-billing",
+                        "title": "Billing Console",
+                        "category": "LOGIN",
+                        "vault": { "id": "vault-prod", "name": "Prod Vault" },
+                        "fields": [
+                            { "id": "username", "purpose": "USERNAME", "value": op_secret_user },
+                            { "id": "password", "purpose": "PASSWORD", "value": op_secret_pass },
+                            { "id": "otp", "type": "OTP", "value": "otpauth://totp/Billing:bob?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" }
+                        ]
+                    }))
+                }),
+            ),
+    )
+    .await;
+
+    // 3. Insert Bitwarden + 1Password connections and run real connectivity tests (`POST /test`)
+    let bw_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: bw_conn_id,
+        plugin_key: "bitwarden".to_owned(),
+        account_label: "Personal Vaultwarden".to_owned(),
+        status: PluginConnectionStatus::NeedsAuth,
+        config: json!({
+            "ownerUserId": owner_id,
+            "values": {
+                "BW_SERVER_URL": bw_mock_url,
+                "BW_EMAIL": bw_email,
+                "BW_ALLOW_LOCAL_TEST_HTTP": true
+            }
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    // Incomplete Bitwarden credentials MUST fail on both `test` and `connect` (never silently 200 OK!)
+    let (st_incomp_test, incomp_test) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{bw_conn_id}/test"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_incomp_test, StatusCode::NOT_IMPLEMENTED, "{incomp_test}");
+
+    // First set WRONG master password -> both `connect` and `test` MUST fail and NOT mark Ready
+    repo.set_connection_secrets(
+        bw_conn_id,
+        &app.state.config.auth_secret,
+        &json!({
+            "BW_CLIENT_ID": "user.0104",
+            "BW_CLIENT_SECRET": "bw-client-secret-0104",
+            "BW_MASTER_PASSWORD": "WRONG_PASSWORD"
+        }),
+    )
+    .await
+    .unwrap();
+    let (st_bad_connect, bad_connect) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{bw_conn_id}/connect"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_ne!(
+        st_bad_connect,
+        StatusCode::OK,
+        "connect with wrong master password must fail: {bad_connect}"
+    );
+    assert!(!bad_connect.to_string().contains("WRONG_PASSWORD"));
+    let (st_bad_bw, bad_bw) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{bw_conn_id}/test"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_ne!(
+        st_bad_bw,
+        StatusCode::OK,
+        "wrong master password must fail: {bad_bw}"
+    );
+    assert!(!bad_bw.to_string().contains("WRONG_PASSWORD"));
+
+    // Now set REAL master password -> test MUST pass and save loginCount = 1
+    repo.set_connection_secrets(
+        bw_conn_id,
+        &app.state.config.auth_secret,
+        &json!({
+            "BW_CLIENT_ID": "user.0104",
+            "BW_CLIENT_SECRET": "bw-client-secret-0104",
+            "BW_MASTER_PASSWORD": master_pw
+        }),
+    )
+    .await
+    .unwrap();
+    let (st_ok_bw, ok_bw) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{bw_conn_id}/test"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_ok_bw, StatusCode::OK, "{ok_bw}");
+
+    let op_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: op_conn_id,
+        plugin_key: "1password".to_owned(),
+        account_label: "Corp 1Password Connect".to_owned(),
+        status: PluginConnectionStatus::NeedsAuth,
+        config: json!({
+            "ownerUserId": owner_id,
+            "values": {
+                "OP_CONNECT_HOST": op_mock_url,
+                "OP_ALLOW_LOCAL_TEST_HTTP": true
+            }
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    repo.set_connection_secrets(
+        op_conn_id,
+        &app.state.config.auth_secret,
+        &json!({ "OP_CONNECT_TOKEN": "op-connect-tok-0104" }),
+    )
+    .await
+    .unwrap();
+    let (st_ok_op, ok_op) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{op_conn_id}/test"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_ok_op, StatusCode::OK, "{ok_op}");
+
+    // 4. `GetCredentialProviderStatus` returns provider-neutral counts ONLY (zero titles/sites/IDs/secrets)
+    let (st_status, status_body) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "GetCredentialProviderStatus",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_status, StatusCode::OK, "{status_body}");
+    assert_eq!(status_body["connected"], true);
+    assert_eq!(status_body["totalReadyInstances"], 2);
+    assert_eq!(status_body["totalSavedItems"], 2);
+    let status_dump = status_body.to_string();
+    for forbidden in [
+        bw_secret_pass,
+        op_secret_pass,
+        "Corp Portal Login",
+        "Billing Console",
+        "cipher-portal-1",
+        "op-item-billing",
+        "vault-prod",
+    ] {
+        assert!(
+            !status_dump.contains(forbidden),
+            "status leaked {forbidden}: {status_dump}"
+        );
+    }
+
+    // 5. `ListCredentials` returns decrypted non-secret metadata across BOTH Bitwarden & 1Password
+    let (st_list, list_body) =
+        call_internal_tool(&app, bot_id, dm_channel_id, "ListCredentials", json!({})).await;
+    assert_eq!(st_list, StatusCode::OK, "{list_body}");
+    let items = list_body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{list_body}");
+    assert_eq!(list_body["requiresUserChoice"], true);
+    let list_dump = list_body.to_string();
+    for secret in [
+        bw_secret_user,
+        bw_secret_pass,
+        op_secret_user,
+        op_secret_pass,
+    ] {
+        assert!(
+            !list_dump.contains(secret),
+            "ListCredentials leaked {secret}"
+        );
+    }
+    assert!(list_dump.contains("Corp Portal Login"));
+    assert!(list_dump.contains("Billing Console"));
+
+    // 6. Bitwarden end-to-end: unapproved -> 403; request approval -> DM card; approve -> ReadCredential
+    //    (multi-field: username + password + totp) -> opaque references ONLY -> replay 403 -> resolve!
+    let (st_unapp, _) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "ReadCredential",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "field": "password"
+        }),
+    )
+    .await;
+    assert_eq!(st_unapp, StatusCode::FORBIDDEN);
+
+    let (st_req_bw, req_bw) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "itemTitle": "Corp Portal Login",
+            "targetHostname": "portal.corp.test",
+            "fields": ["username", "password", "totp"]
+        }),
+    )
+    .await;
+    assert_eq!(st_req_bw, StatusCode::OK, "{req_bw}");
+    let bw_approval_id = req_bw["approvalId"].as_str().unwrap().to_owned();
+
+    let (st_appr_bw, _) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/approvals/{bw_approval_id}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_appr_bw, StatusCode::OK);
+
+    let (st_read_bw, read_bw) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "ReadCredential",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "approvalId": bw_approval_id,
+            "fields": ["username", "password", "totp"]
+        }),
+    )
+    .await;
+    assert_eq!(st_read_bw, StatusCode::OK, "{read_bw}");
+    let read_bw_dump = read_bw.to_string();
+    assert!(!read_bw_dump.contains(bw_secret_user));
+    assert!(!read_bw_dump.contains(bw_secret_pass));
+    assert!(!read_bw_dump.contains("GEZDGNBVGY3TQOJQ"));
+
+    let bw_user_ref = read_bw["references"]["username"]["browserReference"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bw_pass_ref = read_bw["references"]["password"]["browserReference"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bw_totp_ref = read_bw["references"]["totp"]["browserReference"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(bw_user_ref.starts_with("$BOTSEAT_CREDENTIAL_USERNAME_"));
+    assert!(bw_pass_ref.starts_with("$BOTSEAT_CREDENTIAL_PASSWORD_"));
+    assert!(bw_totp_ref.starts_with("$BOTSEAT_CREDENTIAL_TOTP_"));
+
+    // Replay MUST fail with 403
+    let (st_replay_bw, _) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "ReadCredential",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "approvalId": bw_approval_id,
+            "field": "password"
+        }),
+    )
+    .await;
+    assert_eq!(st_replay_bw, StatusCode::FORBIDDEN);
+
+    // Wrong botId cannot resolve leases
+    let (st_res_wrong, res_wrong) =
+        resolve_secure_fill(&app, new_uuid_v7(), vec![bw_pass_ref.clone()]).await;
+    assert_eq!(st_res_wrong, StatusCode::OK);
+    assert!(res_wrong["resolved"].as_object().unwrap().is_empty());
+
+    // Exact botId resolves real decrypted plaintext + 6-digit TOTP + targetHostname
+    let (st_res_ok, res_ok) = resolve_secure_fill(
+        &app,
+        bot_id,
+        vec![
+            bw_user_ref.clone(),
+            bw_pass_ref.clone(),
+            bw_totp_ref.clone(),
+        ],
+    )
+    .await;
+    assert_eq!(st_res_ok, StatusCode::OK);
+    assert_eq!(res_ok["resolved"][&bw_user_ref]["value"], bw_secret_user);
+    assert_eq!(res_ok["resolved"][&bw_pass_ref]["value"], bw_secret_pass);
+    assert_eq!(
+        res_ok["resolved"][&bw_pass_ref]["targetHostname"],
+        "portal.corp.test"
+    );
+    let resolved_totp = res_ok["resolved"][&bw_totp_ref]["value"].as_str().unwrap();
+    assert_eq!(resolved_totp.len(), 6);
+    assert!(resolved_totp.chars().all(|c| c.is_ascii_digit()));
+
+    // 7. 1Password end-to-end approval + read + secure-fill resolve
+    let (st_req_op, req_op) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": op_conn_id,
+            "vaultId": "vault-prod",
+            "itemId": "op-item-billing",
+            "itemTitle": "Billing Console",
+            "targetHostname": "billing.corp.test",
+            "fields": ["username", "password", "totp"]
+        }),
+    )
+    .await;
+    assert_eq!(st_req_op, StatusCode::OK, "{req_op}");
+    let op_approval_id = req_op["approvalId"].as_str().unwrap().to_owned();
+
+    let (st_appr_op, _) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/approvals/{op_approval_id}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_appr_op, StatusCode::OK);
+
+    // Read username first, then password (multi-call field consumption), then replay must fail 403!
+    let (st_op_u, op_u) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "ReadCredential",
+        json!({
+            "connectionId": op_conn_id,
+            "vaultId": "vault-prod",
+            "itemId": "op-item-billing",
+            "approvalId": op_approval_id,
+            "field": "username"
+        }),
+    )
+    .await;
+    assert_eq!(st_op_u, StatusCode::OK, "{op_u}");
+    assert!(!op_u.to_string().contains(op_secret_user));
+    let op_u_ref = op_u["browserReference"].as_str().unwrap().to_owned();
+
+    let (st_op_p, op_p) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "ReadCredential",
+        json!({
+            "connectionId": op_conn_id,
+            "vaultId": "vault-prod",
+            "itemId": "op-item-billing",
+            "approvalId": op_approval_id,
+            "fields": ["password", "totp"]
+        }),
+    )
+    .await;
+    assert_eq!(st_op_p, StatusCode::OK, "{op_p}");
+    assert!(!op_p.to_string().contains(op_secret_pass));
+    let op_p_ref = op_p["references"]["password"]["browserReference"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Already-consumed username must be rejected 403
+    let (st_op_replay, _) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "ReadCredential",
+        json!({
+            "connectionId": op_conn_id,
+            "vaultId": "vault-prod",
+            "itemId": "op-item-billing",
+            "approvalId": op_approval_id,
+            "field": "username"
+        }),
+    )
+    .await;
+    assert_eq!(st_op_replay, StatusCode::FORBIDDEN);
+
+    let (st_op_res, op_res) =
+        resolve_secure_fill(&app, bot_id, vec![op_u_ref.clone(), op_p_ref.clone()]).await;
+    assert_eq!(st_op_res, StatusCode::OK);
+    assert_eq!(op_res["resolved"][&op_u_ref]["value"], op_secret_user);
+    assert_eq!(op_res["resolved"][&op_p_ref]["value"], op_secret_pass);
+    assert_eq!(op_res["resolved"][&op_p_ref]["provider"], "1password");
+
+    // 7b. Cross-turn regression (Round 1 Blocking #1 & #5):
+    //     Turn 1 (`run_1`) requests approval -> Owner approves via Activity Panel
+    //     (`POST /api/v0/activity/panel/approvals/:id/approve`) -> Turn 2 (`run_2`) reads cleanly!
+    let run_1 = new_uuid_v7();
+    let run_2 = new_uuid_v7();
+    for rid in [run_1, run_2] {
+        sqlx::query(
+            "INSERT INTO runs (id, bot_id, channel_id, origin, status) VALUES ($1, $2, $3, 'user', 'running')",
+        )
+        .bind(rid)
+        .bind(bot_id)
+        .bind(dm_channel_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    }
+    let (st_cross_req, cross_req) = call_internal_tool_with_run(
+        &app,
+        bot_id,
+        dm_channel_id,
+        Some(run_1),
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "itemTitle": "Corp Portal Login",
+            "targetHostname": "portal.corp.test",
+            "fields": ["password"]
+        }),
+    )
+    .await;
+    assert_eq!(st_cross_req, StatusCode::OK, "{cross_req}");
+    let cross_approval_id = cross_req["approvalId"].as_str().unwrap().to_owned();
+
+    let (st_panel_appr, panel_appr) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/activity/panel/approvals/{cross_approval_id}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_panel_appr, StatusCode::OK, "{panel_appr}");
+
+    let (st_cross_read, cross_read) = call_internal_tool_with_run(
+        &app,
+        bot_id,
+        dm_channel_id,
+        Some(run_2),
+        "ReadCredential",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "approvalId": cross_approval_id,
+            "field": "password"
+        }),
+    )
+    .await;
+    assert_eq!(
+        st_cross_read,
+        StatusCode::OK,
+        "Cross-turn ReadCredential after Activity Panel approval MUST succeed: {cross_read}"
+    );
+    let cross_ref = cross_read["browserReference"].as_str().unwrap().to_owned();
+    let (st_cross_res, cross_res) =
+        resolve_secure_fill(&app, bot_id, vec![cross_ref.clone()]).await;
+    assert_eq!(st_cross_res, StatusCode::OK);
+    assert_eq!(cross_res["resolved"][&cross_ref]["value"], bw_secret_pass);
+
+    // 8. Verify ZERO plaintext leaked into channel_messages (DM approval cards) or approval_requests!
+    let all_msgs: Vec<String> = sqlx::query_scalar(
+        "SELECT content || ' ' || COALESCE(metadata::text, '') FROM channel_messages",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    let all_approvals: Vec<String> = sqlx::query_scalar(
+        "SELECT COALESCE(request_payload::text, '') || ' ' || COALESCE(decision_payload::text, '') FROM approval_requests",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    let combined = format!("{}\n{}", all_msgs.join("\n"), all_approvals.join("\n"));
+    for secret in [
+        master_pw,
+        bw_secret_user,
+        bw_secret_pass,
+        op_secret_user,
+        op_secret_pass,
+        "bw-client-secret-0104",
+        "op-connect-tok-0104",
+    ] {
+        assert!(!combined.contains(secret), "PG17 leaked secret '{secret}'!");
+    }
+}

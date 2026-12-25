@@ -4,6 +4,16 @@
 /// `(plugin key, locale tag, JSON overlay)` triples. The base locale `en` is applied first.
 pub(crate) const BUILTIN_LOCALE_FILES: &[(&str, &str, &str)] = &[
     (
+        "1password",
+        "en",
+        include_str!("../../plugins/1password/locales/en.json"),
+    ),
+    (
+        "1password",
+        "zh-CN",
+        include_str!("../../plugins/1password/locales/zh-CN.json"),
+    ),
+    (
         "alist-drive",
         "en",
         include_str!("../../plugins/alist-drive/locales/en.json"),

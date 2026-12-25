@@ -1,0 +1,19 @@
+{
+  "setup": {
+    "instructions": "请配置 OP_SERVICE_ACCOUNT_TOKEN（1Password 服务账户只读令牌）或自托管 1Password Connect（OP_CONNECT_HOST + OP_CONNECT_TOKEN）。每次凭据读取均强制经过主人审批。",
+    "fields": {
+      "OP_SERVICE_ACCOUNT_TOKEN": {
+        "label": "服务账户令牌",
+        "description": "在 1Password.com 创建仅授予专用保管库只读权限的服务账户时一次性生成的令牌（ops_...）。"
+      },
+      "OP_CONNECT_HOST": {
+        "label": "Connect 服务地址（可选）",
+        "description": "自托管 1Password Connect Server 地址（如 https://connect.example.com），未配置服务账户令牌时使用。"
+      },
+      "OP_CONNECT_TOKEN": {
+        "label": "Connect 访问令牌（可选）",
+        "description": "自托管 1Password Connect Server 的访问令牌。"
+      }
+    }
+  }
+}

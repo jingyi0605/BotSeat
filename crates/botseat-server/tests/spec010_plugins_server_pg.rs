@@ -2216,27 +2216,97 @@ async fn external_drafts_oauth_device_link_file_transfers_bitwarden_and_webhooks
     assert_eq!(st_ex2, StatusCode::CONFLICT);
     assert_eq!(ex2["error"]["code"], "plugin_call_outcome_unknown");
 
-    // 7. Bitwarden multi-instance per-read approval gate (`P1-1`: real Mock Vaultwarden + required lease digest + bot_id binding)
+    // 7. Bitwarden multi-instance per-read approval gate (`P1-1` & `Spec 010.4`: real EncString
+    //    Type 2 ciphertext from Mock Vaultwarden + required lease digest + bot_id binding)
     let vault_hits = Arc::new(AtomicUsize::new(0));
     let vh = Arc::clone(&vault_hits);
+    let bw_mk = botseat_plugins::connectors::derive_master_key(
+        "master-password-xyz",
+        "owner@example.com",
+        botseat_plugins::connectors::BitwardenKdfParams::Pbkdf2Sha256 { iterations: 1000 },
+    )
+    .unwrap();
+    let bw_stretched = botseat_plugins::connectors::stretch_master_key(&bw_mk).unwrap();
+    let bw_user_key = botseat_plugins::connectors::SymmetricKey {
+        enc_key: [0x33u8; 32],
+        mac_key: Some([0x44u8; 32]),
+    };
+    let mut raw_user_key = [0u8; 64];
+    raw_user_key[..32].copy_from_slice(&bw_user_key.enc_key);
+    raw_user_key[32..].copy_from_slice(bw_user_key.mac_key.as_ref().unwrap());
+    let bw_protected_key =
+        botseat_plugins::connectors::encrypt_enc_string_type2(&bw_stretched, &raw_user_key)
+            .unwrap();
+    let bw_enc_user =
+        botseat_plugins::connectors::encrypt_enc_string_type2(&bw_user_key, b"corp-user").unwrap();
+    let bw_enc_pass = botseat_plugins::connectors::encrypt_enc_string_type2(
+        &bw_user_key,
+        b"MUST_NEVER_BE_RETURNED",
+    )
+    .unwrap();
+    let bw_enc_name =
+        botseat_plugins::connectors::encrypt_enc_string_type2(&bw_user_key, b"GitHub Corp")
+            .unwrap();
+    let bw_enc_uri =
+        botseat_plugins::connectors::encrypt_enc_string_type2(&bw_user_key, b"https://github.com")
+            .unwrap();
+    let tok_key = bw_protected_key.clone();
+    let sync_key = bw_protected_key.clone();
+    let sync_name = bw_enc_name.clone();
+    let sync_uri = bw_enc_uri.clone();
     let mock_vault_base = spawn_mock(
         Router::new()
             .route(
                 "/identity/connect/token",
-                post(|| async { Json(json!({"access_token": "vw-token-live-1"})) }),
+                post(move || {
+                    let k = tok_key.clone();
+                    async move {
+                        Json(json!({
+                            "access_token": "vw-token-live-1",
+                            "Kdf": 0,
+                            "KdfIterations": 1000,
+                            "Key": k
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/sync",
+                get(move || {
+                    let k = sync_key.clone();
+                    let n = sync_name.clone();
+                    let u = sync_uri.clone();
+                    async move {
+                        Json(json!({
+                            "profile": { "email": "owner@example.com", "key": k },
+                            "ciphers": [{
+                                "id": "bw-item-1",
+                                "type": 1,
+                                "name": n,
+                                "login": {
+                                    "uris": [{ "uri": u }]
+                                }
+                            }]
+                        }))
+                    }
+                }),
             )
             .route(
                 "/api/ciphers/bw-item-1",
-                get(move |State(c): State<Arc<AtomicUsize>>| async move {
-                    c.fetch_add(1, Ordering::SeqCst);
-                    Json(json!({
-                        "id": "bw-item-1",
-                        "type": 1,
-                        "login": {
-                            "username": "corp-user",
-                            "password": "MUST_NEVER_BE_RETURNED"
-                        }
-                    }))
+                get(move |State(c): State<Arc<AtomicUsize>>| {
+                    let u = bw_enc_user.clone();
+                    let p = bw_enc_pass.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "id": "bw-item-1",
+                            "type": 1,
+                            "login": {
+                                "username": u,
+                                "password": p
+                            }
+                        }))
+                    }
                 })
                 .with_state(vh),
             ),
