@@ -124,17 +124,5 @@ impl HostBridgeDispatcher {
 /// Returns `true` only for deterministic pre-flight errors that guarantee no external side effect
 /// was initiated, so the running receipt may be safely aborted and retried with the same `call_id`.
 pub(crate) fn is_preflight_no_side_effect_error(err: &CoreError) -> bool {
-    matches!(
-        err.code(),
-        "automation_denied"
-            | "messages_off"
-            | "messages_platform_unsupported"
-            | "permission_denied"
-            | "chat_not_found"
-            | "imessage_send_invalid"
-            | "imessage_attachments_too_large"
-            | "outbox_failed"
-            | "capability_unsupported"
-            | "send_cancelled_before_dispatch"
-    )
+    botseat_core::host_bridge::is_preflight_no_side_effect_code(err.code())
 }

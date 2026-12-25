@@ -1,13 +1,13 @@
-//! Pure Rust data-only decoder for macOS Messages `attributedBody` blobs, Apple-epoch timestamps,
-//! ISO-8601 offset validation, and attachment wire metadata (`FP-093`).
+//! Pure-Rust binary decoder for macOS Messages `attributedBody` columns, Cocoa-epoch date
+//! conversion, offset-qualified ISO-8601 parsing, and sanitized attachment wire objects (`FP-093`).
 //!
-//! Supports:
-//! 1. NeXT/Foundation `typedstream` (`streamtyped` / `typedstream` v4) binary archives — extracts
-//!    plain text, `__kIMMentionConfirmedMention`, and `__kIMMessagePartAttributeName` runs.
-//! 2. Apple `bplist00` keyed archives — extracts `NS.string` / `NSString` / `NSAttributedString`.
-//! 3. Bounded byte-scan fallback (`0x01 0x2B` ... `0x86 0x84`) marking `fallback: true`.
+//! Decoding pipeline:
+//! 1. NeXT/Foundation `streamtyped` / `typedstream` (format rev 4) parser — extracts plain text,
+//!    mention metadata, and message part indices without loading Objective-C classes.
+//! 2. Binary property-list (`bplist00`) keyed archive string walker.
+//! 3. Bounded raw-byte marker scan (`0x01 0x2B` .. `0x86 0x84`) setting `fallback = true`.
 //!
-//! Zero Objective-C class instantiation; unknown classes are skipped structurally.
+//! Unrecognized Foundation classes are bypassed structurally without dynamic instantiation.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -47,7 +47,7 @@ fn strip_placeholders(s: &str) -> String {
 }
 
 // =============================================================================
-// Pure Rust typedstream (NSArchiver "streamtyped" / "typedstream" v4) Reader
+// Pure-Rust NeXT/Cocoa Format-4 Binary Archive Reader
 // =============================================================================
 
 const TAG_INTEGER_2: i8 = -127;
@@ -139,7 +139,7 @@ fn split_encodings(encoding: &str) -> Result<Vec<String>, &'static str> {
             j += 1;
         }
         if depth != 0 || j >= bytes.len() {
-            return Err("Unbalanced type encoding");
+            return Err("malformed_type_descriptor");
         }
         parts.push(encoding[i..=j].to_owned());
         i = j + 1;
@@ -180,13 +180,13 @@ impl<'a> TypedStreamReader<'a> {
         let version = reader.read_integer(false, None)?;
         let sig_len = reader.read_integer(false, None)?;
         if version != 4 || sig_len != 11 {
-            return Err("Unsupported typedstream header");
+            return Err("bad_archive_header");
         }
         let sig = reader.exact(11)?;
         if sig == b"streamtyped" {
             reader.little_endian = true;
         } else if sig != b"typedstream" {
-            return Err("Unsupported typedstream signature");
+            return Err("bad_archive_magic");
         }
         let _system_version = reader.read_integer(false, None)?;
         Ok(reader)
@@ -197,9 +197,9 @@ impl<'a> TypedStreamReader<'a> {
     }
 
     fn exact(&mut self, len: usize) -> Result<&'a [u8], &'static str> {
-        let end = self.pos.checked_add(len).ok_or("Typedstream overflow")?;
+        let end = self.pos.checked_add(len).ok_or("stream_offset_overflow")?;
         if end > self.data.len() {
-            return Err("Truncated typedstream");
+            return Err("stream_eof");
         }
         let slice = &self.data[self.pos..end];
         self.pos = end;
@@ -239,7 +239,7 @@ impl<'a> TypedStreamReader<'a> {
                     (false, false) => u32::from_be_bytes(arr) as i64,
                 })
             }
-            _ => Err("Unexpected typedstream integer tag"),
+            _ => Err("invalid_int_marker"),
         }
     }
 
@@ -273,7 +273,7 @@ impl<'a> TypedStreamReader<'a> {
         }
         let len = self.read_integer(false, Some(h))?;
         if len < 0 {
-            return Err("Negative unshared length");
+            return Err("negative_slice_len");
         }
         Ok(Some(self.exact(len as usize)?.to_vec()))
     }
@@ -284,13 +284,13 @@ impl<'a> TypedStreamReader<'a> {
             return Ok(None);
         }
         if h == TAG_NEW {
-            let val = self.read_unshared(None)?.ok_or("Nil shared string")?;
+            let val = self.read_unshared(None)?.ok_or("missing_shared_bytes")?;
             self.strings.push(val.clone());
             return Ok(Some(val));
         }
         let idx = self.read_integer(true, Some(h))? - REFERENCE_BASE;
         if idx < 0 || (idx as usize) >= self.strings.len() {
-            return Err("Dangling shared string reference");
+            return Err("bad_string_backref");
         }
         Ok(Some(self.strings[idx as usize].clone()))
     }
@@ -298,7 +298,7 @@ impl<'a> TypedStreamReader<'a> {
     fn read_reference(&mut self, h: i8) -> Result<TsValue, &'static str> {
         let idx = self.read_integer(true, Some(h))? - REFERENCE_BASE;
         if idx < 0 || (idx as usize) >= self.objects.len() {
-            return Err("Dangling object reference");
+            return Err("bad_object_backref");
         }
         Ok(self.objects[idx as usize].clone())
     }
@@ -308,12 +308,12 @@ impl<'a> TypedStreamReader<'a> {
         supplied: Option<i8>,
         expected: Option<&str>,
     ) -> Result<Vec<TsValue>, &'static str> {
-        let enc_bytes = self.read_shared(supplied)?.ok_or("Nil type encoding")?;
+        let enc_bytes = self.read_shared(supplied)?.ok_or("missing_type_spec")?;
         let encoding: String = enc_bytes.iter().map(|&b| b as char).collect();
         if let Some(exp) = expected
             && encoding != exp
         {
-            return Err("Unexpected type encoding");
+            return Err("mismatched_type_spec");
         }
         let parts = split_encodings(&encoding)?;
         let mut out = Vec::with_capacity(parts.len());
@@ -326,14 +326,14 @@ impl<'a> TypedStreamReader<'a> {
     fn read_only(&mut self, expected: &str) -> Result<TsValue, &'static str> {
         let mut vals = self.read_group(None, Some(expected))?;
         if vals.is_empty() {
-            return Err("Empty group");
+            return Err("empty_value_group");
         }
         Ok(vals.remove(0))
     }
 
     fn read_value(&mut self, encoding: &str) -> Result<TsValue, &'static str> {
         if self.depth > 128 {
-            return Err("Typedstream nesting limit exceeded");
+            return Err("archive_depth_exceeded");
         }
         self.depth += 1;
         let res = self.read_value_inner(encoding);
@@ -419,7 +419,7 @@ impl<'a> TypedStreamReader<'a> {
                 }
                 Ok(TsValue::List(items))
             }
-            _ => Err("Unsupported type encoding"),
+            _ => Err("unrecognized_type_tag"),
         }
     }
 
@@ -473,7 +473,7 @@ impl<'a> TypedStreamReader<'a> {
         self.objects.push(TsValue::Nil);
         let cls = self
             .read_archived_class(None)?
-            .ok_or("Object without a class")?;
+            .ok_or("missing_object_class")?;
         let val = self.initialize_object(&cls)?;
         self.objects[slot_idx] = val.clone();
         Ok(val)
@@ -481,7 +481,7 @@ impl<'a> TypedStreamReader<'a> {
 
     fn expect_end(&mut self) -> Result<(), &'static str> {
         if self.head(None)? != TAG_END_OF_OBJECT {
-            return Err("Expected end of object");
+            return Err("missing_object_terminator");
         }
         Ok(())
     }
@@ -489,7 +489,7 @@ impl<'a> TypedStreamReader<'a> {
     fn initialize_object(&mut self, cls: &ArchivedClass) -> Result<TsValue, &'static str> {
         let require_version = |wanted: i64| -> Result<(), &'static str> {
             if cls.version != wanted {
-                Err("Unsupported class version")
+                Err("unsupported_class_revision")
             } else {
                 Ok(())
             }
@@ -500,7 +500,7 @@ impl<'a> TypedStreamReader<'a> {
                 require_version(1)?;
                 let raw = match self.read_only("+")? {
                     TsValue::Bytes(b) => b,
-                    _ => return Err("String without bytes"),
+                    _ => return Err("missing_string_payload"),
                 };
                 self.expect_end()?;
                 let text = String::from_utf8_lossy(&raw).into_owned();
@@ -512,7 +512,7 @@ impl<'a> TypedStreamReader<'a> {
                 let string = first_group
                     .first()
                     .and_then(TsValue::as_string)
-                    .ok_or("Attributed string without a string")?
+                    .ok_or("missing_attributed_text")?
                     .to_owned();
                 let total_utf16 = string.encode_utf16().count();
                 let mut runs = Vec::new();
@@ -521,12 +521,12 @@ impl<'a> TypedStreamReader<'a> {
                 while cursor_utf16 < total_utf16 {
                     let pair = self.read_group(None, None)?;
                     if pair.len() < 2 {
-                        return Err("Invalid attribute run");
+                        return Err("malformed_span_entry");
                     }
                     let ref_id = pair[0].as_i64().unwrap_or(0);
-                    let run_len = pair[1].as_i64().ok_or("Invalid attribute run length")?;
+                    let run_len = pair[1].as_i64().ok_or("invalid_span_len")?;
                     if run_len <= 0 {
-                        return Err("Invalid attribute run length");
+                        return Err("non_positive_span_len");
                     }
                     if let std::collections::btree_map::Entry::Vacant(e) =
                         shared_attrs.entry(ref_id)
@@ -632,7 +632,7 @@ impl<'a> TypedStreamReader<'a> {
     fn read_attributes_dict(&mut self) -> Result<BTreeMap<String, TsValue>, &'static str> {
         let group = self.read_group(None, None)?;
         let Some(TsValue::Dict(entries)) = group.into_iter().next() else {
-            return Err("Attributes are not a dictionary");
+            return Err("expected_attribute_map");
         };
         let mut map = BTreeMap::new();
         for (k, v) in entries {
@@ -656,7 +656,7 @@ fn decode_typedstream(bytes: &[u8]) -> Result<MessageBody, &'static str> {
         groups.push(reader.read_group(None, None)?);
     }
     if groups.len() != 1 || groups[0].len() != 1 {
-        return Err("Archive must hold exactly one root value");
+        return Err("single_root_object_required");
     }
     match &groups[0][0] {
         TsValue::AttributedString { string, runs } => {
@@ -1026,13 +1026,16 @@ pub fn message_ms_sql(column: &str) -> String {
     )
 }
 
-/// Parse an ISO-8601 timestamp carrying an explicit timezone offset (`Z` or `±HH:MM` / `±HHMM`).
+/// Parse an RFC-3339 / ISO-8601 timestamp string that includes an explicit UTC or numeric offset.
 pub fn iso_ms(value: Option<&Value>, field_name: &str) -> Result<i64, CoreError> {
-    let Some(s) = value.and_then(Value::as_str) else {
-        return Err(CoreError::validation(
+    let invalid = || {
+        CoreError::validation(
             "invalid_timestamp",
-            format!("{field_name} must be an ISO-8601 timestamp with an offset"),
-        ));
+            format!("Field '{field_name}' requires an RFC-3339 date-time with timezone offset."),
+        )
+    };
+    let Some(s) = value.and_then(Value::as_str) else {
+        return Err(invalid());
     };
     let trimmed = s.trim();
     let has_offset = trimmed.ends_with('Z')
@@ -1042,17 +1045,9 @@ pub fn iso_ms(value: Option<&Value>, field_name: &str) -> Result<i64, CoreError>
             && trimmed.as_bytes()[trimmed.len() - 3] == b':')
         || (trimmed.len() >= 5 && matches!(trimmed.as_bytes()[trimmed.len() - 5], b'+' | b'-'));
     if !has_offset {
-        return Err(CoreError::validation(
-            "invalid_timestamp",
-            format!("{field_name} must be an ISO-8601 timestamp with an offset"),
-        ));
+        return Err(invalid());
     }
-    let dt = DateTime::parse_from_rfc3339(trimmed).map_err(|_| {
-        CoreError::validation(
-            "invalid_timestamp",
-            format!("{field_name} must be an ISO-8601 timestamp with an offset"),
-        )
-    })?;
+    let dt = DateTime::parse_from_rfc3339(trimmed).map_err(|_| invalid())?;
     Ok(dt.timestamp_millis())
 }
 

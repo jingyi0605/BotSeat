@@ -17,8 +17,8 @@ use botseat_core::enums::{
 };
 use botseat_core::host_bridge::{
     FrozenMessageAttachment, HostMachineCapabilities, MESSAGES_SEND_FILES_TOOL,
-    MESSAGES_SEND_MAX_BYTES, MessagesSend, messages_send_recipient, validate_message_send,
-    validate_messages_send_files,
+    MESSAGES_SEND_MAX_BYTES, MessagesSend, is_deterministic_pre_send_rejection_code,
+    messages_send_recipient, validate_message_send, validate_messages_send_files,
 };
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{ApprovalRequest, Bot, EnqueueJob, HostMachine, NewEvent};
@@ -184,7 +184,7 @@ pub async fn select_and_authorize_messages_machine(
                 if any_supported_mac {
                     return Err(ApiError::conflict(
                         "messages_off",
-                        "Messages is turned off in Settings → Computer → Messages on your Mac.",
+                        "Messages integration is disabled on the connected Mac; turn it on in BotSeat desktop settings.",
                     ));
                 }
                 let any_explicit_unsupported = online_desktops.iter().any(|m| {
@@ -221,7 +221,7 @@ pub async fn select_and_authorize_messages_machine(
         return Err(ApiError::conflict(
             "messages_machine_offline",
             format!(
-                "{} is offline. Open BotSeat on that Mac and try again.",
+                "{} is currently disconnected; launch the BotSeat desktop client on that Mac first.",
                 machine.display_name
             ),
         ));
@@ -380,7 +380,7 @@ async fn freeze_attachments(
             return Err(ApiError::custom(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "imessage_attachments_too_large",
-                "Attachments exceed 25 MiB in total",
+                "Combined attachment payload exceeds the 25 MiB delivery ceiling.",
                 false,
             ));
         }
@@ -787,7 +787,7 @@ pub async fn mutate_imessage_send_core(
     let Some(row) = row else {
         return Err(ApiError::conflict(
             "imessage_send_unavailable",
-            "Text approval card not found",
+            "Approval card for this Messages delivery could not be located.",
         ));
     };
     let archived_at: Option<DateTime<Utc>> = row.try_get("archived_at")?;
@@ -801,7 +801,7 @@ pub async fn mutate_imessage_send_core(
     {
         return Err(ApiError::conflict(
             "imessage_send_unavailable",
-            "Text approval card not found",
+            "Approval card for this Messages delivery is no longer active.",
         ));
     }
 
@@ -865,7 +865,7 @@ pub async fn mutate_imessage_send_core(
         if !stored.allowable || stored.to.is_none() {
             return Err(ApiError::conflict(
                 "imessage_send_unavailable",
-                "Only a text to one recipient can be allowed",
+                "Per-recipient allowlisting applies only to single-recipient deliveries.",
             ));
         }
         let grants_repo = HostMachineGrantsRepo::new(state.pool.clone());
@@ -966,7 +966,7 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
             state,
             message_id,
             &format!(
-                "{} is unavailable. Reconnect that Mac, then press Send again.",
+                "{} is no longer connected. Reconnect that Mac and retry approval.",
                 stored.machine_label
             ),
         )
@@ -981,7 +981,7 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
             state,
             message_id,
             &format!(
-                "{} is offline. Open BotSeat on that Mac, then press Send again.",
+                "{} is currently disconnected. Start BotSeat on that Mac and retry approval.",
                 stored.machine_label
             ),
         )
@@ -1043,10 +1043,10 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
                     state,
                     message_id,
                     "failed",
-                    "Nothing was sent: Attachment content cannot be verified.",
+                    "Delivery aborted prior to sending: frozen attachment snapshot is missing.",
                     wake,
                     !wake,
-                    Some(json!({ "sendError": "Attachment content cannot be verified" })),
+                    Some(json!({ "sendError": "Frozen attachment snapshot could not be loaded" })),
                 )
                 .await;
             }
@@ -1057,10 +1057,10 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
                 state,
                 message_id,
                 "failed",
-                "Nothing was sent: Attachment content cannot be verified.",
+                "Delivery aborted prior to sending: frozen attachment SHA-256 verification failed.",
                 wake,
                 !wake,
-                Some(json!({ "sendError": "Attachment content cannot be verified" })),
+                Some(json!({ "sendError": "Frozen attachment digest mismatch" })),
             )
             .await;
         }
@@ -1103,7 +1103,7 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
             let seen = if result.get("verified").and_then(Value::as_bool) == Some(true) {
                 "Observed in the local Messages log."
             } else {
-                "Not yet observed in the local Messages log; do not resend automatically."
+                "Not yet observed in the local Messages log; avoid retrying automatically."
             };
             let outcome = format!("{how} {seen}\n{result}");
             settle_imessage_send(
@@ -1119,75 +1119,88 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
         }
         Err(err) => {
             let (code, reason_str) = api_error_parts(&err);
-            let reason = reason_str.to_owned();
-            let lower = reason.to_ascii_lowercase();
-            if code == "send_uncertain"
-                || code == "action_receipt_uncertain"
-                || code == "machine_disconnected"
-                || lower.contains("could not be confirmed")
-                || lower.contains("disconnected")
-                || lower.contains("already dispatched")
-            {
-                return settle_imessage_send(
-                    state,
-                    message_id,
-                    "unknown",
-                    UNCONFIRMED_OUTCOME,
-                    wake,
-                    !wake,
-                    None,
-                )
-                .await;
+            match classify_imessage_send_error(
+                code,
+                reason_str,
+                &stored.machine_label,
+                !stored.attachments.is_empty(),
+            ) {
+                IMessageSendErrorDisposition::Reopen(msg) => {
+                    reopen_imessage_send(state, message_id, &msg).await
+                }
+                IMessageSendErrorDisposition::Failed(detail) => {
+                    let bounded_err: String = detail.chars().take(500).collect();
+                    settle_imessage_send(
+                        state,
+                        message_id,
+                        "failed",
+                        &format!(
+                            "Delivery failed before sending: {} rejected the request ({detail}).",
+                            stored.machine_label
+                        ),
+                        wake,
+                        !wake,
+                        Some(json!({ "sendError": bounded_err })),
+                    )
+                    .await
+                }
+                IMessageSendErrorDisposition::Unknown => {
+                    settle_imessage_send(
+                        state,
+                        message_id,
+                        "unknown",
+                        UNCONFIRMED_OUTCOME,
+                        wake,
+                        !wake,
+                        None,
+                    )
+                    .await
+                }
             }
-            if code == "messages_off" || lower.contains("integration is disabled") {
-                return reopen_imessage_send(
-                    state,
-                    message_id,
-                    &format!(
-                        "Messages integration is disabled on {}. Enable it under BotSeat Settings -> Computer -> Messages on that Mac, then retry.",
-                        stored.machine_label
-                    ),
-                )
-                .await;
-            }
-            if code == "automation_denied" || lower.contains("automation") {
-                return reopen_imessage_send(
-                    state,
-                    message_id,
-                    &format!(
-                        "{} requires macOS Automation permission for Messages. Grant it in BotSeat Settings -> Computer -> Messages on that Mac, then retry.",
-                        stored.machine_label
-                    ),
-                )
-                .await;
-            }
-            let detail = if !stored.attachments.is_empty()
-                && (code == "capability_unsupported"
-                    || lower.contains("unknown desktop capability"))
-            {
-                format!(
-                    "Upgrade the BotSeat desktop client on {} to support attachment delivery.",
-                    stored.machine_label
-                )
-            } else {
-                reason
-            };
-            let bounded_err: String = detail.chars().take(500).collect();
-            settle_imessage_send(
-                state,
-                message_id,
-                "failed",
-                &format!(
-                    "Delivery failed before sending: {} rejected the request ({detail}).",
-                    stored.machine_label
-                ),
-                wake,
-                !wake,
-                Some(json!({ "sendError": bounded_err })),
-            )
-            .await
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IMessageSendErrorDisposition {
+    Reopen(String),
+    Failed(String),
+    Unknown,
+}
+
+/// Fail-safe error disposition for `deliver_imessage_send` (`M1`):
+/// - `messages_off` / `automation_denied`: reopen approval card to `pending` so user can fix and retry.
+/// - Explicit deterministic pre-send rejections (synced with `botseat-core`): settle as `failed`.
+/// - EVERYTHING ELSE (relay timeout/cancel, invalid response, in-flight/uncertain receipt,
+///   native command timeout, disconnect, unknown 5xx): settle as `unknown` (`UNCONFIRMED_OUTCOME`)
+///   so neither the UI nor the bot ever retries a possibly-delivered message.
+pub(crate) fn classify_imessage_send_error(
+    code: &str,
+    reason: &str,
+    machine_label: &str,
+    has_attachments: bool,
+) -> IMessageSendErrorDisposition {
+    if code == "messages_off" {
+        return IMessageSendErrorDisposition::Reopen(format!(
+            "Messages integration is disabled on {machine_label}. Enable it under BotSeat Settings -> Computer -> Messages on that Mac, then retry."
+        ));
+    }
+    if code == "automation_denied" {
+        return IMessageSendErrorDisposition::Reopen(format!(
+            "{machine_label} requires macOS Automation permission for Messages. Grant it in BotSeat Settings -> Computer -> Messages on that Mac, then retry."
+        ));
+    }
+    if is_deterministic_pre_send_rejection_code(code) {
+        let detail = if has_attachments && code == "capability_unsupported" {
+            format!(
+                "Upgrade the BotSeat desktop client on {machine_label} to support attachment delivery."
+            )
+        } else {
+            reason.to_owned()
+        };
+        return IMessageSendErrorDisposition::Failed(detail);
+    }
+    IMessageSendErrorDisposition::Unknown
 }
 
 async fn reopen_imessage_send(
@@ -1431,4 +1444,51 @@ async fn load_message_view(state: &AppState, message_id: Uuid) -> ApiResult<Valu
         "createdAt": row.try_get::<DateTime<Utc>, _>("created_at")?,
         "updatedAt": row.try_get::<DateTime<Utc>, _>("updated_at")?,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use botseat_core::host_bridge::PREFLIGHT_DETERMINISTIC_FAILURE_CODES;
+
+    #[test]
+    fn classify_imessage_send_error_defaults_ambiguous_errors_to_unknown() {
+        for ambiguous in [
+            "machine_request_timeout",
+            "machine_request_cancelled",
+            "messages_response_invalid",
+            "action_receipt_in_flight",
+            "action_receipt_uncertain",
+            "send_uncertain",
+            "native_command_timeout",
+            "machine_disconnected",
+            "internal_error",
+            "unknown_5xx_code",
+        ] {
+            assert_eq!(
+                classify_imessage_send_error(ambiguous, "transport glitch", "Studio Mac", false),
+                IMessageSendErrorDisposition::Unknown,
+                "ambiguous error '{ambiguous}' must settle as unknown to prevent double-send"
+            );
+        }
+
+        for deterministic in PREFLIGHT_DETERMINISTIC_FAILURE_CODES {
+            assert!(
+                matches!(
+                    classify_imessage_send_error(deterministic, "rejected", "Studio Mac", false),
+                    IMessageSendErrorDisposition::Failed(_)
+                ),
+                "deterministic pre-send rejection '{deterministic}' must settle as failed"
+            );
+        }
+
+        assert!(matches!(
+            classify_imessage_send_error("messages_off", "off", "Studio Mac", false),
+            IMessageSendErrorDisposition::Reopen(_)
+        ));
+        assert!(matches!(
+            classify_imessage_send_error("automation_denied", "-1743", "Studio Mac", false),
+            IMessageSendErrorDisposition::Reopen(_)
+        ));
+    }
 }

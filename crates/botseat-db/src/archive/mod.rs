@@ -248,6 +248,20 @@ impl PortableArchive {
                 {
                     obj.remove("tsv");
                 }
+                // Spec 013.2 (`m6`): never serialize personal Messages auto-send flags or recipient
+                // allowlist PII into exported Portable Archive JSONL snapshots (import also resets).
+                if table == "host_machines"
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    obj.insert(
+                        "messages_send_without_asking".to_owned(),
+                        Value::Bool(false),
+                    );
+                    obj.insert(
+                        "messages_allowed_recipients".to_owned(),
+                        Value::Array(Vec::new()),
+                    );
+                }
                 let line = serde_json::to_string(&val)?;
                 buf.extend_from_slice(line.as_bytes());
                 buf.push(b'\n');

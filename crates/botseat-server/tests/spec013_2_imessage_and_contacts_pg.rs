@@ -823,6 +823,94 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
         "settled imessage card must enqueue exactly 1 Spec 005 wake job"
     );
 
+    // 7b. M1 PG17 regression: ambiguous errors (e.g. native_command_timeout) settle as "unknown"
+    // with UNCONFIRMED_OUTCOME and wake the bot; deterministic pre-send rejections (chat_not_found)
+    // settle as "failed".
+    let ambig_card = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            None,
+            "SendIMessage",
+            json!({
+                "machineId": machine_id,
+                "to": "+14155550134",
+                "text": "Ambiguous timeout test",
+            }),
+        ))
+        .await,
+    )
+    .await;
+    let ambig_msg_id = ambig_card["result"]["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    runner.push_send_outcome(Err(NativeCmdError::new(
+        "native_command_timeout",
+        "Native helper 'osascript' timed out after 60s.",
+    )));
+    let ambig_resp = response_json(
+        app.send(json_req(
+            "POST",
+            &format!("/api/channel-messages/{ambig_msg_id}/imessage-send"),
+            json!({ "action": "send" }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(ambig_resp["message"]["metadata"]["cardState"], "unknown");
+    assert!(
+        ambig_resp["message"]["metadata"]["outcomeText"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ChatItems"),
+        "unknown settlement must instruct bot to inspect thread via ChatItems"
+    );
+    let ambig_wake_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'imessage_send_settled' AND payload->>'messageId' = $1 AND payload->>'cardState' = 'unknown'",
+    )
+    .bind(&ambig_msg_id)
+    .fetch_one(&app.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        ambig_wake_count, 1,
+        "unknown settlement must wake bot with unconfirmed outcome"
+    );
+
+    let det_card = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            None,
+            "SendIMessage",
+            json!({
+                "machineId": machine_id,
+                "to": "+14155550134",
+                "text": "Deterministic pre-send rejection test",
+            }),
+        ))
+        .await,
+    )
+    .await;
+    let det_msg_id = det_card["result"]["messageId"].as_str().unwrap().to_owned();
+    runner.push_send_outcome(Err(NativeCmdError::new(
+        "chat_not_found",
+        "Target conversation GUID was not found in Messages.",
+    )));
+    let det_resp = response_json(
+        app.send(json_req(
+            "POST",
+            &format!("/api/channel-messages/{det_msg_id}/imessage-send"),
+            json!({ "action": "send" }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(det_resp["message"]["metadata"]["cardState"], "failed");
+
     // 8. M7 + m12: Origin allowlist & subagent blocking & ReadIMessages redirect
     let read_im_resp = app
         .send(internal_tool_req(
@@ -1193,6 +1281,17 @@ async fn enterprise_isolation_handover_grant_revocation_and_archive_import_reset
     )
     .await
     .unwrap();
+
+    // m6: Verify exported host_machines.jsonl strips PII allowlists & standing auto-send flags at export time too!
+    let exported_jsonl =
+        std::fs::read_to_string(archive_dir.join("data/host_machines.jsonl")).unwrap();
+    assert!(
+        !exported_jsonl.contains("+14155550134") && !exported_jsonl.contains("Maya"),
+        "exported host_machines.jsonl must not contain recipient allowlist PII: {exported_jsonl}"
+    );
+    let exported_row: Value = serde_json::from_str(exported_jsonl.lines().next().unwrap()).unwrap();
+    assert_eq!(exported_row["messages_send_without_asking"], false);
+    assert_eq!(exported_row["messages_allowed_recipients"], json!([]));
 
     // Import into a brand new clean PG17 app
     let target_app = personal_app_no_auth().await;

@@ -336,7 +336,9 @@ impl HostCapabilityHandler for MacMessagesCapabilityHandler {
                     .await
             }
             "SendIMessage" | MESSAGES_SEND_FILES_TOOL => {
-                // Pre-flight validation and Automation grant check before taking a receipt.
+                // Pre-flight validation and authoritative TCC.db Automation check before taking a receipt.
+                // Never hard-block an explicit owner-approved send solely on a stale in-memory observation
+                // when Full Disk Access is unavailable (`M2`): only hard-block when TCC.db itself reports Denied.
                 if req.tool == MESSAGES_SEND_FILES_TOOL {
                     let atts = validate_messages_send_files(req.arguments.get("attachments"))?;
                     if atts.is_empty() {
@@ -346,8 +348,9 @@ impl HostCapabilityHandler for MacMessagesCapabilityHandler {
                         ));
                     }
                 }
-                let perms = self.access.permissions(Duration::ZERO, &cancel).await;
-                if perms.automation == MessagesGrantState::Denied {
+                if self.access.tcc_recorded_automation(&cancel).await
+                    == Some(MessagesGrantState::Denied)
+                {
                     return Err(CoreError::forbidden(
                         "automation_denied",
                         "macOS Automation permission for Messages is denied on this Mac.",
@@ -664,24 +667,19 @@ mod tests {
         assert_eq!(first_err.code(), "automation_denied");
         assert_eq!(runner.send_calls.load(Ordering::SeqCst), 1);
 
-        // Pre-flight gate blocks while still denied without calling osascript again
-        let blocked_err = dispatcher
-            .dispatch_capability(&req, CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert_eq!(blocked_err.code(), "automation_denied");
-        assert_eq!(runner.send_calls.load(Ordering::SeqCst), 1);
-
-        // User grants Automation permission
-        access.note_automation(MessagesGrantState::Granted).await;
-
-        // 2nd attempt with the EXACT SAME callId succeeds and completes the receipt
+        // M2: Without FDA / readable TCC.db, a retry after the owner grants Automation in System Settings
+        // MUST NOT be hard-blocked by the stale in-memory Denied observation: it runs osascript again,
+        // succeeds on the SAME callId, and refreshes observed automation state to Granted!
         let ok = dispatcher
             .dispatch_capability(&req, CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(ok["kind"], "send");
         assert_eq!(runner.send_calls.load(Ordering::SeqCst), 2);
+        let refreshed_perms = access
+            .permissions_macos(Duration::ZERO, &CancellationToken::new())
+            .await;
+        assert_eq!(refreshed_perms.automation, MessagesGrantState::Granted);
 
         // 3rd attempt with same callId replays cached result without re-sending
         let replay = dispatcher
@@ -690,5 +688,77 @@ mod tests {
             .unwrap();
         assert_eq!(replay["kind"], "send");
         assert_eq!(runner.send_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn tcc_db_recorded_denial_blocks_preflight_without_calling_osascript() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tcc_path = tmp.path().join("TCC.db");
+        std::fs::write(&tcc_path, b"stub").unwrap();
+
+        struct TccDeniedRunner {
+            osascript_send_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl NativeCommandRunner for TccDeniedRunner {
+            async fn run(
+                &self,
+                program: &str,
+                args: &[String],
+                _stdin: Option<&[u8]>,
+                _timeout: Duration,
+                _cancel: &CancellationToken,
+            ) -> Result<String, NativeCmdError> {
+                if program.ends_with("sqlite3") {
+                    return Ok(json!([{"auth_value": 0}]).to_string());
+                }
+                if program == "/usr/bin/osascript" && args.join(" ").contains("Messages") {
+                    self.osascript_send_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok("submitted".to_owned())
+            }
+        }
+
+        let runner = Arc::new(TccDeniedRunner {
+            osascript_send_calls: AtomicUsize::new(0),
+        });
+        let access = Arc::new(MessagesAccess::new(
+            runner.clone(),
+            tmp.path().to_path_buf(),
+            tcc_path,
+            vec!["com.botseat.desktop".to_owned()],
+        ));
+        let handler = MacMessagesCapabilityHandler::new(
+            MessagesBridgeConfig {
+                platform_supported: true,
+            },
+            true,
+            access,
+            Arc::new(MacMessages::new(
+                runner.clone(),
+                tmp.path().to_path_buf(),
+                tmp.path().join("outbox"),
+            )),
+            Arc::new(MacContacts::new(runner.clone())),
+            None,
+        );
+
+        let err = handler
+            .handle(
+                &CapabilityDispatchRequest {
+                    bot_id: "bot-1".to_owned(),
+                    call_id: "imessage-send:tcc-blocked".to_owned(),
+                    machine_id: None,
+                    tool: "SendIMessage".to_owned(),
+                    arguments: json!({"to": "+15555550100", "text": "Blocked by TCC"}),
+                    idempotent_side_effect: false,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "automation_denied");
+        assert_eq!(runner.osascript_send_calls.load(Ordering::SeqCst), 0);
     }
 }

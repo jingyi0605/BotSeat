@@ -70,6 +70,31 @@ impl MessagesAccess {
         *self.cached.lock().await = None;
     }
 
+    /// Clear any stale in-memory Automation denial observation (e.g., when the owner opens
+    /// macOS System Settings to grant Automation while Full Disk Access is unavailable).
+    pub async fn reset_automation_observation(&self) {
+        *self.automation_observed.lock().await = MessagesGrantState::Unknown;
+        *self.cached.lock().await = None;
+    }
+
+    /// Authoritative TCC.db-backed Automation status. Returns `Some(...)` ONLY when macOS
+    /// `TCC.db` itself can be read and verified (Full Disk Access present); returns `None` when
+    /// TCC.db cannot be inspected so callers never hard-block retries on stale in-memory state.
+    pub async fn tcc_recorded_automation(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Option<MessagesGrantState> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cancel;
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.recorded_automation(cancel).await
+        }
+    }
+
     /// Read macOS's own recorded Automation grant from the user TCC database (requires FDA).
     /// Returns `None` when unreadable or when no bundle IDs are configured.
     async fn recorded_automation(&self, cancel: &CancellationToken) -> Option<MessagesGrantState> {
@@ -242,6 +267,9 @@ impl MessagesAccess {
                     if current.automation == MessagesGrantState::Denied {
                         self.open_system_settings("Privacy_Automation", cancel)
                             .await;
+                        // Reset stale in-memory denial so returning from System Settings does not
+                        // lock out subsequent sends when Full Disk Access is absent.
+                        self.reset_automation_observation().await;
                     } else {
                         let res = self
                             .runner

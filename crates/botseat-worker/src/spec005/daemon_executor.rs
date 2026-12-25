@@ -2198,6 +2198,9 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let live_has_sandbox = sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some();
         let live_supports_browser = live_has_sandbox && sandbox.supports_browser();
         let live_supports_screen = live_has_sandbox && sandbox.supports_screen();
+        // Spec 013.2 (`m7`): intentionally DB-only at Epoch freeze so brief Wi-Fi/relay reconnects
+        // never churn `FrozenToolPlan.has_messages` or bust the prompt prefix cache; authoritative
+        // live online status & `HostMachineGrant` enforcement still run at every tool invocation.
         let live_has_messages = if existing_freeze.is_some() || internal_ctx.is_enterprise {
             false
         } else {

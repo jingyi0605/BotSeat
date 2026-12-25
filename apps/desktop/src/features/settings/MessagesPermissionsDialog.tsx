@@ -142,6 +142,7 @@ export function MessagesPermissionsDialog({
         if (
           key !== "fullDiskAccess" &&
           before &&
+          resolveGrantState(before, key) !== "denied" &&
           resolveGrantState(before, key) === resolveGrantState(next, key) &&
           resolveGrantState(next, key) !== "granted"
         ) {

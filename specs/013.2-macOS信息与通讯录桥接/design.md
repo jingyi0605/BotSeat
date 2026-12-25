@@ -243,3 +243,16 @@ flowchart LR
 1. **新消息到达自动唤醒机器人（New-Message Wake / Inbound Push Watch）**：
    - **背景**：是否需要监听 macOS `chat.db` WAL/文件变更，在收到新短信/iMessage 时自动向指定机器人推送事件并唤醒一轮对话？
    - **当前决策**：**暂不实现（保留为待决问题）**。原因包括：持续轮询/监听 `chat.db` 涉及隐私范围界定（哪些联系人/群聊可触发自动唤醒）、防死循环（避免机器人回复或群聊高频消息触发雪崩唤醒）、以及与定时 Routine / 主动触发策略的统一治理。待产品确认准入白名单与防风暴规则后再另立子 Spec 评估实施。
+
+### 8.3 `FrozenToolPlan.has_messages` 仅基于 DB 持久化能力冻结（非瞬时在线态）
+
+- **决策**：Worker 在 Compaction Epoch 冻结 `FrozenToolPlan.has_messages` 时，仅校验个人空间下是否存在已启用 Messages 能力的桌面宿主机记录（`host_machines.enabled = true` 且 `capabilities->'extensions'->'messages'` 中 `supported = true` 且 `enabled = true`），**刻意不耦合瞬时 relay 在线心跳窗口**。
+- **理由**：防止 Mac 短暂休眠、Wi-Fi 抖动或 relay 重连导致跨 Epoch 工具集抖动和前缀缓存失效；实际调用时的在线检查与 `HostMachineGrant` 实时鉴权仍由服务端 `select_and_authorize_messages_machine` 权威把关（离线时明确返回 `messages_machine_offline`）。
+
+### 8.4 与 `main` 及并行分支合并说明
+
+- 干跑 `git merge-tree` 对比 `main`（`f525de5`）零冲突（包括与 Spec 010.4 共享的 6 个文件：`subagent/dispatch.rs`、`activity/panel.rs`、`internal_tools.rs`、`daemon_executor.rs`、`internal_tool_bridge.rs`、`relay.rs`）。
+- 已知并行分支文件交集（合并时需关注自动合并结果）：
+  - `spec/010.7-signal`：`crates/botseat-db/src/archive/mod.rs`
+  - `spec/010.8-slack`：`apps/desktop/src/lib/{api-client,types}.ts`、`crates/botseat-db/src/archive/mod.rs`、`crates/botseat-worker/src/spec005/daemon_executor.rs`、`crates/botseat-worker/src/turn_worker.rs`
+  - `spec/012-remaining`：`apps/desktop/src-tauri/src/lib.rs`、`apps/desktop/src/features/chat/ChatView.tsx`、`apps/desktop/src/lib/host-bridge.ts`

@@ -14,6 +14,36 @@ pub const MESSAGES_SEND_FILES_TOOL: &str = "SendIMessageWithAttachments";
 pub const MESSAGES_RECIPIENT_NAME_MAX_CHARS: usize = 80;
 pub const CONTACTS_MAX_RESULTS: usize = 200;
 
+/// Pre-flight error codes where Messages delivery did not start and the approval card should
+/// reopen to `pending` so the owner can fix settings/permissions and press Send again.
+pub const PREFLIGHT_REOPEN_ERROR_CODES: &[&str] = &["messages_off", "automation_denied"];
+
+/// Deterministic pre-send rejection codes guaranteeing no message or attachment was dispatched
+/// to `Messages.app`, shared across host-bridge receipt abortion and server card settlement.
+pub const PREFLIGHT_DETERMINISTIC_FAILURE_CODES: &[&str] = &[
+    "chat_not_found",
+    "imessage_send_invalid",
+    "imessage_attachments_too_large",
+    "messages_platform_unsupported",
+    "capability_unsupported",
+    "permission_denied",
+    "outbox_failed",
+    "send_cancelled_before_dispatch",
+];
+
+/// Returns `true` only when `code` guarantees no external Messages side effect was initiated,
+/// so a `Running` action receipt may be safely aborted for retry with the same `call_id`.
+pub fn is_preflight_no_side_effect_code(code: &str) -> bool {
+    PREFLIGHT_REOPEN_ERROR_CODES.contains(&code)
+        || PREFLIGHT_DETERMINISTIC_FAILURE_CODES.contains(&code)
+}
+
+/// Returns `true` only when `code` is a deterministic pre-send rejection that may settle an
+/// `imessage-send` card as terminal `failed` rather than ambiguous `unknown`.
+pub fn is_deterministic_pre_send_rejection_code(code: &str) -> bool {
+    PREFLIGHT_DETERMINISTIC_FAILURE_CODES.contains(&code)
+}
+
 /// Authoritative list of the 8 macOS Messages & Contacts host-bridge tools.
 pub const DESKTOP_MESSAGES_TOOLS: &[&str] = &[
     "ChatItems",
@@ -510,7 +540,7 @@ pub fn validate_messages_send_files(
         if total_bytes > MESSAGES_SEND_MAX_BYTES {
             return Err(CoreError::validation(
                 "imessage_attachments_too_large",
-                "Attachments exceed 25 MiB in total",
+                "Combined attachment payload exceeds the 25 MiB delivery ceiling.",
             ));
         }
 

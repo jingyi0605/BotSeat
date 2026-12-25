@@ -34,7 +34,9 @@ const MSG_CHAT_JOIN_SQL: &str = "FROM message msg INNER JOIN chat_message_join l
 
 /// BotSeat-authored AppleScript handler for Messages.app delivery.
 /// Accepts positional `argv`: `[msgText, targetAddr, modeFlag, serviceChoice, ...filePaths]`.
-/// Returns structured status tokens: `"submitted"`, `"partial"`, or `"automation_denied"`.
+/// Destination resolution runs inside the fallback `try` so `participant` + `auto` falls back
+/// cleanly to SMS on iMessage resolution/buddy errors (e.g. `-1728`), while explicit `"iMessage"`
+/// never falls back. Returns `"submitted"`, `"partial"`, or `"automation_denied"`.
 const BOTSEAT_SEND_APPLESCRIPT: &str = r#"on resolveDestination(modeFlag, addrStr, svcChoice)
 	tell application "Messages"
 		if modeFlag is "chat" then
@@ -68,17 +70,20 @@ on run argv
 	end if
 
 	set deliveredCount to 0
+	set destTarget to missing value
 	try
-		set destTarget to my resolveDestination(modeFlag, addrStr, svcChoice)
 		repeat with entryRef in outboundQueue
 			set entryVal to contents of entryRef
 			try
+				if destTarget is missing value then
+					set destTarget to my resolveDestination(modeFlag, addrStr, svcChoice)
+				end if
 				tell application "Messages"
 					send entryVal to destTarget
 				end tell
 			on error errMsg number errCode
-				set allowSmsFallback to (deliveredCount is 0) and (modeFlag is "participant") and (svcChoice is "auto")
-				if allowSmsFallback and ((errMsg contains "not registered with iMessage") or (errMsg contains "not on iMessage")) then
+				set allowSmsFallback to (deliveredCount is 0) and (modeFlag is "participant") and (svcChoice is "auto") and (errCode is not -1743)
+				if allowSmsFallback then
 					set destTarget to my resolveDestination("participant", addrStr, "SMS")
 					tell application "Messages"
 						send entryVal to destTarget
@@ -445,6 +450,17 @@ impl MacMessages {
         args: &Value,
         cancel: &CancellationToken,
     ) -> Result<Value, CoreError> {
+        self.search_with_bounds(args, MAX_SEARCH_SCAN_ROWS, SEARCH_BATCH_SIZE, cancel)
+            .await
+    }
+
+    pub(crate) async fn search_with_bounds(
+        &self,
+        args: &Value,
+        max_scan_rows: usize,
+        batch_size: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Value, CoreError> {
         let limit = clamped_limit(args.get("limit"), 25, 100)?;
         let mut cursor = parse_cursor(args.get("before"))?;
         let query_str = require_str(args.get("query").unwrap_or(&Value::Null), "query")?;
@@ -456,10 +472,12 @@ impl MacMessages {
             "1 = 1"
         };
         let ts_ms_expr = message_ms_sql("msg.date");
+        let effective_batch = batch_size.max(1);
 
         let mut matched_keys: Vec<(i64, i64)> = Vec::new();
         let mut scanned_rows: usize = 0;
         let mut hit_scan_ceiling = false;
+        let mut last_scanned_cursor: Option<(String, i64)> = None;
 
         loop {
             if cancel.is_cancelled() {
@@ -468,6 +486,12 @@ impl MacMessages {
                     "Message search cancelled.",
                 ));
             }
+            let remaining_budget = max_scan_rows.saturating_sub(scanned_rows);
+            if remaining_budget == 0 {
+                hit_scan_ceiling = true;
+                break;
+            }
+            let fetch_limit = effective_batch.min(remaining_budget);
             let cursor_clause = match &cursor {
                 Some(c) => format!(
                     " AND ({ts_ms_expr} < {} OR ({ts_ms_expr} = {} AND msg.ROWID < {}))",
@@ -477,19 +501,33 @@ impl MacMessages {
             };
             let sql = format!(
                 "SELECT msg.ROWID AS msg_id, link.chat_id AS chat_id, {ts_ms_expr} AS ts_ms, \
-                 msg.text AS plain_text, hex(msg.attributedBody) AS body_hex \
+                 CAST(msg.date AS TEXT) AS raw_date, msg.text AS plain_text, hex(msg.attributedBody) AS body_hex \
                  {MSG_CHAT_JOIN_SQL} \
                  WHERE NOT {REACTION_FILTER_SQL} AND {regular_msg_guard}{cursor_clause} \
                  ORDER BY {ts_ms_expr} DESC, msg.ROWID DESC \
-                 LIMIT {SEARCH_BATCH_SIZE}"
+                 LIMIT {fetch_limit}"
             );
             let rows = self.query(&sql, cancel).await?;
             if rows.is_empty() {
                 break;
             }
 
+            let mut exhausted_matches = false;
             for row in &rows {
                 scanned_rows += 1;
+                if let (Some(ms), Some(id)) =
+                    (val_i64(row.get("ts_ms")), val_i64(row.get("msg_id")))
+                {
+                    let date_iso = message_date(row.get("raw_date"))
+                        .or_else(|| {
+                            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+                                .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+                        })
+                        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned());
+                    cursor = Some(PagingCursor { ms, id });
+                    last_scanned_cursor = Some((date_iso, id));
+                }
+
                 let decoded = message_body(
                     row.get("plain_text").and_then(Value::as_str),
                     row.get("body_hex").and_then(Value::as_str),
@@ -500,39 +538,46 @@ impl MacMessages {
                 {
                     matched_keys.push((mid, cid));
                     if matched_keys.len() > limit {
+                        exhausted_matches = true;
                         break;
                     }
                 }
             }
 
-            if matched_keys.len() > limit {
+            if exhausted_matches {
                 break;
             }
-            if rows.len() < SEARCH_BATCH_SIZE {
+            if rows.len() < fetch_limit {
                 break;
             }
-            if scanned_rows >= MAX_SEARCH_SCAN_ROWS {
+            if scanned_rows >= max_scan_rows {
                 hit_scan_ceiling = true;
-                break;
-            }
-
-            if let Some(last) = rows.last()
-                && let (Some(ms), Some(id)) =
-                    (val_i64(last.get("ts_ms")), val_i64(last.get("msg_id")))
-            {
-                cursor = Some(PagingCursor { ms, id });
-            } else {
                 break;
             }
         }
 
         let matched_total = matched_keys.len().min(limit) as i64;
-        let (items, mut cause) = self
+        let (items, cause) = self
             .build_page(&matched_keys, limit, "1 = 1", cancel)
             .await?;
+
         if cause.is_none() && hit_scan_ceiling {
-            cause = Some("scan");
+            let mut out = json!({
+                "kind": "search",
+                "items": items,
+                "total": matched_total,
+                "people": {},
+                "truncated": "scan",
+            });
+            if let Some((scan_date, scan_id)) = last_scanned_cursor {
+                out["nextBefore"] = json!({
+                    "date": scan_date,
+                    "id": scan_id,
+                });
+            }
+            return Ok(out);
         }
+
         Ok(build_paged_envelope("search", items, cause, matched_total))
     }
 
@@ -1676,5 +1721,200 @@ mod tests {
             B64.decode(ok["bytesBase64"].as_str().unwrap()).unwrap(),
             b"hello-attachment"
         );
+    }
+
+    #[tokio::test]
+    async fn search_scan_ceiling_emits_cursor_on_zero_hits_and_advances_from_last_scanned_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Messages");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 7 messages across timestamps (including tied timestamps on rows 4 & 3):
+        // row 7 (newest): hit ("needle newest")
+        // row 6: non-hit
+        // row 5: non-hit
+        // row 4: non-hit (same timestamp as row 3)
+        // row 3: non-hit (same timestamp as row 4)
+        // row 2: non-hit
+        // row 1 (oldest): hit ("needle oldest")
+        let sql = r#"
+            CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+            CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT, display_name TEXT, service_name TEXT);
+            CREATE TABLE message (
+                ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB,
+                handle_id INTEGER, service TEXT, date INTEGER, is_from_me INTEGER,
+                item_type INTEGER, associated_message_guid TEXT, associated_message_type INTEGER
+            );
+            CREATE TABLE chat_handle_join (ROWID INTEGER PRIMARY KEY, chat_id INTEGER, handle_id INTEGER);
+            CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER);
+            CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, transfer_name TEXT, mime_type TEXT, total_bytes INTEGER);
+            CREATE TABLE message_attachment_join (ROWID INTEGER PRIMARY KEY, message_id INTEGER, attachment_id INTEGER);
+
+            INSERT INTO handle VALUES (1, '+15555550100');
+            INSERT INTO chat VALUES (1, 'any;-;+15555550100', '+15555550100', '', 'iMessage');
+            INSERT INTO chat_handle_join VALUES (1, 1, 1);
+            INSERT INTO message (ROWID, guid, text, handle_id, service, date, is_from_me, item_type, associated_message_type) VALUES
+                (1, 'm-1', 'needle oldest', 1, 'iMessage', 725760001000000000, 0, 0, 0),
+                (2, 'm-2', 'other 2', 1, 'iMessage', 725760002000000000, 0, 0, 0),
+                (3, 'm-3', 'other 3', 1, 'iMessage', 725760003000000000, 0, 0, 0),
+                (4, 'm-4', 'other 4', 1, 'iMessage', 725760003000000000, 0, 0, 0),
+                (5, 'm-5', 'other 5', 1, 'iMessage', 725760005000000000, 0, 0, 0),
+                (6, 'm-6', 'other 6', 1, 'iMessage', 725760006000000000, 0, 0, 0),
+                (7, 'm-7', 'needle newest', 1, 'iMessage', 725760007000000000, 0, 0, 0);
+            INSERT INTO chat_message_join VALUES
+                (1, 1, 725760001000000000),
+                (1, 2, 725760002000000000),
+                (1, 3, 725760003000000000),
+                (1, 4, 725760003000000000),
+                (1, 5, 725760005000000000),
+                (1, 6, 725760006000000000),
+                (1, 7, 725760007000000000);
+        "#;
+        let status = Command::new("/usr/bin/sqlite3")
+            .args(["-batch", "-init", "/dev/null"])
+            .arg(root.join("chat.db"))
+            .arg(sql)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let msgs = MacMessages::new(
+            Arc::new(SystemCommandRunner::default()),
+            root,
+            tmp.path().join("outbox"),
+        );
+        let cancel = CancellationToken::new();
+
+        // Case A: 1-hit-then-ceiling (scan ceiling=3, batch=2 -> scans rows 7,6,5; finds m-7; nextBefore MUST point to row 5, NOT row 7!)
+        let p1 = msgs
+            .search_with_bounds(&json!({"query": "needle", "limit": 5}), 3, 2, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(p1["items"].as_array().unwrap().len(), 1);
+        assert_eq!(p1["items"][0]["guid"], "m-7");
+        assert_eq!(p1["truncated"], "scan");
+        assert_eq!(
+            p1["nextBefore"]["id"], 5,
+            "nextBefore must point to last SCANNED row (5), not last hit (7)"
+        );
+
+        // Case B: 0-hit scan ceiling continuing from row 5 (scans rows 4,3,2 -> 0 hits -> MUST STILL emit truncated="scan" + nextBefore id=2!)
+        let p2 = msgs
+            .search_with_bounds(
+                &json!({"query": "needle", "limit": 5, "before": p1["nextBefore"]}),
+                3,
+                2,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(p2["items"].as_array().unwrap().len(), 0);
+        assert_eq!(p2["truncated"], "scan");
+        assert_eq!(
+            p2["nextBefore"]["id"], 2,
+            "0-hit scan ceiling must still emit nextBefore pointing to last scanned row (2)"
+        );
+
+        // Case C: Final continuation from row 2 -> finds oldest hit m-1 with no truncation and zero duplicates
+        let p3 = msgs
+            .search_with_bounds(
+                &json!({"query": "needle", "limit": 5, "before": p2["nextBefore"]}),
+                3,
+                2,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(p3["items"].as_array().unwrap().len(), 1);
+        assert_eq!(p3["items"][0]["guid"], "m-1");
+        assert!(p3.get("truncated").is_none());
+    }
+
+    #[tokio::test]
+    async fn send_applescript_places_resolution_inside_auto_sms_fallback_and_respects_explicit_imessage()
+     {
+        // Structural guard: resolveDestination must occur inside the inner try block after
+        // `repeat with entryRef in outboundQueue`, and SMS fallback requires `svcChoice is "auto"`
+        // and `errCode is not -1743`.
+        let inner_try_pos = BOTSEAT_SEND_APPLESCRIPT
+            .find("repeat with entryRef in outboundQueue")
+            .unwrap();
+        let resolve_call_pos = BOTSEAT_SEND_APPLESCRIPT
+            .find("set destTarget to my resolveDestination(modeFlag, addrStr, svcChoice)")
+            .unwrap();
+        assert!(
+            resolve_call_pos > inner_try_pos,
+            "resolveDestination must run inside the fallback try block so -1728 triggers SMS fallback"
+        );
+        assert!(
+            BOTSEAT_SEND_APPLESCRIPT
+                .contains(r#"(svcChoice is "auto") and (errCode is not -1743)"#)
+        );
+
+        // Simulate osascript behavior for SMS-only recipient (-1728 on iMessage resolution):
+        // - service="auto" takes SMS fallback and returns "submitted"
+        // - service="iMessage" does NOT fall back and fails with chat_not_found (-1728)
+        struct SimulatedFallbackRunner;
+
+        #[async_trait::async_trait]
+        impl NativeCommandRunner for SimulatedFallbackRunner {
+            async fn run(
+                &self,
+                program: &str,
+                args: &[String],
+                _stdin: Option<&[u8]>,
+                _timeout: Duration,
+                _cancel: &CancellationToken,
+            ) -> Result<String, NativeCmdError> {
+                if program == "/usr/bin/osascript" {
+                    let script = args.get(1).map(String::as_str).unwrap_or("");
+                    let mode_flag = args.get(4).map(String::as_str).unwrap_or("");
+                    let svc_choice = args.get(5).map(String::as_str).unwrap_or("");
+                    let fallback_wraps_resolve = script
+                        .find("repeat with entryRef in outboundQueue")
+                        < script.find(
+                            "set destTarget to my resolveDestination(modeFlag, addrStr, svcChoice)",
+                        );
+                    if mode_flag == "participant" && svc_choice == "auto" && fallback_wraps_resolve
+                    {
+                        return Ok("submitted\n".to_owned());
+                    }
+                    return Err(sanitize_command_failure(
+                        program,
+                        Some(1),
+                        "Messages got an error: Can't get buddy. (-1728)",
+                    ));
+                }
+                Ok("[]".to_owned())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let msgs = MacMessages::new(
+            Arc::new(SimulatedFallbackRunner),
+            tmp.path().to_path_buf(),
+            tmp.path().join("outbox"),
+        );
+        let cancel = CancellationToken::new();
+
+        // auto -> falls back to SMS and succeeds
+        let auto_ok = msgs
+            .send_message(
+                &json!({"to": "+15555550199", "text": "SMS fallback test", "service": "auto"}),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_ok["kind"], "send");
+
+        // explicit iMessage -> must NOT fall back to SMS -> chat_not_found
+        let imsg_err = msgs
+            .send_message(
+                &json!({"to": "+15555550199", "text": "Strict iMessage", "service": "iMessage"}),
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(imsg_err.code, "chat_not_found");
     }
 }
