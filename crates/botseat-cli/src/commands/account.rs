@@ -9,8 +9,9 @@ use chrono::Utc;
 use crate::args::{AccountCommand, AccountSubcommand};
 use crate::commands::CommandContext;
 use crate::compose::ComposeProject;
+use crate::config::env::read_env_file;
 use crate::config::manifest::InstallationManifest;
-use crate::engine::provider_for_kind;
+use crate::engine::{native::run_native_owner_credentials, provider_for_kind};
 use crate::errors::{CliError, CliResult};
 use crate::guards::lock::{OperationLockGuard, ensure_no_pending_engine_recovery};
 use crate::redaction::SensitiveRedactor;
@@ -57,22 +58,33 @@ pub async fn run(ctx: &CommandContext, cmd: &AccountCommand) -> CliResult<String
                 "password": new_password,
             });
 
-            let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
-            let project = ComposeProject::from_installation(&ctx.paths, &manifest);
-            let mut spec = provider.compose_command(
-                &ctx.paths,
-                manifest.effective_project_name(),
-                &project.compose_files(),
-                &[
-                    "exec".to_owned(),
-                    "--no-TTY".to_owned(),
-                    "worker".to_owned(),
-                    "botseat-daemon".to_owned(),
-                    "owner-credentials".to_owned(),
-                ],
-            );
-            spec.stdin = Some(serde_json::to_vec(&stdin_payload)?);
-            let out = ctx.runner.run(&spec)?;
+            let out = if manifest.engine.kind.is_native() {
+                let file_env = read_env_file(&ctx.paths.env_file())?;
+                run_native_owner_credentials(
+                    &ctx.paths,
+                    &file_env,
+                    &ctx.env,
+                    serde_json::to_vec(&stdin_payload)?,
+                    ctx.runner.as_ref(),
+                )?
+            } else {
+                let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
+                let project = ComposeProject::from_installation(&ctx.paths, &manifest);
+                let mut spec = provider.compose_command(
+                    &ctx.paths,
+                    manifest.effective_project_name(),
+                    &project.compose_files(),
+                    &[
+                        "exec".to_owned(),
+                        "--no-TTY".to_owned(),
+                        "worker".to_owned(),
+                        "botseat-daemon".to_owned(),
+                        "owner-credentials".to_owned(),
+                    ],
+                );
+                spec.stdin = Some(serde_json::to_vec(&stdin_payload)?);
+                ctx.runner.run(&spec)?
+            };
             if !out.success() {
                 return Err(CliError::unknown(format!(
                     "Failed to update owner credentials: {}",

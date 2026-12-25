@@ -3,6 +3,7 @@
 
 pub mod external;
 pub mod managed;
+pub mod native;
 pub mod upgrade;
 
 use std::path::Path;
@@ -127,6 +128,31 @@ pub fn resolve_engine_provider(
     resolve_engine_provider_with_port(selector, manifest, paths, managed::DEFAULT_API_PORT, runner)
 }
 
+/// Resolve the active `EngineProvider` with an explicit API port and target `SandboxProviderKind`.
+///
+/// Key rule (`Spec 007.2`): on a fresh installation, when `selector == EngineSelector::Auto` and
+/// the user does NOT use a local Docker container computer (`!sandbox_provider.requires_local_computer_container()`),
+/// default to `EngineKind::Native` (container-free native installation on macOS/Windows/Linux).
+pub fn resolve_engine_provider_for_sandbox(
+    selector: EngineSelector,
+    sandbox_provider: botseat_core::SandboxProviderKind,
+    manifest: Option<&InstallationManifest>,
+    paths: &InstallationPaths,
+    api_port: u16,
+    runner: &dyn CommandRunner,
+) -> CliResult<Arc<dyn EngineProvider>> {
+    if let Some(m) = manifest {
+        return resolve_engine_provider_with_port(selector, Some(m), paths, api_port, runner);
+    }
+    match selector {
+        EngineSelector::Native => Ok(Arc::new(native::NativeEngine::new(paths.clone()))),
+        EngineSelector::Auto if sandbox_provider.prefers_native_engine() => {
+            Ok(Arc::new(native::NativeEngine::new(paths.clone())))
+        }
+        _ => resolve_engine_provider_with_port(selector, None, paths, api_port, runner),
+    }
+}
+
 /// Resolve the active `EngineProvider` with an explicit API port for managed Lima port-forwarding.
 pub fn resolve_engine_provider_with_port(
     selector: EngineSelector,
@@ -139,16 +165,23 @@ pub fn resolve_engine_provider_with_port(
         // Strict lock: existing installation MUST NOT silently switch engine kind.
         let locked = m.engine.kind;
         match (selector, locked) {
-            (EngineSelector::External, k) if k.is_managed() => {
+            (EngineSelector::Native, k) if !k.is_native() => {
+                return Err(CliError::invalid_input(format!(
+                    "Existing installation is locked to `{}` engine and cannot switch to `native`.",
+                    locked.as_str()
+                )));
+            }
+            (EngineSelector::External, k) if k.is_managed() || k.is_native() => {
                 return Err(CliError::invalid_input(format!(
                     "Existing installation is locked to `{}` engine and cannot switch to `external`.",
                     locked.as_str()
                 )));
             }
-            (EngineSelector::Managed, EngineKind::External) => {
-                return Err(CliError::invalid_input(
-                    "Existing installation is locked to `external` engine and cannot switch to `managed`.",
-                ));
+            (EngineSelector::Managed, EngineKind::External | EngineKind::Native) => {
+                return Err(CliError::invalid_input(format!(
+                    "Existing installation is locked to `{}` engine and cannot switch to `managed`.",
+                    locked.as_str()
+                )));
             }
             _ => {}
         }
@@ -156,6 +189,7 @@ pub fn resolve_engine_provider_with_port(
     }
 
     match selector {
+        EngineSelector::Native => Ok(Arc::new(native::NativeEngine::new(paths.clone()))),
         EngineSelector::External => Ok(Arc::new(external::ExternalEngine)),
         EngineSelector::Managed => Ok(default_managed_provider_with_port(paths, api_port)?),
         EngineSelector::Auto => {
@@ -183,6 +217,7 @@ pub fn provider_for_kind_with_port(
     api_port: u16,
 ) -> Arc<dyn EngineProvider> {
     match kind {
+        EngineKind::Native => Arc::new(native::NativeEngine::new(paths.clone())),
         EngineKind::External => Arc::new(external::ExternalEngine),
         EngineKind::ManagedLima => {
             Arc::new(managed::ManagedLimaEngine::new(paths.clone()).with_api_port(api_port))
@@ -358,5 +393,56 @@ mod tests {
                 .err()
                 .expect("must refuse switching locked engine");
         assert_eq!(err.exit_code(), 2);
+
+        // Spec 007.2: Fresh installs without local Docker container computer default to Native.
+        for sp in [
+            botseat_core::SandboxProviderKind::OsSandbox,
+            botseat_core::SandboxProviderKind::None,
+            botseat_core::SandboxProviderKind::Wuying,
+            botseat_core::SandboxProviderKind::E2b,
+        ] {
+            let p = resolve_engine_provider_for_sandbox(
+                EngineSelector::Auto,
+                sp,
+                None,
+                &paths,
+                8787,
+                &runner,
+            )
+            .unwrap();
+            assert_eq!(p.kind(), EngineKind::Native, "sandbox={}", sp.as_str());
+        }
+
+        // Fresh Docker sandbox installs remain on container engine (not Native).
+        let docker_p = resolve_engine_provider_for_sandbox(
+            EngineSelector::Auto,
+            botseat_core::SandboxProviderKind::Docker,
+            None,
+            &paths,
+            8787,
+            &runner,
+        )
+        .unwrap();
+        assert_ne!(docker_p.kind(), EngineKind::Native);
+
+        // Locked native manifest refuses switching to external Docker.
+        let native_manifest = InstallationManifest::new(
+            "0.1.0",
+            "jingyi0605/BotSeat",
+            "native://local",
+            "botseat",
+            EngineKind::Native,
+        );
+        let switch_err = resolve_engine_provider_for_sandbox(
+            EngineSelector::External,
+            botseat_core::SandboxProviderKind::OsSandbox,
+            Some(&native_manifest),
+            &paths,
+            8787,
+            &runner,
+        )
+        .err()
+        .expect("must refuse switching locked native install to external");
+        assert_eq!(switch_err.exit_code(), 2);
     }
 }

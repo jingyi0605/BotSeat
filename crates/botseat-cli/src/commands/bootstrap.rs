@@ -36,7 +36,11 @@ use crate::control_api::ControlApiClient;
 use crate::engine::managed::ensure_managed_engine_assets;
 use crate::engine::{
     EngineState, default_memory_limits, default_worker_concurrency, detect_host_resources,
-    resolve_engine_provider_with_port,
+    native::{
+        ensure_native_postgres_ready, run_native_owner_credentials, start_native_daemon,
+        stop_native_stack,
+    },
+    resolve_engine_provider_for_sandbox,
 };
 use crate::errors::{ActionRequired, CliError, CliResult, DeployErrorCode};
 use crate::guards::lock::{OperationLockGuard, ensure_no_pending_engine_recovery};
@@ -421,38 +425,54 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 ensure_worker_only_port_available("127.0.0.1", api_port)?;
             }
 
-            let host = detect_host_resources(&ctx.paths.root);
-            if !args.accept_low_memory && host.memory_bytes < MIN_BOOTSTRAP_RAM_BYTES {
-                return Err(CliError::new(
-                    DeployErrorCode::MemoryLow,
-                    "Host memory is below 4 GiB minimum. Pass `--accept-low-memory` to continue.",
-                )
-                .with_action(
-                    "confirm-low-memory",
-                    Some("Confirm low-memory installation with --accept-low-memory.".to_owned()),
-                ));
-            }
-            if host.free_disk_bytes < MIN_BOOTSTRAP_DISK_BYTES {
-                return Err(CliError::new(
-                    DeployErrorCode::DiskSpaceLow,
-                    "Insufficient free disk space (minimum 4 GiB required).",
-                )
-                .with_action(
-                    "free-disk",
-                    Some("Free at least 4 GiB of disk space.".to_owned()),
-                ));
-            }
-
             let existing_manifest =
                 InstallationManifest::read_optional(&ctx.paths.manifest_file())?;
-            let provider = resolve_engine_provider_with_port(
+            let provider = resolve_engine_provider_for_sandbox(
                 args.engine,
+                sandbox_provider,
                 existing_manifest.as_ref(),
                 &ctx.paths,
                 api_port,
                 ctx.runner.as_ref(),
             )?;
             chosen_provider = Some(provider.clone());
+
+            let host = detect_host_resources(&ctx.paths.root);
+            let min_ram = if provider.kind().is_native() {
+                1024 * 1024 * 1024
+            } else {
+                MIN_BOOTSTRAP_RAM_BYTES
+            };
+            let min_disk = if provider.kind().is_native() {
+                1024 * 1024 * 1024
+            } else {
+                MIN_BOOTSTRAP_DISK_BYTES
+            };
+            if !args.accept_low_memory && host.memory_bytes < min_ram {
+                let min_gib = min_ram / (1024 * 1024 * 1024);
+                return Err(CliError::new(
+                    DeployErrorCode::MemoryLow,
+                    format!(
+                        "Host memory is below {min_gib} GiB minimum. Pass `--accept-low-memory` to continue."
+                    ),
+                )
+                .with_action(
+                    "confirm-low-memory",
+                    Some("Confirm low-memory installation with --accept-low-memory.".to_owned()),
+                ));
+            }
+            if host.free_disk_bytes < min_disk {
+                let min_gib = min_disk / (1024 * 1024 * 1024);
+                return Err(CliError::new(
+                    DeployErrorCode::DiskSpaceLow,
+                    format!("Insufficient free disk space (minimum {min_gib} GiB required)."),
+                )
+                .with_action(
+                    "free-disk",
+                    Some(format!("Free at least {min_gib} GiB of disk space.")),
+                ));
+            }
+
             emitter.emit_stage(
                 "detect",
                 "completed",
@@ -490,7 +510,233 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                         .filter(|s| !s.is_empty())
                 });
 
-            // Stage 2: engine
+            // Container-free native installation path (`EngineKind::Native`, `Spec 007.2`):
+            // Zero Docker, zero Lima VM, zero WSL2, zero compose download or image pull.
+            if provider.kind().is_native() {
+                current_stage = "engine";
+                check_cancel(cancel_file.as_deref())?;
+                emitter.emit_stage(
+                    "engine",
+                    "started",
+                    "Preparing container-free native host runtime",
+                );
+                if sandbox_provider == SandboxProviderKind::OsSandbox {
+                    let probe = botseat_os_sandbox::probe_os_sandbox();
+                    if !probe.available {
+                        return Err(CliError::new(
+                            DeployErrorCode::EngineUnavailable,
+                            format!(
+                                "OS-native sandbox unavailable on this host: {}",
+                                probe.detail
+                            ),
+                        ));
+                    }
+                }
+                let det = provider.ensure_ready(ctx.runner.as_ref())?;
+                emitter.emit_stage(
+                    "engine",
+                    "completed",
+                    &format!("Native runtime ready ({:?})", det.detail),
+                );
+
+                current_stage = "configure";
+                check_cancel(cancel_file.as_deref())?;
+                emitter.emit_stage(
+                    "configure",
+                    "started",
+                    "Writing atomic 0600 native configuration files",
+                );
+                let concurrency = default_worker_concurrency(host.cpu_cores);
+                let mut file_env =
+                    generate_initial_env(&version, api_port, 0, 0, concurrency, sandbox_provider);
+                for (k, v) in &prior_env_map {
+                    let keep_secret =
+                        REQUIRED_SECRET_KEYS.contains(&k.as_str()) && v.trim().len() >= 32;
+                    let keep_extra = !file_env.contains_key(k)
+                        && k != "BOTSEAT_SPACE_MODE"
+                        && !matches!(
+                            k.as_str(),
+                            "BOTSEAT_COMPUTER_MEMORY_LIMIT" | "DESKTOP_MEMORY_LIMIT"
+                        );
+                    if keep_secret || keep_extra {
+                        file_env.insert(k.clone(), v.clone());
+                    }
+                }
+                for k in [
+                    "BOTSEAT_SERVER_KIND",
+                    "BOTSEAT_DB_MODE",
+                    "DATABASE_URL",
+                    "BOTSEAT_HUB_URL",
+                    "BOTSEAT_ENTERPRISE_ID",
+                    "BOTSEAT_HUB_INSTANCE_TOKEN",
+                    "BOTSEAT_OS_SANDBOX_NETWORK_MODE",
+                    "BOTSEAT_OS_SANDBOX_ALLOWED_DOMAINS",
+                    "BOTSEAT_OS_SANDBOX_DENY_READ_PATHS",
+                ] {
+                    if let Some(v) = ctx.env.get(k)
+                        && !v.trim().is_empty()
+                    {
+                        file_env.insert(k.to_owned(), v.trim().to_owned());
+                    }
+                }
+                file_env.insert(
+                    "BOTSEAT_OS_SANDBOX_WORKSPACE_ROOT".to_owned(),
+                    ctx.paths.native_os_sandbox_root().display().to_string(),
+                );
+                if ctx
+                    .env
+                    .get("DATABASE_URL")
+                    .is_some_and(|v| !v.trim().is_empty())
+                    && ctx
+                        .env
+                        .get("BOTSEAT_DB_MODE")
+                        .is_none_or(|v| v.trim().is_empty())
+                {
+                    file_env.remove("BOTSEAT_DB_MODE");
+                }
+                let resolved = SpaceEnvResolver::resolve(&ctx.env, &file_env)?;
+                file_env.insert(
+                    "BOTSEAT_SERVER_KIND".to_owned(),
+                    resolved.server_kind.as_str().to_owned(),
+                );
+                file_env.insert(
+                    "BOTSEAT_DB_MODE".to_owned(),
+                    resolved.db_mode.as_str().to_owned(),
+                );
+                apply_sandbox_provider_to_env(&mut file_env, sandbox_provider);
+                emitter.redactor.register_env_map(&file_env);
+                emitter.emit_stage(
+                    "configure",
+                    "completed",
+                    "Native configuration prepared with mode 0600",
+                );
+
+                // Stage database: ensure native PG17 or external DATABASE_URL is ready.
+                current_stage = "database";
+                check_cancel(cancel_file.as_deref())?;
+                emitter.emit_stage("database", "started", "Preparing PostgreSQL 17 database");
+                let _db_url = ensure_native_postgres_ready(
+                    &ctx.paths,
+                    &mut file_env,
+                    &ctx.env,
+                    ctx.runner.as_ref(),
+                )?;
+                emitter.redactor.register_env_map(&file_env);
+                ensure_dir_0700(&ctx.paths.root)?;
+                write_env_file(&ctx.paths.env_file(), &file_env)?;
+                if fresh_install {
+                    created_files.push(ctx.paths.env_file());
+                }
+                let mut manifest = existing_manifest.unwrap_or_else(|| {
+                    InstallationManifest::new(
+                        &version,
+                        repo,
+                        "native://local",
+                        DEFAULT_PROJECT_NAME,
+                        provider.kind(),
+                    )
+                });
+                manifest.version = version.clone();
+                manifest.updated_at = Utc::now().to_rfc3339();
+                manifest.write(&ctx.paths.manifest_file())?;
+                if fresh_install {
+                    created_files.push(ctx.paths.manifest_file());
+                }
+                emitter.emit_stage("database", "completed", "PostgreSQL 17 ready");
+
+                // Stage start: launch native botseat-daemon
+                current_stage = "start";
+                check_cancel(cancel_file.as_deref())?;
+                emitter.emit_stage(
+                    "start",
+                    "started",
+                    &format!(
+                        "Starting native botseat-daemon (sandbox={})",
+                        sandbox_provider.as_str()
+                    ),
+                );
+                let _pid = start_native_daemon(&ctx.paths, &file_env, &ctx.env)?;
+                stack_started = true;
+                emitter.emit_stage("start", "completed", "Native botseat-daemon started");
+
+                // Stage health
+                current_stage = "health";
+                check_cancel(cancel_file.as_deref())?;
+                emitter.emit_stage("health", "started", "Waiting for /api/v0/health readiness");
+                let token = file_env
+                    .get("BOTSEAT_CONTROL_TOKEN")
+                    .cloned()
+                    .unwrap_or_default();
+                let client = match &ctx.control_base_url_override {
+                    Some(u) => ControlApiClient::with_base_url(u, token, Duration::from_secs(5))?,
+                    None => ControlApiClient::new(api_port, token, Duration::from_secs(5))?,
+                };
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    check_cancel(cancel_file.as_deref())?;
+                    if let Ok(h) = client.health().await
+                        && h.status.eq_ignore_ascii_case("ready")
+                    {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(CliError::new(
+                            DeployErrorCode::HealthTimeout,
+                            "Timed out waiting for native BotSeat /api/v0/health to become ready.",
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                emitter.emit_stage("health", "completed", "Service health ready");
+
+                // Stage owner: configure initial owner credentials directly via native daemon stdin
+                current_stage = "owner";
+                check_cancel(cancel_file.as_deref())?;
+                emitter.emit_stage(
+                    "owner",
+                    "started",
+                    "Configuring initial owner credentials via native daemon stdin",
+                );
+                let owner_stdin = serde_json::json!({
+                    "operation": "setup",
+                    "username": payload.owner.username.trim(),
+                    "password": payload.owner.password,
+                });
+                let owner_out = run_native_owner_credentials(
+                    &ctx.paths,
+                    &file_env,
+                    &ctx.env,
+                    serde_json::to_vec(&owner_stdin)?,
+                    ctx.runner.as_ref(),
+                )?;
+                if !owner_out.success() {
+                    return Err(CliError::new(
+                        DeployErrorCode::OwnerCreateFailed,
+                        format!(
+                            "Failed to create owner account: {}",
+                            emitter.redactor.redact(owner_out.stderr.trim())
+                        ),
+                    ));
+                }
+
+                manifest.owner_username = Some(payload.owner.username.trim().to_owned());
+                manifest.updated_at = Utc::now().to_rfc3339();
+                manifest.write(&ctx.paths.manifest_file())?;
+                let _ = crate::commands::autostart::apply_native_autostart(ctx, true);
+                DeployState::remove_if_exists(&ctx.paths.deploy_state_file());
+                emitter.emit_stage("owner", "completed", "Owner account configured");
+
+                return Ok(serde_json::json!({
+                    "url": format!("http://127.0.0.1:{api_port}"),
+                    "username": payload.owner.username.trim(),
+                    "directory": ctx.paths.root.display().to_string(),
+                    "engine": provider.kind().as_str(),
+                    "sandboxProvider": sandbox_provider.as_str(),
+                    "version": version,
+                }));
+            }
+
+            // Stage 2: engine (container path)
             current_stage = "engine";
             check_cancel(cancel_file.as_deref())?;
             if provider.kind().is_managed() {
@@ -908,8 +1154,17 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
         Err(err) => {
             // Roll back cleanly: stop any started stack, delete fresh files or restore prior config!
             if stack_started && let Some(prov) = &chosen_provider {
-                let proj = ComposeProject::new(ctx.paths.clone(), DEFAULT_PROJECT_NAME);
-                let _ = proj.down(prov.as_ref(), ctx.runner.as_ref(), false);
+                if prov.kind().is_native() {
+                    let _ = stop_native_stack(
+                        &ctx.paths,
+                        &std::collections::BTreeMap::new(),
+                        &ctx.env,
+                        ctx.runner.as_ref(),
+                    );
+                } else {
+                    let proj = ComposeProject::new(ctx.paths.clone(), DEFAULT_PROJECT_NAME);
+                    let _ = proj.down(prov.as_ref(), ctx.runner.as_ref(), false);
+                }
             }
             if fresh_install {
                 for f in created_files {

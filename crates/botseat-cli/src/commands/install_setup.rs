@@ -24,7 +24,8 @@ use crate::control_api::ControlApiClient;
 use crate::engine::managed::ensure_managed_engine_assets;
 use crate::engine::{
     EngineState, default_memory_limits, default_worker_concurrency, detect_host_resources,
-    provider_for_kind, resolve_engine_provider_with_port,
+    native::{ensure_native_postgres_ready, start_native_daemon, stop_native_daemon_only},
+    provider_for_kind, resolve_engine_provider_for_sandbox,
 };
 use crate::errors::{CliError, CliResult, DeployErrorCode};
 use crate::guards::lock::{OperationLockGuard, ensure_no_pending_engine_recovery};
@@ -287,13 +288,131 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         })
         .unwrap_or(8787);
 
-    let provider = resolve_engine_provider_with_port(
+    let sandbox_provider: SandboxProviderKind = args
+        .sandbox
+        .map(Into::into)
+        .unwrap_or_else(|| resolved_sandbox_provider(&prior_env_map));
+
+    let provider = resolve_engine_provider_for_sandbox(
         args.engine,
+        sandbox_provider,
         prior_manifest.as_ref(),
         &ctx.paths,
         initial_api_port,
         ctx.runner.as_ref(),
     )?;
+    if provider.kind().is_native() {
+        provider.ensure_ready(ctx.runner.as_ref())?;
+        let host = detect_host_resources(&ctx.paths.root);
+        let concurrency = default_worker_concurrency(host.cpu_cores);
+        let mut env_map = generate_initial_env(
+            &version,
+            initial_api_port,
+            0,
+            0,
+            concurrency,
+            sandbox_provider,
+        );
+        for (k, v) in &prior_env_map {
+            let keep_secret = REQUIRED_SECRET_KEYS.contains(&k.as_str()) && v.trim().len() >= 32;
+            let keep_extra = !env_map.contains_key(k)
+                && k != "BOTSEAT_SPACE_MODE"
+                && !matches!(
+                    k.as_str(),
+                    "BOTSEAT_COMPUTER_MEMORY_LIMIT" | "DESKTOP_MEMORY_LIMIT"
+                );
+            if keep_secret || keep_extra {
+                env_map.insert(k.clone(), v.clone());
+            }
+        }
+        for k in [
+            "BOTSEAT_SERVER_KIND",
+            "BOTSEAT_DB_MODE",
+            "DATABASE_URL",
+            "BOTSEAT_HUB_URL",
+            "BOTSEAT_ENTERPRISE_ID",
+            "BOTSEAT_HUB_INSTANCE_TOKEN",
+        ] {
+            if let Some(v) = ctx.env.get(k)
+                && !v.trim().is_empty()
+            {
+                env_map.insert(k.to_owned(), v.trim().to_owned());
+            }
+        }
+        env_map.insert(
+            "BOTSEAT_OS_SANDBOX_WORKSPACE_ROOT".to_owned(),
+            ctx.paths.native_os_sandbox_root().display().to_string(),
+        );
+        if ctx
+            .env
+            .get("DATABASE_URL")
+            .is_some_and(|v| !v.trim().is_empty())
+            && ctx
+                .env
+                .get("BOTSEAT_DB_MODE")
+                .is_none_or(|v| v.trim().is_empty())
+        {
+            env_map.remove("BOTSEAT_DB_MODE");
+        }
+        let resolved = SpaceEnvResolver::resolve(&ctx.env, &env_map)?;
+        env_map.insert(
+            "BOTSEAT_SERVER_KIND".to_owned(),
+            resolved.server_kind.as_str().to_owned(),
+        );
+        env_map.insert(
+            "BOTSEAT_DB_MODE".to_owned(),
+            resolved.db_mode.as_str().to_owned(),
+        );
+        apply_sandbox_provider_to_env(&mut env_map, sandbox_provider);
+        let _ =
+            ensure_native_postgres_ready(&ctx.paths, &mut env_map, &ctx.env, ctx.runner.as_ref())?;
+        write_env_file(&ctx.paths.env_file(), &env_map)?;
+
+        let mut manifest = prior_manifest.unwrap_or_else(|| {
+            InstallationManifest::new(
+                &version,
+                repo,
+                "native://local",
+                project_name,
+                provider.kind(),
+            )
+        });
+        manifest.version = version.clone();
+        manifest.updated_at = chrono::Utc::now().to_rfc3339();
+        manifest.write(&ctx.paths.manifest_file())?;
+
+        let _ = start_native_daemon(&ctx.paths, &env_map, &ctx.env)?;
+        let _ = crate::commands::autostart::apply_native_autostart(ctx, true);
+
+        let token = env_map
+            .get("BOTSEAT_CONTROL_TOKEN")
+            .cloned()
+            .unwrap_or_default();
+        let client = match &ctx.control_base_url_override {
+            Some(u) => ControlApiClient::with_base_url(u, token, Duration::from_secs(5))?,
+            None => ControlApiClient::new(initial_api_port, token, Duration::from_secs(5))?,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(h) = client.health().await
+                && h.status.eq_ignore_ascii_case("ready")
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(CliError::new(
+                    DeployErrorCode::HealthTimeout,
+                    "Native BotSeat daemon started, but /api/v0/health did not become ready within 30s.",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        return Ok(format!(
+            "Installed BotSeat {version} natively (engine=native, sandbox={}, url=http://127.0.0.1:{initial_api_port}).",
+            sandbox_provider.as_str()
+        ));
+    }
+
     if provider.kind().is_managed()
         && (ctx.runner.supports_detached_worker() || release_base_override.is_some())
         && provider
@@ -353,10 +472,6 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
     let compose_yaml = String::from_utf8_lossy(&compose_bytes).into_owned();
 
     let host = detect_host_resources(&ctx.paths.root);
-    let sandbox_provider: SandboxProviderKind = args
-        .sandbox
-        .map(Into::into)
-        .unwrap_or_else(|| resolved_sandbox_provider(&prior_env_map));
     let (comp_mem, desk_mem) = if sandbox_provider.requires_local_computer_container() {
         default_memory_limits(host.memory_bytes)
     } else {
@@ -606,21 +721,42 @@ pub async fn run_setup(ctx: &CommandContext, args: &SetupArgs) -> CliResult<Stri
     let _ = SpaceEnvResolver::resolve(&ctx.env, &env_map)?;
     write_env_file(&ctx.paths.env_file(), &env_map)?;
 
-    // P1-6: Apply `.env` changes to running stack via `compose up -d --remove-orphans`, rolling back on failure.
-    let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
-    let project = ComposeProject::from_installation(&ctx.paths, &manifest);
-    let up = project.up(provider.as_ref(), ctx.runner.as_ref())?;
-    if !up.success() {
-        if let Some(b) = prior_env_bytes {
-            let _ = write_atomic_0600(&ctx.paths.env_file(), &b);
+    // P1-6: Apply `.env` changes to running stack (native daemon restart OR Compose up), rolling back on failure.
+    if manifest.engine.kind.is_native() {
+        let apply_res: CliResult<()> = (|| {
+            stop_native_daemon_only(&ctx.paths)?;
+            let _ = ensure_native_postgres_ready(
+                &ctx.paths,
+                &mut env_map,
+                &ctx.env,
+                ctx.runner.as_ref(),
+            )?;
+            write_env_file(&ctx.paths.env_file(), &env_map)?;
+            let _ = start_native_daemon(&ctx.paths, &env_map, &ctx.env)?;
+            Ok(())
+        })();
+        if let Err(err) = apply_res {
+            if let Some(b) = prior_env_bytes {
+                let _ = write_atomic_0600(&ctx.paths.env_file(), &b);
+            }
+            return Err(err);
         }
-        return Err(CliError::new(
-            DeployErrorCode::StackStartFailed,
-            format!(
-                "Failed to apply updated setup configuration: {}",
-                up.stderr.trim()
-            ),
-        ));
+    } else {
+        let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
+        let project = ComposeProject::from_installation(&ctx.paths, &manifest);
+        let up = project.up(provider.as_ref(), ctx.runner.as_ref())?;
+        if !up.success() {
+            if let Some(b) = prior_env_bytes {
+                let _ = write_atomic_0600(&ctx.paths.env_file(), &b);
+            }
+            return Err(CliError::new(
+                DeployErrorCode::StackStartFailed,
+                format!(
+                    "Failed to apply updated setup configuration: {}",
+                    up.stderr.trim()
+                ),
+            ));
+        }
     }
 
     Ok(format!(

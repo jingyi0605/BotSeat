@@ -134,6 +134,8 @@ pub enum SandboxProviderArg {
     None,
     #[default]
     Docker,
+    #[value(name = "os-sandbox")]
+    OsSandbox,
     #[value(name = "local-vm")]
     LocalVm,
     Wuying,
@@ -147,6 +149,7 @@ impl From<SandboxProviderArg> for SandboxProviderKind {
         match value {
             SandboxProviderArg::None => Self::None,
             SandboxProviderArg::Docker => Self::Docker,
+            SandboxProviderArg::OsSandbox => Self::OsSandbox,
             SandboxProviderArg::LocalVm => Self::LocalVm,
             SandboxProviderArg::Wuying => Self::Wuying,
             SandboxProviderArg::E2b => Self::E2b,
@@ -223,6 +226,7 @@ pub struct SetupArgs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EngineSelector {
     Auto,
+    Native,
     External,
     Managed,
 }
@@ -231,6 +235,7 @@ impl EngineSelector {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Native => "native",
             Self::External => "external",
             Self::Managed => "managed",
         }

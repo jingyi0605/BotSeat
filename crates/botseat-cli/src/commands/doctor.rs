@@ -196,6 +196,22 @@ pub async fn run(ctx: &CommandContext, args: &DoctorArgs) -> CliResult<String> {
             CheckStatus::Pass,
             "sandboxProvider=docker (local computer container)".to_owned(),
         ),
+        SandboxProviderKind::OsSandbox => {
+            let probe = botseat_os_sandbox::probe_os_sandbox();
+            add(
+                &mut checks,
+                "sandbox.provider",
+                if probe.available {
+                    CheckStatus::Pass
+                } else {
+                    CheckStatus::Fail
+                },
+                format!(
+                    "sandboxProvider=os-sandbox (backend={}, network={}: {})",
+                    probe.backend_name, probe.network_enforcement, probe.detail
+                ),
+            );
+        }
         SandboxProviderKind::LocalVm => {
             let spec = CommandSpec::new("container")
                 .args(["--version"])
@@ -295,8 +311,16 @@ pub async fn run(ctx: &CommandContext, args: &DoctorArgs) -> CliResult<String> {
         format!("accessMode={access_mode} bindHost={bind_host}"),
     );
 
-    // 5. Compose topology & volume check (forbids legacy `botseat_postgres`).
-    if let Ok(compose_text) = std::fs::read_to_string(ctx.paths.compose_file()) {
+    // 5. Compose topology & volume check (skipped for container-free native installations).
+    let is_native_install = manifest.as_ref().is_some_and(|m| m.engine.kind.is_native());
+    if is_native_install {
+        add(
+            &mut checks,
+            "compose.topology",
+            CheckStatus::Pass,
+            "Native container-free installation (no Docker/Lima/WSL2 compose required)".to_owned(),
+        );
+    } else if let Ok(compose_text) = std::fs::read_to_string(ctx.paths.compose_file()) {
         match validate_compose_yaml(&compose_text) {
             Ok(()) => add(
                 &mut checks,
@@ -351,65 +375,97 @@ pub async fn run(ctx: &CommandContext, args: &DoctorArgs) -> CliResult<String> {
         ctx.runner.as_ref(),
     )?;
     let eng = provider.detect(ctx.runner.as_ref())?;
-    let compose_ver_ok = eng
-        .compose_version
-        .as_deref()
-        .is_some_and(is_compose_version_supported);
-    add(
-        &mut checks,
-        "engine.runtime",
-        if eng.state == EngineState::Ready && compose_ver_ok {
-            CheckStatus::Pass
-        } else {
-            CheckStatus::Fail
-        },
-        format!(
-            "kind={} state={} docker={:?} compose={:?}",
-            eng.kind.as_str(),
-            eng.state.as_str(),
-            eng.docker_version,
-            eng.compose_version
-        ),
-    );
-
-    // 7. Dual core containers runtime state.
-    let project_name = args
-        .project_name
-        .as_deref()
-        .or_else(|| manifest.as_ref().map(|m| m.effective_project_name()))
-        .unwrap_or("botseat");
-    let project = ComposeProject::new(ctx.paths.clone(), project_name);
-    let expected = expected_services(&file_env);
-    let ps_out = project.run_with_timeout(
-        provider.as_ref(),
-        ctx.runner.as_ref(),
-        &["ps".to_owned(), "--format".to_owned(), "json".to_owned()],
-        Some(crate::process::TIMEOUT_READONLY_PROBE),
-    );
-    let containers = ps_out
-        .ok()
-        .filter(|o| o.success())
-        .map(|o| parse_compose_ps_json(&o.stdout))
-        .unwrap_or_default();
-
-    for svc in &expected {
-        let running = containers
-            .iter()
-            .any(|c| c.service == *svc && c.state == "running");
+    if eng.kind.is_native() {
         add(
             &mut checks,
-            &format!("container.{svc}"),
+            "engine.runtime",
+            if eng.state == EngineState::Ready {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Fail
+            },
+            format!(
+                "kind=native state={} detail={}",
+                eng.state.as_str(),
+                eng.detail.as_deref().unwrap_or("ok")
+            ),
+        );
+        let running = crate::engine::native::native_daemon_running_pid(&ctx.paths).is_some();
+        add(
+            &mut checks,
+            "container.worker",
             if running {
                 CheckStatus::Pass
             } else {
                 CheckStatus::Fail
             },
             if running {
-                "running".to_owned()
+                "running (native botseat-daemon)".to_owned()
             } else {
                 "not running".to_owned()
             },
         );
+    } else {
+        let compose_ver_ok = eng
+            .compose_version
+            .as_deref()
+            .is_some_and(is_compose_version_supported);
+        add(
+            &mut checks,
+            "engine.runtime",
+            if eng.state == EngineState::Ready && compose_ver_ok {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Fail
+            },
+            format!(
+                "kind={} state={} docker={:?} compose={:?}",
+                eng.kind.as_str(),
+                eng.state.as_str(),
+                eng.docker_version,
+                eng.compose_version
+            ),
+        );
+
+        // 7. Dual core containers runtime state.
+        let project_name = args
+            .project_name
+            .as_deref()
+            .or_else(|| manifest.as_ref().map(|m| m.effective_project_name()))
+            .unwrap_or("botseat");
+        let project = ComposeProject::new(ctx.paths.clone(), project_name);
+        let expected = expected_services(&file_env);
+        let ps_out = project.run_with_timeout(
+            provider.as_ref(),
+            ctx.runner.as_ref(),
+            &["ps".to_owned(), "--format".to_owned(), "json".to_owned()],
+            Some(crate::process::TIMEOUT_READONLY_PROBE),
+        );
+        let containers = ps_out
+            .ok()
+            .filter(|o| o.success())
+            .map(|o| parse_compose_ps_json(&o.stdout))
+            .unwrap_or_default();
+
+        for svc in &expected {
+            let running = containers
+                .iter()
+                .any(|c| c.service == *svc && c.state == "running");
+            add(
+                &mut checks,
+                &format!("container.{svc}"),
+                if running {
+                    CheckStatus::Pass
+                } else {
+                    CheckStatus::Fail
+                },
+                if running {
+                    "running".to_owned()
+                } else {
+                    "not running".to_owned()
+                },
+            );
+        }
     }
 
     // 8. Deep runtime probe via `/api/v0/health` (PG17, queue, computer 8790, push, storage, transcription).

@@ -13,7 +13,9 @@ use crate::compose::{ComposeProject, expected_services};
 use crate::config::env::{SpaceEnvResolver, read_env_file, resolved_sandbox_provider};
 use crate::config::manifest::InstallationManifest;
 use crate::control_api::ControlApiClient;
-use crate::engine::{EngineDetection, EngineState, resolve_engine_provider};
+use crate::engine::{
+    EngineDetection, EngineState, native::native_daemon_running_pid, resolve_engine_provider,
+};
 use crate::errors::{CliError, CliResult, DeployErrorCode};
 use crate::update::durable::{PersistedUpdateState, format_update_progress_line};
 
@@ -93,7 +95,63 @@ pub async fn run(ctx: &CommandContext, args: &StatusArgs) -> CliResult<String> {
     let mut health_ready = false;
     let mut health_version: Option<String> = None;
 
-    let stack_state = if !ctx.paths.compose_file().is_file() {
+    let stack_state = if let Some(m) = manifest.as_ref()
+        && m.engine.kind.is_native()
+    {
+        if active_update {
+            "updating".to_owned()
+        } else {
+            let daemon_pid = native_daemon_running_pid(&ctx.paths);
+            let running = daemon_pid.is_some();
+            services.push(ContainerSnapshot {
+                id: daemon_pid
+                    .map(|p| format!("native-{p}"))
+                    .unwrap_or_else(|| "native-worker".to_owned()),
+                service: "worker".to_owned(),
+                name: daemon_pid
+                    .map(|p| format!("botseat-daemon (pid {p})"))
+                    .unwrap_or_else(|| "botseat-daemon".to_owned()),
+                image: "native".to_owned(),
+                state: if running {
+                    "running".to_owned()
+                } else {
+                    "exited".to_owned()
+                },
+                health: Some(if running {
+                    "healthy".to_owned()
+                } else {
+                    "stopped".to_owned()
+                }),
+                cpu_percent: None,
+                memory_usage_bytes: None,
+                memory_limit_bytes: None,
+                disk_usage_bytes: None,
+            });
+            if !running {
+                "stopped".to_owned()
+            } else {
+                let token = file_env
+                    .get("BOTSEAT_CONTROL_TOKEN")
+                    .cloned()
+                    .unwrap_or_default();
+                let client_res = match &ctx.control_base_url_override {
+                    Some(u) => ControlApiClient::with_base_url(u, token, Duration::from_secs(5)),
+                    None => ControlApiClient::new(api_port, token, Duration::from_secs(5)),
+                };
+                if let Ok(client) = client_res
+                    && let Ok(h) = client.health().await
+                {
+                    health_version = h.release.and_then(|r| r.release_version);
+                    health_ready = h.status.eq_ignore_ascii_case("ready");
+                }
+                if health_ready {
+                    "running".to_owned()
+                } else {
+                    "unhealthy".to_owned()
+                }
+            }
+        }
+    } else if !ctx.paths.compose_file().is_file() {
         "not-installed".to_owned()
     } else if let Some(m) = manifest.as_ref() {
         if active_update {

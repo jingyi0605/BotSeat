@@ -12,9 +12,11 @@ use crate::errors::{CliError, CliResult};
 pub const DEFAULT_REPOSITORY: &str = "jingyi0605/BotSeat";
 pub const DEFAULT_PROJECT_NAME: &str = "botseat";
 
-/// Container engine kind persisted in `installation.json` (immutable once installed).
+/// Execution engine kind persisted in `installation.json` (immutable once installed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EngineKind {
+    #[serde(rename = "native")]
+    Native,
     #[serde(rename = "external")]
     External,
     #[serde(rename = "managed-lima")]
@@ -26,14 +28,23 @@ pub enum EngineKind {
 impl EngineKind {
     pub const fn as_str(&self) -> &'static str {
         match self {
+            Self::Native => "native",
             Self::External => "external",
             Self::ManagedLima => "managed-lima",
             Self::ManagedWsl => "managed-wsl",
         }
     }
 
+    pub const fn is_native(&self) -> bool {
+        matches!(self, Self::Native)
+    }
+
     pub const fn is_managed(&self) -> bool {
         matches!(self, Self::ManagedLima | Self::ManagedWsl)
+    }
+
+    pub const fn supports_autostart(&self) -> bool {
+        self.is_managed() || self.is_native()
     }
 }
 
@@ -87,6 +98,7 @@ impl InstallationManifest {
     ) -> Self {
         let now = Utc::now().to_rfc3339();
         let engine_name = match engine_kind {
+            EngineKind::Native => Some("botseat-native".to_owned()),
             EngineKind::External => None,
             EngineKind::ManagedLima => Some("botseat-lima".to_owned()),
             EngineKind::ManagedWsl => Some("botseat-engine".to_owned()),
@@ -109,7 +121,7 @@ impl InstallationManifest {
                 created_at: Some(now),
             },
             autostart: Some(AutostartSetting {
-                enabled: engine_kind.is_managed(),
+                enabled: engine_kind.supports_autostart(),
             }),
         }
     }

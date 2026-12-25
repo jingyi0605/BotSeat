@@ -239,7 +239,7 @@ pub async fn run(ctx: &CommandContext, cmd: &ResourcesCommand) -> CliResult<Stri
                         new_engine_mem,
                         new_engine_cpu,
                     ),
-                    EngineKind::External => String::new(),
+                    EngineKind::External | EngineKind::Native => String::new(),
                 };
                 if !updated_cfg.is_empty() {
                     write_atomic_0600(cfg_path, updated_cfg.as_bytes())?;
@@ -382,7 +382,7 @@ pub fn managed_engine_resource_config_path(
             .get("HOME")
             .filter(|s| !s.trim().is_empty())
             .map(|h| std::path::PathBuf::from(h).join(".lima/botseat-lima/lima.yaml")),
-        EngineKind::External => None,
+        EngineKind::External | EngineKind::Native => None,
     }
 }
 

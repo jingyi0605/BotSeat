@@ -13,6 +13,7 @@ path = "src/main.rs"
 base64 = { workspace = true }
 botseat-core = { workspace = true }
 botseat-db = { workspace = true }
+botseat-os-sandbox = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 flate2 = { workspace = true }

@@ -149,6 +149,66 @@ impl InstallationPaths {
         self.root.join("logs")
     }
 
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.root.join("runtime")
+    }
+
+    pub fn native_bin_dir(&self) -> PathBuf {
+        self.runtime_dir().join("bin")
+    }
+
+    pub fn native_daemon_bin(&self) -> PathBuf {
+        if cfg!(windows) {
+            self.native_bin_dir().join("botseat-daemon.exe")
+        } else {
+            self.native_bin_dir().join("botseat-daemon")
+        }
+    }
+
+    pub fn native_postgres_dir(&self) -> PathBuf {
+        self.runtime_dir().join("postgres")
+    }
+
+    pub fn native_postgres_bin_dir(&self) -> PathBuf {
+        self.native_postgres_dir().join("bin")
+    }
+
+    pub fn native_data_dir(&self) -> PathBuf {
+        self.root.join("data")
+    }
+
+    pub fn native_pgdata_dir(&self) -> PathBuf {
+        self.native_data_dir().join("postgres")
+    }
+
+    pub fn native_assets_dir(&self) -> PathBuf {
+        self.native_data_dir().join("assets")
+    }
+
+    pub fn native_os_sandbox_root(&self) -> PathBuf {
+        self.native_data_dir().join("os-sandbox")
+    }
+
+    pub fn native_run_dir(&self) -> PathBuf {
+        self.root.join("run")
+    }
+
+    pub fn native_pg_socket_dir(&self) -> PathBuf {
+        self.native_run_dir().join("postgres")
+    }
+
+    pub fn native_daemon_pid_file(&self) -> PathBuf {
+        self.native_run_dir().join("daemon.pid")
+    }
+
+    pub fn native_daemon_log_file(&self) -> PathBuf {
+        self.logs_dir().join("daemon.log")
+    }
+
+    pub fn native_postgres_log_file(&self) -> PathBuf {
+        self.logs_dir().join("postgres.log")
+    }
+
     pub fn engine_dir(&self) -> PathBuf {
         self.root.join("engine")
     }

@@ -25,7 +25,7 @@ pub struct LocalAutostartStatus {
 
 pub async fn run(ctx: &CommandContext, cmd: &AutostartCommand) -> CliResult<String> {
     let mut manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
-    let supported = manifest.engine.kind.is_managed();
+    let supported = manifest.engine.kind.supports_autostart();
 
     match &cmd.action {
         AutostartSubcommand::Status { json } => {
@@ -78,6 +78,9 @@ pub async fn run(ctx: &CommandContext, cmd: &AutostartCommand) -> CliResult<Stri
                     }
                     EngineKind::ManagedWsl => {
                         configure_windows_task(ctx, *enabled)?;
+                    }
+                    EngineKind::Native => {
+                        apply_native_autostart(ctx, *enabled)?;
                     }
                     EngineKind::External => {}
                 }
@@ -167,6 +170,85 @@ fn configure_windows_task(ctx: &CommandContext, enabled: bool) -> CliResult<()> 
             "/Delete",
             "/TN",
             "BotSeat-ManagedEngine",
+            "/F",
+        ]));
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_native_autostart(ctx: &CommandContext, enabled: bool) -> CliResult<()> {
+    if !ctx.manage_os_services {
+        return Ok(());
+    }
+    if cfg!(target_os = "macos") {
+        configure_macos_native_launch_agent(ctx, enabled)?;
+    } else if cfg!(target_os = "windows") {
+        configure_windows_native_task(ctx, enabled)?;
+    }
+    Ok(())
+}
+
+fn configure_macos_native_launch_agent(ctx: &CommandContext, enabled: bool) -> CliResult<()> {
+    let home = ctx.env.get("HOME").cloned().unwrap_or_default();
+    if home.is_empty() {
+        return Ok(());
+    }
+    let plist_path =
+        PathBuf::from(home).join("Library/LaunchAgents/com.botseat.native-daemon.plist");
+    if enabled {
+        let exe = std::env::current_exe()
+            .unwrap_or_else(|_| PathBuf::from("botseat"))
+            .display()
+            .to_string();
+        let dir = ctx.paths.root.display().to_string();
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.botseat.native-daemon</string>
+  <key>ProgramArguments</key><array><string>{exe}</string><string>--dir</string><string>{dir}</string><string>start</string></array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>"#
+        );
+        write_atomic_0600(&plist_path, plist.as_bytes())?;
+        let _ = ctx.runner.run(&CommandSpec::new("launchctl").args([
+            "load",
+            "-w",
+            &plist_path.display().to_string(),
+        ]));
+    } else if plist_path.is_file() {
+        let _ = ctx.runner.run(&CommandSpec::new("launchctl").args([
+            "unload",
+            "-w",
+            &plist_path.display().to_string(),
+        ]));
+        let _ = std::fs::remove_file(&plist_path);
+    }
+    Ok(())
+}
+
+fn configure_windows_native_task(ctx: &CommandContext, enabled: bool) -> CliResult<()> {
+    if enabled {
+        let exe = std::env::current_exe()
+            .unwrap_or_else(|_| PathBuf::from("botseat.exe"))
+            .display()
+            .to_string();
+        let dir = ctx.paths.root.display().to_string();
+        let _ = ctx.runner.run(&CommandSpec::new("schtasks.exe").args([
+            "/Create",
+            "/TN",
+            "BotSeat-NativeDaemon",
+            "/SC",
+            "ONLOGON",
+            "/TR",
+            &format!("\"{exe}\" --dir \"{dir}\" start"),
+            "/F",
+        ]));
+    } else {
+        let _ = ctx.runner.run(&CommandSpec::new("schtasks.exe").args([
+            "/Delete",
+            "/TN",
+            "BotSeat-NativeDaemon",
             "/F",
         ]));
     }

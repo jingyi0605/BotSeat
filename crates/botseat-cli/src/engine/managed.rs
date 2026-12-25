@@ -43,7 +43,7 @@ pub async fn ensure_managed_engine_assets(
             engine.ensure_assets_ready(config).await?;
             Ok(())
         }
-        EngineKind::External => Ok(()),
+        EngineKind::External | EngineKind::Native => Ok(()),
     }
 }
 

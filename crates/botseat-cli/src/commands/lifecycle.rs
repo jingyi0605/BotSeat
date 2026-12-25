@@ -24,7 +24,14 @@ use crate::compose::{ComposeProject, expected_services};
 use crate::config::env::{SpaceEnvResolver, read_env_file};
 use crate::config::manifest::InstallationManifest;
 use crate::control_api::ControlApiClient;
-use crate::engine::{EngineProvider, EngineState, provider_for_kind};
+use crate::engine::{
+    EngineProvider, EngineState,
+    native::{
+        ensure_native_postgres_ready, native_daemon_running_pid, read_native_daemon_logs,
+        start_native_daemon, stop_native_daemon_only, stop_native_stack,
+    },
+    provider_for_kind,
+};
 use crate::errors::{CliError, CliResult, DeployErrorCode};
 use crate::guards::lock::{OperationLockGuard, ensure_no_pending_engine_recovery};
 use crate::process::{
@@ -48,8 +55,65 @@ pub async fn run_start(ctx: &CommandContext) -> CliResult<String> {
         ));
     }
 
-    let file_env = read_env_file(&ctx.paths.env_file())?;
+    let mut file_env = read_env_file(&ctx.paths.env_file())?;
     let resolved = SpaceEnvResolver::resolve(&ctx.env, &file_env)?;
+
+    let api_port: u16 = file_env
+        .get("BOTSEAT_API_PORT")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8787);
+    let bind_host = file_env
+        .get("BOTSEAT_BIND_HOST")
+        .map(String::as_str)
+        .unwrap_or("127.0.0.1")
+        .to_owned();
+
+    if manifest.engine.kind.is_native() {
+        let already_running = native_daemon_running_pid(&ctx.paths).is_some();
+        if !already_running {
+            ensure_worker_only_port_available(&bind_host, api_port)?;
+            let _ = ensure_native_postgres_ready(
+                &ctx.paths,
+                &mut file_env,
+                &ctx.env,
+                ctx.runner.as_ref(),
+            )?;
+            let _ = start_native_daemon(&ctx.paths, &file_env, &ctx.env)?;
+        }
+        let token = file_env
+            .get("BOTSEAT_CONTROL_TOKEN")
+            .cloned()
+            .unwrap_or_default();
+        let client = match &ctx.control_base_url_override {
+            Some(u) => ControlApiClient::with_base_url(u, token, Duration::from_secs(5))?,
+            None => ControlApiClient::new(api_port, token, Duration::from_secs(5))?,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(h) = client.health().await
+                && h.status.eq_ignore_ascii_case("ready")
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(CliError::new(
+                    DeployErrorCode::HealthTimeout,
+                    format!(
+                        "Native daemon started, but http://{bind_host}:{api_port}/api/v0/health did not become ready within 20s."
+                    ),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if manifest.uninstalled_at.is_some() {
+            manifest.uninstalled_at = None;
+            manifest.updated_at = Utc::now().to_rfc3339();
+            manifest.write(&ctx.paths.manifest_file())?;
+        }
+        return Ok(format!(
+            "BotSeat native service started (http://{bind_host}:{api_port})."
+        ));
+    }
 
     let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     provider.ensure_ready(ctx.runner.as_ref())?;
@@ -76,28 +140,19 @@ pub async fn run_start(ctx: &CommandContext) -> CliResult<String> {
                 .any(|c| c.service == *svc && c.state == "running")
         });
 
-    let api_port: u16 = file_env
-        .get("BOTSEAT_API_PORT")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8787);
-    let bind_host = file_env
-        .get("BOTSEAT_BIND_HOST")
-        .map(String::as_str)
-        .unwrap_or("127.0.0.1");
-
     if !already_running {
         if resolved
             .sandbox_provider
             .requires_local_computer_container()
         {
             ensure_api_port_available(
-                bind_host,
+                &bind_host,
                 api_port,
                 DEFAULT_VIEWER_PORT_START,
                 DEFAULT_VIEWER_PORT_END,
             )?;
         } else {
-            ensure_worker_only_port_available(bind_host, api_port)?;
+            ensure_worker_only_port_available(&bind_host, api_port)?;
         }
         let up_out = project.up(provider.as_ref(), ctx.runner.as_ref())?;
         if !up_out.success() {
@@ -158,6 +213,20 @@ pub async fn run_stop(ctx: &CommandContext) -> CliResult<String> {
     let _lock = OperationLockGuard::acquire(&ctx.paths, "stop")?;
 
     let manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
+    if manifest.engine.kind.is_native() {
+        let file_env = read_env_file(&ctx.paths.env_file()).unwrap_or_default();
+        stop_native_stack(&ctx.paths, &file_env, &ctx.env, ctx.runner.as_ref())?;
+        uninstall_update_agent_service(
+            &ctx.paths,
+            &ctx.env,
+            ctx.runner.as_ref(),
+            ctx.manage_os_services,
+        );
+        return Ok(
+            "BotSeat native service stopped gracefully (data and configuration preserved)."
+                .to_owned(),
+        );
+    }
     let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     let project = ComposeProject::from_installation(&ctx.paths, &manifest);
 
@@ -195,6 +264,47 @@ pub async fn run_restart(ctx: &CommandContext, args: &RestartArgs) -> CliResult<
             "Service `{svc}` is not enabled in this installation. Allowed services: {}",
             allowed.join(", ")
         )));
+    }
+
+    if manifest.engine.kind.is_native() {
+        let mut mut_env = file_env;
+        stop_native_daemon_only(&ctx.paths)?;
+        let _ =
+            ensure_native_postgres_ready(&ctx.paths, &mut mut_env, &ctx.env, ctx.runner.as_ref())?;
+        let _ = start_native_daemon(&ctx.paths, &mut_env, &ctx.env)?;
+
+        // Wait for `/api/v0/health` readiness (bounded 20s) so `restart --json` sees healthy status.
+        let api_port: u16 = mut_env
+            .get("BOTSEAT_API_PORT")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8787);
+        let token = mut_env
+            .get("BOTSEAT_CONTROL_TOKEN")
+            .cloned()
+            .unwrap_or_default();
+        if let Ok(client) = match &ctx.control_base_url_override {
+            Some(u) => ControlApiClient::with_base_url(u, token, Duration::from_secs(5)),
+            None => ControlApiClient::new(api_port, token, Duration::from_secs(5)),
+        } {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(h) = client.health().await
+                    && h.status.eq_ignore_ascii_case("ready")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+
+        if args.json {
+            let status_args = crate::args::StatusArgs {
+                json: true,
+                json_progress: false,
+            };
+            return crate::commands::status::run(ctx, &status_args).await;
+        }
+        return Ok("Restarted native BotSeat service.".to_owned());
     }
 
     let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
@@ -281,6 +391,57 @@ pub async fn run_logs(ctx: &CommandContext, args: &LogsArgs) -> CliResult<String
         }
     }
 
+    if manifest.engine.kind.is_native() {
+        let raw = read_native_daemon_logs(&ctx.paths, args.tail)?;
+        let scrubbed = redactor.redact(&raw);
+        if args.follow {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            if !scrubbed.is_empty() {
+                println!("{scrubbed}");
+                let _ = std::io::stdout().flush();
+            }
+            let log_path = ctx.paths.native_daemon_log_file();
+            let mut offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                        if let Ok(mut f) = std::fs::File::open(&log_path)
+                            && let Ok(meta) = f.metadata()
+                        {
+                            if meta.len() < offset {
+                                offset = 0;
+                            }
+                            if meta.len() > offset && f.seek(SeekFrom::Start(offset)).is_ok() {
+                                let mut buf = String::new();
+                                if f.read_to_string(&mut buf).is_ok() {
+                                    offset += buf.len() as u64;
+                                    if !buf.is_empty() {
+                                        print!("{}", redactor.redact(&buf));
+                                        let _ = std::io::stdout().flush();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(String::new());
+        }
+        if args.json {
+            let lines: Vec<String> = scrubbed.lines().map(ToOwned::to_owned).collect();
+            let truncated = lines.len() >= args.tail;
+            let payload = serde_json::json!({
+                "schemaVersion": 1,
+                "service": service.unwrap_or_else(|| "worker".to_owned()),
+                "lines": lines,
+                "truncated": truncated,
+            });
+            return Ok(serde_json::to_string_pretty(&payload)?);
+        }
+        return Ok(scrubbed);
+    }
+
     let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     let project = ComposeProject::from_installation(&ctx.paths, &manifest);
 
@@ -355,6 +516,46 @@ pub async fn run_logs(ctx: &CommandContext, args: &LogsArgs) -> CliResult<String
 
 pub async fn run_containers(ctx: &CommandContext, args: &ContainersArgs) -> CliResult<String> {
     let manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
+    if manifest.engine.kind.is_native() {
+        let pid = native_daemon_running_pid(&ctx.paths);
+        let running = pid.is_some();
+        let snapshot = LocalContainersSnapshot {
+            schema_version: 1,
+            engine_running: true,
+            containers: vec![crate::compose::stats::ContainerSnapshot {
+                id: pid
+                    .map(|p| format!("native-{p}"))
+                    .unwrap_or_else(|| "native-worker".to_owned()),
+                name: pid
+                    .map(|p| format!("botseat-daemon (pid {p})"))
+                    .unwrap_or_else(|| "botseat-daemon".to_owned()),
+                service: "worker".to_owned(),
+                image: "native".to_owned(),
+                state: if running {
+                    "running".to_owned()
+                } else {
+                    "exited".to_owned()
+                },
+                health: Some(if running {
+                    "healthy".to_owned()
+                } else {
+                    "stopped".to_owned()
+                }),
+                cpu_percent: None,
+                memory_usage_bytes: None,
+                memory_limit_bytes: None,
+                disk_usage_bytes: None,
+            }],
+            total_disk_usage_bytes: None,
+        };
+        if args.json {
+            return Ok(serde_json::to_string_pretty(&snapshot)?);
+        }
+        return Ok(format!(
+            "worker\t{}\t{}",
+            snapshot.containers[0].state, snapshot.containers[0].name
+        ));
+    }
     let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     let det = provider.detect(ctx.runner.as_ref())?;
     let engine_running = det.state == EngineState::Ready;
@@ -599,6 +800,28 @@ pub async fn run_uninstall(ctx: &CommandContext, args: &UninstallArgs) -> CliRes
     let _lock = OperationLockGuard::acquire(&ctx.paths, "uninstall")?;
 
     let mut manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
+    if manifest.engine.kind.is_native() {
+        let file_env = read_env_file(&ctx.paths.env_file()).unwrap_or_default();
+        let _ = stop_native_stack(&ctx.paths, &file_env, &ctx.env, ctx.runner.as_ref());
+        let _ = crate::commands::autostart::apply_native_autostart(ctx, false);
+        uninstall_update_agent_service(
+            &ctx.paths,
+            &ctx.env,
+            ctx.runner.as_ref(),
+            ctx.manage_os_services,
+        );
+        if args.purge {
+            drop(_lock);
+            if ctx.paths.root.is_dir() {
+                let _ = std::fs::remove_dir_all(&ctx.paths.root);
+            }
+            return Ok("BotSeat native installation completely uninstalled and purged.".to_owned());
+        }
+        manifest.uninstalled_at = Some(Utc::now().to_rfc3339());
+        manifest.updated_at = Utc::now().to_rfc3339();
+        manifest.write(&ctx.paths.manifest_file())?;
+        return Ok("BotSeat native service stopped and unregistered. Data directory was preserved (pass `--purge` to delete everything).".to_owned());
+    }
     let provider = provider_for_kind(manifest.engine.kind, &ctx.paths);
     let project = ComposeProject::from_installation(&ctx.paths, &manifest);
 

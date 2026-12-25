@@ -412,7 +412,7 @@ fn checkpoint_engine(
             }
             Ok(())
         }
-        EngineKind::External => Ok(()),
+        EngineKind::External | EngineKind::Native => Ok(()),
     }
 }
 
@@ -499,7 +499,7 @@ fn replace_engine_asset(
             }
             Ok(())
         }
-        EngineKind::External => Ok(()),
+        EngineKind::External | EngineKind::Native => Ok(()),
     }
 }
 
@@ -581,6 +581,6 @@ fn restore_engine_checkpoint(
             }
             Ok(())
         }
-        EngineKind::External => Ok(()),
+        EngineKind::External | EngineKind::Native => Ok(()),
     }
 }
