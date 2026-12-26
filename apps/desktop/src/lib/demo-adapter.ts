@@ -4536,11 +4536,34 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           ? ("custom_compatible" as const)
           : ("cloud" as const);
 
+    const geminiSelected =
+      !nextRouting?.localOnly &&
+      nextRouting?.stt.kind === "gemini" &&
+      nextRouting?.tts.kind === "gemini" &&
+      Boolean(nextProviders.gemini?.configured);
+    const nextMode =
+      typeof input.realtimeMode === "string" ? input.realtimeMode : prev.realtimeMode;
+    const effectiveEngine =
+      nextMode === "classic"
+        ? "classic"
+        : geminiSelected
+          ? "gemini_live"
+          : nextMode === "cascaded"
+            ? "cascaded"
+            : "classic";
+
     this.demoVoiceSettings = {
       ...prev,
       ...(input as Partial<VoiceSettingsFullView>),
       providers: nextProviders,
       routing: nextRouting,
+      capabilities: {
+        ...prev.capabilities,
+        realtimeVoice: Boolean(
+          (typeof input.enabled === "boolean" ? input.enabled : prev.enabled),
+        ),
+        effectiveEngine,
+      },
       effectiveRoute: nextRouting
         ? {
             localOnly: Boolean(nextRouting.localOnly),

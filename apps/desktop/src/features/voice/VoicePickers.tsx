@@ -3,6 +3,7 @@ import { ExternalLink } from "lucide-react";
 import { Select, type SelectOption, type SelectProps } from "../../components/ui";
 import { tVoice } from "../../i18n/voice";
 import { cn } from "../../lib/cn";
+import { hostBridge, type HostBridge } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
 import type { VoiceLocalModelVoice } from "../../lib/types";
 import {
@@ -36,15 +37,24 @@ function resolveKeyPortalUrl(provider: KeyPortalProvider): string {
 export function VoiceKeyLink({
   provider,
   locale,
+  bridge,
 }: {
   provider: KeyPortalProvider;
   locale: Locale;
+  bridge?: Pick<HostBridge, "openExternalUrl"> | null;
 }) {
+  const url = resolveKeyPortalUrl(provider);
+  const openExternalUrl = bridge?.openExternalUrl ?? hostBridge.openExternalUrl;
   return (
     <a
-      href={resolveKeyPortalUrl(provider)}
+      href={url}
       target="_blank"
       rel="noopener noreferrer"
+      onClick={(ev) => {
+        if (!openExternalUrl) return;
+        ev.preventDefault();
+        void openExternalUrl(url);
+      }}
       className="inline-flex items-center gap-1 text-[12px] text-[var(--accent)] underline-offset-2 hover:underline"
     >
       {tVoice(locale, "pickerGetKey")}

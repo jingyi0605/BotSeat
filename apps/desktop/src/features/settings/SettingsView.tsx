@@ -300,7 +300,7 @@ export function SettingsView({
               ) : null}
 
               {activeTab === "voice" ? (
-                <VoiceSection api={api} locale={locale} isEnterprise={isEnterprise} />
+                <VoiceSection api={api} bridge={bridge} locale={locale} isEnterprise={isEnterprise} />
               ) : null}
 
               {activeTab === "cloud-computers" ? (

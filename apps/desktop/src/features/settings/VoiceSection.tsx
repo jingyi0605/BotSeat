@@ -15,6 +15,7 @@ import {
 import { Badge, Button, Select, Switch } from "../../components/ui";
 import { tVoice, tVoiceVars, type VoiceMessageKey } from "../../i18n/voice";
 import type { WorkspaceApi } from "../../lib/api-client";
+import type { HostBridge } from "../../lib/host-bridge";
 import { assessMicrophoneCapability } from "../../lib/live-voice-audio";
 import {
   VOICE_DEFAULT_END_SILENCE_MS,
@@ -194,6 +195,14 @@ export function selectVoiceProvider(
     updated.ttsCompatibleApiKey = "";
   }
 
+  // Selecting Gemini Live Voice as the unified provider auto-enables Gemini Live (`auto`).
+  // Switching away from Gemini clears any stale explicit `"live"` mode back to `"auto"`.
+  if (updated.sttKind === "gemini" && updated.ttsKind === "gemini") {
+    updated.realtimeMode = "auto";
+  } else if (updated.realtimeMode === "live") {
+    updated.realtimeMode = "auto";
+  }
+
   return updated;
 }
 
@@ -351,8 +360,15 @@ export function buildVoiceSettingsPayload(
     Boolean(saved.capabilities?.voiceTranscription) &&
     (draft.transcribeNotes || saved.routing?.transcribeNotes !== undefined);
 
-  const resolvedRealtimeMode: VoiceRealtimeMode =
-    draft.localOnly && draft.realtimeMode === "live" ? "auto" : draft.realtimeMode;
+  const isGeminiUnifiedRoute =
+    !draft.localOnly && effectiveSttKind === "gemini" && effectiveTtsKind === "gemini";
+  const resolvedRealtimeMode: VoiceRealtimeMode = isGeminiUnifiedRoute
+    ? draft.realtimeMode === "live"
+      ? "live"
+      : "auto"
+    : draft.realtimeMode === "live"
+      ? "auto"
+      : draft.realtimeMode;
 
   return {
     enabled: draft.enabled,
@@ -478,11 +494,12 @@ function useMicrophonePermissionStatus(enabled: boolean): MicPermissionLevel {
 
 export interface VoiceSectionProps {
   api: WorkspaceApi | null;
+  bridge?: Pick<HostBridge, "openExternalUrl"> | null;
   locale: Locale;
   isEnterprise: boolean;
 }
 
-export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
+export function VoiceSection({ api, bridge, locale, isEnterprise }: VoiceSectionProps) {
   const tv = useCallback((key: VoiceMessageKey) => tVoice(locale, key), [locale]);
   const tvv = useCallback(
     (key: VoiceMessageKey, vars: Record<string, string | number>) => tVoiceVars(locale, key, vars),
@@ -864,6 +881,9 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
       setChecks({ stt: null, tts: null });
       setAuditionError("");
       setSaveFeedback({ ok: true, text: tv("secSaved") });
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("botseat:voice-settings-updated"));
+      }
     } catch (err) {
       setSaveFeedback({
         ok: false,
@@ -1003,7 +1023,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
         title={tvv("secProviderApiKey", { label: providerTitle })}
         description={
           <div className="space-y-0.5">
-            <VoiceKeyLink provider={provider} locale={locale} />
+            <VoiceKeyLink provider={provider} locale={locale} bridge={bridge} />
             {markedForRemoval ? (
               <div className="text-[11.5px] text-[var(--status-danger-fg)]">
                 {tv("secKeyDeleteNote")}
@@ -1118,8 +1138,9 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
   const renderLegacyCard =
     Boolean(legacyTr?.enabled) && saved.routing?.transcribeNotes === undefined;
 
+  const isGeminiLiveAuto = !draft.localOnly && activeProvider === "gemini";
   const effectiveRealtimeSelectValue: VoiceRealtimeMode =
-    draft.localOnly && draft.realtimeMode === "live" ? "auto" : draft.realtimeMode;
+    draft.realtimeMode === "live" ? "auto" : draft.realtimeMode;
 
   const previewDisabled =
     hasUnsavedChanges || Boolean(ioBusy) || (activeCheck !== null && !auditionPlaying);
@@ -1262,30 +1283,6 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
             }
           />
           <SettingsRow
-            title={tv("secRealtimeMode")}
-            control={
-              <Select
-                aria-label={tv("secRealtimeMode")}
-                className="w-[170px]"
-                align="end"
-                value={effectiveRealtimeSelectValue}
-                onValueChange={(next) => patchField("realtimeMode", next as VoiceRealtimeMode)}
-                options={[
-                  { value: "auto", label: tv("secModeAuto") },
-                  ...(!draft.localOnly ? [{ value: "live", label: "Gemini Live" }] : []),
-                  { value: "cascaded", label: tv("secModeCascaded") },
-                  { value: "classic", label: tv("secModeClassic") },
-                ]}
-              />
-            }
-          />
-          {!draft.localOnly &&
-          (draft.realtimeMode === "auto" || draft.realtimeMode === "live") &&
-          draft.sttKind !== "gemini" &&
-          draft.ttsKind !== "gemini"
-            ? renderCloudKeyRow("gemini")
-            : null}
-          <SettingsRow
             title={tv("secVoiceProvider")}
             control={
               <Select
@@ -1310,8 +1307,31 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
               />
             }
           />
-          {activeProvider !== "custom" ? notesToggleRow : null}
           {isUnifiedCloud ? renderCloudKeyRow(activeProvider) : null}
+          <SettingsRow
+            title={tv("secRealtimeMode")}
+            control={
+              isGeminiLiveAuto ? (
+                <Badge size="sm" tone="success">
+                  {tv("secModeGeminiLiveAuto")}
+                </Badge>
+              ) : (
+                <Select
+                  aria-label={tv("secRealtimeMode")}
+                  className="w-[170px]"
+                  align="end"
+                  value={effectiveRealtimeSelectValue}
+                  onValueChange={(next) => patchField("realtimeMode", next as VoiceRealtimeMode)}
+                  options={[
+                    { value: "auto", label: tv("secModeAuto") },
+                    { value: "cascaded", label: tv("secModeCascaded") },
+                    { value: "classic", label: tv("secModeClassic") },
+                  ]}
+                />
+              )
+            }
+          />
+          {activeProvider !== "custom" ? notesToggleRow : null}
 
           <details className="border-t border-[var(--border-hairline)] px-4 py-2.5 text-[12px] text-[var(--text-secondary)]">
             <summary className="cursor-pointer select-none">{tv("secPrivacySummary")}</summary>
