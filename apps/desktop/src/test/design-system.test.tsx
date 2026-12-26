@@ -107,6 +107,14 @@ describe("BotSeat Design System (Phase 0.2)", () => {
     const overlayBlock = componentsCss.match(/\.bs-dialog-overlay\s*\{[^}]*\}/)?.[0] ?? "";
     expect(overlayBlock).not.toMatch(/backdrop-filter/);
 
+    // Sidebar footer blur layer must not combine backdrop-filter with mask-image
+    // (Chromium/WebView2 on Windows drops backdrop-filter when masked).
+    const sidebarFooterBlurBlock =
+      componentsCss.match(/\.bs-sidebar-footer::before\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(sidebarFooterBlurBlock).toMatch(/backdrop-filter/);
+    expect(sidebarFooterBlurBlock).not.toMatch(/mask-image/);
+    expect(componentsCss).toContain(".bs-sidebar-nav");
+
     // Windows platform tightens in-page blur radii and disables duplicate Mica window blur
     expect(tokensCss).toContain('[data-platform="windows"]');
     expect(glassCss).toContain('[data-platform="windows"][data-glass-backend="mica"]');
