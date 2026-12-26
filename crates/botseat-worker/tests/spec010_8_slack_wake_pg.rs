@@ -127,7 +127,7 @@ def handle(req):
                     "content": [{{"type": "text", "text": "slack_session_expired (invalid_auth)"}}]
                 }}}})
                 return
-            prio = args.get("priorityChannels") or []
+            prio = args.get("priorityChannels")
             prio_out = os.path.join(os.path.dirname(events_path), "seen-priority-channels.json")
             open(prio_out, "w").write(json.dumps(prio))
             cursor = args.get("cursor") or 0
@@ -587,6 +587,28 @@ async fn slack_wake_channel_dm_workspace_expiry_restore_fp082_archive_and_handov
     assert!(
         recovered,
         "spawn_long_poll_supervisor must recover ready Slack connection from PG17 after daemon restart"
+    );
+
+    // Disable channel/DM routines and verify worker explicitly sends `"priorityChannels": []`
+    // so the connector clears previously pinned priority channels (MINOR-2).
+    sqlx::query("UPDATE routines SET enabled = false WHERE id IN ($1, $2)")
+        .bind(r_channel.id)
+        .bind(r_dm.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let conn_before_clear = plugin_repo.get_connection(conn_a).await.unwrap().unwrap();
+    let _ = restarted_coord
+        .poll_long_poll_connection_once(&conn_before_clear, 0, Utc::now() + Duration::seconds(45))
+        .await
+        .unwrap();
+    let cleared_prio: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(td.path().join("seen-priority-channels.json")).unwrap(),
+    )
+    .expect("priorityChannels must be explicitly sent as [] (not omitted/null) when empty");
+    assert!(
+        cleared_prio.is_empty(),
+        "expected empty priorityChannels after disabling channel/DM routines, got {cleared_prio:?}"
     );
 
     // FP-082 skip test (Finding #12): an enterprise-denied Slack connection must be skipped

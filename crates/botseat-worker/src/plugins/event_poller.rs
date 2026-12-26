@@ -307,14 +307,11 @@ impl PluginEventPoller {
         };
 
         let poll_args = if plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY {
-            let mut obj = json!({
+            json!({
                 "cursor": cursor_arg,
                 "waitSeconds": wait_seconds.min(20),
-            });
-            if !slack_priority_channels.is_empty() {
-                obj["priorityChannels"] = json!(slack_priority_channels);
-            }
-            obj
+                "priorityChannels": slack_priority_channels,
+            })
         } else if is_scoped_personal_connector {
             json!({
                 "cursor": cursor_arg,

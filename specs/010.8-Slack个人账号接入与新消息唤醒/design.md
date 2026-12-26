@@ -340,3 +340,8 @@ flowchart LR
 4. **`crates/botseat-db/src/archive/mod.rs`**：`export_from_v2` 与 `import_into` 已对 `slack-stealth` 剥离 `secrets_enc` 与会话元数据，并在 `import_into` 提前纳入 `Some("whatsapp" | "signal" | "slack-stealth")`；合并时确保 `signal` 的导出/导入剥离规则与 `slack-stealth` 保持一致。
 5. **`crates/botseat-plugins/src/mcp_client.rs`**：`build_persistent_connector_spec` 与 `apply_persistent_connector_secrets` 同时服务 WhatsApp / Signal / Slack，合并时保留 `persist_auto_start` 与 `secret_env`（经 stdio 私有握手帧传递）支持即可。
 6. **`crates/botseat-plugins/src/permission_gate.rs`**：若 Signal 与 Slack 均扩展默认工具权限规则，合并时取两者条目并集并核对单测。
+7. **`crates/botseat-plugins/src/supervisor.rs`**：与 `spec/010.7-signal` 合并时必须同时保留双方能力：
+   - 保留 Signal 在 `remove_state` 中通过 `REMOVE_TOOL_TIMEOUT`（15 秒）临时 `ensure_started` 后执行 `removeTool` 的逻辑；
+   - 保留 Slack 的停机/拆卸状态收口块（`supervise_restart = false`、`persist_auto_start = false`、`stopping = true`、中止 `restart_task`、`restart_task_active = false`），以及重启循环在 `Ok(())` 后的 `child.is_none()` 二次检查与 `ensure_started()` 先中止休眠 `restart_task` 的防护；
+   - 合并 `init_timeout` 保留 Signal 对 `whatsapp | signal` 的 150 秒冷启动超时，同时保留 Slack 的 `_botseatPrivateSecrets` 私有 stdio 握手注入与 `initialized` 门禁（`initialize` 成功后才置 `initialized = true` 并发送 `notifications/initialized`）；
+   - Signal 侧单测构造 `PersistentConnectorSpec` 时需补齐新增字段 `secret_env` 与 `persist_auto_start`。

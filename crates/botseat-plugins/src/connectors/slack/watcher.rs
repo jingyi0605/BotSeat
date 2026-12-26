@@ -68,6 +68,7 @@ const MAX_HISTORY_PAGES_PER_TICK: usize = 10;
 const MAX_REPLIES_PAGES_PER_TICK: usize = 5;
 const MAX_CHANNELS_PER_POLL_TICK: usize = 8;
 const MAX_RECENT_NON_PRIORITY_PER_TICK: usize = 4;
+const MIN_ROUND_ROBIN_SLOTS_PER_TICK: usize = 2;
 const MAX_TOTAL_TRACKED_THREADS: usize = 500;
 const CHANNEL_REFRESH_EVERY_TICKS: u64 = 8;
 const THREAD_RECHECK_EVERY_TICKS: u64 = 4;
@@ -328,6 +329,7 @@ struct PollingState {
     channel_types: BTreeMap<String, String>,
     channel_latest_hints: BTreeMap<String, String>,
     recently_active: BTreeMap<String, i64>,
+    priority_cursor: usize,
     rotation_cursor: usize,
     tick_count: u64,
 }
@@ -339,27 +341,41 @@ impl PollingState {
             channel_types: BTreeMap::new(),
             channel_latest_hints: BTreeMap::new(),
             recently_active: BTreeMap::new(),
+            priority_cursor: 0,
             rotation_cursor: 0,
             tick_count: 0,
         }
     }
 
-    /// Always include ALL routine-configured priority channels first so quiet watched channels
-    /// (e.g. `#incidents`) are NEVER starved behind noisy channels, then fill remaining tick
-    /// slots with recently active channels and round-robin rotation.
+    /// Prioritize routine-configured priority channels first so quiet watched channels
+    /// (e.g. `#incidents`) are NEVER starved behind noisy channels, while reserving at least
+    /// `MIN_ROUND_ROBIN_SLOTS_PER_TICK` round-robin slots when non-priority channels exist so
+    /// remaining channels are never starved even with `>= MAX_CHANNELS_PER_POLL_TICK` priority
+    /// channels, keeping each tick bounded by `MAX_CHANNELS_PER_POLL_TICK`.
     fn select_channels_for_tick(&mut self, priority_channels: &[String]) -> Vec<String> {
         let mut selected = Vec::new();
         let mut selected_set = BTreeSet::new();
 
-        // 1. Always poll routine-configured priority channels EVERY tick
+        let mut deduped_prio = Vec::new();
+        let mut prio_set = BTreeSet::new();
         for cid in priority_channels {
-            if selected_set.insert(cid.clone()) {
-                selected.push(cid.clone());
+            if prio_set.insert(cid.as_str()) {
+                deduped_prio.push(cid.clone());
             }
         }
 
-        let target_total = MAX_CHANNELS_PER_POLL_TICK.max(selected.len());
-        if self.watched_ids.len() <= target_total {
+        let non_priority_count = self
+            .watched_ids
+            .iter()
+            .filter(|cid| !prio_set.contains(cid.as_str()))
+            .count();
+
+        if deduped_prio.len() + non_priority_count <= MAX_CHANNELS_PER_POLL_TICK {
+            for cid in deduped_prio {
+                if selected_set.insert(cid.clone()) {
+                    selected.push(cid);
+                }
+            }
             for cid in &self.watched_ids {
                 if selected_set.insert(cid.clone()) {
                     selected.push(cid.clone());
@@ -368,12 +384,39 @@ impl PollingState {
             return selected;
         }
 
-        // 2. Fill up to MAX_RECENT_NON_PRIORITY_PER_TICK with recently active channels
+        // Reserve 1-2 round-robin slots per tick whenever non-priority channels exist.
+        let rr_reserve = non_priority_count.min(MIN_ROUND_ROBIN_SLOTS_PER_TICK);
+        let priority_budget = MAX_CHANNELS_PER_POLL_TICK.saturating_sub(rr_reserve);
+
+        // 1. Poll routine-configured priority channels first (all of them if within budget;
+        //    otherwise rotate fairly across ticks while keeping per-tick requests bounded).
+        if deduped_prio.len() <= priority_budget {
+            for cid in deduped_prio {
+                if selected_set.insert(cid.clone()) {
+                    selected.push(cid);
+                }
+            }
+        } else if priority_budget > 0 {
+            let ptotal = deduped_prio.len();
+            let start = self.priority_cursor % ptotal;
+            for i in 0..priority_budget {
+                let cid = &deduped_prio[(start + i) % ptotal];
+                if selected_set.insert(cid.clone()) {
+                    selected.push(cid.clone());
+                }
+            }
+            self.priority_cursor = (start + priority_budget) % ptotal;
+        }
+
+        // 2. Fill remaining slots before the round-robin reserve with recently active channels
+        let recent_cap_target = MAX_CHANNELS_PER_POLL_TICK.saturating_sub(rr_reserve);
         let mut active_pairs: Vec<(&String, i64)> = self
             .recently_active
             .iter()
             .filter(|(cid, _)| {
-                self.channel_types.contains_key(*cid) && !selected_set.contains(*cid)
+                self.channel_types.contains_key(*cid)
+                    && !selected_set.contains(*cid)
+                    && !prio_set.contains(cid.as_str())
             })
             .map(|(cid, &ts)| (cid, ts))
             .collect();
@@ -382,7 +425,7 @@ impl PollingState {
             .into_iter()
             .take(MAX_RECENT_NON_PRIORITY_PER_TICK)
         {
-            if selected.len() >= target_total {
+            if selected.len() >= recent_cap_target {
                 break;
             }
             if selected_set.insert(cid.clone()) {
@@ -390,18 +433,20 @@ impl PollingState {
             }
         }
 
-        // 3. Round-robin rotate remaining joined channels across ticks
+        // 3. Round-robin rotate remaining non-priority joined channels across ticks
         let total = self.watched_ids.len();
-        let mut scanned = 0usize;
-        while selected.len() < target_total && scanned < total {
-            let idx = (self.rotation_cursor + scanned) % total;
-            let cid = &self.watched_ids[idx];
-            if selected_set.insert(cid.clone()) {
-                selected.push(cid.clone());
+        if total > 0 {
+            let mut scanned = 0usize;
+            while selected.len() < MAX_CHANNELS_PER_POLL_TICK && scanned < total {
+                let idx = (self.rotation_cursor + scanned) % total;
+                let cid = &self.watched_ids[idx];
+                if !prio_set.contains(cid.as_str()) && selected_set.insert(cid.clone()) {
+                    selected.push(cid.clone());
+                }
+                scanned += 1;
             }
-            scanned += 1;
+            self.rotation_cursor = (self.rotation_cursor + scanned) % total;
         }
-        self.rotation_cursor = (self.rotation_cursor + scanned) % total;
         selected
     }
 }
@@ -1538,6 +1583,53 @@ mod tests {
             );
             assert!(batch.len() <= MAX_CHANNELS_PER_POLL_TICK);
         }
+    }
+
+    #[test]
+    fn reserves_round_robin_slots_when_many_priority_channels_exist() {
+        let mut ps = PollingState::new();
+        let mut prio = Vec::new();
+        for i in 0..10 {
+            let cid = format!("CPRI000{:03}", i);
+            ps.watched_ids.push(cid.clone());
+            ps.channel_types
+                .insert(cid.clone(), "public_channel".to_owned());
+            prio.push(cid);
+        }
+        let mut non_prio = Vec::new();
+        for i in 0..6 {
+            let cid = format!("COTH000{:03}", i);
+            ps.watched_ids.push(cid.clone());
+            ps.channel_types
+                .insert(cid.clone(), "public_channel".to_owned());
+            non_prio.push(cid);
+        }
+
+        let mut seen_prio = BTreeSet::new();
+        let mut seen_non_prio = BTreeSet::new();
+        for tick in 0..3 {
+            let batch = ps.select_channels_for_tick(&prio);
+            assert_eq!(
+                batch.len(),
+                MAX_CHANNELS_PER_POLL_TICK,
+                "tick {tick} must stay bounded by MAX_CHANNELS_PER_POLL_TICK"
+            );
+            let non_prio_in_tick = batch.iter().filter(|c| c.starts_with("COTH")).count();
+            assert!(
+                non_prio_in_tick >= MIN_ROUND_ROBIN_SLOTS_PER_TICK,
+                "tick {tick} must reserve at least {MIN_ROUND_ROBIN_SLOTS_PER_TICK} round-robin slots, got {non_prio_in_tick}"
+            );
+            for c in batch {
+                if c.starts_with("CPRI") {
+                    seen_prio.insert(c);
+                } else {
+                    seen_non_prio.insert(c);
+                }
+            }
+        }
+        // Over 3 ticks: all 10 priority channels AND all 6 non-priority channels have been polled!
+        assert_eq!(seen_prio.len(), prio.len());
+        assert_eq!(seen_non_prio.len(), non_prio.len());
     }
 
     #[tokio::test]

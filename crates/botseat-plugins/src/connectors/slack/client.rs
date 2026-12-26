@@ -357,7 +357,8 @@ impl SlackApiClient {
         )
     }
 
-    /// Read-only GET call with bounded 429 `Retry-After` retry (at most 2 retries).
+    /// Read-only GET call with bounded 429 `Retry-After` retry (at most 2 retries, only when
+    /// `Retry-After <= MAX_READ_429_SLEEP_SECS` so longer backoffs bubble immediately without hammering).
     async fn call_get(
         &self,
         method: &str,
@@ -379,12 +380,12 @@ impl SlackApiClient {
                 })?;
             match self.parse_response(method, resp).await {
                 Err(SlackApiError::RateLimited { retry_after_secs })
-                    if attempt < MAX_READ_429_RETRIES =>
+                    if attempt < MAX_READ_429_RETRIES
+                        && retry_after_secs <= MAX_READ_429_SLEEP_SECS =>
                 {
                     attempt += 1;
-                    let wait = retry_after_secs.min(MAX_READ_429_SLEEP_SECS);
-                    if wait > 0 {
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                    if retry_after_secs > 0 {
+                        tokio::time::sleep(Duration::from_secs(retry_after_secs)).await;
                     } else {
                         tokio::task::yield_now().await;
                     }
@@ -737,6 +738,10 @@ fn insert_candidate_from_object(
         })
         .unwrap_or("TWORKSPACE")
         .to_owned();
+    let normalized_fallback = fallback_domain
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_slack_domain);
     let domain = item
         .get("domain")
         .or_else(|| item.get("team_domain"))
@@ -751,13 +756,19 @@ fn insert_candidate_from_object(
                 .and_then(|u| u.host_str().map(normalize_slack_domain))
         })
         .or_else(|| {
+            normalized_fallback
+                .as_ref()
+                .filter(|d| d.ends_with(".slack.com") && d.as_str() != "app.slack.com")
+                .cloned()
+        })
+        .or_else(|| {
             if tid != "TWORKSPACE" {
                 Some(format!("{}.slack.com", tid.to_ascii_lowercase()))
             } else {
                 None
             }
         })
-        .or_else(|| fallback_domain.map(normalize_slack_domain))
+        .or(normalized_fallback)
         .unwrap_or_else(|| "app.slack.com".to_owned());
     let team_name = item
         .get("name")
@@ -950,7 +961,8 @@ pub fn extract_xoxc_candidates_from_body(
                         || matches!(first, b'"' | b'\'' | b']' | b':' | b'=' | b','))
                 {
                     if (first == b'"' && rem.starts_with("\"{\\\""))
-                        || (first == b'\'' && rem.starts_with("'{\""))
+                        || (first == b'\''
+                            && (rem.starts_with("'{\"") || rem.starts_with("'{\\\"")))
                     {
                         break;
                     }
@@ -988,6 +1000,13 @@ pub fn extract_xoxc_candidates_from_body(
                 // Handle `JSON.parse("{\"teams\":...}")` / `localStorage.setItem("localConfig_v2", "{\"teams\":...}")`
                 if let Some(escaped_lit) = extract_json_string_literal(body, cursor)
                     && let Ok(unescaped) = serde_json::from_str::<String>(escaped_lit)
+                    && let Ok(val) = serde_json::from_str::<Value>(&unescaped)
+                {
+                    extract_candidates_from_json_value(&val, fallback_domain, &mut by_key);
+                }
+            } else if rem.starts_with('\'') {
+                // Handle `JSON.parse('{"teams":...}')` / `localStorage.setItem('localConfig_v2', '{"teams":...}')`
+                if let Some(unescaped) = extract_single_quoted_js_string_literal(body, cursor)
                     && let Ok(val) = serde_json::from_str::<Value>(&unescaped)
                 {
                     extract_candidates_from_json_value(&val, fallback_domain, &mut by_key);
@@ -1068,6 +1087,53 @@ fn extract_json_string_literal(s: &str, open_quote_idx: usize) -> Option<&str> {
             return s.get(open_quote_idx..=i);
         }
         i += 1;
+    }
+    None
+}
+
+fn extract_single_quoted_js_string_literal(s: &str, open_quote_idx: usize) -> Option<String> {
+    let rest = s.get(open_quote_idx..)?;
+    let mut chars = rest.chars();
+    if chars.next() != Some('\'') {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => return Some(out),
+            '\\' => {
+                let esc = chars.next()?;
+                match esc {
+                    '\'' => out.push('\''),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'u' => {
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            hex.push(chars.next()?);
+                        }
+                        let code = u32::from_str_radix(&hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    'x' => {
+                        let mut hex = String::with_capacity(2);
+                        for _ in 0..2 {
+                            hex.push(chars.next()?);
+                        }
+                        let code = u32::from_str_radix(&hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
     }
     None
 }
@@ -1341,6 +1407,100 @@ mod tests {
             no_dom.iter().any(|c| c.workspace.team_id == "T77777777"
                 && c.workspace.domain == "t77777777.slack.com")
         );
+
+        // Single-quoted `JSON.parse('{"teams":...}')` with escaped quotes & JS escapes
+        let sq_html = r#"<html><script>const cfg = localConfig_v2 = JSON.parse('{"teams":{"T88888888":{"name":"O\'Brien \\"Lab\\"","domain":"obrien","token":"xoxc-sq-obrien-888888888"},"T99999999":{"name":"SingleQ Two","domain":"singleq","token":"xoxc-sq-two-999999999"}}}');</script></html>"#;
+        let sq = extract_xoxc_candidates_from_body(sq_html, Some("app.slack.com"));
+        assert_eq!(sq.len(), 2);
+        let obrien = sq
+            .iter()
+            .find(|c| c.workspace.team_id == "T88888888")
+            .expect("T88888888 extracted from single-quoted JSON.parse");
+        assert_eq!(obrien.workspace.team_name, "O'Brien \"Lab\"");
+        assert_eq!(obrien.workspace.domain, "obrien.slack.com");
+        assert_eq!(obrien.xoxc.as_str(), "xoxc-sq-obrien-888888888");
+        assert!(sq.iter().any(
+            |c| c.workspace.team_id == "T99999999" && c.workspace.domain == "singleq.slack.com"
+        ));
+
+        // Prefer real workspace subdomain fallback_domain over synthesized `{tid}.slack.com`
+        let sub_html = r#"<html><script>window.boot_data = {"api_token":"xoxc-sub-domain-123456789","team_id":"T12340000","team_name":"Acme Sub"};</script></html>"#;
+        let sub = extract_xoxc_candidates_from_body(sub_html, Some("acme-corp.slack.com"));
+        assert_eq!(sub.len(), 1);
+        assert_eq!(sub[0].workspace.team_id, "T12340000");
+        assert_eq!(
+            sub[0].workspace.domain, "acme-corp.slack.com",
+            "must prefer real workspace subdomain fallback_domain over synthesized tid.slack.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_get_bubbles_long_retry_after_immediately_without_hammering() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    let resp = if req.contains("long_limit") {
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    } else if n == 2 {
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    } else {
+                        let body = r#"{"ok":true,"channels":[]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let creds = validate_slack_credentials("xoxc-test-token-123456", "xoxd-test-cookie-123456")
+            .unwrap();
+        let client = SlackApiClient::new(creds, Some(format!("http://{addr}"))).unwrap();
+
+        // 1. Retry-After: 45 (> 10s cap) -> bubbles immediately after 1 request (zero retry hammering)
+        let t0 = std::time::Instant::now();
+        let err = client.call_get("long_limit", &[]).await.unwrap_err();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "long Retry-After must bubble immediately without sleeping"
+        );
+        match err {
+            SlackApiError::RateLimited { retry_after_secs } => assert_eq!(retry_after_secs, 45),
+            other => panic!("expected RateLimited(45), got {other:?}"),
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "long Retry-After must not retry/hammer upstream"
+        );
+
+        // 2. Retry-After: 0 (<= 10s cap) -> retries once and succeeds
+        let ok = client.call_get("short_limit", &[]).await.unwrap();
+        assert_eq!(ok["ok"], json!(true));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        srv.abort();
     }
 
     #[test]

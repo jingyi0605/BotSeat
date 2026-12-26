@@ -146,6 +146,8 @@ impl PersistCoordinator {
     async fn flush(&self) {
         loop {
             let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let guard = self.slot.lock().expect("persist slot");
                 if !guard.in_flight && guard.pending.is_none() {
@@ -294,6 +296,8 @@ impl SlackInboundEvents {
 
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let ready_resp: Option<SlackPollResponse> = {
                 let now_ms = Utc::now().timestamp_millis();
                 let mut guard = self.state.lock().expect("slack outbox lock");
@@ -502,5 +506,62 @@ mod tests {
         assert_eq!(after.cursor, 6);
         assert_eq!(after.events.len(), 1);
         assert_eq!(after.events[0].text, "msg #6");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flush_and_poll_never_lose_notify_waiters_wakeup() {
+        let td = tempfile::tempdir().unwrap();
+        let outbox = Arc::new(SlackInboundEvents::open(td.path()).unwrap());
+
+        // 1. Deterministic check: simulate `in_flight = true` with no active writer, start `flush()`,
+        // wait until it registers on `idle_notify`, then complete `in_flight = false` + `notify_waiters()`.
+        {
+            let mut slot = outbox.persist.slot.lock().expect("persist slot");
+            slot.in_flight = true;
+        }
+        let o_flush = Arc::clone(&outbox);
+        let flush_task = tokio::spawn(async move {
+            o_flush.flush().await;
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        {
+            let mut slot = outbox.persist.slot.lock().expect("persist slot");
+            slot.in_flight = false;
+            outbox.persist.idle_notify.notify_waiters();
+        }
+        tokio::time::timeout(Duration::from_secs(2), flush_task)
+            .await
+            .expect("flush must wake when idle_notify fires")
+            .unwrap();
+
+        // 2. Rapid interleaved schedule/flush + poll/push stress: before `.enable()`, drain_blocking
+        // finishing between dropping `slot` and polling `notified.await` would permanently hang flush().
+        for n in 1..=80u32 {
+            let ev = SlackIncomingEvent {
+                id: slack_message_event_id("T123", "C123", &format!("17000001{n:02}.000100")),
+                event_type: "message.received".to_owned(),
+                resource_id: "C123".to_owned(),
+                channel: "C123".to_owned(),
+                actor: Some("U999".to_owned()),
+                message_id: format!("17000001{n:02}.000100"),
+                text: format!("burst #{n}"),
+                occurred_at: Utc::now().to_rfc3339(),
+                received_at: Utc::now().to_rfc3339(),
+                payload: json!({}),
+            };
+            let prev_cursor = if n == 1 { None } else { Some((n - 1) as u64) };
+            let o_poll = Arc::clone(&outbox);
+            let poll_task = tokio::spawn(async move { o_poll.poll(prev_cursor, 5).await });
+            assert!(outbox.push(ev, &[]));
+            tokio::time::timeout(Duration::from_secs(3), outbox.flush())
+                .await
+                .expect("flush must not hang on rapid push/drain races");
+            let resp = tokio::time::timeout(Duration::from_secs(3), poll_task)
+                .await
+                .expect("poll must not miss concurrent push wakeup")
+                .unwrap();
+            assert_eq!(resp.events.len(), 1);
+            assert_eq!(resp.cursor, n as u64);
+        }
     }
 }
