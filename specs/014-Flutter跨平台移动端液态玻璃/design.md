@@ -147,7 +147,7 @@ flowchart TD
 
 #### 2.3.7 服务端控屏兼容端点（需求 10.1）
 
-原版服务端（`OutcomeGo/apps/server/src/routes/bot.ts`）向移动端提供 7 个控屏端点。Rust 服务端已有 `takeover`、`clipboard`、`vnc`、`vnc-ticket`，缺 5 个；已有的 `takeover`、`clipboard` 与原版客户端也不完全兼容。实现位于 `crates/botseat-server/src/spec007/screen_routes.rs`（沿用同文件的 `reqwest` 转发方式），方案如下：
+移动端云电脑控屏需要服务端提供 7 个控屏端点。Rust 服务端已有 `takeover`、`clipboard`、`vnc`、`vnc-ticket`，缺 5 个；已有的 `takeover`、`clipboard` 与移动端客户端契约也不完全一致。实现位于 `crates/botseat-server/src/spec007/screen_routes.rs`（沿用同文件的 `reqwest` 转发方式），方案如下：
 
 | 端点 | 行为（对齐原版） | Rust 实现 |
 | --- | --- | --- |

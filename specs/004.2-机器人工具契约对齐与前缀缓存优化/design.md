@@ -6,7 +6,7 @@
 
 ### 1.1 目标
 
-- 以原仓库 `OutcomeGo` 经运行时适配后的**最终生效资产**为单一真源，建立确定性导出与分层 Contract Parity 守卫，彻底消除工具契约缩水、托管技能不可读和旧工具名残留。
+- 以 `crates/botseat-core/assets/` 下的静态 JSON 资产作为单一真源，配合 `scripts/check-tool-contracts.mjs` 确定性校验与分层 Contract Parity 守卫，彻底消除工具契约缩水、托管技能不可读和旧工具名残留。
 - 端到端打通 `UpdateRoutine`（7 动作全量 CRUD + 中文 slug + 暂停/恢复重算调度 + 触发器数组/webhook + 右栏实时刷新）、`UpdateSkill`/`ReadSkill`、`UpdateProfile`、`UpdateMemory` 双向参数适配、`TodoWrite(merge)`、`CreateOutcome(scheduled_once)` 到 `outcome_work_items` 到期执行、`ReadTranscript` 与 `ReadAgentActivity`。
 - 以 **Tier 1/2/3 三级静态分层 + `FindTools`/`CallTool` 透明解包网关** 替换会改写顶层 `tools` 的 `DiscoverTools` 和顶层插件追加路径，结合 **Epoch 模型历史回放 + 四层前缀冻结 + 永久删除穿透 + 多服务商缓存断点与降级**，兼顾低上下文占用、高直达效率与高 Prompt Cache 命中率。
 
@@ -32,13 +32,12 @@
 整体采用**“最终生效资产导出 → 静态三级分层与可重建冻结方案 → Epoch 模型回放与四层前缀拼装 → 透明解包执行 → 多服务商缓存协议发射与前端事件刷新”**六段架构：
 
 ```text
-[OutcomeGo 最终生效契约计算]
-   ├─ tool-contracts.ts（固定版本、去动态日期、工具名替换为 FindTools/CallTool、合并 Spec 016/018/011 增强）
-   ├─ platform-system-prompt.ts（含 ## Routines / ## Skills / ## Enterprise Templates 完整组装段）
-   └─ managed-catalog.ts（25 项修订后托管技能正文）
-        ▼ scripts/sync-tool-contracts.mjs (确定性导出)
-[crates/botseat-core/assets/] (include_str! 嵌入)
-   ├─ tool_contracts.json
+[BotSeat 静态契约真源]
+   └─ crates/botseat-core/assets/（直接维护，由 scripts/check-tool-contracts.mjs 校验确定性、键排序、无动态日期与无旧名称）
+        ├─ tool_contracts.json（工具契约，含 Spec 016/018/011 增强，统一使用 FindTools/CallTool）
+        ├─ platform_prompt.json（含 ## Routines / ## Skills / ## Enterprise Templates 完整组装段）
+        └─ managed_skills.json（25 项托管技能正文）
+        ▼ include_str! 嵌入 botseat-core
    ├─ platform_prompt.json
    └─ managed_skills.json
         ▼
@@ -73,7 +72,7 @@
 
 | 模块 | 职责 | 输入 | 输出 |
 | --- | --- | --- | --- |
-| `scripts/sync-tool-contracts.mjs` | 运行/求值 `OutcomeGo` 适配逻辑，导出最终生效的 `tool_contracts.json`、`platform_prompt.json`、`managed_skills.json`，带上游版本元数据且无跨日日期漂移 | `OutcomeGo` 源码目录 | `crates/botseat-core/assets/*.json` |
+| `scripts/check-tool-contracts.mjs` | 校验 `crates/botseat-core/assets/*.json`（直接维护的静态真源）的确定性序列化、键顺序排序、无动态日期文案及无 `FindTools` 旧工具名残留 | `crates/botseat-core/assets/*.json` | 校验报告与退出码 |
 | `crates/botseat-core/src/tool_contracts.rs` | 加载静态资产、维护权威工具矩阵与 Tier 1/2/3 分层规则、提供可重建的 `FrozenToolPlan` 与出站 `PromptFingerprint` | 编译期 JSON 资产 | `ToolContractRegistry`、确定性渲染函数 |
 | `crates/botseat-core/src/prompt_sections.rs` | 实现 `PromptSnapshotState`、Epoch 冻结快照、`SectionReceipt`、有界 LCS `<instructions_update>`、`<automation_status>`（含清空提醒）与 `<timestamp>` 格式化 | 上次快照、当前上下文可见性、实时段落 | 冻结文本、增量提醒、待条件回写回执 |
 | `crates/botseat-worker/src/agent_loop/loop_runner.rs` | 静态 `FindTools`/`CallTool` 网关、基于出站历史可见性的去重、宽松 JSON 修复、透明解包（日志/语音标签/围栏/审批）、纯只读批次并发、尾部空回复恢复提示 | 冻结工具方案、模型回放历史、工具处理器 | 尾部工具结果与稳定请求序列 |
@@ -134,7 +133,7 @@
 
 覆盖需求：1、2、3、4、5、6
 
-- `scripts/sync-tool-contracts.mjs` & `crates/botseat-core/assets/{tool_contracts.json, platform_prompt.json, managed_skills.json}`
+- `crates/botseat-core/assets/{tool_contracts.json, platform_prompt.json, managed_skills.json}` & `scripts/check-tool-contracts.mjs`
 - `crates/botseat-core/src/tool_contracts.rs` & `crates/botseat-core/src/prompt_sections.rs`
 - `crates/botseat-core/src/memory/learning.rs`（清除残留 `DiscoverTools` 提示词）
 - `crates/botseat-worker/src/agent_loop/loop_runner.rs`

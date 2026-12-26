@@ -25,23 +25,23 @@
 - 工具：`GetUserLocation` 按《机器人提示词与工具注入架构及新增工具开发规范》8 步闭环接入，Tier 3 `builtin`。
 - 依赖：服务端新增 `sysinfo`（MIT，需通过 `cargo deny`）。
 
-### 1.4 原版对照
+### 1.4 功能与模块落点清单
 
-| 项 | 原版位置（OutcomeGo） | 本仓库落点 |
-| --- | --- | --- |
-| 主机仪表 | `apps/server/src/system-activity.ts`、`settings/server-activity.tsx` | `botseat-server/src/version.rs`（`host_telemetry`）、`ServerSection.tsx` |
-| Box 显示 | `settings/machines.tsx`、`machine-service.ts#display` | `ServerSection.tsx`（服务端 `spec007/network_policy.rs` 已有） |
-| 麦克风设置 | `main/index.ts` `Privacy_Microphone` | Tauri `open_system_settings` 命令 |
-| BotDock 辅助功能 | `main/bot-dock.ts#refreshGlobalDrag`、`main/index.ts` | Tauri `botdock_accessibility_*` 命令、`botdock/global_drag.rs` |
-| Fn 听写 | `native/screenbot-keys.swift`、`hooks/dictate-gesture.ts`、`settings/keyboard.tsx` | `screenbot/macos_tap.rs` 转发、`lib/dictate-gesture.ts`、`KeyboardSection.tsx` |
-| 外部日历 | `routes/external-calendar.ts`、`services/external-calendar-service.ts`、`settings/calendar-settings.tsx`、`calendar-page.tsx` | `botseat-plugins/src/calendar/google_calendar.rs`、`spec005/calendar.rs`、`GoalsSection.tsx`、`GoalCalendar.tsx` |
-| 插件开发/来源 | `plugins/package-studio.tsx`、`client-core` `addPluginSource` 等 | `features/plugins/PluginStudio.tsx`、`PluginSourcesPanel.tsx` |
-| 位置共享 | `client-core/src/user-location.ts`、`contracts/src/user-location.ts`（`GET_USER_LOCATION_TOOL`） | `features/settings/LocationSharingRow.tsx`、`lib/user-location.ts`、`internal_tools.rs` |
-| 版本提示 | `version-mismatch-banner.tsx`、`contracts/src/version-compatibility.ts` | `lib/version-compatibility.ts`、`app/VersionMismatchBanner.tsx` |
-| 虚拟化时间线 | `virtualized-timeline.tsx`、`hooks/use-virtual-window.ts` | `features/chat/useVirtualWindow.ts`、`ChatView.tsx` |
-| 表情回应 | `chat-pane.tsx`（reaction pills）、`emoji/*` | `features/chat/MessageReactions.tsx`、`ChatView.tsx`、事件流处理 |
+| 项 | 本仓库落点 |
+| --- | --- |
+| 主机仪表 | `botseat-server/src/version.rs`（`host_telemetry`）、`ServerSection.tsx` |
+| Box 显示 | `ServerSection.tsx`（服务端 `spec007/network_policy.rs` 已有） |
+| 麦克风设置 | Tauri `open_system_settings` 命令 |
+| BotDock 辅助功能 | Tauri `botdock_accessibility_*` 命令、`botdock/global_drag.rs` |
+| Fn 听写 | `screenbot/macos_tap.rs` 转发、`lib/dictate-gesture.ts`、`KeyboardSection.tsx` |
+| 外部日历 | `botseat-plugins/src/calendar/google_calendar.rs`、`spec005/calendar.rs`、`GoalsSection.tsx`、`GoalCalendar.tsx` |
+| 插件开发/来源 | `features/plugins/PluginStudio.tsx`、`PluginSourcesPanel.tsx` |
+| 位置共享 | `features/settings/LocationSharingRow.tsx`、`lib/user-location.ts`、`internal_tools.rs` |
+| 版本提示 | `lib/version-compatibility.ts`、`app/VersionMismatchBanner.tsx` |
+| 虚拟化时间线 | `features/chat/useVirtualWindow.ts`、`ChatView.tsx` |
+| 表情回应 | `features/chat/MessageReactions.tsx`、`ChatView.tsx`、事件流处理 |
 
-> 说明：用户清单将 `settings/server-location.tsx` 列为位置共享原版，经核对该文件实为“服务器位置（本机/远程部署切换）”，与地理位置无关；原版位置共享只有 `client-core` 基础能力与 `GetUserLocation` 工具，**没有桌面界面**（其注释写明“no existing desktop/iOS adapter sets this flag”）。本 Spec 以原版契约为准并补上界面（§3.8）。
+> 说明：位置共享（§3.8）涵盖用户地理位置上报与 `GetUserLocation` 工具读取，与“服务器位置（本机/远程部署切换）”相互独立，本 Spec 同步补齐桌面端隐私开关与定位上报界面。
 
 ## 2. 架构
 
@@ -114,7 +114,7 @@
 
 - 前端 `lib/user-location.ts`：`getLocationState / setSharing / putLocation / clearLocation`，定位来源优先 Tauri `host_location_fix`（macOS CoreLocation），其次 `navigator.geolocation`（托管 Web、Windows WebView2）。
 - 设置：`GeneralSection.tsx` 隐私分组新增位置共享行；`ChatView` 发送前若共享开启且上次上报超过 10 分钟，后台上报一次（不阻塞发送）。
-- 工具：`GetUserLocation` 契约取自原版 `GET_USER_LOCATION_TOOL`，写入 `sync-tool-contracts.mjs` 扩展区并重新生成 `tool_contracts.json`；`IMPLEMENTED_BUILTIN_TOOLS` 登记、不进 Tier 1/2、加入 `READ_ONLY_SAFE_TOOLS`（纯读）；子代理拒绝（`parent_only_tools_for`）；服务端分支读取 `system_settings.user_location[owner]`，位置功能关闭时返回 `available:false`（而非 404，避免“空路由”）。
+- 工具：直接将 `GetUserLocation` 契约维护在 `crates/botseat-core/assets/tool_contracts.json` 中并通过 `scripts/check-tool-contracts.mjs` 校验；`IMPLEMENTED_BUILTIN_TOOLS` 登记、不进 Tier 1/2、加入 `READ_ONLY_SAFE_TOOLS`（纯读）；子代理拒绝（`parent_only_tools_for`）；服务端分支读取 `system_settings.user_location[owner]`，位置功能关闭时返回 `available:false`（而非 404，避免“空路由”）。
 
 ### 3.9 虚拟化时间线（需求 10）
 

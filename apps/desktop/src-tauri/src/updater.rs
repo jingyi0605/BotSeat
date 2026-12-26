@@ -149,7 +149,7 @@ pub fn parse_semver_lenient(raw: &str) -> Option<semver::Version> {
 }
 
 /// Evaluate a GitHub Releases API JSON payload (`/releases/latest` or `/releases?per_page=10`)
-/// against `current_version` and `track` (`stable` or `beta`), matching `OutcomeGo` REQ-05.
+/// against `current_version` and `track` (`stable` or `beta`).
 /// Prefers `desktop-v*` releases when present and falls back to unified `v*` releases.
 pub fn evaluate_github_releases_payload(
     payload: &serde_json::Value,
@@ -484,8 +484,8 @@ pub async fn desktop_update_check(
         },
     );
 
-    // Non-feed / unsigned builds (empty updater pubkey) check GitHub Releases directly
-    // honoring `stable` (/releases/latest) vs `beta` (/releases?per_page=10), matching OutcomeGo REQ-05.
+    // Non-feed / unsigned builds (empty updater pubkey) check GitHub Releases directly,
+    // honoring `stable` (/releases/latest) vs `beta` (/releases?per_page=10).
     if !has_configured_updater_pubkey(&app) {
         return match check_github_releases_fallback(&current_version, &track).await {
             Ok(result) => {

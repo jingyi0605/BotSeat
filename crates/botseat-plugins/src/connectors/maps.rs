@@ -1,7 +1,5 @@
-//! Full 3-tool Amap & OpenStreetMap connectors aligned with `OutcomeGo` HEAD `0f9a819b8`.
-//!
-//! Both expose `SearchPlaces`, `SearchNearbyPlaces`, and `RoutePlaces` with WGS-84 coordinates
-//! at the application boundary.
+//! Native Rust Amap and OpenStreetMap connectors exposing `SearchPlaces`, `SearchNearbyPlaces`,
+//! and `RoutePlaces` with WGS-84 coordinates at the application boundary.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -228,14 +226,14 @@ fn map_tool(name: &str, desc: &str, input_schema: Value) -> PluginToolDef {
     }
 }
 
-/// Complete 3-tool manifest definitions for Amap aligned with `OutcomeGo`.
+/// Tool manifest definitions for the 3 built-in Amap operations.
 pub fn amap_tool_defs() -> Vec<PluginToolDef> {
     let lat = json!({ "type": "number", "minimum": -90, "maximum": 90 });
     let lng = json!({ "type": "number", "minimum": -180, "maximum": 180 });
     vec![
         map_tool(
             "SearchPlaces",
-            "Find real places, landmarks or addresses with Amap. Include the city or address to distinguish branches. Coordinates returned by this tool are normalized to WGS-84.",
+            "Look up venues, landmarks, or street addresses via Amap (add city or address details to disambiguate chains). All returned coordinates are converted to WGS-84.",
             json!({
                 "type": "object",
                 "properties": {
@@ -251,7 +249,7 @@ pub fn amap_tool_defs() -> Vec<PluginToolDef> {
         ),
         map_tool(
             "SearchNearbyPlaces",
-            "Find places near a point with Amap, such as restaurants, coffee shops, pharmacies or supermarkets. Pass the center's latitude and longitude from SearchPlaces.",
+            "Search Amap for POIs around a given coordinate pair (e.g. cafes, dining, grocery stores, or pharmacies), using latitude and longitude obtained from SearchPlaces.",
             json!({
                 "type": "object",
                 "properties": {
@@ -268,7 +266,7 @@ pub fn amap_tool_defs() -> Vec<PluginToolDef> {
         ),
         map_tool(
             "RoutePlaces",
-            "Compute a real walking, cycling or driving route through 2–10 places in visit order with Amap. Returns normalized WGS-84 route geometry, total and per-leg distance and duration, and turn instructions.",
+            "Plan an ordered Amap route across 2 to 10 stops for driving, cycling, or walking, returning WGS-84 geometry, total and per-segment distance/time, and turn-by-turn guidance.",
             json!({
                 "type": "object",
                 "properties": {
@@ -297,14 +295,14 @@ pub fn amap_tool_defs() -> Vec<PluginToolDef> {
     ]
 }
 
-/// Complete 3-tool manifest definitions for OpenStreetMap aligned with `OutcomeGo`.
+/// Tool manifest definitions for the 3 built-in OpenStreetMap operations.
 pub fn osm_tool_defs() -> Vec<PluginToolDef> {
     let lat = json!({ "type": "number", "minimum": -90, "maximum": 90 });
     let lng = json!({ "type": "number", "minimum": -180, "maximum": 180 });
     vec![
         map_tool(
             "SearchPlaces",
-            "Find real places and geocode names or addresses with OpenStreetMap (Photon). Returns places with ids, verified coordinates, addresses and OpenStreetMap links.",
+            "Search venues and resolve names or street addresses using OpenStreetMap (Photon), yielding place IDs, WGS-84 coordinates, formatted addresses, and OSM links.",
             json!({
                 "type": "object",
                 "properties": {
@@ -319,7 +317,7 @@ pub fn osm_tool_defs() -> Vec<PluginToolDef> {
         ),
         map_tool(
             "SearchNearbyPlaces",
-            "Find places of a kind near a point with OpenStreetMap (Nominatim). Returns places nearest first, with distance, cuisine, website, phone and opening hours.",
+            "Discover nearby OpenStreetMap venues via Nominatim sorted by distance, including phone, website, cuisine, and opening-hours metadata when available.",
             json!({
                 "type": "object",
                 "properties": {
@@ -337,7 +335,7 @@ pub fn osm_tool_defs() -> Vec<PluginToolDef> {
         ),
         map_tool(
             "RoutePlaces",
-            "Compute a real walking, cycling or driving route through 2–10 places in visit order with Valhalla (OpenStreetMap). Returns GeoJSON LineString geometry, distance, duration, and turn instructions.",
+            "Plan an ordered OpenStreetMap route across 2 to 10 stops via Valhalla for driving, cycling, or walking, returning GeoJSON LineString paths, travel metrics, and turn guidance.",
             json!({
                 "type": "object",
                 "properties": {
@@ -597,7 +595,7 @@ impl AmapClient {
                     "provider": "Amap",
                     "attribution": AMAP_ATTRIBUTION,
                     "fetchedAt": Utc::now().to_rfc3339(),
-                    "instruction": "Check the city and address before choosing a result. For nearby searches around a named landmark, use the POI coordinates from this result rather than a separate geocoder result.",
+                    "instruction": "Verify the address and city before picking a match; when searching around a named landmark, feed these POI coordinates directly instead of re-geocoding.",
                 }))
             }
             "SearchNearbyPlaces" => {
@@ -1081,7 +1079,7 @@ impl OsmClient {
                     "provider": "Photon / OpenStreetMap",
                     "attribution": OSM_ATTRIBUTION,
                     "fetchedAt": Utc::now().to_rfc3339(),
-                    "instruction": "Check the name, city and address before using a result. To find places of a kind near one of these, pass its coordinates to SearchNearbyPlaces.",
+                    "instruction": "Verify the match's name, city, and street address first, then forward its coordinates to SearchNearbyPlaces if you need nearby venues.",
                 }))
             }
             "SearchNearbyPlaces" => {
@@ -1577,7 +1575,7 @@ pub fn parse_opening_hours(value: &str) -> Option<OpeningWeek> {
             if selector_tokens.is_empty() {
                 selector_tokens.push("Mo-Su");
             }
-            // Public holidays can't be known here; skip holiday-only rules rather than misapply them.
+            // Skip pure holiday schedules since regional public holidays are unavailable offline.
             if selector_tokens.iter().all(|p| *p == "PH") {
                 continue;
             }

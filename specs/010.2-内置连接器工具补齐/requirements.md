@@ -4,14 +4,14 @@
 
 ## 简介
 
-在与原版 `OutcomeGo`（HEAD `0f9a819b8`）对账后发现，`botseat-rs` 的内置连接器清单（`crates/botseat-plugins/src/connectors/catalog.rs`）与分发实现（`crates/botseat-plugins/src/connectors/dispatcher.rs`）存在大量未实现的工具声明，调用时返回 `plugin_tool_not_found` 或 `connector_runtime_unavailable`；同时内置事件连接器的后台轮询、Routine 唤醒和 Tier 3 插件发现链路存在断层，且已延期的 iMessage 与通讯录工具契约仍滞留在静态契约包中。
+经全量排查，`botseat-rs` 的内置连接器清单（`crates/botseat-plugins/src/connectors/catalog.rs`）与分发实现（`crates/botseat-plugins/src/connectors/dispatcher.rs`）存在大量未实现的工具声明，调用时返回 `plugin_tool_not_found` 或 `connector_runtime_unavailable`；同时内置事件连接器的后台轮询、Routine 唤醒和 Tier 3 插件发现链路存在断层，且已延期的 iMessage 与通讯录工具契约仍滞留在静态契约包中。
 
 本 Spec 旨在补齐核心内置连接器的完整工具集、打通事件驱动 Routine 唤醒与 Tier 3 发现执行闭环，并确保任何已声明工具零空路由、任何延期工具不可误发现且有明确 `unsupported` 提示。
 
 ## 术语表
 
 - **System**：BotSeat（`botseat-rs`）后端、Worker 与 `botseat-plugins` 运行时。
-- **清单与分发一致性（Manifest-Dispatcher Parity）**：`catalog.rs` 中任一内置连接器声明的所有工具（含 Bot 可见工具与宿主专属工具），在 `dispatcher.rs` 均存在真实可执行实现，且参数 Schema、工具名与返回语义对齐原版 `OutcomeGo`。
+- **清单与分发一致性（Manifest-Dispatcher Parity）**：`catalog.rs` 中任一内置连接器声明的所有工具（含 Bot 可见工具与宿主专属工具），在 `dispatcher.rs` 均存在真实可执行实现，且参数 Schema、工具名与返回语义严格一致。
 - **Tier 3 动态工具目录**：遵循《机器人提示词与工具注入架构及新增工具开发规范》，插件/MCP 工具统一归入冻结 Layer 1 `<dynamic_tool_catalog>`，通过 `FindTools` + `CallTool` 按需加载与调用，绝不改写顶层 `tools`。
 - **宿主专属工具（Host-Only Tools）**：以 `_host_*` 或 manifest 声明在 `events` / `messaging` / `notifications` / `device_link` / `work_tracking` 中的工具，严禁向 Bot 暴露。
 
@@ -41,7 +41,7 @@
 
 #### 验收标准
 
-1. WHEN 查看 `siyuan` 内置清单 THEN System SHALL 声明与原版 `OutcomeGo` 一致的 40 个工具名、风险分级（Read/Write/Destructive）与完整 `inputSchema`。
+1. WHEN 查看 `siyuan` 内置清单 THEN System SHALL 声明完整的 40 个思源工具名、风险分级（Read/Write/Destructive）与完整 `inputSchema`。
 2. WHEN 调用任意 SiYuan 工具 THEN System SHALL 通过 `Authorization: Token <SIYUAN_API_TOKEN>` 请求对应思源内核 HTTP API（含 `upload_asset` 的 `multipart/form-data` 上传与 25 MB 上限校验），并正确校验思源 `{ code, msg, data }` 响应信封与脱敏 Token。
 3. WHEN 调用 `query_sql` THEN System SHALL 通过词法级只读 SQL 守卫拒绝写/DDL 关键字、注释（`--`、`/* */`）与多语句，并强制追加或收紧顶层 `LIMIT` 至 `maxRows`（默认 100，上限 500）。
 4. WHEN 省略 `notebook` 参数调用 `create_doc` / `resolve_doc_path` / `get_daily_note` / `create_or_append_daily_note` THEN System SHALL 自动回退到 `SIYUAN_DEFAULT_NOTEBOOK`，缺失时返回明确参数校验错误。
@@ -106,7 +106,7 @@
 
 #### 验收标准
 
-1. WHEN 重新生成 `crates/botseat-core/assets/tool_contracts.json`（通过 `scripts/sync-tool-contracts.mjs`）THEN System SHALL 剔除已延期的 iMessage 工具与 `FindContacts`，保持跨时区 SHA-256 确定性与零 `DiscoverTools` 残留。
+1. WHEN 维护 `crates/botseat-core/assets/tool_contracts.json` 并运行 `scripts/check-tool-contracts.mjs` 校验 THEN System SHALL 确保已剔除延期的 iMessage 工具与 `FindContacts`，保持确定性键排序、无动态日期与零 `DiscoverTools` 残留。
 2. WHEN Bot 调用 `FindTools`（搜索、列目录或精确查询）请求任意已延期 iMessage 工具或 `FindContacts` THEN System SHALL 不在目录中返回它们，且精确查询返回明确的 `unsupported` 原因。
 3. WHEN Bot 尝试通过 `CallTool` 或服务端内部工具路由调用任意已延期 iMessage 工具或 `FindContacts` THEN System SHALL 直接返回明确错误码 `tool_unsupported` 与说明，不落入沙箱句柄缺失或 `404`。
 

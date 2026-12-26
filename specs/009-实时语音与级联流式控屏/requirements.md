@@ -141,7 +141,7 @@
 
 ### 需求 6：前后端全量复刻、统一语音转写与桌面端极简体验（扩展 `FP-067` ～ `FP-070`）
 
-**用户故事：** 作为个人或企业桌面端用户，我希望语音设置页遵循极简渐进式信息架构（避免过多冗长说明文字），并且单聊实时语音、全双工实时语音、群语音与语音便签转写能够在桌面端与 Rust 后端完整端到端贯通，体验与参考实现（`OutcomeGo`）功能完全对齐。
+**用户故事：** 作为个人或企业桌面端用户，我希望语音设置页遵循极简渐进式信息架构（避免过多冗长说明文字），并且单聊实时语音、全双工实时语音、群语音与语音便签转写能够在桌面端与 Rust 后端完整端到端贯通。
 
 #### 验收标准
 
@@ -163,11 +163,11 @@
    - 界面提供单聊通话弹窗与最小化悬浮胶囊、自由对话/按键说话模式切换（支持按住按钮/空格说话、上滑或 Esc 取消、窗口失焦自动防粘连取消）、静音/扬声器/停止播报/挂断、实时字幕、后台任务与本地模型预热徽标、以及控屏开关（激活时自动折叠为悬浮胶囊）；
    - 群聊语音支持通话前勾选参与机器人与默认主讲人，通话中以多人头像网格展示说话波纹与归属字幕；后端支持 `coordinated` 协作群语音路由（按 `coordinatorBotId`/`wakePolicy` 选人）并按每个 Bot 的 `voice` 经 `resolve_voice_for_tts_route` 安全回退后合成播报。
 4. WHEN Rust 后端执行设置保存、Gemini 全双工/STT/TTS 与首连会话 THEN System SHALL：
-   - `PUT /api/v0/server-settings/voice` 同时兼容嵌套 `providers.*` 与 `OutcomeGo` 扁平字段（含 `volcengineApiKey`、`geminiApiKey`、`deepgramApiKey`、`volcengineBaseUrl`、`volcengineSttUrl`、`volcengineTtsUrl`、`volcengineSttResourceId`、`volcengineTtsResourceId`、`deepgramBaseUrl`），并在响应中返回 `sttUrl`/`ttsUrl`/`sttResourceId`/`ttsResourceId`；
+   - `PUT /api/v0/server-settings/voice` 同时兼容嵌套 `providers.*` 与扁平顶层字段（含 `volcengineApiKey`、`geminiApiKey`、`deepgramApiKey`、`volcengineBaseUrl`、`volcengineSttUrl`、`volcengineTtsUrl`、`volcengineSttResourceId`、`volcengineTtsResourceId`、`deepgramBaseUrl`），并在响应中返回 `sttUrl`/`ttsUrl`/`sttResourceId`/`ttsResourceId`；
    - 对齐 Gemini Interactions TTS 请求体/SSE `step.delta` 解析、Gemini Live STT `setupComplete` 等待与 `VERBATIM`/`interimInputTranscription`/连通性探针、Gemini Live 全双工可配置模型与 `thinkingConfig`/`setupComplete` 顺序及 PTT 缓冲（`ptt.*` + `audioStreamEnd`）；
    - 首连 `client_ready` 在 Classic/群聊模式下播报一次自然问候语（重连不重复播报），种子上下文加载机器人长期记忆，并补齐长通话 `voice-local` 租约保活续租；
    - 机器人右栏设置页在个人空间按当前有效 TTS 路由渲染对应音色选择器（企业空间隐藏）。
-5. WHEN 单聊 Classic 实时语音回合进入 Agent 执行（含工具调用） THEN System SHALL 实现单聊边写边读与慢工具语音旁白（对齐 `OutcomeGo` 运行时）：
+5. WHEN 单聊 Classic 实时语音回合进入 Agent 执行（含工具调用） THEN System SHALL 实现单聊边写边读与慢工具语音旁白：
    - `VoiceService` 派发单聊 `BotWake` 负载时透传 `voiceSpeech = true`、`voiceNarration = true` 及个人空间配置的 `narrationModel`；
    - 执行器对单聊语音回合同时启用 `SendToUserSpeech` 流式朗读（写一句读一句）与 `SlowToolVoiceNarrator`（经 `VoiceToolNarratorHook` 挂载在工具调度外围：沉默达 `3000ms` 且越过 `1500ms` 开场预留窗口后触发，单轮上限 `5` 条，受 `SaidLog` 去重与工具名白名单脱敏 `sanitize_voice_tool_label` 保护，绝不暴露参数/路径/命令/报错；若配置 `narrationModel` 则以 2.5s 超时调用轻量模型生成口语进展并在超时/失败时自动回落安全中文短句；工具结束即取消计时器）；
    - 助手完整回复落库回调 `POST /api/internal/voice/reply-ready`（携带 `runId`）时，`on_assistant_reply_ready_with_run` 检测到该轮已有边写边读轨道即转交 `unspoken_remainder` 差额补读并下发 `replaces: "stream:<runId>:fallback:<runId>"` 替换临时流式字幕，避免重读。

@@ -175,7 +175,7 @@ export const GAPS_EN_US: Record<GapsMessageKey, string> = {
   settingsBoxDisplayHeight: "Box display height",
   pcNavDevelop: "Develop plugins",
   pcDevelopDesc:
-    "Load a package, preview its setup, test an installation, and export a bundle for others. Drafts and installed packages are separate.",
+    "Import a plugin archive, inspect its setup form, trial-install it locally, and package a shareable bundle. Drafts stay isolated from installed plugins.",
   pcNavSources: "Plugin sources",
   pcSourcesDesc: "Add remote plugin catalogs, refresh them, and install plugins they list.",
   studioIntro:
@@ -203,7 +203,7 @@ export const GAPS_EN_US: Record<GapsMessageKey, string> = {
   studioValidateSave: "Validate and save",
   studioSaved: "Valid package. Changes saved.",
   studioInstall: "Install for testing",
-  studioInstalled: "Installed. Open Installed to configure its accounts and test its connections.",
+  studioInstalled: "Installation succeeded. Switch to the Installed tab to configure accounts and verify connections.",
   studioExport: "Export ZIP",
   studioExported: "Package exported.",
   studioExportedTo: "Exported to {path}",
@@ -270,9 +270,9 @@ export const GAPS_EN_US: Record<GapsMessageKey, string> = {
   versionMismatchServerRequiredTitle: "Server update required",
   versionMismatchServerUpdatingTitle: "Server update in progress",
   versionMismatchClientRequiredDesc:
-    "This Desktop version is outside the range supported by the server. Update Desktop to continue.",
+    "Your desktop app release is incompatible with this server. Upgrade the desktop app to proceed.",
   versionMismatchServerRequiredDesc:
-    "This server cannot support the installed Desktop version. Update the server to continue.",
+    "This server release is too old for the desktop app you are running. Upgrade the server to proceed.",
   versionMismatchServerUpdatingDesc:
     "{message} The update continues if Desktop closes.",
   versionMismatchUpdatingFallback: "BotSeat is updating the server.",

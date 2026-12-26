@@ -90,10 +90,12 @@ export function BotSettingsPanel({
     [locale],
   );
 
+  type SyncStatus = "idle" | "saving" | "error";
+
   const [liveBot, setLiveBot] = useState<BotSummary>(bot);
   const [draft, setDraft] = useState<ProfileDraft>(() => draftFromBot(bot));
-  const [saveState, setSaveState] = useState<"idle" | "saving" | "error">("idle");
-  const [savingNotifications, setSavingNotifications] = useState(false);
+  const [profileSync, setProfileSync] = useState<SyncStatus>("idle");
+  const [mutatingNotify, setMutatingNotify] = useState(false);
   const [savingImageGen, setSavingImageGen] = useState(false);
   const [imageGenError, setImageGenError] = useState<string | null>(null);
   const [imageGenConfigured, setImageGenConfigured] = useState<boolean | null>(null);
@@ -103,9 +105,9 @@ export function BotSettingsPanel({
   const [voiceSettings, setVoiceSettings] = useState<VoiceSettingsFullView | null>(null);
 
   // Identity recognition uses explicit Save + concurrent conflict protection
-  const [identityDraft, setIdentityDraft] = useState<string | null>(null);
+  const [pendingIdentity, setPendingIdentity] = useState<string | null>(null);
   const [identityBase, setIdentityBase] = useState<string>(bot.instructions ?? "");
-  const [identitySaveState, setIdentitySaveState] = useState<"idle" | "saving" | "error">("idle");
+  const [identitySync, setIdentitySync] = useState<SyncStatus>("idle");
 
   const draftRef = useRef(draft);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -128,10 +130,10 @@ export function BotSettingsPanel({
   useEffect(() => {
     setDraft(draftFromBot(bot));
     draftRef.current = draftFromBot(bot);
-    setIdentityDraft(null);
+    setPendingIdentity(null);
     setIdentityBase(bot.instructions ?? "");
-    setIdentitySaveState("idle");
-    setSaveState("idle");
+    setIdentitySync("idle");
+    setProfileSync("idle");
     if (!api?.getBotDetail) return;
     let active = true;
     void api
@@ -218,7 +220,7 @@ export function BotSettingsPanel({
   const persistProfile = useCallback(
     async (next: ProfileDraft) => {
       const reqRev = ++revisionRef.current;
-      setSaveState("saving");
+      setProfileSync("saving");
       try {
         await applyUpdate({
           ...(next.name.trim() ? { name: next.name.trim() } : {}),
@@ -226,9 +228,9 @@ export function BotSettingsPanel({
           description: next.description,
           ...(!isEnterprise ? { voice: next.voice.trim() || null } : {}),
         });
-        if (reqRev === revisionRef.current) setSaveState("idle");
+        if (reqRev === revisionRef.current) setProfileSync("idle");
       } catch {
-        if (reqRev === revisionRef.current) setSaveState("error");
+        if (reqRev === revisionRef.current) setProfileSync("error");
       }
     },
     [applyUpdate, isEnterprise],
@@ -269,29 +271,29 @@ export function BotSettingsPanel({
   );
 
   const identityCurrent = liveBot.instructions ?? "";
-  const identityConflict = hasIdentityDraftConflict(identityDraft, identityBase, identityCurrent);
+  const identityConflict = hasIdentityDraftConflict(pendingIdentity, identityBase, identityCurrent);
 
   const saveIdentity = async (overwrite = false) => {
     if (
-      identityDraft === null ||
-      identityDraft === identityCurrent ||
+      pendingIdentity === null ||
+      pendingIdentity === identityCurrent ||
       (identityConflict && !overwrite) ||
-      identitySaveState === "saving"
+      identitySync === "saving"
     ) {
       return;
     }
-    setIdentitySaveState("saving");
+    setIdentitySync("saving");
     try {
-      const updated = await applyUpdate({ identityRecognition: identityDraft });
+      const updated = await applyUpdate({ identityRecognition: pendingIdentity });
       if (!updated) {
-        setIdentitySaveState("error");
+        setIdentitySync("error");
         return;
       }
-      setIdentityDraft(null);
-      setIdentityBase(updated.instructions ?? identityDraft);
-      setIdentitySaveState("idle");
+      setPendingIdentity(null);
+      setIdentityBase(updated.instructions ?? pendingIdentity);
+      setIdentitySync("idle");
     } catch {
-      setIdentitySaveState("error");
+      setIdentitySync("error");
     }
   };
 
@@ -421,15 +423,15 @@ export function BotSettingsPanel({
             id={`bot-identity-${bot.id}`}
             aria-label={t("botSettingsIdentityLabel")}
             className="bs-inspector-textarea min-h-32 resize-y"
-            disabled={identitySaveState === "saving"}
+            disabled={identitySync === "saving"}
             maxLength={20000}
             placeholder={t("botSettingsIdentityPlaceholder")}
-            value={identityDraft ?? identityCurrent}
-            onChange={(e) => {
-              if (identityDraft === null) setIdentityBase(identityCurrent);
-              const nextVal = e.target.value;
-              setIdentityDraft(nextVal === identityCurrent ? null : nextVal);
-              setIdentitySaveState("idle");
+            value={pendingIdentity ?? identityCurrent}
+            onChange={(ev) => {
+              if (pendingIdentity === null) setIdentityBase(identityCurrent);
+              const nextVal = ev.target.value;
+              setPendingIdentity(nextVal === identityCurrent ? null : nextVal);
+              setIdentitySync("idle");
             }}
           />
 
@@ -445,11 +447,11 @@ export function BotSettingsPanel({
                 <Button
                   size="sm"
                   variant="ghost"
-                  disabled={identitySaveState === "saving"}
+                  disabled={identitySync === "saving"}
                   onClick={() => {
-                    setIdentityDraft(null);
+                    setPendingIdentity(null);
                     setIdentityBase(identityCurrent);
-                    setIdentitySaveState("idle");
+                    setIdentitySync("idle");
                   }}
                 >
                   {t("botSettingsIdentityDiscard")}
@@ -457,7 +459,7 @@ export function BotSettingsPanel({
                 <Button
                   size="sm"
                   variant="secondary"
-                  loading={identitySaveState === "saving"}
+                  loading={identitySync === "saving"}
                   onClick={() => void saveIdentity(true)}
                 >
                   {t("botSettingsIdentityOverwrite")}
@@ -465,13 +467,13 @@ export function BotSettingsPanel({
               </div>
             </div>
           ) : (
-            identityDraft !== null &&
-            identityDraft !== identityCurrent && (
+            pendingIdentity !== null &&
+            pendingIdentity !== identityCurrent && (
               <div className="flex justify-end">
                 <Button
                   size="sm"
                   variant="secondary"
-                  loading={identitySaveState === "saving"}
+                  loading={identitySync === "saving"}
                   data-testid="bot-identity-save-btn"
                   onClick={() => void saveIdentity()}
                 >
@@ -481,7 +483,7 @@ export function BotSettingsPanel({
             )
           )}
 
-          {identitySaveState === "error" && (
+          {identitySync === "error" && (
             <p role="alert" className="text-caption text-[var(--status-danger-text)]">
               {t("botSettingsSaveError")}
             </p>
@@ -544,21 +546,21 @@ export function BotSettingsPanel({
             id={`bot-notify-${bot.id}`}
             ariaLabel={t("botSettingsNotificationsLabel")}
             checked={notificationsChecked}
-            disabled={savingNotifications}
+            disabled={mutatingNotify}
             onCheckedChange={async (checked) => {
-              setSavingNotifications(true);
+              setMutatingNotify(true);
               try {
                 await applyUpdate({ notificationsEnabled: checked });
               } catch {
-                setSaveState("error");
+                setProfileSync("error");
               } finally {
-                setSavingNotifications(false);
+                setMutatingNotify(false);
               }
             }}
           />
         </div>
 
-        {saveState === "error" && (
+        {profileSync === "error" && (
           <p role="alert" className="text-caption text-[var(--status-danger-text)]">
             {t("botSettingsSaveError")}
           </p>

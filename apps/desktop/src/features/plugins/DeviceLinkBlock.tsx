@@ -29,7 +29,7 @@ export interface DeviceLinkBlockProps {
 const PNG_DATA_URL_RE = /^data:image\/png;base64,[A-Za-z0-9+/=]+$/;
 const MAX_QR_DATA_URL_LEN = 70_000;
 
-/** Strictly allow bounded PNG data URLs for QR display (aligned with OutcomeGo `deviceLinkImage`). */
+/** Strictly allow bounded PNG data URLs for QR code display. */
 function safeQrDataUrl(raw: string | null | undefined): string | null {
   return typeof raw === "string" && raw.length <= MAX_QR_DATA_URL_LEN && PNG_DATA_URL_RE.test(raw)
     ? raw

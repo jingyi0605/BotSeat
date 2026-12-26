@@ -6,7 +6,7 @@
 
 [Spec 011](../011-企业空间接入与原Hub兼容/README.md) 已在服务端完成企业协作（`/api/enterprise/collab/*`）、模板与企业技能（`/api/enterprise/templates/*`、`/api/enterprise/skills/*`）和两阶段离职交接。但桌面端 `apps/desktop` **没有任何一处调用这些接口**：企业员工看不到同事目录和企业频道，无法发起/接收/验收跨员工委派，无法浏览企业模板、提交模板审核、安装企业技能，也看不到自己接手的机器人处于交接的哪一步。
 
-本 Spec 把原版（`OutcomeGo`）桌面端的企业协作界面移植到 BotSeat Tauri 桌面端，**只在企业空间显示，个人空间完全不出现**，并按 BotSeat Server 当前的真实接口契约重新对齐（原版界面使用的是更早的 Hub 字段，不能原样照搬）。
+本 Spec 在 BotSeat Tauri 桌面端实现完整的企业协作界面，**只在企业空间显示，个人空间完全不出现**，并严格按 BotSeat Server 当前的真实接口契约实现。
 
 ## 文档导航
 
@@ -15,7 +15,7 @@
 - 任务清单：[tasks.md](tasks.md) — 6 个阶段、真实 Hub 验收与独立复核
 - 补充文档：[docs/README.md](docs/README.md)
   - [docs/api.md](docs/api.md) — 桌面端 ↔ BotSeat Server 接口映射与真实返回形状
-  - [docs/OutcomeGo-对照.md](docs/OutcomeGo-对照.md) — 与原版界面逐项对照与取舍
+  - [企业协作界面功能清单](docs/20261225-界面功能清单.md) — 企业空间界面模块与取舍清单
   - [docs/acceptance-checklist.md](docs/acceptance-checklist.md) — 真实 Hub 验收清单
   - [docs/acceptance-result.md](docs/acceptance-result.md) — 验收结果（含未验证项）
 

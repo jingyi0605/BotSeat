@@ -7,7 +7,7 @@ import type {
   SidebarSectionPreference,
 } from "../../lib/types";
 
-// Mirrors the OutcomeGo sidebar-preferences sync: the server copy is the source of truth, the
+// Synchronizes sidebar layout preferences with the server as the source of truth; the
 // local copy is only a per-scope cache so the sidebar renders instantly before the first pull.
 const REMOTE_SAVE_DELAY_MS = 250;
 const REMOTE_PULL_INTERVAL_MS = 30_000;

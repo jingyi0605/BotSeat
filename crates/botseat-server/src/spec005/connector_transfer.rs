@@ -83,7 +83,7 @@ struct ResolvedTransferTarget {
     grant: StorageBotGrant,
 }
 
-/// Human-readable byte formatting matching OutcomeGo's `formatBytes`.
+/// Format a byte count into a concise human-readable string.
 pub fn format_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
@@ -94,7 +94,7 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Format an `UploadFile` outcome into model-readable text matching OutcomeGo semantics.
+/// Convert an `UploadFile` result object into a concise summary for the model.
 pub fn describe_upload_file_outcome(
     outcome: &Value,
     source_path: &str,
@@ -118,7 +118,7 @@ pub fn describe_upload_file_outcome(
             let id = outcome.get("id").and_then(Value::as_str).unwrap_or("");
             let mut lines = vec![
                 format!(
-                    "Uploaded {source_path} to {connection} as \"{name}\" ({}, {mime}).",
+                    "Upload succeeded: {source_path} -> {connection} as \"{name}\" ({}, {mime}).",
                     format_bytes(size_bytes)
                 ),
                 format!("id: {id}"),
@@ -130,11 +130,11 @@ pub fn describe_upload_file_outcome(
             {
                 lines.push(format!("link: {link}"));
             }
-            lines.push("Share the link with the user if they need it; the file's bytes were sent directly and are not in this conversation.".to_owned());
+            lines.push("File bytes were streamed out-of-band and omitted from chat context; pass the link along to the user if helpful.".to_owned());
             lines.join("\n")
         }
         "needs_auth" => format!(
-            "The {connection} connection is installed but not signed in, so nothing was uploaded. Ask the user to connect {connection} again (AuthenticateMcpServer can start that), then retry."
+            "Upload skipped: {connection} is configured but requires sign-in. Have the user reconnect {connection} (you can initiate this via AuthenticateMcpServer) and try again."
         ),
         "unknown_connection" => {
             let available: Vec<&str> = outcome
@@ -143,10 +143,10 @@ pub fn describe_upload_file_outcome(
                 .map(|arr| arr.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
             if available.is_empty() {
-                "No connected service can receive files this turn, so nothing was uploaded. Tell the user which service you need connected.".to_owned()
+                "Upload skipped: no connected storage service is authorized for uploads right now. Let the user know which service needs to be connected.".to_owned()
             } else {
                 format!(
-                    "\"{connection}\" is not a connection that can receive files. Use one of: {}.",
+                    "Upload skipped: \"{connection}\" does not match a writable file connection. Choose from: {}.",
                     available.join(", ")
                 )
             }
@@ -162,12 +162,12 @@ pub fn describe_upload_file_outcome(
                 .map(|arr| arr.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
             format!(
-                "\"{connection}\" matches several connected {service} accounts: {}. Pass one of those identifiers as connection (GetMcpServerStatus shows which account each one is) so the right account is used. Nothing was uploaded.",
+                "Upload skipped: \"{connection}\" is ambiguous across multiple {service} accounts ({}). Specify an exact identifier in the `connection` argument (check GetMcpServerStatus to distinguish accounts) and retry.",
                 candidates.join(", ")
             )
         }
         "source_missing" => format!(
-            "Nothing was uploaded: {source_path} does not exist on your computer or is not a regular file. Check the path with Shell (ls -l) and retry."
+            "Upload skipped: {source_path} was not found as a regular file in the sandbox. Verify the path via Shell (`ls -l`) before retrying."
         ),
         "too_large" => {
             let max_bytes = outcome
@@ -175,35 +175,35 @@ pub fn describe_upload_file_outcome(
                 .and_then(Value::as_u64)
                 .unwrap_or(CONNECTOR_TRANSFER_MAX_BYTES);
             format!(
-                "Nothing was uploaded: {source_path} is over the {} limit for UploadFile. Compress or split it, or tell the user it is too large to send this way.",
+                "Upload skipped: {source_path} exceeds the {} UploadFile size cap. Split or compress the file, or let the user know it exceeds the transfer limit.",
                 format_bytes(max_bytes)
             )
         }
         "invalid_destination" => format!(
-            "Nothing was uploaded: {}",
+            "Upload skipped: {}",
             outcome
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("Invalid destination")
         ),
         "rejected" => format!(
-            "{connection} refused the upload: {} Nothing was uploaded.",
+            "Upload rejected by {connection}: {}",
             outcome
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("Access denied or rejected by provider")
         ),
         _ => format!(
-            "{} Nothing was uploaded; try again in a moment or tell the user.",
+            "Upload failed ({}). Retry shortly or inform the user.",
             outcome
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("Upload failed.")
+                .unwrap_or("unknown error")
         ),
     }
 }
 
-/// Format a `DownloadFile` outcome into model-readable text matching OutcomeGo semantics.
+/// Convert a `DownloadFile` result object into a concise summary for the model.
 pub fn describe_download_file_outcome(
     outcome: &Value,
     source_desc: &str,
@@ -231,7 +231,7 @@ pub fn describe_download_file_outcome(
                 .unwrap_or("(staged)");
             let mut lines = vec![
                 format!(
-                    "Downloaded {source_desc} from {connection} to {box_path} ({}, {mime}).",
+                    "Download succeeded: {source_desc} from {connection} saved to {box_path} ({}, {mime}).",
                     format_bytes(size_bytes)
                 ),
                 format!("name: {name}"),
@@ -244,11 +244,11 @@ pub fn describe_download_file_outcome(
             {
                 lines.push(format!("link: {link}"));
             }
-            lines.push("The file is on your computer now; open it with Shell or the file tools. Its bytes are not in this conversation.".to_owned());
+            lines.push("File bytes were written directly to your sandbox (not placed in chat context); inspect it using Shell or local file tools.".to_owned());
             lines.join("\n")
         }
         "needs_auth" => format!(
-            "The {connection} connection is installed but not signed in, so nothing was downloaded. Ask the user to connect {connection} again (AuthenticateMcpServer can start that), then retry."
+            "Download skipped: {connection} is configured but requires sign-in. Have the user reconnect {connection} (you can initiate this via AuthenticateMcpServer) and try again."
         ),
         "unknown_connection" => {
             let available: Vec<&str> = outcome
@@ -257,10 +257,10 @@ pub fn describe_download_file_outcome(
                 .map(|arr| arr.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
             if available.is_empty() {
-                "No connected service can serve files this turn, so nothing was downloaded. Tell the user which service you need connected.".to_owned()
+                "Download skipped: no connected storage service is authorized for downloads right now. Let the user know which service needs to be connected.".to_owned()
             } else {
                 format!(
-                    "\"{connection}\" is not a connection that can serve files. Use one of: {}.",
+                    "Download skipped: \"{connection}\" does not match a readable file connection. Choose from: {}.",
                     available.join(", ")
                 )
             }
@@ -276,12 +276,12 @@ pub fn describe_download_file_outcome(
                 .map(|arr| arr.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
             format!(
-                "\"{connection}\" matches several connected {service} accounts: {}. Pass one of those identifiers as connection (GetMcpServerStatus shows which account each one is) so the right account is used. Nothing was downloaded.",
+                "Download skipped: \"{connection}\" is ambiguous across multiple {service} accounts ({}). Specify an exact identifier in the `connection` argument (check GetMcpServerStatus to distinguish accounts) and retry.",
                 candidates.join(", ")
             )
         }
         "not_found" => format!(
-            "Nothing was downloaded: {}",
+            "Download skipped: {}",
             outcome
                 .get("message")
                 .and_then(Value::as_str)
@@ -293,23 +293,23 @@ pub fn describe_download_file_outcome(
                 .and_then(Value::as_u64)
                 .unwrap_or(CONNECTOR_TRANSFER_MAX_BYTES);
             format!(
-                "Nothing was downloaded: {source_desc} on {connection} is over the {} limit for DownloadFile. Tell the user it is too large to fetch this way.",
+                "Download skipped: {source_desc} on {connection} exceeds the {} DownloadFile size cap. Inform the user that the file is too large for direct transfer.",
                 format_bytes(max_bytes)
             )
         }
         "rejected" => format!(
-            "{connection} refused the download: {} Nothing was downloaded.",
+            "Download rejected by {connection}: {}",
             outcome
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("Access denied or rejected by provider")
         ),
         _ => format!(
-            "{} Nothing was downloaded; try again in a moment or tell the user.",
+            "Download failed ({}). Retry shortly or inform the user.",
             outcome
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("Download failed.")
+                .unwrap_or("unknown error")
         ),
     }
 }
@@ -1478,7 +1478,7 @@ pub async fn execute_download_file_internal(
 
 /// `POST /api/internal/connector-transfer` (protected by `BOTSEAT_CONTROL_TOKEN`).
 /// Streams raw file bytes up to `CONNECTOR_TRANSFER_MAX_BYTES` (64 MiB) for `UploadFile` and
-/// `DownloadFile`, matching OutcomeGo's binary connector transfer protocol.
+/// `DownloadFile` using the binary connector transfer protocol.
 pub async fn post_internal_connector_transfer(
     State(state): State<AppState>,
     headers: HeaderMap,

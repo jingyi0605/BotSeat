@@ -1649,7 +1649,7 @@ export const ZH_CN = {
   settingsGoalsCalendarExternalDesc: "在日程视图中叠加只读的外部 Google 日历事件。",
   settingsGoalsGroupInspection: "主动巡检",
 
-  // Policy Field Labels (all 26 fields from OutcomeGo)
+  // Policy Field Labels (all 26 policy configuration fields)
   policyScheduleGraceMinutesTitle: "错过开始的宽限时间（分钟）",
   policyScheduleGraceMinutesDesc: "定时任务延迟超过此时长后，涉及外部副作用的操作将等待人工确认。",
   policyScheduleDeferMaxCountTitle: "单任务最多延期次数",

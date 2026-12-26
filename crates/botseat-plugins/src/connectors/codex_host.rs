@@ -1,4 +1,4 @@
-//! Full 26+5 native Rust CodexHost connector aligned with `OutcomeGo` HEAD `0f9a819b8`.
+//! Native Rust CodexHost connector providing 26 bot-facing tools and 5 host-only adapters.
 //!
 //! Supports both:
 //! - `remote-web` mode (`CODEXHOST_LOGIN_LINK` or non-`chc_` token -> `/api/peer/v1/*`, `/api/ch/v1/*`)
@@ -365,13 +365,13 @@ fn ch_tool(
     }
 }
 
-/// Complete 26 Bot-visible + 5 host-only tool definitions aligned with `OutcomeGo`.
+/// Tool manifest definitions for the 26 bot-facing and 5 host-only CodexHost tools.
 pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
     vec![
         // --- 26 Bot-visible tools ---
         ch_tool(
             "host_list",
-            "List available CodexHost hosts (connected host and paired remote peers) with online status, delegation capability, and workspace paths.",
+            "Enumerate reachable CodexHost machines (both the direct host and paired peers), reporting connectivity, delegation support, and workspace roots.",
             ToolRisk::Read,
             false,
             json!({ "type": "object", "additionalProperties": false, "properties": {} }),
@@ -405,7 +405,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "harness_list",
-            "List coding harnesses (e.g. codex, claude-code, antigravity, grok, pi, opencode) available on a host.",
+            "Enumerate installed coding harnesses on a CodexHost machine, including codex, claude-code, antigravity, grok, pi, and opencode.",
             ToolRisk::Read,
             false,
             json!({
@@ -433,7 +433,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "delegate_start",
-            "Start a new delegated coding thread on CodexHost. Supply harnessId and/or roleSlug plus task. Pass worktree as a new Git branch name to create an isolated checkout.",
+            "Launch a delegated coding thread on CodexHost with a task and either harnessId or roleSlug (or both). Set worktree to a fresh Git branch name when an isolated checkout is wanted.",
             ToolRisk::Write,
             false,
             json!({
@@ -461,7 +461,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "thread_list",
-            "List CodexHost threads filtered by host, cwd, cwdPrefix, parent, client, or ref.",
+            "Query CodexHost threads with optional filters for host, cwd, cwdPrefix, parent, client, and ref.",
             ToolRisk::Read,
             false,
             json!({
@@ -482,7 +482,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "thread_read",
-            "Read a CodexHost thread snapshot (view='result' for status/summary/pendingQuestions or view='messages' with optional inclusive 1-based from/to turn range, max 50 turns).",
+            "Fetch the state of a CodexHost thread: use view='result' for status, summary, and pendingQuestions, or view='messages' with an inclusive 1-based from/to turn slice (capped at 50 turns).",
             ToolRisk::Read,
             false,
             json!({
@@ -500,7 +500,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "thread_wait",
-            "Wait briefly (up to 60s) for a CodexHost thread to settle or pause for input.",
+            "Block for up to 60 seconds until a CodexHost thread finishes its active turn or awaits input.",
             ToolRisk::Read,
             false,
             json!({
@@ -519,7 +519,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "thread_send",
-            "Send a follow-up message to a CodexHost thread (optionally with mutually exclusive steer, interrupt, or mailbox).",
+            "Deliver a follow-up prompt to a CodexHost thread, optionally setting one delivery mode: steer, interrupt, or mailbox.",
             ToolRisk::Write,
             false,
             json!({
@@ -541,7 +541,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "thread_answer",
-            "Submit an answer to a pending user interaction / question on a CodexHost thread.",
+            "Reply to an open interaction or question prompt waiting on a CodexHost thread.",
             ToolRisk::Write,
             false,
             json!({
@@ -558,7 +558,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "thread_cancel",
-            "Cancel an active turn on a CodexHost thread.",
+            "Abort the currently running turn of a CodexHost thread.",
             ToolRisk::Destructive,
             false,
             json!({
@@ -573,7 +573,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "thread_file_read",
-            "Read a binary/result file inside a CodexHost thread's workspace in base64 chunks (up to 1 MiB per chunk).",
+            "Fetch base64-encoded chunks (at most 1 MiB each) of a result or binary file in a CodexHost thread workspace.",
             ToolRisk::Read,
             false,
             json!({
@@ -592,7 +592,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "thread_export",
-            "Export a CodexHost thread transcript JSON to an output path on the CodexHost machine (External Client mode only).",
+            "Write a CodexHost thread's JSON transcript to a destination path on the host (available in External Client mode only).",
             ToolRisk::Write,
             false,
             json!({
@@ -608,7 +608,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "thread_watch",
-            "Watch a CodexHost thread for completion/question events (in Remote Web mode, events stream automatically via /api/ch/v1/events).",
+            "Register a watch on a CodexHost thread for completion or question events (Remote Web connections stream events automatically via /api/ch/v1/events).",
             ToolRisk::Write,
             false,
             json!({
@@ -624,7 +624,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "thread_unwatch",
-            "Remove this client's watches, or only the watch for the given thread.",
+            "Clear all watches held by this client, or cancel the watch for one specific thread.",
             ToolRisk::Write,
             false,
             json!({
@@ -642,7 +642,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "events_poll",
-            "Poll CodexHost events manually for diagnostics or direct inspection.",
+            "Fetch pending CodexHost events on demand for troubleshooting or manual inspection.",
             ToolRisk::Read,
             false,
             json!({
@@ -657,7 +657,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "group_list",
-            "List multi-harness Group Chat rooms configured in CodexHost.",
+            "Enumerate CodexHost multi-harness Group Chat rooms.",
             ToolRisk::Read,
             false,
             json!({
@@ -685,7 +685,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "group_post",
-            "Post a message to a CodexHost Group Chat room (optionally targeting specific members or posting a notice).",
+            "Send a message into a CodexHost Group Chat room, with optional member targeting or notice flag.",
             ToolRisk::Write,
             false,
             json!({
@@ -705,7 +705,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "group_memory_read",
-            "Read the shared memory document of a CodexHost Group Chat room.",
+            "Fetch the shared memory note attached to a CodexHost Group Chat room.",
             ToolRisk::Read,
             false,
             json!({
@@ -717,7 +717,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "group_memory_update",
-            "Update (or clear with empty string) the shared memory document of a CodexHost Group Chat room.",
+            "Overwrite (or pass an empty string to clear) a CodexHost Group Chat room's shared memory note.",
             ToolRisk::Write,
             false,
             json!({
@@ -733,14 +733,14 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "role_list",
-            "List custom Agent Roles configured on CodexHost (Remote Web login-link mode).",
+            "Enumerate user-defined Agent Roles available on CodexHost (requires Remote Web login-link mode).",
             ToolRisk::Read,
             false,
             json!({ "type": "object", "additionalProperties": false, "properties": {} }),
         ),
         ch_tool(
             "workspace_files_list",
-            "List a directory or search files inside a CodexHost thread's workspace (Remote Web login-link mode).",
+            "Browse directory contents or search paths within a CodexHost thread workspace (Remote Web login-link mode only).",
             ToolRisk::Read,
             false,
             json!({
@@ -756,7 +756,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "workspace_file_read",
-            "Read UTF-8 text lines from any file inside a CodexHost thread's workspace (Remote Web login-link mode).",
+            "Read UTF-8 lines from a file located in a CodexHost thread workspace (Remote Web login-link mode only).",
             ToolRisk::Read,
             false,
             json!({
@@ -774,7 +774,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         // --- 5 Host-only tools ---
         ch_tool(
             "_host_events_poll",
-            "Host-only long-poll adapter for CodexHost events (/api/ch/v1/events in Remote Web mode, /v1/events/poll in External Client mode).",
+            "Internal host adapter that long-polls CodexHost event feeds (/api/ch/v1/events for Remote Web, /v1/events/poll for External Client).",
             ToolRisk::Read,
             true,
             json!({
@@ -788,14 +788,14 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "_host_work_scopes",
-            "Host-only adapter returning tracked CodexHost workspace scopes.",
+            "Internal host adapter listing monitored CodexHost workspace scopes.",
             ToolRisk::Read,
             true,
             json!({ "type": "object", "additionalProperties": false, "properties": {} }),
         ),
         ch_tool(
             "_host_work_sessions",
-            "Host-only adapter returning paginated CodexHost thread sessions.",
+            "Internal host adapter fetching paged CodexHost thread sessions.",
             ToolRisk::Read,
             true,
             json!({
@@ -809,7 +809,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "_host_work_questions",
-            "Host-only adapter returning open pending questions for a CodexHost thread.",
+            "Internal host adapter fetching unanswered questions for a CodexHost thread.",
             ToolRisk::Read,
             true,
             json!({
@@ -821,7 +821,7 @@ pub fn codex_host_tool_defs() -> Vec<PluginToolDef> {
         ),
         ch_tool(
             "_host_work_history",
-            "Host-only adapter returning flattened recent turn messages for a CodexHost thread.",
+            "Internal host adapter fetching flattened recent messages for a CodexHost thread.",
             ToolRisk::Read,
             true,
             json!({
@@ -2671,7 +2671,7 @@ impl CodexHostClient {
                 if self.config.mode != CodexHostMode::RemoteWeb {
                     return Err(CoreError::unavailable(
                         "connector_tool_unsupported",
-                        "workspace_file_read requires Remote Web mode (configure CODEXHOST_LOGIN_LINK). Use thread_file_read in External Client mode.",
+                        "Remote Web mode (via CODEXHOST_LOGIN_LINK) is required for workspace_file_read; when running in External Client mode, call thread_file_read instead.",
                     ));
                 }
                 let raw_t = args

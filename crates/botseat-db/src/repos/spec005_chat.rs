@@ -760,7 +760,7 @@ impl Spec005ChatRepo {
     }
 
     /// Agent-to-agent (`agent_dm`) messages involving the bot that owns `bot_dm_channel_id`,
-    /// projected into that DM's timeline with OutcomeGo-style `toAgent` / `fromAgent` metadata.
+    /// projected into that DM's timeline with `toAgent` / `fromAgent` metadata.
     /// Only messages created inside `[after, before)` are returned so they interleave with a
     /// history page. Returns an empty list for non-`bot_dm` channels.
     pub async fn list_a2a_projection(

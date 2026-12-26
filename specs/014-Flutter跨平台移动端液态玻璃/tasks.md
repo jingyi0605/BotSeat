@@ -33,7 +33,7 @@
 
 - [x] 0.1 按当前服务端接口与原版双端复核并修订 Spec 014 计划
   - 状态：DONE（2026-12-25，两轮独立复核意见全部处置，见 `docs/20261225-计划复核记录.md`）
-  - 这一步到底做什么：逐项核对 `requirements.md`、`design.md`、`tasks.md` 与 Rust 服务端实际路由（`crates/botseat-server`）、原版 Android（`OutcomeGo/apps/android`）与 iOS（`OutcomeGo/apps/ios`），修正过期内容（见 `requirements.md`「修订记录」R1–R10），并委派独立 Agent 复核（最多 2 轮）。
+  - 这一步到底做什么：逐项核对 `requirements.md`、`design.md`、`tasks.md` 与 Rust 服务端实际路由（`crates/botseat-server`）及移动端双端能力需求，修正过期内容（见 `requirements.md`「修订记录」R1–R10），并委派独立 Agent 复核（最多 2 轮）。
   - 做完你能看到什么：计划中每个端点都能在 Rust 服务端找到，或被明确列为缺口并指定处理任务；旧数据迁移写清真实来源；任务编号与依赖一致。
   - 先依赖什么：无
   - 开始前先看：`requirements.md`「修订记录」、`docs/screen-and-ffi-contract.md` §4
@@ -70,7 +70,7 @@
   - 这一步到底做什么：在 `crates/botseat-server/src/spec007/` 新增 `GET /api/bots/{bot_id}/screen`、`GET /screen/frame`、`GET /screen/stream`、`POST /screen/actions`、`POST /screen/pause` 五个端点，代理到 `computer` 已有的 `/v1/screens/{bot_id}`、`/frame`、`/stream`、`/actions`、`/pause`，守卫与现有 `/screen/takeover` 一致；状态与暂停响应显式构造状态 DTO（不透传 `viewerPassword`、端口、目录等内部字段）；`computer` 的 `/stream` 每次只给一帧，由服务端循环拉取拼成连续流；动作按 `design.md` §2.3.7“动作租约规则”转换（显式租约 → 嵌套 `control`，原版无凭据旧式接管 → `__legacy__` 租约，无租约 → `409`）；同时改造已有的 `/screen/takeover`（响应合并状态 DTO）与 `/screen/clipboard`（`action → operation`），使原版双端可用。
   - 做完你能看到什么：原版 Android/iOS 云电脑页调用的 7 个控屏端点在 Rust 服务端全部可用，连续帧流随客户端断开而停止。
   - 先依赖什么：`Spec 007` 控屏路由与 `computer` 屏幕接口
-  - 开始前先看：`design.md` §2.3.7；原版 `OutcomeGo/apps/server/src/routes/bot.ts`
+  - 开始前先看：`design.md` §2.3.7；`crates/botseat-server/src/spec007/screen_routes.rs`
   - 主要改哪里：
     - `crates/botseat-server/src/spec007/mod.rs`、`crates/botseat-server/src/spec007/screen_routes.rs`
     - `crates/botseat-server/tests/spec014_screen_compat.rs`（PG17 集成测试与 `--ignored` 真实链路用例）

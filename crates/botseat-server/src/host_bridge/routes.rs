@@ -56,7 +56,7 @@ pub fn router() -> Router<AppState> {
             patch(patch_machine).delete(delete_machine),
         )
         .route("/api/machines/cleanup", post(cleanup_machines))
-        // Compatibility aliases matching OutcomeGo `/api/v0/server-settings/machines*`
+        // Compatibility route aliases under `/api/v0/server-settings/machines*`
         .route(
             "/api/server-settings/machines",
             get(list_machines).post(register_manual_bridge_machine),
@@ -303,8 +303,7 @@ pub struct RegisterManualBridgeRequest {
 }
 
 /// `POST /api/v0/machines` & `POST /api/v0/server-settings/machines` — register a manual HTTP/HTTPS
-/// host bridge origin (`transport = 'bridge'`, `bridge_url = origin`), matching OutcomeGo's
-/// `MachineService.save()` contract.
+/// host bridge origin (`transport = 'bridge'`, `bridge_url = origin`).
 pub async fn register_manual_bridge_machine(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,

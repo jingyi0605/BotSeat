@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { Button, Input, Modal, Select } from "../../../components/ui";
 import { formatAttachmentSize } from "../../../components/ui/FileGlyph";
 import { translate, type AppMessageKey } from "../../../i18n";
@@ -34,7 +34,12 @@ import { LibraryTagDialog } from "./LibraryTagDialog";
 import { LibraryToolbar } from "./LibraryToolbar";
 import "./library.css";
 
-type LoadMode = "first" | "refresh" | "more";
+type FetchMode = "first" | "refresh" | "more";
+
+const PAGE_BATCH_SIZE = 40;
+const MAX_REFRESH_LIMIT = 100;
+const SEARCH_DEBOUNCE_MS = 250;
+const NARROW_VIEWPORT_QUERY = "(max-width: 839px)";
 
 export interface LibraryWorkspaceProps {
   api: WorkspaceApi | null;
@@ -48,6 +53,21 @@ export interface LibraryWorkspaceProps {
   onOpenOutcome?: (outcomeId: string) => void;
   onOpenChannel?: (channelId: string, messageId?: string) => void;
   onStartGo?: (entry?: LibraryEntryView) => void;
+}
+
+function computePageLimit(mode: FetchMode, loadedCount: number): number {
+  if (mode !== "refresh") return PAGE_BATCH_SIZE;
+  return Math.min(MAX_REFRESH_LIMIT, Math.max(PAGE_BATCH_SIZE, loadedCount));
+}
+
+function deduplicateById(
+  head: readonly LibraryEntryView[],
+  tail: readonly LibraryEntryView[],
+): LibraryEntryView[] {
+  const index = new Map<string, LibraryEntryView>();
+  for (const row of head) index.set(row.id, row);
+  for (const row of tail) index.set(row.id, row);
+  return Array.from(index.values());
 }
 
 export function LibraryWorkspace({
@@ -64,7 +84,7 @@ export function LibraryWorkspace({
   onStartGo,
 }: LibraryWorkspaceProps) {
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
-  const account = useMemo(
+  const ownerBadge = useMemo(
     () => ({
       name: accountName.trim() || "Me",
       initials: accountInitials(accountName),
@@ -73,39 +93,41 @@ export function LibraryWorkspace({
   );
 
   const [scope, setScope] = useState<LibraryScope>(initialScope);
-  const [query, setQuery] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [selectedTags, setSelectedTags] = useState<string[]>([]);
-  const [botId, setBotId] = useState("");
-  const [hiddenBotIds, setHiddenBotIds] = useState<string[]>([]);
-  const [sort, setSort] = useState<LibrarySort>("recent");
-  const [viewMode, setViewMode] = useState<"list" | "grid">(
+  const [searchInput, setSearchInput] = useState("");
+  const [appliedSearch, setAppliedSearch] = useState("");
+  const [activeTags, setActiveTags] = useState<string[]>([]);
+  const [activeBotId, setActiveBotId] = useState("");
+  const [mutedBotIds, setMutedBotIds] = useState<string[]>([]);
+  const [sortOrder, setSortOrder] = useState<LibrarySort>("recent");
+  const [layoutMode, setLayoutMode] = useState<"list" | "grid">(
     readLibraryPreference("botseat.library.viewMode", "list") === "grid" ? "grid" : "list",
   );
-  const [collapsed, setCollapsed] = useState(
+  const [sidebarFolded, setSidebarFolded] = useState(
     readLibraryPreference("botseat.library.sidebarCollapsed", "0") === "1",
   );
-  const [narrow, setNarrow] = useState(() =>
+  const [compactViewport, setCompactViewport] = useState(() =>
     typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia("(max-width: 839px)").matches
+      ? window.matchMedia(NARROW_VIEWPORT_QUERY).matches
       : false,
   );
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [recentExpanded, setRecentExpanded] = useState(false);
-  const [recentItems, setRecentItems] = useState<LibraryEntryView[]>([]);
-  const [page, setPage] = useState<LibraryListResponse | null>(null);
-  const [scopeCounts, setScopeCounts] = useState<LibraryScopeCounts | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [failedLoad, setFailedLoad] = useState<LoadMode | null>(null);
-  const [downloadOnly, setDownloadOnly] = useState<LibraryEntryView | null>(null);
-  const [deleting, setDeleting] = useState<LibraryEntryView | null>(null);
+  const [recentlyOpened, setRecentlyOpened] = useState<LibraryEntryView[]>([]);
+  const [listing, setListing] = useState<LibraryListResponse | null>(null);
+  const [counts, setCounts] = useState<LibraryScopeCounts | null>(null);
+  const [busyLoading, setBusyLoading] = useState(true);
+  const [failedMode, setFailedMode] = useState<FetchMode | null>(null);
+  const [downloadFallbackEntry, setDownloadFallbackEntry] = useState<LibraryEntryView | null>(
+    null,
+  );
+  const [pendingDeleteEntry, setPendingDeleteEntry] = useState<LibraryEntryView | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
-  const [tagEntry, setTagEntry] = useState<LibraryEntryView | null>(null);
-  const [linkEntry, setLinkEntry] = useState<LibraryEntryView | null>(null);
+  const [tagModalEntry, setTagModalEntry] = useState<LibraryEntryView | null>(null);
+  const [linkModalEntry, setLinkModalEntry] = useState<LibraryEntryView | null>(null);
   const [newNoteOpen, setNewNoteOpen] = useState(false);
 
-  // Forward-to-bot modal state (supports archived bot files + active files)
+  // Forward-to-bot modal state
   const [forwardTarget, setForwardTarget] = useState<LibraryEntryView | null>(null);
   const [selectedBotId, setSelectedBotId] = useState("");
   const [forwardNote, setForwardNote] = useState("");
@@ -113,147 +135,148 @@ export function LibraryWorkspace({
   const [forwardError, setForwardError] = useState<string | null>(null);
 
   const forwardableBots = useMemo(
-    () => bots.filter((b) => b.status !== "archived"),
+    () => bots.filter((bot) => bot.status !== "archived"),
     [bots],
   );
 
-  const requestSequence = useRef(0);
-  const recentSequence = useRef(0);
-  const preferencesSequence = useRef(0);
-  const preferencesInFlight = useRef(0);
-  const inFlight = useRef<AbortController | null>(null);
-  const pageRef = useRef(page);
-  pageRef.current = page;
-  const botIdRef = useRef(botId);
-  botIdRef.current = botId;
-  const hiddenBotIdsRef = useRef(hiddenBotIds);
-  hiddenBotIdsRef.current = hiddenBotIds;
+  const listSeqRef = useRef(0);
+  const recentSeqRef = useRef(0);
+  const prefSeqRef = useRef(0);
+  const pendingPrefSavesRef = useRef(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const listingRef = useRef(listing);
+  listingRef.current = listing;
+  const activeBotIdRef = useRef(activeBotId);
+  activeBotIdRef.current = activeBotId;
+  const mutedBotIdsRef = useRef(mutedBotIds);
+  mutedBotIdsRef.current = mutedBotIds;
 
   useEffect(() => {
     if (!forwardTarget) return;
-    if (!forwardableBots.some((b) => b.id === selectedBotId)) {
+    if (!forwardableBots.some((bot) => bot.id === selectedBotId)) {
       setSelectedBotId(forwardableBots[0]?.id ?? "");
     }
   }, [forwardTarget, forwardableBots, selectedBotId]);
 
-  const load = useCallback(
-    async (mode: LoadMode = "refresh") => {
+  const fetchEntries = useCallback(
+    async (mode: FetchMode = "refresh") => {
       if (!api?.listLibraryEntries) {
-        setLoading(false);
+        setBusyLoading(false);
         return;
       }
-      const sequence = ++requestSequence.current;
-      inFlight.current?.abort();
-      const controller = new AbortController();
-      inFlight.current = controller;
-      const current = pageRef.current;
-      let cursor = mode === "more" ? (current?.nextCursor ?? undefined) : undefined;
-      setLoading(true);
-      setFailedLoad(null);
+
+      const seq = ++listSeqRef.current;
+      activeAbortRef.current?.abort();
+      const abortCtrl = new AbortController();
+      activeAbortRef.current = abortCtrl;
+
+      const snapshot = listingRef.current;
+      const priorLength = snapshot?.items.length ?? 0;
+      let cursor = mode === "more" ? (snapshot?.nextCursor ?? undefined) : undefined;
+
+      setBusyLoading(true);
+      setFailedMode(null);
+
+      const queryParams = {
+        scope,
+        q: appliedSearch || undefined,
+        tags: activeTags,
+        botId: activeBotId || undefined,
+        sort: sortOrder,
+        limit: computePageLimit(mode, priorLength),
+        signal: abortCtrl.signal,
+      };
 
       try {
-        const options = {
-          scope,
-          q: debouncedQuery || undefined,
-          tags: selectedTags,
-          botId: botId || undefined,
-          sort,
-          limit:
-            mode === "refresh"
-              ? Math.min(100, Math.max(40, current?.items.length ?? 0))
-              : 40,
-          signal: controller.signal,
-        };
-        let result: LibraryListResponse;
-        let append = mode === "more";
+        let shouldAppend = mode === "more";
+        let response: LibraryListResponse;
+
         try {
-          result = await api.listLibraryEntries({ ...options, cursor });
+          response = await api.listLibraryEntries({ ...queryParams, cursor });
           while (
             mode === "refresh" &&
-            result.nextCursor &&
-            result.items.length < (current?.items.length ?? 0) &&
-            !controller.signal.aborted
+            response.nextCursor &&
+            response.items.length < priorLength &&
+            !abortCtrl.signal.aborted
           ) {
-            cursor = result.nextCursor;
-            const next = await api.listLibraryEntries({ ...options, cursor });
-            result = { ...next, items: [...result.items, ...next.items] };
+            cursor = response.nextCursor;
+            const followUp = await api.listLibraryEntries({ ...queryParams, cursor });
+            response = {
+              ...followUp,
+              items: [...response.items, ...followUp.items],
+            };
           }
-        } catch (cause) {
-          if (
-            !cursor ||
-            !(cause instanceof BotSeatApiError) ||
-            (cause.code !== "invalid_library_cursor" && cause.code !== "invalid_request")
-          ) {
-            throw cause;
-          }
-          result = await api.listLibraryEntries(options);
-          append = false;
+        } catch (err) {
+          const staleCursor =
+            Boolean(cursor) &&
+            err instanceof BotSeatApiError &&
+            (err.code === "invalid_library_cursor" || err.code === "invalid_request");
+          if (!staleCursor) throw err;
+          response = await api.listLibraryEntries(queryParams);
+          shouldAppend = false;
         }
-        if (sequence !== requestSequence.current) return;
-        if (result.hiddenBotIds !== undefined && preferencesInFlight.current === 0) {
-          setHiddenBotIds(result.hiddenBotIds);
+
+        if (seq !== listSeqRef.current) return;
+
+        if (pendingPrefSavesRef.current === 0 && response.hiddenBotIds !== undefined) {
+          setMutedBotIds(response.hiddenBotIds);
         }
-        setScopeCounts(result.scopeCounts);
-        setPage(
-          append && current
-            ? {
-                ...result,
-                items: [
-                  ...new Map(
-                    [...current.items, ...result.items].map((item) => [item.id, item]),
-                  ).values(),
-                ],
-              }
-            : result,
+        setCounts(response.scopeCounts);
+        setListing(
+          shouldAppend && snapshot
+            ? { ...response, items: deduplicateById(snapshot.items, response.items) }
+            : response,
         );
       } catch {
-        if (sequence === requestSequence.current && !controller.signal.aborted) {
-          setFailedLoad(mode);
+        if (seq === listSeqRef.current && !abortCtrl.signal.aborted) {
+          setFailedMode(mode);
         }
       } finally {
-        if (sequence === requestSequence.current) {
-          setLoading(false);
+        if (seq === listSeqRef.current) {
+          setBusyLoading(false);
         }
       }
     },
-    [api, botId, debouncedQuery, scope, selectedTags, sort],
+    [activeBotId, activeTags, api, appliedSearch, scope, sortOrder],
   );
 
-  const loadRecent = useCallback(async () => {
+  const fetchRecent = useCallback(async () => {
     if (!api?.listLibraryRecent) return;
-    const sequence = ++recentSequence.current;
+    const seq = ++recentSeqRef.current;
     try {
-      const result = await api.listLibraryRecent(15);
-      if (sequence === recentSequence.current) {
-        setRecentItems(result.items);
+      const res = await api.listLibraryRecent(15);
+      if (seq === recentSeqRef.current) {
+        setRecentlyOpened(res.items);
       }
     } catch {
-      return;
+      // Ignore transient errors while refreshing recent list.
     }
   }, [api]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 250);
-    return () => window.clearTimeout(timer);
-  }, [query]);
+    const handle = window.setTimeout(() => {
+      setAppliedSearch(searchInput.trim());
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(handle);
+  }, [searchInput]);
 
   useEffect(() => {
-    setPage(null);
-    void load("first");
-  }, [load]);
+    setListing(null);
+    void fetchEntries("first");
+  }, [fetchEntries]);
 
-  const refresh = useRef(() => {});
-  refresh.current = () => {
-    void load();
-    void loadRecent();
+  const reloadAllRef = useRef(() => {});
+  reloadAllRef.current = () => {
+    void fetchEntries();
+    void fetchRecent();
   };
 
-  const lastRefreshSeq = useRef(refreshSeq);
+  const prevRefreshSeqRef = useRef(refreshSeq);
   useEffect(() => {
-    if (refreshSeq !== lastRefreshSeq.current) {
-      refresh.current();
+    if (refreshSeq !== prevRefreshSeqRef.current) {
+      reloadAllRef.current();
     }
-    lastRefreshSeq.current = refreshSeq;
+    prevRefreshSeqRef.current = refreshSeq;
   }, [refreshSeq]);
 
   useEffect(() => {
@@ -261,36 +284,38 @@ export function LibraryWorkspace({
   }, [initialScope]);
 
   useEffect(() => {
-    const refreshVisible = () => {
-      if (document.visibilityState !== "hidden") refresh.current();
+    const syncWhenVisible = () => {
+      if (document.visibilityState !== "hidden") {
+        reloadAllRef.current();
+      }
     };
-    window.addEventListener("focus", refreshVisible);
-    const timer = window.setInterval(refreshVisible, 30_000);
-    void loadRecent();
+    window.addEventListener("focus", syncWhenVisible);
+    const intervalId = window.setInterval(syncWhenVisible, 30_000);
+    void fetchRecent();
     return () => {
-      ++requestSequence.current;
-      ++recentSequence.current;
-      inFlight.current?.abort();
-      window.removeEventListener("focus", refreshVisible);
-      window.clearInterval(timer);
+      ++listSeqRef.current;
+      ++recentSeqRef.current;
+      activeAbortRef.current?.abort();
+      window.removeEventListener("focus", syncWhenVisible);
+      window.clearInterval(intervalId);
     };
-  }, [loadRecent]);
+  }, [fetchRecent]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const media = window.matchMedia("(max-width: 839px)");
-    const update = () => {
-      setNarrow(media.matches);
-      setDrawerOpen(false);
+    const mql = window.matchMedia(NARROW_VIEWPORT_QUERY);
+    const onViewportChange = (ev: MediaQueryListEvent) => {
+      setCompactViewport(ev.matches);
+      setMobileDrawerOpen(false);
     };
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
+    mql.addEventListener("change", onViewportChange);
+    return () => mql.removeEventListener("change", onViewportChange);
   }, []);
 
-  const entryBots = useMemo(() => {
-    const byId = new Map<string, LibraryEntryBotView>();
+  const botDirectory = useMemo(() => {
+    const map = new Map<string, LibraryEntryBotView>();
     for (const bot of bots) {
-      byId.set(bot.id, {
+      map.set(bot.id, {
         id: bot.id,
         name: bot.name,
         avatarColor: bot.color ?? "",
@@ -300,62 +325,68 @@ export function LibraryWorkspace({
         updatedAt: bot.updatedAt ?? "",
       });
     }
-    for (const entry of page?.items ?? []) {
-      if (entry.bot) byId.set(entry.bot.id, entry.bot);
+    for (const item of listing?.items ?? []) {
+      if (item.bot) map.set(item.bot.id, item.bot);
     }
-    return [...byId.values()];
-  }, [bots, page?.items]);
+    return Array.from(map.values());
+  }, [bots, listing?.items]);
 
-  const clearFilters = () => {
-    setSelectedTags([]);
-    setQuery("");
-    setBotId("");
+  const resetAllFilters = () => {
+    setActiveTags([]);
+    setSearchInput("");
+    setActiveBotId("");
   };
 
-  const persistHiddenBots = useCallback(
-    async (next: string[], unselectBotId?: string) => {
+  const toggleTagSelection = (tagKey: string) => {
+    setActiveTags((prev) =>
+      prev.includes(tagKey) ? prev.filter((item) => item !== tagKey) : [...prev, tagKey],
+    );
+  };
+
+  const saveMutedBots = useCallback(
+    async (nextIds: string[], clearSelectedId?: string) => {
       if (!api?.updateLibraryPreferences) return;
-      const previous = hiddenBotIdsRef.current;
-      const sequence = ++preferencesSequence.current;
-      preferencesInFlight.current += 1;
+      const rollbackIds = mutedBotIdsRef.current;
+      const seq = ++prefSeqRef.current;
+      pendingPrefSavesRef.current += 1;
       setActionError(null);
-      setHiddenBotIds(next);
+      setMutedBotIds(nextIds);
       try {
-        const saved = await api.updateLibraryPreferences(next);
-        if (sequence !== preferencesSequence.current) return;
-        setHiddenBotIds(saved.hiddenBotIds);
-        if (unselectBotId && botIdRef.current === unselectBotId) {
-          setBotId("");
+        const persisted = await api.updateLibraryPreferences(nextIds);
+        if (seq !== prefSeqRef.current) return;
+        setMutedBotIds(persisted.hiddenBotIds);
+        if (clearSelectedId && activeBotIdRef.current === clearSelectedId) {
+          setActiveBotId("");
         } else {
-          refresh.current();
+          reloadAllRef.current();
         }
       } catch {
-        if (sequence !== preferencesSequence.current) return;
-        setHiddenBotIds(previous);
+        if (seq !== prefSeqRef.current) return;
+        setMutedBotIds(rollbackIds);
         setActionError(t("libraryUpdateFailed"));
       } finally {
-        preferencesInFlight.current -= 1;
+        pendingPrefSavesRef.current -= 1;
       }
     },
     [api, t],
   );
 
-  const toggleHiddenBot = useCallback(
-    (targetBotId: string) => {
-      const current = hiddenBotIdsRef.current;
-      const isHidden = current.includes(targetBotId);
-      const next = isHidden
-        ? current.filter((id) => id !== targetBotId)
-        : [...current, targetBotId];
-      void persistHiddenBots(next, isHidden ? undefined : targetBotId);
+  const toggleBotHiddenState = useCallback(
+    (id: string) => {
+      const existing = mutedBotIdsRef.current;
+      const currentlyMuted = existing.includes(id);
+      const updated = currentlyMuted
+        ? existing.filter((entryId) => entryId !== id)
+        : [...existing, id];
+      void saveMutedBots(updated, currentlyMuted ? undefined : id);
     },
-    [persistHiddenBots],
+    [saveMutedBots],
   );
 
-  const showAllBots = useCallback(() => {
-    if (hiddenBotIdsRef.current.length === 0) return;
-    void persistHiddenBots([]);
-  }, [persistHiddenBots]);
+  const unhideAllBots = useCallback(() => {
+    if (mutedBotIdsRef.current.length === 0) return;
+    void saveMutedBots([]);
+  }, [saveMutedBots]);
 
   const handleAction = async (entry: LibraryEntryView, action: LibraryAction) => {
     if (!api) return;
@@ -386,10 +417,10 @@ export function LibraryWorkspace({
         } else {
           const target = await materializeEntryIfNeeded(api, entry);
           if (!target.assetSha256 && target.outputFileUrl) {
-            setDownloadOnly(target);
+            setDownloadFallbackEntry(target);
             return;
           }
-          const toEntryPreviewTarget = (item: LibraryEntryView): PreviewDocumentTarget => ({
+          const toPreviewTarget = (item: LibraryEntryView): PreviewDocumentTarget => ({
             id: item.id,
             libraryItemId: item.id,
             assetSha256: item.assetSha256 ?? undefined,
@@ -401,15 +432,15 @@ export function LibraryWorkspace({
                 : undefined,
             sourceLabel: item.searchSnippet || undefined,
           });
-          const activeTarget = toEntryPreviewTarget(target);
-          const sourceEntries = page?.items.some((item) => item.id === entry.id)
-            ? page.items
-            : recentItems.some((item) => item.id === entry.id)
-              ? recentItems
+          const activeTarget = toPreviewTarget(target);
+          const pool = listing?.items.some((item) => item.id === entry.id)
+            ? listing.items
+            : recentlyOpened.some((item) => item.id === entry.id)
+              ? recentlyOpened
               : [target];
           const gallery =
             classifyAttachmentKind(activeTarget.name, activeTarget.mimeType) === "image"
-              ? sourceEntries.flatMap((item) => {
+              ? pool.flatMap((item) => {
                   if (item.id === target.id) return [activeTarget];
                   if (
                     (item.archivedAt && !item.trashedAt) ||
@@ -419,7 +450,7 @@ export function LibraryWorkspace({
                   ) {
                     return [];
                   }
-                  const sibling = toEntryPreviewTarget(item);
+                  const sibling = toPreviewTarget(item);
                   return classifyAttachmentKind(sibling.name, sibling.mimeType) === "image"
                     ? [sibling]
                     : [];
@@ -432,8 +463,8 @@ export function LibraryWorkspace({
         }
         if (!entry.trashedAt && !entry.archivedAt && api.markLibraryEntryOpened) {
           await api.markLibraryEntryOpened(entry.id);
-          void loadRecent();
-          if (sort === "opened") void load();
+          void fetchRecent();
+          if (sortOrder === "opened") void fetchEntries();
         }
       } else if (action === "download") {
         await downloadLibraryEntry(api, entry);
@@ -442,9 +473,9 @@ export function LibraryWorkspace({
           onOpenChannel?.(entry.channelId, entry.channelMessageId ?? undefined);
         }
       } else if (action === "tags") {
-        if (!entry.trashedAt && !entry.archivedAt) setTagEntry(entry);
+        if (!entry.trashedAt && !entry.archivedAt) setTagModalEntry(entry);
       } else if (action === "link") {
-        if (!entry.trashedAt && !entry.archivedAt) setLinkEntry(entry);
+        if (!entry.trashedAt && !entry.archivedAt) setLinkModalEntry(entry);
       } else if (action === "go") {
         const target = await materializeEntryIfNeeded(api, entry);
         if (onStartGo) {
@@ -466,23 +497,23 @@ export function LibraryWorkspace({
         } else {
           await api.updateLibraryItem(entry.id, { pinned: !entry.pinnedAt });
         }
-        void load();
+        void fetchEntries();
       } else if (action === "trash") {
         if (api.trashLibraryEntry) {
           await api.trashLibraryEntry(entry.id);
         } else {
           await api.updateLibraryItem(entry.id, { trashed: true, pinned: false });
         }
-        refresh.current();
+        reloadAllRef.current();
       } else if (action === "restore") {
         if (api.restoreLibraryEntry) {
           await api.restoreLibraryEntry(entry.id);
         } else {
           await api.updateLibraryItem(entry.id, { trashed: false });
         }
-        refresh.current();
+        reloadAllRef.current();
       } else if (action === "delete" && entry.canDeletePermanently) {
-        setDeleting(entry);
+        setPendingDeleteEntry(entry);
       }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : t("libraryUpdateFailed"));
@@ -490,16 +521,14 @@ export function LibraryWorkspace({
   };
 
   const openEntry = (entry: LibraryEntryView) => {
-    void handleAction(
-      entry,
+    const canPreview = Boolean(
       entry.kind === "note" ||
         entry.assetSha256 ||
         entry.assetRef ||
         entry.canMaterialize ||
-        entry.outputFileUrl
-        ? "preview"
-        : "source",
+        entry.outputFileUrl,
     );
+    void handleAction(entry, canPreview ? "preview" : "source");
   };
 
   const handleForwardSubmit = async () => {
@@ -518,7 +547,7 @@ export function LibraryWorkspace({
       );
       setActionError(null);
       setForwardTarget(null);
-      refresh.current();
+      reloadAllRef.current();
     } catch (err) {
       setForwardError(err instanceof Error ? err.message : t("error"));
     } finally {
@@ -526,17 +555,30 @@ export function LibraryWorkspace({
     }
   };
 
-  const changeScope = (next: LibraryScope) => {
-    setDrawerOpen(false);
-    if (next === scope) return;
-    setScope(next);
-    setSelectedTags([]);
+  const switchScope = (nextScope: LibraryScope) => {
+    setMobileDrawerOpen(false);
+    if (nextScope === scope) return;
+    setScope(nextScope);
+    setActiveTags([]);
   };
 
-  const sidebarCollapsed = narrow ? !drawerOpen : collapsed;
-  const hasFilters = Boolean(query || selectedTags.length || botId);
+  const sidebarCollapsed = compactViewport ? !mobileDrawerOpen : sidebarFolded;
+  const hasFilters = Boolean(searchInput || activeTags.length > 0 || activeBotId);
   const canForward = Boolean(api?.forwardLibraryItem && forwardableBots.length > 0);
-  const EntryView = viewMode === "list" ? LibraryListView : LibraryGridView;
+  const entryViewProps = {
+    api,
+    t,
+    locale,
+    entries: listing?.items ?? [],
+    bots,
+    account: ownerBadge,
+    disabled: enterprisePaused,
+    canForward,
+    onOpen: openEntry,
+    onOpenOutcome,
+    onOpenEntry: openEntry,
+    onAction: (entry: LibraryEntryView, action: LibraryAction) => void handleAction(entry, action),
+  };
 
   return (
     <div className="library-workspace" data-materials-workspace="">
@@ -544,22 +586,22 @@ export function LibraryWorkspace({
         api={api}
         t={t}
         scope={scope}
-        scopeCounts={scopeCounts}
-        recentItems={recentItems}
+        scopeCounts={counts}
+        recentItems={recentlyOpened}
         recentExpanded={recentExpanded}
         collapsed={sidebarCollapsed}
         disabled={enterprisePaused}
         onNewNote={() => setNewNoteOpen(true)}
-        onScopeChange={changeScope}
+        onScopeChange={switchScope}
         onRecentExpandedChange={setRecentExpanded}
         onOpenRecent={openEntry}
         onToggle={() => {
-          if (narrow) {
-            setDrawerOpen(!drawerOpen);
+          if (compactViewport) {
+            setMobileDrawerOpen((prev) => !prev);
             return;
           }
-          const next = !collapsed;
-          setCollapsed(next);
+          const next = !sidebarFolded;
+          setSidebarFolded(next);
           writeLibraryPreference("botseat.library.sidebarCollapsed", next ? "1" : "0");
         }}
       />
@@ -568,30 +610,24 @@ export function LibraryWorkspace({
         <LibraryToolbar
           t={t}
           scope={scope}
-          query={query}
-          facets={page?.facets ?? []}
-          selectedTags={selectedTags}
-          bots={entryBots}
-          botId={botId}
-          hiddenBotIds={hiddenBotIds}
-          sort={sort}
-          viewMode={viewMode}
-          onQueryChange={setQuery}
-          onTagToggle={(tag) =>
-            setSelectedTags((current) =>
-              current.includes(tag)
-                ? current.filter((value) => value !== tag)
-                : [...current, tag],
-            )
-          }
-          onClearFilters={() => setSelectedTags([])}
-          onBotChange={setBotId}
-          onToggleHiddenBot={toggleHiddenBot}
-          onShowAllBots={showAllBots}
-          onSortChange={setSort}
-          onViewModeChange={(mode) => {
-            setViewMode(mode);
-            writeLibraryPreference("botseat.library.viewMode", mode);
+          query={searchInput}
+          facets={listing?.facets ?? []}
+          selectedTags={activeTags}
+          bots={botDirectory}
+          botId={activeBotId}
+          hiddenBotIds={mutedBotIds}
+          sort={sortOrder}
+          viewMode={layoutMode}
+          onQueryChange={setSearchInput}
+          onTagToggle={toggleTagSelection}
+          onClearFilters={() => setActiveTags([])}
+          onBotChange={setActiveBotId}
+          onToggleHiddenBot={toggleBotHiddenState}
+          onShowAllBots={unhideAllBots}
+          onSortChange={setSortOrder}
+          onViewModeChange={(nextMode) => {
+            setLayoutMode(nextMode);
+            writeLibraryPreference("botseat.library.viewMode", nextMode);
           }}
         />
 
@@ -607,22 +643,22 @@ export function LibraryWorkspace({
             </div>
           )}
 
-          {loading && !page && (
+          {busyLoading && !listing && (
             <p className="library-state" role="status">
               {t("libraryLoadingMaterials")}
             </p>
           )}
 
-          {failedLoad && (
+          {failedMode && (
             <div className="library-state" role="alert">
               <p>{t("libraryLoadFailed")}</p>
-              <button type="button" onClick={() => void load(failedLoad)}>
+              <button type="button" onClick={() => void fetchEntries(failedMode)}>
                 {t("retry")}
               </button>
             </div>
           )}
 
-          {!loading && !failedLoad && page?.items.length === 0 && (
+          {!busyLoading && !failedMode && listing?.items.length === 0 && (
             <div className="library-state">
               <p>
                 {hasFilters
@@ -634,38 +670,28 @@ export function LibraryWorkspace({
                       : t("libraryNoMaterialsYet")}
               </p>
               {hasFilters && (
-                <button type="button" onClick={clearFilters}>
+                <button type="button" onClick={resetAllFilters}>
                   {t("libraryClearFilters")}
                 </button>
               )}
             </div>
           )}
 
-          {page && page.items.length > 0 && (
-            <EntryView
-              api={api}
-              t={t}
-              locale={locale}
-              entries={page.items}
-              bots={bots}
-              account={account}
-              disabled={enterprisePaused}
-              canForward={canForward}
-              onOpen={openEntry}
-              onOpenOutcome={onOpenOutcome}
-              onOpenEntry={openEntry}
-              onAction={(entry, action) => void handleAction(entry, action)}
-            />
-          )}
+          {listing && listing.items.length > 0 &&
+            (layoutMode === "list" ? (
+              <LibraryListView {...entryViewProps} />
+            ) : (
+              <LibraryGridView {...entryViewProps} />
+            ))}
 
-          {page?.nextCursor && (
+          {listing?.nextCursor && (
             <button
               type="button"
               className="library-load-more"
-              disabled={loading}
-              onClick={() => void load("more")}
+              disabled={busyLoading}
+              onClick={() => void fetchEntries("more")}
             >
-              {loading ? t("libraryLoadingMore") : t("libraryLoadMore")}
+              {busyLoading ? t("libraryLoadingMore") : t("libraryLoadMore")}
             </button>
           )}
         </div>
@@ -673,31 +699,31 @@ export function LibraryWorkspace({
 
       <LibraryTagDialog
         t={t}
-        entry={tagEntry && !tagEntry.trashedAt ? tagEntry : null}
-        onClose={() => setTagEntry(null)}
+        entry={tagModalEntry && !tagModalEntry.trashedAt ? tagModalEntry : null}
+        onClose={() => setTagModalEntry(null)}
         onSave={async (tags) => {
-          if (!api?.updateLibraryEntryTags || !tagEntry) return;
+          if (!api?.updateLibraryEntryTags || !tagModalEntry) return;
           await api.updateLibraryEntryTags(
-            tagEntry.id,
+            tagModalEntry.id,
             tags,
-            tagEntry.outcomeRevision ?? undefined,
+            tagModalEntry.outcomeRevision ?? undefined,
           );
-          setTagEntry(null);
-          void load();
+          setTagModalEntry(null);
+          void fetchEntries();
         }}
       />
 
       <LibraryLinkDialog
         api={api}
         t={t}
-        entry={linkEntry}
-        open={linkEntry !== null}
-        onOpenChange={(open) => {
-          if (!open) setLinkEntry(null);
+        entry={linkModalEntry}
+        open={linkModalEntry !== null}
+        onOpenChange={(isOpen) => {
+          if (!isOpen) setLinkModalEntry(null);
         }}
         onChanged={(updated) => {
-          setLinkEntry(updated);
-          void load();
+          setLinkModalEntry(updated);
+          void fetchEntries();
         }}
       />
 
@@ -708,28 +734,27 @@ export function LibraryWorkspace({
         onCreate={async (title, content) => {
           if (!api?.createLibraryNote) return;
           await api.createLibraryNote(title, content);
-          refresh.current();
+          reloadAllRef.current();
         }}
       />
 
-      {/* Download-only fallback modal for oversized unmaterialized output files */}
       <Modal
-        open={downloadOnly !== null}
-        onOpenChange={(open) => {
-          if (!open) setDownloadOnly(null);
+        open={downloadFallbackEntry !== null}
+        onOpenChange={(isOpen) => {
+          if (!isOpen) setDownloadFallbackEntry(null);
         }}
         size="sm"
-        title={downloadOnly?.title ?? ""}
+        title={downloadFallbackEntry?.title ?? ""}
         description={t("libraryDownloadOnlyDesc")}
         closeLabel={t("close")}
         footer={
-          downloadOnly && (
+          downloadFallbackEntry && (
             <Button
               variant="primary"
               size="sm"
               onClick={() => {
-                const target = downloadOnly;
-                setDownloadOnly(null);
+                const target = downloadFallbackEntry;
+                setDownloadFallbackEntry(null);
                 void handleAction(target, "download");
               }}
             >
@@ -738,18 +763,22 @@ export function LibraryWorkspace({
           )
         }
       >
-        {downloadOnly?.file && (
+        {downloadFallbackEntry?.file && (
           <p className="text-caption text-[var(--text-secondary)]">
-            {formatAttachmentSize(downloadOnly.file.byteSize)} · {downloadOnly.file.mimeType}
+            {[
+              formatAttachmentSize(downloadFallbackEntry.file.byteSize),
+              downloadFallbackEntry.file.mimeType,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
           </p>
         )}
       </Modal>
 
-      {/* Permanent deletion confirmation dialog */}
       <Modal
-        open={deleting !== null}
-        onOpenChange={(open) => {
-          if (!open) setDeleting(null);
+        open={pendingDeleteEntry !== null}
+        onOpenChange={(isOpen) => {
+          if (!isOpen) setPendingDeleteEntry(null);
         }}
         size="sm"
         title={t("libraryDeletePermanently")}
@@ -757,22 +786,22 @@ export function LibraryWorkspace({
         closeLabel={t("close")}
         footer={
           <>
-            <Button variant="ghost" size="sm" onClick={() => setDeleting(null)}>
+            <Button variant="ghost" size="sm" onClick={() => setPendingDeleteEntry(null)}>
               {t("cancel")}
             </Button>
             <Button
               variant="danger"
               size="sm"
               onClick={() => {
-                if (!deleting || !api?.deleteLibraryEntryPermanently) return;
+                if (!pendingDeleteEntry || !api?.deleteLibraryEntryPermanently) return;
                 void api
-                  .deleteLibraryEntryPermanently(deleting.id)
+                  .deleteLibraryEntryPermanently(pendingDeleteEntry.id)
                   .then(() => {
-                    setDeleting(null);
-                    refresh.current();
+                    setPendingDeleteEntry(null);
+                    reloadAllRef.current();
                   })
                   .catch(() => {
-                    setDeleting(null);
+                    setPendingDeleteEntry(null);
                     setActionError(t("libraryUpdateFailed"));
                   });
               }}
@@ -782,18 +811,17 @@ export function LibraryWorkspace({
           </>
         }
       >
-        {deleting && (
-          <p className="text-body-sm font-medium text-[var(--text-primary)] truncate">
-            {deleting.title}
+        {pendingDeleteEntry && (
+          <p className="truncate text-body-sm font-medium text-[var(--text-primary)]">
+            {pendingDeleteEntry.title}
           </p>
         )}
       </Modal>
 
-      {/* Forward File to Another Bot Modal */}
       <Modal
         open={Boolean(forwardTarget)}
-        onOpenChange={(open) => {
-          if (!open && !forwarding) {
+        onOpenChange={(isOpen) => {
+          if (!isOpen && !forwarding) {
             setForwardTarget(null);
             setForwardError(null);
           }
@@ -829,7 +857,7 @@ export function LibraryWorkspace({
       >
         <div className="space-y-3">
           {forwardTarget && (
-            <div className="text-caption font-medium text-[var(--text-primary)] truncate">
+            <div className="truncate text-caption font-medium text-[var(--text-primary)]">
               {forwardTarget.title}
             </div>
           )}
@@ -856,7 +884,7 @@ export function LibraryWorkspace({
           <Input
             label={t("libraryForwardNoteLabel")}
             value={forwardNote}
-            onChange={(e) => setForwardNote(e.target.value)}
+            onChange={(ev) => setForwardNote(ev.target.value)}
             placeholder={t("libraryForwardNotePlaceholder")}
           />
 

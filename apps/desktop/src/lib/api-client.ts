@@ -1222,6 +1222,20 @@ export interface WorkspaceApi {
   listRoutineExecutions?(routineId: string): Promise<RoutineExecutionView[]>;
 }
 
+function resolveFetchImpl(custom?: typeof fetch): typeof fetch {
+  return custom ?? ((input, init) => globalThis.fetch(input, init));
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const UUID_V4_LOOSE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuidLike(candidate: string | null | undefined): candidate is string {
+  return typeof candidate === "string" && UUID_V4_LOOSE_RE.test(candidate);
+}
+
 export class HttpWorkspaceApi implements WorkspaceApi {
   private readonly baseUrl: string;
   private readonly getToken: () => string | null;
@@ -1232,7 +1246,20 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.getToken = options.getToken;
     this.onUnauthorized = options.onUnauthorized;
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.fetchImpl = resolveFetchImpl(options.fetchImpl);
+  }
+
+  private channelMessageEndpoint(messageId: string, action: string): string {
+    return `/api/v0/channel-messages/${encodeURIComponent(messageId)}/${action}`;
+  }
+
+  private pluginConnEndpoint(connectionId: string, suffix: string): string {
+    return `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/${suffix}`;
+  }
+
+  private inferenceProviderEndpoint(providerId: string, suffix?: string): string {
+    const base = `/api/v0/inference-providers/${encodeURIComponent(providerId)}`;
+    return suffix ? `${base}/${suffix}` : base;
   }
 
   getBaseUrl(): string {
@@ -1389,9 +1416,13 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     throughSequence: string,
     throughNotificationSequence: string,
   ): Promise<void> {
+    const receipt = {
+      throughSequence,
+      throughNotificationSequence,
+    };
     await this.request(`/api/v0/channels/${encodeURIComponent(channelId)}/read`, {
       method: "POST",
-      body: JSON.stringify({ throughSequence, throughNotificationSequence }),
+      body: JSON.stringify(receipt),
     });
   }
 
@@ -1464,8 +1495,8 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       { method: "GET" },
     );
     const list = Array.isArray(raw.results) ? raw.results : Array.isArray(raw.hits) ? raw.hits : [];
-    const hits: SearchHit[] = list.map((entry, idx) => {
-      const rec = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+    const hits: SearchHit[] = list.map((item, idx) => {
+      const rec = asRecord(item);
       return {
         id: String(rec.id ?? idx),
         kind: String(rec.kind ?? rec.type ?? "message"),
@@ -1938,18 +1969,17 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     messageId: string,
     value: string | string[],
   ): Promise<ChannelDetailSnapshot> {
-    await this.request<unknown>(
-      `/api/v0/channel-messages/${encodeURIComponent(messageId)}/widget-response`,
-      { method: "POST", body: JSON.stringify({ value }) },
-    );
+    await this.request<unknown>(this.channelMessageEndpoint(messageId, "widget-response"), {
+      method: "POST",
+      body: JSON.stringify({ value }),
+    });
     return this.getChannelDetail(channelId);
   }
 
   async dismissQuestion(channelId: string, messageId: string): Promise<ChannelDetailSnapshot> {
-    await this.request<unknown>(
-      `/api/v0/channel-messages/${encodeURIComponent(messageId)}/widget-dismiss`,
-      { method: "POST" },
-    );
+    await this.request<unknown>(this.channelMessageEndpoint(messageId, "widget-dismiss"), {
+      method: "POST",
+    });
     return this.getChannelDetail(channelId);
   }
 
@@ -2178,7 +2208,6 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       kind?: "auto" | "standard" | "todo";
     },
   ): Promise<OutcomeRecord> {
-    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const clientRequestId =
       options?.clientRequestId ?? `intake-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const kind = options?.kind ?? "auto";
@@ -2190,13 +2219,14 @@ export class HttpWorkspaceApi implements WorkspaceApi {
             title: Array.from(intent.split("\n")[0]).slice(0, 200).join(""),
             description: intent,
           };
+    const resolvedBotId = isUuidLike(options?.botId) ? options.botId : undefined;
     const created = await this.request<OutcomeWire>(
       kind === "auto" ? "/api/v0/outcomes/intake" : "/api/v0/outcomes",
       {
         method: "POST",
         body: JSON.stringify({
           ...input,
-          botId: options?.botId && uuidPattern.test(options.botId) ? options.botId : undefined,
+          botId: resolvedBotId,
           clientRequestId,
           attachments: attachments?.length ? attachments : undefined,
         }),
@@ -3240,7 +3270,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async disconnectPluginConnection(connectionId: string): Promise<PluginConnection> {
     const raw = await this.request<{ connection?: unknown }>(
-      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/disconnect`,
+      this.pluginConnEndpoint(connectionId, "disconnect"),
       { method: "POST" },
     );
     return normalizePluginConnection(raw?.connection ?? raw, connectionId);
@@ -3369,7 +3399,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     req: StartPluginOAuthRequest,
   ): Promise<StartPluginOAuthResult> {
     const raw = await this.request<Record<string, unknown>>(
-      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/authenticate`,
+      this.pluginConnEndpoint(connectionId, "authenticate"),
       {
         method: "POST",
         body: JSON.stringify(req),
@@ -3397,13 +3427,10 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       error?: unknown;
       errorDescription?: unknown;
       connection?: unknown;
-    }>(
-      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/authenticate/callback`,
-      {
-        method: "POST",
-        body: JSON.stringify(req),
-      },
-    );
+    }>(this.pluginConnEndpoint(connectionId, "authenticate/callback"), {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
     return {
       authenticated: raw?.authenticated === true,
       cancelled: typeof raw?.cancelled === "boolean" ? raw.cancelled : undefined,
@@ -3421,7 +3448,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     req: ManualPluginAuthRequest,
   ): Promise<PluginOAuthExchangeResult> {
     const raw = await this.request<{ authenticated?: unknown; connection?: unknown }>(
-      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/authenticate/manual`,
+      this.pluginConnEndpoint(connectionId, "authenticate/manual"),
       {
         method: "POST",
         body: JSON.stringify(req),
@@ -3440,7 +3467,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     req?: { state?: string; redirectUri?: string },
   ): Promise<void> {
     await this.request<unknown>(
-      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/authenticate/cancel`,
+      this.pluginConnEndpoint(connectionId, "authenticate/cancel"),
       req && (req.state || req.redirectUri)
         ? { method: "POST", body: JSON.stringify(req) }
         : { method: "POST" },
@@ -3451,7 +3478,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     connectionId: string,
   ): Promise<PluginNotificationSubscription> {
     const raw = await this.request<{ subscription?: unknown }>(
-      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/notifications`,
+      this.pluginConnEndpoint(connectionId, "notifications"),
       { method: "GET" },
     );
     return normalizePluginNotificationSubscription(raw?.subscription ?? raw);
@@ -3462,7 +3489,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     subscription: PluginNotificationSubscription,
   ): Promise<PluginNotificationSubscription> {
     const raw = await this.request<{ subscription?: unknown }>(
-      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/notifications`,
+      this.pluginConnEndpoint(connectionId, "notifications"),
       {
         method: "PUT",
         body: JSON.stringify(subscription),
@@ -3473,7 +3500,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async testPluginNotification(connectionId: string): Promise<PluginNotificationTestOutcome> {
     const raw = await this.request<{ outcome?: Record<string, unknown> }>(
-      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/notifications/test`,
+      this.pluginConnEndpoint(connectionId, "notifications/test"),
       { method: "POST" },
     );
     const o = (raw?.outcome ?? raw ?? {}) as Record<string, unknown>;
@@ -3664,7 +3691,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async startProviderAuth(providerId: string, method: ProviderAuthSession["method"]) {
     return this.request<ProviderAuthSession>(
-      `/api/v0/inference-providers/${encodeURIComponent(providerId)}/auth-sessions`,
+      this.inferenceProviderEndpoint(providerId, "auth-sessions"),
       { method: "POST", body: JSON.stringify({ method }) },
     );
   }
@@ -3802,17 +3829,15 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
   }
 
-  async disconnectInferenceProvider(providerId: string): Promise<void> {
-    await this.request<unknown>(`/api/v0/inference-providers/${encodeURIComponent(providerId)}`, {
+  async disconnectInferenceProvider(id: string): Promise<void> {
+    await this.request<unknown>(this.inferenceProviderEndpoint(id), {
       method: "DELETE",
     });
   }
 
-  async removeCustomInferenceProvider(providerId: string): Promise<void> {
-    await this.request<unknown>(
-      `/api/v0/inference-custom-providers/${encodeURIComponent(providerId)}`,
-      { method: "DELETE" },
-    );
+  async removeCustomInferenceProvider(id: string): Promise<void> {
+    const endpoint = `/api/v0/inference-custom-providers/${encodeURIComponent(id)}`;
+    await this.request<unknown>(endpoint, { method: "DELETE" });
   }
 
   async getImageGenerationSettings(): Promise<ImageGenerationSettingsView> {
@@ -5741,8 +5766,8 @@ function normalizeManifestSummary(raw: unknown, fallbackKey = ""): PluginManifes
 }
 
 export function normalizePluginDeviceLink(raw: unknown): PluginDeviceLinkState | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const r = raw as Record<string, unknown>;
+  if (!isPlainRecord(raw)) return null;
+  const r = raw;
   const sessionId =
     typeof r.sessionId === "string"
       ? r.sessionId

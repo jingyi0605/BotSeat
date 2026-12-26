@@ -176,11 +176,11 @@ pub struct SandboxShellCompletion {
     pub elapsed_ms: u64,
 }
 
-/// Instruction appended to routine-origin quiet revivals (matching `OutcomeGo/packages/messaging/src/quiet-revival.ts`).
-pub const QUIET_REVIVAL_INSTRUCTION: &str = "Pick the work back up. Everything above came out of your own quiet routine(s). The user did not ask to hear about it, so the saved instruction's delivery rule governs. If the outcome is a genuine change, a new actionable result, or a real blocker the user must know about, tell them once with a single useful SendToUser. If it amounts to no change, nothing new, or still waiting, end the turn with no SendToUser at all and no \"still waiting\" or progress notes; if the routine says to keep watching, just keep the watch going quietly. Never message the user just to say that nothing has changed.";
+/// Revival prompt appended when background work initiated by a quiet routine finishes.
+pub const QUIET_REVIVAL_INSTRUCTION: &str = "Resume handling this routine-triggered output. Because these results come from a background routine you scheduled rather than a live user request, follow the delivery policy saved in that routine. Call SendToUser once—and only once—when there is a concrete update, an actionable finding, or an issue requiring the user's attention. Otherwise, if nothing changed, nothing new appeared, or the task remains pending, finish silently with zero SendToUser calls (do not send status pings or \"still waiting\" notices) and let any configured monitoring continue quietly.";
 
-/// Instruction appended to foreground background-shell revivals (matching `OutcomeGo` revival semantics).
-pub const BACKGROUND_SHELL_REVIVAL_INSTRUCTION: &str = "Pick the work back up. Review the finished background command result above, decide what it means for the user's request, and reply concisely with the outcome (or continue with any remaining steps). Do not mention internal Shell IDs to the user.";
+/// Revival prompt appended when a foreground background-shell command completes.
+pub const BACKGROUND_SHELL_REVIVAL_INSTRUCTION: &str = "Resume with the completed background command output above: interpret what it means for the user's task, take any remaining steps, and report the outcome concisely without exposing internal Shell IDs.";
 
 /// Render a deterministic summary block for a finished background shell.
 pub fn render_shell_completion_block(

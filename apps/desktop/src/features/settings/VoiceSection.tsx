@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -17,12 +17,12 @@ import { tVoice, tVoiceVars, type VoiceMessageKey } from "../../i18n/voice";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { assessMicrophoneCapability } from "../../lib/live-voice-audio";
 import {
-  readVoiceInputModePreference,
-  subscribeVoiceInputModePreference,
   VOICE_DEFAULT_END_SILENCE_MS,
   VOICE_END_SILENCE_PRESETS,
   VOICE_MAX_END_SILENCE_MS,
   VOICE_MIN_END_SILENCE_MS,
+  readVoiceInputModePreference,
+  subscribeVoiceInputModePreference,
   writeVoiceInputModePreference,
 } from "../../lib/live-voice-transport";
 import type { Locale } from "../../lib/theme";
@@ -34,8 +34,8 @@ import type {
   VoiceDataLocation,
   VoiceInputMode,
   VoiceLocalModelAction,
-  VoiceLocalModelsView,
   VoiceLocalModelView,
+  VoiceLocalModelsView,
   VoiceModelRetention,
   VoiceProviderId,
   VoiceRealtimeMode,
@@ -45,40 +45,42 @@ import type {
 } from "../../lib/types";
 import {
   DEEPGRAM_VOICES,
-  GEMINI_VOICE_DEFAULTS,
   GEMINI_VOICES,
+  GEMINI_VOICE_DEFAULTS,
   MANAGED_KOKORO_VOICES,
   VALID_MANAGED_VOICE_IDS,
 } from "../../lib/voice-catalog";
-import {
-  ProviderVoiceSelect,
-  VolcengineVoiceSelect,
-  VoiceKeyLink,
-} from "../voice/VoicePickers";
+import { ProviderVoiceSelect, VolcengineVoiceSelect, VoiceKeyLink } from "../voice/VoicePickers";
 import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow } from "./SettingsUi";
 
-const DEFAULT_VOLCENGINE_BASE_URL = "https://openspeech.bytedance.com";
-const DEFAULT_DEEPGRAM_BASE_URL = "https://api.deepgram.com";
-const DEFAULT_MANAGED_STT_MODEL = "sensevoice-small-int8";
-const DEFAULT_MANAGED_TTS_MODEL = "kokoro-multi-lang-v1_1";
-const DEFAULT_MANAGED_TTS_VOICE = "zf_001";
+const VOLCENGINE_ORIGIN = "https://openspeech.bytedance.com";
+const DEEPGRAM_ORIGIN = "https://api.deepgram.com";
+const MANAGED_DEFAULT_STT = "sensevoice-small-int8";
+const MANAGED_DEFAULT_TTS = "kokoro-multi-lang-v1_1";
+const MANAGED_DEFAULT_VOICE = "zf_001";
 
-const MANAGED_STT_MODEL_OPTIONS = [
-  { id: "sensevoice-small-int8", label: "SenseVoice Small (INT8)" },
-  { id: "whisper-large-v3-turbo-int8", label: "Whisper Large v3 Turbo (INT8)" },
-] as const;
+const LOCAL_STT_CATALOG = (
+  [
+    ["sensevoice-small-int8", "SenseVoice Small (INT8)"],
+    ["whisper-large-v3-turbo-int8", "Whisper Large v3 Turbo (INT8)"],
+  ] as const
+).map(([id, label]) => ({ id, label }));
 
-const MANAGED_TTS_MODEL_OPTIONS = [
+const LOCAL_TTS_CATALOG = [
   { id: "kokoro-multi-lang-v1_1", label: "Kokoro Multi-Lang v1.1" },
 ] as const;
 
-type OnlineVoiceProvider = VoiceProviderId | "gemini";
-type VoiceProviderChoice = OnlineVoiceProvider | "managed" | "custom";
+type CloudSpeechProvider = VoiceProviderId | "gemini";
+type ProviderSelection = CloudSpeechProvider | "managed" | "custom";
 
-const SPEECH_DEFAULTS: Record<
-  OnlineVoiceProvider,
-  { sttModel: string; ttsModel: string; voice: string; language: string }
-> = {
+interface CloudSpeechPreset {
+  sttModel: string;
+  ttsModel: string;
+  voice: string;
+  language: string;
+}
+
+const CLOUD_PROVIDER_PRESETS: Record<CloudSpeechProvider, CloudSpeechPreset> = {
   volcengine: {
     sttModel: "bigmodel",
     ttsModel: "",
@@ -141,91 +143,190 @@ export interface VoiceKeyRemovalFlags {
   removeTtsCompatibleKey: boolean;
 }
 
-function isProviderConfigured(view: VoiceSettingsFullView, provider: OnlineVoiceProvider): boolean {
-  const block = view.providers?.[provider];
-  return Boolean(block?.configured ?? block?.hasApiKey);
+const EMPTY_REMOVALS: VoiceKeyRemovalFlags = {
+  removeVolcengineKey: false,
+  removeGeminiKey: false,
+  removeDeepgramKey: false,
+  removeSttCompatibleKey: false,
+  removeTtsCompatibleKey: false,
+};
+
+function hasSavedProviderKey(view: VoiceSettingsFullView, provider: CloudSpeechProvider): boolean {
+  const entry = view.providers?.[provider];
+  return Boolean(entry?.configured ?? entry?.hasApiKey);
 }
 
-export function voiceProviderChoice(draft: VoiceSettingsDraft): VoiceProviderChoice {
-  return draft.sttKind === draft.ttsKind && draft.sttKind !== "compatible"
-    ? draft.sttKind
-    : "custom";
+export function voiceProviderChoice(draft: VoiceSettingsDraft): ProviderSelection {
+  if (draft.sttKind === draft.ttsKind && draft.sttKind !== "compatible") {
+    return draft.sttKind;
+  }
+  return "custom";
 }
+
+type RouteStageTarget = "stt" | "tts" | "both";
 
 export function selectVoiceProvider(
   draft: VoiceSettingsDraft,
   kind: VoiceRouteKind,
-  stage: "stt" | "tts" | "both" = "both",
+  stage: RouteStageTarget = "both",
 ): VoiceSettingsDraft {
   if (draft.localOnly) return draft;
-  const next = { ...draft };
-  const defaults = kind === "compatible" || kind === "managed" ? undefined : SPEECH_DEFAULTS[kind];
-  if (stage !== "tts" && kind !== draft.sttKind) {
-    next.sttKind = kind;
-    next.sttStageModel = kind === "managed" ? DEFAULT_MANAGED_STT_MODEL : (defaults?.sttModel ?? "");
-    next.sttStageLanguage = kind === "managed" ? "zh" : (defaults?.language ?? "");
-    next.sttCompatibleApiKey = "";
+  const updated: VoiceSettingsDraft = { ...draft };
+  const preset =
+    kind === "volcengine" || kind === "deepgram" || kind === "gemini"
+      ? CLOUD_PROVIDER_PRESETS[kind]
+      : null;
+
+  const applyStt = stage === "stt" || stage === "both";
+  if (applyStt && updated.sttKind !== kind) {
+    updated.sttKind = kind;
+    updated.sttStageModel = kind === "managed" ? MANAGED_DEFAULT_STT : (preset?.sttModel ?? "");
+    updated.sttStageLanguage = kind === "managed" ? "zh" : (preset?.language ?? "");
+    updated.sttCompatibleApiKey = "";
   }
-  if (stage !== "stt" && kind !== draft.ttsKind) {
-    next.ttsKind = kind;
-    next.ttsStageModel = kind === "managed" ? DEFAULT_MANAGED_TTS_MODEL : (defaults?.ttsModel ?? "");
-    next.ttsStageVoice = kind === "managed" ? DEFAULT_MANAGED_TTS_VOICE : (defaults?.voice ?? "");
-    next.ttsStageLanguage = kind === "managed" ? "zh-CN" : (defaults?.language ?? "");
-    next.ttsCompatibleApiKey = "";
+
+  const applyTts = stage === "tts" || stage === "both";
+  if (applyTts && updated.ttsKind !== kind) {
+    updated.ttsKind = kind;
+    updated.ttsStageModel = kind === "managed" ? MANAGED_DEFAULT_TTS : (preset?.ttsModel ?? "");
+    updated.ttsStageVoice = kind === "managed" ? MANAGED_DEFAULT_VOICE : (preset?.voice ?? "");
+    updated.ttsStageLanguage = kind === "managed" ? "zh-CN" : (preset?.language ?? "");
+    updated.ttsCompatibleApiKey = "";
   }
-  return next;
+
+  return updated;
 }
 
 export function draftFromVoiceSettingsView(view: VoiceSettingsFullView): VoiceSettingsDraft {
-  const routing = view.routing;
-  const interaction = view.interaction ?? {
+  const route = view.routing;
+  const turn = view.interaction ?? {
     endSilenceMs: VOICE_DEFAULT_END_SILENCE_MS,
     vad: "energy" as const,
     allowInterrupt: true,
     recoverNoise: true,
   };
-  const fallbackKind: VoiceProviderId =
+  const baseProvider: VoiceProviderId =
     view.defaultProvider === "deepgram" ? "deepgram" : "volcengine";
+  const volc = view.providers?.volcengine;
+  const dg = view.providers?.deepgram;
 
   return {
     enabled: view.enabled,
     realtimeMode: view.realtimeMode ?? "auto",
-    defaultProvider: fallbackKind,
+    defaultProvider: baseProvider,
     volcengineApiKey: "",
-    volcengineBaseUrl: view.providers?.volcengine?.baseUrl || DEFAULT_VOLCENGINE_BASE_URL,
-    volcengineSttUrl: view.providers?.volcengine?.sttUrl ?? "",
-    volcengineTtsUrl: view.providers?.volcengine?.ttsUrl ?? "",
-    volcengineSttResourceId:
-      view.providers?.volcengine?.sttResourceId ?? view.providers?.volcengine?.resourceId ?? "",
-    volcengineTtsResourceId: view.providers?.volcengine?.ttsResourceId ?? "",
+    volcengineBaseUrl: volc?.baseUrl || VOLCENGINE_ORIGIN,
+    volcengineSttUrl: volc?.sttUrl ?? "",
+    volcengineTtsUrl: volc?.ttsUrl ?? "",
+    volcengineSttResourceId: volc?.sttResourceId ?? volc?.resourceId ?? "",
+    volcengineTtsResourceId: volc?.ttsResourceId ?? "",
     geminiApiKey: "",
     deepgramApiKey: "",
-    deepgramBaseUrl: view.providers?.deepgram?.baseUrl || DEFAULT_DEEPGRAM_BASE_URL,
+    deepgramBaseUrl: dg?.baseUrl || DEEPGRAM_ORIGIN,
     sttModel: view.sttModel ?? "",
     ttsModel: view.ttsModel ?? "",
     voice: view.voice ?? "",
     language: view.language ?? "",
     narrationModel: view.narrationModel ?? "",
-    transcribeNotes: routing?.transcribeNotes ?? false,
-    localOnly: routing?.localOnly ?? false,
-    retention: routing?.retention ?? "balanced",
-    sttKind: routing?.stt.kind ?? fallbackKind,
-    sttBaseUrl: routing?.stt.baseUrl ?? "",
-    sttStageModel: routing?.stt.model ?? view.sttModel ?? "",
-    sttStageLanguage: routing?.stt.language ?? view.language ?? "",
+    transcribeNotes: route?.transcribeNotes ?? false,
+    localOnly: route?.localOnly ?? false,
+    retention: route?.retention ?? "balanced",
+    sttKind: route?.stt.kind ?? baseProvider,
+    sttBaseUrl: route?.stt.baseUrl ?? "",
+    sttStageModel: route?.stt.model ?? view.sttModel ?? "",
+    sttStageLanguage: route?.stt.language ?? view.language ?? "",
     sttCompatibleApiKey: "",
-    ttsKind: routing?.tts.kind ?? fallbackKind,
-    ttsBaseUrl: routing?.tts.baseUrl ?? "",
-    ttsStageModel: routing?.tts.model ?? view.ttsModel ?? "",
-    ttsStageVoice: routing?.tts.voice ?? view.voice ?? "",
-    ttsStageLanguage: routing?.tts.language ?? view.language ?? "",
-    ttsStageFormat: routing?.tts.format ?? "pcm",
+    ttsKind: route?.tts.kind ?? baseProvider,
+    ttsBaseUrl: route?.tts.baseUrl ?? "",
+    ttsStageModel: route?.tts.model ?? view.ttsModel ?? "",
+    ttsStageVoice: route?.tts.voice ?? view.voice ?? "",
+    ttsStageLanguage: route?.tts.language ?? view.language ?? "",
+    ttsStageFormat: route?.tts.format ?? "pcm",
     ttsCompatibleApiKey: "",
-    endSilenceMs: String(interaction.endSilenceMs),
-    vad: interaction.vad,
-    allowInterrupt: interaction.allowInterrupt,
-    recoverNoise: interaction.recoverNoise,
+    endSilenceMs: String(turn.endSilenceMs),
+    vad: turn.vad,
+    allowInterrupt: turn.allowInterrupt,
+    recoverNoise: turn.recoverNoise,
   };
+}
+
+function keyPatch(
+  fieldName: string,
+  rawSecret: string,
+  shouldClear: boolean,
+): Record<string, string | null> {
+  if (shouldClear) return { [fieldName]: null };
+  const cleaned = rawSecret.trim();
+  return cleaned ? { [fieldName]: cleaned } : {};
+}
+
+function serializeSttStage(
+  kind: VoiceRouteKind,
+  draft: VoiceSettingsDraft,
+  clearCompatKey: boolean,
+): Record<string, unknown> {
+  if (kind === "compatible") {
+    return {
+      kind: "compatible",
+      baseUrl: draft.sttBaseUrl.trim(),
+      model: draft.sttStageModel.trim(),
+      language: draft.sttStageLanguage.trim(),
+      ...keyPatch("apiKey", draft.sttCompatibleApiKey, clearCompatKey),
+    };
+  }
+  if (kind === "managed") {
+    return {
+      kind: "managed",
+      model: draft.sttStageModel.trim() || MANAGED_DEFAULT_STT,
+      language: draft.sttStageLanguage.trim() || "zh",
+    };
+  }
+  return {
+    kind,
+    model: draft.sttStageModel.trim(),
+    language: draft.sttStageLanguage.trim(),
+  };
+}
+
+function serializeTtsStage(
+  kind: VoiceRouteKind,
+  draft: VoiceSettingsDraft,
+  clearCompatKey: boolean,
+): Record<string, unknown> {
+  if (kind === "compatible") {
+    return {
+      kind: "compatible",
+      baseUrl: draft.ttsBaseUrl.trim(),
+      model: draft.ttsStageModel.trim(),
+      voice: draft.ttsStageVoice.trim(),
+      language: draft.ttsStageLanguage.trim(),
+      format: draft.ttsStageFormat,
+      ...keyPatch("apiKey", draft.ttsCompatibleApiKey, clearCompatKey),
+    };
+  }
+  if (kind === "managed") {
+    return {
+      kind: "managed",
+      model: draft.ttsStageModel.trim() || MANAGED_DEFAULT_TTS,
+      voice: draft.ttsStageVoice.trim() || MANAGED_DEFAULT_VOICE,
+      language: draft.ttsStageLanguage.trim() || "zh-CN",
+    };
+  }
+  return {
+    kind,
+    model: draft.ttsStageModel.trim(),
+    voice: draft.ttsStageVoice.trim(),
+    language: draft.ttsStageLanguage.trim(),
+  };
+}
+
+function resolveDefaultCloudProvider(
+  saved: VoiceSettingsFullView,
+  draft: VoiceSettingsDraft,
+): VoiceProviderId {
+  if (draft.sttKind === "deepgram" || draft.ttsKind === "deepgram") return "deepgram";
+  if (draft.sttKind === "volcengine" || draft.ttsKind === "volcengine") return "volcengine";
+  return saved.defaultProvider === "deepgram" ? "deepgram" : "volcengine";
 }
 
 export function buildVoiceSettingsPayload(
@@ -233,134 +334,146 @@ export function buildVoiceSettingsPayload(
   draft: VoiceSettingsDraft,
   removals: VoiceKeyRemovalFlags,
 ): Record<string, unknown> {
-  const defaultProvider: VoiceProviderId =
-    draft.sttKind === "deepgram" || draft.ttsKind === "deepgram"
-      ? "deepgram"
-      : draft.sttKind === "volcengine" || draft.ttsKind === "volcengine"
-        ? "volcengine"
-        : saved.defaultProvider === "deepgram"
-          ? "deepgram"
-          : "volcengine";
-
-  const switchCloud =
+  const defaultProvider = resolveDefaultCloudProvider(saved, draft);
+  const switchedCloudPair =
     defaultProvider !== saved.defaultProvider &&
     draft.sttKind === defaultProvider &&
     draft.ttsKind === defaultProvider;
 
-  const parsedEndSilence = Number(draft.endSilenceMs.trim());
-  const sttKind: VoiceRouteKind = draft.localOnly ? "managed" : draft.sttKind;
-  const ttsKind: VoiceRouteKind = draft.localOnly ? "managed" : draft.ttsKind;
+  const effectiveSttKind: VoiceRouteKind = draft.localOnly ? "managed" : draft.sttKind;
+  const effectiveTtsKind: VoiceRouteKind = draft.localOnly ? "managed" : draft.ttsKind;
+  const parsedSilence = Number(draft.endSilenceMs.trim());
+  const silenceMs = Number.isFinite(parsedSilence)
+    ? Math.round(parsedSilence)
+    : VOICE_DEFAULT_END_SILENCE_MS;
 
-  const sttRoute: Record<string, unknown> =
-    sttKind === "compatible"
-      ? {
-          kind: "compatible",
-          baseUrl: draft.sttBaseUrl.trim(),
-          model: draft.sttStageModel.trim(),
-          language: draft.sttStageLanguage.trim(),
-          ...(removals.removeSttCompatibleKey
-            ? { apiKey: null }
-            : draft.sttCompatibleApiKey.trim()
-              ? { apiKey: draft.sttCompatibleApiKey.trim() }
-              : {}),
-        }
-      : sttKind === "managed"
-        ? {
-            kind: "managed",
-            model: draft.sttStageModel.trim() || DEFAULT_MANAGED_STT_MODEL,
-            language: draft.sttStageLanguage.trim() || "zh",
-          }
-        : {
-            kind: sttKind,
-            model: draft.sttStageModel.trim(),
-            language: draft.sttStageLanguage.trim(),
-          };
-
-  const ttsRoute: Record<string, unknown> =
-    ttsKind === "compatible"
-      ? {
-          kind: "compatible",
-          baseUrl: draft.ttsBaseUrl.trim(),
-          model: draft.ttsStageModel.trim(),
-          voice: draft.ttsStageVoice.trim(),
-          language: draft.ttsStageLanguage.trim(),
-          format: draft.ttsStageFormat,
-          ...(removals.removeTtsCompatibleKey
-            ? { apiKey: null }
-            : draft.ttsCompatibleApiKey.trim()
-              ? { apiKey: draft.ttsCompatibleApiKey.trim() }
-              : {}),
-        }
-      : ttsKind === "managed"
-        ? {
-            kind: "managed",
-            model: draft.ttsStageModel.trim() || DEFAULT_MANAGED_TTS_MODEL,
-            voice: draft.ttsStageVoice.trim() || DEFAULT_MANAGED_TTS_VOICE,
-            language: draft.ttsStageLanguage.trim() || "zh-CN",
-          }
-        : {
-            kind: ttsKind,
-            model: draft.ttsStageModel.trim(),
-            voice: draft.ttsStageVoice.trim(),
-            language: draft.ttsStageLanguage.trim(),
-          };
-
-  const includeTranscribeNotes =
+  const sendTranscribeNotes =
     Boolean(saved.capabilities?.voiceTranscription) &&
     (draft.transcribeNotes || saved.routing?.transcribeNotes !== undefined);
 
+  const resolvedRealtimeMode: VoiceRealtimeMode =
+    draft.localOnly && draft.realtimeMode === "live" ? "auto" : draft.realtimeMode;
+
   return {
     enabled: draft.enabled,
-    realtimeMode: draft.localOnly && draft.realtimeMode === "live" ? "auto" : draft.realtimeMode,
+    realtimeMode: resolvedRealtimeMode,
     defaultProvider,
-    volcengineBaseUrl: draft.volcengineBaseUrl.trim() || DEFAULT_VOLCENGINE_BASE_URL,
+    volcengineBaseUrl: draft.volcengineBaseUrl.trim() || VOLCENGINE_ORIGIN,
     volcengineSttUrl: draft.volcengineSttUrl.trim(),
     volcengineTtsUrl: draft.volcengineTtsUrl.trim(),
     volcengineSttResourceId: draft.volcengineSttResourceId.trim(),
     volcengineTtsResourceId: draft.volcengineTtsResourceId.trim(),
-    deepgramBaseUrl: draft.deepgramBaseUrl.trim() || DEFAULT_DEEPGRAM_BASE_URL,
-    sttModel: switchCloud ? draft.sttStageModel.trim() : saved.sttModel,
-    ttsModel: switchCloud ? draft.ttsStageModel.trim() : saved.ttsModel,
-    voice: switchCloud ? draft.ttsStageVoice.trim() : saved.voice,
-    language: switchCloud ? draft.sttStageLanguage.trim() : saved.language,
+    deepgramBaseUrl: draft.deepgramBaseUrl.trim() || DEEPGRAM_ORIGIN,
+    sttModel: switchedCloudPair ? draft.sttStageModel.trim() : saved.sttModel,
+    ttsModel: switchedCloudPair ? draft.ttsStageModel.trim() : saved.ttsModel,
+    voice: switchedCloudPair ? draft.ttsStageVoice.trim() : saved.voice,
+    language: switchedCloudPair ? draft.sttStageLanguage.trim() : saved.language,
     narrationModel: draft.narrationModel.trim(),
-    ...(removals.removeVolcengineKey
-      ? { volcengineApiKey: null }
-      : draft.volcengineApiKey.trim()
-        ? { volcengineApiKey: draft.volcengineApiKey.trim() }
-        : {}),
-    ...(removals.removeGeminiKey
-      ? { geminiApiKey: null }
-      : draft.geminiApiKey.trim()
-        ? { geminiApiKey: draft.geminiApiKey.trim() }
-        : {}),
-    ...(removals.removeDeepgramKey
-      ? { deepgramApiKey: null }
-      : draft.deepgramApiKey.trim()
-        ? { deepgramApiKey: draft.deepgramApiKey.trim() }
-        : {}),
+    ...keyPatch("volcengineApiKey", draft.volcengineApiKey, removals.removeVolcengineKey),
+    ...keyPatch("geminiApiKey", draft.geminiApiKey, removals.removeGeminiKey),
+    ...keyPatch("deepgramApiKey", draft.deepgramApiKey, removals.removeDeepgramKey),
     interaction: {
-      endSilenceMs: Number.isFinite(parsedEndSilence)
-        ? Math.round(parsedEndSilence)
-        : VOICE_DEFAULT_END_SILENCE_MS,
+      endSilenceMs: silenceMs,
       vad: draft.vad,
       allowInterrupt: draft.allowInterrupt,
       recoverNoise: draft.recoverNoise,
     },
     routing: {
-      ...(includeTranscribeNotes ? { transcribeNotes: draft.transcribeNotes } : {}),
+      ...(sendTranscribeNotes ? { transcribeNotes: draft.transcribeNotes } : {}),
       localOnly: draft.localOnly,
       retention: draft.retention,
-      stt: sttRoute,
-      tts: ttsRoute,
+      stt: serializeSttStage(effectiveSttKind, draft, removals.removeSttCompatibleKey),
+      tts: serializeTtsStage(effectiveTtsKind, draft, removals.removeTtsCompatibleKey),
     },
   };
 }
 
-function formatBytes(bytes?: number): string {
+const COMPARED_DRAFT_KEYS: readonly (keyof VoiceSettingsDraft)[] = [
+  "enabled",
+  "realtimeMode",
+  "volcengineBaseUrl",
+  "volcengineSttUrl",
+  "volcengineTtsUrl",
+  "volcengineSttResourceId",
+  "volcengineTtsResourceId",
+  "deepgramBaseUrl",
+  "narrationModel",
+  "transcribeNotes",
+  "localOnly",
+  "retention",
+  "sttKind",
+  "sttBaseUrl",
+  "sttStageModel",
+  "sttStageLanguage",
+  "ttsKind",
+  "ttsBaseUrl",
+  "ttsStageModel",
+  "ttsStageVoice",
+  "ttsStageLanguage",
+  "ttsStageFormat",
+  "endSilenceMs",
+  "vad",
+  "allowInterrupt",
+  "recoverNoise",
+];
+
+function isDraftModified(
+  current: VoiceSettingsDraft,
+  baseline: VoiceSettingsDraft,
+  removals: VoiceKeyRemovalFlags,
+): boolean {
+  for (const prop of COMPARED_DRAFT_KEYS) {
+    if (current[prop] !== baseline[prop]) return true;
+  }
+  const hasNewSecret =
+    current.volcengineApiKey.trim().length > 0 ||
+    current.geminiApiKey.trim().length > 0 ||
+    current.deepgramApiKey.trim().length > 0 ||
+    current.sttCompatibleApiKey.trim().length > 0 ||
+    current.ttsCompatibleApiKey.trim().length > 0;
+  if (hasNewSecret) return true;
+  return Object.values(removals).some(Boolean);
+}
+
+function formatSizeLabel(bytes?: number): string {
   if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return "0 MB";
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  const gib = 1024 ** 3;
+  if (bytes >= gib) return `${(bytes / gib).toFixed(1)} GB`;
   return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MB`;
+}
+
+type MicPermissionLevel = "granted" | "denied" | "prompt" | "unknown";
+
+function useMicrophonePermissionStatus(enabled: boolean): MicPermissionLevel {
+  const [level, setLevel] = useState<MicPermissionLevel>("unknown");
+
+  useEffect(() => {
+    if (!enabled || typeof navigator === "undefined" || !navigator.permissions?.query) {
+      return undefined;
+    }
+    let mounted = true;
+    navigator.permissions
+      .query({ name: "microphone" as PermissionName })
+      .then((permStatus) => {
+        if (!mounted) return;
+        const applyState = () => {
+          if (!mounted) return;
+          const st = permStatus.state;
+          if (st === "granted" || st === "denied" || st === "prompt") {
+            setLevel(st);
+          }
+        };
+        applyState();
+        permStatus.onchange = applyState;
+      })
+      .catch(() => undefined);
+
+    return () => {
+      mounted = false;
+    };
+  }, [enabled]);
+
+  return level;
 }
 
 export interface VoiceSectionProps {
@@ -378,16 +491,12 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
 
   const [saved, setSaved] = useState<VoiceSettingsFullView | null>(null);
   const [draft, setDraft] = useState<VoiceSettingsDraft | null>(null);
-  const [editingCustom, setEditingCustom] = useState(false);
-  const [removeVolcengineKey, setRemoveVolcengineKey] = useState(false);
-  const [removeGeminiKey, setRemoveGeminiKey] = useState(false);
-  const [removeDeepgramKey, setRemoveDeepgramKey] = useState(false);
-  const [removeSttCompatibleKey, setRemoveSttCompatibleKey] = useState(false);
-  const [removeTtsCompatibleKey, setRemoveTtsCompatibleKey] = useState(false);
-  const [busy, setBusy] = useState<"load" | "save" | null>("load");
-  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [customSplitMode, setCustomSplitMode] = useState(false);
+  const [removals, setRemovals] = useState<VoiceKeyRemovalFlags>(EMPTY_REMOVALS);
+  const [ioBusy, setIoBusy] = useState<"load" | "save" | null>("load");
+  const [saveFeedback, setSaveFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
-  // Legacy independent transcription (only rendered when already enabled & not unified)
+  // Legacy independent transcription fallback card
   const [legacyTr, setLegacyTr] = useState<TranscriptionSettingsView | null>(null);
   const [legacyTrExpanded, setLegacyTrExpanded] = useState(false);
   const [legacyTrApiKey, setLegacyTrApiKey] = useState("");
@@ -395,172 +504,153 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
   const [legacyTrBusy, setLegacyTrBusy] = useState<"save" | "check" | null>(null);
   const [legacyTrMsg, setLegacyTrMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
-  // Stage connectivity checks & TTS preview audio
-  const [sttCheck, setSttCheck] = useState<VoiceCheckResultView | null>(null);
-  const [ttsCheck, setTtsCheck] = useState<VoiceCheckResultView | null>(null);
-  const [checkingStage, setCheckingStage] = useState<"stt" | "tts" | "both" | "preview" | null>(null);
-  const [previewPlaying, setPreviewPlaying] = useState(false);
-  const [previewError, setPreviewError] = useState("");
-  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
-  const previewUrlRef = useRef<string | null>(null);
+  // Connectivity checks and TTS audition playback
+  const [checks, setChecks] = useState<{
+    stt: VoiceCheckResultView | null;
+    tts: VoiceCheckResultView | null;
+  }>({ stt: null, tts: null });
+  const [activeCheck, setActiveCheck] = useState<"stt" | "tts" | "both" | "preview" | null>(null);
+  const [auditionPlaying, setAuditionPlaying] = useState(false);
+  const [auditionError, setAuditionError] = useState("");
+  const auditionElRef = useRef<HTMLAudioElement | null>(null);
+  const auditionBlobUrlRef = useRef<string | null>(null);
 
-  // Managed local models
-  const [modelsView, setModelsView] = useState<VoiceLocalModelsView | null>(null);
-  const [modelsLoading, setModelsLoading] = useState(false);
-  const [modelActionBusy, setModelActionBusy] = useState<string | null>(null);
-  const [modelActionError, setModelActionError] = useState("");
+  // Local managed speech runtimes
+  const [localCatalog, setLocalCatalog] = useState<VoiceLocalModelsView | null>(null);
+  const [catalogFetching, setCatalogFetching] = useState(false);
+  const [pendingModelOp, setPendingModelOp] = useState<string | null>(null);
+  const [modelOpError, setModelOpError] = useState("");
 
-  // Device-local input mode preference & microphone diagnostics
-  const [inputModePref, setInputModePref] = useState<VoiceInputMode>(() =>
+  // Client-local input mode and microphone checks
+  const [deviceInputMode, setDeviceInputMode] = useState<VoiceInputMode>(() =>
     readVoiceInputModePreference(),
   );
-  const [micPermission, setMicPermission] = useState<"granted" | "denied" | "prompt" | "unknown">(
-    "unknown",
+  const micAssessment = useMemo(() => assessMicrophoneCapability(), []);
+  const micPerm = useMicrophonePermissionStatus(micAssessment.canCapture);
+
+  const haltAudition = useCallback(() => {
+    const el = auditionElRef.current;
+    if (el) {
+      el.pause();
+      el.src = "";
+      auditionElRef.current = null;
+    }
+    const blobUrl = auditionBlobUrlRef.current;
+    if (blobUrl) {
+      URL.revokeObjectURL(blobUrl);
+      auditionBlobUrlRef.current = null;
+    }
+    setAuditionPlaying(false);
+  }, []);
+
+  useEffect(() => () => haltAudition(), [haltAudition]);
+
+  useEffect(
+    () =>
+      subscribeVoiceInputModePreference(() => {
+        setDeviceInputMode(readVoiceInputModePreference());
+      }),
+    [],
   );
-  const micCapability = useMemo(() => assessMicrophoneCapability(), []);
 
-  const stopPreview = useCallback(() => {
-    if (previewAudioRef.current) {
-      previewAudioRef.current.pause();
-      previewAudioRef.current.src = "";
-      previewAudioRef.current = null;
-    }
-    if (previewUrlRef.current) {
-      URL.revokeObjectURL(previewUrlRef.current);
-      previewUrlRef.current = null;
-    }
-    setPreviewPlaying(false);
-  }, []);
-
-  useEffect(() => () => stopPreview(), [stopPreview]);
-
-  useEffect(() => {
-    return subscribeVoiceInputModePreference(() => {
-      setInputModePref(readVoiceInputModePreference());
-    });
-  }, []);
-
-  useEffect(() => {
-    if (!micCapability.canCapture) return;
-    let active = true;
-    const permissions = typeof navigator !== "undefined" ? navigator.permissions : undefined;
-    if (!permissions?.query) return;
-    permissions
-      .query({ name: "microphone" as PermissionName })
-      .then((status) => {
-        if (!active) return;
-        const sync = () => {
-          if (!active) return;
-          if (status.state === "granted" || status.state === "denied" || status.state === "prompt") {
-            setMicPermission(status.state);
-          }
-        };
-        sync();
-        status.onchange = sync;
-      })
-      .catch(() => {
-        /* WebKit / some WebViews reject microphone permission queries. */
-      });
-    return () => {
-      active = false;
-    };
-  }, [micCapability.canCapture]);
-
-  const loadModels = useCallback(
-    async (silent = false) => {
+  const refreshLocalCatalog = useCallback(
+    async (quiet = false) => {
       if (!api?.listVoiceLocalModels) return;
-      if (!silent) setModelsLoading(true);
+      if (!quiet) setCatalogFetching(true);
       try {
-        const next = await api.listVoiceLocalModels();
-        setModelsView(next);
-        setModelActionError("");
+        const snapshot = await api.listVoiceLocalModels();
+        setLocalCatalog(snapshot);
+        setModelOpError("");
       } catch (err) {
-        if (!silent) {
-          setModelActionError(err instanceof Error ? err.message : tv("secLoadModelsFailed"));
+        if (!quiet) {
+          setModelOpError(err instanceof Error ? err.message : tv("secLoadModelsFailed"));
         }
       } finally {
-        if (!silent) setModelsLoading(false);
+        if (!quiet) setCatalogFetching(false);
       }
     },
     [api, tv],
   );
 
-  const load = useCallback(async () => {
+  const fetchSettings = useCallback(async () => {
     if (!api?.getVoiceSettings) {
-      setBusy(null);
+      setIoBusy(null);
       return;
     }
-    setBusy("load");
-    setFeedback(null);
+    setIoBusy("load");
+    setSaveFeedback(null);
     try {
-      const [voiceRes, trRes] = await Promise.all([
+      const [voiceView, trView] = await Promise.all([
         api.getVoiceSettings(),
         !isEnterprise
           ? (api.getTranscriptionSettings?.().catch(() => null) ?? Promise.resolve(null))
           : Promise.resolve(null),
       ]);
-      setEditingCustom(false);
-      setSaved(voiceRes);
-      setDraft(draftFromVoiceSettingsView(voiceRes));
-      setLegacyTr(trRes);
-      setSttCheck(null);
-      setTtsCheck(null);
-      setPreviewError("");
+      setCustomSplitMode(false);
+      setSaved(voiceView);
+      setDraft(draftFromVoiceSettingsView(voiceView));
+      setLegacyTr(trView);
+      setChecks({ stt: null, tts: null });
+      setAuditionError("");
     } catch (err) {
-      setFeedback({
+      setSaveFeedback({
         ok: false,
         text: err instanceof Error ? err.message : tv("secLoadFailed"),
       });
     } finally {
-      setBusy(null);
+      setIoBusy(null);
     }
   }, [api, isEnterprise, tv]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void fetchSettings();
+  }, [fetchSettings]);
 
-  const effectiveEnterprise = isEnterprise || saved?.workspaceScope === "enterprise";
-  const showLocalModelsSection =
-    !effectiveEnterprise &&
+  const lockedEnterprise = isEnterprise || saved?.workspaceScope === "enterprise";
+  const localSectionVisible =
+    !lockedEnterprise &&
     Boolean(saved?.capabilities?.managedModels) &&
     Boolean(draft && (draft.sttKind === "managed" || draft.ttsKind === "managed"));
 
-  const localTasks = useMemo<Array<"stt" | "tts" | "vad">>(() => {
-    if (!showLocalModelsSection || !draft) return [];
-    const tasks: Array<"stt" | "tts" | "vad"> = [];
-    if (draft.sttKind === "managed") tasks.push("stt");
-    if (draft.ttsKind === "managed") tasks.push("tts");
-    if (tasks.length > 0 && draft.vad === "silero") tasks.push("vad");
-    return tasks;
-  }, [draft, showLocalModelsSection]);
+  const activeLocalStages = useMemo<Array<"stt" | "tts" | "vad">>(() => {
+    if (!localSectionVisible || !draft) return [];
+    const stages: Array<"stt" | "tts" | "vad"> = [];
+    if (draft.sttKind === "managed") stages.push("stt");
+    if (draft.ttsKind === "managed") stages.push("tts");
+    if (stages.length > 0 && draft.vad === "silero") stages.push("vad");
+    return stages;
+  }, [draft, localSectionVisible]);
 
   useEffect(() => {
-    if (showLocalModelsSection) void loadModels();
-  }, [showLocalModelsSection, loadModels]);
+    if (localSectionVisible) void refreshLocalCatalog();
+  }, [localSectionVisible, refreshLocalCatalog]);
 
-  const visibleModels = useMemo(() => {
-    if (!modelsView) return [];
-    return modelsView.models.filter((m) => {
-      const task = m.task ?? m.stage;
-      return task ? localTasks.includes(task) : true;
+  const filteredModels = useMemo(() => {
+    if (!localCatalog) return [];
+    return localCatalog.models.filter((entry) => {
+      const stage = entry.task ?? entry.stage;
+      return stage ? activeLocalStages.includes(stage) : true;
     });
-  }, [localTasks, modelsView]);
+  }, [activeLocalStages, localCatalog]);
 
-  const hasActiveModelTransition = visibleModels.some(
-    (m) =>
-      m.diskStatus === "downloading" ||
-      m.diskStatus === "verifying" ||
-      m.memoryStatus === "loading",
+  const pollLocalProgress = filteredModels.some(
+    (entry) =>
+      entry.diskStatus === "downloading" ||
+      entry.diskStatus === "verifying" ||
+      entry.memoryStatus === "loading",
   );
 
   useEffect(() => {
-    if (!showLocalModelsSection || !hasActiveModelTransition) return undefined;
-    const timer = window.setInterval(() => void loadModels(true), 2000);
-    return () => window.clearInterval(timer);
-  }, [showLocalModelsSection, hasActiveModelTransition, loadModels]);
+    if (!localSectionVisible || !pollLocalProgress) return undefined;
+    const handle = window.setInterval(() => void refreshLocalCatalog(true), 2000);
+    return () => window.clearInterval(handle);
+  }, [localSectionVisible, pollLocalProgress, refreshLocalCatalog]);
 
-  const renderDeviceInputModeRow = () => (
+  const setRemovalFlag = <K extends keyof VoiceKeyRemovalFlags>(key: K, val: boolean) => {
+    setRemovals((prev) => ({ ...prev, [key]: val }));
+  };
+
+  const renderInputModeRow = () => (
     <SettingsRow
       title={tv("secDeviceInputMode")}
       control={
@@ -568,11 +658,11 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
           aria-label={tv("secDeviceInputMode")}
           className="w-[170px]"
           align="end"
-          value={inputModePref}
-          onValueChange={(val) => {
-            const next = val as VoiceInputMode;
-            setInputModePref(next);
-            writeVoiceInputModePreference(next);
+          value={deviceInputMode}
+          onValueChange={(picked) => {
+            const mode = picked as VoiceInputMode;
+            setDeviceInputMode(mode);
+            writeVoiceInputModePreference(mode);
           }}
           options={[
             { value: "open", label: tv("lvModeOpen") },
@@ -583,37 +673,43 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
     />
   );
 
-  const renderMicrophoneDiagnostics = () => (
-    <SettingsRow
-      title={tv("secMicEnv")}
-      description={
-        micCapability.status === "insecure_context"
-          ? tv("secMicHttpsDesc")
-          : micCapability.status === "unsupported"
-            ? tv("secMicUnsupportedDesc")
-            : micPermission === "denied"
-              ? tv("secMicDeniedDesc")
-              : undefined
-      }
-      control={
-        <Badge
-          size="sm"
-          tone={!micCapability.canCapture || micPermission === "denied" ? "warning" : "success"}
-          icon={<Mic className="size-3" strokeWidth={1.75} />}
-        >
-          {micCapability.status === "insecure_context"
-            ? tv("secMicHttpsBadge")
-            : micCapability.status === "unsupported"
-              ? tv("secMicUnavailableBadge")
-              : micPermission === "denied"
-                ? tv("secMicDeniedBadge")
-                : micPermission === "granted"
-                  ? tv("secMicReadyBadge")
-                  : tv("secMicSupportedBadge")}
-        </Badge>
-      }
-    />
-  );
+  const renderMicEnvRow = () => {
+    const warnTone = !micAssessment.canCapture || micPerm === "denied";
+    const desc =
+      micAssessment.status === "insecure_context"
+        ? tv("secMicHttpsDesc")
+        : micAssessment.status === "unsupported"
+          ? tv("secMicUnsupportedDesc")
+          : micPerm === "denied"
+            ? tv("secMicDeniedDesc")
+            : undefined;
+    const badgeText =
+      micAssessment.status === "insecure_context"
+        ? tv("secMicHttpsBadge")
+        : micAssessment.status === "unsupported"
+          ? tv("secMicUnavailableBadge")
+          : micPerm === "denied"
+            ? tv("secMicDeniedBadge")
+            : micPerm === "granted"
+              ? tv("secMicReadyBadge")
+              : tv("secMicSupportedBadge");
+
+    return (
+      <SettingsRow
+        title={tv("secMicEnv")}
+        description={desc}
+        control={
+          <Badge
+            size="sm"
+            tone={warnTone ? "warning" : "success"}
+            icon={<Mic className="size-3" strokeWidth={1.75} />}
+          >
+            {badgeText}
+          </Badge>
+        }
+      />
+    );
+  };
 
   if (!draft || !saved) {
     return (
@@ -621,12 +717,12 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
         <SettingsGroup>
           <div className="flex min-h-[72px] items-center justify-between gap-2 px-4 py-3 text-[13px] text-[var(--text-secondary)]">
             <span>
-              {busy === "load"
+              {ioBusy === "load"
                 ? tv("secLoading")
-                : (feedback?.text ?? tv("secLoadUnavailable"))}
+                : (saveFeedback?.text ?? tv("secLoadUnavailable"))}
             </span>
-            {busy !== "load" ? (
-              <Button size="xs" variant="secondary" onClick={() => void load()}>
+            {ioBusy !== "load" ? (
+              <Button size="xs" variant="secondary" onClick={() => void fetchSettings()}>
                 {tv("composerRetry")}
               </Button>
             ) : null}
@@ -636,8 +732,8 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
     );
   }
 
-  // Enterprise space: strictly hide all provider/model/key/voice/preview/local-model/narration controls
-  if (effectiveEnterprise) {
+  // Enterprise workspaces expose only read-only policy and local client device settings.
+  if (lockedEnterprise) {
     return (
       <div data-testid="settings-voice-notes-panel">
         <SettingsIntro>{tv("secEnterpriseIntro")}</SettingsIntro>
@@ -650,7 +746,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
               </Badge>
             }
           />
-          {renderDeviceInputModeRow()}
+          {renderInputModeRow()}
           {saved.interaction ? (
             <SettingsRow
               title={tv("secPauseAndVad")}
@@ -660,171 +756,125 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
               })}
             />
           ) : null}
-          {renderMicrophoneDiagnostics()}
+          {renderMicEnvRow()}
         </SettingsGroup>
       </div>
     );
   }
 
-  const initialDraft = draftFromVoiceSettingsView(saved);
+  const baselineDraft = draftFromVoiceSettingsView(saved);
 
-  const updateDraft = (next: VoiceSettingsDraft) => {
+  const commitDraft = (next: VoiceSettingsDraft) => {
     setDraft(next);
-    setFeedback(null);
-    setSttCheck(null);
-    setTtsCheck(null);
-    setPreviewError("");
-    stopPreview();
+    setSaveFeedback(null);
+    setChecks({ stt: null, tts: null });
+    setAuditionError("");
+    haltAudition();
   };
 
-  const set = <K extends keyof VoiceSettingsDraft>(key: K, value: VoiceSettingsDraft[K]) =>
-    updateDraft({ ...draft, [key]: value });
-
-  const chooseProvider = (kind: VoiceRouteKind, stage: "stt" | "tts" | "both") => {
-    const next = selectVoiceProvider(draft, kind, stage);
-    if (next.sttKind !== draft.sttKind) setRemoveSttCompatibleKey(false);
-    if (next.ttsKind !== draft.ttsKind) setRemoveTtsCompatibleKey(false);
-    setEditingCustom(stage !== "both");
-    updateDraft(next);
+  const patchField = <K extends keyof VoiceSettingsDraft>(
+    field: K,
+    value: VoiceSettingsDraft[K],
+  ) => {
+    commitDraft({ ...draft, [field]: value });
   };
 
-  const parsedEndSilence = Number(draft.endSilenceMs.trim());
-  const endSilenceInvalid =
-    !Number.isInteger(parsedEndSilence) ||
-    parsedEndSilence < VOICE_MIN_END_SILENCE_MS ||
-    parsedEndSilence > VOICE_MAX_END_SILENCE_MS;
-
-  const changed =
-    draft.enabled !== initialDraft.enabled ||
-    draft.realtimeMode !== initialDraft.realtimeMode ||
-    draft.volcengineBaseUrl !== initialDraft.volcengineBaseUrl ||
-    draft.volcengineSttUrl !== initialDraft.volcengineSttUrl ||
-    draft.volcengineTtsUrl !== initialDraft.volcengineTtsUrl ||
-    draft.volcengineSttResourceId !== initialDraft.volcengineSttResourceId ||
-    draft.volcengineTtsResourceId !== initialDraft.volcengineTtsResourceId ||
-    draft.deepgramBaseUrl !== initialDraft.deepgramBaseUrl ||
-    draft.narrationModel !== initialDraft.narrationModel ||
-    draft.transcribeNotes !== initialDraft.transcribeNotes ||
-    draft.localOnly !== initialDraft.localOnly ||
-    draft.retention !== initialDraft.retention ||
-    draft.sttKind !== initialDraft.sttKind ||
-    draft.sttBaseUrl !== initialDraft.sttBaseUrl ||
-    draft.sttStageModel !== initialDraft.sttStageModel ||
-    draft.sttStageLanguage !== initialDraft.sttStageLanguage ||
-    draft.ttsKind !== initialDraft.ttsKind ||
-    draft.ttsBaseUrl !== initialDraft.ttsBaseUrl ||
-    draft.ttsStageModel !== initialDraft.ttsStageModel ||
-    draft.ttsStageVoice !== initialDraft.ttsStageVoice ||
-    draft.ttsStageLanguage !== initialDraft.ttsStageLanguage ||
-    draft.ttsStageFormat !== initialDraft.ttsStageFormat ||
-    draft.endSilenceMs !== initialDraft.endSilenceMs ||
-    draft.vad !== initialDraft.vad ||
-    draft.allowInterrupt !== initialDraft.allowInterrupt ||
-    draft.recoverNoise !== initialDraft.recoverNoise ||
-    Boolean(draft.volcengineApiKey.trim()) ||
-    Boolean(draft.geminiApiKey.trim()) ||
-    Boolean(draft.deepgramApiKey.trim()) ||
-    Boolean(draft.sttCompatibleApiKey.trim()) ||
-    Boolean(draft.ttsCompatibleApiKey.trim()) ||
-    removeVolcengineKey ||
-    removeGeminiKey ||
-    removeDeepgramKey ||
-    removeSttCompatibleKey ||
-    removeTtsCompatibleKey;
-
-  const routeKindLabel = (kind: VoiceRouteKind): string => {
-    switch (kind) {
-      case "volcengine":
-        return "Volcengine";
-      case "gemini":
-        return "Gemini Live Voice";
-      case "deepgram":
-        return "Deepgram";
-      case "compatible":
-        return tv("secRouteCompatible");
-      case "managed":
-        return tv("secRouteManaged");
-    }
+  const applyRouteChoice = (kind: VoiceRouteKind, target: "stt" | "tts" | "both") => {
+    const updated = selectVoiceProvider(draft, kind, target);
+    if (updated.sttKind !== draft.sttKind) setRemovalFlag("removeSttCompatibleKey", false);
+    if (updated.ttsKind !== draft.ttsKind) setRemovalFlag("removeTtsCompatibleKey", false);
+    setCustomSplitMode(target !== "both");
+    commitDraft(updated);
   };
 
-  const dataLocationLabel = (location: VoiceDataLocation): string => {
-    switch (location) {
-      case "local_managed":
-        return tv("secLocLocalManaged");
-      case "custom_compatible":
-        return tv("secLocCustomCompatible");
-      case "cloud":
-        return tv("secLocCloud");
-    }
+  const silenceVal = Number(draft.endSilenceMs.trim());
+  const silenceOutOfRange =
+    !Number.isInteger(silenceVal) ||
+    silenceVal < VOICE_MIN_END_SILENCE_MS ||
+    silenceVal > VOICE_MAX_END_SILENCE_MS;
+
+  const hasUnsavedChanges = isDraftModified(draft, baselineDraft, removals);
+
+  const formatRouteKind = (kind: VoiceRouteKind): string => {
+    const labels: Record<VoiceRouteKind, string> = {
+      volcengine: "Volcengine",
+      gemini: "Gemini Live Voice",
+      deepgram: "Deepgram",
+      compatible: tv("secRouteCompatible"),
+      managed: tv("secRouteManaged"),
+    };
+    return labels[kind];
   };
 
-  const provider = editingCustom ? "custom" : voiceProviderChoice(draft);
-  const online = provider !== "custom" && provider !== "managed";
-  const onlineCheck = draft.transcribeNotes && !draft.enabled ? "stt" : "both";
-  const checkTarget = online ? onlineCheck : "tts";
-  const unified = Boolean(saved.capabilities?.voiceTranscription);
-  const effectiveStt = saved.effectiveRoute?.stt;
-  const effectiveTts = saved.effectiveRoute?.tts;
-  const pairedCloud =
-    effectiveStt?.dataLocation === "cloud" && effectiveStt.kind === effectiveTts?.kind;
-  const savedSttCompatConfigured = Boolean(
+  const formatDataLocation = (loc: VoiceDataLocation): string => {
+    const labels: Record<VoiceDataLocation, string> = {
+      local_managed: tv("secLocLocalManaged"),
+      custom_compatible: tv("secLocCustomCompatible"),
+      cloud: tv("secLocCloud"),
+    };
+    return labels[loc];
+  };
+
+  const activeProvider: ProviderSelection = customSplitMode ? "custom" : voiceProviderChoice(draft);
+  const isUnifiedCloud = activeProvider !== "custom" && activeProvider !== "managed";
+  const cloudCheckScope: "stt" | "both" = draft.transcribeNotes && !draft.enabled ? "stt" : "both";
+  const primaryCheckScope = isUnifiedCloud ? cloudCheckScope : "tts";
+  const hasUnifiedNotes = Boolean(saved.capabilities?.voiceTranscription);
+  const effStt = saved.effectiveRoute?.stt;
+  const effTts = saved.effectiveRoute?.tts;
+  const sameCloudBackend =
+    Boolean(effStt && effTts) &&
+    effStt?.dataLocation === "cloud" &&
+    effStt?.kind === effTts?.kind;
+
+  const sttCompatHasKey = Boolean(
     saved.routing?.stt.apiKeyConfigured ??
       saved.routing?.stt.hasApiKey ??
       saved.providers?.compatible?.stt?.configured,
   );
-  const savedTtsCompatConfigured = Boolean(
+  const ttsCompatHasKey = Boolean(
     saved.routing?.tts.apiKeyConfigured ??
       saved.routing?.tts.hasApiKey ??
       saved.providers?.compatible?.tts?.configured,
   );
-  const savedSttCompatSuffix =
+  const sttCompatSuffix =
     saved.routing?.stt.apiKeySuffix ?? saved.providers?.compatible?.stt?.apiKeySuffix ?? "";
-  const savedTtsCompatSuffix =
+  const ttsCompatSuffix =
     saved.routing?.tts.apiKeySuffix ?? saved.providers?.compatible?.tts?.apiKeySuffix ?? "";
 
-  const managedTtsModelFromCatalog = modelsView?.models.find(
-    (m) => (m.task ?? m.stage) === "tts" && m.id === (draft.ttsStageModel || DEFAULT_MANAGED_TTS_MODEL),
+  const localTtsEntry = localCatalog?.models.find(
+    (entry) =>
+      (entry.task ?? entry.stage) === "tts" &&
+      entry.id === (draft.ttsStageModel || MANAGED_DEFAULT_TTS),
   );
-  const managedVoices =
-    managedTtsModelFromCatalog?.voices?.filter((v) => VALID_MANAGED_VOICE_IDS.has(v.id))?.length
-      ? managedTtsModelFromCatalog.voices.filter((v) => VALID_MANAGED_VOICE_IDS.has(v.id))
-      : MANAGED_KOKORO_VOICES;
+  const catalogVoices = localTtsEntry?.voices?.filter((v) => VALID_MANAGED_VOICE_IDS.has(v.id));
+  const localTtsVoices =
+    catalogVoices && catalogVoices.length > 0 ? catalogVoices : MANAGED_KOKORO_VOICES;
 
-  const save = async () => {
-    if (!api?.putVoiceSettings || endSilenceInvalid) return;
-    setBusy("save");
-    setFeedback(null);
+  const persistSettings = async () => {
+    if (!api?.putVoiceSettings || silenceOutOfRange) return;
+    setIoBusy("save");
+    setSaveFeedback(null);
     try {
-      const payload = buildVoiceSettingsPayload(saved, draft, {
-        removeVolcengineKey,
-        removeGeminiKey,
-        removeDeepgramKey,
-        removeSttCompatibleKey,
-        removeTtsCompatibleKey,
-      });
-      const updated = await api.putVoiceSettings(payload);
-      setSaved(updated);
-      setDraft(draftFromVoiceSettingsView(updated));
-      setRemoveVolcengineKey(false);
-      setRemoveGeminiKey(false);
-      setRemoveDeepgramKey(false);
-      setRemoveSttCompatibleKey(false);
-      setRemoveTtsCompatibleKey(false);
-      setSttCheck(null);
-      setTtsCheck(null);
-      setPreviewError("");
-      setFeedback({ ok: true, text: tv("secSaved") });
+      const body = buildVoiceSettingsPayload(saved, draft, removals);
+      const nextSaved = await api.putVoiceSettings(body);
+      setSaved(nextSaved);
+      setDraft(draftFromVoiceSettingsView(nextSaved));
+      setRemovals(EMPTY_REMOVALS);
+      setChecks({ stt: null, tts: null });
+      setAuditionError("");
+      setSaveFeedback({ ok: true, text: tv("secSaved") });
     } catch (err) {
-      setFeedback({
+      setSaveFeedback({
         ok: false,
         text: err instanceof Error ? err.message : tv("secSaveFailed"),
       });
     } finally {
-      setBusy(null);
+      setIoBusy(null);
     }
   };
 
-  const checkStage = async (stage: "stt" | "tts"): Promise<VoiceCheckResultView> => {
+  const probeSingleStage = async (stage: "stt" | "tts"): Promise<VoiceCheckResultView> => {
     if (!api?.checkVoiceStage) {
       return { stage, ok: false, latencyMs: 0, message: tv("secCheckUnavailable") };
     }
@@ -841,75 +891,78 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
     }
   };
 
-  const runStageCheck = async (stage: "stt" | "tts" | "both") => {
-    setCheckingStage(stage);
-    if (stage !== "tts") setSttCheck(null);
-    if (stage !== "stt") {
-      setTtsCheck(null);
-      setPreviewError("");
-    }
+  const executeStageProbe = async (scope: "stt" | "tts" | "both") => {
+    setActiveCheck(scope);
+    setChecks((prev) => ({
+      stt: scope !== "tts" ? null : prev.stt,
+      tts: scope !== "stt" ? null : prev.tts,
+    }));
+    if (scope !== "stt") setAuditionError("");
+
     try {
-      const [stt, tts] = await Promise.all([
-        stage !== "tts" ? checkStage("stt") : null,
-        stage !== "stt" ? checkStage("tts") : null,
+      const [sttResult, ttsResult] = await Promise.all([
+        scope !== "tts" ? probeSingleStage("stt") : Promise.resolve(null),
+        scope !== "stt" ? probeSingleStage("tts") : Promise.resolve(null),
       ]);
-      if (stt) setSttCheck(stt);
-      if (tts) setTtsCheck(tts);
+      setChecks((prev) => ({
+        stt: sttResult ?? prev.stt,
+        tts: ttsResult ?? prev.tts,
+      }));
     } finally {
-      setCheckingStage(null);
+      setActiveCheck(null);
     }
   };
 
-  const runTtsPreview = async () => {
-    if (previewPlaying) {
-      stopPreview();
+  const toggleVoiceAudition = async () => {
+    if (auditionPlaying) {
+      haltAudition();
       return;
     }
     if (!api?.previewVoiceTts) return;
-    setCheckingStage("preview");
-    setPreviewError("");
+    setActiveCheck("preview");
+    setAuditionError("");
     try {
-      const blob = await api.previewVoiceTts();
-      stopPreview();
-      const url = URL.createObjectURL(blob);
-      previewUrlRef.current = url;
-      const audio = new Audio(url);
-      previewAudioRef.current = audio;
-      audio.onended = () => stopPreview();
-      audio.onerror = () => {
-        stopPreview();
-        setPreviewError(tv("secPreviewPlayFailed"));
+      const audioBlob = await api.previewVoiceTts();
+      haltAudition();
+      const objectUrl = URL.createObjectURL(audioBlob);
+      auditionBlobUrlRef.current = objectUrl;
+      const player = new Audio(objectUrl);
+      auditionElRef.current = player;
+      player.onended = () => haltAudition();
+      player.onerror = () => {
+        haltAudition();
+        setAuditionError(tv("secPreviewPlayFailed"));
       };
-      setPreviewPlaying(true);
-      await audio.play();
+      setAuditionPlaying(true);
+      await player.play();
     } catch (err) {
-      stopPreview();
-      setPreviewError(err instanceof Error ? err.message : tv("secPreviewFailed"));
+      haltAudition();
+      setAuditionError(err instanceof Error ? err.message : tv("secPreviewFailed"));
     } finally {
-      setCheckingStage(null);
+      setActiveCheck(null);
     }
   };
 
-  const triggerModelAction = async (modelId: string, action: VoiceLocalModelAction) => {
+  const dispatchLocalModelOp = async (modelId: string, action: VoiceLocalModelAction) => {
     if (!api?.runVoiceLocalModelAction) return;
-    setModelActionBusy(`${modelId}:${action}`);
-    setModelActionError("");
+    setPendingModelOp(`${modelId}:${action}`);
+    setModelOpError("");
     try {
       await api.runVoiceLocalModelAction({ modelId, action });
-      await loadModels(true);
+      await refreshLocalCatalog(true);
     } catch (err) {
-      setModelActionError(err instanceof Error ? err.message : tv("secModelUpdateFailed"));
+      setModelOpError(err instanceof Error ? err.message : tv("secModelUpdateFailed"));
     } finally {
-      setModelActionBusy(null);
+      setPendingModelOp(null);
     }
   };
 
-  const handleSaveLegacyTr = async () => {
+  const saveLegacyTranscription = async () => {
     if (!api?.putTranscriptionSettings || !legacyTr) return;
     setLegacyTrBusy("save");
     setLegacyTrMsg(null);
     try {
-      const res = await api.putTranscriptionSettings({
+      const updated = await api.putTranscriptionSettings({
         enabled: legacyTr.enabled,
         provider: legacyTr.provider,
         baseUrl: legacyTr.baseUrl,
@@ -918,7 +971,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
         apiKey: legacyTrApiKey.trim() || undefined,
         clearApiKey: legacyTrClearKey,
       });
-      setLegacyTr(res);
+      setLegacyTr(updated);
       setLegacyTrApiKey("");
       setLegacyTrClearKey(false);
       setLegacyTrMsg({ ok: true, text: tv("secTrSaved") });
@@ -932,26 +985,26 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
     }
   };
 
-  const keyField = (target: OnlineVoiceProvider) => {
-    const label = routeKindLabel(target);
-    const savedKey = isProviderConfigured(saved, target);
-    const suffix = saved.providers?.[target]?.apiKeySuffix ?? "";
-    const field = `${target}ApiKey` as const;
-    const [remove, setRemove] = (
-      {
-        volcengine: [removeVolcengineKey, setRemoveVolcengineKey],
-        deepgram: [removeDeepgramKey, setRemoveDeepgramKey],
-        gemini: [removeGeminiKey, setRemoveGeminiKey],
-      } as const
-    )[target];
+  const renderCloudKeyRow = (provider: CloudSpeechProvider) => {
+    const providerTitle = formatRouteKind(provider);
+    const configured = hasSavedProviderKey(saved, provider);
+    const suffix = saved.providers?.[provider]?.apiKeySuffix ?? "";
+    const draftKeyField = `${provider}ApiKey` as const;
+    const removalKey: keyof VoiceKeyRemovalFlags =
+      provider === "volcengine"
+        ? "removeVolcengineKey"
+        : provider === "deepgram"
+          ? "removeDeepgramKey"
+          : "removeGeminiKey";
+    const markedForRemoval = removals[removalKey];
 
     return (
       <SettingsRow
-        title={tvv("secProviderApiKey", { label })}
+        title={tvv("secProviderApiKey", { label: providerTitle })}
         description={
           <div className="space-y-0.5">
-            <VoiceKeyLink provider={target} locale={locale} />
-            {remove ? (
+            <VoiceKeyLink provider={provider} locale={locale} />
+            {markedForRemoval ? (
               <div className="text-[11.5px] text-[var(--status-danger-fg)]">
                 {tv("secKeyDeleteNote")}
               </div>
@@ -963,22 +1016,22 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
             <input
               type="password"
               autoComplete="new-password"
-              aria-label={tvv("secProviderApiKey", { label })}
-              value={draft[field]}
-              placeholder={savedKey ? `••••${suffix}` : tv("secApiKeyPlaceholder")}
-              onChange={(event) => {
-                set(field, event.target.value);
-                if (event.target.value.trim()) setRemove(false);
+              aria-label={tvv("secProviderApiKey", { label: providerTitle })}
+              value={draft[draftKeyField]}
+              placeholder={configured ? `••••${suffix}` : tv("secApiKeyPlaceholder")}
+              onChange={(ev) => {
+                patchField(draftKeyField, ev.target.value);
+                if (ev.target.value.trim()) setRemovalFlag(removalKey, false);
               }}
               className="bs-settings-input w-[210px]"
             />
-            {savedKey ? (
+            {configured ? (
               <Button
                 size="xs"
                 variant="secondary"
-                onClick={() => setRemove(!remove)}
+                onClick={() => setRemovalFlag(removalKey, !markedForRemoval)}
               >
-                {remove ? tv("secUndoDelete") : tv("secDeleteKey")}
+                {markedForRemoval ? tv("secUndoDelete") : tv("secDeleteKey")}
               </Button>
             ) : null}
           </div>
@@ -987,8 +1040,8 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
     );
   };
 
-  const renderCheckBadge = (result: VoiceCheckResultView | null) => {
-    if (changed) {
+  const renderProbeStatus = (result: VoiceCheckResultView | null) => {
+    if (hasUnsavedChanges) {
       return (
         <span className="text-[11.5px] text-[var(--text-tertiary)]">
           {tv("secSaveBeforeTest")}
@@ -997,9 +1050,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
     }
     if (!result) {
       return (
-        <span className="text-[11.5px] text-[var(--text-tertiary)]">
-          {tv("secNotTested")}
-        </span>
+        <span className="text-[11.5px] text-[var(--text-tertiary)]">{tv("secNotTested")}</span>
       );
     }
     if (result.ok) {
@@ -1018,66 +1069,64 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
     );
   };
 
-  const renderOnlineCheck = () => {
-    if (onlineCheck === "stt") return renderCheckBadge(sttCheck);
-    if (!sttCheck || !ttsCheck) return renderCheckBadge(null);
-    if (!sttCheck.ok) return renderCheckBadge(sttCheck);
-    if (!ttsCheck.ok) return renderCheckBadge(ttsCheck);
-    return renderCheckBadge(sttCheck.latencyMs > ttsCheck.latencyMs ? sttCheck : ttsCheck);
+  const renderUnifiedProbeStatus = () => {
+    if (cloudCheckScope === "stt") return renderProbeStatus(checks.stt);
+    const { stt, tts } = checks;
+    if (!stt || !tts) return renderProbeStatus(null);
+    if (!stt.ok) return renderProbeStatus(stt);
+    if (!tts.ok) return renderProbeStatus(tts);
+    const slowest = stt.latencyMs >= tts.latencyMs ? stt : tts;
+    return renderProbeStatus(slowest);
   };
 
-  const routeKinds: VoiceRouteKind[] = ["volcengine", "deepgram", "gemini", "compatible"];
-  if (saved.capabilities?.managedModels) routeKinds.push("managed");
+  const availableRouteKinds: VoiceRouteKind[] = saved.capabilities?.managedModels
+    ? ["volcengine", "deepgram", "gemini", "compatible", "managed"]
+    : ["volcengine", "deepgram", "gemini", "compatible"];
 
-  const transcriptionSwitch = unified ? (
+  const notesToggleRow = hasUnifiedNotes ? (
     <SettingsRow
       title={tv("secEnableTranscription")}
-      description={tvv("secTranscriptionDesc", { provider: routeKindLabel(draft.sttKind) })}
+      description={tvv("secTranscriptionDesc", { provider: formatRouteKind(draft.sttKind) })}
       control={
         <Switch
           ariaLabel={tv("secEnableTranscription")}
           checked={draft.transcribeNotes}
-          onCheckedChange={(value) => set("transcribeNotes", value)}
+          onCheckedChange={(checked) => patchField("transcribeNotes", checked)}
         />
       }
     />
   ) : null;
 
-  const diskStatusLabel = (status: VoiceLocalModelView["diskStatus"]): string => {
-    switch (status) {
-      case "not_installed":
-        return tv("secDiskNotInstalled");
-      case "downloading":
-        return tv("secDiskDownloading");
-      case "verifying":
-        return tv("secDiskVerifying");
-      case "installed":
-        return tv("secDiskInstalled");
-      case "failed":
-        return tv("secDiskFailed");
-    }
+  const formatDiskStatus = (state: VoiceLocalModelView["diskStatus"]): string => {
+    const map: Record<VoiceLocalModelView["diskStatus"], VoiceMessageKey> = {
+      not_installed: "secDiskNotInstalled",
+      downloading: "secDiskDownloading",
+      verifying: "secDiskVerifying",
+      installed: "secDiskInstalled",
+      failed: "secDiskFailed",
+    };
+    return tv(map[state]);
   };
 
-  const memoryStatusLabel = (status?: VoiceLocalModelView["memoryStatus"]): string => {
-    switch (status) {
-      case "loading":
-        return tv("secMemLoading");
-      case "ready":
-        return tv("secMemReady");
-      case "failed":
-        return tv("secMemFailed");
-      default:
-        return tv("secMemUnloaded");
-    }
+  const formatMemoryStatus = (state?: VoiceLocalModelView["memoryStatus"]): string => {
+    if (state === "loading") return tv("secMemLoading");
+    if (state === "ready") return tv("secMemReady");
+    if (state === "failed") return tv("secMemFailed");
+    return tv("secMemUnloaded");
   };
 
-  const showLegacyIndependentCard =
+  const renderLegacyCard =
     Boolean(legacyTr?.enabled) && saved.routing?.transcribeNotes === undefined;
+
+  const effectiveRealtimeSelectValue: VoiceRealtimeMode =
+    draft.localOnly && draft.realtimeMode === "live" ? "auto" : draft.realtimeMode;
+
+  const previewDisabled =
+    hasUnsavedChanges || Boolean(ioBusy) || (activeCheck !== null && !auditionPlaying);
 
   return (
     <div data-testid="settings-voice-notes-panel">
-      {/* Only show independent transcription banner if user already enabled legacy transcription */}
-      {showLegacyIndependentCard && legacyTr ? (
+      {renderLegacyCard && legacyTr ? (
         <SettingsGroup className="mb-4">
           <SettingsRow
             title={tv("secLegacyTrTitle")}
@@ -1092,7 +1141,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                       className={`size-3.5 transition-transform ${legacyTrExpanded ? "rotate-180" : ""}`}
                     />
                   }
-                  onClick={() => setLegacyTrExpanded((v) => !v)}
+                  onClick={() => setLegacyTrExpanded((prev) => !prev)}
                 >
                   {tv("secLegacyTrBtn")}
                 </Button>
@@ -1136,7 +1185,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                       className="bs-settings-input w-[240px]"
                       value={legacyTr.baseUrl}
                       placeholder="http://audio-server:8000/v1"
-                      onChange={(e) => setLegacyTr({ ...legacyTr, baseUrl: e.target.value })}
+                      onChange={(ev) => setLegacyTr({ ...legacyTr, baseUrl: ev.target.value })}
                     />
                   }
                 />
@@ -1148,7 +1197,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                     className="bs-settings-input w-[200px]"
                     value={legacyTr.model}
                     placeholder="whisper-1"
-                    onChange={(e) => setLegacyTr({ ...legacyTr, model: e.target.value })}
+                    onChange={(ev) => setLegacyTr({ ...legacyTr, model: ev.target.value })}
                   />
                 }
               />
@@ -1165,16 +1214,16 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                           ? `••••${legacyTr.apiKeySuffix ?? ""}`
                           : tv("secApiKeyShort")
                       }
-                      onChange={(e) => {
-                        setLegacyTrApiKey(e.target.value);
-                        if (e.target.value.trim()) setLegacyTrClearKey(false);
+                      onChange={(ev) => {
+                        setLegacyTrApiKey(ev.target.value);
+                        if (ev.target.value.trim()) setLegacyTrClearKey(false);
                       }}
                     />
                     {legacyTr.hasApiKey ? (
                       <Button
                         size="xs"
                         variant="secondary"
-                        onClick={() => setLegacyTrClearKey((v) => !v)}
+                        onClick={() => setLegacyTrClearKey((prev) => !prev)}
                       >
                         {legacyTrClearKey ? tv("secUndo") : tv("secDeleteKey")}
                       </Button>
@@ -1190,7 +1239,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                   size="xs"
                   variant="primary"
                   loading={legacyTrBusy === "save"}
-                  onClick={() => void handleSaveLegacyTr()}
+                  onClick={() => void saveLegacyTranscription()}
                 >
                   {tv("secSave")}
                 </Button>
@@ -1200,8 +1249,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
         </SettingsGroup>
       ) : null}
 
-      <fieldset disabled={Boolean(busy)} className="min-w-0">
-        {/* 1. Primary Voice Service Group (Matches Figure 2 minimalist structure) */}
+      <fieldset disabled={Boolean(ioBusy)} className="min-w-0">
         <SettingsGroup>
           <SettingsRow
             title={tv("secEnableRealtime")}
@@ -1209,7 +1257,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
               <Switch
                 ariaLabel={tv("secEnableRealtime")}
                 checked={draft.enabled}
-                onCheckedChange={(value) => set("enabled", value)}
+                onCheckedChange={(checked) => patchField("enabled", checked)}
               />
             }
           />
@@ -1220,8 +1268,8 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                 aria-label={tv("secRealtimeMode")}
                 className="w-[170px]"
                 align="end"
-                value={draft.localOnly && draft.realtimeMode === "live" ? "auto" : draft.realtimeMode}
-                onValueChange={(next) => set("realtimeMode", next as VoiceRealtimeMode)}
+                value={effectiveRealtimeSelectValue}
+                onValueChange={(next) => patchField("realtimeMode", next as VoiceRealtimeMode)}
                 options={[
                   { value: "auto", label: tv("secModeAuto") },
                   ...(!draft.localOnly ? [{ value: "live", label: "Gemini Live" }] : []),
@@ -1235,7 +1283,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
           (draft.realtimeMode === "auto" || draft.realtimeMode === "live") &&
           draft.sttKind !== "gemini" &&
           draft.ttsKind !== "gemini"
-            ? keyField("gemini")
+            ? renderCloudKeyRow("gemini")
             : null}
           <SettingsRow
             title={tv("secVoiceProvider")}
@@ -1245,10 +1293,10 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                 disabled={draft.localOnly}
                 className="w-[200px]"
                 align="end"
-                value={provider}
+                value={activeProvider}
                 onValueChange={(val) => {
-                  if (val === "custom") setEditingCustom(true);
-                  else chooseProvider(val as VoiceRouteKind, "both");
+                  if (val === "custom") setCustomSplitMode(true);
+                  else applyRouteChoice(val as VoiceRouteKind, "both");
                 }}
                 options={[
                   { value: "volcengine", label: "Volcengine" },
@@ -1262,30 +1310,28 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
               />
             }
           />
-          {provider !== "custom" ? transcriptionSwitch : null}
-          {online ? keyField(provider) : null}
+          {activeProvider !== "custom" ? notesToggleRow : null}
+          {isUnifiedCloud ? renderCloudKeyRow(activeProvider) : null}
 
           <details className="border-t border-[var(--border-hairline)] px-4 py-2.5 text-[12px] text-[var(--text-secondary)]">
-            <summary className="cursor-pointer select-none">
-              {tv("secPrivacySummary")}
-            </summary>
-            {pairedCloud && effectiveStt ? (
+            <summary className="cursor-pointer select-none">{tv("secPrivacySummary")}</summary>
+            {sameCloudBackend && effStt ? (
               <p className="mt-2 text-[var(--text-primary)]">
-                {routeKindLabel(effectiveStt.kind)} · {dataLocationLabel(effectiveStt.dataLocation)}
+                {`${formatRouteKind(effStt.kind)} · ${formatDataLocation(effStt.dataLocation)}`}
               </p>
             ) : (
               <div className="mt-2 flex flex-wrap gap-x-4 text-[var(--text-primary)]">
                 <span>
                   STT:{" "}
-                  {effectiveStt
-                    ? dataLocationLabel(effectiveStt.dataLocation)
-                    : routeKindLabel(initialDraft.sttKind)}
+                  {effStt
+                    ? formatDataLocation(effStt.dataLocation)
+                    : formatRouteKind(baselineDraft.sttKind)}
                 </span>
                 <span>
                   TTS:{" "}
-                  {effectiveTts
-                    ? dataLocationLabel(effectiveTts.dataLocation)
-                    : routeKindLabel(initialDraft.ttsKind)}
+                  {effTts
+                    ? formatDataLocation(effTts.dataLocation)
+                    : formatRouteKind(baselineDraft.ttsKind)}
                 </span>
               </div>
             )}
@@ -1301,7 +1347,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                 <Switch
                   ariaLabel={tv("secLocalOnlyCalls")}
                   checked={draft.localOnly}
-                  onCheckedChange={(value) => set("localOnly", value)}
+                  onCheckedChange={(checked) => patchField("localOnly", checked)}
                 />
               }
             />
@@ -1316,12 +1362,11 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
           ) : null}
         </SettingsGroup>
 
-        {/* Custom / Managed STT stage config */}
-        {!online ? (
+        {!isUnifiedCloud ? (
           <>
             <SectionLabel>{tv("secSttHeading")}</SectionLabel>
             <SettingsGroup>
-              {provider === "custom" ? (
+              {activeProvider === "custom" ? (
                 <SettingsRow
                   title={tv("secSttProvider")}
                   control={
@@ -1331,13 +1376,16 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                       className="w-[200px]"
                       align="end"
                       value={draft.sttKind}
-                      onValueChange={(next) => chooseProvider(next as VoiceRouteKind, "stt")}
-                      options={routeKinds.map((opt) => ({ value: opt, label: routeKindLabel(opt) }))}
+                      onValueChange={(next) => applyRouteChoice(next as VoiceRouteKind, "stt")}
+                      options={availableRouteKinds.map((opt) => ({
+                        value: opt,
+                        label: formatRouteKind(opt),
+                      }))}
                     />
                   }
                 />
               ) : null}
-              {provider === "custom" ? transcriptionSwitch : null}
+              {activeProvider === "custom" ? notesToggleRow : null}
 
               {draft.sttKind === "managed" ? (
                 <SettingsRow
@@ -1347,15 +1395,15 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                       aria-label={tv("secSttModel")}
                       className="w-[240px]"
                       align="end"
-                      value={draft.sttStageModel || DEFAULT_MANAGED_STT_MODEL}
-                      onValueChange={(next) => set("sttStageModel", next)}
+                      value={draft.sttStageModel || MANAGED_DEFAULT_STT}
+                      onValueChange={(next) => patchField("sttStageModel", next)}
                       searchable
                       searchPlaceholder={tv("pickerSearchPlaceholder")}
                       emptyText={tv("pickerNoMatch")}
-                      options={MANAGED_STT_MODEL_OPTIONS.map((opt) => ({
-                        value: opt.id,
-                        label: opt.label,
-                        keywords: opt.id,
+                      options={LOCAL_STT_CATALOG.map((item) => ({
+                        value: item.id,
+                        label: item.label,
+                        keywords: item.id,
                       }))}
                     />
                   }
@@ -1372,7 +1420,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                             className="bs-settings-input w-[240px]"
                             value={draft.sttBaseUrl}
                             placeholder="http://asr:8000/v1"
-                            onChange={(e) => set("sttBaseUrl", e.target.value)}
+                            onChange={(ev) => patchField("sttBaseUrl", ev.target.value)}
                           />
                         }
                       />
@@ -1385,22 +1433,29 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                               className="bs-settings-input w-[180px]"
                               value={draft.sttCompatibleApiKey}
                               placeholder={
-                                savedSttCompatConfigured
-                                  ? `••••${savedSttCompatSuffix}`
-                                  : tv("secOptional")
+                                sttCompatHasKey ? `••••${sttCompatSuffix}` : tv("secOptional")
                               }
-                              onChange={(e) => {
-                                set("sttCompatibleApiKey", e.target.value);
-                                if (e.target.value.trim()) setRemoveSttCompatibleKey(false);
+                              onChange={(ev) => {
+                                patchField("sttCompatibleApiKey", ev.target.value);
+                                if (ev.target.value.trim()) {
+                                  setRemovalFlag("removeSttCompatibleKey", false);
+                                }
                               }}
                             />
-                            {savedSttCompatConfigured ? (
+                            {sttCompatHasKey ? (
                               <Button
                                 size="xs"
                                 variant="secondary"
-                                onClick={() => setRemoveSttCompatibleKey((v) => !v)}
+                                onClick={() =>
+                                  setRemovalFlag(
+                                    "removeSttCompatibleKey",
+                                    !removals.removeSttCompatibleKey,
+                                  )
+                                }
                               >
-                                {removeSttCompatibleKey ? tv("secUndo") : tv("secDeleteKey")}
+                                {removals.removeSttCompatibleKey
+                                  ? tv("secUndo")
+                                  : tv("secDeleteKey")}
                               </Button>
                             ) : null}
                           </div>
@@ -1408,7 +1463,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                       />
                     </>
                   ) : (
-                    keyField(draft.sttKind)
+                    renderCloudKeyRow(draft.sttKind)
                   )}
                   <SettingsRow
                     title={tv("secSttModel")}
@@ -1420,9 +1475,9 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                         placeholder={
                           draft.sttKind === "compatible"
                             ? "whisper-1"
-                            : SPEECH_DEFAULTS[draft.sttKind].sttModel || tv("secModeAuto")
+                            : CLOUD_PROVIDER_PRESETS[draft.sttKind].sttModel || tv("secModeAuto")
                         }
-                        onChange={(e) => set("sttStageModel", e.target.value)}
+                        onChange={(ev) => patchField("sttStageModel", ev.target.value)}
                       />
                     }
                   />
@@ -1439,22 +1494,22 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                     placeholder={
                       draft.sttKind === "managed" || draft.sttKind === "compatible"
                         ? "zh"
-                        : SPEECH_DEFAULTS[draft.sttKind].language || tv("secModeAuto")
+                        : CLOUD_PROVIDER_PRESETS[draft.sttKind].language || tv("secModeAuto")
                     }
-                    onChange={(e) => set("sttStageLanguage", e.target.value)}
+                    onChange={(ev) => patchField("sttStageLanguage", ev.target.value)}
                   />
                 }
               />
               <SettingsRow
                 title={tv("secTestSttTitle")}
-                description={renderCheckBadge(sttCheck)}
+                description={renderProbeStatus(checks.stt)}
                 control={
                   <Button
                     size="xs"
                     variant="secondary"
-                    disabled={changed || Boolean(busy) || checkingStage !== null}
-                    loading={checkingStage === "stt"}
-                    onClick={() => void runStageCheck("stt")}
+                    disabled={hasUnsavedChanges || Boolean(ioBusy) || activeCheck !== null}
+                    loading={activeCheck === "stt"}
+                    onClick={() => void executeStageProbe("stt")}
                   >
                     {tv("secTestSttBtn")}
                   </Button>
@@ -1464,10 +1519,9 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
           </>
         ) : null}
 
-        {/* 2. Voice & Connection Test Group (Matches Figure 2 second card) */}
-        {!online ? <SectionLabel>{tv("secTtsHeading")}</SectionLabel> : null}
-        <SettingsGroup className={online ? "mt-4" : undefined}>
-          {!online && provider === "custom" ? (
+        {!isUnifiedCloud ? <SectionLabel>{tv("secTtsHeading")}</SectionLabel> : null}
+        <SettingsGroup className={isUnifiedCloud ? "mt-4" : undefined}>
+          {!isUnifiedCloud && activeProvider === "custom" ? (
             <SettingsRow
               title={tv("secTtsProvider")}
               control={
@@ -1477,14 +1531,17 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                   className="w-[200px]"
                   align="end"
                   value={draft.ttsKind}
-                  onValueChange={(next) => chooseProvider(next as VoiceRouteKind, "tts")}
-                  options={routeKinds.map((opt) => ({ value: opt, label: routeKindLabel(opt) }))}
+                  onValueChange={(next) => applyRouteChoice(next as VoiceRouteKind, "tts")}
+                  options={availableRouteKinds.map((opt) => ({
+                    value: opt,
+                    label: formatRouteKind(opt),
+                  }))}
                 />
               }
             />
           ) : null}
 
-          {!online && draft.ttsKind === "managed" ? (
+          {!isUnifiedCloud && draft.ttsKind === "managed" ? (
             <SettingsRow
               title={tv("secTtsModel")}
               control={
@@ -1492,22 +1549,22 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                   aria-label={tv("secTtsModel")}
                   className="w-[240px]"
                   align="end"
-                  value={draft.ttsStageModel || DEFAULT_MANAGED_TTS_MODEL}
-                  onValueChange={(next) => set("ttsStageModel", next)}
+                  value={draft.ttsStageModel || MANAGED_DEFAULT_TTS}
+                  onValueChange={(next) => patchField("ttsStageModel", next)}
                   searchable
                   searchPlaceholder={tv("pickerSearchPlaceholder")}
                   emptyText={tv("pickerNoMatch")}
-                  options={MANAGED_TTS_MODEL_OPTIONS.map((opt) => ({
-                    value: opt.id,
-                    label: opt.label,
-                    keywords: opt.id,
+                  options={LOCAL_TTS_CATALOG.map((item) => ({
+                    value: item.id,
+                    label: item.label,
+                    keywords: item.id,
                   }))}
                 />
               }
             />
           ) : null}
 
-          {!online && draft.ttsKind === "compatible" ? (
+          {!isUnifiedCloud && draft.ttsKind === "compatible" ? (
             <>
               <SettingsRow
                 title="TTS Base URL"
@@ -1517,7 +1574,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                     className="bs-settings-input w-[240px]"
                     value={draft.ttsBaseUrl}
                     placeholder="http://tts:8000/v1"
-                    onChange={(e) => set("ttsBaseUrl", e.target.value)}
+                    onChange={(ev) => patchField("ttsBaseUrl", ev.target.value)}
                   />
                 }
               />
@@ -1530,22 +1587,27 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                       className="bs-settings-input w-[180px]"
                       value={draft.ttsCompatibleApiKey}
                       placeholder={
-                        savedTtsCompatConfigured
-                          ? `••••${savedTtsCompatSuffix}`
-                          : tv("secOptional")
+                        ttsCompatHasKey ? `••••${ttsCompatSuffix}` : tv("secOptional")
                       }
-                      onChange={(e) => {
-                        set("ttsCompatibleApiKey", e.target.value);
-                        if (e.target.value.trim()) setRemoveTtsCompatibleKey(false);
+                      onChange={(ev) => {
+                        patchField("ttsCompatibleApiKey", ev.target.value);
+                        if (ev.target.value.trim()) {
+                          setRemovalFlag("removeTtsCompatibleKey", false);
+                        }
                       }}
                     />
-                    {savedTtsCompatConfigured ? (
+                    {ttsCompatHasKey ? (
                       <Button
                         size="xs"
                         variant="secondary"
-                        onClick={() => setRemoveTtsCompatibleKey((v) => !v)}
+                        onClick={() =>
+                          setRemovalFlag(
+                            "removeTtsCompatibleKey",
+                            !removals.removeTtsCompatibleKey,
+                          )
+                        }
                       >
-                        {removeTtsCompatibleKey ? tv("secUndo") : tv("secDeleteKey")}
+                        {removals.removeTtsCompatibleKey ? tv("secUndo") : tv("secDeleteKey")}
                       </Button>
                     ) : null}
                   </div>
@@ -1559,7 +1621,9 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                     className="w-[140px]"
                     align="end"
                     value={draft.ttsStageFormat}
-                    onValueChange={(next) => set("ttsStageFormat", next as VoiceCompatibleTtsFormat)}
+                    onValueChange={(next) =>
+                      patchField("ttsStageFormat", next as VoiceCompatibleTtsFormat)
+                    }
                     options={[
                       { value: "pcm", label: "PCM (24 kHz)" },
                       { value: "wav", label: "WAV" },
@@ -1574,18 +1638,18 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                     className="bs-settings-input w-[220px]"
                     value={draft.ttsStageModel}
                     placeholder="kokoro"
-                    onChange={(e) => set("ttsStageModel", e.target.value)}
+                    onChange={(ev) => patchField("ttsStageModel", ev.target.value)}
                   />
                 }
               />
             </>
           ) : null}
 
-          {!online &&
+          {!isUnifiedCloud &&
           draft.ttsKind !== "managed" &&
           draft.ttsKind !== "compatible" &&
           draft.ttsKind !== draft.sttKind
-            ? keyField(draft.ttsKind)
+            ? renderCloudKeyRow(draft.ttsKind)
             : null}
 
           <SettingsRow
@@ -1594,26 +1658,26 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
               draft.ttsKind === "volcengine" ? (
                 <VolcengineVoiceSelect
                   value={draft.ttsStageVoice}
-                  defaultVoiceId={SPEECH_DEFAULTS.volcengine.voice}
+                  defaultVoiceId={CLOUD_PROVIDER_PRESETS.volcengine.voice}
                   locale={locale}
-                  onChange={(value) => set("ttsStageVoice", value)}
+                  onChange={(next) => patchField("ttsStageVoice", next)}
                 />
               ) : draft.ttsKind === "deepgram" || draft.ttsKind === "gemini" ? (
                 <ProviderVoiceSelect
                   value={draft.ttsStageVoice}
-                  defaultVoiceId={SPEECH_DEFAULTS[draft.ttsKind].voice}
+                  defaultVoiceId={CLOUD_PROVIDER_PRESETS[draft.ttsKind].voice}
                   voices={draft.ttsKind === "gemini" ? GEMINI_VOICES : DEEPGRAM_VOICES}
                   locale={locale}
-                  onChange={(value) => set("ttsStageVoice", value)}
+                  onChange={(next) => patchField("ttsStageVoice", next)}
                 />
               ) : draft.ttsKind === "managed" ? (
                 <ProviderVoiceSelect
                   allowAutomatic={false}
-                  value={draft.ttsStageVoice || DEFAULT_MANAGED_TTS_VOICE}
-                  defaultVoiceId={DEFAULT_MANAGED_TTS_VOICE}
-                  voices={managedVoices}
+                  value={draft.ttsStageVoice || MANAGED_DEFAULT_VOICE}
+                  defaultVoiceId={MANAGED_DEFAULT_VOICE}
+                  voices={localTtsVoices}
                   locale={locale}
-                  onChange={(value) => set("ttsStageVoice", value)}
+                  onChange={(next) => patchField("ttsStageVoice", next)}
                 />
               ) : (
                 <input
@@ -1621,19 +1685,23 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                   className="bs-settings-input w-[240px]"
                   value={draft.ttsStageVoice}
                   placeholder="default"
-                  onChange={(e) => set("ttsStageVoice", e.target.value)}
+                  onChange={(ev) => patchField("ttsStageVoice", ev.target.value)}
                 />
               )
             }
           />
 
           <SettingsRow
-            title={online ? tv("secConnTestTitle") : tv("secTtsTestTitle")}
+            title={isUnifiedCloud ? tv("secConnTestTitle") : tv("secTtsTestTitle")}
             description={
               <div className="space-y-0.5">
-                <div>{online ? renderOnlineCheck() : renderCheckBadge(ttsCheck)}</div>
-                {previewError ? (
-                  <div className="text-[11.5px] text-[var(--status-danger-fg)]">{previewError}</div>
+                <div>
+                  {isUnifiedCloud ? renderUnifiedProbeStatus() : renderProbeStatus(checks.tts)}
+                </div>
+                {auditionError ? (
+                  <div className="text-[11.5px] text-[var(--status-danger-fg)]">
+                    {auditionError}
+                  </div>
                 ) : null}
               </div>
             }
@@ -1642,43 +1710,38 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                 <Button
                   size="xs"
                   variant="secondary"
-                  disabled={changed || Boolean(busy) || checkingStage !== null}
-                  loading={checkingStage === checkTarget}
-                  onClick={() => void runStageCheck(checkTarget)}
+                  disabled={hasUnsavedChanges || Boolean(ioBusy) || activeCheck !== null}
+                  loading={activeCheck === primaryCheckScope}
+                  onClick={() => void executeStageProbe(primaryCheckScope)}
                 >
-                  {online ? tv("secConnTestBtn") : tv("secTtsTestBtn")}
+                  {isUnifiedCloud ? tv("secConnTestBtn") : tv("secTtsTestBtn")}
                 </Button>
                 <Button
                   size="xs"
                   variant="secondary"
-                  disabled={changed || Boolean(busy) || (checkingStage !== null && !previewPlaying)}
-                  loading={checkingStage === "preview"}
+                  disabled={previewDisabled}
+                  loading={activeCheck === "preview"}
                   leftIcon={
-                    previewPlaying ? (
-                      <Square className="size-3" />
-                    ) : (
-                      <Play className="size-3" />
-                    )
+                    auditionPlaying ? <Square className="size-3" /> : <Play className="size-3" />
                   }
-                  onClick={() => void runTtsPreview()}
+                  onClick={() => void toggleVoiceAudition()}
                 >
-                  {previewPlaying ? tv("secStopPreview") : tv("secPreviewVoice")}
+                  {auditionPlaying ? tv("secStopPreview") : tv("secPreviewVoice")}
                 </Button>
               </div>
             }
           />
         </SettingsGroup>
 
-        {/* 3. Managed Local Models (Only when local voice is selected) */}
-        {showLocalModelsSection ? (
+        {localSectionVisible ? (
           <>
             <SectionLabel>{tv("secLocalModelsHeading")}</SectionLabel>
             <SettingsGroup>
               <SettingsRow
                 title={tv("secLocalRuntimeTitle")}
                 description={
-                  modelsView && !modelsView.available
-                    ? modelsView.error || tv("secLocalNotRunning")
+                  localCatalog && !localCatalog.available
+                    ? localCatalog.error || tv("secLocalNotRunning")
                     : undefined
                 }
                 control={
@@ -1686,28 +1749,32 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                     <Badge
                       size="sm"
                       tone={
-                        modelsView?.health === "ready"
+                        localCatalog?.health === "ready"
                           ? "success"
-                          : modelsView?.health === "degraded"
+                          : localCatalog?.health === "degraded"
                             ? "warning"
                             : "neutral"
                       }
                       icon={<HardDrive className="size-3" />}
                     >
-                      {modelsLoading
+                      {catalogFetching
                         ? tv("secLoadingShort")
-                        : modelsView?.health === "ready"
+                        : localCatalog?.health === "ready"
                           ? tv("secMicReadyBadge")
-                          : modelsView?.health === "degraded"
+                          : localCatalog?.health === "degraded"
                             ? tv("secDegraded")
                             : tv("secMicUnavailableBadge")}
                     </Badge>
                     <Button
                       size="xs"
                       variant="secondary"
-                      disabled={modelsLoading}
-                      leftIcon={<RefreshCw className={`size-3 ${modelsLoading ? "animate-spin" : ""}`} />}
-                      onClick={() => void loadModels()}
+                      disabled={catalogFetching}
+                      leftIcon={
+                        <RefreshCw
+                          className={`size-3 ${catalogFetching ? "animate-spin" : ""}`}
+                        />
+                      }
+                      onClick={() => void refreshLocalCatalog()}
                     >
                       {tv("secRefresh")}
                     </Button>
@@ -1722,7 +1789,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                     className="w-[190px]"
                     align="end"
                     value={draft.retention}
-                    onValueChange={(next) => set("retention", next as VoiceModelRetention)}
+                    onValueChange={(next) => patchField("retention", next as VoiceModelRetention)}
                     options={[
                       { value: "release", label: tv("secRetentionRelease") },
                       { value: "balanced", label: tv("secRetentionBalanced") },
@@ -1731,96 +1798,112 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                   />
                 }
               />
-              {modelActionError ? (
+              {modelOpError ? (
                 <div className="border-t border-[var(--border-hairline)] px-4 py-2 text-[12px] text-[var(--status-danger-fg)]">
-                  {modelActionError}
+                  {modelOpError}
                 </div>
               ) : null}
-              {visibleModels.map((model) => {
-                const label = model.displayName || model.name || model.id;
-                const task = model.task || model.stage || "stt";
-                const progress =
-                  model.sizeBytes && model.sizeBytes > 0
-                    ? Math.min(100, Math.round(((model.downloadedBytes ?? 0) / model.sizeBytes) * 100))
+              {filteredModels.map((item) => {
+                const title = item.displayName || item.name || item.id;
+                const roleTag = (item.task || item.stage || "stt").toUpperCase();
+                const pct =
+                  item.sizeBytes && item.sizeBytes > 0
+                    ? Math.min(100, Math.round(((item.downloadedBytes ?? 0) / item.sizeBytes) * 100))
                     : 0;
-                const isBusy = modelActionBusy?.startsWith(`${model.id}:`) ?? false;
+                const opRunning = pendingModelOp?.startsWith(`${item.id}:`) ?? false;
+                const inTransfer =
+                  item.diskStatus === "downloading" || item.diskStatus === "verifying";
+                const needsDownload =
+                  item.diskStatus === "not_installed" || item.diskStatus === "failed";
+                const canWarm =
+                  item.diskStatus === "installed" &&
+                  (item.memoryStatus === "unloaded" || item.memoryStatus === "failed");
+                const canUnload =
+                  item.diskStatus === "installed" && item.memoryStatus === "ready";
+                const leased = Boolean(item.activeLeases && item.activeLeases > 0);
+
                 return (
                   <div
-                    key={model.id}
-                    className="border-t border-[var(--border-hairline)] px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+                    key={item.id}
+                    className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] px-4 py-3"
                   >
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[13px] font-medium text-[var(--text-primary)]">{label}</span>
+                        <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                          {title}
+                        </span>
                         <Badge size="sm" tone="neutral">
-                          {task.toUpperCase()}
+                          {roleTag}
                         </Badge>
-                        {model.sizeBytes ? (
+                        {item.sizeBytes ? (
                           <span className="text-[11px] text-[var(--text-tertiary)]">
-                            {formatBytes(model.sizeBytes)}
+                            {formatSizeLabel(item.sizeBytes)}
                           </span>
                         ) : null}
                       </div>
                       <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-secondary)]">
-                        <span>{diskStatusLabel(model.diskStatus)}</span>
+                        <span>{formatDiskStatus(item.diskStatus)}</span>
                         <span>·</span>
-                        <span>{memoryStatusLabel(model.memoryStatus)}</span>
-                        {model.activeLeases && model.activeLeases > 0 ? (
+                        <span>{formatMemoryStatus(item.memoryStatus)}</span>
+                        {leased ? (
                           <>
                             <span>·</span>
-                            <span>{tvv("secActiveLeases", { count: model.activeLeases })}</span>
+                            <span>{tvv("secActiveLeases", { count: item.activeLeases! })}</span>
                           </>
                         ) : null}
                       </div>
-                      {model.diskStatus === "downloading" || model.diskStatus === "verifying" ? (
+                      {inTransfer ? (
                         <div className="text-[11px] text-[var(--text-tertiary)]">
-                          {model.diskStatus === "verifying" ? tv("secVerifyingEllipsis") : `${progress}%`}
+                          {item.diskStatus === "verifying"
+                            ? tv("secVerifyingEllipsis")
+                            : `${pct}%`}
                         </div>
                       ) : null}
-                      {model.error ? (
-                        <div className="text-[11px] text-[var(--status-danger-fg)]">{model.error}</div>
+                      {item.error ? (
+                        <div className="text-[11px] text-[var(--status-danger-fg)]">
+                          {item.error}
+                        </div>
                       ) : null}
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
-                      {model.diskStatus === "not_installed" || model.diskStatus === "failed" ? (
+                      {needsDownload ? (
                         <Button
                           size="xs"
                           variant="secondary"
-                          disabled={isBusy}
+                          disabled={opRunning}
                           leftIcon={<Download className="size-3" />}
-                          onClick={() => void triggerModelAction(model.id, "download")}
+                          onClick={() => void dispatchLocalModelOp(item.id, "download")}
                         >
-                          {model.diskStatus === "failed" ? tv("composerRetry") : tv("secDownload")}
+                          {item.diskStatus === "failed" ? tv("composerRetry") : tv("secDownload")}
                         </Button>
                       ) : null}
-                      {model.diskStatus === "downloading" || model.diskStatus === "verifying" ? (
+                      {inTransfer ? (
                         <Button
                           size="xs"
                           variant="secondary"
-                          disabled={isBusy}
+                          disabled={opRunning}
                           leftIcon={<X className="size-3" />}
-                          onClick={() => void triggerModelAction(model.id, "cancel")}
+                          onClick={() => void dispatchLocalModelOp(item.id, "cancel")}
                         >
                           {tv("lvCancel")}
                         </Button>
                       ) : null}
-                      {model.diskStatus === "installed" &&
-                      (model.memoryStatus === "unloaded" || model.memoryStatus === "failed") ? (
+                      {canWarm ? (
                         <Button
                           size="xs"
                           variant="secondary"
-                          disabled={isBusy}
-                          onClick={() => void triggerModelAction(model.id, "warm")}
+                          disabled={opRunning}
+                          onClick={() => void dispatchLocalModelOp(item.id, "warm")}
                         >
                           {tv("secWarmUp")}
                         </Button>
                       ) : null}
-                      {model.diskStatus === "installed" && model.memoryStatus === "ready" ? (
+                      {canUnload ? (
                         <Button
                           size="xs"
                           variant="secondary"
-                          disabled={isBusy || Boolean(model.activeLeases && model.activeLeases > 0)}
-                          onClick={() => void triggerModelAction(model.id, "unload")}
+                          disabled={opRunning || leased}
+                          onClick={() => void dispatchLocalModelOp(item.id, "unload")}
                         >
                           {tv("secUnload")}
                         </Button>
@@ -1833,15 +1916,14 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
           </>
         ) : null}
 
-        {/* 4. Voice Interaction (Matches Figure 2 bottom section) */}
         <SectionLabel>{tv("secInteractionHeading")}</SectionLabel>
         <SettingsGroup>
-          {renderDeviceInputModeRow()}
+          {renderInputModeRow()}
 
           <SettingsRow
             title={tv("secPauseBeforeSend")}
             description={
-              endSilenceInvalid
+              silenceOutOfRange
                 ? tvv("secPauseInvalid", {
                     min: VOICE_MIN_END_SILENCE_MS,
                     max: VOICE_MAX_END_SILENCE_MS,
@@ -1859,14 +1941,14 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                     [VOICE_END_SILENCE_PRESETS.deep, tv("secPresetDeep")],
                   ] as const
                 ).map(([ms, label]) => {
-                  const selected = draft.endSilenceMs.trim() === String(ms);
+                  const active = draft.endSilenceMs.trim() === String(ms);
                   return (
                     <button
                       key={ms}
                       type="button"
-                      onClick={() => set("endSilenceMs", String(ms))}
+                      onClick={() => patchField("endSilenceMs", String(ms))}
                       className={`h-7 rounded-[8px] px-2 text-[11.5px] font-medium transition-colors ${
-                        selected
+                        active
                           ? "bg-[var(--text-primary)] text-[var(--bg-canvas)]"
                           : "bg-[var(--bg-surface-subtle)] text-[var(--text-primary)] hover:bg-[var(--border-hairline)]"
                       }`}
@@ -1882,9 +1964,9 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                     min={VOICE_MIN_END_SILENCE_MS}
                     max={VOICE_MAX_END_SILENCE_MS}
                     value={draft.endSilenceMs}
-                    onChange={(e) => set("endSilenceMs", e.target.value)}
+                    onChange={(ev) => patchField("endSilenceMs", ev.target.value)}
                     className={`bs-settings-input w-[74px] text-right tabular-nums ${
-                      endSilenceInvalid ? "border-[var(--status-danger-fg)]" : ""
+                      silenceOutOfRange ? "border-[var(--status-danger-fg)]" : ""
                     }`}
                   />
                   <span className="text-[11px] text-[var(--text-secondary)]">ms</span>
@@ -1901,7 +1983,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                 className="w-[170px]"
                 align="end"
                 value={draft.vad}
-                onValueChange={(next) => set("vad", next as VoiceVadMode)}
+                onValueChange={(next) => patchField("vad", next as VoiceVadMode)}
                 options={[
                   { value: "energy", label: tv("secVadEnergy") },
                   { value: "silero", label: tv("secVadSilero") },
@@ -1916,7 +1998,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
               <Switch
                 ariaLabel={tv("secAllowInterrupt")}
                 checked={draft.allowInterrupt}
-                onCheckedChange={(value) => set("allowInterrupt", value)}
+                onCheckedChange={(checked) => patchField("allowInterrupt", checked)}
               />
             }
           />
@@ -1928,24 +2010,25 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                 ariaLabel={tv("secRecoverNoise")}
                 checked={draft.recoverNoise}
                 disabled={!draft.allowInterrupt}
-                onCheckedChange={(value) => set("recoverNoise", value)}
+                onCheckedChange={(checked) => patchField("recoverNoise", checked)}
               />
             }
           />
         </SettingsGroup>
 
-        {/* Save Bar */}
         <div className="mt-4 flex flex-wrap items-center justify-end gap-2 px-1">
-          {feedback ? (
+          {saveFeedback ? (
             <span
-              role={feedback.ok ? "status" : "alert"}
+              role={saveFeedback.ok ? "status" : "alert"}
               className={`mr-auto text-[12px] ${
-                feedback.ok ? "text-[var(--status-success-fg)]" : "text-[var(--status-danger-fg)]"
+                saveFeedback.ok
+                  ? "text-[var(--status-success-fg)]"
+                  : "text-[var(--status-danger-fg)]"
               }`}
             >
-              {feedback.text}
+              {saveFeedback.text}
             </span>
-          ) : changed ? (
+          ) : hasUnsavedChanges ? (
             <span className="mr-auto text-[12px] text-[var(--text-tertiary)]">
               {tv("secUnsavedChanges")}
             </span>
@@ -1953,15 +2036,14 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
           <Button
             size="sm"
             variant="primary"
-            disabled={!changed || Boolean(busy) || endSilenceInvalid}
-            loading={busy === "save"}
-            onClick={() => void save()}
+            disabled={!hasUnsavedChanges || Boolean(ioBusy) || silenceOutOfRange}
+            loading={ioBusy === "save"}
+            onClick={() => void persistSettings()}
           >
             {tv("secSaveVoiceSettings")}
           </Button>
         </div>
 
-        {/* 5. Collapsible Advanced Settings & Diagnostics */}
         <details className="mt-5">
           <summary className="cursor-pointer select-none px-1 py-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
             {tv("secAdvancedSettings")}
@@ -1976,7 +2058,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                     className="bs-settings-input w-[240px]"
                     value={draft.narrationModel}
                     placeholder={tv("secSameAsBot")}
-                    onChange={(e) => set("narrationModel", e.target.value)}
+                    onChange={(ev) => patchField("narrationModel", ev.target.value)}
                   />
                 }
               />
@@ -1984,23 +2066,23 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                 <>
                   {(
                     [
-                      ["volcengineBaseUrl", "Base URL", DEFAULT_VOLCENGINE_BASE_URL],
+                      ["volcengineBaseUrl", "Base URL", VOLCENGINE_ORIGIN],
                       ["volcengineSttUrl", "STT WebSocket URL", tv("secOptionalCustomUrl")],
                       ["volcengineTtsUrl", "TTS WebSocket URL", tv("secOptionalCustomUrl")],
                       ["volcengineSttResourceId", "STT Resource ID", "volc.seedasr.sauc.duration"],
                       ["volcengineTtsResourceId", "TTS Resource ID", "seed-tts-2.0"],
                     ] as const
-                  ).map(([key, label, placeholder]) => (
+                  ).map(([fieldKey, title, placeholder]) => (
                     <SettingsRow
-                      key={key}
-                      title={label}
+                      key={fieldKey}
+                      title={title}
                       control={
                         <input
-                          aria-label={label}
+                          aria-label={title}
                           className="bs-settings-input w-[240px]"
-                          value={draft[key]}
+                          value={draft[fieldKey]}
                           placeholder={placeholder}
-                          onChange={(e) => set(key, e.target.value)}
+                          onChange={(ev) => patchField(fieldKey, ev.target.value)}
                         />
                       }
                     />
@@ -2015,13 +2097,13 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                       aria-label="Deepgram Base URL"
                       className="bs-settings-input w-[240px]"
                       value={draft.deepgramBaseUrl}
-                      placeholder={DEFAULT_DEEPGRAM_BASE_URL}
-                      onChange={(e) => set("deepgramBaseUrl", e.target.value)}
+                      placeholder={DEEPGRAM_ORIGIN}
+                      onChange={(ev) => patchField("deepgramBaseUrl", ev.target.value)}
                     />
                   }
                 />
               ) : null}
-              {renderMicrophoneDiagnostics()}
+              {renderMicEnvRow()}
             </SettingsGroup>
           </div>
         </details>

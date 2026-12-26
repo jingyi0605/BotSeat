@@ -1,22 +1,23 @@
-import { CircleHelp, Film, Image as ImageIcon, Music, Type } from "lucide-react";
+import { Film, Music, Type, Image as ImageIcon, CircleHelp, type LucideIcon } from "lucide-react";
 import { cn } from "../../lib/cn";
 
-/** "658B", "74kB", "1.2MB": compact attachment sizes matching OutcomeGo. */
+const BYTE_UNITS = ["byte", "kilobyte", "megabyte", "gigabyte"] as const;
+
+/** Formats byte counts into compact narrow labels such as "658B", "74kB", or "1.2MB". */
 export function formatAttachmentSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "";
-  const units = ["byte", "kilobyte", "megabyte", "gigabyte"] as const;
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
+  let scaled = bytes;
+  let unitIdx = 0;
+  for (; scaled >= 1024 && unitIdx < BYTE_UNITS.length - 1; unitIdx += 1) {
+    scaled /= 1024;
   }
+  const decimals = unitIdx === 0 || scaled >= 10 ? 0 : 1;
   return new Intl.NumberFormat("en", {
     style: "unit",
-    unit: units[unit],
+    unit: BYTE_UNITS[unitIdx],
     unitDisplay: "narrow",
-    maximumFractionDigits: unit === 0 || value >= 10 ? 0 : 1,
-  }).format(value);
+    maximumFractionDigits: decimals,
+  }).format(scaled);
 }
 
 export type FileGlyphVariant =
@@ -34,94 +35,138 @@ export type FileGlyphVariant =
   | "font"
   | "unknown";
 
-const EXTENSION_VARIANTS: Record<string, FileGlyphVariant> = {
-  doc: "docx",
-  docx: "docx",
-  key: "keynote",
-  numbers: "spreadsheet",
-  odp: "ppt",
-  ods: "spreadsheet",
-  odt: "docx",
-  otf: "font",
-  pages: "docx",
-  ppt: "ppt",
-  pptx: "ppt",
-  rtf: "docx",
-  ttf: "font",
-  woff: "font",
-  woff2: "font",
-  pdf: "pdf",
-  zip: "zip",
-  gz: "zip",
-  tgz: "zip",
-  tar: "zip",
-  "7z": "zip",
-  rar: "zip",
-  json: "json",
-  csv: "spreadsheet",
-  tsv: "spreadsheet",
-  xls: "spreadsheet",
-  xlsx: "spreadsheet",
-  md: "generic",
-  markdown: "generic",
-  txt: "generic",
-  log: "generic",
-  html: "generic",
-  xml: "generic",
-  yaml: "generic",
-  yml: "generic",
-  js: "generic",
-  ts: "generic",
-  tsx: "generic",
-  jsx: "generic",
-  py: "generic",
-  rs: "generic",
-  go: "generic",
-  sql: "generic",
-  sh: "generic",
-  css: "generic",
-  toml: "generic",
-  swift: "generic",
-  png: "image",
-  jpg: "image",
-  jpeg: "image",
-  gif: "image",
-  webp: "image",
-  heic: "image",
-  svg: "image",
-  bmp: "image",
-  avif: "image",
-  tif: "image",
-  tiff: "image",
-  mp4: "video",
-  mov: "video",
-  m4v: "video",
-  webm: "video",
-  mkv: "video",
-  mp3: "audio",
-  m4a: "audio",
-  wav: "audio",
-  aac: "audio",
-  ogg: "audio",
-  flac: "audio",
-  opus: "audio",
+const EXTENSIONS_BY_VARIANT: Readonly<Record<Exclude<FileGlyphVariant, "unknown">, readonly string[]>> = {
+  pdf: ["pdf"],
+  docx: ["doc", "docx", "odt", "pages", "rtf"],
+  ppt: ["ppt", "pptx", "odp"],
+  keynote: ["key"],
+  spreadsheet: ["xls", "xlsx", "csv", "tsv", "ods", "numbers"],
+  json: ["json"],
+  zip: ["zip", "gz", "tgz", "tar", "7z", "rar"],
+  font: ["ttf", "otf", "woff", "woff2"],
+  image: ["png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "bmp", "avif", "tif", "tiff"],
+  video: ["mp4", "mov", "m4v", "webm", "mkv"],
+  audio: ["mp3", "m4a", "wav", "aac", "ogg", "flac", "opus"],
+  generic: [
+    "md",
+    "markdown",
+    "txt",
+    "log",
+    "html",
+    "xml",
+    "yaml",
+    "yml",
+    "js",
+    "ts",
+    "tsx",
+    "jsx",
+    "py",
+    "rs",
+    "go",
+    "sql",
+    "sh",
+    "css",
+    "toml",
+    "swift",
+  ],
 };
 
-/** A file's icon comes from its name; a name with no known extension falls back to its MIME type. */
+const EXT_TO_VARIANT: ReadonlyMap<string, FileGlyphVariant> = (() => {
+  const lookup = new Map<string, FileGlyphVariant>();
+  for (const [variant, exts] of Object.entries(EXTENSIONS_BY_VARIANT)) {
+    for (const ext of exts) {
+      lookup.set(ext, variant as FileGlyphVariant);
+    }
+  }
+  return lookup;
+})();
+
+const STRIPED_VARIANTS: ReadonlySet<FileGlyphVariant> = new Set([
+  "pdf",
+  "docx",
+  "keynote",
+  "ppt",
+  "spreadsheet",
+]);
+
+const MEDIA_GLYPH_ICONS: Partial<Record<FileGlyphVariant, LucideIcon>> = {
+  image: ImageIcon,
+  video: Film,
+  audio: Music,
+  font: Type,
+  unknown: CircleHelp,
+};
+
+/** Infers the file glyph variant from the filename extension, falling back to MIME type. */
 export function fileGlyphVariant(fileName: string, mimeType = ""): FileGlyphVariant {
-  const dot = fileName.lastIndexOf(".");
-  const byName = EXTENSION_VARIANTS[dot > 0 ? fileName.slice(dot + 1).toLowerCase() : ""];
-  if (byName) return byName;
-  const mime = mimeType.toLowerCase();
-  if (mime === "application/pdf") return "pdf";
-  if (mime.startsWith("image/")) return "image";
-  if (mime.startsWith("video/")) return "video";
-  if (mime.startsWith("audio/")) return "audio";
-  if (mime.startsWith("text/")) return "generic";
+  const sep = fileName.lastIndexOf(".");
+  if (sep > 0) {
+    const ext = fileName.slice(sep + 1).toLowerCase();
+    const matched = EXT_TO_VARIANT.get(ext);
+    if (matched) return matched;
+  }
+  const normalizedMime = mimeType.toLowerCase();
+  if (normalizedMime === "application/pdf") return "pdf";
+  if (normalizedMime.startsWith("image/")) return "image";
+  if (normalizedMime.startsWith("video/")) return "video";
+  if (normalizedMime.startsWith("audio/")) return "audio";
+  if (normalizedMime.startsWith("text/")) return "generic";
   return "unknown";
 }
 
-/** A 40pt paper icon for a file: lines of ink and a colored band by type. */
+function renderPaperBody(variant: FileGlyphVariant, hasStripe: boolean) {
+  const IconComp = MEDIA_GLYPH_ICONS[variant];
+  if (IconComp) {
+    return (
+      <span className="bs-file-glyph-icon">
+        {variant === "unknown" ? (
+          <span className="text-[17px] font-normal leading-none">?</span>
+        ) : (
+          <IconComp className="size-4" strokeWidth={1.8} />
+        )}
+      </span>
+    );
+  }
+
+  if (variant === "zip") {
+    return (
+      <span className="flex flex-1 flex-col items-center gap-[3px] pt-1">
+        {[0, 1, 2, 3, 4].map((tooth) => (
+          <span
+            key={tooth}
+            className={cn(
+              "bs-file-glyph-ink h-[3px] w-[5px]",
+              tooth % 2 ? "translate-x-[2.5px]" : "-translate-x-[2.5px]",
+            )}
+          />
+        ))}
+      </span>
+    );
+  }
+
+  return (
+    <span className={cn("flex flex-col gap-[3px] p-1", hasStripe ? "h-7" : "flex-1")}>
+      <span className="bs-file-glyph-ink h-1 w-6" />
+      {hasStripe ? (
+        <span className="flex h-[11px] gap-[2px]">
+          <span className="flex w-[11px] flex-col gap-[3px]">
+            <span className="bs-file-glyph-ink h-1 w-[11px]" />
+            <span className="bs-file-glyph-ink h-1 w-[11px]" />
+          </span>
+          <span className="bs-file-glyph-ink h-[11px] w-[11px]" />
+        </span>
+      ) : (
+        <>
+          <span className="bs-file-glyph-ink h-1 w-5" />
+          <span className="bs-file-glyph-ink h-1 w-6" />
+          <span className="bs-file-glyph-ink h-1 w-4" />
+        </>
+      )}
+    </span>
+  );
+}
+
+/** Paper sheet file thumbnail with type-specific ink graphics and optional color stripe. */
 export function FileGlyph({
   variant,
   className,
@@ -129,68 +174,12 @@ export function FileGlyph({
   variant: FileGlyphVariant;
   className?: string;
 }) {
-  const striped =
-    variant === "pdf" ||
-    variant === "docx" ||
-    variant === "keynote" ||
-    variant === "ppt" ||
-    variant === "spreadsheet";
-  const Glyph =
-    variant === "image"
-      ? ImageIcon
-      : variant === "video"
-        ? Film
-        : variant === "audio"
-          ? Music
-          : variant === "font"
-            ? Type
-            : variant === "unknown"
-              ? CircleHelp
-              : null;
+  const hasStripe = STRIPED_VARIANTS.has(variant);
   return (
-    <span aria-hidden className={cn("bs-file-glyph", className)} data-variant={variant}>
+    <span className={cn("bs-file-glyph", className)} data-variant={variant} aria-hidden>
       <span className="bs-file-glyph-paper">
-        {Glyph ? (
-          <span className="bs-file-glyph-icon">
-            {variant === "unknown" ? (
-              <span className="text-[17px] font-normal leading-none">?</span>
-            ) : (
-              <Glyph className="size-4" strokeWidth={1.8} />
-            )}
-          </span>
-        ) : variant === "zip" ? (
-          <span className="flex flex-1 flex-col items-center gap-[3px] pt-1">
-            {[0, 1, 2, 3, 4].map((index) => (
-              <span
-                className={cn(
-                  "bs-file-glyph-ink h-[3px] w-[5px]",
-                  index % 2 ? "translate-x-[2.5px]" : "-translate-x-[2.5px]",
-                )}
-                key={index}
-              />
-            ))}
-          </span>
-        ) : (
-          <span className={cn("flex flex-col gap-[3px] p-1", striped ? "h-7" : "flex-1")}>
-            <span className="bs-file-glyph-ink h-1 w-6" />
-            {striped ? (
-              <span className="flex h-[11px] gap-[2px]">
-                <span className="flex w-[11px] flex-col gap-[3px]">
-                  <span className="bs-file-glyph-ink h-1 w-[11px]" />
-                  <span className="bs-file-glyph-ink h-1 w-[11px]" />
-                </span>
-                <span className="bs-file-glyph-ink h-[11px] w-[11px]" />
-              </span>
-            ) : (
-              <>
-                <span className="bs-file-glyph-ink h-1 w-5" />
-                <span className="bs-file-glyph-ink h-1 w-6" />
-                <span className="bs-file-glyph-ink h-1 w-4" />
-              </>
-            )}
-          </span>
-        )}
-        {striped ? <span className="bs-file-glyph-stripe" data-variant={variant} /> : null}
+        {renderPaperBody(variant, hasStripe)}
+        {hasStripe ? <span className="bs-file-glyph-stripe" data-variant={variant} /> : null}
       </span>
     </span>
   );

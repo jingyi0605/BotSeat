@@ -4,7 +4,7 @@
 
 ## 简介
 
-在 `botseat-rs` 轻量化重写过程中，原版 `OutcomeGo` 的个人 WhatsApp 账号插件（`packages/plugins/whatsapp` `v1.0.13`）曾被归并至 `FP-075`（Pipedream / Composio 托管目录）。但 Pipedream / Composio 并不支持通过二维码配对个人 WhatsApp 账号，也不支持在收到新消息时实时唤醒机器人。
+在早期规划中，个人 WhatsApp 账号连接能力曾被归并至 `FP-075`（Pipedream / Composio 托管目录）。但 Pipedream / Composio 并不支持通过二维码配对个人 WhatsApp 账号，也不支持在收到新消息时实时唤醒机器人。
 
 当前 `botseat-rs` 缺少四块基础支撑：
 1. `StdioMcpClient` 每次调用拉起子进程并在结束时销毁，无法维持常驻进程供 WhatsApp 后台持续同步；

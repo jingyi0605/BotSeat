@@ -1,5 +1,5 @@
 //! Mail server endpoint parsing, provider auto-detection (known table + MX + Thunderbird ISPDB),
-//! and owner address validation. Mirrors `OutcomeGo/packages/plugins/email/connector/settings.ts`.
+//! and owner address validation.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -197,7 +197,7 @@ const UNSUPPORTED_PROVIDERS: &[UnsupportedProvider] = &[
     UnsupportedProvider {
         domains: &["proton.me", "protonmail.com", "pm.me", "protonmail.ch"],
         mx_suffixes: &["protonmail.ch"],
-        reason: "Proton Mail needs Proton Mail Bridge (paid plans). Run Bridge where the Bot computer can reach it, then enter its IMAP and SMTP addresses (for example imap://bridge-host:1143 and smtp://bridge-host:1025) and the Bridge password.",
+        reason: "Paid Proton Mail accounts require Proton Mail Bridge for standard mail clients. Deploy Bridge on a host reachable by the Bot computer, then fill in its IMAP/SMTP endpoints (e.g., imap://bridge-host:1143, smtp://bridge-host:1025) together with the Bridge-generated password.",
     },
 ];
 

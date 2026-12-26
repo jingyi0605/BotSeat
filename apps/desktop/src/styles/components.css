@@ -2495,7 +2495,7 @@
   }
 
   /* ==========================================================================
-   * Floating Settings Modal (inspired by OutcomeGo, styled with BotSeat tokens)
+   * Floating Settings Modal (styled with BotSeat tokens)
    * ======================================================================== */
   .bs-settings-modal {
     position: fixed;
@@ -3297,7 +3297,7 @@
     background: rgba(255, 255, 255, 0.03);
   }
 
-  /* OutcomeGo-style detail blocks (plugin detail + online app install page) */
+  /* Structured detail blocks (plugin detail + online app install page) */
   .bs-detail-lead {
     margin-top: 16px;
     max-width: 720px;
@@ -3511,7 +3511,7 @@
     min-height: 58px;
   }
 
-  /* Plugin connection panel (Spec 010.1 / OutcomeGo-inspired wide card) */
+  /* Plugin connection panel (Spec 010.1 wide card layout) */
   .bs-plugin-conn-section {
     margin-top: 24px;
     padding-top: 20px;

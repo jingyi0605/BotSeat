@@ -8,7 +8,7 @@ const AGE_UNITS = [
   ["minute", 60],
 ] as const;
 
-/** Relative age matching OutcomeGo's activityAge (e.g. "1 day ago", "2 hours ago"). */
+/** Format a human-readable relative age label (e.g. "1 day ago", "2 hours ago"). */
 export function libraryRelativeAge(
   at: string,
   now: number,

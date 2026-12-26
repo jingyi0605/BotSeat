@@ -10,7 +10,7 @@
 2. **托管引擎资产构建、签名与发布**：构建并签名发布 macOS（`arm64` / `x86_64`）托管 Lima 运行时与固定 Ubuntu Jammy 镜像，以及 Windows x64 可复现 WSL2 rootfs（`botseat-engine-windows-x86_64.tar.gz`），登记第三方组件清单 `THIRD-PARTY-NOTICES` 与 `SHA256SUMS` / `.sigstore.json`。
 3. **CLI 断点续传校验下载与托管引擎自安装**：为 `botseat-cli` 补齐支持 HTTP `Range` 断点续传、`SHA256SUMS` 与 Sigstore 验签的引擎资产下载器；使 `ManagedLimaEngine` 在无宿主机 Docker 和 `limactl` 的干净 macOS 上自动拉取、验签、解压并独立运行私有 `limactl` + `LIMA_HOME` + Apple `vz` VM，使 `ManagedWslEngine` 自动拉取、验签并导入私有 `botseat-engine` WSL2 分发版。
 4. **一键安装脚本作为发布资产**：生成并随 Release 发布 `install.sh` 与 `install.ps1`（同步纳入 `SHA256SUMS` 与 `.sigstore.json`），支持在线或指定发布源自动下载校验 `botseat` CLI 并拉起 `botseat install`。
-5. **托管引擎故障恢复与兼容兜底（阶段 5）**：移植原版 `OutcomeGo` 最终修复（`a34466a0f`、`0447423e8`、`82b62bfdd`），补齐 Windows WSL2 NAT 探测 `wsl --update` 重试与只读 `.wslconfig` 兜底、Store/MSI WSL `VirtualMachinePlatform`-only 兼容与过期重启状态自动回退、macOS Lima 首次启动失败后残留实例安全续启/归属校验重建，并核验 `feb1a8fdd` 下载停滞超时与 Range 断点续传对等性。
+5. **托管引擎故障恢复与兼容兜底（阶段 5）**：补齐 Windows WSL2 NAT 探测 `wsl --update` 重试与只读 `.wslconfig` 兜底、Store/MSI WSL `VirtualMachinePlatform`-only 兼容与过期重启状态自动回退、macOS Lima 首次启动失败后残留实例安全续启/归属校验重建，并核验下载停滞超时与 HTTP `Range` 断点续传的完备性。
 
 ## 文档导航
 

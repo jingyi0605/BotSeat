@@ -272,7 +272,7 @@ pub async fn put_connection_configuration(
             _ => {}
         }
     }
-    // Clear stale OAuth session tokens when configuration changes (aligned with OutcomeGo).
+    // Clear stale OAuth session tokens when configuration changes.
     sec_map.remove("oauth");
 
     let validated_cb_mode = match req.oauth_callback_mode.as_deref() {

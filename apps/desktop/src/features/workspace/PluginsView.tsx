@@ -1924,7 +1924,7 @@ function PluginDetailPanel({
             <div className="bs-plugin-detail-inner">
               {!selectedConnectionId && (
                 <>
-                  {/* Hero header (OutcomeGo-inspired wide layout) */}
+                  {/* Wide plugin detail hero header */}
                   <div className="bs-plugin-detail-hero">
                     <div className="flex items-start gap-4 min-w-0 flex-1">
                       <PluginMark plugin={plugin} size="lg" locale={locale} />

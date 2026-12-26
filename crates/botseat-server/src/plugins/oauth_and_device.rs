@@ -267,7 +267,7 @@ pub async fn start_oauth(
     };
 
     // If not forced and no custom state was provided, reuse an identical unexpired pending flow
-    // for the same connection/session/mode/redirectUri/endpoints/scope (aligned with OutcomeGo).
+    // for the same connection/session/mode/redirectUri/endpoints/scope.
     if !req.force && req.state.is_none() {
         let now = Utc::now();
         let existing = {
@@ -383,7 +383,7 @@ pub async fn start_oauth(
                 scope: req.scope,
                 callback_mode,
                 authorization_url: authorization_url.clone(),
-                // Aligned with OutcomeGo's 15-minute OAuth state lifetime.
+                // 15-minute OAuth state lifetime.
                 expires_at: now + Duration::minutes(15),
             },
         );
@@ -1512,7 +1512,7 @@ pub async fn poll_device_link(
                 .map(|d| d.with_timezone(&Utc))
                 .unwrap_or(now);
 
-            // Aligned with OutcomeGo `deviceLinkTransition`: deadline -> session fence -> readiness.
+            // Device link state transition order: deadline -> session fence -> readiness.
             if now >= fixed_expires {
                 repo.update_device_link_state(id, None, Some(PluginConnectionStatus::Disconnected))
                     .await?;

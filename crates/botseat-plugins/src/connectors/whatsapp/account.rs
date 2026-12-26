@@ -1,4 +1,4 @@
-//! WhatsApp account lifecycle state machine (`Spec 010.5`, matching `OutcomeGo/connector/account.ts`).
+//! WhatsApp account lifecycle state machine (`Spec 010.5`).
 //!
 //! Single owner for pairing, background sync, and serialized writes.
 //! Reads (`read`, `status`) do NOT queue behind writes and never send read receipts.

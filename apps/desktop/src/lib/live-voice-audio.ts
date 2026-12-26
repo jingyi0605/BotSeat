@@ -7,18 +7,24 @@ import {
   type OpusEncoderHandle,
 } from "libopus-wasm";
 import {
-  decodeVoiceFrame,
-  encodeVoiceFrame,
   VOICE_INPUT_SAMPLE_RATE,
   VOICE_OUTPUT_SAMPLE_RATE,
+  decodeVoiceFrame,
+  encodeVoiceFrame,
 } from "./live-voice-transport";
 import type { Locale } from "./theme";
 
-const resolveCaptureWorkletUrl = (): URL =>
-  new URL(
-    `${import.meta.env?.BASE_URL ?? "/"}worklets/live-voice-capture.js`,
-    typeof document !== "undefined" ? document.baseURI : "http://localhost/",
-  );
+const UPLINK_OPUS_FRAME_SAMPLES = 960;
+const DOWNLINK_OPUS_FRAME_SAMPLES = 480;
+const INT16_SCALE = 32768;
+const IDLE_DEBOUNCE_MS = 450;
+const SCHEDULE_LEAD_SEC = 0.02;
+
+function getCaptureWorkletModuleUrl(): URL {
+  const basePath = import.meta.env?.BASE_URL ?? "/";
+  const originBase = typeof document !== "undefined" ? document.baseURI : "http://localhost/";
+  return new URL(`${basePath}worklets/live-voice-capture.js`, originBase);
+}
 
 export type MicrophoneCapabilityStatus = "available" | "insecure_context" | "unsupported";
 
@@ -29,105 +35,96 @@ export interface MicrophoneCapabilityAssessment {
   hasGetUserMedia: boolean;
 }
 
-export function assessMicrophoneCapability(env?: {
+export function assessMicrophoneCapability(overrides?: {
   isSecureContext?: boolean;
   hasGetUserMedia?: boolean;
 }): MicrophoneCapabilityAssessment {
-  const isSecureContext =
-    env?.isSecureContext !== undefined
-      ? env.isSecureContext
-      : typeof window !== "undefined"
-        ? window.isSecureContext !== false
-        : true;
-  const hasGetUserMedia =
-    env?.hasGetUserMedia !== undefined
-      ? env.hasGetUserMedia
-      : typeof navigator !== "undefined" &&
-        typeof navigator.mediaDevices?.getUserMedia === "function";
+  const secure =
+    overrides?.isSecureContext ??
+    (typeof window === "undefined" ? true : window.isSecureContext !== false);
+  const mediaApiReady =
+    overrides?.hasGetUserMedia ??
+    (typeof navigator !== "undefined" &&
+      typeof navigator.mediaDevices?.getUserMedia === "function");
 
-  if (!isSecureContext) {
-    return {
-      status: "insecure_context",
-      canCapture: false,
-      isSecureContext: false,
-      hasGetUserMedia,
-    };
+  let status: MicrophoneCapabilityStatus = "available";
+  if (!secure) {
+    status = "insecure_context";
+  } else if (!mediaApiReady) {
+    status = "unsupported";
   }
-  if (!hasGetUserMedia) {
-    return {
-      status: "unsupported",
-      canCapture: false,
-      isSecureContext: true,
-      hasGetUserMedia: false,
-    };
-  }
+
   return {
-    status: "available",
-    canCapture: true,
-    isSecureContext: true,
-    hasGetUserMedia: true,
+    status,
+    canCapture: status === "available",
+    isSecureContext: secure,
+    hasGetUserMedia: mediaApiReady,
   };
 }
 
 export function formatVoiceMicrophoneError(
-  error: unknown,
+  cause: unknown,
   locale: Locale = "zh-CN",
-  capability: MicrophoneCapabilityAssessment = assessMicrophoneCapability(),
+  assessment: MicrophoneCapabilityAssessment = assessMicrophoneCapability(),
 ): string {
-  const zh = locale === "zh-CN";
-  if (capability.status === "insecure_context") {
-    return zh
-      ? "浏览器麦克风采集需要 HTTPS 或 localhost，文字对话仍可正常使用。"
-      : "Microphone capture requires HTTPS or localhost. Text chat continues to work.";
+  const isZh = locale === "zh-CN";
+  if (assessment.status === "insecure_context") {
+    return isZh
+      ? "语音输入需要在 HTTPS 或本机 localhost 环境下启用，文本聊天不受影响。"
+      : "Voice input needs HTTPS or localhost to access the microphone. Text messaging remains available.";
   }
-  if (capability.status === "unsupported") {
-    return zh
-      ? "当前浏览器不支持麦克风采集，文字对话仍可正常使用。"
-      : "This browser does not support microphone capture. Text chat continues to work.";
+  if (assessment.status === "unsupported") {
+    return isZh
+      ? "当前运行环境未提供麦克风采集接口，仍可正常使用文字聊天。"
+      : "Microphone recording is unavailable in this environment. You can still send text messages.";
   }
-  const name = error instanceof Error ? error.name : "";
-  if (name === "NotAllowedError" || name === "SecurityError") {
-    return zh
-      ? "麦克风权限被拒绝，请在浏览器站点设置和系统隐私设置中允许麦克风访问后重试。"
-      : "Microphone access was blocked. Allow microphone permission in browser and system settings, then try again.";
+
+  const errName = cause instanceof Error ? cause.name : "";
+  if (errName === "NotAllowedError" || errName === "SecurityError") {
+    return isZh
+      ? "未获得麦克风访问授权，请在浏览器和系统隐私设置中开启后重试。"
+      : "Microphone permission was denied. Enable access in browser and OS privacy settings, then retry.";
   }
-  if (name === "NotFoundError") {
-    return zh ? "未检测到可用的麦克风设备。" : "No microphone device was found.";
+  if (errName === "NotFoundError") {
+    return isZh ? "没有找到可用的麦克风输入设备。" : "No active microphone input device detected.";
   }
-  return error instanceof Error && error.message
-    ? error.message
-    : zh
-      ? "无法打开麦克风，请检查设备与权限设置。"
-      : "Could not open microphone. Check device and permissions.";
+  if (cause instanceof Error && cause.message) {
+    return cause.message;
+  }
+  return isZh
+    ? "打开麦克风失败，请确认设备连接和权限配置。"
+    : "Failed to initialize the microphone. Verify your hardware and permission settings.";
 }
 
 export async function openMicrophone(options?: {
   signal?: AbortSignal;
 }): Promise<{ stream: MediaStream; usedFallback: boolean }> {
   options?.signal?.throwIfAborted();
-  const preferred: MediaTrackConstraints = {
+  const voiceConstraints: MediaTrackConstraints = {
     channelCount: 1,
     echoCancellation: true,
     noiseSuppression: true,
     autoGainControl: true,
   };
-  let stream: MediaStream;
+
+  let mediaStream: MediaStream;
   let usedFallback = false;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: preferred });
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: voiceConstraints });
   } catch (err) {
-    const name = err instanceof Error ? err.name : "";
-    if (name === "NotAllowedError" || name === "SecurityError" || name === "NotFoundError") {
+    const code = err instanceof Error ? err.name : "";
+    if (code === "NotAllowedError" || code === "SecurityError" || code === "NotFoundError") {
       throw err;
     }
     usedFallback = true;
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
   }
+
   if (options?.signal?.aborted) {
-    for (const track of stream.getTracks()) track.stop();
+    mediaStream.getTracks().forEach((track) => track.stop());
     options.signal.throwIfAborted();
   }
-  return { stream, usedFallback };
+  return { stream: mediaStream, usedFallback };
 }
 
 export interface LiveVoiceAudioEvents {
@@ -136,9 +133,6 @@ export interface LiveVoiceAudioEvents {
   onPlaybackStopped?: () => void;
   onPlaybackIdle?: () => void;
 }
-
-const PLAYBACK_IDLE_MS = 450;
-const PLAYBACK_START_LEAD_S = 0.02;
 
 export interface PlaybackSourceHandle {
   stop: (when: number) => void;
@@ -150,17 +144,17 @@ export interface PlaybackBackend {
   schedule: (samples: Float32Array, startAt: number, onEnded: () => void) => PlaybackSourceHandle;
 }
 
-interface ScheduledPlaybackItem {
+interface QueuedPlaybackChunk {
   generation: number;
   sequence: number;
   samples: Float32Array;
-  startAt: number;
-  duration: number;
-  handle: PlaybackSourceHandle;
-  acked: boolean;
+  startSec: number;
+  lengthSec: number;
+  source: PlaybackSourceHandle;
+  acknowledged: boolean;
 }
 
-interface HeldPlaybackItem {
+interface BufferedHoldChunk {
   generation: number;
   sequence: number;
   samples: Float32Array;
@@ -173,477 +167,543 @@ export interface PlaybackSchedulerEvents {
 }
 
 /**
- * Manages ordered output frame playback with lossless hold/resume cursor freezing
- * and generation invalidation, independent of the microphone capture graph.
+ * Schedules decoded downlink audio frames on an AudioContext timeline,
+ * supporting seamless pause/resume with sample-level tail slicing and
+ * generation-based cancellation decoupled from microphone capture.
  */
 export class PlaybackOutputScheduler {
-  private playbackCursor = 0;
-  private scheduledItems = new Set<ScheduledPlaybackItem>();
-  private heldItems: HeldPlaybackItem[] = [];
-  private heldGen: number | null = null;
-  private stoppedGen = -1;
-  private idleTimer: ReturnType<typeof setTimeout> | null = null;
-  private closed = false;
+  private cursorSec = 0;
+  private activeQueue = new Set<QueuedPlaybackChunk>();
+  private pausedFrames: BufferedHoldChunk[] = [];
+  private pausedGeneration: number | null = null;
+  private haltedGeneration = -1;
+  private idleHandle: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
 
   constructor(
     private readonly backend: PlaybackBackend,
-    private readonly events: PlaybackSchedulerEvents = {},
-    private readonly sampleRate: number = VOICE_OUTPUT_SAMPLE_RATE,
-    private readonly idleMs: number = PLAYBACK_IDLE_MS,
+    private readonly hooks: PlaybackSchedulerEvents = {},
+    private readonly outputRate: number = VOICE_OUTPUT_SAMPLE_RATE,
+    private readonly idleDelayMs: number = IDLE_DEBOUNCE_MS,
   ) {}
 
   get isHeld(): boolean {
-    return this.heldGen !== null;
+    return this.pausedGeneration !== null;
   }
 
   get heldGeneration(): number | null {
-    return this.heldGen;
+    return this.pausedGeneration;
   }
 
   get stoppedGeneration(): number {
-    return this.stoppedGen;
+    return this.haltedGeneration;
   }
 
   get scheduledCount(): number {
-    return this.scheduledItems.size;
+    return this.activeQueue.size;
   }
 
   get heldCount(): number {
-    return this.heldItems.length;
+    return this.pausedFrames.length;
   }
 
-  enqueueFrame(generation: number, sequence: number, samples: Float32Array): void {
-    if (this.closed || generation <= this.stoppedGen || samples.length === 0) return;
-
-    if (this.heldGen !== null) {
-      if (generation === this.heldGen) {
-        this.heldItems.push({ generation, sequence, samples });
-        return;
-      }
-      if (generation < this.heldGen) return;
-      this.heldGen = null;
-      this.heldItems = [];
+  enqueueFrame(generation: number, sequence: number, pcmSamples: Float32Array): void {
+    if (this.disposed || pcmSamples.length === 0 || generation <= this.haltedGeneration) {
+      return;
     }
 
-    this.scheduleItem(generation, sequence, samples);
+    if (this.pausedGeneration !== null) {
+      if (generation < this.pausedGeneration) return;
+      if (generation === this.pausedGeneration) {
+        this.pausedFrames.push({ generation, sequence, samples: pcmSamples });
+        return;
+      }
+      this.pausedGeneration = null;
+      this.pausedFrames = [];
+    }
+
+    this.dispatchChunk(generation, sequence, pcmSamples);
   }
 
   hold(generation: number): boolean {
-    if (this.closed || generation <= this.stoppedGen) return false;
-    if (this.heldGen === generation) return true;
+    if (this.disposed || generation <= this.haltedGeneration) return false;
+    if (this.pausedGeneration === generation) return true;
 
-    this.cancelIdleTimer();
-    const now = this.backend.currentTime();
-    const ordered = [...this.scheduledItems].sort((a, b) => a.sequence - b.sequence);
-    const preserved: HeldPlaybackItem[] = [];
+    this.clearIdleHandle();
+    const nowSec = this.backend.currentTime();
+    const sorted = Array.from(this.activeQueue).sort((lhs, rhs) => lhs.sequence - rhs.sequence);
+    const retained: BufferedHoldChunk[] = [];
 
-    for (const item of ordered) {
-      item.handle.clearOnEnded();
-      try {
-        item.handle.stop(now);
-      } catch {
-        /* Source may already have ended. */
+    for (const chunk of sorted) {
+      this.stopSourceSafely(chunk.source, nowSec);
+      this.activeQueue.delete(chunk);
+
+      if (chunk.generation !== generation) continue;
+
+      const tail = this.extractUnplayedSamples(chunk, nowSec);
+      if (tail) {
+        retained.push({
+          generation: chunk.generation,
+          sequence: chunk.sequence,
+          samples: tail,
+        });
+      } else {
+        this.emitAck(chunk);
       }
-      this.scheduledItems.delete(item);
-
-      if (item.generation !== generation) continue;
-
-      const endAt = item.startAt + item.duration;
-      if (now >= endAt) {
-        if (!item.acked) {
-          item.acked = true;
-          this.events.onPlaybackAck?.(item.generation, item.sequence);
-        }
-        continue;
-      }
-
-      if (now > item.startAt) {
-        const playedSamples = Math.min(
-          item.samples.length,
-          Math.floor((now - item.startAt) * this.sampleRate),
-        );
-        const remaining = item.samples.slice(playedSamples);
-        if (remaining.length > 0) {
-          preserved.push({ generation: item.generation, sequence: item.sequence, samples: remaining });
-        } else if (!item.acked) {
-          item.acked = true;
-          this.events.onPlaybackAck?.(item.generation, item.sequence);
-        }
-        continue;
-      }
-
-      preserved.push({ generation: item.generation, sequence: item.sequence, samples: item.samples });
     }
 
-    const existing = this.heldItems.filter((item) => item.generation === generation);
-    this.heldItems = [...preserved, ...existing];
-    this.heldGen = generation;
-    this.playbackCursor = now;
+    const carried = this.pausedFrames.filter((entry) => entry.generation === generation);
+    this.pausedFrames = [...retained, ...carried];
+    this.pausedGeneration = generation;
+    this.cursorSec = nowSec;
     return true;
   }
 
   resume(generation: number): boolean {
-    if (this.closed || generation <= this.stoppedGen || this.heldGen !== generation) {
+    if (
+      this.disposed ||
+      generation <= this.haltedGeneration ||
+      this.pausedGeneration !== generation
+    ) {
       return false;
     }
 
-    const toResume = this.heldItems.filter((item) => item.generation === generation);
-    this.heldItems = [];
-    this.heldGen = null;
-    this.playbackCursor = this.backend.currentTime();
+    const pending = this.pausedFrames.filter((entry) => entry.generation === generation);
+    this.pausedFrames = [];
+    this.pausedGeneration = null;
+    this.cursorSec = this.backend.currentTime();
 
-    for (const item of toResume) {
-      this.scheduleItem(item.generation, item.sequence, item.samples);
+    for (const entry of pending) {
+      this.dispatchChunk(entry.generation, entry.sequence, entry.samples);
     }
-    if (toResume.length === 0 && this.scheduledItems.size === 0) {
-      this.scheduleIdle();
+    if (pending.length === 0 && this.activeQueue.size === 0) {
+      this.armIdleCheck();
     }
     return true;
   }
 
   stop(stoppedGeneration?: number): void {
-    if (stoppedGeneration !== undefined) {
-      this.stoppedGen = Math.max(this.stoppedGen, stoppedGeneration);
+    if (stoppedGeneration !== undefined && stoppedGeneration > this.haltedGeneration) {
+      this.haltedGeneration = stoppedGeneration;
     }
-    this.cancelIdleTimer();
-    const now = this.backend.currentTime();
-    for (const item of this.scheduledItems) {
-      item.handle.clearOnEnded();
-      try {
-        item.handle.stop(now);
-      } catch {
-        /* Source may already have ended. */
-      }
+    this.clearIdleHandle();
+    const nowSec = this.backend.currentTime();
+    for (const chunk of this.activeQueue) {
+      this.stopSourceSafely(chunk.source, nowSec);
     }
-    this.scheduledItems.clear();
-    this.heldItems = [];
-    this.heldGen = null;
-    this.playbackCursor = now;
-    this.events.onPlaybackStopped?.();
+    this.activeQueue.clear();
+    this.pausedFrames = [];
+    this.pausedGeneration = null;
+    this.cursorSec = nowSec;
+    this.hooks.onPlaybackStopped?.();
   }
 
   close(): void {
-    this.closed = true;
+    this.disposed = true;
     this.stop();
   }
 
-  private scheduleItem(generation: number, sequence: number, samples: Float32Array): void {
-    const now = this.backend.currentTime();
-    this.playbackCursor = Math.max(this.playbackCursor, now + PLAYBACK_START_LEAD_S);
-    const startAt = this.playbackCursor;
-    const duration = samples.length / this.sampleRate;
-    this.playbackCursor += duration;
-    this.cancelIdleTimer();
+  private dispatchChunk(generation: number, sequence: number, samples: Float32Array): void {
+    const earliest = this.backend.currentTime() + SCHEDULE_LEAD_SEC;
+    if (this.cursorSec < earliest) {
+      this.cursorSec = earliest;
+    }
+    const startSec = this.cursorSec;
+    const lengthSec = samples.length / this.outputRate;
+    this.cursorSec = startSec + lengthSec;
+    this.clearIdleHandle();
 
-    const item: ScheduledPlaybackItem = {
+    const chunk: QueuedPlaybackChunk = {
       generation,
       sequence,
       samples,
-      startAt,
-      duration,
-      handle: { stop: () => {}, clearOnEnded: () => {} },
-      acked: false,
+      startSec,
+      lengthSec,
+      source: { stop: () => undefined, clearOnEnded: () => undefined },
+      acknowledged: false,
     };
 
-    item.handle = this.backend.schedule(samples, startAt, () => {
-      if (!this.scheduledItems.delete(item)) return;
-      if (!item.acked && item.generation > this.stoppedGen) {
-        item.acked = true;
-        this.events.onPlaybackAck?.(item.generation, item.sequence);
+    chunk.source = this.backend.schedule(samples, startSec, () => {
+      if (!this.activeQueue.delete(chunk)) return;
+      if (chunk.generation > this.haltedGeneration) {
+        this.emitAck(chunk);
       }
-      if (this.scheduledItems.size === 0 && this.heldGen === null) {
-        this.scheduleIdle();
+      if (this.activeQueue.size === 0 && this.pausedGeneration === null) {
+        this.armIdleCheck();
       }
     });
-    this.scheduledItems.add(item);
+    this.activeQueue.add(chunk);
   }
 
-  private cancelIdleTimer(): void {
-    if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = null;
+  private extractUnplayedSamples(chunk: QueuedPlaybackChunk, nowSec: number): Float32Array | null {
+    const finishSec = chunk.startSec + chunk.lengthSec;
+    if (nowSec >= finishSec) return null;
+    if (nowSec <= chunk.startSec) return chunk.samples;
+
+    const consumed = Math.min(
+      chunk.samples.length,
+      Math.floor((nowSec - chunk.startSec) * this.outputRate),
+    );
+    const tail = chunk.samples.slice(consumed);
+    return tail.length > 0 ? tail : null;
   }
 
-  private scheduleIdle(): void {
-    this.cancelIdleTimer();
-    this.idleTimer = setTimeout(() => {
-      this.idleTimer = null;
-      if (!this.closed && this.scheduledItems.size === 0 && this.heldGen === null) {
-        this.events.onPlaybackIdle?.();
+  private emitAck(chunk: QueuedPlaybackChunk): void {
+    if (chunk.acknowledged) return;
+    chunk.acknowledged = true;
+    this.hooks.onPlaybackAck?.(chunk.generation, chunk.sequence);
+  }
+
+  private stopSourceSafely(handle: PlaybackSourceHandle, atSec: number): void {
+    handle.clearOnEnded();
+    try {
+      handle.stop(atSec);
+    } catch {
+      // Node may already have stopped naturally.
+    }
+  }
+
+  private clearIdleHandle(): void {
+    if (this.idleHandle !== null) {
+      clearTimeout(this.idleHandle);
+      this.idleHandle = null;
+    }
+  }
+
+  private armIdleCheck(): void {
+    this.clearIdleHandle();
+    this.idleHandle = setTimeout(() => {
+      this.idleHandle = null;
+      if (!this.disposed && this.activeQueue.size === 0 && this.pausedGeneration === null) {
+        this.hooks.onPlaybackIdle?.();
       }
-    }, this.idleMs);
+    }, this.idleDelayMs);
   }
 }
 
 export class LiveVoiceAudio {
-  private stream: MediaStream | null = null;
-  private context: AudioContext | null = null;
-  private source: MediaStreamAudioSourceNode | null = null;
-  private processor: AudioWorkletNode | ScriptProcessorNode | null = null;
-  private captureSink: GainNode | null = null;
-  private output: GainNode | null = null;
-  private encoder: OpusEncoderHandle | null = null;
-  private decoder: OpusDecoderHandle | null = null;
-  private scheduler: PlaybackOutputScheduler | null = null;
-  private captureSamples: Float32Array<ArrayBufferLike> = new Float32Array(0);
-  private inputSequence = 0;
-  private microphoneMuted = false;
-  private speakerMuted = false;
-  private captureStreaming = true;
-  private closed = false;
+  private mediaStream: MediaStream | null = null;
+  private audioCtx: AudioContext | null = null;
+  private micNode: MediaStreamAudioSourceNode | null = null;
+  private captureNode: AudioWorkletNode | ScriptProcessorNode | null = null;
+  private silentSink: GainNode | null = null;
+  private speakerGain: GainNode | null = null;
+  private opusEncoder: OpusEncoderHandle | null = null;
+  private opusDecoder: OpusDecoderHandle | null = null;
+  private outputScheduler: PlaybackOutputScheduler | null = null;
+  private pendingPcm: Float32Array<ArrayBufferLike> = new Float32Array(0);
+  private uplinkSeq = 0;
+  private micMuted = false;
+  private outMuted = false;
+  private uplinkEnabled = true;
+  private isClosed = false;
 
   constructor(
-    private readonly events: LiveVoiceAudioEvents = {},
+    private readonly callbacks: LiveVoiceAudioEvents = {},
     private readonly locale: Locale = "zh-CN",
   ) {}
 
   get stoppedGeneration(): number {
-    return this.scheduler?.stoppedGeneration ?? -1;
+    return this.outputScheduler?.stoppedGeneration ?? -1;
   }
 
   async start(): Promise<{ echoCancellation: boolean; sampleRate: number }> {
-    if (this.context) return { echoCancellation: true, sampleRate: this.context.sampleRate };
-    this.closed = false;
-    const capability = assessMicrophoneCapability();
-    if (!capability.canCapture) {
-      throw new Error(formatVoiceMicrophoneError(null, this.locale, capability));
+    if (this.audioCtx) {
+      return { echoCancellation: true, sampleRate: this.audioCtx.sampleRate };
     }
-    let opened: { stream: MediaStream; usedFallback: boolean };
-    try {
-      opened = await openMicrophone();
-    } catch (error) {
-      throw new Error(formatVoiceMicrophoneError(error, this.locale, capability));
+    this.isClosed = false;
+
+    const assessment = assessMicrophoneCapability();
+    if (!assessment.canCapture) {
+      throw new Error(formatVoiceMicrophoneError(null, this.locale, assessment));
     }
-    this.stream = opened.stream;
+
+    let micResult: { stream: MediaStream; usedFallback: boolean };
     try {
-      const context = new AudioContext({
+      micResult = await openMicrophone();
+    } catch (err) {
+      throw new Error(formatVoiceMicrophoneError(err, this.locale, assessment));
+    }
+    this.mediaStream = micResult.stream;
+
+    try {
+      const ctx = new AudioContext({
         latencyHint: "interactive",
         sampleRate: VOICE_INPUT_SAMPLE_RATE,
       });
-      this.context = context;
-      const output = context.createGain();
-      output.gain.value = this.speakerMuted ? 0 : 1;
-      output.connect(context.destination);
-      this.output = output;
-      this.scheduler = new PlaybackOutputScheduler(
+      this.audioCtx = ctx;
+
+      const gain = ctx.createGain();
+      gain.gain.value = this.outMuted ? 0 : 1;
+      gain.connect(ctx.destination);
+      this.speakerGain = gain;
+
+      this.outputScheduler = new PlaybackOutputScheduler(
+        this.createAudioBackend(ctx, gain),
         {
-          currentTime: () => context.currentTime,
-          schedule: (samples, startAt, onEnded) => {
-            const buffer = context.createBuffer(1, samples.length, VOICE_OUTPUT_SAMPLE_RATE);
-            buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
-            const node = context.createBufferSource();
-            node.buffer = buffer;
-            node.connect(output);
-            node.onended = onEnded;
-            node.start(startAt);
-            return {
-              stop: (when) => node.stop(when),
-              clearOnEnded: () => {
-                node.onended = null;
-              },
-            };
-          },
-        },
-        {
-          onPlaybackAck: (generation, sequence) =>
-            this.events.onPlaybackAck?.(generation, sequence),
-          onPlaybackStopped: () => this.events.onPlaybackStopped?.(),
-          onPlaybackIdle: () => this.events.onPlaybackIdle?.(),
+          onPlaybackAck: (gen, seq) => this.callbacks.onPlaybackAck?.(gen, seq),
+          onPlaybackStopped: () => this.callbacks.onPlaybackStopped?.(),
+          onPlaybackIdle: () => this.callbacks.onPlaybackIdle?.(),
         },
       );
-      this.captureSink = context.createGain();
-      this.captureSink.gain.value = 0;
-      this.captureSink.connect(context.destination);
-      this.source = context.createMediaStreamSource(this.stream);
-      this.encoder = await createEncoder({
+
+      const muteSink = ctx.createGain();
+      muteSink.gain.value = 0;
+      muteSink.connect(ctx.destination);
+      this.silentSink = muteSink;
+      this.micNode = ctx.createMediaStreamSource(this.mediaStream);
+
+      this.opusEncoder = await createEncoder({
         sampleRate: VOICE_INPUT_SAMPLE_RATE,
         channels: 1,
-        frameSize: 960,
+        frameSize: UPLINK_OPUS_FRAME_SAMPLES,
         application: Application.Voip,
         bitrate: 24_000,
         complexity: 5,
         signal: Signal.Voice,
       });
-      this.decoder = await createDecoder({
+      this.opusDecoder = await createDecoder({
         sampleRate: VOICE_OUTPUT_SAMPLE_RATE,
         channels: 1,
-        maxFrameSize: 480,
+        maxFrameSize: DOWNLINK_OPUS_FRAME_SAMPLES,
       });
-      await context.resume();
-      if (audioWorkletFor(context) && typeof AudioWorkletNode === "function") {
-        try {
-          await this.startWorklet(context);
-        } catch {
-          this.startScriptProcessor(context);
-        }
-      } else {
-        this.startScriptProcessor(context);
-      }
-      const echoCancellation = this.stream
+
+      await ctx.resume();
+      await this.attachCapturePipeline(ctx);
+
+      const echoCancellation = this.mediaStream
         .getAudioTracks()
-        .every((track) => track.getSettings().echoCancellation !== false);
-      return { echoCancellation, sampleRate: context.sampleRate };
-    } catch (error) {
+        .every((t) => t.getSettings().echoCancellation !== false);
+      return { echoCancellation, sampleRate: ctx.sampleRate };
+    } catch (err) {
       await this.close();
-      throw error;
+      throw err;
     }
   }
 
   setMicrophoneMuted(muted: boolean): void {
-    this.microphoneMuted = muted;
-    for (const track of this.stream?.getAudioTracks() ?? []) track.enabled = !muted;
+    this.micMuted = muted;
+    const tracks = this.mediaStream?.getAudioTracks();
+    if (tracks) {
+      for (const track of tracks) {
+        track.enabled = !muted;
+      }
+    }
   }
 
   setSpeakerMuted(muted: boolean): void {
-    this.speakerMuted = muted;
-    if (this.output) this.output.gain.value = muted ? 0 : 1;
+    this.outMuted = muted;
+    if (this.speakerGain) {
+      this.speakerGain.gain.value = muted ? 0 : 1;
+    }
   }
 
   setCaptureStreaming(enabled: boolean): void {
-    this.captureStreaming = enabled;
+    this.uplinkEnabled = enabled;
     if (!enabled) {
-      this.captureSamples = new Float32Array(0);
+      this.pendingPcm = new Float32Array(0);
     }
   }
 
   handleOutputFrame(bytes: Uint8Array): void {
-    if (this.closed || !this.decoder || !this.scheduler) return;
-    const frame = decodeVoiceFrame(bytes, "output");
-    if (frame.generation <= this.scheduler.stoppedGeneration) return;
-    const pcm = this.decoder.decode(frame.payload, { frameSize: 480 });
-    const samples = new Float32Array(pcm.length);
-    for (let index = 0; index < pcm.length; index += 1) samples[index] = pcm[index]! / 32768;
-    this.scheduler.enqueueFrame(frame.generation, frame.sequence, samples);
+    if (this.isClosed || !this.opusDecoder || !this.outputScheduler) return;
+    const parsed = decodeVoiceFrame(bytes, "output");
+    if (parsed.generation <= this.outputScheduler.stoppedGeneration) return;
+    const decoded = this.opusDecoder.decode(parsed.payload, {
+      frameSize: DOWNLINK_OPUS_FRAME_SAMPLES,
+    });
+    const floatPcm = int16ToFloat32(decoded);
+    this.outputScheduler.enqueueFrame(parsed.generation, parsed.sequence, floatPcm);
   }
 
   holdPlayback(generation: number): boolean {
-    return this.scheduler?.hold(generation) ?? false;
+    return this.outputScheduler ? this.outputScheduler.hold(generation) : false;
   }
 
   resumePlayback(generation: number): boolean {
-    return this.scheduler?.resume(generation) ?? false;
+    return this.outputScheduler ? this.outputScheduler.resume(generation) : false;
   }
 
   stopPlayback(stoppedGeneration?: number): void {
-    this.scheduler?.stop(stoppedGeneration);
+    this.outputScheduler?.stop(stoppedGeneration);
   }
 
   async close(): Promise<void> {
-    if (this.closed && !this.context && !this.stream) return;
-    this.closed = true;
-    this.scheduler?.close();
-    this.scheduler = null;
-    this.processor?.disconnect();
-    this.source?.disconnect();
-    this.captureSink?.disconnect();
-    this.output?.disconnect();
-    for (const track of this.stream?.getTracks() ?? []) track.stop();
-    this.encoder?.free();
-    this.decoder?.free();
-    await this.context?.close().catch(() => undefined);
-    this.processor = null;
-    this.source = null;
-    this.captureSink = null;
-    this.output = null;
-    this.stream = null;
-    this.context = null;
-    this.encoder = null;
-    this.decoder = null;
-    this.captureSamples = new Float32Array(0);
-    this.inputSequence = 0;
+    if (this.isClosed && !this.audioCtx && !this.mediaStream) return;
+    this.isClosed = true;
+
+    this.outputScheduler?.close();
+    this.outputScheduler = null;
+
+    this.captureNode?.disconnect();
+    this.micNode?.disconnect();
+    this.silentSink?.disconnect();
+    this.speakerGain?.disconnect();
+
+    this.mediaStream?.getTracks().forEach((track) => track.stop());
+    this.opusEncoder?.free();
+    this.opusDecoder?.free();
+
+    const ctx = this.audioCtx;
+    this.captureNode = null;
+    this.micNode = null;
+    this.silentSink = null;
+    this.speakerGain = null;
+    this.mediaStream = null;
+    this.audioCtx = null;
+    this.opusEncoder = null;
+    this.opusDecoder = null;
+    this.pendingPcm = new Float32Array(0);
+    this.uplinkSeq = 0;
+
+    if (ctx) {
+      await ctx.close().catch(() => undefined);
+    }
   }
 
-  private async startWorklet(context: AudioContext): Promise<void> {
-    const source = this.source;
-    const sink = this.captureSink;
-    const audioWorklet = audioWorkletFor(context);
-    if (!source || !sink || !audioWorklet) {
-      throw new Error("Voice capture worklet is unavailable");
+  private createAudioBackend(ctx: AudioContext, destination: GainNode): PlaybackBackend {
+    return {
+      currentTime: () => ctx.currentTime,
+      schedule: (samples, startAt, onEnded) => {
+        const audioBuf = ctx.createBuffer(1, samples.length, VOICE_OUTPUT_SAMPLE_RATE);
+        audioBuf.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
+        const src = ctx.createBufferSource();
+        src.buffer = audioBuf;
+        src.connect(destination);
+        src.onended = onEnded;
+        src.start(startAt);
+        return {
+          stop: (when) => src.stop(when),
+          clearOnEnded: () => {
+            src.onended = null;
+          },
+        };
+      },
+    };
+  }
+
+  private async attachCapturePipeline(ctx: AudioContext): Promise<void> {
+    const worklet = getWorkletInterface(ctx);
+    if (worklet && typeof AudioWorkletNode === "function") {
+      try {
+        await this.wireWorkletCapture(ctx, worklet);
+        return;
+      } catch {
+        // Fall through to legacy ScriptProcessorNode when worklet loading fails.
+      }
     }
-    await audioWorklet.addModule(resolveCaptureWorkletUrl());
-    const node = new AudioWorkletNode(context, "botseat-voice-capture", {
+    this.wireLegacyScriptCapture(ctx);
+  }
+
+  private async wireWorkletCapture(ctx: AudioContext, worklet: AudioWorklet): Promise<void> {
+    if (!this.micNode || !this.silentSink) {
+      throw new Error("Voice capture graph is incomplete");
+    }
+    await worklet.addModule(getCaptureWorkletModuleUrl());
+    const workletNode = new AudioWorkletNode(ctx, "botseat-voice-capture", {
       numberOfInputs: 1,
       numberOfOutputs: 1,
       outputChannelCount: [1],
     });
-    node.port.onmessage = (event: MessageEvent<Float32Array>) =>
-      this.pushSamples(event.data, context.sampleRate);
-    source.connect(node);
-    node.connect(sink);
-    this.processor = node;
+    workletNode.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+      this.ingestMicrophoneBlock(ev.data, ctx.sampleRate);
+    };
+    this.micNode.connect(workletNode);
+    workletNode.connect(this.silentSink);
+    this.captureNode = workletNode;
   }
 
-  private startScriptProcessor(context: AudioContext): void {
-    const source = this.source;
-    const sink = this.captureSink;
-    if (!source || !sink) throw new Error("Voice capture graph is unavailable");
-    const processor = context.createScriptProcessor(1024, 1, 1);
-    processor.onaudioprocess = (event) =>
-      this.pushSamples(event.inputBuffer.getChannelData(0), context.sampleRate);
-    source.connect(processor);
-    processor.connect(sink);
-    this.processor = processor;
+  private wireLegacyScriptCapture(ctx: AudioContext): void {
+    if (!this.micNode || !this.silentSink) {
+      throw new Error("Voice capture graph is incomplete");
+    }
+    const scriptNode = ctx.createScriptProcessor(1024, 1, 1);
+    scriptNode.onaudioprocess = (ev) => {
+      this.ingestMicrophoneBlock(ev.inputBuffer.getChannelData(0), ctx.sampleRate);
+    };
+    this.micNode.connect(scriptNode);
+    scriptNode.connect(this.silentSink);
+    this.captureNode = scriptNode;
   }
 
-  private pushSamples(samples: Float32Array<ArrayBufferLike>, inputRate: number): void {
-    if (this.closed || !this.encoder) return;
-    if (!this.captureStreaming) {
-      if (this.captureSamples.length > 0) this.captureSamples = new Float32Array(0);
+  private ingestMicrophoneBlock(
+    pcm: Float32Array<ArrayBufferLike>,
+    sourceRate: number,
+  ): void {
+    if (this.isClosed || !this.opusEncoder) return;
+    if (!this.uplinkEnabled) {
+      if (this.pendingPcm.length > 0) {
+        this.pendingPcm = new Float32Array(0);
+      }
       return;
     }
-    const normalized =
-      inputRate === VOICE_INPUT_SAMPLE_RATE
-        ? samples
-        : resample(samples, inputRate, VOICE_INPUT_SAMPLE_RATE);
-    this.captureSamples = appendSamples(
-      this.captureSamples,
-      this.microphoneMuted ? new Float32Array(normalized.length) : normalized,
-    );
-    while (this.captureSamples.length >= 960) {
-      const frameSamples = this.captureSamples.slice(0, 960);
-      this.captureSamples = this.captureSamples.slice(960);
-      const packet = this.encoder.encodeFloat(frameSamples);
-      this.events.onFrame?.(
+
+    const resampled =
+      sourceRate === VOICE_INPUT_SAMPLE_RATE
+        ? pcm
+        : linearResample(pcm, sourceRate, VOICE_INPUT_SAMPLE_RATE);
+    const chunkToAppend = this.micMuted ? new Float32Array(resampled.length) : resampled;
+    this.pendingPcm = concatFloat32(this.pendingPcm, chunkToAppend);
+
+    while (this.pendingPcm.length >= UPLINK_OPUS_FRAME_SAMPLES) {
+      const slice = this.pendingPcm.subarray(0, UPLINK_OPUS_FRAME_SAMPLES);
+      const copy = new Float32Array(slice);
+      this.pendingPcm = this.pendingPcm.slice(UPLINK_OPUS_FRAME_SAMPLES);
+
+      const encoded = this.opusEncoder.encodeFloat(copy);
+      this.callbacks.onFrame?.(
         encodeVoiceFrame({
           kind: "input",
           version: 1,
           generation: 0,
-          sequence: this.inputSequence++,
+          sequence: this.uplinkSeq++,
           timestampMs: Math.round(performance.now()),
-          payload: packet,
+          payload: encoded,
         }),
       );
     }
   }
 }
 
-function appendSamples(
-  left: Float32Array<ArrayBufferLike>,
-  right: Float32Array<ArrayBufferLike>,
-): Float32Array<ArrayBufferLike> {
-  const result = new Float32Array(left.length + right.length);
-  result.set(left);
-  result.set(right, left.length);
-  return result;
-}
-
-function resample(
-  samples: Float32Array<ArrayBufferLike>,
-  inputRate: number,
-  outputRate: number,
-): Float32Array<ArrayBufferLike> {
-  if (samples.length === 0 || inputRate === outputRate) return samples;
-  const length = Math.max(1, Math.round((samples.length * outputRate) / inputRate));
-  const result = new Float32Array(length);
-  for (let index = 0; index < length; index += 1) {
-    const position = (index * inputRate) / outputRate;
-    const left = Math.min(samples.length - 1, Math.floor(position));
-    const right = Math.min(samples.length - 1, left + 1);
-    const fraction = position - left;
-    result[index] = samples[left]! * (1 - fraction) + samples[right]! * fraction;
+function int16ToFloat32(pcm: Int16Array): Float32Array {
+  const out = new Float32Array(pcm.length);
+  for (let i = 0; i < pcm.length; i += 1) {
+    out[i] = pcm[i]! / INT16_SCALE;
   }
-  return result;
+  return out;
 }
 
-function audioWorkletFor(context: AudioContext): AudioWorklet | undefined {
-  return (context as AudioContext & { audioWorklet?: AudioWorklet }).audioWorklet;
+function concatFloat32(
+  head: Float32Array<ArrayBufferLike>,
+  tail: Float32Array<ArrayBufferLike>,
+): Float32Array<ArrayBufferLike> {
+  const merged = new Float32Array(head.length + tail.length);
+  merged.set(head, 0);
+  merged.set(tail, head.length);
+  return merged;
+}
+
+function linearResample(
+  input: Float32Array<ArrayBufferLike>,
+  fromRate: number,
+  toRate: number,
+): Float32Array<ArrayBufferLike> {
+  if (input.length === 0 || fromRate === toRate) return input;
+  const outLen = Math.max(1, Math.round((input.length * toRate) / fromRate));
+  const out = new Float32Array(outLen);
+  const ratio = fromRate / toRate;
+  const maxIdx = input.length - 1;
+
+  for (let i = 0; i < outLen; i += 1) {
+    const srcPos = i * ratio;
+    const lo = Math.min(maxIdx, Math.floor(srcPos));
+    const hi = Math.min(maxIdx, lo + 1);
+    const weight = srcPos - lo;
+    out[i] = input[lo]! + (input[hi]! - input[lo]!) * weight;
+  }
+  return out;
+}
+
+function getWorkletInterface(ctx: AudioContext): AudioWorklet | undefined {
+  return (ctx as unknown as { audioWorklet?: AudioWorklet }).audioWorklet;
 }

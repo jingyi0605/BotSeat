@@ -22,7 +22,7 @@
 
 #### 选型决策：Bitwarden 采用纯 Rust KDF + EncString 实现（而非容器内 `bw` CLI）
 
-| 维度 | 方案 A：容器内官方 `bw` CLI（`OutcomeGo` 原方案） | 方案 B：纯 Rust KDF + EncString（**本 Spec 选定**） |
+| 维度 | 方案 A：容器内官方 `bw` CLI | 方案 B：纯 Rust KDF + EncString（**本 Spec 选定**） |
 | --- | --- | --- |
 | 运行时依赖 | 依赖云电脑容器、Node.js 运行时、Python 3 包装器、`curl`/`unzip` 下载 50+ MiB 归档 | 零外部二进制依赖，直接复用工作区已有的 `ring`、`argon2`、`hkdf`、`aes`、`sha2`、`subtle`、`base64`、`reqwest` |
 | 离线/无容器可用性 | 无 `computer` 容器时无法校验连接、无法搜索、无法查询凭据状态 | 服务端随时可完成连通性校验、实时 Vault 同步搜索、状态统计与获批解密 |
@@ -64,7 +64,7 @@ flowchart LR
 | `crates/botseat-plugins/src/connectors/bitwarden.rs` | Bitwarden/Vaultwarden OAuth API Key 认证、PBKDF2/Argon2id + HKDF-Expand、EncString（Type 0/2）与 Per-Cipher Key 解密、RFC 6238 TOTP、`/api/sync` 只读搜索与连通性校验 | `BitwardenVaultConfig`、`item_id`、`field` 或搜索条件 | 非敏感 `BitwardenLoginItemMeta` 列表或单字段明文 `BitwardenFetchedCredential` |
 | `crates/botseat-plugins/src/connectors/onepassword.rs` | 1Password 双模式客户端（官方 `op` CLI Service Account 只读受控子进程 + Connect Server REST API）、连通性校验、Login 检索与字段/TOTP 读取 | `OnePasswordConfig`、`vault_id`、`item_id`、`field` | 非敏感 `OnePasswordLoginItemMeta` 列表或单字段明文 `OnePasswordFetchedCredential` |
 | `crates/botseat-plugins/src/connectors/catalog.rs` & `locales.rs` & `plugins/1password/` | 注册 `1password` 与补全 `bitwarden` 清单工具、中英文 locale 与技能文档（`op` CLI 由纯 Rust 路径定位器发现，不随仓库附带安装脚本） | 静态清单与资源 | `PluginManifest` 与内置工具描述 |
-| `crates/botseat-core/assets/tool_contracts.json` & `tool_contracts.rs` | 维护 `GetCredentialProviderStatus`、`ListCredentials`、`RequestCredentialReadApproval`、`ReadCredential` 契约与 `IMPLEMENTED_BUILTIN_TOOLS` / `READ_ONLY_SAFE_TOOLS` | `scripts/sync-tool-contracts.mjs` | 确定性单源 `ToolContractRegistry` |
+| `crates/botseat-core/assets/tool_contracts.json` & `tool_contracts.rs` | 维护 `GetCredentialProviderStatus`、`ListCredentials`、`RequestCredentialReadApproval`、`ReadCredential` 契约与 `IMPLEMENTED_BUILTIN_TOOLS` / `READ_ONLY_SAFE_TOOLS` | 静态 JSON 真源（经 `scripts/check-tool-contracts.mjs` 校验） | 确定性单源 `ToolContractRegistry` |
 | `crates/botseat-server/src/plugins/drafts_and_bitwarden.rs` & `spec005/internal_tools.rs` | 统一凭据状态查询、跨提供方只读检索、按次审批创建（含 DM 卡片）、原子消费审批、真解密并签发 `SecureFillLease`、以及 `/api/internal/secure-fill/resolve` 与 `/api/internal/secure-fill/purge` 内部端点；在停止/取消（`cancel_run`/`stop_channel_branch`/`stop_channel_round`/`stop_bot`/`stop_subagents_recursive`）、连接变更与插件卸载时主动清空租约（若 Worker 进程发生 `SIGKILL`/OOM 硬崩溃，残余租约仍受 120s TTL 上限约束） | 内部工具调用 / HTTP API | 非敏感元数据、审批 ID、不透明引用 `$BOTSEAT_CREDENTIAL_*`、或仅内部可见的瞬时解析值 |
 | `crates/botseat-worker/src/spec005/daemon_executor.rs` & `internal_tool_bridge.rs` | 将 4 个凭据工具挂入 Tier 3 `builtin`；在 `handle_tool_rich` 中拦截 `browser_type`/`browser_fill_form`/`Computer` 中的 `$BOTSEAT_CREDENTIAL_*` 引用，调用内部解析端点并把明文直接转发给 `sandbox.browser_call`，双层脱敏返回值，严禁 `browser_run_code`/`Shell` 使用引用 | 含不透明引用的工具参数 | 脱敏后的浏览器工具执行结果 |
 | `crates/botseat-computer/src/browser/tools.rs` | 升级 `browser_fill_form` 与 `browser_type` 为真实 DOM 定位+值写入+事件派发+可选提交，支持 `__expectedHostname` 主机名强校验与结果/错误明文脱敏 | `BrowserToolRequest` | `{ ok, data }`（零明文） |

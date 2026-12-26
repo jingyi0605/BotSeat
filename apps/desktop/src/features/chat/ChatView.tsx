@@ -865,7 +865,7 @@ export function ChatView({
     el.dataset.overflow = String(Number.isFinite(maxHeight) && next > maxHeight);
   }, [draft]);
 
-  // ---- Transcript projection (OutcomeGo-style timeline) ----
+  // ---- Transcript projection (structured timeline) ----
   const tv = useCallback(
     (key: AppMessageKey, vars?: Record<string, string | number>) =>
       formatMessage(translate(locale, key), vars),
@@ -1566,7 +1566,7 @@ export function ChatView({
     });
   };
 
-  // Files dragged anywhere over the conversation land in the composer, as in OutcomeGo.
+  // Files dragged anywhere over the conversation land in the composer.
   const addFilesRef = useRef(addFiles);
   addFilesRef.current = addFiles;
   const dropBlocked = enterprisePaused || !channelId || !api;

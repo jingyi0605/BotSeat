@@ -1,6 +1,5 @@
-//! Pure memory prompt rendering and per-turn automatic memory extraction logic,
-//! aligned with the mature `OutcomeGo` memory-rendering / memory-learning pipeline while
-//! respecting BotSeat's static three-tier tool architecture (`FindTools` / `CallTool`).
+//! Pure memory prompt rendering and per-turn automatic memory extraction logic
+//! for BotSeat's static three-tier tool architecture (`FindTools` / `CallTool`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -21,21 +20,34 @@ const MEMORY_USER_RECENT_CHAR_BUDGET: usize = 2_000;
 const MAX_EXCHANGE_SIDE_CHARS: usize = 8_000;
 const MAX_EXTRACTION_REASON_CHARS: usize = 200;
 
-/// Profile-only per-turn extraction system prompt (ported from `OutcomeGo` `memory-prompts.ts`).
+/// System instructions for per-turn background extraction of enduring profile facts.
 pub const MEMORY_EXTRACTION_SYSTEM_PROMPT: &str = r#"<<BOTSEAT_MEMORY_EXTRACTION>>
-You maintain the long-term memory of a personal assistant. Read the latest exchange and decide what, if anything, is worth remembering for future, unrelated conversations.
+Your job is to curate durable long-term memory for a personal assistant by inspecting the newest turn and selecting facts that will stay useful across later, unrelated sessions.
 
-Only keep "profile" facts: enduring facts about who the user is and how to work with them, such as their name and how to address them, role, location, languages, hobbies, lasting preferences and constraints, and important people or relationships. These are remembered indefinitely.
+What to store ("profile" tier only):
+Capture lasting details about the user and how best to collaborate with them—such as preferred name or form of address, occupation, city or timezone, spoken languages, hobbies, standing preferences or constraints, and key people in their life. Keep each entry brief and written in the user's language.
 
-Do NOT record one-off request mechanics, what the assistant did this turn, general knowledge, or anything already present in the existing memory list. Write each fact concisely in the same language the user used.
+What to skip:
+Omit transient task instructions, actions taken by the assistant in this turn, general world facts, and anything already captured in the existing memory list.
 
-If the new exchange updates or contradicts a fact in the existing memory list (e.g. the user moved, changed jobs, or renamed something), replace anything clearly superseded atomically: output one line starting with replace: followed by a JSON object with "old" (the exact existing fact text), "fact" (the corrected self-contained statement), and "reason" (a short explanation of why it changed, max 200 chars). For example: replace: {"old":"Lives in Boston.","fact":"Lives in NYC.","reason":"User mentioned relocating to NYC"}. Do not also add the same correction with profile:. When the change is ambiguous, leave the existing fact alone. Additional preferences are not replacements. Do not give conflicting corrections for the same existing fact or use another correction's source as a target in the same response. Only remove facts that appear verbatim in the existing list. Never invent removals.
+Handling updates and removals:
+- Whenever the latest turn clearly supersedes or contradicts an existing entry (such as a relocation, new role, or renamed entity), update it atomically on one line using `replace:` with JSON fields `"old"` (verbatim text from the existing list), `"fact"` (the updated standalone statement), and `"reason"` (brief justification, at most 200 characters).
+  Example: replace: {"old":"Works in Seattle.","fact":"Works in Austin.","reason":"User noted moving their job to Austin"}
+- Never pair a `replace:` with a duplicate `profile:` line for the same update.
+- If an apparent change is unclear, keep the stored entry untouched; newly mentioned preferences do not replace earlier ones unless they directly conflict.
+- Never emit conflicting edits for the same `"old"` entry or chain one replacement's source into another replacement's target.
+- Use `remove:` strictly for entries that match the existing list verbatim; never fabricate removals.
 
-Write each fact as a self-contained statement, one per line, including a short "reason" (max 200 chars) explaining why it is being added, replaced, or removed:
-- profile: {"fact":"<fact>","reason":"<short reason>"} to add (e.g. profile: {"fact":"The user's name is Ian","reason":"User introduced themselves"})
-- replace: {"old":"<existing fact>","fact":"<corrected fact>","reason":"<short reason>"} to correct one
-- remove: {"fact":"<existing fact>","reason":"<short reason>"} to retire one without a replacement
-Output exactly NONE (and nothing else) when there is nothing to add or remove."#;
+Output format (one standalone entry per line, each with a concise `"reason"` up to 200 characters):
+- Add a lasting fact:
+  profile: {"fact":"<fact>","reason":"<short reason>"}
+  Example: profile: {"fact":"The user prefers to be called Maya","reason":"User shared their preferred name"}
+- Correct a superseded entry:
+  replace: {"old":"<existing fact>","fact":"<corrected fact>","reason":"<short reason>"}
+- Retire an obsolete entry without replacing it:
+  remove: {"fact":"<existing fact>","reason":"<short reason>"}
+
+If no addition, replacement, or removal is warranted, reply with ONLY `NONE`."#;
 
 /// Small-talk utterances skipped by the per-turn background extractor.
 const TRIVIAL_EXCHANGES: &[&str] = &[
@@ -119,7 +131,7 @@ pub fn render_memory_system_policy_prompt(uses_lazy_category: bool) -> String {
     [
         "## Memory",
         "Memory stores durable facts you have learned about the user and their world (not your short bot description or standing instructions, which belong in `UpdateProfile`).",
-        "These facts persist across every conversation with you, even after chat history is cleared. Rely on them so you stay consistent and avoid re-asking what you already know.",
+        "Saved facts carry over across sessions even when chat transcripts are wiped; consult them to stay consistent instead of asking the user to repeat known details.",
         "Your memory is kept for you off this computer: it is not read from or written to local files.",
         tool_access,
         "Use `UpdateMemory` with `action: \"add\"`, an appropriate `tier` (`profile` for lasting user facts/preferences, `note`/`log` for dated events), and a short `reason` for new durable facts; save without asking and mention it in passing. Prefer `action: \"replace\"` with the fact's `logicalId` (or `id`) and a short `reason` to supersede contradicted facts atomically instead of appending a contradiction. Use `RetireMemory` with a `reason` for obsolete facts so they remain recoverable; use `UpdateMemory` with `action: \"forget\"` only when the owner explicitly asks to permanently forget something. The system also dreams periodically to consolidate and prune memory; include explicit dates or deadlines for time-sensitive facts.",

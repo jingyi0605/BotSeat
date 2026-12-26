@@ -4,7 +4,7 @@
 
 ## 简介
 
-对照原版 `OutcomeGo`（HEAD `0f9a819b8`），当前 `botseat-rs` 的发布流水线存在三处阻断级缺口，导致无法交付一个真正可独立安装的产品：
+当前 `botseat-rs` 的发布流水线存在三处阻断级缺口，导致无法交付一个真正可独立安装的产品：
 
 1. `.github/workflows/cli-release.yml` 仅构建 CLI 二进制并生成引用 `ghcr.io/jingyi0605/botseat-{worker,computer,voice-local}:${BOTSEAT_VERSION:-latest}` 的 `compose.yaml`，没有任何作业构建、推送、合并多架构镜像，也没有将不可变摘要写入 `compose.yaml` 或验证镜像可匿名拉取。
 2. `crates/botseat-cli/src/engine/managed.rs` 中的 `ManagedLimaEngine` 假设宿主机已预装 `limactl`；`ManagedWslEngine` 期待 `%LOCALAPPDATA%/BotSeat/wsl-engine/botseat-engine-rootfs.tar`，但全仓没有资产构建流水线，CLI 也没有断点续传与验签下载逻辑；桌面端下载器仅下载 CLI，且 macOS ARM64 资产名与 CLI 发布名不一致。
@@ -107,7 +107,7 @@
 3. WHEN Windows 宿主机仅启用 `VirtualMachinePlatform` 可选功能（`vm-only`）而未启用旧版 `Microsoft-Windows-Subsystem-Linux` 功能时 THEN System SHALL 通过 `wsl.exe --version` 判断是否安装了 Store/MSI 打包版 WSL：若已安装则判定环境满足 WSL2 要求，不误报 `WSL_NOT_ENABLED` 且不受遗留 `deploy-state.json` 阻塞；若仍为旧版 inbox WSL（`--version` 不可用）则继续报 `WSL_NOT_ENABLED`，待启用/安装打包版 WSL 后自动清理过期部署状态。
 4. WHEN `deploy-state.json` 记录了等待重启（`reboot_required` / `awaiting-reboot`）且 Windows 宿主机在记录时间之后已经完成重启（按 `recorded_at < boot_time - 5s` 容忍时钟偏移判定）但 WSL 功能仍未就绪时 THEN System SHALL 自动忽略过期重启标记并回退报告 `WSL_NOT_ENABLED`（若固件虚拟化关闭则优先报告 `VIRTUALIZATION_DISABLED`），避免用户永久陷入 `REBOOT_REQUIRED` 死循环。
 5. WHEN macOS 托管 Lima 引擎存在首次启动未完成的残留实例（已通过安全目录、非符号链接、`botseat-instance.json` 目录归属与 `botseat-runtime.sha256` 运行时校验，且尚未生成 `installation.json` 且 `ready != true`）时 THEN System SHALL 优先尝试直接续启该残留实例（成功则不删除、不重新下载资产并写入 `ready: true`）；若续启失败（可恢复 `ENGINE_START_FAILED`）或 `limactl list` 无法报告该残留实例状态，仅在二次校验归属通过后执行 `delete --force` 并重建启动；首次建机/启动阶段 Docker 未就绪或失败须返回可重试的 `ENGINE_START_FAILED`；对已完整安装（存在 `installation.json` 或 `ready == true`）的实例失败时绝不删除，对无归属/异目录/未验签运行时的外部实例一律拒绝并返回 `ENGINE_UNAVAILABLE` 且零删除。
-6. WHEN macOS Lima 首次建机执行内置 Docker 安装脚本（`LIMA_DOCKER_PROVISION_SCRIPT`）时 THEN System SHALL 对 `apt-get update && apt-get install` 执行最多 3 次退避重试（`sleep $((attempt * 2))`），并在镜像源失败时回退原 `/etc/apt/sources.list.orig` 重试；同时确认 `crates/botseat-cli/src/release/assets.rs` 已对等满足 `OutcomeGo@feb1a8fdd`（60 秒无数据停滞超时 + HTTP `Range` 断点续传 + 临时 `.part` 续传保留与验签失败即删）。
+6. WHEN macOS Lima 首次建机执行内置 Docker 安装脚本（`LIMA_DOCKER_PROVISION_SCRIPT`）时 THEN System SHALL 对 `apt-get update && apt-get install` 执行最多 3 次退避重试（`sleep $((attempt * 2))`），并在镜像源失败时回退原 `/etc/apt/sources.list.orig` 重试；同时确认 `crates/botseat-cli/src/release/assets.rs` 已满足 60 秒无数据停滞超时 + HTTP `Range` 断点续传 + 临时 `.part` 续传保留与验签失败即删要求。
 
 ## 非功能需求
 

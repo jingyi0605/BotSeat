@@ -1,7 +1,7 @@
 //! Task settings HTTP routes (`GET/PATCH /api/server-settings/tasks`, `Spec 005.3`).
 //!
-//! Matches `OutcomeGo/apps/server/src/routes/settings.ts` and `settings-service.ts` JSON shape,
-//! model/provider verification, and enterprise model-managed sanitization 1:1.
+//! Enforces strict task configuration JSON validation, model/provider verification,
+//! and enterprise model-managed sanitization.
 
 use axum::Json;
 use axum::extract::State;

@@ -1,4 +1,4 @@
-//! Real PG17 tests for the chat transcript data feeding the OutcomeGo-style UI:
+//! Real PG17 tests for the chat transcript data feeding the structured timeline UI:
 //! - `GET /api/v0/channels/:id/activity` exposes active runs with their in-flight tool item
 //! - A2A `SendToAgent` exchanges are projected into both bots' `bot_dm` history with
 //!   `toAgent` / `fromAgent` metadata and notify both DM timelines via events.

@@ -18,6 +18,7 @@ import {
   DropdownMenuTrigger,
 } from "../../../components/ui";
 import type { AppMessageKey } from "../../../i18n";
+import { cn } from "../../../lib/cn";
 import {
   LIBRARY_SORTS,
   type LibraryEntryBotView,
@@ -27,6 +28,8 @@ import {
 } from "../../../lib/types";
 import { libraryTagLabel } from "./library-helpers";
 import { LibraryPopover } from "./LibraryPopover";
+
+const MAX_VISIBLE_TAG_PILLS = 8;
 
 export interface LibraryToolbarProps {
   t: (key: AppMessageKey) => string;
@@ -39,14 +42,157 @@ export interface LibraryToolbarProps {
   hiddenBotIds: readonly string[];
   sort: LibrarySort;
   viewMode: "list" | "grid";
+  onViewModeChange: (mode: "list" | "grid") => void;
+  onSortChange: (sort: LibrarySort) => void;
   onQueryChange: (value: string) => void;
   onTagToggle: (tag: string) => void;
   onClearFilters: () => void;
   onBotChange: (botId: string) => void;
   onToggleHiddenBot: (botId: string) => void;
   onShowAllBots: () => void;
-  onSortChange: (sort: LibrarySort) => void;
-  onViewModeChange: (mode: "list" | "grid") => void;
+}
+
+function resolveScopeHeading(scope: LibraryScope, t: (key: AppMessageKey) => string): string {
+  switch (scope) {
+    case "all":
+      return t("libraryScopeAll");
+    case "notes":
+      return t("libraryScopeNotes");
+    case "user_sent":
+      return t("libraryScopeUserSent");
+    case "bot_sent":
+      return t("libraryScopeBotSent");
+    case "archived":
+      return t("libraryScopeArchived");
+    case "trash":
+      return t("libraryScopeTrash");
+  }
+}
+
+function resolveSortCaption(sort: LibrarySort, t: (key: AppMessageKey) => string): string {
+  switch (sort) {
+    case "recent":
+      return t("librarySortRecent");
+    case "created":
+      return t("librarySortCreated");
+    case "opened":
+      return t("librarySortOpened");
+  }
+}
+
+function BotFilterMenu({
+  t,
+  bots,
+  selectedBotId,
+  hiddenIds,
+  onPickBot,
+  onToggleHide,
+  onRevealAll,
+}: {
+  t: (key: AppMessageKey) => string;
+  bots: readonly LibraryEntryBotView[];
+  selectedBotId: string;
+  hiddenIds: readonly string[];
+  onPickBot: (id: string) => void;
+  onToggleHide: (id: string) => void;
+  onRevealAll: () => void;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  const hiddenLookup = useMemo(() => new Set(hiddenIds), [hiddenIds]);
+  const chosenBot = useMemo(
+    () => bots.find((entry) => entry.id === selectedBotId) ?? null,
+    [bots, selectedBotId],
+  );
+  const triggerCaption = chosenBot ? chosenBot.name : t("libraryAllBots");
+
+  const choose = (id: string) => {
+    onPickBot(id);
+    setMenuOpen(false);
+  };
+
+  return (
+    <LibraryPopover
+      open={menuOpen}
+      onOpenChange={setMenuOpen}
+      align="end"
+      className="library-bot-filter-popover"
+      trigger={({ toggle }) => (
+        <button
+          type="button"
+          aria-label={t("libraryBotFilterAria")}
+          aria-expanded={menuOpen}
+          className={cn("library-bot-filter-trigger", selectedBotId && "is-active")}
+          onClick={toggle}
+        >
+          <span className="truncate">{triggerCaption}</span>
+          <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+        </button>
+      )}
+    >
+      <div className="library-bot-filter-row">
+        <button
+          type="button"
+          className={cn("library-bot-filter-option", selectedBotId === "" && "is-selected")}
+          onClick={() => choose("")}
+        >
+          <span className="library-bot-filter-check" aria-hidden="true">
+            {selectedBotId === "" && <Check className="size-3.5" />}
+          </span>
+          <span className="truncate">{t("libraryAllBots")}</span>
+        </button>
+        {hiddenIds.length > 0 && (
+          <button type="button" className="library-bot-show-all" onClick={onRevealAll}>
+            {t("libraryShowAllBots")}
+          </button>
+        )}
+      </div>
+
+      {bots.length > 0 ? <div role="separator" className="library-bot-filter-divider" /> : null}
+
+      <div className="library-bot-filter-list">
+        {bots.map((entry) => {
+          const active = selectedBotId === entry.id;
+          const hidden = hiddenLookup.has(entry.id);
+          const visibilityActionLabel = hidden
+            ? `${t("libraryShowBotAttachmentsPrefix")}${entry.name}${t("libraryShowBotAttachmentsSuffix")}`
+            : `${t("libraryHideBotAttachmentsPrefix")}${entry.name}${t("libraryHideBotAttachmentsSuffix")}`;
+
+          return (
+            <div key={entry.id} className={cn("library-bot-filter-row", hidden && "is-hidden")}>
+              <button
+                type="button"
+                className={cn("library-bot-filter-option", active && "is-selected")}
+                onClick={() => choose(entry.id)}
+              >
+                <span className="library-bot-filter-check" aria-hidden="true">
+                  {active && <Check className="size-3.5" />}
+                </span>
+                <span className="truncate">{entry.name}</span>
+              </button>
+              <button
+                type="button"
+                className={cn("library-bot-hide-toggle", hidden && "is-hidden")}
+                aria-pressed={hidden}
+                aria-label={visibilityActionLabel}
+                title={visibilityActionLabel}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onToggleHide(entry.id);
+                }}
+              >
+                {hidden ? (
+                  <EyeOff className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <Eye className="size-3.5" aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </LibraryPopover>
+  );
 }
 
 export function LibraryToolbar({
@@ -69,54 +215,37 @@ export function LibraryToolbar({
   onSortChange,
   onViewModeChange,
 }: LibraryToolbarProps) {
-  const [tagQuery, setTagQuery] = useState("");
-  const [botMenuOpen, setBotMenuOpen] = useState(false);
+  const [tagFilterInput, setTagFilterInput] = useState("");
 
-  const hiddenSet = useMemo(() => new Set(hiddenBotIds), [hiddenBotIds]);
-  const hiddenCount = hiddenBotIds.length;
-  const activeBot = useMemo(() => bots.find((bot) => bot.id === botId), [bots, botId]);
-  const botFilterLabel = activeBot ? activeBot.name : t("libraryAllBots");
+  const { inlineFacets, overflowFacets } = useMemo(() => {
+    const selectedSet = new Set(selectedTags);
+    const facetByKey = new Map(facets.map((f) => [f.key, f]));
 
-  const scopeLabels: Record<LibraryScope, string> = {
-    all: t("libraryScopeAll"),
-    notes: t("libraryScopeNotes"),
-    user_sent: t("libraryScopeUserSent"),
-    bot_sent: t("libraryScopeBotSent"),
-    archived: t("libraryScopeArchived"),
-    trash: t("libraryScopeTrash"),
-  };
-
-  const sortLabels: Record<LibrarySort, string> = {
-    recent: t("librarySortRecent"),
-    created: t("librarySortCreated"),
-    opened: t("librarySortOpened"),
-  };
-
-  const visibleFacets = useMemo(() => {
-    const selected: LibraryTagFacetView[] = selectedTags.map(
-      (key) =>
-        facets.find((facet) => facet.key === key) ?? {
-          key,
-          kind: key.startsWith("sys:") ? "system" : "custom",
+    const pinned: LibraryTagFacetView[] = selectedTags.map(
+      (tagKey) =>
+        facetByKey.get(tagKey) ?? {
+          key: tagKey,
+          kind: tagKey.startsWith("sys:") ? "system" : "custom",
           count: 0,
         },
     );
-    const available = facets.filter(
-      (facet) => !selectedTags.includes(facet.key) && facet.count > 0,
-    );
-    return [...selected, ...available.slice(0, Math.max(0, 8 - selected.length))];
+
+    const remaining = facets.filter((f) => f.count > 0 && !selectedSet.has(f.key));
+    const slotsLeft = Math.max(0, MAX_VISIBLE_TAG_PILLS - pinned.length);
+    const inline = [...pinned, ...remaining.slice(0, slotsLeft)];
+    const inlineKeys = new Set(inline.map((f) => f.key));
+    const overflow = facets.filter((f) => f.count > 0 && !inlineKeys.has(f.key));
+
+    return { inlineFacets: inline, overflowFacets: overflow };
   }, [facets, selectedTags]);
 
-  const hiddenFacets = facets.filter(
-    (facet) =>
-      facet.count > 0 && !visibleFacets.some((visible) => visible.key === facet.key),
-  );
+  const normalizedTagQuery = tagFilterInput.toLocaleLowerCase();
 
   return (
     <header className="library-toolbar">
       <div className="library-toolbar-main">
         <div className="library-toolbar-title">
-          <h2>{scopeLabels[scope]}</h2>
+          <h2>{resolveScopeHeading(scope, t)}</h2>
           <span className="library-toolbar-count">{t("libraryDocTitle")}</span>
         </div>
         <label className="library-search">
@@ -124,8 +253,8 @@ export function LibraryToolbar({
           <span className="sr-only">{t("librarySearchMaterials")}</span>
           <input
             value={query}
-            onChange={(event) => onQueryChange(event.target.value)}
             placeholder={t("librarySearchMaterials")}
+            onChange={(ev) => onQueryChange(ev.target.value)}
           />
         </label>
       </div>
@@ -133,27 +262,30 @@ export function LibraryToolbar({
       <div className="library-filter-row">
         <button
           type="button"
-          className={`library-tag-pill ${selectedTags.length === 0 ? "is-selected" : ""}`}
+          className={cn("library-tag-pill", selectedTags.length === 0 && "is-selected")}
           aria-pressed={selectedTags.length === 0}
           onClick={onClearFilters}
         >
           {t("libraryTagAny")}
         </button>
 
-        {visibleFacets.map((facet) => (
-          <button
-            key={facet.key}
-            type="button"
-            className={`library-tag-pill ${selectedTags.includes(facet.key) ? "is-selected" : ""}`}
-            aria-pressed={selectedTags.includes(facet.key)}
-            onClick={() => onTagToggle(facet.key)}
-          >
-            {libraryTagLabel(facet.key, t)}
-            <span>{facet.count}</span>
-          </button>
-        ))}
+        {inlineFacets.map((item) => {
+          const picked = selectedTags.includes(item.key);
+          return (
+            <button
+              key={item.key}
+              type="button"
+              className={cn("library-tag-pill", picked && "is-selected")}
+              aria-pressed={picked}
+              onClick={() => onTagToggle(item.key)}
+            >
+              {libraryTagLabel(item.key, t)}
+              <span>{item.count}</span>
+            </button>
+          );
+        })}
 
-        {hiddenFacets.length > 0 && (
+        {overflowFacets.length > 0 && (
           <LibraryPopover
             align="start"
             className="library-more-tags"
@@ -165,26 +297,24 @@ export function LibraryToolbar({
             )}
           >
             <input
-              value={tagQuery}
-              onChange={(event) => setTagQuery(event.target.value)}
+              value={tagFilterInput}
               placeholder={t("librarySearchTags")}
+              onChange={(ev) => setTagFilterInput(ev.target.value)}
             />
-            {hiddenFacets
-              .filter((facet) =>
-                libraryTagLabel(facet.key, t)
-                  .toLocaleLowerCase()
-                  .includes(tagQuery.toLocaleLowerCase()),
+            {overflowFacets
+              .filter((item) =>
+                libraryTagLabel(item.key, t).toLocaleLowerCase().includes(normalizedTagQuery),
               )
-              .map((facet) => (
+              .map((item) => (
                 <button
-                  key={facet.key}
+                  key={item.key}
                   type="button"
                   className="library-more-tag-item"
-                  onClick={() => onTagToggle(facet.key)}
+                  onClick={() => onTagToggle(item.key)}
                 >
-                  {selectedTags.includes(facet.key) && <Check className="size-3.5" />}
-                  <span>{libraryTagLabel(facet.key, t)}</span>
-                  <span>{facet.count}</span>
+                  {selectedTags.includes(item.key) && <Check className="size-3.5" />}
+                  <span>{libraryTagLabel(item.key, t)}</span>
+                  <span>{item.count}</span>
                 </button>
               ))}
           </LibraryPopover>
@@ -192,128 +322,44 @@ export function LibraryToolbar({
 
         <span className="library-filter-spacer" />
 
-        <LibraryPopover
-          open={botMenuOpen}
-          onOpenChange={setBotMenuOpen}
-          align="end"
-          className="library-bot-filter-popover"
-          trigger={({ toggle }) => (
-            <button
-              type="button"
-              aria-label={t("libraryBotFilterAria")}
-              aria-expanded={botMenuOpen}
-              className={`library-bot-filter-trigger ${botId ? "is-active" : ""}`}
-              onClick={toggle}
-            >
-              <span className="truncate">{botFilterLabel}</span>
-              <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
-            </button>
-          )}
-        >
-          <div className="library-bot-filter-row">
-            <button
-              type="button"
-              className={`library-bot-filter-option ${botId === "" ? "is-selected" : ""}`}
-              onClick={() => {
-                onBotChange("");
-                setBotMenuOpen(false);
-              }}
-            >
-              <span className="library-bot-filter-check" aria-hidden="true">
-                {botId === "" && <Check className="size-3.5" />}
-              </span>
-              <span className="truncate">{t("libraryAllBots")}</span>
-            </button>
-            {hiddenCount > 0 && (
-              <button
-                type="button"
-                className="library-bot-show-all"
-                onClick={onShowAllBots}
-              >
-                {t("libraryShowAllBots")}
-              </button>
-            )}
-          </div>
-          {bots.length > 0 && <div className="library-bot-filter-divider" role="separator" />}
-          <div className="library-bot-filter-list">
-            {bots.map((bot) => {
-              const isSelected = botId === bot.id;
-              const isHidden = hiddenSet.has(bot.id);
-              const toggleLabel = isHidden
-                ? `${t("libraryShowBotAttachmentsPrefix")}${bot.name}${t("libraryShowBotAttachmentsSuffix")}`
-                : `${t("libraryHideBotAttachmentsPrefix")}${bot.name}${t("libraryHideBotAttachmentsSuffix")}`;
-              return (
-                <div
-                  key={bot.id}
-                  className={`library-bot-filter-row ${isHidden ? "is-hidden" : ""}`}
-                >
-                  <button
-                    type="button"
-                    className={`library-bot-filter-option ${isSelected ? "is-selected" : ""}`}
-                    onClick={() => {
-                      onBotChange(bot.id);
-                      setBotMenuOpen(false);
-                    }}
-                  >
-                    <span className="library-bot-filter-check" aria-hidden="true">
-                      {isSelected && <Check className="size-3.5" />}
-                    </span>
-                    <span className="truncate">{bot.name}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`library-bot-hide-toggle ${isHidden ? "is-hidden" : ""}`}
-                    aria-pressed={isHidden}
-                    aria-label={toggleLabel}
-                    title={toggleLabel}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onToggleHiddenBot(bot.id);
-                    }}
-                  >
-                    {isHidden ? (
-                      <EyeOff className="size-3.5" aria-hidden="true" />
-                    ) : (
-                      <Eye className="size-3.5" aria-hidden="true" />
-                    )}
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </LibraryPopover>
+        <BotFilterMenu
+          t={t}
+          bots={bots}
+          selectedBotId={botId}
+          hiddenIds={hiddenBotIds}
+          onPickBot={onBotChange}
+          onToggleHide={onToggleHiddenBot}
+          onRevealAll={onShowAllBots}
+        />
 
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button
               type="button"
-              aria-label={t("librarySortBy")}
-              title={`${t("librarySortBy")} · ${sortLabels[sort]}`}
               className="library-sort-trigger"
+              aria-label={t("librarySortBy")}
+              title={`${t("librarySortBy")} · ${resolveSortCaption(sort, t)}`}
             >
               <ArrowDownWideNarrow className="size-4" aria-hidden="true" />
+              <span className="sr-only">{resolveSortCaption(sort, t)}</span>
             </button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" collisionPadding={12} className="min-w-44">
+          <DropdownMenuContent className="min-w-44" align="end" collisionPadding={12}>
             <DropdownMenuLabel>{t("librarySortBy")}</DropdownMenuLabel>
             <DropdownMenuRadioGroup
               value={sort}
-              onValueChange={(value) => onSortChange(value as LibrarySort)}
+              onValueChange={(next) => onSortChange(next as LibrarySort)}
             >
-              {LIBRARY_SORTS.map((value) => (
-                <DropdownMenuRadioItem key={value} value={value}>
-                  {sortLabels[value]}
+              {LIBRARY_SORTS.map((option) => (
+                <DropdownMenuRadioItem key={option} value={option}>
+                  {resolveSortCaption(option, t)}
                 </DropdownMenuRadioItem>
               ))}
             </DropdownMenuRadioGroup>
           </DropdownMenuContent>
         </DropdownMenu>
 
-        <div
-          className="library-view-toggle"
-          role="group"
-          aria-label={t("libraryViewModeAria")}
-        >
+        <div className="library-view-toggle" role="group" aria-label={t("libraryViewModeAria")}>
           <button
             type="button"
             aria-label={t("libraryListView")}

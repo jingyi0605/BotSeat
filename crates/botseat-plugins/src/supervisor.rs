@@ -1268,7 +1268,6 @@ fn is_forbidden_plugin_env_key(key: &str) -> bool {
     upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
         || upper.starts_with("BOTSEAT_")
-        || upper.starts_with("OUTCOMEGO_")
         || upper.starts_with("WACLI_")
         || matches!(
             upper.as_str(),

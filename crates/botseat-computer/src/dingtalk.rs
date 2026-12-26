@@ -1,7 +1,6 @@
 //! Bot Computer side DingTalk Workspace (`dws`) runtime (`Spec 010.3`).
-//! Mirrors `OutcomeGo/apps/computer/src/dingtalk.ts`: credentials and DWS execution stay
-//! strictly on the Bot Computer; only official browser authorization challenges and
-//! sanitized status/prompt snapshots cross the control plane.
+//! Credentials and DWS execution stay strictly on the Bot Computer; only official browser
+//! authorization challenges and sanitized status/prompt snapshots cross the control plane.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -311,7 +310,7 @@ pub fn failure_message(output: &str) -> String {
     {
         line.to_owned()
     } else {
-        "DWS could not complete the operation. Check the organization permissions and try again."
+        "The DWS command failed. Verify your organization's CLI permissions before retrying."
             .to_owned()
     };
     let no_urls = ANY_URL_RE.replace_all(&raw, "[authorization page]");
@@ -859,7 +858,7 @@ impl DingTalkRuntime {
             let refreshed = self.status(&package_files, true).await;
             if kind == "authenticate" && refreshed.connection != "connected" {
                 return Err(
-                    "DWS did not confirm a valid saved login. Please authenticate again."
+                    "No active DWS session was confirmed after login. Run authentication again."
                         .to_owned(),
                 );
             }
@@ -1078,7 +1077,7 @@ Enter a number between 0 and 2: ";
         assert_eq!(plain, "curl: (28) Connection timed out");
         assert_eq!(
             failure_message("   \n"),
-            "DWS could not complete the operation. Check the organization permissions and try again."
+            "The DWS command failed. Verify your organization's CLI permissions before retrying."
         );
     }
 

@@ -6,7 +6,7 @@
 
 ### 1.1 目标
 
-- 将 `botseat-plugins` 内置连接器的清单声明、JSON Schema 与协议实现完全对齐原版 `OutcomeGo`（HEAD `0f9a819b8`），彻底消灭“清单声明了但分发器未实现”的空壳工具。
+- 补齐 `botseat-plugins` 内置连接器的清单声明、JSON Schema 与协议实现，彻底消灭“清单声明了但分发器未实现”的空壳工具。
 - 保持单文件职责清晰，将膨胀的 `productivity.rs` 拆分为按连接器族组织的独立模块（`siyuan.rs`、`home_assistant.rs`、`codex_host.rs`、`maps.rs`），同时保留原有 `pub use` 导出与兼容性。
 - 打通内置连接器的后台事件轮询（`_host_events_poll`）→ Routine 触发 → `AutomationQueueHandler` → Bot 唤醒闭环，以及 Tier 3 `FindTools` + `CallTool` 全量工具发现闭环。
 - 遵循《机器人提示词与工具注入架构及新增工具开发规范》，清理无路由的延期契约（iMessage / `FindContacts`）并加上明确 `tool_unsupported` 守卫。
@@ -108,7 +108,7 @@ flowchart TD
 - **管理与仪表盘（9）**：`ha_list_automations_scripts_scenes`、`ha_get_config_item`、`ha_save_automation`、`ha_save_script`、`ha_save_scene`、`ha_manage_helper`、`ha_manage_organization`、`ha_get_dashboard`、`ha_save_dashboard`
 - **宿主专属（1）**：`_host_events_poll`
 - **有状态事件桥**：按 `(base_url, token_sha, watch_rules_hash)` 在进程内维护 `HaEventBridge` 实例，后台异步维持 WebSocket 连接（`/api/websocket`：`auth_required` -> `auth` -> `auth_ok` -> `subscribe_events` `state_changed` & `automation_triggered`），将命中监听规则且通过冷却窗口的事件写入环形缓冲区（上限 500 条），供 `_host_events_poll` 消费；同时支持 `ha_watch_manage` 运行时增删监听规则。
-- **权限矩阵**：严格遵循 `OutcomeGo/packages/plugins/home-assistant/connector/policy.ts`（`read_only` < `device_control` < `admin`；默认阻断 `lock`/`alarm_control_panel`/`siren` 与 `device_control` 下的管理域）。
+- **权限矩阵**：严格遵循分层访问控制策略（`read_only` < `device_control` < `admin`；默认阻断 `lock`/`alarm_control_panel`/`siren` 与 `device_control` 下的管理域）。
 
 ### 3.3 CodexHost（26 Bot 工具 + 5 宿主工具）
 
@@ -152,7 +152,7 @@ flowchart TD
 
 - 在 `botseat-core::tool_contracts` 定义常量 `DEFERRED_UNSUPPORTED_TOOLS`：
   `ChatItems`、`CheckIMessagePermissions`、`FetchIMessageAttachment`、`FindContacts`、`FindIMessageChats`、`IMessageActivity`、`ReadIMessages`、`SearchIMessages`、`SendIMessage`。
-- 更新 `scripts/sync-tool-contracts.mjs` 跳过上述已延期契约并重新生成 `crates/botseat-core/assets/tool_contracts.json`（保留 107 项有效契约，校验跨时区 SHA-256 一致）。
+- 直接在 `crates/botseat-core/assets/tool_contracts.json` 中移除上述已延期契约（保留 107 项有效契约），并通过 `node scripts/check-tool-contracts.mjs` 校验确定性、键排序、无动态日期及无旧名称残留。
 - 在 `DynamicToolCatalog::handle_find_tools`、`NativeAgentLoop::dispatch_tool_readonly_or_standard` 与 `botseat-server/src/spec005/internal_tools.rs` 显式拦截 `DEFERRED_UNSUPPORTED_TOOLS`，返回 `CoreError::unavailable("tool_unsupported", ...)` / `{ ok: false, unsupported: true, code: "tool_unsupported", ... }`。
 
 ## 4. 数据与状态模型

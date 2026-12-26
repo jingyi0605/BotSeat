@@ -225,7 +225,7 @@
 - [x] 3.3 完整复刻群聊右栏详情成员管理与群聊设置页
   - 状态：DONE
   - 这一步到底做什么：实现 `GroupMembersSection`（群成员列表/人数上限/统筹徽章/点击跳私聊/添加成员下拉/移除成员二次确认）、`GroupSettingsPanel`（名称简介防抖保存、统筹群模式/管理员/唤醒策略/群目标与验收标准、免打扰开关）和 `GroupAvatarEditor`（上传/拖拽/粘贴/文字生成/移除群头像）。
-  - 做完你能看到什么：群聊右栏具备与 `OutcomeGo` 完整对等且融入液态玻璃风格的成员管理、群头像编辑与统筹群设置能力。
+  - 做完你能看到什么：群聊右栏具备完整且融入液态玻璃风格的成员管理、群头像编辑与统筹群设置能力。
   - 先依赖什么：3.1
   - 开始前先看：
     - `requirements.md` 需求 5
@@ -408,7 +408,7 @@
 - [x] 6.1 补齐服务端 `bot-template` 状态流转、幂等导入与企业空间合规逻辑
   - 状态：DONE
   - 这一步到底做什么：升级 `crates/botseat-server/src/spec005/bots.rs` 中的 `get_message_bot_template_recipe` 与 `install_bot_template_from_message`，使其完整支持 `import`/`publish`/`unpublish`、兼容 `botTemplateRecipe` 与 `template.recipe`、`IdempotencyRepo` 幂等 `clientId`、同 Bot 旧发布自动下线、单所有者独立建号与 `create_and_register_enterprise_bot` 企业登记，以及企业空间 25 字段剥离与零公开链接。
-  - 做完你能看到什么：服务端 `POST /api/channel-messages/{mid}/bot-template` 与 `GET /api/channel-messages/{mid}/bot-template/recipe` 完整对齐 `OutcomeGo` 语义且 100% 兼容既有接口与测试。
+  - 做完你能看到什么：服务端 `POST /api/channel-messages/{mid}/bot-template` 与 `GET /api/channel-messages/{mid}/bot-template/recipe` 完整支持模板卡片语义且 100% 兼容既有接口与测试。
   - 先依赖什么：阶段 5 完成
   - 开始前先看：
     - `requirements.md` 需求 9

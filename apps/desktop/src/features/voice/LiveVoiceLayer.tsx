@@ -1,20 +1,20 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  Check,
-  ChevronDown,
-  Hand,
-  Loader2,
-  Mic,
-  MicOff,
-  Minimize2,
-  Monitor,
   PhoneCall,
   PhoneOff,
-  Square,
-  Users,
+  Mic,
+  MicOff,
   Volume2,
   VolumeX,
+  Minimize2,
+  ChevronDown,
+  Monitor,
+  Hand,
+  Square,
+  Users,
+  Check,
+  Loader2,
+  AlertTriangle,
 } from "lucide-react";
 import { BotAvatar } from "../../components/brand/BotAvatar";
 import { Button, IconButton, Select } from "../../components/ui";
@@ -22,10 +22,10 @@ import { tVoice } from "../../i18n/voice";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import type { BotSummary } from "../../lib/types";
-import { useLiveVoice } from "./useLiveVoice";
+import { useLiveVoice, type LiveVoiceTranscriptEntry } from "./useLiveVoice";
 import "./live-voice.css";
 
-const PTT_SLIDE_CANCEL_PX = 48;
+const SLIDE_UP_CANCEL_THRESHOLD_PX = 48;
 
 export interface LiveVoiceBotLike {
   id: string;
@@ -38,15 +38,19 @@ export interface LiveVoiceBotLike {
   avatarEmoji?: string | null;
 }
 
-function VoiceBotAvatar({
-  bot,
-  size,
-}: {
-  bot: LiveVoiceBotLike | BotSummary;
-  size: number;
-}) {
+type VoiceParticipant = LiveVoiceBotLike | BotSummary;
+
+function isTextInputElement(node: EventTarget | null): boolean {
+  if (!(node instanceof HTMLElement)) return false;
+  if (node.isContentEditable) return true;
+  const tag = node.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+function VoiceBotAvatar({ bot, size }: { bot: VoiceParticipant; size: number }) {
   const icon = "icon" in bot ? bot.icon : null;
-  const color = ("color" in bot ? bot.color : null) ?? ("avatarColor" in bot ? bot.avatarColor : null);
+  const color =
+    ("color" in bot ? bot.color : null) ?? ("avatarColor" in bot ? bot.avatarColor : null);
   return (
     <span
       className="inline-flex shrink-0 overflow-hidden rounded-full"
@@ -63,6 +67,104 @@ function VoiceBotAvatar({
   );
 }
 
+function CaptionStream({
+  entries,
+  partialText,
+  notice,
+  error,
+  group,
+  inHoldMode,
+  bots,
+  fallbackBot,
+  youInitial,
+  locale,
+  captionsRef,
+  onFollowChange,
+}: {
+  entries: LiveVoiceTranscriptEntry[];
+  partialText: string;
+  notice: string | null;
+  error: string | null;
+  group: boolean;
+  inHoldMode: boolean;
+  bots: VoiceParticipant[];
+  fallbackBot: VoiceParticipant;
+  youInitial: string;
+  locale: Locale;
+  captionsRef: React.RefObject<HTMLDivElement | null>;
+  onFollowChange: (follow: boolean) => void;
+}) {
+  const tv = (key: Parameters<typeof tVoice>[1]) => tVoice(locale, key);
+  const showEmptyPrompt = entries.length === 0 && partialText.length === 0 && !error;
+  const rowModifier = group ? " bs-lv-caption-row" : "";
+
+  return (
+    <div
+      ref={captionsRef}
+      aria-label={tv("lvLiveCaptions")}
+      className="bs-lv-captions"
+      onScroll={(ev) => {
+        const container = ev.currentTarget;
+        const distanceFromBottom =
+          container.scrollHeight - container.scrollTop - container.clientHeight;
+        onFollowChange(distanceFromBottom < 28);
+      }}
+    >
+      {showEmptyPrompt && (
+        <div className="bs-lv-empty">
+          {inHoldMode ? <Hand className="size-4" /> : <Mic className="size-4" />}
+          <span>{inHoldMode ? tv("lvEmptyHold") : tv("lvEmptyOpen")}</span>
+        </div>
+      )}
+
+      {entries.map((item) => {
+        const speakerBot =
+          item.role === "assistant"
+            ? (bots.find((candidate) => candidate.id === item.speakerBotId) ?? fallbackBot)
+            : null;
+        const authorName = speakerBot ? speakerBot.name : tv("lvYou");
+        return (
+          <article
+            key={item.id}
+            className={`bs-lv-caption bs-lv-caption-${item.role}${rowModifier}`}
+          >
+            {group && (
+              <span className="bs-lv-caption-chip">
+                {speakerBot ? <VoiceBotAvatar bot={speakerBot} size={20} /> : youInitial}
+              </span>
+            )}
+            <div className="bs-lv-caption-body">
+              <span className="bs-lv-caption-label">{authorName}</span>
+              <p>{item.text}</p>
+            </div>
+          </article>
+        );
+      })}
+
+      {partialText.length > 0 && (
+        <article className={`bs-lv-caption bs-lv-caption-user bs-lv-caption-partial${rowModifier}`}>
+          {group && <span className="bs-lv-caption-chip">{youInitial}</span>}
+          <div className="bs-lv-caption-body">
+            <span className="bs-lv-caption-label">{tv("lvYouListening")}</span>
+            <p>{partialText}</p>
+          </div>
+        </article>
+      )}
+
+      {notice && (
+        <p className="bs-lv-notice" role="status">
+          {notice}
+        </p>
+      )}
+      {error && (
+        <p className="bs-lv-error" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function LiveVoiceLayer({
   api,
   bot,
@@ -74,8 +176,8 @@ export function LiveVoiceLayer({
   group = false,
 }: {
   api: WorkspaceApi | null;
-  bot: LiveVoiceBotLike | BotSummary;
-  bots?: Array<LiveVoiceBotLike | BotSummary>;
+  bot: VoiceParticipant;
+  bots?: VoiceParticipant[];
   channelId: string;
   locale: Locale;
   isEnterprise: boolean;
@@ -84,139 +186,138 @@ export function LiveVoiceLayer({
 }) {
   const tv = (key: Parameters<typeof tVoice>[1]) => tVoice(locale, key);
 
-  const [open, setOpen] = useState(false);
-  const [minimized, setMinimized] = useState(false);
-  const [memberIdsOverride, setMemberIdsOverride] = useState<string[] | null>(null);
-  const effectiveBots = useMemo(() => {
-    if (!group || !memberIdsOverride?.length) return bots;
-    const filtered = bots.filter((member) => memberIdsOverride.includes(member.id));
-    return filtered.length > 0 ? filtered : bots;
-  }, [bots, group, memberIdsOverride]);
-  const [selectedBotIds, setSelectedBotIds] = useState<string[]>(() =>
-    effectiveBots.map((member) => member.id),
-  );
-  const [defaultSpeakerId, setDefaultSpeakerId] = useState(bot.id);
+  const [isDialogOpen, setIsDialogOpen] = useState(false);
+  const [isMinimized, setIsMinimized] = useState(false);
+  const [rosterOverride, setRosterOverride] = useState<string[] | null>(null);
 
-  const participantBotIds = useMemo(
-    () => effectiveBots.filter((m) => selectedBotIds.includes(m.id)).map((m) => m.id),
-    [effectiveBots, selectedBotIds],
+  const roster = useMemo(() => {
+    if (!group || !rosterOverride?.length) return bots;
+    const matched = bots.filter((item) => rosterOverride.includes(item.id));
+    return matched.length > 0 ? matched : bots;
+  }, [bots, group, rosterOverride]);
+
+  const [checkedIds, setCheckedIds] = useState<string[]>(() => roster.map((item) => item.id));
+  const [hostBotId, setHostBotId] = useState(bot.id);
+
+  const selectedParticipantIds = useMemo(
+    () => roster.filter((item) => checkedIds.includes(item.id)).map((item) => item.id),
+    [roster, checkedIds],
   );
-  const speakerId = participantBotIds.includes(defaultSpeakerId)
-    ? defaultSpeakerId
-    : (participantBotIds[0] ?? bot.id);
+  const resolvedHostId = selectedParticipantIds.includes(hostBotId)
+    ? hostBotId
+    : (selectedParticipantIds[0] ?? bot.id);
 
   const voice = useLiveVoice({
     api,
-    botId: speakerId,
+    botId: resolvedHostId,
     channelId,
-    participantBotIds: group ? participantBotIds : undefined,
+    participantBotIds: group ? selectedParticipantIds : undefined,
     locale,
     isEnterprise,
   });
 
-  const active = voice.state !== "idle";
-  const activeSpeaker = effectiveBots.find((m) => m.id === voice.speakerBotId) ?? bot;
-  const participants = effectiveBots.filter((m) => participantBotIds.includes(m.id));
-  const captionsRef = useRef<HTMLDivElement>(null);
-  const followCaptions = useRef(true);
-  const previousScreenState = useRef(voice.screenControlState);
-  const wasActiveRef = useRef(false);
-  const pttPointerOriginY = useRef<number | null>(null);
-  const pttSpaceHeld = useRef(false);
+  const callActive = voice.state !== "idle";
+  const currentSpeaker = roster.find((item) => item.id === voice.speakerBotId) ?? bot;
+  const activeParticipants = roster.filter((item) => selectedParticipantIds.includes(item.id));
+  const captionsContainerRef = useRef<HTMLDivElement>(null);
+  const autoScrollRef = useRef(true);
+  const lastScreenControlRef = useRef(voice.screenControlState);
+  const callWasRunningRef = useRef(false);
+  const pressOriginYRef = useRef<number | null>(null);
+  const spaceKeyDownRef = useRef(false);
 
-  // Reset cached group roster whenever the active channel or group mode changes
+  // Clear cached group member list when switching channels or call type.
   useEffect(() => {
-    setMemberIdsOverride(null);
+    setRosterOverride(null);
   }, [channelId, group]);
 
-  // Close DM dialog cleanly when the server terminates the call normally (ended / WS 1000)
+  // Auto-close DM call sheet after a normal server-initiated hangup.
   useEffect(() => {
-    if (active) {
-      wasActiveRef.current = true;
+    if (callActive) {
+      callWasRunningRef.current = true;
       return;
     }
-    if (wasActiveRef.current) {
-      wasActiveRef.current = false;
-      if (!group && open && !voice.error) {
-        setOpen(false);
-        setMinimized(false);
-      }
+    if (!callWasRunningRef.current) return;
+    callWasRunningRef.current = false;
+    if (!group && isDialogOpen && !voice.error) {
+      setIsDialogOpen(false);
+      setIsMinimized(false);
     }
-  }, [active, group, open, voice.error]);
+  }, [callActive, group, isDialogOpen, voice.error]);
 
+  // Collapse the overlay automatically when remote screen control becomes active.
   useEffect(() => {
-    const prev = previousScreenState.current;
-    previousScreenState.current = voice.screenControlState;
-    if (open && !minimized && prev !== "active" && voice.screenControlState === "active") {
-      setMinimized(true);
+    const prior = lastScreenControlRef.current;
+    lastScreenControlRef.current = voice.screenControlState;
+    const enteredActive = prior !== "active" && voice.screenControlState === "active";
+    if (enteredActive && isDialogOpen && !isMinimized) {
+      setIsMinimized(true);
     }
-  }, [minimized, open, voice.screenControlState]);
+  }, [isDialogOpen, isMinimized, voice.screenControlState]);
 
+  // Sync group selection defaults whenever the group roster updates while idle.
   useEffect(() => {
-    if (!group || voice.state !== "idle") return;
-    const ids = effectiveBots.map((m) => m.id);
-    setSelectedBotIds(ids);
-    setDefaultSpeakerId(ids[0] ?? bot.id);
-  }, [bot.id, effectiveBots, group, voice.state]);
+    if (!group || callActive) return;
+    const ids = roster.map((item) => item.id);
+    setCheckedIds(ids);
+    setHostBotId(ids[0] ?? bot.id);
+  }, [bot.id, callActive, group, roster]);
 
+  // Keep caption scroll pinned to bottom while auto-follow is engaged.
   useEffect(() => {
-    if (!open || minimized || !followCaptions.current) return;
-    const el = captionsRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [open, minimized, voice.partialText, voice.transcript]);
+    if (!isDialogOpen || isMinimized || !autoScrollRef.current) return;
+    const node = captionsContainerRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [isDialogOpen, isMinimized, voice.partialText, voice.transcript]);
 
+  // Keyboard shortcuts while the dialog is expanded (Escape to cancel/close, Space for PTT).
   useEffect(() => {
-    if (!open || minimized) return undefined;
-    const isInteractiveInput = (target: EventTarget | null) =>
-      target instanceof HTMLElement &&
-      (target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.tagName === "SELECT" ||
-        target.isContentEditable);
+    if (!isDialogOpen || isMinimized) return undefined;
 
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
         if (voice.pttActive) {
-          pttSpaceHeld.current = false;
+          spaceKeyDownRef.current = false;
           voice.cancelPtt();
-          return;
+        } else {
+          void voice.stop().finally(() => setIsDialogOpen(false));
         }
-        void voice.stop().finally(() => setOpen(false));
         return;
       }
-      if (
-        event.code === "Space" &&
-        !event.repeat &&
+
+      const canStartSpacePtt =
+        ev.code === "Space" &&
+        !ev.repeat &&
+        callActive &&
         voice.pttSupported &&
         voice.inputMode === "hold" &&
-        active &&
-        !isInteractiveInput(event.target)
-      ) {
-        event.preventDefault();
-        pttSpaceHeld.current = true;
+        !isTextInputElement(ev.target);
+
+      if (canStartSpacePtt) {
+        ev.preventDefault();
+        spaceKeyDownRef.current = true;
         voice.startPtt();
       }
     };
 
-    const onKeyUp = (event: KeyboardEvent) => {
-      if (event.code === "Space" && pttSpaceHeld.current) {
-        event.preventDefault();
-        pttSpaceHeld.current = false;
-        voice.endPtt();
-      }
+    const handleKeyUp = (ev: KeyboardEvent) => {
+      if (ev.code !== "Space" || !spaceKeyDownRef.current) return;
+      ev.preventDefault();
+      spaceKeyDownRef.current = false;
+      voice.endPtt();
     };
 
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keyup", handleKeyUp);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keyup", handleKeyUp);
     };
   }, [
-    active,
-    minimized,
-    open,
+    callActive,
+    isDialogOpen,
+    isMinimized,
     voice.cancelPtt,
     voice.endPtt,
     voice.inputMode,
@@ -226,51 +327,55 @@ export function LiveVoiceLayer({
     voice.stop,
   ]);
 
-  const start = () => {
-    setOpen(true);
-    setMinimized(false);
+  const openLauncher = () => {
+    setIsDialogOpen(true);
+    setIsMinimized(false);
     if (group && api?.getGroupMemberBotIds) {
       void api
         .getGroupMemberBotIds(channelId)
-        .then((ids) => {
-          if (Array.isArray(ids) && ids.length > 0) setMemberIdsOverride(ids);
+        .then((memberIds) => {
+          if (Array.isArray(memberIds) && memberIds.length > 0) {
+            setRosterOverride(memberIds);
+          }
         })
-        .catch(() => {});
+        .catch(() => undefined);
     }
-    if (!group) void voice.start();
+    if (!group) {
+      void voice.start();
+    }
   };
 
-  const beginGroupCall = () => {
-    if (participantBotIds.length === 0) return;
-    setMinimized(false);
+  const launchGroupSession = () => {
+    if (selectedParticipantIds.length === 0) return;
+    setIsMinimized(false);
     void voice.start();
   };
 
-  const toggleParticipant = (botId: string) => {
-    setSelectedBotIds((current) =>
-      current.includes(botId) ? current.filter((id) => id !== botId) : [...current, botId],
+  const toggleGroupMember = (id: string) => {
+    setCheckedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
     );
-    if (botId === defaultSpeakerId && selectedBotIds.includes(botId)) {
-      const replacement = participantBotIds.find((id) => id !== botId);
-      if (replacement) setDefaultSpeakerId(replacement);
+    if (id === hostBotId && checkedIds.includes(id)) {
+      const nextHost = selectedParticipantIds.find((candidate) => candidate !== id);
+      if (nextHost) setHostBotId(nextHost);
     }
   };
 
-  const close = () => {
-    pttSpaceHeld.current = false;
+  const hangupAndClose = () => {
+    spaceKeyDownRef.current = false;
     void voice.stop().finally(() => {
-      setOpen(false);
-      setMinimized(false);
+      setIsDialogOpen(false);
+      setIsMinimized(false);
     });
   };
 
-  const elapsed = formatElapsed(voice.elapsedMs);
-  const inHoldMode = voice.pttSupported && voice.inputMode === "hold";
-  const youInitial = (userLabel?.trim() || tv("lvYou")).slice(0, 1).toUpperCase();
+  const durationText = formatElapsed(voice.elapsedMs);
+  const holdModeActive = voice.pttSupported && voice.inputMode === "hold";
+  const userInitial = (userLabel?.trim() || tv("lvYou")).slice(0, 1).toUpperCase();
+  const stateCaption = statusLabel(voice.state, voice.outputHeld, locale);
+  const inGroupLobby = group && !callActive;
 
-  const statusText = statusLabel(voice.state, voice.outputHeld, locale);
-
-  const statusBadges = (
+  const diagnosticBadges = (
     <div className="bs-lv-badges">
       {voice.backgroundTasks.slice(-3).map((task) => (
         <span
@@ -317,37 +422,37 @@ export function LiveVoiceLayer({
     </div>
   );
 
-  if (!active && !open && !voice.available) {
+  if (!callActive && !isDialogOpen && !voice.available) {
     return null;
   }
 
   return (
     <div className="bs-lv-root" data-live-voice-state={voice.state}>
-      {!active && !open ? (
+      {!callActive && !isDialogOpen ? (
         <IconButton
           size="sm"
           label={tv("lvStartCall")}
           data-testid="live-voice-launcher"
           className="bs-glass-capsule"
-          onClick={start}
+          onClick={openLauncher}
         >
           <PhoneCall size={15} strokeWidth={1.75} />
         </IconButton>
       ) : null}
 
-      {open && minimized && active ? (
+      {isDialogOpen && isMinimized && callActive ? (
         <div className="bs-lv-minimized" role="status">
-          <VoiceBotAvatar bot={activeSpeaker} size={28} />
+          <VoiceBotAvatar bot={currentSpeaker} size={28} />
           <span className="bs-lv-mini-copy">
-            <strong>{activeSpeaker.name}</strong>
+            <strong>{currentSpeaker.name}</strong>
             <span>
-              {statusText} · {elapsed}
+              {stateCaption} · {durationText}
             </span>
           </span>
           <IconButton
             size="sm"
             label={tv("lvExpandCall")}
-            onClick={() => setMinimized(false)}
+            onClick={() => setIsMinimized(false)}
           >
             <ChevronDown size={15} className="rotate-180" />
           </IconButton>
@@ -355,14 +460,14 @@ export function LiveVoiceLayer({
             size="sm"
             label={tv("lvEndCall")}
             className="text-[var(--status-danger-fg)]"
-            onClick={close}
+            onClick={hangupAndClose}
           >
             <PhoneOff size={15} />
           </IconButton>
         </div>
       ) : null}
 
-      {open && !minimized ? (
+      {isDialogOpen && !isMinimized ? (
         <div
           aria-labelledby="bs-live-voice-title"
           aria-modal="true"
@@ -375,23 +480,17 @@ export function LiveVoiceLayer({
                 size="sm"
                 label={tv("lvMinimize")}
                 className="bs-lv-minimize"
-                onClick={() => setMinimized(true)}
+                onClick={() => setIsMinimized(true)}
               >
                 <Minimize2 size={15} />
               </IconButton>
               <div className="bs-lv-heading">
                 <span className="bs-lv-eyebrow">{tv("lvEyebrow")}</span>
-                <h2 id="bs-live-voice-title">
-                  {group ? tv("lvGroupTitle") : bot.name}
-                </h2>
-                <p>
-                  {group
-                    ? tv("lvGroupSubtitle")
-                    : bot.title || tv("lvDmSubtitle")}
-                </p>
+                <h2 id="bs-live-voice-title">{group ? tv("lvGroupTitle") : bot.name}</h2>
+                <p>{group ? tv("lvGroupSubtitle") : bot.title || tv("lvDmSubtitle")}</p>
               </div>
-              <span className="bs-lv-duration">{elapsed}</span>
-              {voice.pttSupported && active ? (
+              <span className="bs-lv-duration">{durationText}</span>
+              {voice.pttSupported && callActive ? (
                 <div
                   className="bs-lv-mode-toggle"
                   role="group"
@@ -420,15 +519,15 @@ export function LiveVoiceLayer({
             </header>
 
             <div className="bs-lv-main">
-              {group && voice.state === "idle" ? (
+              {inGroupLobby ? (
                 <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-2 py-2">
                   <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-secondary)]">
                     <Users className="size-3.5" />
                     <span>{tv("lvParticipants")}</span>
                   </div>
                   <div className="grid gap-1.5">
-                    {effectiveBots.map((member) => {
-                      const selectedMember = selectedBotIds.includes(member.id);
+                    {roster.map((member) => {
+                      const isIncluded = checkedIds.includes(member.id);
                       return (
                         <label
                           key={member.id}
@@ -436,15 +535,15 @@ export function LiveVoiceLayer({
                         >
                           <input
                             type="checkbox"
-                            checked={selectedMember}
-                            onChange={() => toggleParticipant(member.id)}
+                            checked={isIncluded}
+                            onChange={() => toggleGroupMember(member.id)}
                             className="size-4 accent-[var(--accent)]"
                           />
                           <VoiceBotAvatar bot={member} size={28} />
                           <span className="min-w-0 flex-1 truncate text-[var(--text-primary)]">
                             {member.name}
                           </span>
-                          {selectedMember && member.id === speakerId ? (
+                          {isIncluded && member.id === resolvedHostId ? (
                             <Check className="size-4 text-[var(--accent)]" />
                           ) : null}
                         </label>
@@ -452,19 +551,17 @@ export function LiveVoiceLayer({
                     })}
                   </div>
                   <div className="grid gap-1.5 text-[12.5px]">
-                    <span className="text-[var(--text-secondary)]">
-                      {tv("lvDefaultSpeaker")}
-                    </span>
+                    <span className="text-[var(--text-secondary)]">{tv("lvDefaultSpeaker")}</span>
                     <Select
                       aria-label={tv("lvDefaultSpeaker")}
                       className="w-full"
-                      disabled={participantBotIds.length === 0}
-                      value={speakerId}
-                      options={participantBotIds.map((id) => ({
+                      disabled={selectedParticipantIds.length === 0}
+                      value={resolvedHostId}
+                      options={selectedParticipantIds.map((id) => ({
                         value: id,
-                        label: effectiveBots.find((m) => m.id === id)?.name ?? id,
+                        label: roster.find((m) => m.id === id)?.name ?? id,
                       }))}
-                      onValueChange={setDefaultSpeakerId}
+                      onValueChange={setHostBotId}
                     />
                   </div>
                 </div>
@@ -472,16 +569,16 @@ export function LiveVoiceLayer({
                 <div className="bs-lv-stage-column">
                   <div className="bs-lv-stage" role="group" aria-label={tv("lvParticipants")}>
                     <VoiceTile
-                      muted={voice.microphoneMuted || (inHoldMode && !voice.pttActive)}
+                      muted={voice.microphoneMuted || (holdModeActive && !voice.pttActive)}
                       name={tv("lvYou")}
                       speaking={voice.userSpeaking || voice.pttActive}
                     >
-                      <span className="bs-lv-tile-initials">{youInitial}</span>
+                      <span className="bs-lv-tile-initials">{userInitial}</span>
                     </VoiceTile>
-                    {participants.map((member) => (
+                    {activeParticipants.map((member) => (
                       <VoiceTile
                         key={member.id}
-                        badge={member.id === speakerId ? tv("lvHostBadge") : undefined}
+                        badge={member.id === resolvedHostId ? tv("lvHostBadge") : undefined}
                         name={member.name}
                         speaking={voice.speakerBotId === member.id && !voice.outputHeld}
                       >
@@ -491,9 +588,9 @@ export function LiveVoiceLayer({
                   </div>
                   <div className="bs-lv-state" role="status">
                     <span className="bs-lv-state-dot" data-state={voice.state} />
-                    {statusText}
+                    {stateCaption}
                   </div>
-                  {statusBadges}
+                  {diagnosticBadges}
                 </div>
               ) : (
                 <div className="bs-lv-avatar-column">
@@ -502,100 +599,48 @@ export function LiveVoiceLayer({
                     data-speaking={voice.state === "speaking" && !voice.outputHeld}
                   >
                     <div className="bs-lv-avatar">
-                      <VoiceBotAvatar bot={activeSpeaker} size={80} />
+                      <VoiceBotAvatar bot={currentSpeaker} size={80} />
                     </div>
                   </div>
                   <div className="bs-lv-state" role="status">
                     <span className="bs-lv-state-dot" data-state={voice.state} />
-                    {statusText}
+                    {stateCaption}
                   </div>
-                  {statusBadges}
+                  {diagnosticBadges}
                 </div>
               )}
 
-              {!(group && voice.state === "idle") ? (
-                <div
-                  ref={captionsRef}
-                  aria-label={tv("lvLiveCaptions")}
-                  className="bs-lv-captions"
-                  onScroll={(e) => {
-                    const el = e.currentTarget;
-                    followCaptions.current = el.scrollHeight - el.scrollTop - el.clientHeight < 28;
+              {!inGroupLobby ? (
+                <CaptionStream
+                  entries={voice.transcript}
+                  partialText={voice.partialText}
+                  notice={voice.notice}
+                  error={voice.error}
+                  group={group}
+                  inHoldMode={holdModeActive}
+                  bots={roster}
+                  fallbackBot={bot}
+                  youInitial={userInitial}
+                  locale={locale}
+                  captionsRef={captionsContainerRef}
+                  onFollowChange={(follow) => {
+                    autoScrollRef.current = follow;
                   }}
-                >
-                  {voice.transcript.length === 0 && !voice.partialText && !voice.error ? (
-                    <div className="bs-lv-empty">
-                      {inHoldMode ? <Hand className="size-4" /> : <Mic className="size-4" />}
-                      <span>
-                        {inHoldMode ? tv("lvEmptyHold") : tv("lvEmptyOpen")}
-                      </span>
-                    </div>
-                  ) : null}
-                  {voice.transcript.map((entry) => {
-                    const speaker =
-                      entry.role === "assistant"
-                        ? (effectiveBots.find((m) => m.id === entry.speakerBotId) ?? bot)
-                        : null;
-                    const label = speaker ? speaker.name : tv("lvYou");
-                    return (
-                      <article
-                        key={entry.id}
-                        className={`bs-lv-caption bs-lv-caption-${entry.role}${group ? " bs-lv-caption-row" : ""}`}
-                      >
-                        {group ? (
-                          <span className="bs-lv-caption-chip">
-                            {speaker ? (
-                              <VoiceBotAvatar bot={speaker} size={20} />
-                            ) : (
-                              youInitial
-                            )}
-                          </span>
-                        ) : null}
-                        <div className="bs-lv-caption-body">
-                          <span className="bs-lv-caption-label">{label}</span>
-                          <p>{entry.text}</p>
-                        </div>
-                      </article>
-                    );
-                  })}
-                  {voice.partialText ? (
-                    <article
-                      className={`bs-lv-caption bs-lv-caption-user bs-lv-caption-partial${group ? " bs-lv-caption-row" : ""}`}
-                    >
-                      {group ? <span className="bs-lv-caption-chip">{youInitial}</span> : null}
-                      <div className="bs-lv-caption-body">
-                        <span className="bs-lv-caption-label">
-                          {tv("lvYouListening")}
-                        </span>
-                        <p>{voice.partialText}</p>
-                      </div>
-                    </article>
-                  ) : null}
-                  {voice.notice ? (
-                    <p className="bs-lv-notice" role="status">
-                      {voice.notice}
-                    </p>
-                  ) : null}
-                  {voice.error ? (
-                    <p className="bs-lv-error" role="alert">
-                      {voice.error}
-                    </p>
-                  ) : null}
-                </div>
+                />
               ) : null}
             </div>
 
-            {group && voice.state === "idle" ? (
+            {inGroupLobby ? (
               <footer className="bs-lv-controls">
                 <Button
                   variant="primary"
-                  disabled={participantBotIds.length === 0}
+                  disabled={selectedParticipantIds.length === 0}
                   leftIcon={<PhoneCall className="size-4" />}
-                  onClick={beginGroupCall}
+                  onClick={launchGroupSession}
                 >
                   {tv("lvStartGroupCall")}
                 </Button>
-                <Button variant="ghost" onClick={close}>
+                <Button variant="ghost" onClick={hangupAndClose}>
                   {tv("lvCancel")}
                 </Button>
               </footer>
@@ -606,10 +651,11 @@ export function LiveVoiceLayer({
                     type="button"
                     role="switch"
                     aria-checked={
-                      voice.screenControlState === "active" || voice.screenControlState === "degraded"
+                      voice.screenControlState === "active" ||
+                      voice.screenControlState === "degraded"
                     }
                     onClick={voice.toggleScreenControl}
-                    className={`bs-lv-badge px-3 py-1.5 cursor-pointer bs-lv-badge-${
+                    className={`bs-lv-badge cursor-pointer px-3 py-1.5 bs-lv-badge-${
                       voice.screenControlState === "active"
                         ? "accent"
                         : voice.screenControlState === "off"
@@ -629,7 +675,7 @@ export function LiveVoiceLayer({
                   </button>
                 ) : null}
 
-                {inHoldMode ? (
+                {holdModeActive ? (
                   <div className="bs-lv-ptt-row">
                     <button
                       type="button"
@@ -639,35 +685,34 @@ export function LiveVoiceLayer({
                       data-pressing={voice.pttActive}
                       data-cancelling={voice.pttCancelling}
                       onLostPointerCapture={() => {
-                        if (pttPointerOriginY.current !== null) {
-                          pttPointerOriginY.current = null;
-                          voice.cancelPtt();
-                        }
-                      }}
-                      onPointerCancel={() => {
-                        pttPointerOriginY.current = null;
+                        if (pressOriginYRef.current === null) return;
+                        pressOriginYRef.current = null;
                         voice.cancelPtt();
                       }}
-                      onPointerDown={(event) => {
-                        event.preventDefault();
-                        pttPointerOriginY.current = event.clientY;
+                      onPointerCancel={() => {
+                        pressOriginYRef.current = null;
+                        voice.cancelPtt();
+                      }}
+                      onPointerDown={(ev) => {
+                        ev.preventDefault();
+                        pressOriginYRef.current = ev.clientY;
                         try {
-                          event.currentTarget.setPointerCapture(event.pointerId);
+                          ev.currentTarget.setPointerCapture(ev.pointerId);
                         } catch {
-                          /* ignore */
+                          // Pointer capture is optional in some environments.
                         }
                         voice.startPtt();
                       }}
-                      onPointerMove={(event) => {
-                        if (pttPointerOriginY.current === null || !voice.pttActive) return;
-                        const deltaY = pttPointerOriginY.current - event.clientY;
-                        voice.setPttCancelling(deltaY >= PTT_SLIDE_CANCEL_PX);
+                      onPointerMove={(ev) => {
+                        if (pressOriginYRef.current === null || !voice.pttActive) return;
+                        const upwardTravel = pressOriginYRef.current - ev.clientY;
+                        voice.setPttCancelling(upwardTravel >= SLIDE_UP_CANCEL_THRESHOLD_PX);
                       }}
-                      onPointerUp={(event) => {
-                        event.preventDefault();
-                        const shouldCancel = voice.pttCancelling;
-                        pttPointerOriginY.current = null;
-                        if (shouldCancel) voice.cancelPtt();
+                      onPointerUp={(ev) => {
+                        ev.preventDefault();
+                        const cancelGesture = voice.pttCancelling;
+                        pressOriginYRef.current = null;
+                        if (cancelGesture) voice.cancelPtt();
                         else voice.endPtt();
                       }}
                     >
@@ -695,7 +740,11 @@ export function LiveVoiceLayer({
                       className="bs-lv-control"
                       onClick={() => voice.setMicrophoneMuted(!voice.microphoneMuted)}
                     >
-                      {voice.microphoneMuted ? <MicOff className="size-5" /> : <Mic className="size-5" />}
+                      {voice.microphoneMuted ? (
+                        <MicOff className="size-5" />
+                      ) : (
+                        <Mic className="size-5" />
+                      )}
                     </button>
                     <span>{voice.microphoneMuted ? tv("lvUnmuteMic") : tv("lvMuteMic")}</span>
                   </div>
@@ -719,7 +768,7 @@ export function LiveVoiceLayer({
                       type="button"
                       aria-label={tv("lvHangup")}
                       className="bs-lv-control bs-lv-control-hangup"
-                      onClick={close}
+                      onClick={hangupAndClose}
                     >
                       <PhoneOff className="size-5" />
                     </button>
@@ -753,7 +802,7 @@ export function LiveVoiceLayer({
                 <Button variant="secondary" onClick={() => void voice.restart()}>
                   {tv("lvRetry")}
                 </Button>
-                <Button variant="ghost" onClick={close}>
+                <Button variant="ghost" onClick={hangupAndClose}>
                   {tv("lvClose")}
                 </Button>
               </div>
@@ -815,7 +864,9 @@ function statusLabel(state: string, outputHeld: boolean, locale: Locale): string
   }
 }
 
-function formatElapsed(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+function formatElapsed(elapsedMs: number): string {
+  const totalSeconds = Math.floor(elapsedMs / 1000);
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }

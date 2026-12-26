@@ -500,7 +500,7 @@ impl OnePasswordClient {
             ));
         };
 
-        // Retry once after 2s ONLY on transient transport errors (matching OutcomeGo SKILL.md)
+        // Retry once after 2s ONLY on transient transport errors.
         for attempt in 0..2 {
             match run_op_once(cli_path, token, args).await {
                 Ok(stdout) => return Ok(stdout),

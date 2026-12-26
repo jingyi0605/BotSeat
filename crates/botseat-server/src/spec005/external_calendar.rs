@@ -1,5 +1,4 @@
-//! Read-only Google Calendar overlay for the Goals calendar (Spec 012.1 Req 6, parity with
-//! OutcomeGo `ExternalCalendarService`).
+//! Read-only Google Calendar overlay for the Goals calendar (`Spec 012.1` Req 6).
 //!
 //! - `GET /api/v0/schedule/external/calendars?connectionId=` → `{calendars:[{id,name,primary}]}`
 //! - `GET /api/v0/schedule/external?connectionId&calendarId&from&to&busyOnly` → `{items:[TimeItem]}`

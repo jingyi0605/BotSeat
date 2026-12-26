@@ -49,8 +49,7 @@ pub struct StaticToolContract {
 #[serde(rename_all = "camelCase")]
 pub struct ToolContractsBundle {
     pub schema_version: String,
-    pub upstream_repo: String,
-    pub upstream_revision: String,
+    pub revision: String,
     pub tools: BTreeMap<String, StaticToolContract>,
 }
 
@@ -67,8 +66,7 @@ pub struct PlatformPromptSection {
 #[serde(rename_all = "camelCase")]
 pub struct PlatformPromptBundle {
     pub schema_version: String,
-    pub upstream_version: String,
-    pub upstream_revision: String,
+    pub revision: String,
     pub sections: Vec<PlatformPromptSection>,
 }
 
@@ -85,8 +83,7 @@ pub struct ManagedSkillRecord {
 #[serde(rename_all = "camelCase")]
 pub struct ManagedSkillsBundle {
     pub schema_version: String,
-    pub upstream_version: String,
-    pub upstream_revision: String,
+    pub revision: String,
     pub skills: Vec<ManagedSkillRecord>,
 }
 
@@ -320,8 +317,8 @@ impl ToolContractRegistry {
         &self.contracts.tools
     }
 
-    pub fn upstream_revision(&self) -> &str {
-        &self.contracts.upstream_revision
+    pub fn revision(&self) -> &str {
+        &self.contracts.revision
     }
 
     pub fn platform_sections(&self) -> &[PlatformPromptSection] {

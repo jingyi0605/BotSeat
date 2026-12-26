@@ -563,7 +563,7 @@ pub async fn deliver_outbound_notification(
                 && code != 0
                 && code != 200
             {
-                // Aligned with OutcomeGo per-channel rate limit codes:
+                // Per-channel rate limit codes:
                 // 429 (generic), 11232 (Feishu), 45009 (DingTalk/WeCom), 42900..=42999 (ntfy).
                 let retryable =
                     matches!(code, 429 | 11232 | 45009 | 130101) || (42900..=42999).contains(&code);

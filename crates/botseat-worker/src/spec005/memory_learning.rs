@@ -1,4 +1,4 @@
-//! Per-turn background automatic memory extraction (`memory-learning`), ported from `OutcomeGo`.
+//! Per-turn background automatic memory extraction (`memory-learning`).
 //!
 //! Runs asynchronously after substantive user-initiated turns when the bot did not already mutate
 //! its own memory during the turn, using the `background` model capability slot and enforcing a

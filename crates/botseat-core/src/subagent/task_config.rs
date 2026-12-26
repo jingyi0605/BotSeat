@@ -1,5 +1,5 @@
 //! Global task configuration (`TaskConfiguration`), named `ExecutorProfile` contracts,
-//! strict `OutcomeGo`-parity validation, tool identifier disabling, executor profile routing,
+//! strict configuration validation, tool identifier disabling, executor profile routing,
 //! and deterministic Layer 1 prompt rendering (`Spec 005.3`).
 
 use std::collections::BTreeSet;
@@ -42,7 +42,6 @@ pub struct ExecutorProfile {
 }
 
 /// Global task settings persisted in `system_settings(namespace = 'tasks')`.
-/// Matches `OutcomeGo/packages/contracts/src/task-configuration.ts` JSON shape 1:1.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskConfiguration {
@@ -117,8 +116,7 @@ pub fn is_valid_disabled_tool_identifier(id: &str) -> bool {
         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }
 
-/// Check `^[a-z0-9][a-z0-9._-]{0,127}$` after trimming and lowercasing, matching
-/// `OutcomeGo/packages/contracts/src/inference.ts::normalizeInferenceProviderId`.
+/// Trim, lowercase, and validate a provider ID against `^[a-z0-9][a-z0-9._-]{0,127}$`.
 pub fn normalize_task_provider_id(raw: &str) -> Result<String, CoreError> {
     let provider_id = raw.trim().to_ascii_lowercase();
     let bytes = provider_id.as_bytes();
@@ -136,8 +134,7 @@ pub fn normalize_task_provider_id(raw: &str) -> Result<String, CoreError> {
     Ok(provider_id)
 }
 
-/// Trim and validate a model ID, rejecting empty values and control characters (`\r`, `\n`, `\0`),
-/// matching `OutcomeGo/packages/contracts/src/inference.ts::normalizeInferenceModelId`.
+/// Trim and validate a model ID, rejecting empty values and control characters (`\r`, `\n`, `\0`).
 pub fn normalize_task_model_id(raw: &str) -> Result<String, CoreError> {
     let model_id = raw.trim();
     if model_id.is_empty() || model_id.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
@@ -352,7 +349,7 @@ pub fn parse_stored_task_configuration(raw: &Value) -> TaskConfiguration {
     parse_task_configuration(&Value::Object(filtered)).unwrap_or_default()
 }
 
-/// Convert a BotSeat tool name to its canonical uppercase identifier matching `OutcomeGo`:
+/// Convert a BotSeat tool name to its canonical uppercase identifier:
 /// `"Computer"` -> `"OPENAI_COMPUTER_USE"`, otherwise uppercased with non-alnum replaced by `_`.
 pub fn canonical_tool_identifier(tool_name: &str) -> String {
     if tool_name == "Computer" {
@@ -430,7 +427,7 @@ fn matches_disabled_single(disabled: &BTreeSet<String>, tool_name: &str) -> bool
 }
 
 /// Returns `true` when `tool_name` is permitted under `disabled_ids`.
-/// Enforces `OutcomeGo` semantics: `"Computer"` maps to `"OPENAI_COMPUTER_USE"`, and `"AwaitShell"`
+/// `"Computer"` maps to `"OPENAI_COMPUTER_USE"`, and `"AwaitShell"`
 /// is automatically disabled whenever `"Shell"` is disabled.
 pub fn is_task_tool_enabled(disabled_ids: &BTreeSet<String>, tool_name: &str) -> bool {
     if disabled_ids.is_empty() {
@@ -688,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_tool_matching_handles_OutcomeGo_aliases_and_shell_coupling() {
+    fn disabled_tool_matching_handles_canonical_aliases_and_shell_coupling() {
         let mut disabled = BTreeSet::new();
         disabled.insert("OPENAI_COMPUTER_USE".to_owned());
         disabled.insert("BROWSER_CLICK".to_owned());

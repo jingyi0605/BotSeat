@@ -186,7 +186,7 @@ async fn shared_template_idempotent_import_and_publish_unpublish_lifecycle() {
         .unwrap();
     assert_eq!(bots_count, 2, "idempotent retry must not create a 3rd bot");
 
-    // 5. Stage a draft v2 card (OutcomeGo template.recipe shape) on the same bot
+    // 5. Stage a draft v2 card (nested `template.recipe` shape) on the same bot
     let chat_repo = Spec005ChatRepo::new(app.pool.clone());
     let (draft_msg, _) = chat_repo
         .append_agent_message(

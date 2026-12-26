@@ -87,7 +87,7 @@ fn infer_field_format(name: &str) -> Option<String> {
         "EMAIL_ADDRESS" | "BW_EMAIL" | "SMTP_TO" => Some("email".to_owned()),
         // Bitwarden requires a strict https:// origin without path/query/fragment.
         "BW_SERVER_URL" => Some("https-origin".to_owned()),
-        // DSH-WEB / remote MCP URLs follow OutcomeGo's `mcp-url` format.
+        // DSH-WEB / remote MCP URLs use the `mcp-url` validation format.
         "MCP_URL" => Some("mcp-url".to_owned()),
         // Telegram proxy supports socks5:// and socks5h:// in addition to http(s)://;
         // do not restrict it to http(s)-only `url` validation.
@@ -3174,7 +3174,7 @@ pub struct PluginUsageTip {
     pub prompt: PluginLocalizedText,
 }
 
-/// Embedded usage tips for built-in plugins (currently `dingtalk-workspace`, matching `OutcomeGo`).
+/// Embedded usage tips for built-in plugins (currently `dingtalk-workspace`).
 pub fn builtin_plugin_usage_tips(plugin_key: &str) -> Vec<PluginUsageTip> {
     if plugin_key != "dingtalk-workspace" {
         return Vec::new();

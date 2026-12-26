@@ -25,10 +25,10 @@ export interface MemoryViewMessages {
 
 const DEFAULT_MESSAGES: MemoryViewMessages = {
   loadFailed: "Could not load memories. Try again.",
-  deleteFailed: "Could not delete memories. Check your connection and try again.",
+  deleteFailed: "Unable to remove memories right now. Verify your network connection and retry.",
   saveFailed: "Could not save memory. Check your connection and try again.",
   restoreFailed: "Could not restore memory snapshot. Try again.",
-  conflict: "This memory changed. Refresh and review the latest memory before saving again.",
+  conflict: "This entry was updated elsewhere. Reload the latest version before saving your edits.",
 };
 
 export function isValidMemoryContent(content: string): boolean {
@@ -66,7 +66,7 @@ export function createMemoryView(options: {
   change: (state: MemoryViewState) => void;
 }) {
   const messages: MemoryViewMessages = { ...DEFAULT_MESSAGES, ...options.messages };
-  let state: MemoryViewState = { data: null, error: null, loading: true, pending: null };
+  let state: MemoryViewState = { loading: true, data: null, pending: null, error: null };
   let stopped = false;
   let reading = false;
   let dirty = false;

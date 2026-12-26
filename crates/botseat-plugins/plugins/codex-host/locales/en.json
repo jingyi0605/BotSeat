@@ -2,7 +2,7 @@
   "setup": {
     "fields": {
       "CODEXHOST_LOGIN_LINK": {
-        "placeholder": "https://<host>/#token=... or http://10.x.x.x:4400/#token=...",
+        "placeholder": "https://codex.example.com/#token=... or http://192.168.1.50:4400/#token=...",
         "description": "Login link copied from CodexHost Settings -> Remote Access (supports Remote Web and External Client mode)."
       },
       "CODEXHOST_BASE_URL": {

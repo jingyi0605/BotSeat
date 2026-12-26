@@ -1782,7 +1782,7 @@ button.go-card:active {
   color: var(--text-secondary);
 }
 
-/* OutcomeGo outcome-ui.css, using BotSeat theme tokens. */
+/* Outcome detail disclosures and approval controls. */
 .outcome-disclosure {
   border-bottom: 0.5px solid var(--border-hairline);
   padding-bottom: 12px;
@@ -1845,7 +1845,7 @@ button.go-card:active {
   width: 74px;
   font-weight: 500;
 }
-/* Every row's preview shares one size and a centered line, whatever chips it starts with. */
+/* Keep preview rows vertically centered at a uniform height regardless of leading badges. */
 .outcome-brief-preview {
   display: flex;
   flex: 1;
@@ -1960,24 +1960,28 @@ button.go-card:active {
   margin-bottom: 12px;
 }
 .outcome-now-eyebrow {
-  margin-bottom: 12px;
+  --eyebrow-tone: var(--brief-muted);
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  margin-block-end: 12px;
+  color: var(--eyebrow-tone);
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  color: var(--eyebrow-tone, var(--brief-muted));
+}
+.outcome-now-eyebrow[data-tone="action"] {
+  color: var(--tone-action);
+  --eyebrow-tone: var(--tone-action);
 }
 .outcome-now-eyebrow::before {
   content: "";
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--eyebrow-tone, currentColor);
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 999px;
+  background-color: var(--eyebrow-tone);
   opacity: 0.9;
 }
-.outcome-now-eyebrow[data-tone="action"] { --eyebrow-tone: var(--tone-action); }
 .outcome-now > h3 {
   font-size: 16px;
   font-weight: 650;
@@ -2057,4 +2061,95 @@ button.go-card:active {
 }
 @media (prefers-reduced-motion: reduce) {
   .outcome-brief-chevron { transition: none; }
+}
+
+/* Goals sub-views (Overview / All records / Needs me / Notes) sit under the top tabs. */
+.go-subnav {
+  display: flex;
+  gap: 2px;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--segment-track, var(--bg-surface-subtle));
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.go-subnav::-webkit-scrollbar {
+  display: none;
+}
+.go-subnav button {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+  height: 28px;
+  padding: 0 13px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition:
+    color 120ms ease-out,
+    background-color 160ms var(--ease-standard),
+    box-shadow 160ms var(--ease-standard);
+}
+.go-subnav button:hover {
+  color: var(--text-primary);
+}
+.go-subnav button[aria-pressed="true"] {
+  color: var(--text-primary);
+  font-weight: 500;
+  background: var(--segment-thumb, var(--bg-surface-card));
+  box-shadow: var(--shadow-segment-thumb);
+}
+.go-subnav-count {
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+  color: var(--text-secondary);
+  background: var(--bg-surface-active);
+}
+.go-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: var(--go-top);
+}
+.go-subbar .go-guide-link {
+  flex: none;
+  margin-left: auto;
+}
+/* Library shares the Goals / Calendar content width and sits in a bordered card. */
+.go-library {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  flex-direction: column;
+  padding: var(--go-top) var(--go-inset) 24px;
+}
+.go-library > * {
+  border: 0.5px solid var(--border-hairline);
+  border-radius: var(--go-radius);
+  overflow: hidden;
+}
+@container goals (max-width: 650px) {
+  .go-subbar {
+    flex-wrap: wrap;
+  }
+  .go-subnav {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+  .go-subnav button {
+    flex: 1 0 auto;
+    justify-content: center;
+    padding: 0 10px;
+  }
 }

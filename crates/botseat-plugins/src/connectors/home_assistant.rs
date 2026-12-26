@@ -1,4 +1,4 @@
-//! Full 24+1 native Rust Home Assistant connector aligned with `OutcomeGo` HEAD `0f9a819b8`.
+//! Native Rust Home Assistant connector exposing 24 bot-facing tools and 1 host event poller.
 //!
 //! Covers:
 //! - Read & diagnostics (12): `ha_system_info`, `ha_search_entities`, `ha_list_topology`,
@@ -1092,13 +1092,13 @@ fn ha_tool(
     }
 }
 
-/// Complete 24 Bot tools + 1 host-only `_host_events_poll` manifest definitions for Home Assistant.
+/// Tool manifest definitions for the 24 Home Assistant bot tools and host-only `_host_events_poll`.
 pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
     vec![
         // Read & diagnostics (12)
         ha_tool(
             "ha_system_info",
-            "Get Home Assistant instance metadata, version, detected capabilities, WebSocket health, access profile, and active watch rule count.",
+            "Inspect Home Assistant server details including version, capabilities, WebSocket connection status, active access profile, and watch rule count.",
             ToolRisk::Read,
             false,
             json!({ "type": "object", "additionalProperties": false, "properties": {} }),
@@ -1125,7 +1125,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_list_topology",
-            "List Home Assistant floors, areas (with entity/device counts), and labels to understand home layout.",
+            "Fetch Home Assistant floors, areas (including device and entity totals), and labels to map out the home structure.",
             ToolRisk::Read,
             false,
             json!({
@@ -1154,7 +1154,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_list_services",
-            "List available Home Assistant service domains and actions with field names, filtered by domain or keyword.",
+            "Enumerate Home Assistant service domains, actions, and their input fields, optionally narrowed by domain or search keyword.",
             ToolRisk::Read,
             false,
             json!({
@@ -1169,7 +1169,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_get_history",
-            "Retrieve state change history for 1 to 10 entities over a time window, with automatic downsampling to keep output concise.",
+            "Fetch state transitions for 1-10 entities across a requested time span, downsampling long series automatically.",
             ToolRisk::Read,
             false,
             json!({
@@ -1202,7 +1202,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_get_statistics",
-            "Query Home Assistant long-term recorder statistics (energy, temperature, humidity trends) or list available statistic IDs.",
+            "Read aggregated recorder statistics from Home Assistant (such as energy, humidity, or temperature series) or enumerate available statistic IDs.",
             ToolRisk::Read,
             false,
             json!({
@@ -1220,7 +1220,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_get_traces",
-            "List recent execution traces for automations or scripts, or inspect a specific trace run by item_id and run_id.",
+            "Fetch execution trace summaries for scripts or automations, or drill into one run via item_id and run_id.",
             ToolRisk::Read,
             false,
             json!({
@@ -1252,7 +1252,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_render_template",
-            "Evaluate a Jinja2 template expression on Home Assistant (read-only) to test conditions or compute summaries.",
+            "Render a read-only Jinja2 template against Home Assistant state to verify conditions or build summaries.",
             ToolRisk::Read,
             false,
             json!({
@@ -1266,7 +1266,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_get_camera_snapshot",
-            "Fetch a live image snapshot from a Home Assistant camera entity (camera.*) and return it directly as an image content block (max 4MB).",
+            "Grab a live still frame (up to 4MB) as an image content block from any camera.* entity in Home Assistant.",
             ToolRisk::Read,
             false,
             json!({
@@ -1299,7 +1299,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_call_service",
-            "Call any allowed Home Assistant service (domain.service) targeting entities, areas, or devices, with optional returnResponse support.",
+            "Invoke an authorized Home Assistant service (domain.service) for entities, areas, or devices, optionally returning service data via returnResponse.",
             ToolRisk::Write,
             false,
             json!({
@@ -1319,7 +1319,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_watch_manage",
-            "Manage Home Assistant real-time event watch rules that wake up BotSeat Routines when watched entities change state or automations trigger.",
+            "Configure real-time Home Assistant watch rules so entity state updates or automation triggers wake BotSeat Routines.",
             ToolRisk::Write,
             false,
             json!({
@@ -1349,7 +1349,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         // Admin & Dashboards (9)
         ha_tool(
             "ha_list_automations_scripts_scenes",
-            "List Home Assistant automations, scripts, and scenes with their config IDs, state, and last triggered timestamp.",
+            "Enumerate Home Assistant automations, scenes, and scripts along with config IDs, current states, and last-triggered times.",
             ToolRisk::Read,
             false,
             json!({
@@ -1364,7 +1364,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_get_config_item",
-            "Read the full JSON configuration of a specific UI-managed automation, script, or scene by its config ID.",
+            "Fetch the raw JSON definition for a UI-configured Home Assistant automation, script, or scene given its config ID.",
             ToolRisk::Read,
             false,
             json!({
@@ -1379,7 +1379,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_save_automation",
-            "Create, update, or delete a Home Assistant automation (admin profile). Automatically captures a pre-write previousConfig snapshot for rollback.",
+            "Save or remove a Home Assistant automation (requires admin profile); records a pre-write previousConfig snapshot to support rollback.",
             ToolRisk::Destructive,
             false,
             json!({
@@ -1395,7 +1395,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_save_script",
-            "Create, update, or delete a Home Assistant script (admin profile). Automatically captures a pre-write previousConfig snapshot for rollback.",
+            "Save or remove a Home Assistant script (requires admin profile); records a pre-write previousConfig snapshot to support rollback.",
             ToolRisk::Destructive,
             false,
             json!({
@@ -1411,7 +1411,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_save_scene",
-            "Create, update, or delete a Home Assistant scene (admin profile). Automatically captures a pre-write previousConfig snapshot for rollback.",
+            "Save or remove a Home Assistant scene (requires admin profile); records a pre-write previousConfig snapshot to support rollback.",
             ToolRisk::Destructive,
             false,
             json!({
@@ -1427,7 +1427,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_manage_helper",
-            "List, create, update, or delete Home Assistant input/timer/counter helpers via WebSocket API (admin profile).",
+            "Manage Home Assistant helper entities (input_*, timer, counter) via WebSocket—list, create, update, or delete (requires admin profile).",
             ToolRisk::Destructive,
             false,
             json!({
@@ -1444,7 +1444,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_manage_organization",
-            "Create, update, or delete Home Assistant areas, floors, labels, or update entity/device registry assignments (admin profile).",
+            "Manage Home Assistant organizational registries—create, edit, or remove floors, areas, and labels, or adjust entity/device assignments (requires admin profile).",
             ToolRisk::Destructive,
             false,
             json!({
@@ -1461,7 +1461,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_get_dashboard",
-            "List Lovelace dashboards or fetch a dashboard's outline/full configuration via WebSocket.",
+            "Enumerate Lovelace dashboards or retrieve an outline or complete dashboard configuration over WebSocket.",
             ToolRisk::Read,
             false,
             json!({
@@ -1476,7 +1476,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         ),
         ha_tool(
             "ha_save_dashboard",
-            "Save a Storage-mode Lovelace dashboard configuration (admin profile). Rejects YAML-mode dashboards and returns a pre-write previousConfig snapshot.",
+            "Update a Storage-mode Lovelace dashboard (requires admin profile). Captures the prior layout in previousConfig for rollback and rejects YAML-mode dashboards.",
             ToolRisk::Destructive,
             false,
             json!({
@@ -1492,7 +1492,7 @@ pub fn home_assistant_tool_defs() -> Vec<PluginToolDef> {
         // Host-only event poller (1)
         ha_tool(
             "_host_events_poll",
-            "Internal BotSeat host event poller for Home Assistant real-time watch rules. Hidden from model tool lists.",
+            "Host-only event bridge poller for Home Assistant watch rules, not exposed in model tool schemas.",
             ToolRisk::Read,
             true,
             json!({

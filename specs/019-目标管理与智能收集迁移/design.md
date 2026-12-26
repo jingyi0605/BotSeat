@@ -26,7 +26,7 @@ WorkspaceShell 负责导航，目标图标替换日历，＋承接原有菜单�
 
 ### 4.1 目标详情的渐进披露（需求 4.1，任务 5.1、6）
 
-以 `OutcomeGo` 提交 `0f9a819b8` 的 `apps/desktop/src/renderer/components/botseat/outcomes/` 为参照。四个视图共用居中弹窗。分层以 `detail/outcome-detail.tsx`、`outcome-brief.tsx`、`planning/contract-confirmation.tsx` 和 `detail/review-panel.tsx` 为准。回归对照 `apps/desktop/test/outcome-disclosure-ui.test.tsx`。
+目标详情四个视图共用居中弹窗，按渐进披露分层组织主操作、方案摘要、审批确认与复核面板，并配套完整的渐进披露交互回归测试。
 
 1. 标题、状态及工具区下方优先放当前操作。待批时显示「是否批准这个方案？」及建议方案。优先使用 `intent.title`，缺失时使用本版保存的目标原文。来源按钮可悬停、聚焦预览，点击固定。长验收标准和范围在来源中查看。
 2. 意见框默认一行，限 400 字符。批准发送本版确认语和去除首尾空白的可选意见。发送给机器人保留原文，空白禁发。发送成功关闭弹窗，不批准。通过 `planningActive` 识别处理中状态，此时禁用批准，允许追加消息。审批使用当前提案及预期版本，无法确认时单独重试。

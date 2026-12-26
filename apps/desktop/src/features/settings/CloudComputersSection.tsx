@@ -1,6 +1,5 @@
-import { LocalControl } from "../chat/DesktopJobCard";
-import { useCallback, useContext, useEffect, useState, type FormEvent } from "react";
-import { MoreHorizontal, RefreshCw, SlidersHorizontal } from "lucide-react";
+import { type FormEvent, useCallback, useContext, useEffect, useState } from "react";
+import { MoreHorizontal, RefreshCw, SlidersHorizontal, Terminal } from "lucide-react";
 import {
   Button,
   DropdownMenu,
@@ -23,276 +22,317 @@ import type {
   ExecutionEnvironmentView,
   SettingsWorkspaceSnapshot,
 } from "../../lib/types";
+import { LocalControl } from "../chat/DesktopJobCard";
 import { BrowserNetworkSection } from "./BrowserNetworkSection";
 import { ComputerNetworkPolicyDialog } from "./ComputerNetworkPolicyDialog";
 import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow } from "./SettingsUi";
 
-type OsFamily = "debian" | "ubuntu" | "alpine" | "fedora" | "arch" | "macos" | "windows" | "linux";
+const TELEMETRY_INTERVAL_MS = 5000;
 
-interface OsPresentation {
-  name: string;
-  family: OsFamily;
-  archLabel: string | null;
+type PlatformKind = "debian" | "ubuntu" | "alpine" | "fedora" | "arch" | "macos" | "windows" | "linux";
+
+interface PlatformSummary {
+  title: string;
+  kind: PlatformKind;
+  archTag: string | null;
 }
 
-interface DeleteConflictState {
-  computerId: string;
-  computerName: string;
-  boundBots: Array<{ id: string; name: string }>;
+interface DeletionConflictInfo {
+  envId: string;
+  envName: string;
+  attachedBots: Array<{ id: string; name: string }>;
 }
 
-function normalizeArchLabel(arch: string | null | undefined): string | null {
-  const raw = arch?.trim().toLowerCase();
-  if (!raw) return null;
-  if (raw === "x64" || raw === "amd64") return "x86_64";
-  if (raw === "arm64" || raw === "aarch64") return "ARM64";
-  return raw;
+function formatArchTag(rawArch: string | null | undefined): string | null {
+  const cleaned = rawArch?.trim().toLowerCase();
+  if (!cleaned) return null;
+  if (cleaned === "amd64" || cleaned === "x64") return "x86_64";
+  if (cleaned === "aarch64" || cleaned === "arm64") return "ARM64";
+  return cleaned;
 }
 
-function inferOsFamily(raw: string): OsFamily {
-  const lower = raw.toLowerCase();
-  if (lower.includes("ubuntu")) return "ubuntu";
-  if (lower.includes("debian")) return "debian";
-  if (lower.includes("alpine")) return "alpine";
-  if (lower.includes("fedora") || lower.includes("centos") || lower.includes("rhel")) {
-    return "fedora";
-  }
-  if (lower.includes("arch")) return "arch";
-  if (lower.includes("mac") || lower.includes("darwin")) return "macos";
-  if (lower.includes("win")) return "windows";
+function detectPlatformKind(descriptor: string): PlatformKind {
+  const text = descriptor.toLowerCase();
+  if (text.includes("ubuntu")) return "ubuntu";
+  if (text.includes("debian")) return "debian";
+  if (text.includes("alpine")) return "alpine";
+  if (text.includes("fedora") || text.includes("rhel") || text.includes("centos")) return "fedora";
+  if (text.includes("arch")) return "arch";
+  if (text.includes("darwin") || text.includes("mac")) return "macos";
+  if (text.includes("win")) return "windows";
   return "linux";
 }
 
-function resolveOsPresentation(
-  computer: ExecutionEnvironmentView,
-  telemetry: CloudComputerTelemetryItem | null,
-): OsPresentation {
-  if (telemetry?.os?.name) {
-    const family = telemetry.os.family
-      ? inferOsFamily(telemetry.os.family)
-      : inferOsFamily(telemetry.os.name);
+function supportsGraphicalShell(caps: Record<string, unknown>): boolean {
+  return Boolean(caps.graphical === true || caps.fileManager === "thunar");
+}
+
+function describeEnvironmentOs(
+  env: ExecutionEnvironmentView,
+  metrics: CloudComputerTelemetryItem | null,
+): PlatformSummary {
+  if (metrics?.os?.name) {
+    const basis = metrics.os.family || metrics.os.name;
     return {
-      name: telemetry.os.name,
-      family,
-      archLabel: normalizeArchLabel(telemetry.os.arch),
+      title: metrics.os.name,
+      kind: detectPlatformKind(basis),
+      archTag: formatArchTag(metrics.os.arch),
     };
   }
-  const caps = computer.capabilities ?? {};
-  const rawOs =
-    typeof caps.osName === "string" && caps.osName.trim()
+
+  const caps = env.capabilities ?? {};
+  const capName =
+    typeof caps.osName === "string" && caps.osName.trim().length > 0
       ? caps.osName.trim()
-      : typeof caps.os === "string" && caps.os.trim()
+      : typeof caps.os === "string" && caps.os.trim().length > 0
         ? caps.os.trim()
         : null;
-  const rawArch = typeof caps.arch === "string" ? caps.arch : null;
-  if (rawOs) {
+  const capArch = typeof caps.arch === "string" ? caps.arch : null;
+
+  if (capName) {
     return {
-      name: rawOs,
-      family: inferOsFamily(rawOs),
-      archLabel: normalizeArchLabel(rawArch),
+      title: capName,
+      kind: detectPlatformKind(capName),
+      archTag: formatArchTag(capArch),
     };
   }
-  const hasDesktop = caps.graphical === true || caps.fileManager === "thunar";
+
   return {
-    name: hasDesktop ? "Linux Desktop" : "Linux",
-    family: "linux",
-    archLabel: normalizeArchLabel(rawArch),
+    title: supportsGraphicalShell(caps) ? "Linux Desktop" : "Linux",
+    kind: "linux",
+    archTag: formatArchTag(capArch),
   };
 }
 
-function statusDotClass(status: string, lifecycleState: string): string {
-  if (lifecycleState === "ready" && status === "ready") return "bg-emerald-400";
-  if (lifecycleState === "provisioning" || status === "starting" || lifecycleState === "draining") {
-    return "bg-amber-400";
-  }
-  return "bg-red-400";
+function healthDotTone(status: string, lifecycle: string): string {
+  const isHealthy = status === "ready" && lifecycle === "ready";
+  if (isHealthy) return "bg-emerald-400";
+  const isTransitioning =
+    status === "starting" || lifecycle === "provisioning" || lifecycle === "draining";
+  if (isTransitioning) return "bg-amber-400";
+  return "bg-rose-400";
 }
 
-function statusLabel(
+function formatHealthText(
   status: string,
-  lifecycleState: string,
+  lifecycle: string,
   t: (key: AppMessageKey) => string,
 ): string {
-  if (lifecycleState === "ready" && status === "ready") return t("settingsCloudOnline");
-  if (lifecycleState === "provisioning" || status === "starting") {
+  if (status === "ready" && lifecycle === "ready") return t("settingsCloudOnline");
+  if (status === "starting" || lifecycle === "provisioning") {
     return t("settingsCloudProvisioning");
   }
-  if (lifecycleState === "draining") return t("settingsCloudDraining");
-  if (lifecycleState === "frozen") return t("settingsCloudFrozen");
-  if (lifecycleState === "degraded" || status === "degraded") return t("settingsCloudDegraded");
+  if (lifecycle === "draining") return t("settingsCloudDraining");
+  if (lifecycle === "frozen") return t("settingsCloudFrozen");
+  if (status === "degraded" || lifecycle === "degraded") return t("settingsCloudDegraded");
   return t("settingsCloudOffline");
 }
 
-function screenThemeByOs(family: OsFamily): string {
-  switch (family) {
-    case "ubuntu":
-      return "from-[#2d142c] via-[#1f1629] to-[#12111d]";
-    case "debian":
-      return "from-[#1e1526] via-[#151a2c] to-[#0f1320]";
-    case "macos":
-      return "from-[#132238] via-[#17263f] to-[#0e1525]";
-    case "windows":
-      return "from-[#0e2340] via-[#122a4d] to-[#0c192d]";
-    case "fedora":
-      return "from-[#10243d] via-[#162a47] to-[#0e1726]";
-    default:
-      return "from-[#131d2d] via-[#162033] to-[#0d121d]";
-  }
+function displayBackdropClass(kind: PlatformKind): string {
+  const palette: Record<PlatformKind, string> = {
+    ubuntu: "from-[#32172f] via-[#21182c] to-[#13121e]",
+    debian: "from-[#241628] via-[#181c2e] to-[#101421]",
+    macos: "from-[#16253b] via-[#1a2942] to-[#101726]",
+    windows: "from-[#112645] via-[#152d52] to-[#0e1b30]",
+    fedora: "from-[#122640] via-[#182d4a] to-[#0f1928]",
+    alpine: "from-[#142030] via-[#172336] to-[#0e141f]",
+    arch: "from-[#142030] via-[#172336] to-[#0e141f]",
+    linux: "from-[#142030] via-[#172336] to-[#0e141f]",
+  };
+  return palette[kind];
 }
 
-function formatCompactBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "0G";
-  const gib = bytes / 1024 ** 3;
+function compactByteSize(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return "0G";
+  const gib = value / 1024 ** 3;
   if (gib >= 100) return `${Math.round(gib)}G`;
   if (gib >= 1) return `${gib.toFixed(1).replace(/\.0$/, "")}G`;
-  const mib = Math.max(1, Math.round(bytes / 1024 ** 2));
-  return `${mib}M`;
+  return `${Math.max(1, Math.round(value / 1024 ** 2))}M`;
 }
 
-function formatUsedOverTotal(
+function formatUsageRatio(
   used: number | null | undefined,
-  total: number | null | undefined,
+  capacity: number | null | undefined,
 ): string | null {
   if (
     used == null ||
-    total == null ||
+    capacity == null ||
     !Number.isFinite(used) ||
-    !Number.isFinite(total) ||
-    total <= 0
+    !Number.isFinite(capacity) ||
+    capacity <= 0
   ) {
     return null;
   }
-  return `${formatCompactBytes(used)}/${formatCompactBytes(total)}`;
+  return `${compactByteSize(used)}/${compactByteSize(capacity)}`;
 }
 
-function OsEmblem({ family }: { family: OsFamily }) {
-  if (family === "windows") {
-    return (
-      <svg aria-hidden="true" className="size-3.5 text-sky-300" viewBox="0 0 24 24" fill="currentColor">
-        <path d="M3 5.5 11 4.4v7.1H3V5.5Zm9.5-1.3L21 3v8.5h-8.5V4.2ZM3 12.8h8v7.1l-8-1.1v-6Zm9.5 0H21V21l-8.5-1.2v-7Z" />
-      </svg>
-    );
+function PlatformGlyph({ kind }: { kind: PlatformKind }) {
+  switch (kind) {
+    case "windows":
+      return (
+        <svg aria-hidden="true" viewBox="0 0 20 20" className="size-3.5 text-sky-300" fill="currentColor">
+          <rect x="2.5" y="3" width="6.5" height="6.2" rx="0.6" />
+          <rect x="10.5" y="2.5" width="7" height="6.7" rx="0.6" />
+          <rect x="2.5" y="10.6" width="6.5" height="6.2" rx="0.6" />
+          <rect x="10.5" y="10.6" width="7" height="6.9" rx="0.6" />
+        </svg>
+      );
+    case "ubuntu":
+      return (
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 20 20"
+          className="size-3.5 text-orange-300"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.75"
+        >
+          <circle cx="10" cy="10" r="5.5" />
+          <circle cx="10" cy="3.2" r="1.4" fill="currentColor" stroke="none" />
+          <circle cx="4.1" cy="13.4" r="1.4" fill="currentColor" stroke="none" />
+          <circle cx="15.9" cy="13.4" r="1.4" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case "debian":
+      return (
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 20 20"
+          className="size-3.5 text-rose-300"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.75"
+          strokeLinecap="round"
+        >
+          <circle cx="10" cy="10" r="6.2" strokeDasharray="28 11" />
+          <circle cx="10.4" cy="9.8" r="2.6" strokeDasharray="12 5" />
+        </svg>
+      );
+    case "macos":
+      return (
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 20 20"
+          className="size-3.5 text-sky-200"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.7"
+          strokeLinecap="round"
+        >
+          <rect x="2.5" y="3.5" width="15" height="13" rx="2.8" />
+          <circle cx="7.4" cy="8.8" r="0.8" fill="currentColor" stroke="none" />
+          <circle cx="12.6" cy="8.8" r="0.8" fill="currentColor" stroke="none" />
+          <path d="M7.2 12.2 Q10 14.3 12.8 12.2" />
+        </svg>
+      );
+    default:
+      return <Terminal aria-hidden="true" className="size-3.5 text-emerald-300" strokeWidth={1.9} />;
   }
-  if (family === "ubuntu") {
-    return (
-      <svg
-        aria-hidden="true"
-        className="size-3.5 text-orange-300"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.9"
-      >
-        <circle cx="12" cy="12" r="6.5" />
-        <circle cx="12" cy="4.2" r="1.7" fill="currentColor" stroke="none" />
-        <circle cx="5.2" cy="15.8" r="1.7" fill="currentColor" stroke="none" />
-        <circle cx="18.8" cy="15.8" r="1.7" fill="currentColor" stroke="none" />
-      </svg>
-    );
-  }
-  if (family === "debian") {
-    return (
-      <svg
-        aria-hidden="true"
-        className="size-3.5 text-rose-300"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.9"
-        strokeLinecap="round"
-      >
-        <path d="M12.5 19.5c-4.5 0-8-3.4-8-7.8 0-4.1 3.3-7.2 7.5-7.2 3.8 0 6.8 2.8 6.8 6.3 0 2.9-2.2 5-5 5-2.3 0-4-1.6-4-3.7 0-1.7 1.3-3 3-3 1.3 0 2.3.9 2.3 2.1" />
-      </svg>
-    );
-  }
-  if (family === "macos") {
-    return (
-      <svg
-        aria-hidden="true"
-        className="size-3.5 text-sky-200"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.9"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      >
-        <rect x="3.5" y="4.5" width="17" height="15" rx="3" />
-        <path d="M8.5 10.5h.01M15.5 10.5h.01M8.5 14.5c1 1.2 2.2 1.8 3.5 1.8s2.5-.6 3.5-1.8" />
-      </svg>
-    );
-  }
-  return (
-    <svg
-      aria-hidden="true"
-      className="size-3.5 text-emerald-300"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
-      <path d="m7.5 10 2.5 2-2.5 2" />
-      <path d="M12.5 14h4" />
-    </svg>
-  );
 }
 
-function ResourceMeter({
+function MetricProgressBar({
   label,
-  percent,
-  detail,
+  value,
+  tooltip,
 }: {
   label: string;
-  percent: number | null | undefined;
-  detail?: string | null;
+  value: number | null | undefined;
+  tooltip?: string | null;
 }) {
-  const clamped =
-    percent == null || !Number.isFinite(percent)
+  const pct =
+    value == null || !Number.isFinite(value)
       ? null
-      : Math.round(Math.max(0, Math.min(100, percent)));
+      : Math.round(Math.min(100, Math.max(0, value)));
 
-  const barTone =
-    clamped === null
-      ? "bg-[var(--border-strong)]/40"
-      : clamped < 70
-        ? "bg-emerald-500"
-        : clamped < 90
-          ? "bg-amber-500"
-          : "bg-red-500";
+  let fillClass = "bg-[var(--border-strong)]/40";
+  let valueClass = "text-[var(--text-tertiary)]";
+  if (pct !== null) {
+    if (pct >= 90) {
+      fillClass = "bg-red-500";
+      valueClass = "text-red-600 dark:text-red-400";
+    } else if (pct >= 70) {
+      fillClass = "bg-amber-500";
+      valueClass = "text-amber-600 dark:text-amber-400";
+    } else {
+      fillClass = "bg-emerald-500";
+      valueClass = "text-[var(--text-primary)]";
+    }
+  }
 
-  const textTone =
-    clamped === null
-      ? "text-[var(--text-tertiary)]"
-      : clamped < 70
-        ? "text-[var(--text-primary)]"
-        : clamped < 90
-          ? "text-amber-600 dark:text-amber-400"
-          : "text-red-600 dark:text-red-400";
+  const widthPct = pct === null ? 0 : pct > 0 ? Math.max(6, pct) : 0;
 
   return (
-    <div className="min-w-0" title={detail ? `${label}: ${detail}` : undefined}>
-      <div className="flex items-baseline justify-between gap-0.5 text-[10px]">
+    <div className="min-w-0" title={tooltip ? `${label} (${tooltip})` : undefined}>
+      <div className="flex items-center justify-between gap-1 text-[10px]">
         <span className="truncate text-[var(--text-secondary)]">{label}</span>
-        <span className={`shrink-0 font-medium tabular-nums ${textTone}`}>
-          {clamped === null ? "—" : `${clamped}%`}
+        <span className={`shrink-0 font-medium tabular-nums ${valueClass}`}>
+          {pct === null ? "—" : `${pct}%`}
         </span>
       </div>
-      <div className="mt-1 h-[3px] w-full overflow-hidden rounded-full bg-black/[0.08] dark:bg-white/[0.1]">
+      <div className="mt-1 h-[3px] w-full overflow-hidden rounded-full bg-[var(--border-hairline)]">
         <div
-          className={`h-full rounded-full transition-[width] duration-300 ease-out ${barTone}`}
-          style={{
-            width: clamped === null ? "0%" : `${Math.max(clamped > 0 ? 6 : 0, clamped)}%`,
-          }}
+          className={`h-full rounded-full transition-all duration-300 ${fillClass}`}
+          style={{ width: `${widthPct}%` }}
         />
       </div>
     </div>
   );
 }
 
-function CloudComputerMonitorCard({
+function ComputerCardActionsMenu({
+  env,
+  testing,
+  deleting,
+  t,
+  onTest,
+  onEdit,
+  onSetDefault,
+  onDelete,
+}: {
+  env: ExecutionEnvironmentView;
+  testing: boolean;
+  deleting: boolean;
+  t: (key: AppMessageKey) => string;
+  onTest: () => void;
+  onEdit: () => void;
+  onSetDefault: () => void;
+  onDelete: () => void;
+}) {
+  const testActionLabel = testing ? t("settingsCloudTestingBtn") : t("settingsCloudTestConnBtn");
+  const editActionLabel = t("settingsEditBtn");
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          aria-label={env.name}
+          className="grid size-7 shrink-0 place-items-center rounded-[7px] bg-black/[0.055] text-[var(--text-secondary)] transition-colors hover:bg-black/[0.1] hover:text-[var(--text-primary)] dark:bg-white/[0.08] dark:hover:bg-white/[0.14]"
+        >
+          <MoreHorizontal className="size-3.5" strokeWidth={1.75} />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuItem onSelect={onTest} disabled={testing}>
+          {testActionLabel}
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={onEdit}>{editActionLabel}</DropdownMenuItem>
+        {!env.isDefault && (
+          <>
+            <DropdownMenuItem onSelect={onSetDefault}>
+              {t("settingsCloudSetDefaultBtn")}
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem danger disabled={deleting} onSelect={onDelete}>
+              {t("settingsDeleteBtn")}
+            </DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function CloudComputerCard({
   computer,
   telemetry,
   enterprise,
@@ -320,89 +360,84 @@ function CloudComputerMonitorCard({
   onDelete: () => void;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
-  const os = resolveOsPresentation(computer, telemetry);
-  const resources = telemetry?.resources ?? null;
-  const hasTelemetry =
-    resources !== null &&
-    (resources.cpuPercent != null ||
-      resources.memoryPercent != null ||
-      resources.diskPercent != null);
+  const platform = describeEnvironmentOs(computer, telemetry);
+  const res = telemetry?.resources ?? null;
+  const telemetryLive =
+    res !== null &&
+    (res.cpuPercent != null || res.memoryPercent != null || res.diskPercent != null);
 
   return (
     <article className="flex flex-col overflow-hidden rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] transition-colors hover:border-[var(--border-strong)]">
-      {/* Dark Metallic Monitor Stage (migrated from OutcomeGo) */}
-      <div className="flex flex-col items-center bg-gradient-to-b from-black/[0.03] to-black/[0.065] px-2.5 pb-2 pt-2.5 dark:from-white/[0.035] dark:to-white/[0.015]">
-        <div className="w-full max-w-[178px] overflow-hidden rounded-[8px] border-[2px] border-[#262a33] bg-[#0e1117] shadow-[0_6px_14px_-5px_rgba(0,0,0,0.42)] dark:border-[#343946]">
+      {/* Desktop monitor preview */}
+      <div className="flex flex-col items-center bg-[var(--bg-canvas-elevated)]/60 px-3 pb-2 pt-2.5">
+        <div className="w-full max-w-[180px] overflow-hidden rounded-[8px] border-2 border-[#2b303b] bg-[#0d1016] shadow-md dark:border-[#3a404f]">
           <div
-            className={`relative flex aspect-[16/10] flex-col justify-between overflow-hidden bg-gradient-to-br p-1.5 text-white ${screenThemeByOs(
-              os.family,
+            className={`relative flex aspect-[16/10] flex-col justify-between overflow-hidden bg-gradient-to-br p-1.5 text-white ${displayBackdropClass(
+              platform.kind,
             )}`}
           >
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_22%_12%,rgba(255,255,255,0.14),transparent_55%)]"
+              className="pointer-events-none absolute inset-0 bg-gradient-to-tr from-transparent via-transparent to-white/[0.08]"
             />
-            {/* Top bar inside screen */}
-            <div className="relative z-10 flex items-center justify-between gap-1">
-              <span className="inline-flex items-center gap-1 rounded-full bg-black/40 px-1.5 py-px text-[9px] font-medium leading-tight text-white/90 ring-1 ring-white/10">
+
+            <header className="relative z-10 flex items-center justify-between gap-1">
+              <span className="inline-flex items-center gap-1 rounded-full bg-black/45 px-1.5 py-0.5 text-[9px] font-medium leading-none text-white/90">
                 <span
-                  className={`size-1.5 shrink-0 rounded-full ${statusDotClass(
+                  className={`size-1.5 shrink-0 rounded-full ${healthDotTone(
                     computer.status,
                     computer.lifecycleState,
                   )}`}
                 />
-                <span>{statusLabel(computer.status, computer.lifecycleState, t)}</span>
+                <span>{formatHealthText(computer.status, computer.lifecycleState, t)}</span>
               </span>
-              {computer.isDefault ? (
-                <span className="rounded-full bg-white/15 px-1.5 py-px text-[9px] font-medium leading-tight text-white/95 ring-1 ring-white/15">
+              {computer.isDefault && (
+                <span className="rounded-full bg-white/18 px-1.5 py-0.5 text-[9px] font-medium leading-none text-white">
                   {t("settingsCloudDefaultBadge")}
                 </span>
-              ) : null}
-            </div>
+              )}
+            </header>
 
-            {/* Center OS emblem & name */}
-            <div className="relative z-10 my-auto flex flex-col items-center gap-1 px-1 text-center">
-              <div className="grid size-6 place-items-center rounded-[7px] bg-white/[0.09] ring-1 ring-white/15">
-                <OsEmblem family={os.family} />
+            <div className="relative z-10 my-auto flex flex-col items-center gap-1 text-center">
+              <div className="flex size-6 items-center justify-center rounded-[6px] border border-white/15 bg-white/10">
+                <PlatformGlyph kind={platform.kind} />
               </div>
-              <div
-                className="w-full truncate text-[11px] font-semibold leading-tight tracking-tight text-white/95"
-                title={os.name}
+              <span
+                className="w-full truncate px-1 text-[11px] font-semibold leading-snug text-white"
+                title={platform.title}
               >
-                {os.name}
-              </div>
+                {platform.title}
+              </span>
             </div>
 
-            {/* Mini taskbar pill */}
-            <div className="relative z-10 flex items-center justify-center">
-              <div className="inline-flex max-w-full items-center gap-1 rounded-full bg-black/35 px-2 py-px text-[9px] leading-tight text-white/75 ring-1 ring-white/10">
+            <footer className="relative z-10 flex justify-center">
+              <span className="inline-flex max-w-full items-center gap-1 rounded-full bg-black/40 px-2 py-0.5 text-[9px] leading-none text-white/80">
                 <span className="truncate">
                   {t("settingsCloudBoundBots").replace("{count}", String(computer.boundBotCount))}
                 </span>
-                {os.archLabel ? (
+                {platform.archTag && (
                   <>
-                    <span aria-hidden="true" className="text-white/35">
+                    <span aria-hidden="true" className="opacity-40">
                       ·
                     </span>
-                    <span className="shrink-0">{os.archLabel}</span>
+                    <span className="shrink-0">{platform.archTag}</span>
                   </>
-                ) : null}
-              </div>
-            </div>
+                )}
+              </span>
+            </footer>
           </div>
         </div>
-        {/* Monitor Neck & Base Stand */}
         <div
           aria-hidden="true"
-          className="h-2 w-6 bg-gradient-to-b from-[#343944] to-[#9aa1ae] dark:from-[#3d424e] dark:to-[#272b34]"
+          className="h-1.5 w-5 rounded-b-[2px] bg-[var(--border-strong)] opacity-80"
         />
         <div
           aria-hidden="true"
-          className="h-[4px] w-14 rounded-full bg-gradient-to-r from-[#b4bac6] via-[#e4e8ef] to-[#b4bac6] dark:from-[#282d37] dark:via-[#4d5566] dark:to-[#282d37]"
+          className="mt-px h-[3px] w-12 rounded-full bg-[var(--border-strong)] opacity-60"
         />
       </div>
 
-      {/* Computer Identity & Actions */}
+      {/* Metadata and controls */}
       <div className="flex flex-1 flex-col gap-1.5 px-2.5 py-2.5">
         <div className="min-w-0">
           <div
@@ -411,25 +446,25 @@ function CloudComputerMonitorCard({
           >
             {computer.name}
           </div>
-          {!enterprise && computer.endpointUrl ? (
+          {!enterprise && computer.endpointUrl && (
             <div
               className="mt-0.5 truncate font-mono text-[10.5px] text-[var(--text-secondary)]"
               title={computer.endpointUrl}
             >
               {computer.endpointUrl}
             </div>
-          ) : null}
-          {computer.notes ? (
+          )}
+          {computer.notes && (
             <div
               className="mt-0.5 truncate text-[10px] text-[var(--text-tertiary)]"
               title={computer.notes}
             >
               {computer.notes}
             </div>
-          ) : null}
+          )}
         </div>
 
-        {testResult ? (
+        {testResult && (
           <div
             className={
               testResult.healthy
@@ -442,7 +477,7 @@ function CloudComputerMonitorCard({
               ? t("settingsCloudConnectedMs").replace("{ms}", String(testResult.latencyMs))
               : testResult.error || t("settingsCloudConnFailed")}
           </div>
-        ) : null}
+        )}
 
         <div className="mt-auto flex items-center gap-1 pt-1">
           <button
@@ -453,63 +488,45 @@ function CloudComputerMonitorCard({
             <SlidersHorizontal className="size-3 shrink-0" strokeWidth={1.75} />
             <span className="truncate">{t("settingsCloudAdvancedBtn")}</span>
           </button>
-          {!enterprise ? (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  aria-label={computer.name}
-                  className="grid size-7 shrink-0 place-items-center rounded-[7px] bg-black/[0.055] text-[var(--text-secondary)] transition-colors hover:bg-black/[0.1] hover:text-[var(--text-primary)] dark:bg-white/[0.08] dark:hover:bg-white/[0.14]"
-                >
-                  <MoreHorizontal className="size-3.5" strokeWidth={1.75} />
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem disabled={testing} onSelect={onTest}>
-                  {testing ? t("settingsCloudTestingBtn") : t("settingsCloudTestConnBtn")}
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={onEdit}>{t("settingsEditBtn")}</DropdownMenuItem>
-                {!computer.isDefault ? (
-                  <>
-                    <DropdownMenuItem onSelect={onSetDefault}>
-                      {t("settingsCloudSetDefaultBtn")}
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem danger disabled={deleting} onSelect={onDelete}>
-                      {t("settingsDeleteBtn")}
-                    </DropdownMenuItem>
-                  </>
-                ) : null}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          ) : null}
+          {!enterprise && (
+            <ComputerCardActionsMenu
+              env={computer}
+              testing={testing}
+              deleting={deleting}
+              t={t}
+              onTest={onTest}
+              onEdit={onEdit}
+              onSetDefault={onSetDefault}
+              onDelete={onDelete}
+            />
+          )}
         </div>
       </div>
 
-      {/* Resource Usage Footer */}
+      {/* Telemetry footer */}
       <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-canvas-elevated)] px-2.5 py-2">
         <div className="flex items-center justify-between gap-1 text-[10px] text-[var(--text-tertiary)]">
           <span className="truncate">{t("settingsCloudResourceUsage")}</span>
           <span className="inline-flex shrink-0 items-center gap-1">
             <span
               className={`size-1.5 rounded-full ${
-                hasTelemetry ? "bg-emerald-500" : "bg-[var(--text-tertiary)]/50"
+                telemetryLive ? "bg-emerald-500" : "bg-[var(--text-tertiary)]/50"
               }`}
             />
-            <span>{hasTelemetry ? t("settingsCloudLiveTag") : t("settingsUnavailable")}</span>
+            <span>{telemetryLive ? t("settingsCloudLiveTag") : t("settingsUnavailable")}</span>
           </span>
         </div>
         <div className="mt-1.5 grid grid-cols-3 gap-1.5">
-          <ResourceMeter label="CPU" percent={resources?.cpuPercent} />
-          <ResourceMeter
+          <MetricProgressBar label="CPU" value={res?.cpuPercent} />
+          <MetricProgressBar
             label={t("settingsCloudRamLabel")}
-            percent={resources?.memoryPercent}
-            detail={formatUsedOverTotal(resources?.memoryUsedBytes, resources?.memoryTotalBytes)}
+            value={res?.memoryPercent}
+            tooltip={formatUsageRatio(res?.memoryUsedBytes, res?.memoryTotalBytes)}
           />
-          <ResourceMeter
+          <MetricProgressBar
             label={t("settingsCloudDiskLabel")}
-            percent={resources?.diskPercent}
-            detail={formatUsedOverTotal(resources?.diskUsedBytes, resources?.diskTotalBytes)}
+            value={res?.diskPercent}
+            tooltip={formatUsageRatio(res?.diskUsedBytes, res?.diskTotalBytes)}
           />
         </div>
       </div>
@@ -517,7 +534,7 @@ function CloudComputerMonitorCard({
   );
 }
 
-function CloudComputerDisplaySection({
+function BoxDisplayResolutionForm({
   api,
   locale,
   computerId,
@@ -535,39 +552,39 @@ function CloudComputerDisplaySection({
 
   useEffect(() => {
     if (!api?.getComputerDisplay) return;
-    let active = true;
+    let mounted = true;
     setSaved(false);
     setError(null);
     void api
       .getComputerDisplay(computerId)
       .then((cfg) => {
-        if (active && cfg) {
+        if (mounted && cfg) {
           setWidth(cfg.width);
           setHeight(cfg.height);
         }
       })
       .catch((err) => {
-        if (active) setError((err as Error)?.message || String(err));
+        if (mounted) setError(err instanceof Error ? err.message : String(err));
       });
     return () => {
-      active = false;
+      mounted = false;
     };
   }, [api, computerId]);
 
-  const handleSubmit = (event: FormEvent) => {
-    event.preventDefault();
+  const onSave = (ev: FormEvent) => {
+    ev.preventDefault();
     if (!api?.saveComputerDisplay || busy) return;
     setBusy(true);
     setError(null);
     void api
       .saveComputerDisplay({ width, height, computerId })
-      .then((next) => {
-        setWidth(next.width);
-        setHeight(next.height);
+      .then((updated) => {
+        setWidth(updated.width);
+        setHeight(updated.height);
         setSaved(true);
       })
       .catch((err) => {
-        setError((err as Error)?.message || String(err));
+        setError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => setBusy(false));
   };
@@ -576,7 +593,7 @@ function CloudComputerDisplaySection({
     <section aria-label={t("settingsCloudBoxDisplaySection")} className="mt-6">
       <SectionLabel>{t("settingsCloudBoxDisplaySection")}</SectionLabel>
       <SettingsGroup>
-        <form className="py-3" onSubmit={handleSubmit}>
+        <form className="py-3" onSubmit={onSave}>
           <div className="flex flex-wrap items-center gap-2 text-[13px] text-[var(--text-primary)]">
             <span className="mr-auto">{t("settingsCloudBoxDisplayTitle")}</span>
             <input
@@ -587,9 +604,9 @@ function CloudComputerDisplaySection({
               max={7680}
               required
               value={width}
-              onChange={(e) => {
+              onChange={(ev) => {
                 setSaved(false);
-                setWidth(Number(e.target.value));
+                setWidth(Number(ev.target.value));
               }}
             />
             <span aria-hidden="true" className="text-[var(--text-secondary)]">
@@ -603,9 +620,9 @@ function CloudComputerDisplaySection({
               max={4320}
               required
               value={height}
-              onChange={(e) => {
+              onChange={(ev) => {
                 setSaved(false);
-                setHeight(Number(e.target.value));
+                setHeight(Number(ev.target.value));
               }}
             />
             <Button variant="secondary" size="xs" type="submit" loading={busy}>
@@ -627,7 +644,7 @@ function CloudComputerDisplaySection({
   );
 }
 
-function CloudComputerAdvancedDialog({
+function EnvironmentAdvancedModal({
   api,
   locale,
   computer,
@@ -645,32 +662,34 @@ function CloudComputerAdvancedDialog({
   onClose: () => void;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
-  const [policyOpen, setPolicyOpen] = useState(false);
+  const [policyModalOpen, setPolicyModalOpen] = useState(false);
 
   useEffect(() => {
-    setPolicyOpen(false);
+    setPolicyModalOpen(false);
   }, [computer?.id]);
 
   if (!computer) return null;
 
-  const os = resolveOsPresentation(computer, telemetry);
-  const subtitleParts = [
-    os.name,
-    !enterprise && computer.endpointUrl ? computer.endpointUrl : null,
+  const platform = describeEnvironmentOs(computer, telemetry);
+  const profileLabel =
     computer.browserProfileMode === "isolated"
       ? t("settingsCloudProfileIsolated")
-      : t("settingsCloudProfileShared"),
-  ].filter(Boolean);
+      : t("settingsCloudProfileShared");
+  const details: string[] = [platform.title];
+  if (!enterprise && computer.endpointUrl) {
+    details.push(computer.endpointUrl);
+  }
+  details.push(profileLabel);
 
   return (
     <>
       <Modal
         open={Boolean(computer)}
-        onOpenChange={(open) => {
-          if (!open) onClose();
+        onOpenChange={(isOpen) => {
+          if (!isOpen) onClose();
         }}
         title={`${computer.name} · ${t("settingsCloudAdvTitle")}`}
-        description={subtitleParts.join(" · ")}
+        description={details.join(" · ")}
         maxWidthClass="max-w-[660px]"
       >
         <div className="space-y-1">
@@ -693,7 +712,7 @@ function CloudComputerAdvancedDialog({
                     type="button"
                     aria-label={t("settingsManageBtn")}
                     title={t("settingsManageBtn")}
-                    onClick={() => setPolicyOpen(true)}
+                    onClick={() => setPolicyModalOpen(true)}
                     className="grid size-8 place-items-center rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] text-[var(--text-primary)] transition-colors hover:border-[var(--accent)]/50 hover:bg-[var(--accent)]/10"
                   >
                     <SlidersHorizontal className="size-3.5" strokeWidth={1.75} />
@@ -703,15 +722,15 @@ function CloudComputerAdvancedDialog({
             </SettingsGroup>
           </section>
 
-          <CloudComputerDisplaySection api={api} locale={locale} computerId={computer.id} />
+          <BoxDisplayResolutionForm api={api} locale={locale} computerId={computer.id} />
         </div>
       </Modal>
 
       <ComputerNetworkPolicyDialog
         api={api}
         locale={locale}
-        open={policyOpen}
-        onOpenChange={setPolicyOpen}
+        open={policyModalOpen}
+        onOpenChange={setPolicyModalOpen}
         computerId={computer.id}
         computerName={computer.name}
       />
@@ -736,7 +755,7 @@ export function CloudComputersSection({
 }: CloudComputersSectionProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
 
-  const control = useContext(LocalControl);
+  const localControl = useContext(LocalControl);
   const [savingControl, setSavingControl] = useState(false);
   const [controlError, setControlError] = useState("");
   const [hostStatus, setHostStatus] = useState<DesktopHostBridgeStatusView | null>(null);
@@ -744,34 +763,37 @@ export function CloudComputersSection({
 
   useEffect(() => {
     if (isHostedWeb || !hostBridge.isDesktop) return;
-    let active = true;
+    let mounted = true;
     void hostBridge
       .getHostBridgeStatus?.()
-      .then((st) => {
-        if (active && st) setHostStatus(st);
+      .then((status) => {
+        if (mounted && status) setHostStatus(status);
       })
-      .catch(() => {});
-    const unsub = hostBridge.subscribeHostBridgeStatus?.((st) => {
-      if (active) setHostStatus(st);
+      .catch(() => undefined);
+    const unsub = hostBridge.subscribeHostBridgeStatus?.((status) => {
+      if (mounted) setHostStatus(status);
     });
     return () => {
-      active = false;
+      mounted = false;
       unsub?.();
     };
   }, [isHostedWeb]);
-  const [computers, setComputers] = useState<ExecutionEnvironmentView[]>([]);
-  const [telemetry, setTelemetry] = useState<Record<string, CloudComputerTelemetryItem>>({});
-  const [testResults, setTestResults] = useState<Record<string, ExecutionEnvironmentTestResult>>(
+
+  const [envList, setEnvList] = useState<ExecutionEnvironmentView[]>([]);
+  const [telemetryById, setTelemetryById] = useState<Record<string, CloudComputerTelemetryItem>>(
     {},
   );
-  const [testingId, setTestingId] = useState<string | null>(null);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [deleteConflict, setDeleteConflict] = useState<DeleteConflictState | null>(null);
+  const [probeResults, setProbeResults] = useState<
+    Record<string, ExecutionEnvironmentTestResult>
+  >({});
+  const [probingId, setProbingId] = useState<string | null>(null);
+  const [removingId, setRemovingId] = useState<string | null>(null);
+  const [conflictPrompt, setConflictPrompt] = useState<DeletionConflictInfo | null>(null);
   const [loading, setLoading] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
 
-  // Add / Edit Computer Modal
+  // Create / edit environment dialog state
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState("");
@@ -784,75 +806,75 @@ export function CloudComputersSection({
   const [formError, setFormError] = useState("");
   const [savingForm, setSavingForm] = useState(false);
 
-  // Advanced Settings Modal
-  const [advancedComputerId, setAdvancedComputerId] = useState<string | null>(null);
+  // Inspected environment for advanced dialog
+  const [inspectedEnvId, setInspectedEnvId] = useState<string | null>(null);
 
-  const loadAll = useCallback(async () => {
+  const fetchEnvironments = useCallback(async () => {
     if (!api?.listExecutionEnvironments) return;
     setLoading(true);
     setBannerError(null);
     try {
-      const [envRes, telRes] = await Promise.all([
+      const [listRes, metricsRes] = await Promise.all([
         api.listExecutionEnvironments(),
         api.getExecutionEnvironmentsTelemetry?.().catch(() => ({ items: [] })) ??
           Promise.resolve({ items: [] }),
       ]);
-      setComputers(envRes.computers);
-      const map: Record<string, CloudComputerTelemetryItem> = {};
-      for (const item of telRes.items) {
-        map[item.computerId] = item;
+      setEnvList(listRes.computers);
+      const indexed: Record<string, CloudComputerTelemetryItem> = {};
+      for (const metric of metricsRes.items) {
+        indexed[metric.computerId] = metric;
       }
-      setTelemetry(map);
+      setTelemetryById(indexed);
     } catch (err) {
-      setBannerError((err as Error)?.message || String(err));
+      setBannerError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
   }, [api]);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    void fetchEnvironments();
+  }, [fetchEnvironments]);
 
-  // 5-second live telemetry polling while page is visible (matching OutcomeGo)
+  // Periodically poll telemetry while the tab is visible.
   useEffect(() => {
-    if (!api?.getExecutionEnvironmentsTelemetry || computers.length === 0) return;
-    let disposed = false;
-    let pending = false;
+    if (!api?.getExecutionEnvironmentsTelemetry || envList.length === 0) return;
+    let active = true;
+    let inFlight = false;
 
-    const refreshTelemetry = async () => {
-      if (pending || document.visibilityState === "hidden") return;
-      pending = true;
+    const pollOnce = async () => {
+      if (inFlight || document.visibilityState === "hidden") return;
+      inFlight = true;
       try {
         const res = await api.getExecutionEnvironmentsTelemetry?.();
-        if (!disposed && res) {
-          const map: Record<string, CloudComputerTelemetryItem> = {};
+        if (active && res) {
+          const indexed: Record<string, CloudComputerTelemetryItem> = {};
           for (const item of res.items) {
-            map[item.computerId] = item;
+            indexed[item.computerId] = item;
           }
-          setTelemetry(map);
+          setTelemetryById(indexed);
         }
       } catch {
-        // Keep last good telemetry or show unavailable without fabricating host metrics.
+        // Retain prior snapshot if polling fails transiently.
       } finally {
-        pending = false;
+        inFlight = false;
       }
     };
 
-    const timer = window.setInterval(() => void refreshTelemetry(), 5_000);
+    const intervalId = window.setInterval(() => void pollOnce(), TELEMETRY_INTERVAL_MS);
     return () => {
-      disposed = true;
-      window.clearInterval(timer);
+      active = false;
+      window.clearInterval(intervalId);
     };
-  }, [api, computers.length]);
+  }, [api, envList.length]);
 
-  const openAddForm = () => {
+  const openCreateModal = () => {
     setEditingId(null);
     setNameDraft("");
     setEndpointDraft("");
     setTokenDraft("");
     setProfileDraft("shared");
-    setIsDefaultDraft(computers.length === 0);
+    setIsDefaultDraft(envList.length === 0);
     setNotesDraft("");
     setViewerPortBaseDraft("");
     setFormError("");
@@ -861,40 +883,38 @@ export function CloudComputersSection({
     setFormOpen(true);
   };
 
-  const openEditForm = (comp: ExecutionEnvironmentView) => {
-    setEditingId(comp.id);
-    setNameDraft(comp.name);
-    setEndpointDraft(comp.endpointUrl ?? "");
+  const openEditModal = (env: ExecutionEnvironmentView) => {
+    setEditingId(env.id);
+    setNameDraft(env.name);
+    setEndpointDraft(env.endpointUrl ?? "");
     setTokenDraft("");
-    setProfileDraft(comp.browserProfileMode);
-    setIsDefaultDraft(comp.isDefault);
-    setNotesDraft(comp.notes ?? "");
-    const rawPort =
-      comp.viewerPortBase ??
-      (typeof comp.capabilities?.viewerPortBase === "number"
-        ? comp.capabilities.viewerPortBase
-        : null);
-    setViewerPortBaseDraft(rawPort ? String(rawPort) : "");
+    setProfileDraft(env.browserProfileMode);
+    setIsDefaultDraft(env.isDefault);
+    setNotesDraft(env.notes ?? "");
+    const existingPort =
+      env.viewerPortBase ??
+      (typeof env.capabilities?.viewerPortBase === "number" ? env.capabilities.viewerPortBase : null);
+    setViewerPortBaseDraft(existingPort ? String(existingPort) : "");
     setFormError("");
     setBannerError(null);
     setBannerNotice(null);
     setFormOpen(true);
   };
 
-  const handleSaveForm = async (e: FormEvent) => {
-    e.preventDefault();
+  const submitForm = async (ev: FormEvent) => {
+    ev.preventDefault();
     if (!api || !nameDraft.trim() || !endpointDraft.trim()) return;
-    const trimmedPort = viewerPortBaseDraft.trim();
-    let parsedPortBase: number | null | undefined;
-    if (trimmedPort) {
-      const n = Number(trimmedPort);
-      if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    const rawPort = viewerPortBaseDraft.trim();
+    let parsedPort: number | null | undefined;
+    if (rawPort) {
+      const numeric = Number(rawPort);
+      if (!Number.isInteger(numeric) || numeric < 1 || numeric > 65535) {
         setFormError("VNC port base must be an integer between 1 and 65535");
         return;
       }
-      parsedPortBase = n;
+      parsedPort = numeric;
     } else if (editingId) {
-      parsedPortBase = null;
+      parsedPort = null;
     }
 
     setSavingForm(true);
@@ -908,7 +928,7 @@ export function CloudComputersSection({
           browserProfileMode: profileDraft,
           isDefault: isDefaultDraft,
           notes: notesDraft.trim() || null,
-          viewerPortBase: parsedPortBase,
+          viewerPortBase: parsedPort,
         });
         setBannerNotice(t("settingsCloudUpdatedNotice"));
       } else {
@@ -919,57 +939,57 @@ export function CloudComputersSection({
           browserProfileMode: profileDraft,
           isDefault: isDefaultDraft,
           notes: notesDraft.trim() || undefined,
-          ...(parsedPortBase ? { viewerPortBase: parsedPortBase } : {}),
+          ...(parsedPort ? { viewerPortBase: parsedPort } : {}),
         });
         setBannerNotice(t("settingsCloudAddedNotice"));
       }
       setFormOpen(false);
-      await loadAll();
+      await fetchEnvironments();
     } catch (err) {
-      setFormError((err as Error)?.message || String(err));
+      setFormError(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingForm(false);
     }
   };
 
-  const handleTest = async (computerId: string) => {
+  const probeEnvironment = async (id: string) => {
     if (!api?.testExecutionEnvironment) return;
-    setTestingId(computerId);
+    setProbingId(id);
     setBannerError(null);
     try {
-      const res = await api.testExecutionEnvironment(computerId);
-      setTestResults((prev) => ({ ...prev, [computerId]: res }));
-      await loadAll();
+      const result = await api.testExecutionEnvironment(id);
+      setProbeResults((prev) => ({ ...prev, [id]: result }));
+      await fetchEnvironments();
     } catch (err) {
-      setBannerError((err as Error)?.message || String(err));
+      setBannerError(err instanceof Error ? err.message : String(err));
     } finally {
-      setTestingId(null);
+      setProbingId(null);
     }
   };
 
-  const handleSetDefault = async (computerId: string) => {
+  const promoteDefault = async (id: string) => {
     if (!api?.updateExecutionEnvironment) return;
     setBannerError(null);
     setBannerNotice(null);
     try {
-      await api.updateExecutionEnvironment(computerId, { isDefault: true });
+      await api.updateExecutionEnvironment(id, { isDefault: true });
       setBannerNotice(t("settingsCloudDefaultUpdatedNotice"));
-      await loadAll();
+      await fetchEnvironments();
     } catch (err) {
-      setBannerError((err as Error)?.message || String(err));
+      setBannerError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleDelete = async (comp: ExecutionEnvironmentView, reassignToDefault = false) => {
+  const removeEnvironment = async (env: ExecutionEnvironmentView, reassignToDefault = false) => {
     if (!api?.deleteExecutionEnvironment) return;
-    setDeletingId(comp.id);
+    setRemovingId(env.id);
     setBannerError(null);
     setBannerNotice(null);
     try {
-      await api.deleteExecutionEnvironment(comp.id, { reassignToDefault });
-      setDeleteConflict(null);
+      await api.deleteExecutionEnvironment(env.id, { reassignToDefault });
+      setConflictPrompt(null);
       setBannerNotice(t("settingsCloudRemovedNotice"));
-      await loadAll();
+      await fetchEnvironments();
     } catch (err) {
       if (
         err instanceof BotSeatApiError &&
@@ -978,22 +998,22 @@ export function CloudComputersSection({
         typeof err.details === "object" &&
         Array.isArray((err.details as { boundBots?: unknown }).boundBots)
       ) {
-        const boundBots = (err.details as { boundBots: Array<{ id: string; name: string }> })
+        const attachedBots = (err.details as { boundBots: Array<{ id: string; name: string }> })
           .boundBots;
-        setDeleteConflict({
-          computerId: comp.id,
-          computerName: comp.name,
-          boundBots,
+        setConflictPrompt({
+          envId: env.id,
+          envName: env.name,
+          attachedBots,
         });
       } else {
-        setBannerError((err as Error)?.message || String(err));
+        setBannerError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      setDeletingId(null);
+      setRemovingId(null);
     }
   };
 
-  const advancedComputer = computers.find((c) => c.id === advancedComputerId) ?? null;
+  const inspectedEnv = envList.find((item) => item.id === inspectedEnvId) ?? null;
 
   return (
     <div data-testid="settings-computer-panel">
@@ -1016,30 +1036,30 @@ export function CloudComputersSection({
         </div>
       ) : null}
 
-      {deleteConflict ? (
+      {conflictPrompt ? (
         <SettingsGroup className="mb-5 border-amber-500/40 bg-amber-500/10 p-4">
           <div className="text-[13px] font-medium text-[var(--text-primary)]">
             {t("settingsCloudDeleteConflictTitle")}
           </div>
           <p className="mt-1 text-[12px] text-[var(--text-secondary)]">
-            {t("settingsCloudDeleteConflictDesc").replace("{name}", deleteConflict.computerName)}
+            {t("settingsCloudDeleteConflictDesc").replace("{name}", conflictPrompt.envName)}
           </p>
           <ul className="mt-2 list-disc pl-5 text-[12px] text-[var(--text-primary)]">
-            {deleteConflict.boundBots.map((bot) => (
+            {conflictPrompt.attachedBots.map((bot) => (
               <li key={bot.id}>{bot.name}</li>
             ))}
           </ul>
           <div className="mt-3 flex items-center justify-end gap-2">
-            <Button variant="secondary" size="xs" onClick={() => setDeleteConflict(null)}>
+            <Button variant="secondary" size="xs" onClick={() => setConflictPrompt(null)}>
               {t("cancel")}
             </Button>
             <Button
               variant="primary"
               size="xs"
-              loading={deletingId === deleteConflict.computerId}
+              loading={removingId === conflictPrompt.envId}
               onClick={() => {
-                const target = computers.find((c) => c.id === deleteConflict.computerId);
-                if (target) void handleDelete(target, true);
+                const match = envList.find((item) => item.id === conflictPrompt.envId);
+                if (match) void removeEnvironment(match, true);
               }}
             >
               {t("settingsCloudDeleteRebindBtn")}
@@ -1048,7 +1068,6 @@ export function CloudComputersSection({
         </SettingsGroup>
       ) : null}
 
-      {/* 1. Cloud Computers Monitor Grid */}
       <SectionLabel
         action={
           <div className="flex items-center gap-2">
@@ -1057,14 +1076,14 @@ export function CloudComputersSection({
               size="xs"
               loading={loading}
               leftIcon={<RefreshCw strokeWidth={1.75} />}
-              onClick={() => void loadAll()}
+              onClick={() => void fetchEnvironments()}
             >
               {t("settingsRefreshBtn")}
             </Button>
             {!isEnterprise ? (
               <button
                 type="button"
-                onClick={openAddForm}
+                onClick={openCreateModal}
                 className="inline-flex h-8 items-center justify-center rounded-[8px] bg-[#141414] px-3.5 text-[12.5px] font-medium text-white transition-colors hover:bg-[#2a2a2a] dark:bg-white dark:text-[#111] dark:hover:bg-white/90"
               >
                 {t("settingsCloudAddBtn")}
@@ -1076,13 +1095,13 @@ export function CloudComputersSection({
         {isEnterprise ? t("settingsCloudSectionListEnterprise") : t("settingsCloudSectionList")}
       </SectionLabel>
 
-      {loading && computers.length === 0 ? (
+      {loading && envList.length === 0 ? (
         <SettingsGroup>
           <div className="py-5 text-center text-[12.5px] text-[var(--text-tertiary)]">
             {t("settingsCloudLoading")}
           </div>
         </SettingsGroup>
-      ) : computers.length === 0 ? (
+      ) : envList.length === 0 ? (
         <SettingsGroup>
           <div className="py-6 text-center text-[12.5px] text-[var(--text-tertiary)]">
             {isEnterprise ? t("settingsCloudEmptyEnterprise") : t("settingsCloudEmpty")}
@@ -1093,27 +1112,26 @@ export function CloudComputersSection({
           data-settings-anchor="browser-network"
           className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3"
         >
-          {computers.map((comp) => (
-            <CloudComputerMonitorCard
-              key={comp.id}
-              computer={comp}
-              telemetry={telemetry[comp.id] ?? null}
+          {envList.map((env) => (
+            <CloudComputerCard
+              key={env.id}
+              computer={env}
+              telemetry={telemetryById[env.id] ?? null}
               enterprise={isEnterprise}
-              testResult={testResults[comp.id]}
-              testing={testingId === comp.id}
-              deleting={deletingId === comp.id}
+              testResult={probeResults[env.id]}
+              testing={probingId === env.id}
+              deleting={removingId === env.id}
               locale={locale}
-              onOpenAdvanced={() => setAdvancedComputerId(comp.id)}
-              onTest={() => void handleTest(comp.id)}
-              onSetDefault={() => void handleSetDefault(comp.id)}
-              onEdit={() => openEditForm(comp)}
-              onDelete={() => void handleDelete(comp, false)}
+              onOpenAdvanced={() => setInspectedEnvId(env.id)}
+              onTest={() => void probeEnvironment(env.id)}
+              onSetDefault={() => void promoteDefault(env.id)}
+              onEdit={() => openEditModal(env)}
+              onDelete={() => void removeEnvironment(env, false)}
             />
           ))}
         </div>
       )}
 
-      {/* Enterprise Image Self-Upgrades — Unimplemented */}
       {isEnterprise ? (
         <SettingsGroup className="mt-4">
           <SettingsRow
@@ -1131,7 +1149,6 @@ export function CloudComputersSection({
         </SettingsGroup>
       ) : null}
 
-      {/* Local desktop settings */}
       {!isHostedWeb ? (
         <>
           <SectionLabel>{t("settingsYourComputerSection")}</SectionLabel>
@@ -1161,7 +1178,6 @@ export function CloudComputersSection({
             />
           </SettingsGroup>
 
-          {/* macOS Messages Integration — Unimplemented Spec 013 */}
           <SectionLabel>{t("settingsYourComputerMessagesSection")}</SectionLabel>
           <SettingsGroup>
             <SettingsRow
@@ -1175,7 +1191,7 @@ export function CloudComputersSection({
                   checked={false}
                   disabled
                   ariaLabel={t("settingsYourComputerMessagesToggle")}
-                  onCheckedChange={() => {}}
+                  onCheckedChange={() => undefined}
                 />
               }
             />
@@ -1200,7 +1216,7 @@ export function CloudComputersSection({
                   checked={false}
                   disabled
                   ariaLabel={t("settingsYourComputerMessagesAutoSend")}
-                  onCheckedChange={() => {}}
+                  onCheckedChange={() => undefined}
                 />
               }
             />
@@ -1217,9 +1233,12 @@ export function CloudComputersSection({
                   control={
                     <Switch
                       checked={
-                        hostStatus ? hostStatus.screenEnabled : control.after != null
+                        hostStatus ? hostStatus.screenEnabled : localControl.after != null
                       }
-                      disabled={(!hostStatus && (!control.ready || !control.setEnabled)) || savingControl}
+                      disabled={
+                        (!hostStatus && (!localControl.ready || !localControl.setEnabled)) ||
+                        savingControl
+                      }
                       ariaLabel={t("settingsYourComputerScreenToggle")}
                       onCheckedChange={async (value) => {
                         setSavingControl(true);
@@ -1229,11 +1248,11 @@ export function CloudComputersSection({
                             const updated = await hostBridge.setHostScreenEnabled(value);
                             if (updated) setHostStatus(updated);
                           }
-                          if (control.setEnabled) {
-                            await control.setEnabled(value);
+                          if (localControl.setEnabled) {
+                            await localControl.setEnabled(value);
                           }
                         } catch (err) {
-                          setControlError((err as Error)?.message || String(err));
+                          setControlError(err instanceof Error ? err.message : String(err));
                         } finally {
                           setSavingControl(false);
                         }
@@ -1263,8 +1282,8 @@ export function CloudComputersSection({
                           setPermBusy("screenRecording");
                           void hostBridge
                             .requestHostScreenPermission?.("screenRecording")
-                            .then((st) => {
-                              if (st) setHostStatus(st);
+                            .then((status) => {
+                              if (status) setHostStatus(status);
                             })
                             .finally(() => setPermBusy(null));
                         }}
@@ -1280,8 +1299,8 @@ export function CloudComputersSection({
                           setPermBusy("accessibility");
                           void hostBridge
                             .requestHostScreenPermission?.("accessibility")
-                            .then((st) => {
-                              if (st) setHostStatus(st);
+                            .then((status) => {
+                              if (status) setHostStatus(status);
                             })
                             .finally(() => setPermBusy(null));
                         }}
@@ -1297,7 +1316,6 @@ export function CloudComputersSection({
         </>
       ) : null}
 
-      {/* Add / Edit Cloud Computer Modal */}
       <Modal
         open={formOpen}
         onOpenChange={setFormOpen}
@@ -1313,26 +1331,26 @@ export function CloudComputersSection({
               size="sm"
               loading={savingForm}
               disabled={!nameDraft.trim() || !endpointDraft.trim()}
-              onClick={() => void handleSaveForm({ preventDefault() {} } as FormEvent)}
+              onClick={() => void submitForm({ preventDefault() {} } as FormEvent)}
             >
               {t("settingsSaveBtn")}
             </Button>
           </>
         }
       >
-        <form onSubmit={(e) => void handleSaveForm(e)} className="space-y-3">
+        <form onSubmit={(ev) => void submitForm(ev)} className="space-y-3">
           <Input
             label={t("settingsCloudNameLabel")}
             placeholder={t("settingsCloudNamePlaceholder")}
             value={nameDraft}
-            onChange={(e) => setNameDraft(e.target.value)}
+            onChange={(ev) => setNameDraft(ev.target.value)}
             required
           />
           <Input
             label={t("settingsCloudEndpointLabel")}
             placeholder="http://127.0.0.1:8790"
             value={endpointDraft}
-            onChange={(e) => setEndpointDraft(e.target.value)}
+            onChange={(ev) => setEndpointDraft(ev.target.value)}
             required
           />
           <Input
@@ -1340,7 +1358,7 @@ export function CloudComputersSection({
             type="password"
             placeholder="••••••••"
             value={tokenDraft}
-            onChange={(e) => setTokenDraft(e.target.value)}
+            onChange={(ev) => setTokenDraft(ev.target.value)}
           />
           <div className="space-y-1">
             <label className="bs-field-label">{t("settingsCloudBrowserProfileLabel")}</label>
@@ -1359,12 +1377,12 @@ export function CloudComputersSection({
             label={t("settingsCloudViewerPortBaseLabel")}
             placeholder="6200"
             value={viewerPortBaseDraft}
-            onChange={(e) => setViewerPortBaseDraft(e.target.value)}
+            onChange={(ev) => setViewerPortBaseDraft(ev.target.value)}
           />
           <Input
             label={t("settingsCloudNotesLabel")}
             value={notesDraft}
-            onChange={(e) => setNotesDraft(e.target.value)}
+            onChange={(ev) => setNotesDraft(ev.target.value)}
           />
           {formError ? (
             <p role="alert" className="text-[12px] text-[var(--status-danger-fg)]">
@@ -1384,15 +1402,14 @@ export function CloudComputersSection({
         </form>
       </Modal>
 
-      {/* Cloud Computer Advanced Settings Modal (migrated from OutcomeGo) */}
-      <CloudComputerAdvancedDialog
+      <EnvironmentAdvancedModal
         api={api}
         locale={locale}
-        computer={advancedComputer}
-        telemetry={advancedComputer ? (telemetry[advancedComputer.id] ?? null) : null}
+        computer={inspectedEnv}
+        telemetry={inspectedEnv ? (telemetryById[inspectedEnv.id] ?? null) : null}
         enterprise={isEnterprise}
         isHostedWeb={isHostedWeb}
-        onClose={() => setAdvancedComputerId(null)}
+        onClose={() => setInspectedEnvId(null)}
       />
     </div>
   );

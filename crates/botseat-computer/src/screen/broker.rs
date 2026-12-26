@@ -577,7 +577,7 @@ impl ScreenBroker {
             None
         };
 
-        // Wait briefly for XFCE panel + first painted non-black desktop frame (matching OutcomeGo).
+        // Wait briefly for XFCE panel + first painted non-black desktop frame.
         if has_xfce && binary_exists("xdotool") && binary_exists("import") {
             let paint_deadline = Instant::now() + Duration::from_secs(6);
             while Instant::now() < paint_deadline {
@@ -763,9 +763,9 @@ impl ScreenBroker {
     }
 }
 
-/// Resolve each desktop slot's dedicated Chromium `user-data-dir` (matching `OutcomeGo`'s
-/// `chrome-profile` / `chrome-profile-{slot+1}` architecture so two live Chromium processes NEVER
-/// contend on the same SQLite/LevelDB profile lock).
+/// Resolve each desktop slot's dedicated Chromium `user-data-dir` using the
+/// `chrome-profile` / `chrome-profile-{slot+1}` layout so two live Chromium processes NEVER
+/// contend on the same SQLite/LevelDB profile lock.
 pub fn resolve_slot_browser_profile_dir(
     bot_id: &str,
     slot: u16,

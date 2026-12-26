@@ -1,16 +1,18 @@
-// Transcript presentation rules ported from OutcomeGo's desktop chat pane:
-// message grouping, idle-gap timestamps, live activity captions, group activity,
-// and agent-to-agent (A2A) projection/collapsing.
+// Transcript presentation helpers for BotSeat desktop chat:
+// bubble run grouping, idle-gap dividers, live status labels, group presence,
+// and agent-to-agent (A2A) exchange folding.
 import type { AppMessageKey } from "../../i18n";
 import type { BotSummary, ChannelActivityRun, ChatMessage } from "../../lib/types";
 
 export type MessageGroupPosition = "single" | "first" | "middle" | "last";
 
-/** Transcript separators follow a fifteen-minute / calendar-day break. */
+/** Threshold (15 minutes) for inserting a new timestamp separator in the transcript. */
 export const IDLE_GAP_MS = 15 * 60 * 1_000;
 
-function dayOrdinal(date: Date): number {
-  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86_400_000;
+const MS_PER_DAY = 86_400_000;
+
+function calendarDayIndex(date: Date): number {
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / MS_PER_DAY;
 }
 
 export function shouldShowIdleGapTimestamp(
@@ -24,7 +26,7 @@ export function shouldShowIdleGapTimestamp(
   if (!Number.isFinite(previous.getTime())) return false;
   return (
     Math.abs(current.getTime() - previous.getTime()) >= IDLE_GAP_MS ||
-    dayOrdinal(current) !== dayOrdinal(previous)
+    calendarDayIndex(current) !== calendarDayIndex(previous)
   );
 }
 
@@ -36,17 +38,20 @@ export function formatIdleGapTimestamp(
 ): string {
   const date = new Date(createdAt);
   if (!Number.isFinite(date.getTime())) return "";
-  const daysAgo = dayOrdinal(now) - dayOrdinal(date);
-  const time = new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" }).format(date);
-  if (daysAgo === 0) return `${labels.today} ${time}`;
-  if (daysAgo === 1) return `${labels.yesterday} ${time}`;
-  const calendar = new Intl.DateTimeFormat(
+  const dayDelta = calendarDayIndex(now) - calendarDayIndex(date);
+  const timePart = new Intl.DateTimeFormat(locale, {
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(date);
+  if (dayDelta === 0) return `${labels.today} ${timePart}`;
+  if (dayDelta === 1) return `${labels.yesterday} ${timePart}`;
+  const datePart = new Intl.DateTimeFormat(
     locale,
     date.getFullYear() === now.getFullYear()
       ? { weekday: "short", month: "short", day: "numeric" }
       : { month: "short", day: "numeric", year: "numeric" },
   ).format(date);
-  return `${calendar} ${time}`;
+  return `${datePart} ${timePart}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -59,22 +64,32 @@ export interface A2AProjection {
   peerName: string | null;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
+function toRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
 }
 
 export function a2aProjectionFor(message: ChatMessage): A2AProjection | null {
-  const metadata = asRecord(message.metadata);
-  if (!metadata) return null;
-  const direction = metadata.fromAgent ? "incoming" : metadata.toAgent ? "outgoing" : null;
-  if (!direction) return null;
-  const peer = asRecord(direction === "incoming" ? metadata.fromAgent : metadata.toAgent);
+  const meta = toRecord(message.metadata);
+  if (!meta) return null;
+
+  let direction: "incoming" | "outgoing";
+  let rawPeer: unknown;
+  if (meta.fromAgent) {
+    direction = "incoming";
+    rawPeer = meta.fromAgent;
+  } else if (meta.toAgent) {
+    direction = "outgoing";
+    rawPeer = meta.toAgent;
+  } else {
+    return null;
+  }
+
+  const peerObj = toRecord(rawPeer);
   return {
     direction,
-    peerId: typeof peer?.id === "string" ? peer.id : null,
-    peerName: typeof peer?.name === "string" ? peer.name : null,
+    peerId: typeof peerObj?.id === "string" ? peerObj.id : null,
+    peerName: typeof peerObj?.name === "string" ? peerObj.name : null,
   };
 }
 
@@ -95,113 +110,121 @@ export interface MessageEntry {
   message: ChatMessage;
 }
 
-export type TimelineEntry = MessageEntry | A2AActivityEntry | {
-  type: "stopped";
-  id: string;
-  createdAt: string;
-};
+export type TimelineEntry =
+  | MessageEntry
+  | A2AActivityEntry
+  | {
+      type: "stopped";
+      id: string;
+      createdAt: string;
+    };
 
-/** Collapse consecutive A2A messages with the same peer into one activity row. */
+/** Groups adjacent A2A messages with the same peer into a single summary entry. */
 export function collapseA2ATimeline(
   messages: readonly ChatMessage[],
   stoppedAt: readonly string[] = [],
 ): TimelineEntry[] {
-  const out: TimelineEntry[] = [];
-  let active: (A2AActivityEntry & { key: string; lastCreatedAt: string }) | null = null;
-  const stops = [...stoppedAt].sort((a, b) => Date.parse(b) - Date.parse(a));
-  const insertStops = (until: number) => {
-    while (stops.length && Date.parse(stops[stops.length - 1]) < until) {
-      const createdAt = stops.pop()!;
-      if (out.at(-1)?.type !== "stopped") {
-        out.push({ type: "stopped", id: `stop:${createdAt}`, createdAt });
+  const timeline: TimelineEntry[] = [];
+  let openBucket: {
+    entry: A2AActivityEntry;
+    peerKey: string;
+    latestAt: string;
+  } | null = null;
+
+  const stopStack = [...stoppedAt].sort((a, b) => Date.parse(b) - Date.parse(a));
+  const flushStopsBefore = (cutoffMs: number) => {
+    while (stopStack.length > 0 && Date.parse(stopStack[stopStack.length - 1]!) < cutoffMs) {
+      const ts = stopStack.pop()!;
+      if (timeline.at(-1)?.type !== "stopped") {
+        timeline.push({ type: "stopped", id: `stop:${ts}`, createdAt: ts });
       }
-      active = null;
+      openBucket = null;
     }
   };
-  for (const message of messages) {
-    insertStops(Date.parse(message.createdAt));
-    const projection = a2aProjectionFor(message);
-    if (!projection) {
-      active = null;
-      out.push({ type: "message", id: message.id, createdAt: message.createdAt, message });
+
+  for (const msg of messages) {
+    flushStopsBefore(Date.parse(msg.createdAt));
+    const proj = a2aProjectionFor(msg);
+    if (!proj) {
+      openBucket = null;
+      timeline.push({ type: "message", id: msg.id, createdAt: msg.createdAt, message: msg });
       continue;
     }
-    const peerKey = projection.peerId ?? projection.peerName;
-    const key = peerKey ? `peer:${peerKey}` : `message:${message.id}`;
+
+    const identity = proj.peerId ?? proj.peerName;
+    const peerKey = identity ? `peer:${identity}` : `message:${msg.id}`;
     if (
-      active &&
-      active.key === key &&
-      !shouldShowIdleGapTimestamp(active.lastCreatedAt, message.createdAt)
+      openBucket &&
+      openBucket.peerKey === peerKey &&
+      !shouldShowIdleGapTimestamp(openBucket.latestAt, msg.createdAt)
     ) {
-      active.messages.push(message);
-      active.lastCreatedAt = message.createdAt;
+      openBucket.entry.messages.push(msg);
+      openBucket.latestAt = msg.createdAt;
       continue;
     }
-    active = {
+
+    const entry: A2AActivityEntry = {
       type: "a2a",
-      id: `a2a:${message.id}`,
-      createdAt: message.createdAt,
-      messages: [message],
-      peerId: projection.peerId,
-      peerName: projection.peerName,
-      direction: projection.direction,
-      key,
-      lastCreatedAt: message.createdAt,
+      id: `a2a:${msg.id}`,
+      createdAt: msg.createdAt,
+      messages: [msg],
+      peerId: proj.peerId,
+      peerName: proj.peerName,
+      direction: proj.direction,
     };
-    out.push(active);
+    openBucket = { entry, peerKey, latestAt: msg.createdAt };
+    timeline.push(entry);
   }
-  insertStops(Infinity);
-  return out.map((entry) => {
-    if (entry.type !== "a2a") return entry;
-    const { key: _key, lastCreatedAt: _last, ...rest } = entry as A2AActivityEntry & {
-      key: string;
-      lastCreatedAt: string;
-    };
-    return rest;
-  });
+
+  flushStopsBefore(Infinity);
+  return timeline;
 }
 
 export function selectA2AExchangeMessages(
   messages: readonly ChatMessage[],
   peerId: string,
 ): ChatMessage[] {
-  return messages.filter((message) => a2aProjectionFor(message)?.peerId === peerId);
+  return messages.filter((msg) => a2aProjectionFor(msg)?.peerId === peerId);
 }
 
 // ---------------------------------------------------------------------------
-// Message grouping (iMessage-style bubble runs)
+// Bubble run grouping
 // ---------------------------------------------------------------------------
 
-function sameAuthor(previous: ChatMessage | undefined, next: ChatMessage | undefined): boolean {
+function sharesBubbleRun(previous: ChatMessage | undefined, next: ChatMessage | undefined): boolean {
   if (!previous || !next) return false;
   if (a2aProjectionFor(previous) || a2aProjectionFor(next)) return false;
   if (previous.senderKind !== next.senderKind) return false;
-  if (previous.senderKind === "bot" && (previous.senderBotId ?? null) !== (next.senderBotId ?? null))
+  if (
+    previous.senderKind === "bot" &&
+    (previous.senderBotId ?? null) !== (next.senderBotId ?? null)
+  ) {
     return false;
+  }
   return !shouldShowIdleGapTimestamp(previous.createdAt, next.createdAt);
 }
 
-/** Whether `next` (e.g. a live reply preview) continues `previous`'s bubble group. */
+/** True when `next` belongs to the same uninterrupted bubble cluster as `previous`. */
 export function continuesMessageGroup(
   previous: ChatMessage | undefined,
   next: ChatMessage,
 ): boolean {
-  return sameAuthor(previous, next);
+  return sharesBubbleRun(previous, next);
 }
 
 export function messageGroupPosition(
   messages: readonly ChatMessage[],
   index: number,
 ): MessageGroupPosition {
-  const withPrevious = sameAuthor(messages[index - 1], messages[index]);
-  const withNext = sameAuthor(messages[index], messages[index + 1]);
-  if (withPrevious && withNext) return "middle";
-  if (withPrevious) return "last";
-  if (withNext) return "first";
+  const linksBefore = sharesBubbleRun(messages[index - 1], messages[index]);
+  const linksAfter = sharesBubbleRun(messages[index], messages[index + 1]);
+  if (linksBefore && linksAfter) return "middle";
+  if (linksBefore) return "last";
+  if (linksAfter) return "first";
   return "single";
 }
 
-/** A bot reply immediately followed by that bot's thinking row keeps the run open. */
+/** Extends the last bubble's group position when a thinking indicator is attached right beneath it. */
 export function appendThinkingIndicatorToGroup(
   position: MessageGroupPosition,
   seamedToThinkingIndicator: boolean,
@@ -213,7 +236,7 @@ export function appendThinkingIndicatorToGroup(
 }
 
 // ---------------------------------------------------------------------------
-// Live activity captions
+// Live activity status mapping
 // ---------------------------------------------------------------------------
 
 export type ActivityKey =
@@ -232,7 +255,13 @@ export type ActivityKey =
   | "activityWaitingOtherBot"
   | "activityGeneratingPhoto";
 
-/** Project only the active runtime item; never display tool arguments or reasoning text. */
+const GENERIC_ACTIVITY_KEYS: ReadonlySet<ActivityKey> = new Set([
+  "activityThinking",
+  "activityWorking",
+  "activityTyping",
+]);
+
+/** Maps the current runtime item to a safe status key without leaking arguments or reasoning. */
 export function thinkingActivityKey(run: ChannelActivityRun | undefined): ActivityKey {
   const item = run?.activity;
   if (!item) return "activityThinking";
@@ -291,11 +320,13 @@ export function thinkingActivityKey(run: ChannelActivityRun | undefined): Activi
   }
 }
 
-export function activityElapsedLabel(since: number, now: number): string | null {
-  const minutes = Math.floor((now - since) / 60_000);
-  if (minutes < 1) return null;
-  if (minutes < 60) return `${minutes}m`;
-  return `${Math.floor(minutes / 60)}h${minutes % 60 ? ` ${minutes % 60}m` : ""}`;
+export function activityElapsedLabel(startedAtMs: number, currentMs: number): string | null {
+  const totalMinutes = Math.floor((currentMs - startedAtMs) / 60_000);
+  if (totalMinutes < 1) return null;
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const hours = Math.floor(totalMinutes / 60);
+  const rem = totalMinutes % 60;
+  return rem > 0 ? `${hours}h ${rem}m` : `${hours}h`;
 }
 
 export function isActiveRun(run: ChannelActivityRun): boolean {
@@ -303,7 +334,7 @@ export function isActiveRun(run: ChannelActivityRun): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Group activity (workers / readers)
+// Group activity summary
 // ---------------------------------------------------------------------------
 
 export interface GroupActivity {
@@ -316,75 +347,107 @@ export interface GroupActivity {
 type Translate = (key: AppMessageKey, vars?: Record<string, string | number>) => string;
 
 export function groupParticipantNames(names: readonly string[], t: Translate): string {
-  const displayed =
-    names.length <= 3
-      ? names
-      : [...names.slice(0, 2), t("groupOthers", { count: names.length - 2 })];
-  if (displayed.length < 2) return displayed[0] ?? t("groupBotFallback");
-  return t("groupNamesAnd", {
-    names: displayed.slice(0, -1).join(t("groupNamesSeparator")),
-    last: displayed.at(-1) ?? "",
-  });
+  const visible =
+    names.length > 3
+      ? [names[0]!, names[1]!, t("groupOthers", { count: names.length - 2 })]
+      : names;
+
+  if (visible.length === 0) return t("groupBotFallback");
+  if (visible.length === 1) return visible[0]!;
+
+  const head = visible.slice(0, -1).join(t("groupNamesSeparator"));
+  const tail = visible[visible.length - 1] ?? "";
+  return t("groupNamesAnd", { names: head, last: tail });
 }
 
-/** An active group turn reads until its first tool/send; queued runs are not readers yet. */
+type ParticipantPhase = "reading" | "working" | "typing";
+
+interface ParticipantState {
+  bot: BotSummary;
+  phase: ParticipantPhase;
+  activity: ActivityKey;
+}
+
+/** Summarizes active group turns into working vs. reading bots and a composite status caption. */
 export function groupChatActivity(
   runs: readonly ChannelActivityRun[],
   bots: ReadonlyMap<string, BotSummary>,
   t: Translate,
 ): GroupActivity {
-  const participants = new Map<
-    string,
-    { bot: BotSummary; phase: "reading" | "working" | "typing"; activity: ActivityKey }
-  >();
+  const byBotId = new Map<string, ParticipantState>();
+
   for (const run of runs) {
     if (!isActiveRun(run)) continue;
     const bot = bots.get(run.botId);
     if (!bot) continue;
+
     const activity = thinkingActivityKey(run);
-    const phase =
-      activity === "activityTyping"
-        ? "typing"
-        : run.status === "running" && !run.committed && activity === "activityThinking"
-          ? "reading"
-          : "working";
-    const previous = participants.get(bot.id);
-    if (!previous || previous.phase === "reading" || phase === "typing")
-      participants.set(bot.id, { bot, phase, activity });
+    let phase: ParticipantPhase = "working";
+    if (activity === "activityTyping") {
+      phase = "typing";
+    } else if (run.status === "running" && !run.committed && activity === "activityThinking") {
+      phase = "reading";
+    }
+
+    const existing = byBotId.get(bot.id);
+    if (!existing || existing.phase === "reading" || phase === "typing") {
+      byBotId.set(bot.id, { bot, phase, activity });
+    }
   }
-  const values = [...participants.values()];
-  const workers = values.filter(({ phase }) => phase !== "reading").map(({ bot }) => bot);
-  const readers = values.filter(({ phase }) => phase === "reading").map(({ bot }) => bot);
-  const typing =
-    workers.length > 0 &&
-    values.filter(({ phase }) => phase !== "reading").every(({ phase }) => phase === "typing");
-  const singleWorkerActivity =
-    workers.length === 1 ? values.find(({ phase }) => phase !== "reading")?.activity : undefined;
-  const toolCaption =
-    singleWorkerActivity &&
-    !["activityThinking", "activityWorking", "activityTyping"].includes(singleWorkerActivity)
-      ? t(singleWorkerActivity)
-      : undefined;
-  const workerNames = groupParticipantNames(
-    workers.map((bot) => bot.name),
-    t,
-  );
-  const readerNames = groupParticipantNames(
-    readers.map((bot) => bot.name),
-    t,
-  );
-  const working =
-    toolCaption ??
-    (workers.length
-      ? t(typing ? "groupIsTyping" : "groupIsWorking", { names: workerNames })
-      : "");
-  const reading = readers.length ? t("groupIsReading", { names: readerNames }) : "";
-  const caption = [working, reading].filter(Boolean).join(" · ");
-  return { workers, readers, typing, text: caption ? `${caption}…` : "" };
+
+  const workers: BotSummary[] = [];
+  const readers: BotSummary[] = [];
+  let everyWorkerTyping = true;
+  let soleWorkerActivity: ActivityKey | undefined;
+
+  for (const entry of byBotId.values()) {
+    if (entry.phase === "reading") {
+      readers.push(entry.bot);
+      continue;
+    }
+    workers.push(entry.bot);
+    if (entry.phase !== "typing") {
+      everyWorkerTyping = false;
+    }
+    soleWorkerActivity = workers.length === 1 ? entry.activity : undefined;
+  }
+
+  const typing = workers.length > 0 && everyWorkerTyping;
+  const specificToolCaption =
+    soleWorkerActivity && !GENERIC_ACTIVITY_KEYS.has(soleWorkerActivity)
+      ? t(soleWorkerActivity)
+      : null;
+
+  const segments: string[] = [];
+  if (specificToolCaption) {
+    segments.push(specificToolCaption);
+  } else if (workers.length > 0) {
+    const names = groupParticipantNames(
+      workers.map((b) => b.name),
+      t,
+    );
+    segments.push(t(typing ? "groupIsTyping" : "groupIsWorking", { names }));
+  }
+
+  if (readers.length > 0) {
+    const names = groupParticipantNames(
+      readers.map((b) => b.name),
+      t,
+    );
+    segments.push(t("groupIsReading", { names }));
+  }
+
+  const joined = segments.join(" · ");
+  return {
+    workers,
+    readers,
+    typing,
+    text: joined.length > 0 ? `${joined}…` : "",
+  };
 }
 
 // ---------------------------------------------------------------------------
-// Sender name colours (theme-aware text palette keyed by avatar tone)
+// Theme-aware sender label palette
 // ---------------------------------------------------------------------------
 
 const SENDER_COLORS: Record<string, readonly [string, string]> = {

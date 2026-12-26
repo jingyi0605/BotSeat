@@ -55,7 +55,7 @@ function makeTemplateCard(
 }
 
 describe("Spec 005.1 Stage 6 — Shared Bot Role-Template Card", () => {
-  it("maps both botTemplateRecipe and OutcomeGo template.recipe metadata shapes for bot senders only", () => {
+  it("maps both botTemplateRecipe and nested template.recipe metadata shapes for bot senders only", () => {
     // 1. botseat-rs CreateBotShareJson metadata shape (no cardState -> defaults to published)
     const rsMeta = {
       type: "bot-template",
@@ -72,7 +72,7 @@ describe("Spec 005.1 Stage 6 — Shared Bot Role-Template Card", () => {
       expect(mappedRs.recipe.plugins).toHaveLength(1);
     }
 
-    // 2. OutcomeGo template.recipe + draft cardState + version
+    // 2. nested template.recipe + draft cardState + version
     const otMeta = {
       type: "bot-template",
       cardState: "draft",

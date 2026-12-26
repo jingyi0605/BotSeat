@@ -7,7 +7,7 @@ ChatView 在渲染前比较正文与附件名，统一处理持久化消息、�
 ## 2　查看器（需求 2，任务 2）
 Word 纸张最大宽度 860 像素，左右留白 48 像素，上下留白 40 像素，正文 14 像素。窄屏缩小留白。旧版报告按 ZIP 中三个部件的名称和顺序及纯段落结构识别，在 HTML 白名单处理前将全段加粗、列表和有效的管道表格转换成结构化节点。原件字节不变。
 
-对照 OutcomeGo 的 file-attachment、image-attachment 和 attachment-stage，在 AttachmentPreviewModal 统一分派文件类型。聊天使用大窗口，图片使用深色全屏画廊，资料库使用工作区。复用 RichMarkdown、PDF.js、Mammoth 和 SheetJS，隔离慢解析，保留下载原始字节。切换文件或关闭时清理解析及媒体资源。
+在 `AttachmentPreviewModal` 中统一按文件类型分派预览视图：聊天附件使用大窗口，图片使用深色全屏画廊，资料库使用预览工作区。复用 RichMarkdown、PDF.js、Mammoth 和 SheetJS，隔离慢解析，保留下载原始字节。切换文件或关闭时清理解析及媒体资源。
 Word 使用 Mammoth 浏览器入口读取 ArrayBuffer，各 Office 格式按需加载依赖。Vite 开发环境预先识别 Worker 依赖。若浏览器无法启动 Worker，最多 1 MiB 的 Word 文件可以在主线程解析，仍检查压缩包大小和 HTML 白名单。解析超时或文件格式错误时不自动重跑。
 
 下载失败显示具体原因和可用的 HTTP 状态码，重试通过原鉴权接口重新获取文件并绕过缓存。解析失败保留原件，重试只重新解析。无法生成对象 URL 时仍可从字节预览，小型 Word 文件提供等价的二进制下载链接。

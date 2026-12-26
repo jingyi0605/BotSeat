@@ -232,7 +232,7 @@ export function AuthBlock({
           }
           onChanged?.();
         } catch (err) {
-          // A lost HTTP response must not cause a second redemption of a one-time code.
+          // Re-check connection status on transport errors instead of re-submitting a single-use OAuth code.
           if (api.getPluginConnectionStatuses) {
             const statuses = await api
               .getPluginConnectionStatuses([connection.id])
@@ -579,8 +579,8 @@ export function AuthBlock({
     dismissToast();
     await run(connection.id, async () => {
       try {
-        // Safari may copy loopback callback URLs without the `http://` prefix
-        // (aligned with OutcomeGo `parseManualCallback`).
+        // Safari may copy loopback callback URLs without the `http://` prefix;
+        // normalize them before parsing manual OAuth callbacks.
         const isLoopbackWithoutScheme =
           /^(127\.0\.0\.1|localhost)(:\d+)?\/.*\?/i.test(raw);
         const isUrl = /^https?:\/\//i.test(raw) || isLoopbackWithoutScheme;

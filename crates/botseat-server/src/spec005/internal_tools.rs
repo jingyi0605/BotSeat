@@ -1880,9 +1880,9 @@ pub async fn post_internal_tool_call(
                 .get("action")
                 .and_then(Value::as_str)
                 .unwrap_or("add");
-            // OutcomeGo compatibility: `type` can be `profile | journal | shared_profile | shared_journal`.
-            let OutcomeGo_type = req.arguments.get("type").and_then(Value::as_str);
-            let (inferred_scope, inferred_tier) = match OutcomeGo_type {
+            // Shorthand `type` parameter supports `profile | journal | shared_profile | shared_journal`.
+            let memory_type = req.arguments.get("type").and_then(Value::as_str);
+            let (inferred_scope, inferred_tier) = match memory_type {
                 Some("shared_profile") => (Some("user"), Some("profile")),
                 Some("shared_journal") => (Some("user"), Some("log")),
                 Some("profile") => (Some("agent"), Some("profile")),

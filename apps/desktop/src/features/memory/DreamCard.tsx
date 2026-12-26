@@ -7,11 +7,27 @@ import { subscribeMemoryRefresh } from "../../lib/memory-events";
 import type { Locale } from "../../lib/theme";
 import type { BotDream, BotDreamApplyMode, BotMemoryCurationView } from "../../lib/types";
 
-const HHMM_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+const HHMM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function extractHttpStatus(err: unknown): number | null {
+  if (typeof err !== "object" || err === null) return null;
+  const candidate = (err as Record<string, unknown>).status;
+  return typeof candidate === "number" ? candidate : null;
+}
+
+function isRunInProgress(
+  view: BotMemoryCurationView | null,
+  action: "save" | "run" | null,
+): boolean {
+  if (action === "run") return true;
+  if (!view) return false;
+  if (view.activeRunId) return true;
+  return view.lastStatus === "queued" || view.lastStatus === "running";
+}
 
 export function formatDreamTime(iso: string, timeZone: string | undefined, locale: Locale): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
   try {
     return new Intl.DateTimeFormat(locale, {
       ...(timeZone ? { timeZone } : {}),
@@ -20,13 +36,13 @@ export function formatDreamTime(iso: string, timeZone: string | undefined, local
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
-    }).format(date);
+    }).format(parsed);
   } catch {
-    return date.toISOString().slice(5, 16).replace("T", " ");
+    return parsed.toISOString().slice(5, 16).replace("T", " ");
   }
 }
 
-/** Count applied / proposed edits of a dream for compact summaries. */
+/** Tally applied additions, retirements, and pending proposals for a dream run. */
 export function countDreamEdits(dream: BotDream) {
   let added = 0;
   let retired = 0;
@@ -55,125 +71,118 @@ export function DreamCard({ api, botId, locale, onOpenDream, onMemoriesChanged }
   const tv = (key: AppMessageKey, vars: Record<string, string | number>) =>
     translateVars(locale, key, vars);
 
-  const [curation, setCuration] = useState<BotMemoryCurationView | null>(null);
-  const [timeDraft, setTimeDraft] = useState("03:00");
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<"save" | "run" | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [scheduleView, setScheduleView] = useState<BotMemoryCurationView | null>(null);
+  const [timeInput, setTimeInput] = useState("03:00");
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [pendingAction, setPendingAction] = useState<"save" | "run" | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (!api?.getBotMemoryCuration) {
-      setLoading(false);
+      setInitialLoading(false);
       return;
     }
-    let active = true;
-    const load = async () => {
+    let mounted = true;
+    const fetchState = async () => {
       try {
-        const next = await api.getBotMemoryCuration!(botId);
-        if (!active) return;
-        setCuration(next);
-        setTimeDraft(next.scheduleTime || "03:00");
-        setError(null);
+        const snapshot = await api.getBotMemoryCuration!(botId);
+        if (!mounted) return;
+        setScheduleView(snapshot);
+        setTimeInput(snapshot.scheduleTime || "03:00");
+        setErrorMessage(null);
       } catch {
-        if (active) setError(t("memoryCurationLoadFailed"));
+        if (mounted) setErrorMessage(t("memoryCurationLoadFailed"));
       } finally {
-        if (active) setLoading(false);
+        if (mounted) setInitialLoading(false);
       }
     };
-    setLoading(true);
-    setCuration(null);
-    setError(null);
-    void load();
+    setInitialLoading(true);
+    setScheduleView(null);
+    setErrorMessage(null);
+    void fetchState();
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const unsub = subscribeMemoryRefresh((id) => {
-      if (id !== null && id !== botId) return;
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => void load(), 50);
+    let debounceHandle: ReturnType<typeof setTimeout> | undefined;
+    const unsub = subscribeMemoryRefresh((targetId) => {
+      if (targetId !== null && targetId !== botId) return;
+      if (debounceHandle) clearTimeout(debounceHandle);
+      debounceHandle = setTimeout(() => void fetchState(), 50);
     });
-    const onFocus = () => void load();
+    const onFocus = () => void fetchState();
     window.addEventListener("focus", onFocus);
     return () => {
-      active = false;
-      if (timer) clearTimeout(timer);
+      mounted = false;
+      if (debounceHandle) clearTimeout(debounceHandle);
       unsub();
       window.removeEventListener("focus", onFocus);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, botId]);
 
-  const save = async (patch: {
+  const updateSchedule = async (patch: {
     enabled?: boolean;
     scheduleTime?: string;
     applyMode?: BotDreamApplyMode;
   }) => {
-    if (busy || !api?.updateBotMemoryCuration) return;
-    setBusy("save");
-    setError(null);
+    if (pendingAction || !api?.updateBotMemoryCuration) return;
+    setPendingAction("save");
+    setErrorMessage(null);
     try {
-      const updated = await api.updateBotMemoryCuration(botId, patch);
-      setCuration(updated);
-      setTimeDraft(updated.scheduleTime || "03:00");
+      const next = await api.updateBotMemoryCuration(botId, patch);
+      setScheduleView(next);
+      setTimeInput(next.scheduleTime || "03:00");
     } catch {
-      setError(t("memoryCurationSaveFailed"));
+      setErrorMessage(t("memoryCurationSaveFailed"));
     } finally {
-      setBusy(null);
+      setPendingAction(null);
     }
   };
 
-  const runNow = async () => {
-    if (busy || !api?.runBotMemoryCuration) return;
-    setBusy("run");
-    setError(null);
+  const triggerManualRun = async () => {
+    if (pendingAction || !api?.runBotMemoryCuration) return;
+    setPendingAction("run");
+    setErrorMessage(null);
     try {
-      const res = await api.runBotMemoryCuration(botId);
-      setCuration(res.curation);
-      setTimeDraft(res.curation.scheduleTime || "03:00");
-      if (res.status === "completed" || res.status === "partial") {
+      const outcome = await api.runBotMemoryCuration(botId);
+      setScheduleView(outcome.curation);
+      setTimeInput(outcome.curation.scheduleTime || "03:00");
+      if (outcome.status === "completed" || outcome.status === "partial") {
         onMemoriesChanged?.();
       }
     } catch (err) {
-      const status =
-        err && typeof err === "object" && "status" in err
-          ? (err as { status?: number }).status
-          : undefined;
-      setError(
-        status === 409 ? t("memoryCurationAlreadyRunning") : t("memoryCurationStartFailed"),
+      const httpCode = extractHttpStatus(err);
+      setErrorMessage(
+        httpCode === 409 ? t("memoryCurationAlreadyRunning") : t("memoryCurationStartFailed"),
       );
     } finally {
-      setBusy(null);
+      setPendingAction(null);
     }
   };
 
-  const running =
-    busy === "run" ||
-    Boolean(curation?.activeRunId) ||
-    curation?.lastStatus === "queued" ||
-    curation?.lastStatus === "running";
-  const applyMode: BotDreamApplyMode = curation?.applyMode ?? "auto";
-  const pendingId = curation?.pendingReviewRunId ?? null;
+  const activeRun = isRunInProgress(scheduleView, pendingAction);
+  const applyMode: BotDreamApplyMode = scheduleView?.applyMode ?? "auto";
+  const pendingReviewId = scheduleView?.pendingReviewRunId ?? null;
 
   const statusText = (() => {
-    if (loading) return t("memoryCurationLoading");
-    if (!curation) return null;
-    if (running) return t("memoryCurationRunningStatus");
-    if (curation.lastStatus === "deferred") return t("memoryCurationLastDeferred");
-    const lastDream = curation.lastDream ?? null;
-    if (curation.lastRunAt) {
-      const time = formatDreamTime(curation.lastRunAt, curation.timeZone, locale);
-      if (curation.lastStatus === "skipped") {
-        if (curation.lastSkipReason === "awaiting_review") {
+    if (initialLoading) return t("memoryCurationLoading");
+    if (!scheduleView) return null;
+    if (activeRun) return t("memoryCurationRunningStatus");
+    if (scheduleView.lastStatus === "deferred") return t("memoryCurationLastDeferred");
+    const lastDream = scheduleView.lastDream ?? null;
+    if (scheduleView.lastRunAt) {
+      const time = formatDreamTime(scheduleView.lastRunAt, scheduleView.timeZone, locale);
+      if (scheduleView.lastStatus === "skipped") {
+        if (scheduleView.lastSkipReason === "awaiting_review") {
           return tv("dreamSkippedAwaitingReview", { time });
         }
-        return curation.lastSkipReason === "no_new_material" ||
-          curation.lastSkipReason === "no_changes_since_last_curation" ||
-          curation.lastSkipReason === "no_active_facts" ||
-          curation.lastSkipReason === "no_memory_changes"
+        return scheduleView.lastSkipReason === "no_new_material" ||
+          scheduleView.lastSkipReason === "no_changes_since_last_curation" ||
+          scheduleView.lastSkipReason === "no_active_facts" ||
+          scheduleView.lastSkipReason === "no_memory_changes"
           ? tv("memoryCurationLastSkippedNoChange", { time })
           : tv("memoryCurationLastSkipped", { time });
       }
       if (
-        (curation.lastStatus === "completed" || curation.lastStatus === "partial") &&
+        (scheduleView.lastStatus === "completed" || scheduleView.lastStatus === "partial") &&
         lastDream &&
         lastDream.status !== "failed"
       ) {
@@ -191,26 +200,26 @@ export function DreamCard({ api, botId, locale, onOpenDream, onMemoriesChanged }
           sessions: lastDream.sessionsReviewed,
           changes,
         });
-        return curation.lastStatus === "partial" || lastDream.status === "partial"
+        return scheduleView.lastStatus === "partial" || lastDream.status === "partial"
           ? `${base} · ${t("dreamStatusPartial")}`
           : base;
       }
-      if (curation.lastStatus === "completed") return tv("memoryCurationLastCompleted", { time });
-      if (curation.lastStatus === "partial") return tv("memoryCurationLastPartial", { time });
-      if (curation.lastStatus === "failed") return tv("memoryCurationLastFailed", { time });
-      if (curation.lastStatus === "cancelled") return tv("memoryCurationLastCancelled", { time });
+      if (scheduleView.lastStatus === "completed") return tv("memoryCurationLastCompleted", { time });
+      if (scheduleView.lastStatus === "partial") return tv("memoryCurationLastPartial", { time });
+      if (scheduleView.lastStatus === "failed") return tv("memoryCurationLastFailed", { time });
+      if (scheduleView.lastStatus === "cancelled") return tv("memoryCurationLastCancelled", { time });
     }
-    if (curation.enabled) {
+    if (scheduleView.enabled) {
       return tv("memoryCurationScheduled", {
-        time: curation.scheduleTime,
-        timeZone: curation.timeZone,
+        time: scheduleView.scheduleTime,
+        timeZone: scheduleView.timeZone,
       });
     }
     return t("memoryCurationOff");
   })();
 
-  const controlsDisabled = loading || !curation || busy === "save";
-  const showScheduleRow = curation?.enabled ?? true;
+  const controlsDisabled = initialLoading || !scheduleView || pendingAction === "save";
+  const showScheduleRow = scheduleView?.enabled ?? true;
 
   return (
     <section
@@ -229,9 +238,9 @@ export function DreamCard({ api, botId, locale, onOpenDream, onMemoriesChanged }
           <Switch
             ariaLabel={t("memoryCurationTitle")}
             size="sm"
-            checked={curation?.enabled ?? true}
+            checked={scheduleView?.enabled ?? true}
             disabled={controlsDisabled}
-            onCheckedChange={(checked) => void save({ enabled: checked })}
+            onCheckedChange={(checked) => void updateSchedule({ enabled: checked })}
           />
           {statusText && (
             <span
@@ -247,12 +256,12 @@ export function DreamCard({ api, botId, locale, onOpenDream, onMemoriesChanged }
           variant="secondary"
           size="sm"
           className="shrink-0"
-          disabled={loading || !curation || running || busy === "save"}
-          onClick={() => void runNow()}
+          disabled={initialLoading || !scheduleView || activeRun || pendingAction === "save"}
+          onClick={() => void triggerManualRun()}
           data-testid="dream-now-btn"
         >
           <Play size={12} />
-          {running ? t("memoryCurationRunningBtn") : t("memoryCurationRunNow")}
+          {activeRun ? t("memoryCurationRunningBtn") : t("memoryCurationRunNow")}
         </Button>
       </div>
 
@@ -263,13 +272,13 @@ export function DreamCard({ api, botId, locale, onOpenDream, onMemoriesChanged }
             <input
               type="time"
               aria-label={t("memoryCurationTime")}
-              value={timeDraft}
-              disabled={controlsDisabled || !curation?.enabled}
-              onChange={(e) => {
-                const val = e.target.value;
-                setTimeDraft(val);
-                if (curation && HHMM_PATTERN.test(val) && val !== curation.scheduleTime) {
-                  void save({ scheduleTime: val });
+              value={timeInput}
+              disabled={controlsDisabled || !scheduleView?.enabled}
+              onChange={(ev) => {
+                const val = ev.target.value;
+                setTimeInput(val);
+                if (scheduleView && HHMM_REGEX.test(val) && val !== scheduleView.scheduleTime) {
+                  void updateSchedule({ scheduleTime: val });
                 }
               }}
               className="h-7 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas-elevated)] px-2 text-caption text-[var(--text-primary)] outline-none focus-visible:shadow-[var(--shadow-focus)] disabled:opacity-50"
@@ -282,7 +291,9 @@ export function DreamCard({ api, botId, locale, onOpenDream, onMemoriesChanged }
               size="xs"
               value={applyMode}
               onChange={(next) => {
-                if (!controlsDisabled && next !== applyMode) void save({ applyMode: next });
+                if (!controlsDisabled && next !== applyMode) {
+                  void updateSchedule({ applyMode: next });
+                }
               }}
               options={[
                 { value: "auto", label: t("dreamApplyModeAuto"), disabled: controlsDisabled },
@@ -293,7 +304,7 @@ export function DreamCard({ api, botId, locale, onOpenDream, onMemoriesChanged }
         </div>
       )}
 
-      {pendingId && (
+      {pendingReviewId && (
         <div
           className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border-hairline)] bg-[var(--bg-canvas-elevated)] px-2.5 py-1"
           data-testid="dream-pending-review"
@@ -303,16 +314,16 @@ export function DreamCard({ api, botId, locale, onOpenDream, onMemoriesChanged }
             {t("dreamPendingReviewBanner")}
           </span>
           {onOpenDream && (
-            <Button variant="ghost" size="sm" onClick={() => onOpenDream(pendingId)}>
+            <Button variant="ghost" size="sm" onClick={() => onOpenDream(pendingReviewId)}>
               {t("dreamPendingReviewAction")}
             </Button>
           )}
         </div>
       )}
 
-      {error && (
+      {errorMessage && (
         <p role="alert" className="text-caption text-[var(--status-danger-text)]">
-          {error}
+          {errorMessage}
         </p>
       )}
     </section>

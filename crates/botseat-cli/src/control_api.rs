@@ -52,7 +52,7 @@ pub struct BusyBotsResponse {
     pub busy_bot_names: Vec<String>,
 }
 
-/// Format an `OutcomeGo`-aligned user-facing message when bots are actively working during an update.
+/// Format a user-facing message when bots are actively working during an update.
 pub fn format_update_busy_message(names: &[String]) -> String {
     let known: Vec<&str> = names
         .iter()

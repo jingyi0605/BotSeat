@@ -1,4 +1,4 @@
-//! Optional direct HTTP/1.1 manual host bridge listener (aligned with OutcomeGo `bridge.ts`).
+//! Optional direct HTTP/1.1 manual host bridge listener.
 //!
 //! Only binds when explicitly configured (e.g. `BOTSEAT_HOST_BRIDGE_PORT` + token) so normal
 //! desktop sessions remain 100% outbound-only with zero listening ports.

@@ -4,7 +4,7 @@ import { TooltipProvider } from "../components/ui";
 import { PluginsView } from "../features/workspace/PluginsView";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 
-describe("Plugin market detail pages (OutcomeGo-style layout)", () => {
+describe("Plugin market detail pages", () => {
   it("shows description, install steps and an information card for an uninstalled plugin", async () => {
     const api = new DemoWorkspaceApi("personal");
     render(

@@ -2162,7 +2162,7 @@ impl NativeAgentLoop {
                     && args.get("actions").is_none();
                 if !is_pure_screenshot {
                     let _ = self.sandbox.screen_actions(handle, args).await?;
-                    // Brief settle delay matching OutcomeGo (500ms) so UI animations/menus paint
+                    // Brief settle delay (500ms) so UI animations/menus paint
                     // before capturing the updated desktop screenshot.
                     let final_action = args
                         .get("actions")

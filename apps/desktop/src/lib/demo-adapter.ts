@@ -1632,7 +1632,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     return current ? this.cancelRun(current.runId) : { stale: true };
   }
 
-  /** Walk a fake run through OutcomeGo-style activity phases, then post the bot reply. */
+  /** Walk a simulated run through structured activity phases, then post the bot reply. */
   private simulateBotTurn(channelId: string, prompt: string) {
     const snap = this.channels[channelId];
     const lastBot = [...(snap?.messages ?? [])]

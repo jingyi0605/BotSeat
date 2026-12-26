@@ -4,7 +4,7 @@
 
 ## 概述
 
-本 Spec 对照 `OutcomeGo` 成熟的外部插件打包与运行闭环，并结合 `botseat-rs` 既有的 Worker 常驻连接器监管、逐工具读写审批门禁、OpenAPI 3.x / 托管目录与统一网盘权限体系，系统补齐 `botseat-rs` 面向外部开发者的标准插件开发与运行能力：
+本 Spec 结合 `botseat-rs` 既有的 Worker 常驻连接器监管、逐工具读写审批门禁、OpenAPI 3.x / 托管目录与统一网盘权限体系，系统补齐 `botseat-rs` 面向外部开发者的标准插件打包、分发与 MCP 运行闭环：
 
 1. **标准 MCP 协议完整兼容与全传输执行闭环**：升级 `HttpMcpClient`（支持 Streamable HTTP `Mcp-Session-Id`、`notifications/initialized` 握手、`404` 会话重建、legacy SSE 降级、`tools/list` `nextCursor` 分页与单工具 Schema 容错修复），并在 Server 探测与 Worker Bot 工具桥接中打通普通 `stdio` 自定义/打包 MCP 的完整执行链路。
 2. **插件包完整资产持久化与内容寻址落盘**：在 `plugin_drafts` 与 `plugin_installations` 中持久化脱敏 ZIP 包资产，提供内容寻址 `PluginPackageCache`（落盘至 `<plugin_state_root>/_packages/<sha256>/`），支持 `${PLUGIN_ROOT}` 与 `${FIELD_NAME}` 占位符解析、通过 `skill.path` 读取包内 `SKILL.md`，以及保留全部包内文件的导出与回滚。

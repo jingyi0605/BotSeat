@@ -1,5 +1,4 @@
 //! Topmost `Authentication-Results` header unfolding and DMARC/DKIM sender verification.
-//! Mirrors `OutcomeGo/packages/plugins/email/connector/authentication.ts`.
 
 /// Extract header values of `name` (case-insensitive) after RFC 5322 unfolding,
 /// preserving top-to-bottom order.

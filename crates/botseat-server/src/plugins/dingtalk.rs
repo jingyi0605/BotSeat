@@ -95,7 +95,7 @@ pub async fn post_internal_dingtalk_exec(
     Ok(Json(out))
 }
 
-/// Strict validation mirroring `OutcomeGo/apps/server/src/services/dingtalk.ts::parseDingTalkAction`.
+/// Validate and normalize an incoming DingTalk Workspace runtime action payload.
 pub fn parse_dingtalk_action(value: &Value) -> ApiResult<Value> {
     let Some(obj) = value.as_object() else {
         return Err(ApiError::bad_request(

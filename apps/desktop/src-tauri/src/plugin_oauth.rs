@@ -595,7 +595,7 @@ async fn handle_oauth_connection(
         return None;
     }
 
-    // Reject duplicate query parameters (aligned with OutcomeGo `plugin-oauth.ts`).
+    // Reject duplicate query parameters to avoid OAuth callback ambiguity.
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut params: HashMap<String, String> = HashMap::new();
     for (k, v) in parsed.query_pairs() {

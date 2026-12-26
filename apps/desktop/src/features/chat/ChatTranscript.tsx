@@ -1,17 +1,16 @@
-// Transcript building blocks replicating OutcomeGo's chat pane: bubble rows with
-// group positions, the bot thinking slot with a rolling shimmer caption, group
-// activity (workers + readers), agent-to-agent rows and the A2A exchange sheet.
+// Transcript UI primitives for BotSeat desktop chat: grouped message bubbles,
+// live thinking indicators, multi-bot group presence, and A2A exchange drawers.
 import {
-  useEffect,
-  useLayoutEffect,
-  useState,
   type AnimationEvent,
   type CSSProperties,
   type HTMLAttributes,
   type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useState,
 } from "react";
 import { ArrowLeftRight, ChevronRight, LockKeyhole, Users } from "lucide-react";
-import { BotAvatar, botToneVar, PrimaryBotCrownBadge } from "../../components/brand/BotAvatar";
+import { BotAvatar, PrimaryBotCrownBadge, botToneVar } from "../../components/brand/BotAvatar";
 import { robotPalette } from "../../components/brand/robotLooks";
 import { Spinner } from "../../components/ui";
 import { cn } from "../../lib/cn";
@@ -22,6 +21,13 @@ import {
   type GroupActivity,
   type MessageGroupPosition,
 } from "./transcript";
+
+const READER_AVATAR_PX = 18;
+const READER_STRIDE_PX = 22;
+const READER_EXIT_MS = 160;
+const READER_STAGGER_MS = 45;
+const WORKER_ROTATE_MS = 2000;
+const WORKER_EXIT_MS = 140;
 
 // ---------------------------------------------------------------------------
 // Avatars
@@ -70,145 +76,188 @@ export function ChatBotAvatar({
 }
 
 // ---------------------------------------------------------------------------
-// Thinking presence + caption
+// Thinking visibility lifecycle & caption ticker
 // ---------------------------------------------------------------------------
 
 export type ThinkingPhase = "hidden" | "visible" | "exiting";
 
 export function useThinkingPresence(active: boolean, exitMs: number): ThinkingPhase {
-  const [phase, setPhase] = useState<ThinkingPhase>(active ? "visible" : "hidden");
+  const [lifecycle, setLifecycle] = useState<ThinkingPhase>(() => (active ? "visible" : "hidden"));
+
   useEffect(() => {
-    if (active) {
-      setPhase("visible");
-      return;
-    }
-    setPhase((current) => (current === "visible" ? "exiting" : current));
+    setLifecycle((prev) => {
+      if (active) return "visible";
+      return prev === "visible" ? "exiting" : prev;
+    });
   }, [active]);
+
   useEffect(() => {
-    if (phase !== "exiting") return;
-    const timer = window.setTimeout(() => {
-      setPhase((current) => (current === "exiting" ? "hidden" : current));
+    if (lifecycle !== "exiting") return undefined;
+    const handle = window.setTimeout(() => {
+      setLifecycle((prev) => (prev === "exiting" ? "hidden" : prev));
     }, exitMs);
-    return () => window.clearTimeout(timer);
-  }, [exitMs, phase]);
-  return active ? "visible" : phase;
+    return () => window.clearTimeout(handle);
+  }, [exitMs, lifecycle]);
+
+  return active ? "visible" : lifecycle;
 }
 
-type HeldActivity = { text: string; since: number; previous: string | null };
+interface CaptionSnapshot {
+  text: string;
+  since: number;
+  previous: string | null;
+}
 
-function useNow(intervalMs: number, enabled: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
+function useTickClock(periodMs: number, active: boolean): number {
+  const [tickMs, setTickMs] = useState(() => Date.now());
   useEffect(() => {
-    if (!enabled) return;
-    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
-    return () => window.clearInterval(timer);
-  }, [enabled, intervalMs]);
-  return now;
+    if (!active) return undefined;
+    const id = window.setInterval(() => setTickMs(Date.now()), periodMs);
+    return () => window.clearInterval(id);
+  }, [active, periodMs]);
+  return tickMs;
 }
 
-/** Coalesces rapid updates to the newest caption and rolls between captions in groups. */
+/** Rate-limits rapid activity caption changes and animates transitions in group chats. */
 export function ThinkingCaption({ text, group = false }: { text: string; group?: boolean }) {
-  const [held, setHeld] = useState<HeldActivity>(() => ({
+  const [snapshot, setSnapshot] = useState<CaptionSnapshot>(() => ({
     text,
     since: Date.now(),
     previous: null,
   }));
-  const now = useNow(60_000, !group);
-  const hold = group ? 1_200 : 800;
+  const currentMs = useTickClock(60_000, !group);
+  const minHoldMs = group ? 1_200 : 800;
+
   useEffect(() => {
-    if (held.text === text) return;
-    const update = () =>
-      setHeld((value) =>
-        text === value.text || Date.now() - value.since < hold
-          ? value
-          : { text, since: Date.now(), previous: value.text },
-      );
-    const remaining = held.since + hold - Date.now();
-    if (remaining <= 0) {
-      update();
-      return;
+    if (snapshot.text === text) return undefined;
+    const commitNext = () => {
+      const ts = Date.now();
+      setSnapshot((prev) => {
+        if (prev.text === text || ts - prev.since < minHoldMs) return prev;
+        return { text, since: ts, previous: prev.text };
+      });
+    };
+    const waitMs = snapshot.since + minHoldMs - Date.now();
+    if (waitMs <= 0) {
+      commitNext();
+      return undefined;
     }
-    const timer = window.setTimeout(update, remaining);
-    return () => window.clearTimeout(timer);
-  }, [held, hold, text]);
-  const elapsed = group ? null : activityElapsedLabel(held.since, now);
+    const handle = window.setTimeout(commitNext, waitMs);
+    return () => window.clearTimeout(handle);
+  }, [minHoldMs, snapshot, text]);
+
+  const elapsedText = group ? null : activityElapsedLabel(snapshot.since, currentMs);
+
   return (
     <span className="bs-thinking-label" data-group={group || undefined}>
       <span
         className="bs-activity-caption"
-        key={held.since}
-        data-changed={held.previous !== null || undefined}
+        key={snapshot.since}
+        data-changed={snapshot.previous !== null || undefined}
       >
-        {group && held.previous && (
+        {group && snapshot.previous && (
           <span aria-hidden="true" className="bs-activity-previous">
-            {held.previous}
+            {snapshot.previous}
           </span>
         )}
         <span className="bs-activity-current">
-          <span className="bs-activity-shimmer">{held.text}</span>
+          <span className="bs-activity-shimmer">{snapshot.text}</span>
         </span>
       </span>
-      {elapsed && <span className="bs-activity-elapsed">{elapsed}</span>}
+      {elapsedText && <span className="bs-activity-elapsed">{elapsedText}</span>}
     </span>
   );
 }
 
 // ---------------------------------------------------------------------------
-// Group activity (one worker mark cycling + reader cluster)
+// Group activity strip (rotating worker avatar + reader cluster)
 // ---------------------------------------------------------------------------
 
-type ReaderSeat = { bot: BotSummary; departing: boolean; rank: number };
+interface ReaderSlot {
+  bot: BotSummary;
+  exiting: boolean;
+  entryOrder: number;
+}
+
+function reconcileReaderSlots(
+  prev: readonly ReaderSlot[],
+  readers: readonly BotSummary[],
+): ReaderSlot[] | null {
+  const liveById = new Map(readers.map((b) => [b.id, b]));
+  const existingIds = new Set(prev.map((slot) => slot.bot.id));
+
+  const needsSync =
+    readers.some((b) => !prev.some((slot) => slot.bot.id === b.id && !slot.exiting)) ||
+    prev.some((slot) => slot.exiting === liveById.has(slot.bot.id));
+  if (!needsSync) return null;
+
+  const updated: ReaderSlot[] = prev.map((slot) => {
+    const fresh = liveById.get(slot.bot.id);
+    return {
+      ...slot,
+      bot: fresh ?? slot.bot,
+      exiting: fresh === undefined,
+    };
+  });
+
+  let order = 0;
+  for (const bot of readers) {
+    if (!existingIds.has(bot.id)) {
+      updated.push({ bot, entryOrder: order++, exiting: false });
+    }
+  }
+  return updated;
+}
 
 function GroupReaders({ readers }: { readers: BotSummary[] }) {
-  const [seats, setSeats] = useState<ReaderSeat[]>(() =>
-    readers.map((bot, rank) => ({ bot, rank, departing: false })),
+  const [slots, setSlots] = useState<ReaderSlot[]>(() =>
+    readers.map((bot, idx) => ({ bot, entryOrder: idx, exiting: false })),
   );
-  const currentIds = new Set(readers.map((bot) => bot.id));
-  if (
-    readers.some((bot) => !seats.some((seat) => seat.bot.id === bot.id && !seat.departing)) ||
-    seats.some((seat) => seat.departing === currentIds.has(seat.bot.id))
-  ) {
-    const retained = seats.map((seat) => ({
-      ...seat,
-      bot: readers.find((bot) => bot.id === seat.bot.id) ?? seat.bot,
-      departing: !currentIds.has(seat.bot.id),
-    }));
-    const added = readers.filter((bot) => !seats.some((seat) => seat.bot.id === bot.id));
-    setSeats([...retained, ...added.map((bot, rank) => ({ bot, rank, departing: false }))]);
+
+  const reconciled = reconcileReaderSlots(slots, readers);
+  if (reconciled) {
+    setSlots(reconciled);
   }
+
   useEffect(() => {
-    if (!seats.some((seat) => seat.departing)) return;
-    const timer = window.setTimeout(
-      () => setSeats((value) => value.filter((seat) => !seat.departing)),
-      160,
-    );
-    return () => window.clearTimeout(timer);
-  }, [seats]);
-  if (seats.length === 0) return null;
-  let position = 0;
+    if (!slots.some((slot) => slot.exiting)) return undefined;
+    const handle = window.setTimeout(() => {
+      setSlots((prev) => prev.filter((slot) => !slot.exiting));
+    }, READER_EXIT_MS);
+    return () => window.clearTimeout(handle);
+  }, [slots]);
+
+  if (slots.length === 0) return null;
+
+  const clusterWidth =
+    readers.length > 0 ? READER_AVATAR_PX + (readers.length - 1) * READER_STRIDE_PX : 0;
+  let activeOffsetIdx = 0;
+
   return (
     <span
       className="bs-group-reader-cluster"
       data-reading-count={readers.length}
-      style={{ width: readers.length ? 18 + (readers.length - 1) * 22 : 0 }}
+      style={{ width: clusterWidth }}
     >
-      {seats.map((seat, index) => {
-        const offset = position * 22;
-        if (!seat.departing) position++;
+      {slots.map((slot, idx) => {
+        const shiftPx = activeOffsetIdx * READER_STRIDE_PX;
+        if (!slot.exiting) activeOffsetIdx += 1;
+        const enterDelay = slot.exiting ? "0ms" : `${slot.entryOrder * READER_STAGGER_MS}ms`;
+        const stackLayer = slots.length - idx;
         return (
           <span
+            key={slot.bot.id}
             className="bs-group-reader-seat"
-            data-reader-id={seat.bot.id}
-            data-departing={seat.departing || undefined}
-            key={seat.bot.id}
-            style={{ transform: `translateX(${offset}px)`, zIndex: seats.length - index }}
+            data-reader-id={slot.bot.id}
+            data-departing={slot.exiting || undefined}
+            style={{ transform: `translateX(${shiftPx}px)`, zIndex: stackLayer }}
           >
-            <span
-              className="bs-group-reader-disc"
-              style={{ animationDelay: seat.departing ? "0ms" : `${seat.rank * 45}ms` }}
-            >
-              <span className="bs-group-reader-breathe" style={{ animationDelay: `${index * -400}ms` }}>
-                <ChatBotAvatar bot={seat.bot} name={seat.bot.name} size={18} />
+            <span className="bs-group-reader-disc" style={{ animationDelay: enterDelay }}>
+              <span
+                className="bs-group-reader-breathe"
+                style={{ animationDelay: `${idx * -400}ms` }}
+              >
+                <ChatBotAvatar bot={slot.bot} name={slot.bot.name} size={READER_AVATAR_PX} />
               </span>
             </span>
           </span>
@@ -218,59 +267,83 @@ function GroupReaders({ readers }: { readers: BotSummary[] }) {
   );
 }
 
+interface WorkerPresenceState {
+  list: BotSummary[];
+  entering: boolean;
+  exiting: boolean;
+}
+
 export function GroupActivityContent({ activity }: { activity: GroupActivity }) {
   const { workers, readers, typing, text } = activity;
-  const [cycle, setCycle] = useState(0);
-  const [presence, setPresence] = useState({ workers, arriving: false, departing: false });
-  const workersPresent = workers.length > 0;
-  if (workersPresent && (workers !== presence.workers || presence.departing)) {
-    setPresence({
-      workers,
-      departing: false,
-      arriving: presence.arriving || presence.workers.length === 0 || presence.departing,
+  const [rotationIdx, setRotationIdx] = useState(0);
+  const [workerPresence, setWorkerPresence] = useState<WorkerPresenceState>({
+    list: workers,
+    entering: false,
+    exiting: false,
+  });
+
+  const hasLiveWorkers = workers.length > 0;
+  if (hasLiveWorkers && (workers !== workerPresence.list || workerPresence.exiting)) {
+    const shouldAnimateEnter =
+      workerPresence.entering || workerPresence.list.length === 0 || workerPresence.exiting;
+    setWorkerPresence({
+      list: workers,
+      entering: shouldAnimateEnter,
+      exiting: false,
     });
-  } else if (!workersPresent && presence.workers.length > 0 && !presence.departing) {
-    setPresence({ ...presence, departing: true });
+  } else if (!hasLiveWorkers && workerPresence.list.length > 0 && !workerPresence.exiting) {
+    setWorkerPresence((prev) => ({ ...prev, exiting: true }));
   }
+
   useEffect(() => {
-    if (workers.length < 2) return;
-    const timer = window.setInterval(() => setCycle((value) => value + 1), 2_000);
-    return () => window.clearInterval(timer);
+    if (workers.length < 2) return undefined;
+    const handle = window.setInterval(() => {
+      setRotationIdx((prev) => prev + 1);
+    }, WORKER_ROTATE_MS);
+    return () => window.clearInterval(handle);
   }, [workers.length]);
+
   useEffect(() => {
-    if (!presence.departing) return;
-    const timer = window.setTimeout(
-      () => setPresence({ workers: [], arriving: false, departing: false }),
-      140,
-    );
-    return () => window.clearTimeout(timer);
-  }, [presence.departing]);
-  const visible = workersPresent ? workers : presence.workers;
-  const bot = visible.length > 0 ? visible[cycle % visible.length] : undefined;
+    if (!workerPresence.exiting) return undefined;
+    const handle = window.setTimeout(() => {
+      setWorkerPresence({ list: [], entering: false, exiting: false });
+    }, WORKER_EXIT_MS);
+    return () => window.clearTimeout(handle);
+  }, [workerPresence.exiting]);
+
+  const displayedWorkers = hasLiveWorkers ? workers : workerPresence.list;
+  const featuredBot =
+    displayedWorkers.length > 0
+      ? displayedWorkers[rotationIdx % displayedWorkers.length]
+      : undefined;
+
   return (
     <>
-      <span className="bs-group-activity-mark-seat" data-present={workersPresent || undefined}>
-        {bot && (
+      <span className="bs-group-activity-mark-seat" data-present={hasLiveWorkers || undefined}>
+        {featuredBot && (
           <span
             className="bs-group-activity-mark"
-            data-departing={!workersPresent || undefined}
-            data-arriving={presence.arriving || undefined}
+            data-departing={!hasLiveWorkers || undefined}
+            data-arriving={workerPresence.entering || undefined}
             data-composing={typing || undefined}
-            data-activity-bot-id={bot.id}
-            onAnimationEnd={(event) => {
+            data-activity-bot-id={featuredBot.id}
+            onAnimationEnd={(ev) => {
               if (
-                event.target === event.currentTarget &&
-                event.animationName === "bs-group-participant-enter"
+                ev.target === ev.currentTarget &&
+                ev.animationName === "bs-group-participant-enter"
               ) {
-                setPresence((value) => ({ ...value, arriving: false }));
+                setWorkerPresence((prev) => ({ ...prev, entering: false }));
               }
             }}
           >
-            <ChatBotAvatar bot={bot} name={bot.name} size={22} thinking />
+            <ChatBotAvatar bot={featuredBot} name={featuredBot.name} size={22} thinking />
           </span>
         )}
       </span>
-      <span className="bs-group-activity-tail" data-has-mark={visible.length > 0 || undefined}>
+      <span
+        className="bs-group-activity-tail"
+        data-has-mark={displayedWorkers.length > 0 || undefined}
+      >
         <GroupReaders readers={readers} />
         <ThinkingCaption text={text} group />
       </span>
@@ -294,7 +367,7 @@ export function BotThinkingSlot({
   group?: boolean;
   groupActivity?: GroupActivity;
   groupStart?: boolean;
-  /** When set, the status row is a button that opens the bot's tool-call log. */
+  /** When set, clicking the status row opens the bot's tool-call log. */
   onOpen?: () => void;
   openLabel?: string;
 }) {
@@ -327,7 +400,11 @@ export function BotThinkingSlot({
             <button
               type="button"
               className="bs-bot-thinking-open"
-              aria-label={openLabel ? `${group ? text : `${bot?.name ?? ""}: ${text}`} · ${openLabel}` : undefined}
+              aria-label={
+                openLabel
+                  ? `${group ? text : `${bot?.name ?? ""}: ${text}`} · ${openLabel}`
+                  : undefined
+              }
               title={openLabel}
               data-testid="bot-thinking-open"
               onClick={onOpen}
@@ -345,7 +422,7 @@ export function BotThinkingSlot({
 }
 
 // ---------------------------------------------------------------------------
-// Idle-gap timestamp + sender name
+// Idle-gap timestamp & sender heading
 // ---------------------------------------------------------------------------
 
 export function IdleGapTimestamp({
@@ -373,18 +450,21 @@ interface TranscriptSender {
 }
 
 export function TranscriptSenderName({ kind, bot, name }: TranscriptSender) {
-  const [light, dark] = groupSenderColors(bot?.color);
-  const style = { "--sender-light": light, "--sender-dark": dark } as CSSProperties;
-  const label = (
-    <span className="bs-group-sender-name" data-message-agent-name="" style={style}>
+  const [lightTone, darkTone] = groupSenderColors(bot?.color);
+  const toneVars: CSSProperties = {
+    ["--sender-light" as string]: lightTone,
+    ["--sender-dark" as string]: darkTone,
+  };
+  const nameTag = (
+    <span className="bs-group-sender-name" data-message-agent-name="" style={toneVars}>
       {name}
     </span>
   );
-  if (kind === "exchange") return label;
+  if (kind === "exchange") return nameTag;
   return (
     <div className="bs-group-sender">
       <ChatBotAvatar bot={bot} name={name} size={22} />
-      {label}
+      {nameTag}
     </div>
   );
 }
@@ -513,8 +593,14 @@ export function MessageBubbleRow({
                 )}
               </div>
             )}
-            <div className={cn("flex min-w-0 flex-1", from === "user" ? "justify-end" : "justify-start")}>
-              <div className="bs-message-with-actions" data-role={from} data-group-position={groupPosition}>
+            <div
+              className={cn("flex min-w-0 flex-1", from === "user" ? "justify-end" : "justify-start")}
+            >
+              <div
+                className="bs-message-with-actions"
+                data-role={from}
+                data-group-position={groupPosition}
+              >
                 {renderAttachmentsWithBubble ? (
                   renderAttachmentsWithBubble(renderBubbleEl)
                 ) : (
@@ -644,13 +730,20 @@ export function A2AExchangeSheet({
         }}
       >
         <header className="bs-a2a-exchange-header">
-          <div className="inline-flex min-w-max items-center gap-1.5 whitespace-nowrap" data-a2a-header-pair="">
+          <div
+            className="inline-flex min-w-max items-center gap-1.5 whitespace-nowrap"
+            data-a2a-header-pair=""
+          >
             <ChatBotAvatar bot={self.bot} name={self.name} size={16} />
-            <span className="ml-0.5 text-[13px] font-medium text-[var(--text-primary)]">{self.name}</span>
+            <span className="ml-0.5 text-[13px] font-medium text-[var(--text-primary)]">
+              {self.name}
+            </span>
             <span className="bs-a2a-exchange-header-tail" data-state={phase}>
               <ArrowLeftRight className="size-3.5 shrink-0 text-[var(--text-tertiary)]" />
               <ChatBotAvatar bot={peer.bot} name={peer.name} size={16} />
-              <span className="ml-0.5 text-[13px] font-medium text-[var(--text-primary)]">{peer.name}</span>
+              <span className="ml-0.5 text-[13px] font-medium text-[var(--text-primary)]">
+                {peer.name}
+              </span>
             </span>
           </div>
         </header>

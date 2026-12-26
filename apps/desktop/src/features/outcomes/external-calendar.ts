@@ -3,7 +3,7 @@ import type { WorkspaceApi } from "../../lib/api-client";
 import type { ExternalCalendarItem } from "../../lib/types";
 import { dateKey, localDate, shift } from "./goal-model";
 
-/** Same storage key and change event as OutcomeGo `calendar-settings.tsx`. */
+/** Local storage key and window event used to sync external calendar overlay selections. */
 export const EXTERNAL_CALENDAR_STORAGE_KEY = "botseat.goal-calendar";
 export const EXTERNAL_CALENDAR_CHANGED_EVENT = "botseat:external-calendar-changed";
 const MAX_RANGE_DAYS = 93;

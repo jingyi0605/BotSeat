@@ -254,7 +254,7 @@ export function VncTakeoverView({
     return () => window.removeEventListener("pagehide", onHide);
   }, [release]);
 
-  // Leaving the full-screen viewer hands control back, as in OutcomeGo: the inline preview is
+  // Leaving the full-screen viewer hands control back: the inline preview is
   // read-only and the bot must not stay paused with no visible way to resume it.
   const exitFullscreen = useCallback(() => {
     // A takeover still in flight must be released when it lands (see `changeControl`).

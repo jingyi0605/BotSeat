@@ -225,15 +225,15 @@
 
 ---
 
-## 阶段 5：托管引擎故障恢复、Store/MSI WSL2 兼容与 NAT 探测兜底（对齐 `OutcomeGo` 最终修复）
+## 阶段 5：托管引擎故障恢复、Store/MSI WSL2 兼容与 NAT 探测兜底
 
 - [x] 5.1 扩展 Spec 003.1 需求、设计与任务文档并核验 `release/assets.rs` 下载器对等性
   - 状态：DONE
-  - 这一步到底做什么：在 `requirements.md` 追加需求 6、在 `design.md` 追加 §2.3.4 与验证映射、在 `tasks.md` 追加阶段 5，并逐项核验 `crates/botseat-cli/src/release/assets.rs` 与 `OutcomeGo@feb1a8fdd`（60s 停滞超时 + Range 断点续传 + 摘要/签名校验）的对等性。
+  - 这一步到底做什么：在 `requirements.md` 追加需求 6、在 `design.md` 追加 §2.3.4 与验证映射、在 `tasks.md` 追加阶段 5，并逐项核验 `crates/botseat-cli/src/release/assets.rs` 的 60s 停滞超时 + HTTP `Range` 断点续传 + 摘要/签名校验实现。
   - 做完你能看到什么：阶段 5 的需求、设计、任务追踪闭环，并记录 `feb1a8fdd` 已对等结论。
   - 先依赖什么：4.2
   - 开始前先看：
-    - `OutcomeGo` commits `a34466a0f`、`0447423e8`、`82b62bfdd`、`feb1a8fdd`
+    - `requirements.md` 需求 6 与 `design.md` §2.3.4
     - `crates/botseat-cli/src/release/assets.rs`
     - `crates/botseat-cli/src/engine/managed.rs`
   - 主要改哪里：
@@ -265,7 +265,7 @@
   - 这一步先不做什么：不修改 `crates/botseat-cli` 以外的 crate，不修改 `commands/` 或 `config/`。
   - 怎么算完成：
     1. 全部缺失行为与中英双语提示实现完毕。
-    2. 对标 `OutcomeGo/apps/cli/test/managed-engine.test.ts` 的全部场景补齐 Rust 单元测试并通过。
+    2. 覆盖托管引擎全部恢复与兼容性场景的 Rust 单元测试补齐并通过。
   - 怎么验证：
     - `HEAVY_OWNER=S6 /tmp/botseat-agent-tools/heavy.sh cargo test -p botseat-cli`
   - 对应需求：`requirements.md` 需求 6（6.1–6.6）

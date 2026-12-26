@@ -356,7 +356,7 @@ fn scalar_to_string(v: &Value) -> Option<String> {
     }
 }
 
-/// Return the canonical `<os>-<arch>` platform key matching `OutcomeGo` / Node conventions.
+/// Return the canonical `<os>-<arch>` platform key matching standard Node runtime conventions.
 pub fn current_runtime_platform_key() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "linux-x64",

@@ -1,6 +1,6 @@
 /* ============================================================================
  * Chat attachments: composer tray, message photo rows, file cards, drop overlay.
- * Values replicate OutcomeGo's desktop composer and chat pane attachments.
+ * Layout and spacing tokens for the desktop composer and chat pane attachments.
  * ========================================================================== */
 
 :root,

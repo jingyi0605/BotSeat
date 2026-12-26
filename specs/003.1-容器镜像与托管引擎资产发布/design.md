@@ -112,7 +112,7 @@ flowchart LR
 
 #### 2.3.4 托管引擎故障恢复与兼容性状态机（阶段 5 增量设计）
 
-覆盖需求：`requirements.md` 需求 6（6.1–6.6），对标 `OutcomeGo` 最终修复提交 `a34466a0f`、`0447423e8`、`82b62bfdd` 与 `feb1a8fdd`。
+覆盖需求：`requirements.md` 需求 6（6.1–6.6），覆盖 Windows WSL2 兼容与 NAT 探测、macOS Lima 残留恢复及下载停滞超时核验。
 
 1. **Windows WSL2 环境探测与 Store/MSI 兼容（`82b62bfdd`）**：
    - `EngineDetection` 补充可选结构化错误码 `code: Option<DeployErrorCode>`（`#[serde(default, skip_serializing_if = "Option::is_none")]`），保持向后兼容 JSON 序列化。
@@ -144,7 +144,7 @@ flowchart LR
      - 建机内置 `LIMA_DOCKER_PROVISION_SCRIPT` 保持 `apt-get` 最多 3 次退避重试与源回退。
 
 4. **资产下载停滞超时与 Range 断点续传对等核验（`feb1a8fdd`）**：
-   - 核验 `crates/botseat-cli/src/release/assets.rs` 已实现 `DEFAULT_STALL_TIMEOUT = 60s`（按 chunk 停滞超时）、`Range: bytes=<offset>-` 断点续传（`206`/`200`/`416`）、瞬时错误保留 `.part` 续传与验签失败立即删除 `.part` 并校验 `SHA256SUMS` + Sigstore，与 `OutcomeGo@feb1a8fdd` 完全对等，无需重复改动。
+   - 核验 `crates/botseat-cli/src/release/assets.rs` 已实现 `DEFAULT_STALL_TIMEOUT = 60s`（按 chunk 停滞超时）、`Range: bytes=<offset>-` 断点续传（`206`/`200`/`416`）、瞬时错误保留 `.part` 续传与验签失败立即删除 `.part` 并校验 `SHA256SUMS` + Sigstore，已完整满足需求，无需重复改动。
 
 5. **双语本地化消息（`crates/botseat-cli/src/i18n.rs`）**：
    - 新增 `ManagedEngineMessage` 枚举与中英双语渲染函数（通过 `BOTSEAT_LANGUAGE` 显式切换 `zh-CN` / `en`，默认 `en` 保持脚本与测试输出稳定），覆盖全部新增错误与提示文案。

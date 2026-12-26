@@ -11,7 +11,7 @@
 - 桌面端记忆管理系统（查看、检索、新增、编辑、单条永久删除、清空、每日整理配置与立即运行、30 个常规快照 + 7 天「整理前」快照对比与一键恢复）；
 - 后端部分与前端交互强绑定的契约字段（如 `client-bootstrap` 补齐设置所需字段、`PATCH /api/bots/:id` 支持 `targetComputerId` 与 `imageGenerationEnabled`、记忆变更 `reason`、整理配置 `timeZone`、群头像删除接口与 `execute_curation_turn` 护栏对齐）。
 
-本 Spec 面向 BotSeat 个人空间与企业空间桌面端/托管 Web 端所有者，目标是在保持 `botseat-rs` 液态玻璃视觉体系与双仓合规边界的前提下，1:1 复刻并超越 `OutcomeGo` 的机器人/群聊右栏设置与记忆管理体验。
+本 Spec 面向 BotSeat 个人空间与企业空间桌面端/托管 Web 端所有者，目标是在保持 `botseat-rs` 液态玻璃视觉体系与双仓合规边界的前提下，交付完整的机器人/群聊右栏设置与记忆管理体验。
 
 ## 术语表
 
@@ -159,7 +159,7 @@
 
 ### 非功能需求 1：液态玻璃视觉一致性与无障碍
 
-1. WHEN 页面处于浅色模式、深色模式、原生液态玻璃、关闭玻璃以及 5 种强调色任一组合下 THEN System SHALL 全部使用 `tokens.css` / `components.css` 语义令牌，禁止引入 `OutcomeGo` 的硬编码浅/深灰边框色值，并确保文本对比度与焦点环（`var(--shadow-focus)`）符合设计规范。
+1. WHEN 页面处于浅色模式、深色模式、原生液态玻璃、关闭玻璃以及 5 种强调色任一组合下 THEN System SHALL 全部使用 `tokens.css` / `components.css` 语义令牌，禁止引入硬编码浅/深灰边框色值，并确保文本对比度与焦点环（`var(--shadow-focus)`）符合设计规范。
 2. WHEN 所有新增交互文案渲染时 THEN System SHALL 完整支持 `zh-CN` 与 `en-US` 双语切换。
 
 ### 非功能需求 2：并发一致性与抗竞态

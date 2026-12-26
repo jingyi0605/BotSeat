@@ -1,7 +1,7 @@
 import { ChevronDown } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
-/** Titled block used by the plugin / online app detail pages (OutcomeGo-style). */
+/** Titled block used by the plugin and online app detail pages. */
 export function DetailSection({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="bs-detail-section">

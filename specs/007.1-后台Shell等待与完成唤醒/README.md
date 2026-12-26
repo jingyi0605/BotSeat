@@ -14,4 +14,3 @@
 - [机器人提示词与工具注入架构及新增工具开发规范](../../docs/开发规范/20261224-机器人提示词与工具注入架构及新增工具开发规范.md)
 - [Spec 007 - 虚拟电脑与控屏治理](../007-虚拟电脑与控屏治理/README.md)
 - [Feature Parity Matrix (`FP-049`)](../001-BotSeat-Rust轻量化重写总体规划/docs/feature-parity-matrix.md)
-- 上游参考实现（`OutcomeGo`）：`packages/shell-jobs/src/index.ts`、`apps/computer/src/native-tool-executor.ts`、`packages/messaging/src/quiet-revival.ts`、`apps/worker/src/worker.ts`、`packages/messaging/src/worker-prompts.ts`

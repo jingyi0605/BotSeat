@@ -223,9 +223,9 @@ BotMemoryModal (由 summary/settings 顶栏大脑图标拉起)
 
 ### 4.1 液态玻璃样式令牌映射
 
-禁止从 `OutcomeGo` 照搬硬编码色值，所有新增 UI 严格使用 `apps/desktop/src/styles/tokens.css` 与 `components.css` 令牌：
+禁止引入硬编码色值，所有新增 UI 严格使用 `apps/desktop/src/styles/tokens.css` 与 `components.css` 令牌：
 
-| `OutcomeGo` 原始样式 | `botseat-rs` 令牌映射 |
+| 语义用途 | `botseat-rs` 令牌映射 |
 | --- | --- |
 | `bg-subtle` | `var(--bg-surface-subtle)` |
 | `bg-background` / 弹窗表面 | `var(--bg-canvas-elevated)` / `.bs-modal` |
@@ -341,7 +341,7 @@ BotMemoryModal (由 summary/settings 顶栏大脑图标拉起)
 }
 ```
 
-而参考实现 `OutcomeGo`（`shared-template-service.ts` / `shared-template-card.tsx`）同时使用 `metadata.template.recipe`、`metadata.template.version`、`metadata.cardState`（`draft` / `published` / `unpublished`）。为同时保证 `botseat-rs` 既有测试兼容与 `OutcomeGo` 完整交互语义，阶段 6 采用统一兼容解析策略：
+此外，共享模板卡片协议还支持嵌套的 `metadata.template.recipe`、`metadata.template.version`、`metadata.cardState`（`draft` / `published` / `unpublished`）。为同时保证既有测试兼容与完整模板卡片交互语义，阶段 6 采用统一兼容解析策略：
 
 1. **模板载体兼容**：前后端均优先按 `metadata.botTemplateRecipe` → `metadata.template.recipe` → `metadata.recipe` 提取 `BotRecipe`。
 2. **默认发布态兼容**：当 `metadata.cardState` 缺失时（例如当前 `CreateBotShareJson` 写入的消息），前后端默认视为 `published`；显式为 `draft` 时需先发布再导入；显式为 `unpublished` 时禁止导入。

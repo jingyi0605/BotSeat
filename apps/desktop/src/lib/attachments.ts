@@ -26,6 +26,9 @@ export interface AttachmentValidationResult {
   errors: AttachmentValidationError[];
 }
 
+const WORD_OPENXML_MIME =
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
 export function classifyAttachmentKind(fileName: string, mimeType = ""): AttachmentMediaKind {
   const lowerName = fileName.toLowerCase();
   const lowerMime = mimeType.toLowerCase();
@@ -45,10 +48,7 @@ export function classifyAttachmentKind(fileName: string, mimeType = ""): Attachm
   ) {
     return "spreadsheet";
   }
-  if (
-    lowerName.endsWith(".docx") ||
-    lowerMime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-  ) {
+  if (lowerName.endsWith(".docx") || lowerMime === WORD_OPENXML_MIME) {
     return "docx";
   }
   if (
@@ -118,20 +118,35 @@ export function formatByteSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const UUID_BYTE_RANGES: readonly (readonly [number, number])[] = [
+  [0, 4],
+  [4, 6],
+  [6, 8],
+  [8, 10],
+  [10, 16],
+];
+
 export function createUuidV4(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
+  const webCrypto = typeof crypto === "undefined" ? null : crypto;
+  if (webCrypto && typeof webCrypto.randomUUID === "function") {
+    return webCrypto.randomUUID();
   }
-  const bytes = new Uint8Array(16);
-  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
-    crypto.getRandomValues(bytes);
+  const raw = new Uint8Array(16);
+  if (webCrypto && typeof webCrypto.getRandomValues === "function") {
+    webCrypto.getRandomValues(raw);
   } else {
-    for (let i = 0; i < 16; i += 1) {
-      bytes[i] = Math.floor(Math.random() * 256);
+    for (let idx = 0; idx < raw.length; idx += 1) {
+      raw[idx] = Math.floor(Math.random() * 256);
     }
   }
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  raw[6] = (raw[6] & 0x0f) | 0x40;
+  raw[8] = (raw[8] & 0x3f) | 0x80;
+
+  return UUID_BYTE_RANGES.map(([start, end]) => {
+    let chunk = "";
+    for (let pos = start; pos < end; pos += 1) {
+      chunk += raw[pos].toString(16).padStart(2, "0");
+    }
+    return chunk;
+  }).join("-");
 }

@@ -451,7 +451,7 @@ NDJSON 响应事件：`{"type":"delta","text":"..."}`、`{"type":"done","text":"
 
 1. **统一设置契约与兼容层（`crates/botseat-server/src/voice/settings.rs`）**
    - `StoredProviderSecretBlock` 新增 `stt_url`、`tts_url` 字段（Volcengine 可选自定义 WS 地址）；`PublicProviderSecretView` 同时输出 `baseUrl`、`sttUrl`、`ttsUrl`、`sttResourceId`、`ttsResourceId`、`resourceId`、`configured`、`apiKeySuffix`、`stt: true`、`tts: true`，兼容新旧客户端。
-   - `save_settings` 同时解析嵌套 `providers.*` 与扁平顶层字段（`volcengineApiKey`/`geminiApiKey`/`deepgramApiKey`/`volcengineBaseUrl`/`volcengineSttUrl`/`volcengineTtsUrl`/`volcengineSttResourceId`/`volcengineTtsResourceId`/`deepgramBaseUrl`），确保密钥写入、删除（`null`）与保留（省略）语义与 `OutcomeGo` 100% 一致；切换 `routing.transcribeNotes` 从开到关时取消在途转写探测并保持合规通话不断开。
+   - `save_settings` 同时解析嵌套 `providers.*` 与扁平顶层字段（`volcengineApiKey`/`geminiApiKey`/`deepgramApiKey`/`volcengineBaseUrl`/`volcengineSttUrl`/`volcengineTtsUrl`/`volcengineSttResourceId`/`volcengineTtsResourceId`/`deepgramBaseUrl`），确保密钥写入、删除（`null`）与保留（省略）语义一致；切换 `routing.transcribeNotes` 从开到关时取消在途转写探测并保持合规通话不断开。
    - `VoiceCapabilitiesView` 增加 `voice_transcription: bool`（个人空间恒为 `true`，表示支持统一语音转写能力；企业空间为 `false`），并将 `VoiceEffectiveRoute` 与 `VoiceRoutingView` 补齐 `localOnly`、`language`、兼容端点 `apiKeyConfigured`/`apiKeySuffix` 等前端所需字段。
    - `crates/botseat-core/src/voice/text.rs` 提供纯函数 `resolve_voice_for_tts_route(bot_voice, tts_kind, route_default_voice)`：严格按当前 TTS 引擎类型过滤不兼容的跨服务商音色 ID（Volcengine `*_bigtts`/`BV*`、Deepgram `aura-*`、Gemini 30 音色、Managed Kokoro 白名单 `MANAGED_KOKORO_VOICES`），安全回落到当前路由默认音色。
 2. **统一语音转写三态委托管线（`crates/botseat-server/src/model_gateway/transcription.rs` + `crates/botseat-server/src/voice/service.rs`）**

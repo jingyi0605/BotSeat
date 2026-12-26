@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { Crown } from "lucide-react";
 import { Badge, Button, Input, SegmentedControl, Select, Switch } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
@@ -73,8 +73,8 @@ export function GroupSettingsPanel({
     coordinatorBotId ?? null,
   );
   const [wakeDraft, setWakeDraft] = useState<GroupWakePolicy>(wakePolicy ?? "chief_first");
-  const [goalDraft, setGoalDraft] = useState({ title: "", criteria: "" });
-  const [goalBaseline, setGoalBaseline] = useState({ title: "", criteria: "" });
+  const [objectiveForm, setObjectiveForm] = useState({ title: "", criteria: "" });
+  const [savedObjective, setSavedObjective] = useState({ title: "", criteria: "" });
   const [goalStatus, setGoalStatus] = useState<string | null>(null);
   const [coordSave, setCoordSave] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [muted, setMuted] = useState(Boolean(notificationsMuted));
@@ -115,12 +115,12 @@ export function GroupSettingsPanel({
       .getGroupTasksSummary?.(channelId, controller.signal)
       .then((summary) => {
         if (controller.signal.aborted) return;
-        const nextGoal = {
+        const loadedObjective = {
           title: summary.goal?.title ?? "",
           criteria: summary.goal?.criteria ?? "",
         };
-        setGoalDraft(nextGoal);
-        setGoalBaseline(nextGoal);
+        setObjectiveForm(loadedObjective);
+        setSavedObjective(loadedObjective);
         setGoalStatus(summary.goal?.status ?? null);
       })
       .catch(() => {});
@@ -192,17 +192,26 @@ export function GroupSettingsPanel({
     setCoordSave("saving");
     try {
       const nextCoordinator = modeDraft === "coordinated" ? effectiveCoordinatorId : null;
-      await api.updateGroupCoordination(channelId, {
+      const updateBody: {
+        groupMode: "relay" | "coordinated";
+        coordinatorBotId: string | null;
+        wakePolicy: GroupWakePolicy;
+        goalTitle?: string;
+        goalCriteria?: string;
+      } = {
         groupMode: modeDraft,
         coordinatorBotId: nextCoordinator,
         wakePolicy: wakeDraft,
-        ...(goalDraft.title !== goalBaseline.title ? { goalTitle: goalDraft.title } : {}),
-        ...(goalDraft.criteria !== goalBaseline.criteria
-          ? { goalCriteria: goalDraft.criteria }
-          : {}),
-      });
+      };
+      if (objectiveForm.title !== savedObjective.title) {
+        updateBody.goalTitle = objectiveForm.title;
+      }
+      if (objectiveForm.criteria !== savedObjective.criteria) {
+        updateBody.goalCriteria = objectiveForm.criteria;
+      }
+      await api.updateGroupCoordination(channelId, updateBody);
       setCoordinatorDraft(nextCoordinator);
-      setGoalBaseline(goalDraft);
+      setSavedObjective(objectiveForm);
       setCoordSave("saved");
       onChanged?.();
     } catch {
@@ -394,9 +403,9 @@ export function GroupSettingsPanel({
             aria-label={t("groupGoalTitleLabel")}
             maxLength={200}
             placeholder={t("groupGoalTitlePlaceholder")}
-            value={goalDraft.title}
-            onChange={(e) => {
-              setGoalDraft((cur) => ({ ...cur, title: e.target.value }));
+            value={objectiveForm.title}
+            onChange={(ev) => {
+              setObjectiveForm((prev) => ({ ...prev, title: ev.target.value }));
               setCoordSave("idle");
             }}
           />
@@ -415,9 +424,9 @@ export function GroupSettingsPanel({
             className="bs-inspector-textarea min-h-20 resize-none"
             maxLength={4000}
             placeholder={t("groupGoalCriteriaPlaceholder")}
-            value={goalDraft.criteria}
-            onChange={(e) => {
-              setGoalDraft((cur) => ({ ...cur, criteria: e.target.value }));
+            value={objectiveForm.criteria}
+            onChange={(ev) => {
+              setObjectiveForm((prev) => ({ ...prev, criteria: ev.target.value }));
               setCoordSave("idle");
             }}
           />

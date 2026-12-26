@@ -722,11 +722,20 @@ export interface CalendarFeedConfig {
   lastSyncedAt: string;
 }
 
-export const LIBRARY_SCOPES = ["all", "notes", "user_sent", "bot_sent", "archived", "trash"] as const;
-export type LibraryScope = (typeof LIBRARY_SCOPES)[number];
+export const LIBRARY_SCOPES = [
+  "all",
+  "notes",
+  "user_sent",
+  "bot_sent",
+  "archived",
+  "trash",
+] as const;
 
-export const LIBRARY_SORTS = ["recent", "created", "opened"] as const;
-export type LibrarySort = (typeof LIBRARY_SORTS)[number];
+export const LIBRARY_SORTS = [
+  "recent",
+  "created",
+  "opened",
+] as const;
 
 export const LIBRARY_SYSTEM_TAG_KEYS = [
   "sys:doc",
@@ -739,7 +748,24 @@ export const LIBRARY_SYSTEM_TAG_KEYS = [
   "sys:deliverable",
   "sys:linked",
 ] as const;
+
+export type LibraryScope = (typeof LIBRARY_SCOPES)[number];
+export type LibrarySort = (typeof LIBRARY_SORTS)[number];
 export type LibrarySystemTagKey = (typeof LIBRARY_SYSTEM_TAG_KEYS)[number];
+
+export type LibraryOutcomeRelation =
+  | "self"
+  | "child"
+  | "parent_note"
+  | "attachment"
+  | "deliverable"
+  | "receipt"
+  | "manual";
+
+export interface LibraryNoteChildSummary {
+  outcomeCount: number;
+  deliverableCount: number;
+}
 
 export interface LibraryEntryBotView {
   id: string;
@@ -762,13 +788,13 @@ export interface LibraryLinkedOutcomeView {
   title: string;
   kind: string;
   status: string;
-  relation: "self" | "child" | "parent_note" | "attachment" | "deliverable" | "receipt" | "manual";
+  relation: LibraryOutcomeRelation;
   removable: boolean;
 }
 
 export interface LibraryEntryView {
-  id: string;
   kind: "note" | "file";
+  id: string;
   sourceKind: string;
   origin: "user" | "bot";
   title: string;
@@ -791,7 +817,7 @@ export interface LibraryEntryView {
   systemTags: LibrarySystemTagKey[];
   tags: string[];
   linkedOutcomes: LibraryLinkedOutcomeView[];
-  noteChildSummary: { outcomeCount: number; deliverableCount: number } | null;
+  noteChildSummary: LibraryNoteChildSummary | null;
   pinnedAt: string | null;
   lastOpenedAt: string | null;
   trashedAt: string | null;
@@ -1096,13 +1122,13 @@ export interface DingTalkPrompt {
 }
 
 export interface DingTalkOrganizationAccess {
-  code: "cli_access_required";
   documentationUrl: string;
+  code: "cli_access_required";
 }
 
 export interface DingTalkOperation {
-  id: string;
   kind: "install" | "upgrade" | "authenticate";
+  id: string;
   status: "running" | "succeeded" | "failed" | "cancelled";
   authorization?: DingTalkAuthorization;
   prompt?: DingTalkPrompt;
@@ -1110,14 +1136,16 @@ export interface DingTalkOperation {
   error?: string;
 }
 
+export type DingTalkUpdateCheckState = "current" | "available" | "unavailable";
+
 export interface DingTalkStatus {
   computer: string;
   installed: boolean;
   version: string | null;
   connection: "connected" | "disconnected" | "unknown";
-  latestVersion: string | null;
+  updateCheck: DingTalkUpdateCheckState;
   updateAvailable: boolean;
-  updateCheck: "current" | "available" | "unavailable";
+  latestVersion: string | null;
   account?: DingTalkAccount;
   error?: string;
   updateError?: string;
@@ -2000,10 +2028,19 @@ export interface FeatureSettingsView {
   updatedAt?: string | null;
 }
 
-export type PersonalUsagePeriod = "today" | "7d" | "30d" | "current_month" | "all";
+export type PersonalUsagePeriod =
+  | "today"
+  | "7d"
+  | "30d"
+  | "current_month"
+  | "all";
 export type PersonalUsageSummaryStatus = "ready" | "empty" | "partial" | "unknown";
 export type PersonalUsageGranularity = "hour" | "day" | "month";
-export type UsageTaskType = "chat" | "routine" | "cloud_computer" | "other";
+export type UsageTaskType =
+  | "chat"
+  | "routine"
+  | "cloud_computer"
+  | "other";
 
 export interface WorkspaceTokenUsageView {
   status: "ready" | "unknown" | "updating" | "not_applicable";
@@ -2134,7 +2171,10 @@ export type VoiceInputMode = "open" | "hold";
 export type VoiceCompatibleTtsFormat = "pcm" | "wav";
 export type VoiceModelRetention = "release" | "balanced" | "resident";
 export type VoiceRealtimeMode = "auto" | "live" | "cascaded" | "classic";
-export type VoiceDataLocation = "local_managed" | "custom_compatible" | "cloud";
+export type VoiceDataLocation =
+  | "local_managed"
+  | "custom_compatible"
+  | "cloud";
 export type VoiceFeature =
   | "splitSpeech"
   | "pauseOutput"
@@ -2251,7 +2291,11 @@ export type VoiceLocalModelDiskStatus =
   | "verifying"
   | "installed"
   | "failed";
-export type VoiceLocalModelMemoryStatus = "unloaded" | "loading" | "ready" | "failed";
+export type VoiceLocalModelMemoryStatus =
+  | "unloaded"
+  | "loading"
+  | "ready"
+  | "failed";
 export type VoiceLocalModelAction = "download" | "cancel" | "warm" | "unload";
 
 export interface VoiceLocalModelVoice {
@@ -2337,115 +2381,116 @@ export interface VoiceBackgroundTask {
   summary?: string;
 }
 
-export type VoiceServerMessage =
-  | ({ version: 1; sessionId: string; sequence: number } & VoiceScreenControlState)
-  | ({ version: 1; sessionId: string; sequence: number } & VoiceBackgroundTask)
-  | {
-      type: "ready";
-      version: 1;
-      sessionId: string;
-      sequence: number;
-      input: VoiceAudioConfig;
-      output: VoiceAudioConfig;
-      echoCancellation: boolean;
-      features?: string[];
-      inputMode?: VoiceInputMode;
-      vadMode?: VoiceVadMode;
-      vadFallbackReason?: string;
-    }
-  | { type: "session.state"; version: 1; sessionId: string; sequence: number; state: VoiceSessionStatus }
-  | {
-      type: "input.mode_ack";
-      version: 1;
-      sessionId: string;
-      sequence: number;
-      mode: VoiceInputMode;
-      accepted: boolean;
-      reason?: string;
-    }
-  | { type: "turn.started"; version: 1; sessionId: string; sequence: number; turnId: string }
-  | {
-      type: "transcript.partial";
-      version: 1;
-      sessionId: string;
-      sequence: number;
-      turnId: string;
-      text: string;
-      isFinal: false;
-    }
-  | {
-      type: "transcript.final";
-      version: 1;
-      sessionId: string;
-      sequence: number;
-      turnId: string;
-      text: string;
-      isFinal: true;
-    }
-  | {
-      type: "reply.message";
-      version: 1;
-      sessionId: string;
-      sequence: number;
-      turnId: string;
-      messageId: string;
-      text: string;
-      generation: number;
-      speakerBotId?: string;
-      replaces?: string;
-    }
-  | {
-      type: "audio.started";
-      version: 1;
-      sessionId: string;
-      sequence: number;
-      turnId: string;
-      generation: number;
-      speakerBotId?: string;
-    }
-  | {
-      type: "audio.stopped";
-      version: 1;
-      sessionId: string;
-      sequence: number;
-      generation: number;
-      reason: "barge_in" | "stop" | "cancel" | "completed";
-    }
-  | { type: "output.hold"; version: 1; sessionId: string; sequence: number; generation: number; turnId: string }
-  | { type: "output.resume"; version: 1; sessionId: string; sequence: number; generation: number; turnId: string }
-  | { type: "barge_in"; version: 1; sessionId: string; sequence: number; turnId: string; generation: number }
-  | {
-      type: "model.status";
-      version: 1;
-      sessionId: string;
-      sequence: number;
-      stage: "stt" | "tts";
-      status: "loading" | "ready" | "failed";
-      modelId?: string;
-      message?: string;
-    }
-  | {
-      type: "turn.completed";
-      version: 1;
-      sessionId: string;
-      sequence: number;
-      turnId: string;
-      userMessageId?: string | null;
-      runId?: string | null;
-      assistantMessageIds: string[];
-      status: string;
-    }
-  | {
-      type: "error";
-      version: 1;
-      sessionId: string;
-      sequence: number;
-      code: string;
-      message: string;
-      retryable: boolean;
-    }
-  | { type: "ended"; version: 1; sessionId: string; sequence: number; reason: string }
-  | { type: "pong"; version: 1; sessionId: string; sequence: number };
+interface VoiceServerFrameBase {
+  version: 1;
+  sessionId: string;
+  sequence: number;
+}
+
+export type VoiceServerMessage = VoiceServerFrameBase &
+  (
+    | VoiceScreenControlState
+    | VoiceBackgroundTask
+    | {
+        type: "ready";
+        input: VoiceAudioConfig;
+        output: VoiceAudioConfig;
+        echoCancellation: boolean;
+        features?: string[];
+        inputMode?: VoiceInputMode;
+        vadMode?: VoiceVadMode;
+        vadFallbackReason?: string;
+      }
+    | {
+        type: "session.state";
+        state: VoiceSessionStatus;
+      }
+    | {
+        type: "input.mode_ack";
+        mode: VoiceInputMode;
+        accepted: boolean;
+        reason?: string;
+      }
+    | {
+        type: "turn.started";
+        turnId: string;
+      }
+    | {
+        type: "transcript.partial";
+        turnId: string;
+        text: string;
+        isFinal: false;
+      }
+    | {
+        type: "transcript.final";
+        turnId: string;
+        text: string;
+        isFinal: true;
+      }
+    | {
+        type: "reply.message";
+        turnId: string;
+        messageId: string;
+        text: string;
+        generation: number;
+        speakerBotId?: string;
+        replaces?: string;
+      }
+    | {
+        type: "audio.started";
+        turnId: string;
+        generation: number;
+        speakerBotId?: string;
+      }
+    | {
+        type: "audio.stopped";
+        generation: number;
+        reason: "barge_in" | "stop" | "cancel" | "completed";
+      }
+    | {
+        type: "output.hold";
+        generation: number;
+        turnId: string;
+      }
+    | {
+        type: "output.resume";
+        generation: number;
+        turnId: string;
+      }
+    | {
+        type: "barge_in";
+        turnId: string;
+        generation: number;
+      }
+    | {
+        type: "model.status";
+        stage: "stt" | "tts";
+        status: "loading" | "ready" | "failed";
+        modelId?: string;
+        message?: string;
+      }
+    | {
+        type: "turn.completed";
+        turnId: string;
+        userMessageId?: string | null;
+        runId?: string | null;
+        assistantMessageIds: string[];
+        status: string;
+      }
+    | {
+        type: "error";
+        code: string;
+        message: string;
+        retryable: boolean;
+      }
+    | {
+        type: "ended";
+        reason: string;
+      }
+    | {
+        type: "pong";
+      }
+  );
 
 export interface ExecutionEnvironmentView {
   id: string;

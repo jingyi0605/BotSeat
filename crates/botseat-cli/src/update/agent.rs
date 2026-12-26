@@ -53,7 +53,7 @@ fn save_accepted_request(
 }
 
 /// Build the `POST /api/v0/internal/system/update-agent` heartbeat payload from persisted
-/// `update-state.json` and `update-agent-request.json` (aligned with `OutcomeGo/apps/cli/src/update-agent.ts`).
+/// `update-state.json` and `update-agent-request.json`.
 pub fn build_update_agent_heartbeat(
     paths: &InstallationPaths,
     accepted: Option<&AcceptedUpdateRequestRecord>,

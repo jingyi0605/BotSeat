@@ -230,7 +230,7 @@ function loadAttachmentImage(
   return pending;
 }
 
-/** The chat column a message sits in: the message body row spans it at full width. */
+/** Tracks the width of the enclosing message body column so image rows size to fit. */
 function useChatColumnWidth(ref: RefObject<HTMLElement | null>) {
   const [width, setWidth] = useState(640);
   useLayoutEffect(() => {

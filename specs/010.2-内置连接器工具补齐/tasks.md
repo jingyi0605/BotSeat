@@ -19,7 +19,7 @@
 
 - [x] 1.1 创建 Spec 010.2 文档体系并梳理全量工具差异
   - 状态：DONE
-  - 这一步到底做什么：基于原版 `OutcomeGo`（HEAD `0f9a819b8`）逐一核对目标连接器的工具清单、协议与事件链路，产出完整的 `README.md`、`requirements.md`、`design.md`、`tasks.md` 与 `docs/README.md`。
+  - 这一步到底做什么：逐一核对目标连接器的工具清单、协议与事件链路，产出完整的 `README.md`、`requirements.md`、`design.md`、`tasks.md` 与 `docs/README.md`。
   - 做完你能看到什么：`specs/010.2-内置连接器工具补齐/` 目录下四份主文档与补充目录完整就绪，所有工具数量、差异与验收标准可逐项追踪。
   - 先依赖什么：无
   - 开始前先看：
@@ -156,7 +156,7 @@
 
 - [x] 3.2 清理已延期 iMessage / FindContacts 契约并增加 `tool_unsupported` 守卫
   - 状态：DONE
-  - 这一步到底做什么：在 `botseat-core::tool_contracts` 定义 `DEFERRED_UNSUPPORTED_TOOLS`，更新 `scripts/sync-tool-contracts.mjs` 剔除 8 个 iMessage 工具与 `FindContacts` 并重新生成 `tool_contracts.json`（做跨时区 SHA-256 确定性校验）；在 `FindTools`、`CallTool` 与服务端内部工具路由拦截延期工具并返回显式 `tool_unsupported`。
+  - 这一步到底做什么：在 `botseat-core::tool_contracts` 定义 `DEFERRED_UNSUPPORTED_TOOLS`，直接从 `crates/botseat-core/assets/tool_contracts.json` 剔除 8 个 iMessage 工具与 `FindContacts` 并通过 `scripts/check-tool-contracts.mjs` 校验确定性；在 `FindTools`、`CallTool` 与服务端内部工具路由拦截延期工具并返回显式 `tool_unsupported`。
   - 做完你能看到什么：Bot 无法通过 `FindTools` 发现 iMessage / `FindContacts`，且显式尝试调用时获得清晰 `tool_unsupported` 错误；前缀缓存稳定性测试全绿。
   - 先依赖什么：3.1
   - 开始前先看：
@@ -164,7 +164,7 @@
     - `requirements.md` 需求 7
     - `design.md` §3.6
   - 主要改哪里：
-    - `scripts/sync-tool-contracts.mjs`
+    - `scripts/check-tool-contracts.mjs`
     - `crates/botseat-core/assets/tool_contracts.json`
     - `crates/botseat-core/src/tool_contracts.rs`
     - `crates/botseat-worker/src/agent_loop/loop_runner.rs`
@@ -200,7 +200,7 @@
 
 - [x] 4.2 真实实例对话验收、验收记录落盘与 FP-074 更新
   - 状态：DONE
-  - 完成说明：已获用户授权只读提取本机 `OutcomeGo` 调试库中处于 `ready` 状态的连接配置，完成真实 SiYuan `v3.9.0`、真实 Home Assistant（REST+WebSocket+`_host_events_poll`）、真实 CodexHost（`remote-web`）、真实 Amap（并修复 v5 `show_fields=cost,polyline` 线上缺陷）与真实 OpenStreetMap 的端到端 Bot 对话实机验收；未提供真实凭据/受保护的写操作项（WeChat/Feishu/DingTalk 真实账号、CodexHost `external-client`、实机写/控设备操作）已如实标注 `BLOCKED`/未实机。
+  - 完成说明：已获用户授权只读提取本机已有调试库中处于 `ready` 状态的外部连接配置，完成真实 SiYuan `v3.9.0`、真实 Home Assistant（REST+WebSocket+`_host_events_poll`）、真实 CodexHost（`remote-web`）、真实 Amap（并修复 v5 `show_fields=cost,polyline` 线上缺陷）与真实 OpenStreetMap 的端到端 Bot 对话实机验收；未提供真实凭据/受保护的写操作项（WeChat/Feishu/DingTalk 真实账号、CodexHost `external-client`、实机写/控设备操作）已如实标注 `BLOCKED`/未实机。
   - 这一步到底做什么：向用户获取真实 SiYuan、Home Assistant、CodexHost 端点与凭据，在真实对话中让 Bot 经 `FindTools` + `CallTool` 调用各连接器工具族（同时验证免 Key OSM）；无法提供凭据的部分如实记为 `BLOCKED`；撰写验收记录文档并更新 `FP-074`。
   - 做完你能看到什么：`specs/010.2-内置连接器工具补齐/docs/` 下有带日期的完整验收记录，`feature-parity-matrix.md` 中 `FP-074` 准确反映当前完成与阻塞状态。
   - 先依赖什么：4.1

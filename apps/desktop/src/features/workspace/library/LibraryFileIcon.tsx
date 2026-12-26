@@ -1,87 +1,150 @@
 import { FileText, Image as ImageIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import { FileGlyph, fileGlyphVariant } from "../../../components/ui/FileGlyph";
 import type { WorkspaceApi } from "../../../lib/api-client";
 import { cn } from "../../../lib/cn";
 import type { LibraryEntryView } from "../../../lib/types";
 
-const MAX_THUMBNAIL_BYTES = 10 * 1024 * 1024;
-const MAX_THUMBNAIL_REQUESTS = 6;
-let activeThumbnailRequests = 0;
-const thumbnailQueue: Array<() => void> = [];
+const THUMB_MAX_SIZE_BYTES = 10 * 1024 * 1024;
+const THUMB_CONCURRENCY_LIMIT = 6;
 
-function pumpThumbnailQueue() {
-  while (activeThumbnailRequests < MAX_THUMBNAIL_REQUESTS && thumbnailQueue.length > 0) {
-    activeThumbnailRequests += 1;
-    thumbnailQueue.shift()!();
+const BOX_SIZE_CLASS: Record<"sm" | "md" | "lg", string> = {
+  sm: "size-8",
+  md: "size-10",
+  lg: "size-16",
+};
+
+const NOTE_GLYPH_CLASS: Record<"sm" | "md" | "lg", string> = {
+  sm: "size-5",
+  md: "size-5",
+  lg: "size-7",
+};
+
+const FILE_GLYPH_SCALE: Record<"sm" | "md" | "lg", string> = {
+  sm: "scale-90",
+  md: "",
+  lg: "scale-125",
+};
+
+class ThumbnailQueue {
+  private running = 0;
+  private waiting: Array<() => void> = [];
+
+  enqueue(job: () => void): () => void {
+    let launched = false;
+    const wrapped = () => {
+      launched = true;
+      job();
+    };
+    this.waiting.push(wrapped);
+    this.drain();
+    return () => {
+      if (launched) return;
+      const pos = this.waiting.indexOf(wrapped);
+      if (pos !== -1) this.waiting.splice(pos, 1);
+    };
+  }
+
+  release(): void {
+    this.running = Math.max(0, this.running - 1);
+    this.drain();
+  }
+
+  private drain(): void {
+    for (; this.running < THUMB_CONCURRENCY_LIMIT && this.waiting.length > 0; ) {
+      const next = this.waiting.shift();
+      if (!next) break;
+      this.running += 1;
+      next();
+    }
   }
 }
 
-function useThumbnail(
-  api: WorkspaceApi | null,
-  entry: LibraryEntryView,
-  enabled: boolean,
-): string | null {
-  const [source, setSource] = useState<string | null>(null);
-  const sha = entry.assetSha256;
-  const isImage = entry.systemTags.includes("sys:image");
-  const byteSize = entry.file?.byteSize;
+const thumbQueue = new ThumbnailQueue();
+
+function useLazyVisibility(targetRef: RefObject<HTMLElement | null>): boolean {
+  const [inView, setInView] = useState(false);
 
   useEffect(() => {
-    if (
-      !enabled ||
-      !api ||
-      entry.kind !== "file" ||
-      !sha ||
-      !isImage ||
-      (typeof byteSize === "number" && byteSize > MAX_THUMBNAIL_BYTES) ||
-      typeof URL.createObjectURL !== "function"
-    ) {
-      setSource(null);
-      return;
+    const node = targetRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return undefined;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((item) => item.isIntersecting)) {
+          setInView(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: "120px" },
+    );
+    io.observe(node);
+    return () => io.disconnect();
+  }, [targetRef]);
+
+  return inView;
+}
+
+function useImagePreviewUrl(
+  api: WorkspaceApi | null,
+  entry: LibraryEntryView,
+  shouldLoad: boolean,
+): string | null {
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const digest = entry.assetSha256;
+  const hasImageTag = entry.systemTags.includes("sys:image");
+  const sizeBytes = entry.file?.byteSize;
+
+  useEffect(() => {
+    const oversized = typeof sizeBytes === "number" && sizeBytes > THUMB_MAX_SIZE_BYTES;
+    const eligible =
+      shouldLoad &&
+      Boolean(api) &&
+      entry.kind === "file" &&
+      Boolean(digest) &&
+      hasImageTag &&
+      !oversized &&
+      typeof URL.createObjectURL === "function";
+
+    if (!eligible || !api || !digest) {
+      setBlobUrl(null);
+      return undefined;
     }
 
-    let cancelled = false;
-    let objectUrl: string | null = null;
-    let started = false;
+    let disposed = false;
+    let allocatedUrl: string | null = null;
 
-    const start = () => {
-      started = true;
+    const cancelQueued = thumbQueue.enqueue(() => {
       void api
-        .downloadAsset(sha)
-        .then((bytes) => {
-          if (cancelled || bytes.byteLength === 0) return;
-          const copy = new Uint8Array(bytes.byteLength);
-          copy.set(bytes);
-          const blob = new Blob([copy], {
+        .downloadAsset(digest)
+        .then((rawBytes) => {
+          if (disposed || rawBytes.byteLength === 0) return;
+          const cloned = new Uint8Array(rawBytes.byteLength);
+          cloned.set(rawBytes);
+          const blob = new Blob([cloned], {
             type: entry.file?.mimeType || "image/png",
           });
-          objectUrl = URL.createObjectURL(blob);
-          setSource(objectUrl);
+          allocatedUrl = URL.createObjectURL(blob);
+          setBlobUrl(allocatedUrl);
         })
         .catch(() => undefined)
         .finally(() => {
-          activeThumbnailRequests = Math.max(0, activeThumbnailRequests - 1);
-          pumpThumbnailQueue();
+          thumbQueue.release();
         });
-    };
-
-    thumbnailQueue.push(start);
-    pumpThumbnailQueue();
+    });
 
     return () => {
-      cancelled = true;
-      if (!started) {
-        const idx = thumbnailQueue.indexOf(start);
-        if (idx >= 0) thumbnailQueue.splice(idx, 1);
-      }
-      if (objectUrl && typeof URL.revokeObjectURL === "function") {
-        URL.revokeObjectURL(objectUrl);
+      disposed = true;
+      cancelQueued();
+      if (allocatedUrl && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(allocatedUrl);
       }
     };
-  }, [api, byteSize, enabled, entry.file?.mimeType, entry.kind, isImage, sha]);
+  }, [api, digest, entry.file?.mimeType, entry.kind, hasImageTag, shouldLoad, sizeBytes]);
 
-  return source;
+  return blobUrl;
 }
 
 export function LibraryFileIcon({
@@ -93,42 +156,18 @@ export function LibraryFileIcon({
   entry: LibraryEntryView;
   size?: "sm" | "md" | "lg";
 }) {
-  const [visible, setVisible] = useState(false);
-  const containerRef = useRef<HTMLSpanElement>(null);
-  const thumbnail = useThumbnail(api, entry, visible);
+  const hostRef = useRef<HTMLSpanElement>(null);
+  const visible = useLazyVisibility(hostRef);
+  const previewSrc = useImagePreviewUrl(api, entry, visible);
 
-  useEffect(() => {
-    const element = containerRef.current;
-    if (!element || typeof IntersectionObserver === "undefined") {
-      setVisible(true);
-      return;
-    }
-    const observer = new IntersectionObserver(
-      ([record]) => {
-        if (record?.isIntersecting) {
-          setVisible(true);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: "120px" },
-    );
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-
-  if (thumbnail) {
+  if (previewSrc) {
     return (
       <span
-        ref={containerRef}
+        ref={hostRef}
         aria-hidden="true"
-        className={cn(
-          "library-file-icon library-file-icon-thumb",
-          size === "sm" && "size-8",
-          size === "md" && "size-10",
-          size === "lg" && "size-16",
-        )}
+        className={cn("library-file-icon library-file-icon-thumb", BOX_SIZE_CLASS[size])}
       >
-        <img alt="" className="size-full object-cover" src={thumbnail} />
+        <img alt="" className="size-full object-cover" src={previewSrc} />
       </span>
     );
   }
@@ -136,25 +175,20 @@ export function LibraryFileIcon({
   if (entry.kind === "note") {
     return (
       <span
-        ref={containerRef}
+        ref={hostRef}
         aria-hidden="true"
-        className={cn(
-          "library-file-icon library-file-icon-note",
-          size === "sm" && "size-8",
-          size === "md" && "size-10",
-          size === "lg" && "size-16",
-        )}
+        className={cn("library-file-icon library-file-icon-note", BOX_SIZE_CLASS[size])}
       >
-        <FileText className={size === "lg" ? "size-7" : "size-5"} strokeWidth={1.6} />
+        <FileText className={NOTE_GLYPH_CLASS[size]} strokeWidth={1.6} />
       </span>
     );
   }
 
   return (
-    <span ref={containerRef} className="library-file-icon inline-flex shrink-0">
+    <span ref={hostRef} className="library-file-icon inline-flex shrink-0">
       <FileGlyph
         variant={fileGlyphVariant(entry.file?.fileName ?? entry.title, entry.file?.mimeType ?? "")}
-        className={cn(size === "sm" && "scale-90", size === "lg" && "scale-125")}
+        className={FILE_GLYPH_SCALE[size]}
       />
       <ImageIcon className="sr-only" aria-hidden="true" />
     </span>

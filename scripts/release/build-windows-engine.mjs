@@ -45,7 +45,9 @@ export function componentIds(inventory) {
       !isHttpsUrl(entry.source) ||
       /^(?:unknown|unverified|pending)$/i.test(entry.license)
     ) {
-      throw new Error("Each engine component needs a pinned version, license, source and notice.");
+      throw new Error(
+        "Incomplete engine component metadata: name, pinned version, valid license, HTTPS source, and notice are required."
+      );
     }
     const id = `${entry.name}@${entry.version}`;
     if (ids.has(id)) {
@@ -158,29 +160,48 @@ export async function buildWslRootfs(sourceTar, destinationTarGz, expectedPackag
       }
     }
 
+    const systemdWantsDir = "etc/systemd/system/multi-user.target.wants";
     for (const stale of [
       "etc/hostname",
       "etc/resolv.conf",
       "etc/wsl.conf",
       "etc/systemd/system/docker.service",
-      "etc/systemd/system/multi-user.target.wants/docker.service",
-      "etc/systemd/system/multi-user.target.wants/containerd.service",
+      `${systemdWantsDir}/docker.service`,
+      `${systemdWantsDir}/containerd.service`,
       "etc/systemd/system/sockets.target.wants/docker.socket",
     ]) {
       await rm(join(root, stale), { force: true });
     }
 
+    const wslConfLines = [
+      "[boot]",
+      "systemd=true",
+      "[automount]",
+      "root=/mnt/",
+      "[interop]",
+      "enabled=false",
+      "appendWindowsPath=false",
+    ];
+    await writeFile(join(root, "etc", "wsl.conf"), `${wslConfLines.join("\n")}\n`, {
+      mode: 0o644,
+    });
+
+    const dockerUnitLines = [
+      "[Unit]",
+      "Description=BotSeat Managed Container Engine",
+      "After=network.target",
+      "[Service]",
+      "ExecStart=/usr/sbin/dockerd --host=unix:///var/run/docker.sock --config-file=/etc/botseat-dockerd.json",
+      "Restart=on-failure",
+      "Delegate=yes",
+    ];
     await writeFile(
-      join(root, "etc/wsl.conf"),
-      "[boot]\nsystemd=true\n[automount]\nroot=/mnt/\n[interop]\nenabled=false\nappendWindowsPath=false\n",
+      join(root, "etc", "systemd", "system", "docker.service"),
+      `${dockerUnitLines.join("\n")}\n`,
       { mode: 0o644 }
     );
-    await writeFile(
-      join(root, "etc/systemd/system/docker.service"),
-      "[Unit]\nDescription=BotSeat container engine\nAfter=network.target\n[Service]\nExecStart=/usr/sbin/dockerd --host=unix:///var/run/docker.sock --config-file=/etc/botseat-dockerd.json\nRestart=on-failure\nDelegate=yes\n",
-      { mode: 0o644 }
-    );
-    await writeFile(join(root, "etc/botseat-dockerd.json"), "{}\n", { flag: "wx", mode: 0o644 });
+    const daemonConfigPath = join(root, "etc", "botseat-dockerd.json");
+    await writeFile(daemonConfigPath, "{}\n", { mode: 0o644, flag: "wx" });
 
     const outTar = join(workDir, "rootfs.tar");
     runCommand("tar", [

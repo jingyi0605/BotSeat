@@ -2,7 +2,7 @@
 
 ## 定位与目标
 
-本 Spec 承接 `FP-074` 中尚待落地的两项核心原生能力，对标参考仓库 `OutcomeGo`（`HEAD 0f9a819b8`）补齐 BotSeat Rust 全栈闭环：
+本 Spec 承接 `FP-074` 中尚待落地的两项核心原生能力，补齐 BotSeat Rust 全栈闭环：
 
 1. **原生邮件收发（IMAP / SMTP over TLS）**：
    - 将当前仅支持 HTTP 网关的 `email` 连接器升级为完整原生 IMAP/SMTP over TLS & STARTTLS 引擎，支持服务商自动探测（内置表 + MX + Thunderbird ISPDB）、收件箱线程检索、完整对话与附件读取、主人 DMARC/DKIM 身份核验、审核卡片外发（`DraftExternalMessage` + 发前二次账号核验）以及新邮件去重事件触发例程唤醒 Bot。

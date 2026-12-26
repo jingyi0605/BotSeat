@@ -136,7 +136,7 @@ describe("file-drop helpers", () => {
 });
 
 describe("attachment visuals", () => {
-  it("picks OutcomeGo's glyph variants by extension, then MIME type", () => {
+  it("picks file glyph variants by extension, then MIME type", () => {
     expect(fileGlyphVariant("Q4.pdf")).toBe("pdf");
     expect(fileGlyphVariant("budget.xlsx")).toBe("spreadsheet");
     expect(fileGlyphVariant("deck.pptx")).toBe("ppt");
@@ -149,7 +149,7 @@ describe("attachment visuals", () => {
     expect(formatAttachmentSize(1.5 * 1024 * 1024)).toBe("1.5MB");
   });
 
-  it("caps single chat image thumbnails at OutcomeGo's 320x300 max bounds while preserving aspect ratio", () => {
+  it("caps single chat image thumbnails at 320x300 max bounds while preserving aspect ratio", () => {
     expect(planSingleImage({ width: 1600, height: 900 }, 560)).toEqual({ width: 320, height: 180 });
     expect(planSingleImage({ width: 2400, height: 600 }, 560)).toEqual({ width: 320, height: 80 });
     expect(planSingleImage({ width: 400, height: 800 }, 560)).toEqual({ width: 150, height: 300 });

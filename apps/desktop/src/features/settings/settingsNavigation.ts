@@ -50,7 +50,7 @@ const ALL_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
 ];
 
 /**
- * Computes visible settings sections matching OutcomeGo's navigation + Spec 012 visibility matrix:
+ * Computes visible settings sections according to the Spec 012 space visibility matrix:
  * - Enterprise space NEVER mounts `model` or `providers` (shows read-only `usage` instead of `model`).
  * - Personal space shows `model` (which embeds Personal Token Usage card + details) and `providers`.
  * - Hosted Web NEVER mounts `keyboard` (desktop host global/in-app shortcuts).

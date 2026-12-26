@@ -395,7 +395,7 @@
   - 状态：DONE
   - 这一步到底做什么：
     1. 在 `botseat-core` 补齐 `resolve_voice_for_tts_route`、`resolve_coordinated_voice_responders`、`pick_greeting`、`VoiceCapabilitiesView.voice_transcription`、`VoiceEffectiveRoute` 与 `VoiceRoutingConfig` 所需字段；
-    2. 在 `crates/botseat-server/src/voice/settings.rs` 兼容嵌套 `providers.*` 与 `OutcomeGo` 扁平保存字段、持久化 `volcengine.sttUrl`/`ttsUrl`、暴露完整脱敏视图；
+    2. 在 `crates/botseat-server/src/voice/settings.rs` 兼容嵌套 `providers.*` 与扁平顶层保存字段、持久化 `volcengine.sttUrl`/`ttsUrl`、暴露完整脱敏视图；
     3. 打通 `crates/botseat-server/src/model_gateway/transcription.rs` 与 `VoiceService::transcribe_note` / `note_transcription_state()`，按三态委托语义联动 `GET/PUT/check /api/v0/server-settings/transcription`（接管后 `PUT` 返回 `409 voice_transcription_managed`）与 `POST /api/v0/transcriptions`。
   - 做完你能看到什么：语音设置兼容扁平与嵌套两套格式，个人空间开启统一语音转写后语音便签自动复用语音 STT 引擎，且不破坏存量独立转写用户。
   - 先依赖什么：2.4、3.3、4.4

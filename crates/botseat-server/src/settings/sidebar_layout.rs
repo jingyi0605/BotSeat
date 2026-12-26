@@ -1,7 +1,7 @@
 //! Per-user sidebar layout (pinned bots, user-defined sections and bot-to-section assignments)
 //! persisted in `system_settings` (`namespace = 'sidebar_layout'`, keyed by user id).
 //!
-//! Mirrors the OutcomeGo versioned layout contract so every client (desktop, hosted web, mobile)
+//! Uses a versioned sidebar layout contract so every client (desktop, hosted web, mobile)
 //! shows the same layout:
 //! - `GET /api/v0/settings/sidebar` returns `{ version: 2, pinnedIds, sections, sectionByChannel,
 //!   revision, updatedAt }` (revision `0` when the user never saved a layout).

@@ -10,7 +10,7 @@
 2. `crates/botseat-core/assets/tool_contracts.json` 已收录 `AwaitShell` 静态契约，但 `botseat-core` 注册表、`botseat-worker` 的 `NativeAgentLoop`（`loop_runner.rs`）、`SandboxExecutionDriver` trait 与 `botseat-computer` HTTP 控制面均未打通 `AwaitShell` 路由，导致机器人无法在对话中等待或检查后台命令。
 3. 既有 `PtyShellManager` 在快命令内联结束时存在竞争触发误唤醒、`await_shell` 未结束超时即标记已等待、无持久化回执防重启重复唤醒、以及 `stop` / `branch stop` / 远程与专属电脑不同 token/epoch 下的后台 Shell 清理与去重缺口。
 
-本 Spec 旨在对照 `OutcomeGo` 原始语义并严格遵循《机器人提示词与工具注入架构及新增工具开发规范》，一次性补齐 `AwaitShell` 与静默完成唤醒（Quiet Revival）全链路，并通过真实对话与真实模型的端到端验收。
+本 Spec 严格遵循《机器人提示词与工具注入架构及新增工具开发规范》，一次性补齐 `AwaitShell` 与静默完成唤醒（Quiet Revival）全链路，并通过真实对话与真实模型的端到端验收。
 
 ## 术语表
 
@@ -58,7 +58,7 @@
 
 1. WHEN `Shell` 命令在 `inline_timeout` 内直接完成 THEN System SHALL 直接内联返回完整结果且绝不触发 Quiet Revival。
 2. WHEN `Shell` 命令转入后台后结束，且无人通过 `AwaitShell` 消费其终态 THEN System SHALL 在原回合结束（或非 `running`）后以 `origin = "background_revival"` 精确一次唤醒所属机器人（优先回到原 `channelId`，缺失时回落该机器人主 DM 频道），注入包含命令摘要、退出码、耗时与输出尾部的唤醒提示词（且严禁复用或重复上一条用户消息），使机器人回复用户结果。
-3. WHEN 后台 Shell 源自例程（`routine` / `automation`）且未在回合内等待 THEN System SHALL 使用静默例程唤醒提示词（对应 `OutcomeGo` `QUIET_REVIVAL_INSTRUCTION`），允许机器人在无新进展时静默结束而不强制报错。
+3. WHEN 后台 Shell 源自例程（`routine` / `automation`）且未在回合内等待 THEN System SHALL 使用静默例程唤醒提示词（`QUIET_REVIVAL_INSTRUCTION`），允许机器人在无新进展时静默结束而不强制报错。
 4. WHEN 后台 Shell 在 `AwaitShell` 阻塞等待期间完成，或完成时已被 `AwaitShell` 消费终态 THEN System SHALL 抑制后续 Quiet Revival，保证机器人不被重复唤醒。
 5. WHEN 同一 `(bot_id, shell_id)` 的完成回调因网络重试、推送与轮询并发或重启重复到达服务端 THEN System SHALL 通过 PostgreSQL 事务级 Advisory Lock 与永久 `dedupe_key` 校验确保仅入队并执行一次唤醒。
 

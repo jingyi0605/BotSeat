@@ -6,15 +6,10 @@ export {
 } from "../../components/ui/FileGlyph";
 
 /**
- * Attachment visuals replicated from OutcomeGo's desktop chat (`attachment-visuals.tsx`):
- * the 40pt paper file glyph, compact sizes, and the one-height photo row.
+ * Photo layout geometry for BotSeat chat attachment rows and standalone thumbnails.
  */
 
-/**
- * How a message's photos share one row: every photo keeps its shape at one height (at most
- * 200, the shortest photo's own height when smaller, never under 64), and no single tile
- * exceeds `maxTileWidth` (320px, matching OutcomeGo's desktop message thumbnail width cap).
- */
+/** Shared sizing bounds for multi-photo rows inside chat messages. */
 export const IMAGE_ROW = {
   height: 200,
   minHeight: 64,
@@ -24,10 +19,7 @@ export const IMAGE_ROW = {
   defaultAspect: 4 / 3,
 } as const;
 
-/**
- * Single-photo thumbnail bounds replicated from OutcomeGo's `ImageAttachment` (`variant="message"`):
- * fits inside 320x300 preserving aspect ratio without upscaling, defaulting to 320x180 before decode.
- */
+/** Bounding box constraints for a single standalone message photo (aspect-preserving, no upscale). */
 export const SINGLE_IMAGE = {
   maxWidth: 320,
   maxHeight: 300,
@@ -39,158 +31,192 @@ export const SINGLE_IMAGE = {
 export interface ImageRowPlan {
   height: number;
   widths: number[];
-  /** Photos behind the last tile's "+N", counting that tile's own photo; 0 when nothing folds. */
+  /** Count of photos collapsed behind the "+N" overlay (including that tile), or 0 if none fold. */
   foldedCount: number;
 }
 
 export type ImageSize = { width?: number; height?: number } | null | undefined;
 
-const hasValidSize = (size: ImageSize): size is { width: number; height: number } =>
-  typeof size?.width === "number" &&
-  Number.isFinite(size.width) &&
-  size.width > 0 &&
-  typeof size?.height === "number" &&
-  Number.isFinite(size.height) &&
-  size.height > 0;
+function hasKnownDimensions(size: ImageSize): size is { width: number; height: number } {
+  return (
+    typeof size?.width === "number" &&
+    Number.isFinite(size.width) &&
+    size.width > 0 &&
+    typeof size?.height === "number" &&
+    Number.isFinite(size.height) &&
+    size.height > 0
+  );
+}
 
-/** Computes a single photo's thumbnail dimensions matching OutcomeGo's 320x300 aspect-preserving box. */
+/** Computes dimensions for a single message thumbnail inside the 320x300 envelope. */
 export function planSingleImage(
   size: ImageSize,
   available: number,
 ): { width: number; height: number } | null {
   if (available <= 0) return null;
-  const maxWidth = Math.min(SINGLE_IMAGE.maxWidth, available);
-  const naturalWidth = hasValidSize(size) ? size.width : SINGLE_IMAGE.fallbackWidth;
-  const naturalHeight = hasValidSize(size) ? size.height : SINGLE_IMAGE.fallbackHeight;
-  const aspect = naturalWidth / naturalHeight;
-  const rawWidth = Math.min(naturalWidth, maxWidth, aspect * SINGLE_IMAGE.maxHeight);
-  const width = Math.max(1, Math.round(rawWidth));
-  const rawHeight = rawWidth / aspect;
-  const height = Math.max(
-    Math.min(naturalHeight, SINGLE_IMAGE.minHeight),
-    Math.min(SINGLE_IMAGE.maxHeight, Math.round(rawHeight)),
-  );
-  return { width, height: Math.max(1, height) };
+  const widthCap = Math.min(SINGLE_IMAGE.maxWidth, available);
+  const srcW = hasKnownDimensions(size) ? size.width : SINGLE_IMAGE.fallbackWidth;
+  const srcH = hasKnownDimensions(size) ? size.height : SINGLE_IMAGE.fallbackHeight;
+  const ratio = srcW / srcH;
+
+  const targetW = Math.min(srcW, widthCap, ratio * SINGLE_IMAGE.maxHeight);
+  const width = Math.max(1, Math.round(targetW));
+  const scaledH = Math.round(targetW / ratio);
+  const minBound = Math.min(srcH, SINGLE_IMAGE.minHeight);
+  const height = Math.max(1, Math.max(minBound, Math.min(SINGLE_IMAGE.maxHeight, scaledH)));
+  return { width, height };
 }
 
-const aspectOf = (size: ImageSize) =>
-  !hasValidSize(size) ? IMAGE_ROW.defaultAspect : size.width / size.height;
-const ceilingOf = (size: ImageSize) =>
-  !hasValidSize(size)
-    ? IMAGE_ROW.height
-    : Math.max(Math.min(size.height, IMAGE_ROW.height), IMAGE_ROW.minHeight);
-const tileWidth = (aspect: number, height: number, available: number) =>
-  Math.min(Math.round(height * aspect), IMAGE_ROW.maxTileWidth, available);
-const occupied = (aspects: number[], count: number, height: number, gap: number, available: number) => {
-  let total = Math.max(0, count - 1) * gap;
-  for (let index = 0; index < count; index++) {
-    total += tileWidth(aspects[index] ?? 0, height, available);
-  }
-  return total;
-};
-const widthsAt = (aspects: number[], count: number, height: number, available: number) =>
-  Array.from({ length: count }, (_, index) =>
-    tileWidth(aspects[index] ?? 0, height, available),
-  );
-const fittedHeight = (
-  aspects: number[],
-  ceilings: number[],
-  count: number,
-  available: number,
-  gap: number,
-) => {
-  let height: number = IMAGE_ROW.height;
-  let aspectSum = 0;
-  for (let index = 0; index < count; index++) {
-    height = Math.min(height, ceilings[index] ?? IMAGE_ROW.height);
-    aspectSum += aspects[index] ?? 0;
-  }
-  if (aspectSum <= 0) return 0;
-  const room = available - Math.max(0, count - 1) * gap;
-  for (
-    height = Math.min(height, Math.ceil(room / aspectSum));
-    height > 0 && occupied(aspects, count, height, gap, available) > available;
+function resolveAspect(size: ImageSize): number {
+  return hasKnownDimensions(size) ? size.width / size.height : IMAGE_ROW.defaultAspect;
+}
 
-  )
-    height--;
-  return height;
-};
+function resolveMaxHeight(size: ImageSize): number {
+  if (!hasKnownDimensions(size)) return IMAGE_ROW.height;
+  return Math.max(Math.min(size.height, IMAGE_ROW.height), IMAGE_ROW.minHeight);
+}
+
+function clampTileWidth(ratio: number, rowHeight: number, maxBudget: number): number {
+  return Math.min(Math.round(rowHeight * ratio), IMAGE_ROW.maxTileWidth, maxBudget);
+}
+
+function computeRowWidths(
+  ratios: readonly number[],
+  tileCount: number,
+  rowHeight: number,
+  maxBudget: number,
+): number[] {
+  const widths: number[] = [];
+  for (let i = 0; i < tileCount; i += 1) {
+    widths.push(clampTileWidth(ratios[i] ?? 0, rowHeight, maxBudget));
+  }
+  return widths;
+}
+
+function totalRowWidth(
+  ratios: readonly number[],
+  tileCount: number,
+  rowHeight: number,
+  gap: number,
+  maxBudget: number,
+): number {
+  let span = Math.max(0, tileCount - 1) * gap;
+  for (let i = 0; i < tileCount; i += 1) {
+    span += clampTileWidth(ratios[i] ?? 0, rowHeight, maxBudget);
+  }
+  return span;
+}
+
+function solveRowHeight(
+  ratios: readonly number[],
+  caps: readonly number[],
+  tileCount: number,
+  maxBudget: number,
+  gap: number,
+): number {
+  let hLimit: number = IMAGE_ROW.height;
+  let ratioTotal = 0;
+  for (let i = 0; i < tileCount; i += 1) {
+    hLimit = Math.min(hLimit, caps[i] ?? IMAGE_ROW.height);
+    ratioTotal += ratios[i] ?? 0;
+  }
+  if (ratioTotal <= 0) return 0;
+
+  const netSpace = maxBudget - Math.max(0, tileCount - 1) * gap;
+  let candidate = Math.min(hLimit, Math.ceil(netSpace / ratioTotal));
+  while (candidate > 0 && totalRowWidth(ratios, tileCount, candidate, gap, maxBudget) > maxBudget) {
+    candidate -= 1;
+  }
+  return candidate;
+}
 
 export function planImageRow(
   sizes: readonly ImageSize[],
   available: number,
   gap: number = IMAGE_ROW.gap,
 ): ImageRowPlan {
-  const count = sizes.length;
-  if (available <= 0) return { height: IMAGE_ROW.height, widths: [], foldedCount: count };
-  if (count === 1) {
-    const single = planSingleImage(sizes[0], available);
-    return single
-      ? { height: single.height, widths: [single.width], foldedCount: 0 }
+  const total = sizes.length;
+  if (available <= 0) {
+    return { height: IMAGE_ROW.height, widths: [], foldedCount: total };
+  }
+  if (total === 1) {
+    const box = planSingleImage(sizes[0], available);
+    return box
+      ? { height: box.height, widths: [box.width], foldedCount: 0 }
       : { height: IMAGE_ROW.height, widths: [], foldedCount: 1 };
   }
-  const aspects = sizes.map(aspectOf);
-  const ceilings = sizes.map(ceilingOf);
-  const ceiling = ceilings.reduce(
-    (lowest, value) => Math.min(lowest, value),
-    IMAGE_ROW.height as number,
-  );
-  if (occupied(aspects, count, ceiling, gap, available) <= available) {
-    return { height: ceiling, widths: widthsAt(aspects, count, ceiling, available), foldedCount: 0 };
+
+  const ratios = sizes.map(resolveAspect);
+  const caps = sizes.map(resolveMaxHeight);
+  const sharedCap = caps.reduce((min, val) => Math.min(min, val), IMAGE_ROW.height as number);
+
+  if (totalRowWidth(ratios, total, sharedCap, gap, available) <= available) {
+    const widths = computeRowWidths(ratios, total, sharedCap, available);
+    return { height: sharedCap, widths, foldedCount: 0 };
   }
-  for (let tiles = Math.min(IMAGE_ROW.maxFoldedTiles, count); tiles > 1; tiles--) {
-    const height = fittedHeight(aspects, ceilings, tiles, available, gap);
-    if (height >= IMAGE_ROW.minHeight) {
-      return {
-        height,
-        widths: widthsAt(aspects, tiles, height, available),
-        foldedCount: tiles < count ? count - (tiles - 1) : 0,
-      };
-    }
+
+  const maxVisible = Math.min(IMAGE_ROW.maxFoldedTiles, total);
+  for (let visibleCount = maxVisible; visibleCount >= 2; visibleCount -= 1) {
+    const resolvedHeight = solveRowHeight(ratios, caps, visibleCount, available, gap);
+    if (resolvedHeight < IMAGE_ROW.minHeight) continue;
+    return {
+      height: resolvedHeight,
+      widths: computeRowWidths(ratios, visibleCount, resolvedHeight, available),
+      foldedCount: visibleCount < total ? total - (visibleCount - 1) : 0,
+    };
   }
-  const single = planSingleImage(sizes[0], available);
-  return single
-    ? { height: single.height, widths: [single.width], foldedCount: count > 1 ? count : 0 }
-    : { height: IMAGE_ROW.height, widths: [], foldedCount: count };
+
+  const fallbackSingle = planSingleImage(sizes[0], available);
+  return fallbackSingle
+    ? {
+        height: fallbackSingle.height,
+        widths: [fallbackSingle.width],
+        foldedCount: total > 1 ? total : 0,
+      }
+    : { height: IMAGE_ROW.height, widths: [], foldedCount: total };
 }
 
 export interface ImageRowsPlanRow {
-  /** Index of the row's first photo in the message. */
+  /** Starting photo index for this row within the message attachment array. */
   start: number;
   height: number;
   widths: number[];
 }
 
 /**
- * Splits a message's photos into OutcomeGo-style rows without folding any away: each row takes
- * as many photos as fit at one height, so every photo stays reachable from the chat.
+ * Arranges message photos across one or more uniform-height rows so every image
+ * remains directly clickable without hiding any behind an overflow counter.
  */
 export function planImageRows(
   sizes: readonly ImageSize[],
   available: number,
   gap: number = IMAGE_ROW.gap,
 ): ImageRowsPlanRow[] {
-  const rows: ImageRowsPlanRow[] = [];
-  let start = 0;
-  while (start < sizes.length) {
-    const rest = sizes.slice(start);
-    let taken = 1;
-    let plan = planImageRow(rest.slice(0, 1), available, gap);
-    for (let count = rest.length; count > 1; count--) {
-      const candidate = planImageRow(rest.slice(0, count), available, gap);
-      if (candidate.foldedCount === 0 && candidate.widths.length === count) {
-        plan = candidate;
-        taken = count;
+  const layout: ImageRowsPlanRow[] = [];
+  let cursor = 0;
+
+  while (cursor < sizes.length) {
+    const remaining = sizes.slice(cursor);
+    let chosenCount = 1;
+    let best = planImageRow(remaining.slice(0, 1), available, gap);
+
+    for (let batch = remaining.length; batch > 1; batch -= 1) {
+      const probe = planImageRow(remaining.slice(0, batch), available, gap);
+      if (probe.foldedCount === 0 && probe.widths.length === batch) {
+        best = probe;
+        chosenCount = batch;
         break;
       }
     }
-    if (plan.widths.length === 0) break;
-    rows.push({ start, height: plan.height, widths: plan.widths });
-    start += taken;
+
+    if (best.widths.length === 0) break;
+    layout.push({ start: cursor, height: best.height, widths: best.widths });
+    cursor += chosenCount;
   }
-  return rows;
+
+  return layout;
 }
 
-/** The width a message's photo row may take in a chat column. */
+/** Maximum pixel width allotted to a photo row inside a chat column. */
 export const imageRowWidth = (column: number) =>
   Math.max(0, Math.min(column * 0.8, 560, column - 82));

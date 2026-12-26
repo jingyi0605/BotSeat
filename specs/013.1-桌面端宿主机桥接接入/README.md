@@ -18,7 +18,7 @@
 ### 对齐与边界
 
 - **对齐 `Spec 013` 任务**：直接承接并推进 `Spec 013` 任务 `4.3` 与 `5.4`，并同步更新 [Spec 001 全量功能对账总表](../001-BotSeat-Rust轻量化重写总体规划/docs/feature-parity-matrix.md) 中的 `FP-090`、`FP-091`、`FP-092`、`FP-095`、`FP-098`。
-- **对齐原版参考行为**：对齐 `OutcomeGo`（`HEAD 0f9a819b8`）的 `apps/desktop/src/main/host/*`、`browser-network.ts`、`screen-control-overlay.html`、`screen-control-confirm.html`、`native/screen-input.swift` 与 `native/windows-*`。
+- **宿主机桥接全链路能力**：在桌面端完整实现宿主机桥接服务、浏览器网络转发、控屏遮罩与确认弹窗，以及 macOS/Windows 原生屏幕输入辅助能力。
 - **架构红线**：
   - `botseat-core` 保持零平台 API、零 IO、零异步、零数据库；
   - `apps/desktop/src-tauri` 保持独立 `Cargo.lock`，通过相对路径依赖引入 `botseat-core` 与 `botseat-host-bridge`；

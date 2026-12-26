@@ -2,15 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { tVoice, tVoiceVars } from "../../i18n/voice";
 import type { WorkspaceApi } from "../../lib/api-client";
 import {
+  LiveVoiceAudio,
   assessMicrophoneCapability,
   formatVoiceMicrophoneError,
-  LiveVoiceAudio,
   type MicrophoneCapabilityAssessment,
 } from "../../lib/live-voice-audio";
 import {
   LiveVoiceTransport,
-  parseReadyNegotiation,
   PttController,
+  parseReadyNegotiation,
   readVoiceInputModePreference,
   subscribeVoiceInputModePreference,
   writeVoiceInputModePreference,
@@ -21,6 +21,7 @@ import type {
   VoiceClientPlatform,
   VoiceInputMode,
   VoiceScreenControlState,
+  VoiceServerMessage,
   VoiceVadMode,
 } from "../../lib/types";
 
@@ -34,20 +35,20 @@ export type LiveVoiceUiState =
   | "error";
 
 export interface LiveVoiceTranscriptEntry {
-  id: string;
   role: "user" | "assistant";
+  id: string;
   text: string;
   speakerBotId?: string;
 }
 
 export interface LiveVoiceModelStatus {
-  stage: "stt" | "tts";
   status: "loading" | "ready" | "failed";
+  stage: "stt" | "tts";
   modelId?: string;
   message?: string;
 }
 
-const RECOVERABLE_VOICE_ERROR_CODES = new Set([
+const SOFT_ERROR_CODES: ReadonlySet<string> = new Set([
   "voice_stop_required",
   "voice_turn_busy",
   "voice_turn_limit",
@@ -61,20 +62,20 @@ const RECOVERABLE_VOICE_ERROR_CODES = new Set([
   "user_took_over",
 ]);
 
-const PTT_RESET_ERROR_CODES = new Set([
+const HOLD_RESET_ERROR_CODES: ReadonlySet<string> = new Set([
   "voice_stop_required",
   "voice_turn_busy",
   "voice_turn_limit",
 ]);
 
-export function classifyVoiceServerError(message: {
+export function classifyVoiceServerError(err: {
   code: string;
   retryable: boolean;
 }): { recoverable: boolean; resetPtt: boolean } {
-  const resetPtt = PTT_RESET_ERROR_CODES.has(message.code);
-  const recoverable =
-    message.retryable === true || RECOVERABLE_VOICE_ERROR_CODES.has(message.code);
-  return { recoverable, resetPtt };
+  return {
+    recoverable: Boolean(err.retryable) || SOFT_ERROR_CODES.has(err.code),
+    resetPtt: HOLD_RESET_ERROR_CODES.has(err.code),
+  };
 }
 
 export function isStaleVoiceGeneration(
@@ -84,12 +85,25 @@ export function isStaleVoiceGeneration(
   return generation <= stoppedGeneration;
 }
 
-function detectClientPlatform(): VoiceClientPlatform {
+function resolveClientPlatform(): VoiceClientPlatform {
   if (typeof navigator === "undefined") return "macos";
-  const ua = navigator.userAgent.toLowerCase();
-  if (ua.includes("win")) return "windows";
-  if (ua.includes("linux")) return "linux";
+  const agent = navigator.userAgent.toLowerCase();
+  if (agent.includes("win")) return "windows";
+  if (agent.includes("linux")) return "linux";
   return "macos";
+}
+
+function upsertAssistantCaption(
+  existing: LiveVoiceTranscriptEntry[],
+  nextEntry: LiveVoiceTranscriptEntry,
+  replacesId?: string,
+): LiveVoiceTranscriptEntry[] {
+  if (!replacesId) return [...existing, nextEntry];
+  const targetIdx = existing.findIndex((row) => row.id === replacesId);
+  if (targetIdx === -1) return [...existing, nextEntry];
+  const updated = existing.slice();
+  updated[targetIdx] = nextEntry;
+  return updated;
 }
 
 export function useLiveVoice({
@@ -107,51 +121,58 @@ export function useLiveVoice({
   locale: Locale;
   isEnterprise: boolean;
 }) {
-  const [state, setState] = useState<LiveVoiceUiState>("idle");
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [transcript, setTranscript] = useState<LiveVoiceTranscriptEntry[]>([]);
-  const [partialText, setPartialText] = useState("");
-  const [startedAt, setStartedAt] = useState<number | null>(null);
-  const [now, setNow] = useState(() => Date.now());
-  const [microphoneMuted, setMicrophoneMuted] = useState(false);
-  const [speakerMuted, setSpeakerMuted] = useState(false);
-  const [speakerBotId, setSpeakerBotId] = useState<string | undefined>(undefined);
-  const [userSpeaking, setUserSpeaking] = useState(false);
+  const [phase, setPhase] = useState<LiveVoiceUiState>("idle");
   const [available, setAvailable] = useState(false);
-  const [inputMode, setInputMode] = useState<VoiceInputMode>(() => readVoiceInputModePreference());
-  const [screenControlAvailable, setScreenControlAvailable] = useState(false);
-  const [screenControlState, setScreenControlState] =
-    useState<VoiceScreenControlState["state"]>("off");
-  const [backgroundTasks, setBackgroundTasks] = useState<VoiceBackgroundTask[]>([]);
-  const [pttSupported, setPttSupported] = useState(false);
-  const [pttActive, setPttActive] = useState(false);
-  const [pttCancelling, setPttCancelling] = useState(false);
-  const [outputHeld, setOutputHeld] = useState(false);
-  const [vadMode, setVadMode] = useState<VoiceVadMode | null>(null);
-  const [vadFallbackReason, setVadFallbackReason] = useState<string | null>(null);
-  const [modelStatus, setModelStatus] = useState<LiveVoiceModelStatus | null>(null);
-  const [micCapability] = useState<MicrophoneCapabilityAssessment>(() =>
-    assessMicrophoneCapability(),
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+  const [captions, setCaptions] = useState<LiveVoiceTranscriptEntry[]>([]);
+  const [draftCaption, setDraftCaption] = useState("");
+  const [sessionStartMs, setSessionStartMs] = useState<number | null>(null);
+  const [clockMs, setClockMs] = useState(() => Date.now());
+
+  const [micMuted, setMicMuted] = useState(false);
+  const [spkMuted, setSpkMuted] = useState(false);
+  const [activeBotId, setActiveBotId] = useState<string | undefined>(undefined);
+  const [userTalking, setUserTalking] = useState(false);
+
+  const [captureMode, setCaptureMode] = useState<VoiceInputMode>(() =>
+    readVoiceInputModePreference(),
   );
+  const [pttReady, setPttReady] = useState(false);
+  const [pttHolding, setPttHolding] = useState(false);
+  const [pttSlideCancel, setPttSlideCancel] = useState(false);
+  const [playbackPaused, setPlaybackPaused] = useState(false);
 
-  const transport = useRef<LiveVoiceTransport | null>(null);
-  const audio = useRef<LiveVoiceAudio | null>(null);
-  const sessionId = useRef<string | null>(null);
-  const stateRef = useRef<LiveVoiceUiState>("idle");
+  const [screenControlEnabled, setScreenControlEnabled] = useState(false);
+  const [screenState, setScreenState] = useState<VoiceScreenControlState["state"]>("off");
+  const [bgTasks, setBgTasks] = useState<VoiceBackgroundTask[]>([]);
+  const [activeVad, setActiveVad] = useState<VoiceVadMode | null>(null);
+  const [vadNoticeReason, setVadNoticeReason] = useState<string | null>(null);
+  const [localModelState, setLocalModelState] = useState<LiveVoiceModelStatus | null>(null);
+  const [micCaps] = useState<MicrophoneCapabilityAssessment>(() => assessMicrophoneCapability());
+
+  const transportRef = useRef<LiveVoiceTransport | null>(null);
+  const audioEngineRef = useRef<LiveVoiceAudio | null>(null);
+  const activeSessionRef = useRef<string | null>(null);
+  const phaseRef = useRef<LiveVoiceUiState>("idle");
   const micMutedRef = useRef(false);
-  const stoppedGenerationRef = useRef(-1);
-  const pttRef = useRef(new PttController());
+  const haltedGenRef = useRef(-1);
+  const holdCtrlRef = useRef(new PttController());
 
-  const refreshAvailability = useCallback(async () => {
+  const setVoicePhase = useCallback((nextPhase: LiveVoiceUiState) => {
+    phaseRef.current = nextPhase;
+    setPhase(nextPhase);
+  }, []);
+
+  const checkAvailability = useCallback(async () => {
     if (!api?.getVoiceSettings) {
       setAvailable(false);
       return null;
     }
     try {
-      const settings = await api.getVoiceSettings();
-      setAvailable(Boolean(settings.enabled));
-      return settings;
+      const cfg = await api.getVoiceSettings();
+      setAvailable(Boolean(cfg.enabled));
+      return cfg;
     } catch {
       setAvailable(false);
       return null;
@@ -159,412 +180,456 @@ export function useLiveVoice({
   }, [api]);
 
   useEffect(() => {
-    void refreshAvailability();
-  }, [refreshAvailability]);
+    void checkAvailability();
+  }, [checkAvailability]);
 
   useEffect(() => {
     return subscribeVoiceInputModePreference(() => {
-      if (stateRef.current === "idle") {
-        setInputMode(readVoiceInputModePreference());
-      }
+      if (phaseRef.current !== "idle") return;
+      setCaptureMode(readVoiceInputModePreference());
     });
   }, []);
 
-  const updateState = useCallback((next: LiveVoiceUiState) => {
-    stateRef.current = next;
-    setState(next);
-  }, []);
-
   const cancelPtt = useCallback(() => {
-    const cancelledId = pttRef.current.cancelPress();
-    if (!cancelledId) {
-      setPttCancelling(false);
-      return;
-    }
-    audio.current?.setCaptureStreaming(false);
-    transport.current?.pttCancel(cancelledId);
-    setPttActive(false);
-    setPttCancelling(false);
-    setUserSpeaking(false);
-    setPartialText("");
+    const pressId = holdCtrlRef.current.cancelPress();
+    setPttSlideCancel(false);
+    if (!pressId) return;
+    audioEngineRef.current?.setCaptureStreaming(false);
+    transportRef.current?.pttCancel(pressId);
+    setPttHolding(false);
+    setUserTalking(false);
+    setDraftCaption("");
   }, []);
 
   const startPtt = useCallback(() => {
-    const pressId = pttRef.current.startPress();
+    const pressId = holdCtrlRef.current.startPress();
     if (!pressId) return;
-    setNotice(null);
-    setPttActive(true);
-    setPttCancelling(false);
-    setUserSpeaking(true);
-    transport.current?.pttStart(pressId);
-    audio.current?.setCaptureStreaming(true);
+    setNoticeMsg(null);
+    setPttHolding(true);
+    setPttSlideCancel(false);
+    setUserTalking(true);
+    transportRef.current?.pttStart(pressId);
+    audioEngineRef.current?.setCaptureStreaming(true);
   }, []);
 
   const endPtt = useCallback(() => {
-    const endedId = pttRef.current.endPress();
-    if (!endedId) {
-      setPttCancelling(false);
-      return;
-    }
-    audio.current?.setCaptureStreaming(false);
-    transport.current?.pttEnd(endedId);
-    setPttActive(false);
-    setPttCancelling(false);
+    const pressId = holdCtrlRef.current.endPress();
+    setPttSlideCancel(false);
+    if (!pressId) return;
+    audioEngineRef.current?.setCaptureStreaming(false);
+    transportRef.current?.pttEnd(pressId);
+    setPttHolding(false);
   }, []);
 
   const switchInputMode = useCallback(
-    (nextMode: VoiceInputMode) => {
-      if (!pttRef.current.getSnapshot().negotiated) return;
-      if (pttRef.current.getSnapshot().inputMode === nextMode) return;
-      if (pttRef.current.getSnapshot().pressing) {
+    (desiredMode: VoiceInputMode) => {
+      const snapshot = holdCtrlRef.current.getSnapshot();
+      if (!snapshot.negotiated || snapshot.inputMode === desiredMode) return;
+      if (snapshot.pressing) {
         cancelPtt();
       }
-      setNotice(null);
-      transport.current?.setInputMode(nextMode);
+      setNoticeMsg(null);
+      transportRef.current?.setInputMode(desiredMode);
     },
     [cancelPtt],
   );
 
   const stopPlaybackNow = useCallback(() => {
-    audio.current?.stopPlayback();
-    setOutputHeld(false);
-    setSpeakerBotId(undefined);
-    transport.current?.cancelTurn();
-    if (stateRef.current === "speaking") {
-      updateState("listening");
+    audioEngineRef.current?.stopPlayback();
+    setPlaybackPaused(false);
+    setActiveBotId(undefined);
+    transportRef.current?.cancelTurn();
+    if (phaseRef.current === "speaking") {
+      setVoicePhase("listening");
     }
-  }, [updateState]);
+  }, [setVoicePhase]);
 
   const toggleScreenControl = useCallback(() => {
-    if (!screenControlAvailable) return;
-    const enabled = screenControlState === "off" || screenControlState === "stopped";
-    transport.current?.setScreenControl(enabled);
-  }, [screenControlAvailable, screenControlState]);
+    if (!screenControlEnabled) return;
+    const shouldEnable = screenState === "off" || screenState === "stopped";
+    transportRef.current?.setScreenControl(shouldEnable);
+  }, [screenControlEnabled, screenState]);
 
   const stop = useCallback(async () => {
-    setBackgroundTasks([]);
-    setScreenControlAvailable(false);
-    setScreenControlState("off");
-    const cancelledId = pttRef.current.cancelPress();
-    if (cancelledId) {
-      transport.current?.pttCancel(cancelledId);
+    setBgTasks([]);
+    setScreenControlEnabled(false);
+    setScreenState("off");
+
+    const danglingPress = holdCtrlRef.current.cancelPress();
+    if (danglingPress) {
+      transportRef.current?.pttCancel(danglingPress);
     }
-    pttRef.current.reset();
-    transport.current?.stop();
-    transport.current = null;
-    await audio.current?.close().catch(() => undefined);
-    audio.current = null;
-    if (sessionId.current && api?.endVoiceSession) {
-      await api.endVoiceSession(sessionId.current).catch(() => undefined);
+    holdCtrlRef.current.reset();
+
+    transportRef.current?.stop();
+    transportRef.current = null;
+
+    await audioEngineRef.current?.close().catch(() => undefined);
+    audioEngineRef.current = null;
+
+    const idToEnd = activeSessionRef.current;
+    activeSessionRef.current = null;
+    if (idToEnd && api?.endVoiceSession) {
+      await api.endVoiceSession(idToEnd).catch(() => undefined);
     }
-    sessionId.current = null;
-    stateRef.current = "idle";
+
+    phaseRef.current = "idle";
     micMutedRef.current = false;
-    stoppedGenerationRef.current = -1;
-    setState("idle");
-    setNotice(null);
-    setPartialText("");
-    setStartedAt(null);
-    setMicrophoneMuted(false);
-    setSpeakerMuted(false);
-    setSpeakerBotId(undefined);
-    setUserSpeaking(false);
-    setPttSupported(false);
-    setPttActive(false);
-    setPttCancelling(false);
-    setOutputHeld(false);
-    setVadMode(null);
-    setVadFallbackReason(null);
-    setModelStatus(null);
-    setInputMode(readVoiceInputModePreference());
+    haltedGenRef.current = -1;
+
+    setPhase("idle");
+    setNoticeMsg(null);
+    setDraftCaption("");
+    setSessionStartMs(null);
+    setMicMuted(false);
+    setSpkMuted(false);
+    setActiveBotId(undefined);
+    setUserTalking(false);
+    setPttReady(false);
+    setPttHolding(false);
+    setPttSlideCancel(false);
+    setPlaybackPaused(false);
+    setActiveVad(null);
+    setVadNoticeReason(null);
+    setLocalModelState(null);
+    setCaptureMode(readVoiceInputModePreference());
   }, [api]);
 
   const start = useCallback(async () => {
-    if (stateRef.current !== "idle") return;
+    if (phaseRef.current !== "idle") return;
     if (!api?.createVoiceSession || !api.resolveVoiceWebSocketUrl) {
-      updateState("error");
-      setError(tVoice(locale, "lvErrUnsupported"));
+      setVoicePhase("error");
+      setErrorMsg(tVoice(locale, "lvErrUnsupported"));
       return;
     }
-    updateState("connecting");
-    setError(null);
-    setNotice(null);
-    setTranscript([]);
-    setPartialText("");
-    setModelStatus(null);
-    setOutputHeld(false);
-    setVadMode(null);
-    setVadFallbackReason(null);
-    stoppedGenerationRef.current = -1;
-    setStartedAt(Date.now());
+
+    setVoicePhase("connecting");
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setCaptions([]);
+    setDraftCaption("");
+    setLocalModelState(null);
+    setPlaybackPaused(false);
+    setActiveVad(null);
+    setVadNoticeReason(null);
+    haltedGenRef.current = -1;
+    setSessionStartMs(Date.now());
 
     try {
-      const capability = assessMicrophoneCapability();
-      if (!capability.canCapture) {
-        throw new Error(formatVoiceMicrophoneError(null, locale, capability));
+      const cap = assessMicrophoneCapability();
+      if (!cap.canCapture) {
+        throw new Error(formatVoiceMicrophoneError(null, locale, cap));
       }
-      const settings = await refreshAvailability();
+
+      const settings = await checkAvailability();
       if (!settings?.enabled) {
         throw new Error(tVoice(locale, "lvErrDisabled"));
       }
 
-      const preferredInputMode = readVoiceInputModePreference();
-      const nextAudio = new LiveVoiceAudio(
+      const storedMode = readVoiceInputModePreference();
+      const engine = new LiveVoiceAudio(
         {
-          onFrame: (frame) => {
-            if (pttRef.current.shouldSendUplinkFrame(micMutedRef.current)) {
-              transport.current?.sendFrame(frame);
+          onFrame: (packet) => {
+            if (holdCtrlRef.current.shouldSendUplinkFrame(micMutedRef.current)) {
+              transportRef.current?.sendFrame(packet);
             }
           },
-          onPlaybackAck: (generation, sequence) =>
-            transport.current?.acknowledge(generation, sequence),
+          onPlaybackAck: (gen, seq) => transportRef.current?.acknowledge(gen, seq),
           onPlaybackIdle: () => {
-            setSpeakerBotId(undefined);
-            if (stateRef.current === "speaking") updateState("listening");
+            setActiveBotId(undefined);
+            if (phaseRef.current === "speaking") {
+              setVoicePhase("listening");
+            }
           },
         },
         locale,
       );
-      if (settings.capabilities && preferredInputMode === "hold") {
-        nextAudio.setCaptureStreaming(false);
-      }
-      audio.current = nextAudio;
 
-      const clientPlatform = detectClientPlatform();
+      if (settings.capabilities && storedMode === "hold") {
+        engine.setCaptureStreaming(false);
+      }
+      audioEngineRef.current = engine;
+
+      const platform = resolveClientPlatform();
+      const extraParticipants =
+        participantBotIds && participantBotIds.length > 0 ? [...participantBotIds] : undefined;
       const ticket = await api.createVoiceSession({
         botId,
         channelId,
-        clientPlatform,
-        clientInstanceId: `desktop:${clientPlatform}:${crypto.randomUUID()}`,
+        clientPlatform: platform,
+        clientInstanceId: `desktop:${platform}:${crypto.randomUUID()}`,
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-        ...(participantBotIds?.length ? { participantBotIds: [...participantBotIds] } : {}),
+        ...(extraParticipants ? { participantBotIds: extraParticipants } : {}),
       });
-      if (audio.current !== nextAudio) {
+
+      if (audioEngineRef.current !== engine) {
         await api.endVoiceSession?.(ticket.id).catch(() => undefined);
         return;
       }
-      sessionId.current = ticket.id;
+      activeSessionRef.current = ticket.id;
 
-      const wsUrl = api.resolveVoiceWebSocketUrl(ticket.path);
-      const next = new LiveVoiceTransport(wsUrl, ticket, {
-        onControl: (message) => {
-          if (transport.current !== next || message.sessionId !== ticket.id) return;
-          if (message.type === "screen_control.state") {
-            setScreenControlState(message.state);
-            if (message.state === "stopped") nextAudio.stopPlayback();
-            if (message.reasonCode === "live_brain_unavailable" || message.reasonCode === "screen_space_unsupported") {
-              setScreenControlAvailable(false);
+      const handleControlMessage = (
+        msg: VoiceServerMessage,
+        conn: LiveVoiceTransport,
+      ) => {
+        if (transportRef.current !== conn || msg.sessionId !== ticket.id) return;
+
+        const maxStoppedGen = () =>
+          Math.max(haltedGenRef.current, conn.lastStoppedGeneration, engine.stoppedGeneration);
+
+        switch (msg.type) {
+          case "screen_control.state":
+            setScreenState(msg.state);
+            if (msg.state === "stopped") engine.stopPlayback();
+            if (
+              msg.reasonCode === "live_brain_unavailable" ||
+              msg.reasonCode === "screen_space_unsupported"
+            ) {
+              setScreenControlEnabled(false);
             }
-          } else if (message.type === "voice.background_task") {
-            setBackgroundTasks((current) => [
-              ...current.filter((task) => task.taskId !== message.taskId),
-              message,
-            ]);
-          } else if (message.type === "ready") {
-            const negotiated = parseReadyNegotiation(message);
-            setScreenControlAvailable(
-              !isEnterprise && negotiated.features.includes("screenControl"),
-            );
-            const supportsPtt = negotiated.features.includes("pushToTalk");
-            setPttSupported(supportsPtt);
-            setVadMode(negotiated.vadMode);
-            setVadFallbackReason(negotiated.vadFallbackReason);
-            if (supportsPtt) {
-              pttRef.current.configure({
+            break;
+
+          case "voice.background_task":
+            setBgTasks((prev) => [...prev.filter((item) => item.taskId !== msg.taskId), msg]);
+            break;
+
+          case "ready": {
+            const handshake = parseReadyNegotiation(msg);
+            const hasHold = handshake.features.includes("pushToTalk");
+            setScreenControlEnabled(!isEnterprise && handshake.features.includes("screenControl"));
+            setPttReady(hasHold);
+            setActiveVad(handshake.vadMode);
+            setVadNoticeReason(handshake.vadFallbackReason);
+
+            if (hasHold) {
+              holdCtrlRef.current.configure({
                 negotiated: true,
-                inputMode: negotiated.inputMode,
+                inputMode: handshake.inputMode,
               });
-              setInputMode(negotiated.inputMode);
-              nextAudio.setCaptureStreaming(negotiated.inputMode === "open");
+              setCaptureMode(handshake.inputMode);
+              engine.setCaptureStreaming(handshake.inputMode === "open");
             } else {
-              pttRef.current.configure({ negotiated: false, inputMode: "open" });
-              setInputMode("open");
-              nextAudio.setCaptureStreaming(true);
-              if (preferredInputMode === "hold") {
-                nextAudio.setMicrophoneMuted(true);
+              holdCtrlRef.current.configure({ negotiated: false, inputMode: "open" });
+              setCaptureMode("open");
+              engine.setCaptureStreaming(true);
+              if (storedMode === "hold") {
+                engine.setMicrophoneMuted(true);
                 micMutedRef.current = true;
-                setMicrophoneMuted(true);
-                setNotice(tVoice(locale, "lvNoticePttFallback"));
+                setMicMuted(true);
+                setNoticeMsg(tVoice(locale, "lvNoticePttFallback"));
               }
             }
-            updateState("listening");
-            next.ready();
-          } else if (message.type === "input.mode_ack") {
-            if (message.accepted) {
-              pttRef.current.setInputMode(message.mode);
-              setInputMode(message.mode);
-              setPttActive(false);
-              setPttCancelling(false);
-              writeVoiceInputModePreference(message.mode);
-              nextAudio.setCaptureStreaming(message.mode === "open");
-              setNotice(null);
+            setVoicePhase("listening");
+            conn.ready();
+            break;
+          }
+
+          case "input.mode_ack":
+            holdCtrlRef.current.setInputMode(msg.mode);
+            setCaptureMode(msg.mode);
+            if (msg.accepted) {
+              setPttHolding(false);
+              setPttSlideCancel(false);
+              writeVoiceInputModePreference(msg.mode);
+              engine.setCaptureStreaming(msg.mode === "open");
+              setNoticeMsg(null);
             } else {
-              pttRef.current.setInputMode(message.mode);
-              setInputMode(message.mode);
-              setNotice(
-                message.reason === "busy"
+              setNoticeMsg(
+                msg.reason === "busy"
                   ? tVoice(locale, "lvNoticeSwitchBusy")
                   : tVoice(locale, "lvNoticeSwitchFailed"),
               );
             }
-          } else if (message.type === "output.hold") {
-            if (nextAudio.holdPlayback(message.generation)) {
-              setOutputHeld(true);
+            break;
+
+          case "output.hold":
+            if (engine.holdPlayback(msg.generation)) {
+              setPlaybackPaused(true);
             }
-          } else if (message.type === "output.resume") {
-            if (nextAudio.resumePlayback(message.generation)) {
-              setOutputHeld(false);
+            break;
+
+          case "output.resume":
+            if (engine.resumePlayback(msg.generation)) {
+              setPlaybackPaused(false);
             }
-          } else if (message.type === "model.status") {
-            setModelStatus(
-              message.status === "ready"
+            break;
+
+          case "model.status":
+            setLocalModelState(
+              msg.status === "ready"
                 ? null
                 : {
-                    stage: message.stage,
-                    status: message.status,
-                    modelId: message.modelId,
-                    message: message.message,
+                    stage: msg.stage,
+                    status: msg.status,
+                    modelId: msg.modelId,
+                    message: msg.message,
                   },
             );
-          } else if (message.type === "turn.started") {
-            setPartialText("");
-            setUserSpeaking(true);
-            updateState("listening");
-          } else if (message.type === "transcript.partial") {
-            setUserSpeaking(message.text.length > 0);
-            setPartialText(message.text);
-            updateState("listening");
-          } else if (message.type === "transcript.final") {
-            if (message.text.trim()) {
-              setTranscript((current) => [
-                ...current,
-                { id: `${message.turnId}:user`, role: "user", text: message.text },
+            break;
+
+          case "turn.started":
+            setDraftCaption("");
+            setUserTalking(true);
+            setVoicePhase("listening");
+            break;
+
+          case "transcript.partial":
+            setUserTalking(msg.text.length > 0);
+            setDraftCaption(msg.text);
+            setVoicePhase("listening");
+            break;
+
+          case "transcript.final": {
+            const trimmed = msg.text.trim();
+            if (trimmed.length > 0) {
+              setCaptions((prev) => [
+                ...prev,
+                { id: `${msg.turnId}:user`, role: "user", text: msg.text },
               ]);
             }
-            setPartialText("");
-            setUserSpeaking(false);
-            updateState("processing");
-          } else if (message.type === "reply.message") {
-            const stoppedGen = Math.max(
-              stoppedGenerationRef.current,
-              next.lastStoppedGeneration,
-              nextAudio.stoppedGeneration,
+            setDraftCaption("");
+            setUserTalking(false);
+            setVoicePhase("processing");
+            break;
+          }
+
+          case "reply.message":
+            if (isStaleVoiceGeneration(msg.generation, maxStoppedGen())) break;
+            setCaptions((prev) =>
+              upsertAssistantCaption(
+                prev,
+                {
+                  id: msg.messageId,
+                  role: "assistant",
+                  text: msg.text,
+                  speakerBotId: msg.speakerBotId,
+                },
+                msg.replaces,
+              ),
             );
-            if (isStaleVoiceGeneration(message.generation, stoppedGen)) return;
-            const entry: LiveVoiceTranscriptEntry = {
-              id: message.messageId,
-              role: "assistant",
-              text: message.text,
-              speakerBotId: message.speakerBotId,
-            };
-            setTranscript((current) => {
-              const index = message.replaces
-                ? current.findIndex((item) => item.id === message.replaces)
-                : -1;
-              return index < 0
-                ? [...current, entry]
-                : current.map((item, at) => (at === index ? entry : item));
-            });
-            updateState("speaking");
-          } else if (message.type === "audio.started") {
-            const stoppedGen = Math.max(
-              stoppedGenerationRef.current,
-              next.lastStoppedGeneration,
-              nextAudio.stoppedGeneration,
-            );
-            if (isStaleVoiceGeneration(message.generation, stoppedGen)) return;
-            setOutputHeld(false);
-            setSpeakerBotId(message.speakerBotId);
-            updateState("speaking");
-          } else if (message.type === "barge_in" || message.type === "audio.stopped") {
-            stoppedGenerationRef.current = Math.max(
-              stoppedGenerationRef.current,
-              message.generation,
-            );
-            nextAudio.stopPlayback(message.generation);
-            setOutputHeld(false);
-            setSpeakerBotId(undefined);
-            updateState(
-              message.type === "audio.stopped" && message.reason === "completed"
+            setVoicePhase("speaking");
+            break;
+
+          case "audio.started":
+            if (isStaleVoiceGeneration(msg.generation, maxStoppedGen())) break;
+            setPlaybackPaused(false);
+            setActiveBotId(msg.speakerBotId);
+            setVoicePhase("speaking");
+            break;
+
+          case "barge_in":
+          case "audio.stopped":
+            if (msg.generation > haltedGenRef.current) {
+              haltedGenRef.current = msg.generation;
+            }
+            engine.stopPlayback(msg.generation);
+            setPlaybackPaused(false);
+            setActiveBotId(undefined);
+            setVoicePhase(
+              msg.type === "audio.stopped" && msg.reason === "completed"
                 ? "listening"
                 : "interrupted",
             );
-          } else if (message.type === "ended") {
+            break;
+
+          case "ended":
             void stop();
-          } else if (message.type === "error") {
-            const { recoverable, resetPtt } = classifyVoiceServerError(message);
-            if (resetPtt) {
-              const cancelledId = pttRef.current.cancelPress();
-              if (cancelledId || pttRef.current.getSnapshot().inputMode === "hold") {
-                nextAudio.setCaptureStreaming(false);
+            break;
+
+          case "error": {
+            const classification = classifyVoiceServerError(msg);
+            if (classification.resetPtt) {
+              const abortedPress = holdCtrlRef.current.cancelPress();
+              const isHoldMode = holdCtrlRef.current.getSnapshot().inputMode === "hold";
+              if (abortedPress || isHoldMode) {
+                engine.setCaptureStreaming(false);
               }
-              setPttActive(false);
-              setPttCancelling(false);
-              setUserSpeaking(false);
+              setPttHolding(false);
+              setPttSlideCancel(false);
+              setUserTalking(false);
             }
-            if (recoverable) {
-              setNotice(message.message);
-              if (message.code === "voice_stt_failed" && stateRef.current === "processing") {
-                updateState("listening");
+
+            if (classification.recoverable) {
+              setNoticeMsg(msg.message);
+              if (msg.code === "voice_stt_failed" && phaseRef.current === "processing") {
+                setVoicePhase("listening");
               }
             } else {
-              updateState("error");
-              setError(message.message);
+              setVoicePhase("error");
+              setErrorMsg(msg.message);
             }
+            break;
           }
+
+          default:
+            break;
+        }
+      };
+
+      const socketEndpoint = api.resolveVoiceWebSocketUrl(ticket.path);
+      const conn = new LiveVoiceTransport(socketEndpoint, ticket, {
+        onControl: (msg) => handleControlMessage(msg, conn),
+        onError: (err) => {
+          setVoicePhase("error");
+          setErrorMsg(err instanceof Error ? err.message : tVoice(locale, "lvErrConnFailed"));
         },
-        onError: (cause) => {
-          updateState("error");
-          setError(
-            cause instanceof Error ? cause.message : tVoice(locale, "lvErrConnFailed"),
-          );
-        },
-        onAudio: (frame) => nextAudio.handleOutputFrame(frame),
-        onClose: (event) => {
-          void nextAudio.close();
-          if (transport.current !== next) return;
-          if (event.code === 1000) {
-            transport.current = null;
-            sessionId.current = null;
+        onAudio: (frame) => engine.handleOutputFrame(frame),
+        onClose: (closeEvent) => {
+          void engine.close();
+          if (transportRef.current !== conn) return;
+          if (closeEvent.code === 1000) {
+            transportRef.current = null;
+            activeSessionRef.current = null;
             void stop();
             return;
           }
-          setBackgroundTasks([]);
-          if (stateRef.current !== "idle") {
-            updateState("error");
-            setError(
-              (current) =>
-                current ?? tVoiceVars(locale, "lvErrConnClosed", { code: event.code }),
+          setBgTasks([]);
+          if (phaseRef.current !== "idle") {
+            setVoicePhase("error");
+            setErrorMsg(
+              (existing) =>
+                existing ?? tVoiceVars(locale, "lvErrConnClosed", { code: closeEvent.code }),
             );
           }
         },
       });
-      transport.current = next;
-      await next.connect();
-      if (transport.current !== next) return;
-      const audioCaps = await nextAudio.start();
-      if (transport.current !== next) {
-        await nextAudio.close();
+      transportRef.current = conn;
+
+      await conn.connect();
+      if (transportRef.current !== conn) return;
+
+      const audioInfo = await engine.start();
+      if (transportRef.current !== conn) {
+        await engine.close();
         return;
       }
-      const offerScreenControl = Boolean(
+
+      const advertiseScreenControl = Boolean(
         !isEnterprise &&
           !participantBotIds?.length &&
           (ticket.capabilities?.screenControl ?? settings.capabilities?.screenControl),
       );
-      next.hello(audioCaps.echoCancellation, {
+      conn.hello(audioInfo.echoCancellation, {
         capabilities: settings.capabilities,
-        screenControl: offerScreenControl,
-        inputMode: preferredInputMode,
+        screenControl: advertiseScreenControl,
+        inputMode: storedMode,
       });
-    } catch (cause) {
+    } catch (err) {
       await stop();
-      updateState("error");
-      setError(
-        cause instanceof Error ? cause.message : tVoice(locale, "lvErrUnavailable"),
-      );
+      setVoicePhase("error");
+      setErrorMsg(err instanceof Error ? err.message : tVoice(locale, "lvErrUnavailable"));
     }
-  }, [api, botId, channelId, isEnterprise, locale, participantBotIds, refreshAvailability, stop, updateState]);
+  }, [
+    api,
+    botId,
+    channelId,
+    checkAvailability,
+    isEnterprise,
+    locale,
+    participantBotIds,
+    setVoicePhase,
+    stop,
+  ]);
 
   const restart = useCallback(async () => {
     await stop();
@@ -573,34 +638,34 @@ export function useLiveVoice({
 
   const setMicrophoneMutedState = useCallback((muted: boolean) => {
     micMutedRef.current = muted;
-    audio.current?.setMicrophoneMuted(muted);
-    setMicrophoneMuted(muted);
+    audioEngineRef.current?.setMicrophoneMuted(muted);
+    setMicMuted(muted);
   }, []);
 
   const setSpeakerMutedState = useCallback((muted: boolean) => {
-    audio.current?.setSpeakerMuted(muted);
-    setSpeakerMuted(muted);
+    audioEngineRef.current?.setSpeakerMuted(muted);
+    setSpkMuted(muted);
   }, []);
 
   useEffect(() => {
-    if (state === "idle") return undefined;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [state]);
+    if (phase === "idle") return undefined;
+    const intervalId = window.setInterval(() => setClockMs(Date.now()), 1000);
+    return () => window.clearInterval(intervalId);
+  }, [phase]);
 
   useEffect(() => {
-    if (state === "idle") return undefined;
-    const onBlur = () => cancelPtt();
-    const onVisibilityChange = () => {
+    if (phase === "idle") return undefined;
+    const abortHoldOnBlur = () => cancelPtt();
+    const abortHoldOnHide = () => {
       if (document.hidden) cancelPtt();
     };
-    window.addEventListener("blur", onBlur);
-    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("blur", abortHoldOnBlur);
+    document.addEventListener("visibilitychange", abortHoldOnHide);
     return () => {
-      window.removeEventListener("blur", onBlur);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("blur", abortHoldOnBlur);
+      document.removeEventListener("visibilitychange", abortHoldOnHide);
     };
-  }, [cancelPtt, state]);
+  }, [cancelPtt, phase]);
 
   useEffect(
     () => () => {
@@ -610,38 +675,38 @@ export function useLiveVoice({
   );
 
   return {
-    state,
+    state: phase,
     available,
-    screenControlAvailable,
-    screenControlState,
+    screenControlAvailable: screenControlEnabled,
+    screenControlState: screenState,
     toggleScreenControl,
-    backgroundTasks,
-    error,
-    notice,
-    transcript,
-    partialText,
-    startedAt,
-    elapsedMs: startedAt === null ? 0 : Math.max(0, now - startedAt),
-    microphoneMuted,
-    speakerMuted,
-    speakerBotId,
-    userSpeaking,
-    inputMode,
-    pttSupported,
-    pttActive,
-    pttCancelling,
-    outputHeld,
-    vadMode,
-    vadFallbackReason,
-    modelStatus,
-    micCapability,
+    backgroundTasks: bgTasks,
+    error: errorMsg,
+    notice: noticeMsg,
+    transcript: captions,
+    partialText: draftCaption,
+    startedAt: sessionStartMs,
+    elapsedMs: sessionStartMs === null ? 0 : Math.max(0, clockMs - sessionStartMs),
+    microphoneMuted: micMuted,
+    speakerMuted: spkMuted,
+    speakerBotId: activeBotId,
+    userSpeaking: userTalking,
+    inputMode: captureMode,
+    pttSupported: pttReady,
+    pttActive: pttHolding,
+    pttCancelling: pttSlideCancel,
+    outputHeld: playbackPaused,
+    vadMode: activeVad,
+    vadFallbackReason: vadNoticeReason,
+    modelStatus: localModelState,
+    micCapability: micCaps,
     setMicrophoneMuted: setMicrophoneMutedState,
     setSpeakerMuted: setSpeakerMutedState,
     switchInputMode,
     startPtt,
     endPtt,
     cancelPtt,
-    setPttCancelling,
+    setPttCancelling: setPttSlideCancel,
     stopPlaybackNow,
     start,
     restart,

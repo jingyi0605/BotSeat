@@ -6,7 +6,7 @@
 
 ### 1.1 目标
 
-- 在 `botseat-core` 建立与 `OutcomeGo` 契约完全对齐的 `TaskConfiguration` / `ExecutorProfile` 纯领域模型、校验、脱敏及工具停用匹配规则；
+- 在 `botseat-core` 建立 `TaskConfiguration` / `ExecutorProfile` 纯领域模型、严格校验、脱敏及工具停用匹配规则；
 - 复用 `03 system_settings(namespace = 'tasks')` 持久化配置，并通过迁移 `0009_subagent_executor_profile.sql` 在 `subagents` 上固化分派时刻解析的执行器档案快照；
 - 在 `botseat-server` 提供 `GET/PATCH /api/server-settings/tasks`（含 `/api/v0/` 自动重写），完整实施模型目录校验、企业空间 403 门控与变更后 Epoch 刷新；
 - 在 `botseat-worker` 将 `graphicalAvailable` 与 `disabledToolIdentifiers` 冻结进 `FrozenToolPlan`（保护 Spec 004.2 KV Cache 前缀稳定），并在子代理执行时应用档案对应的 `providerId` / `modelId` / `reasoning`；

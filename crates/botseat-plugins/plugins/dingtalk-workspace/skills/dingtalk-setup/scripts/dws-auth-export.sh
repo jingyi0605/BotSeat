@@ -1,35 +1,57 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-workspace_root="${BOTSEAT_WORKSPACE_ROOT:-/workspace}"
-if [[ $# -ne 1 ]]; then
-  echo "Usage: bash dws-auth-export.sh <workspace-output-path>" >&2
-  exit 2
-fi
+readonly BASE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly WORKSPACE_BASE="${BOTSEAT_WORKSPACE_ROOT:-/workspace}"
 
-workspace_root="$(cd -P -- "$workspace_root" && pwd)"
-output="$1"
-if [[ "$output" != /* ]]; then
-  echo "The output path must be absolute." >&2
-  exit 2
-fi
-output_dir="$(cd -P -- "$(dirname -- "$output")" 2>/dev/null && pwd)" || {
-  echo "The output directory does not exist." >&2
-  exit 2
+die() {
+  local code="$1"
+  shift
+  printf '%s\n' "$*" >&2
+  exit "$code"
 }
-output="$output_dir/$(basename -- "$output")"
-case "$output" in
-  "$workspace_root"/*) ;;
-  *) echo "The auth bundle must be written inside the Computer workspace." >&2; exit 2 ;;
-esac
-if [[ -e "$output" || -L "$output" ]]; then
-  echo "Refusing to overwrite an existing auth bundle: $output" >&2
-  exit 1
-fi
 
-umask 077
-bash "$script_dir/dws.sh" auth export --output "$output"
-chmod 600 "$output"
-printf '%s\n' "$output"
-echo "The exported bundle contains encrypted authentication material. Transfer it once, then remove it from every staging location." >&2
+resolve_export_target() {
+  local raw_dest="$1"
+
+  if [[ "$raw_dest" != /* ]]; then
+    die 2 "Export destination must be an absolute path."
+  fi
+
+  local real_ws=""
+  real_ws="$(cd -P -- "$WORKSPACE_BASE" && pwd)"
+
+  local dest_parent=""
+  if ! dest_parent="$(cd -P -- "$(dirname -- "$raw_dest")" 2>/dev/null && pwd)"; then
+    die 2 "Destination parent directory does not exist."
+  fi
+
+  local canonical_dest="$dest_parent/$(basename -- "$raw_dest")"
+  if [[ "$canonical_dest" != "$real_ws"/* ]]; then
+    die 2 "Export destination must stay inside the active workspace ($real_ws)."
+  fi
+
+  if [[ -e "$canonical_dest" || -L "$canonical_dest" ]]; then
+    die 1 "Destination path already exists; refusing to overwrite: $canonical_dest"
+  fi
+
+  printf '%s\n' "$canonical_dest"
+}
+
+main() {
+  if [[ $# -ne 1 ]]; then
+    die 2 "Usage: bash dws-auth-export.sh <workspace-output-path>"
+  fi
+
+  local target_file=""
+  target_file="$(resolve_export_target "$1")"
+
+  umask 077
+  bash "$BASE_DIR/dws.sh" auth export --output "$target_file"
+  chmod 600 "$target_file"
+
+  printf '%s\n' "$target_file"
+  printf '%s\n' "Warning: this archive holds encrypted login credentials. Move it once to the target host and delete all temporary copies." >&2
+}
+
+main "$@"

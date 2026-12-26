@@ -2,7 +2,7 @@
 
 ## 概述
 
-本 Spec 对齐原版 `OutcomeGo`（HEAD `0f9a819b8`），彻底消除 `botseat-rs` 中内置连接器清单（`crates/botseat-plugins/src/connectors/catalog.rs`）与真实分发器（`crates/botseat-plugins/src/connectors/dispatcher.rs`）之间的断层，确保**清单声明的每一个工具均具备真实、完整、与原版一致的参数 Schema 和协议实现**，同时打通事件驱动连接器（Home Assistant、CodexHost `_host_events_poll`）唤醒 Bot 与触发 Routine 的完整后台链路，并封堵已延期特性（`FP-093` iMessage 与 `FP-094` 通讯录）的无路由契约入口。
+本 Spec 彻底消除 `botseat-rs` 中内置连接器清单（`crates/botseat-plugins/src/connectors/catalog.rs`）与真实分发器（`crates/botseat-plugins/src/connectors/dispatcher.rs`）之间的断层，确保**清单声明的每一个工具均具备真实、完整的参数 Schema 和协议实现**，同时打通事件驱动连接器（Home Assistant、CodexHost `_host_events_poll`）唤醒 Bot 与触发 Routine 的完整后台链路，并封堵已延期特性（`FP-093` iMessage 与 `FP-094` 通讯录）的无路由契约入口。
 
 ## 文档索引
 

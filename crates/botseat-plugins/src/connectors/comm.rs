@@ -438,7 +438,7 @@ pub fn pick_notification_peer(values: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Paginate observed external messaging peers (`list_peers`) matching `OutcomeGo`'s
+/// Paginate observed external messaging peers (`list_peers`) using the
 /// `ExternalListPeersResult { peers, nextAfterPeerId }` contract.
 pub fn list_external_peers(values: &Value, args: &Value) -> Value {
     let limit = args

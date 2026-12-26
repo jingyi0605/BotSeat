@@ -1,5 +1,5 @@
 //! `wacli` process wrapper, settings parsing, private store preparation, revoked-session reset,
-//! and strict attachment/download path fencing (`Spec 010.5`, matching `OutcomeGo/connector/process.ts`).
+//! and strict attachment/download path fencing (`Spec 010.5`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -69,7 +69,6 @@ impl WhatsAppSettings {
     ) -> Result<Self, CoreError> {
         let account_id = env
             .get("BOTSEAT_PLUGIN_ACCOUNT_ID")
-            .or_else(|| env.get("OUTCOMEGO_PLUGIN_ACCOUNT_ID"))
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty() && s.len() <= 200)
             .ok_or_else(|| {
@@ -123,9 +122,7 @@ impl WhatsAppSettings {
             ));
         }
 
-        let managed = env
-            .get("BOTSEAT_PLUGIN_STATE_DIR")
-            .or_else(|| env.get("OUTCOMEGO_PLUGIN_STATE_DIR"));
+        let managed = env.get("BOTSEAT_PLUGIN_STATE_DIR");
         let (store, state_root) = if let Some(m) = managed {
             let p = PathBuf::from(m);
             if m.trim().is_empty() || !p.is_absolute() {
@@ -750,7 +747,7 @@ pub fn allocate_download_path(settings: &WhatsAppSettings) -> Result<PathBuf, Co
     {
         return Err(CoreError::forbidden(
             "whatsapp_unsafe_download_dir",
-            "The WhatsApp download folder must remain inside the attachment folder without symlinks.",
+            "Downloaded WhatsApp files must stay within the configured attachment directory and cannot traverse symlinks.",
         ));
     }
     let dir = base.join(&settings.account_key);
@@ -771,13 +768,13 @@ pub fn allocate_download_path(settings: &WhatsAppSettings) -> Result<PathBuf, Co
     if !resolved.starts_with(&root) || resolved == root {
         return Err(CoreError::forbidden(
             "whatsapp_unsafe_download_dir",
-            "The WhatsApp download folder must remain inside the attachment folder.",
+            "The resolved WhatsApp download directory falls outside the allowed attachment root.",
         ));
     }
     ensure_outside_private_state(
         settings,
         &resolved,
-        "Media cannot be downloaded into the WhatsApp session folder.",
+        "Refusing to save downloaded media inside the private WhatsApp session store.",
     )?;
     Ok(resolved.join(Uuid::new_v4().to_string()))
 }

@@ -1,4 +1,4 @@
-//! Full 40-tool native Rust SiYuan Note connector aligned with `OutcomeGo` HEAD `0f9a819b8`.
+//! Native Rust SiYuan Note connector exposing 40 workspace tools.
 //!
 //! Covers:
 //! - System & Notebooks (6): `get_system_info`, `list_notebooks`, `get_notebook_conf`,
@@ -551,31 +551,31 @@ fn siyuan_tool(name: &str, desc: &str, risk: ToolRisk, input_schema: Value) -> P
     }
 }
 
-/// Complete 40-tool manifest definitions for SiYuan Note aligned with `OutcomeGo`.
+/// Tool manifest definitions for the 40 built-in SiYuan Note operations.
 pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
     vec![
         // 1. System & Notebooks (6)
         siyuan_tool(
             "get_system_info",
-            "Check connectivity and authentication with the SiYuan Note Kernel API. Returns the SiYuan version, server timestamp, and normalized base URL.",
+            "Verify SiYuan Note Kernel API reachability and token auth, returning the server version, current timestamp, and normalized endpoint URL.",
             ToolRisk::Read,
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         ),
         siyuan_tool(
             "list_notebooks",
-            "List all notebooks (boxes) in the SiYuan workspace with their ID, name, icon, sort order, and closed state.",
+            "Fetch every notebook (box) configured in SiYuan along with its identifier, display name, icon, sort priority, and open/closed status.",
             ToolRisk::Read,
             json!({
                 "type": "object",
                 "properties": {
-                    "includeClosed": { "type": "boolean", "description": "Whether to include closed notebooks. Defaults to true." }
+                    "includeClosed": { "type": "boolean", "description": "Include closed notebooks in the response (defaults to true)." }
                 },
                 "additionalProperties": false
             }),
         ),
         siyuan_tool(
             "get_notebook_conf",
-            "Get configuration details for a specific SiYuan notebook, including dailyNoteSavePath, dailyNoteTemplatePath, and sort settings.",
+            "Inspect settings for one SiYuan notebook, covering sort options, dailyNoteSavePath, and dailyNoteTemplatePath.",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -586,7 +586,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "create_notebook",
-            "Create a new empty notebook in SiYuan Note and return its metadata.",
+            "Initialize an empty SiYuan notebook and return its newly assigned metadata.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -599,7 +599,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "manage_notebook",
-            "Open, close, rename, or update configuration (set_conf) of an existing SiYuan notebook.",
+            "Change the state or configuration of a SiYuan notebook: open, close, rename, or apply set_conf updates.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -615,7 +615,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "remove_notebook",
-            "DESTRUCTIVE: Permanently delete a SiYuan notebook and all documents inside it. Always verify target ID/name and confirm with the user first.",
+            "DESTRUCTIVE: Erase a SiYuan notebook together with every document it contains. Double-check the notebook ID and name and obtain explicit user approval before calling.",
             ToolRisk::Destructive,
             json!({
                 "type": "object",
@@ -627,7 +627,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         // 2. Documents & Daily Notes (9)
         siyuan_tool(
             "list_docs",
-            "List child documents under a notebook root ('/') or a parent storage path (e.g. '/20261208120000-xxxxxxx.sy').",
+            "Enumerate child documents beneath a notebook's root ('/') or inside a parent document's storage path (for instance '/20261208120000-xxxxxxx.sy').",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -643,7 +643,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "resolve_doc_path",
-            "Convert between a document/block ID and its human-readable path (hPath) / storage path. Provide either 'id' OR ('hPath' with optional 'notebook').",
+            "Translate between a SiYuan block/document ID and its readable hPath or internal storage path. Supply 'id' alone, or pass 'hPath' (optionally paired with 'notebook').",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -657,7 +657,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "get_doc_markdown",
-            "Export a SiYuan document as Markdown with pagination/chunking (offset and maxChars) to prevent context overflow.",
+            "Fetch a SiYuan document's Markdown export in bounded slices (using offset and maxChars) so large notes do not exceed context limits.",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -675,7 +675,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "create_doc",
-            "Create a new SiYuan document at a human-readable path (e.g. '/Projects/Plan') with initial Markdown and optional tags. Falls back to SIYUAN_DEFAULT_NOTEBOOK if notebook is omitted.",
+            "Create a SiYuan document under a readable path (such as '/Notes/Draft') using optional starter Markdown and tags; uses SIYUAN_DEFAULT_NOTEBOOK when notebook is not specified.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -691,7 +691,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "rename_doc",
-            "Rename an existing SiYuan document by its ID.",
+            "Change the title of a SiYuan document identified by ID.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -705,13 +705,13 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "move_docs",
-            "Move 1-100 SiYuan documents into a target parent document ID or target notebook ID.",
+            "Relocate between 1 and 100 SiYuan documents beneath a destination notebook ID or parent document ID.",
             ToolRisk::Write,
             json!({
                 "type": "object",
                 "properties": {
                     "fromIds": { "type": "array", "items": non_empty_id_schema("Source document ID."), "minItems": 1, "maxItems": 100, "description": "Document IDs to move." },
-                    "toId": non_empty_id_schema("Target parent document ID or target notebook ID.")
+                    "toId": non_empty_id_schema("Destination notebook ID or parent document ID.")
                 },
                 "required": ["fromIds", "toId"],
                 "additionalProperties": false
@@ -719,7 +719,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "remove_doc",
-            "DESTRUCTIVE: Permanently delete a SiYuan document and its child documents by ID. Always verify target title/path and confirm with the user first.",
+            "DESTRUCTIVE: Irreversibly erase a SiYuan document and any nested sub-documents by ID. Confirm the document's title and path with the user beforehand.",
             ToolRisk::Destructive,
             json!({
                 "type": "object",
@@ -730,7 +730,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "get_daily_note",
-            "Read-only check of daily note status for today or a specified YYYY-MM-DD date. Does not create a new daily note.",
+            "Inspect whether a daily note exists for today or a given YYYY-MM-DD date without creating one.",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -743,14 +743,14 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "create_or_append_daily_note",
-            "Get or create today's daily note in a notebook, and optionally append or prepend Markdown content to it.",
+            "Open or initialize today's daily note in the chosen notebook, with optional Markdown inserted at the start or end.",
             ToolRisk::Write,
             json!({
                 "type": "object",
                 "properties": {
                     "notebook": non_empty_id_schema("Notebook ID (optional if SIYUAN_DEFAULT_NOTEBOOK is set)."),
-                    "markdown": { "type": "string", "description": "Optional Markdown content to append or prepend after ensuring the daily note exists." },
-                    "position": { "type": "string", "enum": ["append", "prepend"], "description": "Where to insert markdown inside the daily note. Defaults to 'append'." }
+                    "markdown": { "type": "string", "description": "Markdown text to write into the daily note once it is ready." },
+                    "position": { "type": "string", "enum": ["append", "prepend"], "description": "Insertion placement ('append' by default, or 'prepend')." }
                 },
                 "additionalProperties": false
             }),
@@ -758,7 +758,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         // 3. Block Operations (9)
         siyuan_tool(
             "get_block",
-            "Read a single SiYuan block's Kramdown source and structural metadata (rootID, rootTitle, box, path, hPath).",
+            "Fetch a SiYuan block's Kramdown text together with location metadata (rootID, rootTitle, box, path, hPath).",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -769,7 +769,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "get_child_blocks",
-            "List direct child blocks under a parent block or document ID with offset/limit pagination.",
+            "Retrieve immediate child blocks belonging to a document or parent block ID, paged via offset and limit.",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -784,7 +784,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "insert_block",
-            "Insert a new block relative to at least one anchor (parentId, previousId, or nextId). Supports markdown or dom dataType.",
+            "Create a block positioned by one or more anchors (parentId, previousId, nextId), accepting either markdown or dom content via dataType.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -801,7 +801,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "append_block",
-            "Append a new child block at the end of a parent block or document.",
+            "Add a child block at the end of a parent block or document.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -816,7 +816,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "prepend_block",
-            "Prepend a new child block at the beginning of a parent block or document.",
+            "Add a child block at the start of a parent block or document.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -831,7 +831,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "update_block",
-            "Update an existing block in place by ID, preserving block ID, backlinks, and attributes.",
+            "Replace a block's content by ID while keeping its original block ID, attributes, and incoming links intact.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -846,7 +846,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "move_block",
-            "Move an existing block to a new parentId and/or after a previousId sibling block.",
+            "Reposition a block under a target parentId and/or immediately following a previousId sibling.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -861,7 +861,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "set_block_fold",
-            "Fold or unfold a heading, list item, or super block by ID.",
+            "Collapse or expand a heading, list item, or super block by ID.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -875,7 +875,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "delete_block",
-            "DESTRUCTIVE: Permanently delete a block (and its child blocks) by ID. Always inspect the block and confirm with the user first.",
+            "DESTRUCTIVE: Irreversibly erase a block together with its descendants by ID. Review the block content and get explicit user approval beforehand.",
             ToolRisk::Destructive,
             json!({
                 "type": "object",
@@ -887,7 +887,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         // 4. Search, Read-Only SQL, Tags, Backlinks & Attributes (6)
         siyuan_tool(
             "search_blocks",
-            "Full-text search across SiYuan blocks. Supports filtering by notebook, paths, block types, and pagination.",
+            "Run full-text search over SiYuan blocks with optional notebook, path, block-type filters, and paged output.",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -906,7 +906,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "query_sql",
-            "Execute a strictly read-only SQL query (SELECT or WITH only) against SiYuan's SQLite index (e.g. blocks, attributes, refs). Automatically enforces a LIMIT cap.",
+            "Run a read-only SQLite query (SELECT or WITH statements only) on SiYuan's index tables such as blocks, attributes, or refs; a row LIMIT cap is enforced automatically.",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -920,7 +920,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "list_tags",
-            "List tags used in the SiYuan workspace, optionally filtered by keyword.",
+            "Enumerate workspace tags in SiYuan, with an optional keyword substring filter.",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -933,7 +933,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "get_backlinks",
-            "Retrieve backlinks and unlinked mentions pointing to a specific SiYuan block or document ID.",
+            "Fetch incoming links and unlinked mentions that reference a given SiYuan block or document ID.",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -950,7 +950,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "get_block_attrs",
-            "Get all built-in (name, alias, memo, bookmark, tags) and custom-* attributes of a block or document.",
+            "Read every standard (name, alias, memo, bookmark, tags) and custom-* attribute attached to a block or document.",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -961,13 +961,13 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "set_block_attrs",
-            "Set built-in (name, alias, memo, bookmark, tags) or custom-* attributes on a block/document. Set an attribute value to '' (empty string) to delete it.",
+            "Update block or document metadata—either custom-* keys or built-in fields (tags, memo, bookmark, alias, name). Pass '' (empty string) to clear an attribute.",
             ToolRisk::Write,
             json!({
                 "type": "object",
                 "properties": {
                     "id": non_empty_id_schema("Block or document ID."),
-                    "attrs": { "type": "object", "additionalProperties": { "type": "string" }, "minProperties": 1, "description": "Key-value map of attributes to set. Use '' to delete an attribute." }
+                    "attrs": { "type": "object", "additionalProperties": { "type": "string" }, "minProperties": 1, "description": "Attribute map to apply; pass '' to remove an existing key." }
                 },
                 "required": ["id", "attrs"],
                 "additionalProperties": false
@@ -976,7 +976,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         // 5. Attribute Views (6)
         siyuan_tool(
             "search_attribute_views",
-            "Search SiYuan Attribute View databases (avID) by keyword. Leave keyword empty to list available attribute views.",
+            "Find SiYuan Attribute View databases (avID) matching a keyword, or omit the keyword to enumerate available views.",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -989,7 +989,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "get_attribute_view",
-            "Read an Attribute View database schema (columns, types, select options, views) and paginated rendered rows.",
+            "Inspect an Attribute View database's column definitions, select options, view metadata, and paged row records.",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -1007,7 +1007,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "add_attribute_view_rows",
-            "Add rows to an Attribute View database either by binding existing SiYuan blocks (mode='bind_blocks' with srcs) or appending detached rows with initial values (mode='detached_rows' with rowsValues).",
+            "Insert rows into an Attribute View database: bind existing blocks via mode='bind_blocks' (with srcs) or create standalone entries via mode='detached_rows' (with rowsValues).",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -1044,7 +1044,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "set_attribute_view_cells",
-            "Update 1-100 Attribute View cell values.",
+            "Write updated values for 1 to 100 Attribute View cells.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -1073,7 +1073,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "add_attribute_view_column",
-            "Add a new column (key) to an Attribute View database. Automatically generates a SiYuan-formatted keyId if omitted.",
+            "Append a column (key) to an Attribute View database; a SiYuan-style keyId is created automatically when not supplied.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -1091,7 +1091,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "remove_attribute_view_items",
-            "DESTRUCTIVE: Remove rows (target='rows' with srcIds) or delete a column (target='column' with keyId) from an Attribute View database. Always confirm with the user first.",
+            "DESTRUCTIVE: Delete rows (target='rows' with srcIds) or drop a column (target='column' with keyId) inside an Attribute View database. Obtain explicit user approval before executing.",
             ToolRisk::Destructive,
             json!({
                 "type": "object",
@@ -1109,7 +1109,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         // 6. Assets (4)
         siyuan_tool(
             "upload_asset",
-            "Upload an image or attachment to SiYuan's assets directory via multipart/form-data. Provide either 'filePath' OR ('contentBase64' + 'fileName'). Maximum 25 MB.",
+            "Send an image or file attachment to SiYuan's assets folder via multipart/form-data (up to 25 MB). Pass either 'filePath' or both 'contentBase64' and 'fileName'.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -1125,7 +1125,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "list_assets",
-            "Query SiYuan assets by scope: 'doc' (all assets referenced by docId), 'doc_images' (images referenced by docId), 'unused' (orphan assets), or 'stat' (metadata for assetPath).",
+            "Inspect SiYuan assets according to scope: 'doc' lists files linked in docId, 'doc_images' lists images linked in docId, 'unused' finds unreferenced files, and 'stat' fetches metadata for assetPath.",
             ToolRisk::Read,
             json!({
                 "type": "object",
@@ -1142,7 +1142,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "rename_asset",
-            "Rename an asset file in SiYuan and update its references across documents.",
+            "Change the filename of a stored SiYuan asset and rewrite document links referencing it.",
             ToolRisk::Write,
             json!({
                 "type": "object",
@@ -1156,7 +1156,7 @@ pub fn siyuan_tool_defs() -> Vec<PluginToolDef> {
         ),
         siyuan_tool(
             "remove_unused_asset",
-            "DESTRUCTIVE: Permanently delete a single unused asset file from SiYuan workspace storage. Always inspect via list_assets(scope='unused') and confirm with the user first.",
+            "DESTRUCTIVE: Permanently erase a single unreferenced file from SiYuan's asset store. Require user confirmation after inspecting candidates via list_assets(scope='unused').",
             ToolRisk::Destructive,
             json!({
                 "type": "object",
@@ -1726,7 +1726,7 @@ impl SiYuanClient {
                         if err.code() == "siyuan_api_not_found" {
                             CoreError::unavailable(
                                 "siyuan_api_error",
-                                "SiYuan endpoint /api/filetree/getDailyNoteInfo returned 404. Upgrade SiYuan Note to 3.x or use create_or_append_daily_note / query_sql.",
+                                "Endpoint /api/filetree/getDailyNoteInfo is unavailable (HTTP 404) on this SiYuan server. Update to SiYuan Note 3.x or fall back to create_or_append_daily_note / query_sql.",
                             )
                         } else {
                             err

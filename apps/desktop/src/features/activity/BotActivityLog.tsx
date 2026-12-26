@@ -1,7 +1,7 @@
 // Bot activity log for the inspector "Activity" tab: the bot's recent runs, each expandable into
 // its ordered tool-call steps (input, output, errors), refreshed live while a run is in flight.
-// Logic follows OutcomeGo's activity panel (task -> ops, merged thinking steps, default step =
-// failed > running > last); presentation uses BotSeat tokens and a narrow-panel timeline.
+// Projects each run into ordered tool operations with merged thinking steps and default selection
+// priority (failed > running > last), rendered with BotSeat tokens in a narrow-panel timeline.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
@@ -133,7 +133,7 @@ export function opLabelKey(
   return null;
 }
 
-/** OutcomeGo `defaultOpIndex`: failed, then running, then the last step. */
+/** Select the default step to focus: failed first, then running, otherwise the last step. */
 export function defaultOpId(ops: readonly ActivityLogOp[]): string | null {
   if (ops.length === 0) return null;
   const failed = ops.find(
@@ -256,7 +256,7 @@ function opLabel(op: ActivityLogOp, t: Translate): string {
   return key ? t(key) : op.toolName || op.title || op.kind;
 }
 
-/** Code block with an OutcomeGo-style "collapse output" toggle. */
+/** Collapsible code block with an expandable/collapsible output toggle. */
 function FoldBlock({
   label,
   hideLabel,
@@ -398,7 +398,7 @@ function TaskModal({
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   // Start on the step worth looking at (failed > running > last). Later refreshes keep the
-  // user's selection unless that step disappeared (OutcomeGo behaviour).
+  // user's selection unless that step disappeared.
   useEffect(() => {
     if (ops.length === 0) return;
     if (selectedId && ops.some((op) => op.id === selectedId)) return;
@@ -413,7 +413,7 @@ function TaskModal({
       ?.scrollIntoView?.({ block: "nearest" });
   }, [selectedId]);
 
-  // Arrow keys move between steps, like OutcomeGo's run dialog.
+  // Support arrow-key navigation across activity steps.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;

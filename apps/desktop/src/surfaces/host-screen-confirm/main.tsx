@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useState } from "react";
+import { type CSSProperties, StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -15,235 +15,239 @@ interface ConfirmRequestPayload {
   locale: string;
 }
 
-const COPY = {
+const MESSAGES = {
   "en-US": {
-    title: "Confirm high-risk action",
-    subtitle:
-      "A bot wants to perform a sensitive action on this computer. If you do not confirm before the countdown expires, it is cancelled automatically.",
-    categories: {
+    heading: "Confirm sensitive action",
+    body: "A bot requested a sensitive operation on this computer. It will be aborted automatically when the timer reaches zero.",
+    tags: {
       send: "Send / submit",
       delete: "Delete content",
       payment: "Payment / purchase",
       credentials: "Enter credentials",
     },
-    targetLabel: "Target",
-    countdown: (seconds: number) => `Auto-cancels in ${seconds}s`,
-    cancel: "Cancel",
-    confirm: "Run now",
+    targetCaption: "Target",
+    formatTimer: (sec: number) => `Cancels automatically in ${sec}s`,
+    rejectLabel: "Cancel",
+    approveLabel: "Run now",
   },
   "zh-CN": {
-    title: "确认高风险操作",
-    subtitle: "机器人准备在这台电脑上执行敏感操作。倒计时结束未确认将自动取消。",
-    categories: {
+    heading: "确认敏感操作",
+    body: "机器人请求在本机执行高风险操作。若倒计时归零前未确认，操作将被自动中止。",
+    tags: {
       send: "发送消息 / 提交",
       delete: "删除内容",
       payment: "付款 / 购买",
       credentials: "输入凭据",
     },
-    targetLabel: "目标控件",
-    countdown: (seconds: number) => `${seconds} 秒后自动取消`,
-    cancel: "取消",
-    confirm: "立即执行",
+    targetCaption: "目标控件",
+    formatTimer: (sec: number) => `将在 ${sec} 秒后自动取消`,
+    rejectLabel: "取消",
+    approveLabel: "立即执行",
   },
 } as const;
 
-function respond(requestId: string, confirmed: boolean) {
-  void invoke("host_screen_confirm_respond", { requestId, confirmed }).catch(() => {});
+const SYSTEM_FONT =
+  '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif';
+
+const STYLES: Record<string, CSSProperties> = {
+  viewport: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    width: "100vw",
+    height: "100vh",
+    padding: 12,
+    boxSizing: "border-box",
+    fontFamily: SYSTEM_FONT,
+  },
+  card: {
+    width: "100%",
+    padding: 18,
+    borderRadius: 16,
+    boxSizing: "border-box",
+    display: "flex",
+    flexDirection: "column",
+    gap: 12,
+    color: "#fafafa",
+    backgroundColor: "rgba(24, 24, 27, 0.96)",
+    border: "1px solid rgba(255, 255, 255, 0.14)",
+    boxShadow: "0 18px 40px rgba(0, 0, 0, 0.42)",
+  },
+  headerRow: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  titleText: { fontSize: 15, fontWeight: 600 },
+  categoryChip: {
+    padding: "3px 8px",
+    borderRadius: 999,
+    fontSize: 11,
+    fontWeight: 600,
+    whiteSpace: "nowrap",
+    color: "#fbbf24",
+    backgroundColor: "rgba(245, 158, 11, 0.2)",
+  },
+  bodyCopy: {
+    margin: 0,
+    fontSize: 12,
+    lineHeight: 1.5,
+    color: "rgba(255, 255, 255, 0.72)",
+  },
+  targetBox: {
+    display: "flex",
+    justifyContent: "space-between",
+    gap: 8,
+    padding: "8px 10px",
+    borderRadius: 10,
+    overflow: "hidden",
+    fontSize: 12,
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
+  },
+  targetCaption: { flexShrink: 0, color: "rgba(255, 255, 255, 0.56)" },
+  targetValue: {
+    fontWeight: 500,
+    overflow: "hidden",
+    whiteSpace: "nowrap",
+    textOverflow: "ellipsis",
+  },
+  footerRow: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    marginTop: 4,
+  },
+  countdownText: { fontSize: 12, color: "rgba(255, 255, 255, 0.65)" },
+  buttonGroup: { display: "flex", gap: 8 },
+  cancelBtn: {
+    padding: "7px 14px",
+    borderRadius: 8,
+    border: "1px solid rgba(255, 255, 255, 0.18)",
+    backgroundColor: "transparent",
+    color: "#fafafa",
+    fontSize: 12,
+    fontWeight: 500,
+    cursor: "pointer",
+  },
+  confirmBtn: {
+    padding: "7px 14px",
+    borderRadius: 8,
+    border: "none",
+    backgroundColor: "#dc2626",
+    color: "#ffffff",
+    fontSize: 12,
+    fontWeight: 600,
+    cursor: "pointer",
+  },
+};
+
+function secondsUntil(deadlineMs: number, minSeconds: number): number {
+  const raw = Math.ceil((deadlineMs - Date.now()) / 1000);
+  return Math.max(minSeconds, raw);
+}
+
+function sendDecision(requestId: string, confirmed: boolean): void {
+  void invoke("host_screen_confirm_respond", { requestId, confirmed }).catch(() => undefined);
 }
 
 function ScreenControlConfirmApp() {
-  const [request, setRequest] = useState<ConfirmRequestPayload | null>(null);
-  const [remainingSeconds, setRemainingSeconds] = useState(0);
+  const [pending, setPending] = useState<ConfirmRequestPayload | null>(null);
+  const [secondsLeft, setSecondsLeft] = useState(0);
 
   useEffect(() => {
-    let active = true;
-    let unlisten: (() => void) | null = null;
+    let mounted = true;
+    let disposeListener: (() => void) | null = null;
+
     void listen<ConfirmRequestPayload | null>("host-screen-confirm:request", (ev) => {
-      if (!active) return;
-      const next = ev.payload;
-      setRequest(next);
-      if (next) {
-        setRemainingSeconds(Math.max(1, Math.ceil((next.deadlineAt - Date.now()) / 1000)));
+      if (!mounted) return;
+      const incoming = ev.payload;
+      setPending(incoming);
+      if (incoming) {
+        setSecondsLeft(secondsUntil(incoming.deadlineAt, 1));
       }
-    }).then((fn) => {
-      if (!active) fn();
-      else unlisten = fn;
+    }).then((unlisten) => {
+      if (mounted) disposeListener = unlisten;
+      else unlisten();
     });
-    void invoke("host_screen_confirm_ready").catch(() => {});
+
+    void invoke("host_screen_confirm_ready").catch(() => undefined);
+
     return () => {
-      active = false;
-      unlisten?.();
+      mounted = false;
+      disposeListener?.();
     };
   }, []);
 
   useEffect(() => {
-    if (!request) return;
-    const update = () => {
-      const left = Math.max(0, Math.ceil((request.deadlineAt - Date.now()) / 1000));
-      setRemainingSeconds(left);
+    if (!pending) return undefined;
+    const syncTimer = () => {
+      setSecondsLeft(secondsUntil(pending.deadlineAt, 0));
     };
-    update();
-    const timer = window.setInterval(update, 250);
-    return () => window.clearInterval(timer);
-  }, [request]);
+    syncTimer();
+    const intervalId = window.setInterval(syncTimer, 250);
+    return () => window.clearInterval(intervalId);
+  }, [pending]);
 
   useEffect(() => {
-    if (!request) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        respond(request.requestId, false);
+    if (!pending) return undefined;
+    const handleEsc = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        sendDecision(pending.requestId, false);
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [request]);
+    window.addEventListener("keydown", handleEsc);
+    return () => window.removeEventListener("keydown", handleEsc);
+  }, [pending]);
 
-  if (!request) return null;
+  if (!pending) return null;
 
-  const text = request.locale === "en-US" ? COPY["en-US"] : COPY["zh-CN"];
-  const categoryLabel = text.categories[request.category] ?? request.category;
+  const copy = pending.locale === "en-US" ? MESSAGES["en-US"] : MESSAGES["zh-CN"];
+  const riskTag = copy.tags[pending.category] ?? pending.category;
 
   return (
-    <div
-      style={{
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        width: "100vw",
-        height: "100vh",
-        padding: 12,
-        boxSizing: "border-box",
-        fontFamily:
-          '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif',
-      }}
-    >
-      <div
-        role="alertdialog"
-        aria-modal="true"
-        style={{
-          width: "100%",
-          borderRadius: 16,
-          background: "rgba(24, 24, 27, 0.96)",
-          color: "#fafafa",
-          border: "1px solid rgba(255, 255, 255, 0.14)",
-          boxShadow: "0 18px 40px rgba(0, 0, 0, 0.42)",
-          padding: 18,
-          boxSizing: "border-box",
-          display: "flex",
-          flexDirection: "column",
-          gap: 12,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-          }}
-        >
-          <span style={{ fontSize: 15, fontWeight: 600 }}>{text.title}</span>
-          <span
-            style={{
-              fontSize: 11,
-              fontWeight: 600,
-              padding: "3px 8px",
-              borderRadius: 999,
-              background: "rgba(245, 158, 11, 0.2)",
-              color: "#fbbf24",
-              whiteSpace: "nowrap",
-            }}
-          >
-            {categoryLabel}
-          </span>
+    <div style={STYLES.viewport}>
+      <div role="alertdialog" aria-modal="true" style={STYLES.card}>
+        <header style={STYLES.headerRow}>
+          <span style={STYLES.titleText}>{copy.heading}</span>
+          <span style={STYLES.categoryChip}>{riskTag}</span>
+        </header>
+
+        <p style={STYLES.bodyCopy}>{copy.body}</p>
+
+        <div style={STYLES.targetBox}>
+          <span style={STYLES.targetCaption}>{copy.targetCaption}</span>
+          <span style={STYLES.targetValue}>{pending.targetSummary}</span>
         </div>
 
-        <p style={{ margin: 0, fontSize: 12, lineHeight: 1.5, color: "rgba(255, 255, 255, 0.72)" }}>
-          {text.subtitle}
-        </p>
-
-        <div
-          style={{
-            borderRadius: 10,
-            background: "rgba(255, 255, 255, 0.06)",
-            padding: "8px 10px",
-            fontSize: 12,
-            display: "flex",
-            justifyContent: "space-between",
-            gap: 8,
-            overflow: "hidden",
-          }}
-        >
-          <span style={{ color: "rgba(255, 255, 255, 0.56)", flexShrink: 0 }}>
-            {text.targetLabel}
-          </span>
-          <span
-            style={{
-              fontWeight: 500,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-            }}
-          >
-            {request.targetSummary}
-          </span>
-        </div>
-
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            marginTop: 4,
-            gap: 10,
-          }}
-        >
-          <span style={{ fontSize: 12, color: "rgba(255, 255, 255, 0.65)" }}>
-            {text.countdown(remainingSeconds)}
-          </span>
-          <div style={{ display: "flex", gap: 8 }}>
+        <footer style={STYLES.footerRow}>
+          <span style={STYLES.countdownText}>{copy.formatTimer(secondsLeft)}</span>
+          <div style={STYLES.buttonGroup}>
             <button
-              onClick={() => respond(request.requestId, false)}
-              style={{
-                border: "1px solid rgba(255, 255, 255, 0.18)",
-                borderRadius: 8,
-                padding: "7px 14px",
-                background: "transparent",
-                color: "#fafafa",
-                fontSize: 12,
-                fontWeight: 500,
-                cursor: "pointer",
-              }}
               type="button"
+              style={STYLES.cancelBtn}
+              onClick={() => sendDecision(pending.requestId, false)}
             >
-              {text.cancel}
+              {copy.rejectLabel}
             </button>
             <button
-              onClick={() => respond(request.requestId, true)}
-              style={{
-                border: "none",
-                borderRadius: 8,
-                padding: "7px 14px",
-                background: "#dc2626",
-                color: "#ffffff",
-                fontSize: 12,
-                fontWeight: 600,
-                cursor: "pointer",
-              }}
               type="button"
+              style={STYLES.confirmBtn}
+              onClick={() => sendDecision(pending.requestId, true)}
             >
-              {text.confirm}
+              {copy.approveLabel}
             </button>
           </div>
-        </div>
+        </footer>
       </div>
     </div>
   );
 }
 
-const root = document.getElementById("root");
-if (root) {
-  createRoot(root).render(
+const mountNode = document.getElementById("root");
+if (mountNode) {
+  createRoot(mountNode).render(
     <StrictMode>
       <ScreenControlConfirmApp />
     </StrictMode>,

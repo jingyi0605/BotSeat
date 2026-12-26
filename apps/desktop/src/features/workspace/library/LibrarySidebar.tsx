@@ -11,8 +11,11 @@ import {
 } from "lucide-react";
 import type { AppMessageKey } from "../../../i18n";
 import type { WorkspaceApi } from "../../../lib/api-client";
+import { cn } from "../../../lib/cn";
 import type { LibraryEntryView, LibraryScope, LibraryScopeCounts } from "../../../lib/types";
 import { LibraryFileIcon } from "./LibraryFileIcon";
+
+const RECENT_COLLAPSED_CAP = 5;
 
 export interface LibrarySidebarProps {
   api: WorkspaceApi | null;
@@ -30,22 +33,33 @@ export interface LibrarySidebarProps {
   onToggle: () => void;
 }
 
-function countForScope(counts: LibraryScopeCounts | null, scope: LibraryScope): number | undefined {
+interface ScopeNavEntry {
+  id: LibraryScope;
+  labelKey: AppMessageKey;
+  Icon: typeof FolderOpen;
+}
+
+const BASE_SCOPE_ENTRIES: readonly ScopeNavEntry[] = [
+  { id: "all", labelKey: "libraryScopeAll", Icon: FolderOpen },
+  { id: "notes", labelKey: "libraryScopeNotes", Icon: FileText },
+  { id: "user_sent", labelKey: "libraryScopeUserSent", Icon: Send },
+  { id: "bot_sent", labelKey: "libraryScopeBotSent", Icon: Archive },
+];
+
+function getScopeCount(
+  counts: LibraryScopeCounts | null,
+  scope: LibraryScope,
+): number | undefined {
   if (!counts) return undefined;
-  switch (scope) {
-    case "all":
-      return counts.all;
-    case "notes":
-      return counts.notes;
-    case "user_sent":
-      return counts.userSent;
-    case "bot_sent":
-      return counts.botSent;
-    case "archived":
-      return counts.archived;
-    case "trash":
-      return counts.trash;
-  }
+  const table: Record<LibraryScope, number> = {
+    all: counts.all,
+    notes: counts.notes,
+    user_sent: counts.userSent,
+    bot_sent: counts.botSent,
+    archived: counts.archived,
+    trash: counts.trash,
+  };
+  return table[scope];
 }
 
 export function LibrarySidebar({
@@ -63,23 +77,21 @@ export function LibrarySidebar({
   onOpenRecent,
   onToggle,
 }: LibrarySidebarProps) {
-  const scopes: Array<{ id: LibraryScope; label: string; icon: typeof FolderOpen }> = [
-    { id: "all", label: t("libraryScopeAll"), icon: FolderOpen },
-    { id: "notes", label: t("libraryScopeNotes"), icon: FileText },
-    { id: "user_sent", label: t("libraryScopeUserSent"), icon: Send },
-    { id: "bot_sent", label: t("libraryScopeBotSent"), icon: Archive },
-  ];
-  if ((scopeCounts?.archived ?? 0) > 0 || scope === "archived") {
-    scopes.push({ id: "archived", label: t("libraryScopeArchived"), icon: ArchiveRestore });
-  }
+  const showArchivedScope = (scopeCounts?.archived ?? 0) > 0 || scope === "archived";
+  const navEntries: ScopeNavEntry[] = showArchivedScope
+    ? [...BASE_SCOPE_ENTRIES, { id: "archived", labelKey: "libraryScopeArchived", Icon: ArchiveRestore }]
+    : [...BASE_SCOPE_ENTRIES];
 
-  const visibleRecent = recentExpanded ? recentItems : recentItems.slice(0, 5);
-  const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose;
-  const toggleLabel = collapsed ? t("libraryExpandSidebar") : t("libraryCollapseSidebar");
+  const displayedRecents = recentExpanded
+    ? recentItems
+    : recentItems.slice(0, RECENT_COLLAPSED_CAP);
+  const collapseActionLabel = collapsed
+    ? t("libraryExpandSidebar")
+    : t("libraryCollapseSidebar");
 
   return (
     <aside
-      className={`library-sidebar ${collapsed ? "is-collapsed" : ""}`}
+      className={cn("library-sidebar", collapsed && "is-collapsed")}
       aria-label={t("libraryNavAria")}
     >
       <button
@@ -95,29 +107,32 @@ export function LibrarySidebar({
       </button>
 
       <nav className="library-scope-list" aria-label={t("libraryCategoriesAria")}>
-        {scopes.map(({ id, label, icon: Icon }) => (
-          <button
-            key={id}
-            type="button"
-            className="library-scope-item"
-            aria-current={scope === id ? "page" : undefined}
-            title={collapsed ? label : undefined}
-            onClick={() => onScopeChange(id)}
-          >
-            <Icon className="size-4 shrink-0" strokeWidth={1.7} />
-            {!collapsed && <span className="truncate">{label}</span>}
-            {!collapsed && (
-              <span className="library-scope-count">{countForScope(scopeCounts, id)}</span>
-            )}
-          </button>
-        ))}
+        {navEntries.map(({ id, labelKey, Icon }) => {
+          const text = t(labelKey);
+          return (
+            <button
+              key={id}
+              type="button"
+              className="library-scope-item"
+              aria-current={scope === id ? "page" : undefined}
+              title={collapsed ? text : undefined}
+              onClick={() => onScopeChange(id)}
+            >
+              <Icon className="size-4 shrink-0" strokeWidth={1.7} />
+              {!collapsed && <span className="truncate">{text}</span>}
+              {!collapsed && (
+                <span className="library-scope-count">{getScopeCount(scopeCounts, id)}</span>
+              )}
+            </button>
+          );
+        })}
       </nav>
 
       {!collapsed && (
         <section className="library-recent-section" aria-label={t("libraryRecentHeading")}>
           <div className="library-section-heading">
             <span>{t("libraryRecentHeading")}</span>
-            {recentItems.length > 5 && (
+            {recentItems.length > RECENT_COLLAPSED_CAP && (
               <button
                 type="button"
                 onClick={() => onRecentExpandedChange(!recentExpanded)}
@@ -126,19 +141,19 @@ export function LibrarySidebar({
               </button>
             )}
           </div>
-          {visibleRecent.length === 0 ? (
+          {displayedRecents.length === 0 ? (
             <p className="library-sidebar-empty">{t("libraryRecentEmpty")}</p>
           ) : (
             <div className="library-recent-list">
-              {visibleRecent.map((entry) => (
+              {displayedRecents.map((item) => (
                 <button
-                  key={entry.id}
+                  key={item.id}
                   type="button"
                   className="library-recent-item"
-                  onClick={() => onOpenRecent(entry)}
+                  onClick={() => onOpenRecent(item)}
                 >
-                  <LibraryFileIcon api={api} entry={entry} size="sm" />
-                  <span className="truncate">{entry.title}</span>
+                  <LibraryFileIcon api={api} entry={item} size="sm" />
+                  <span className="truncate">{item.title}</span>
                 </button>
               ))}
             </div>
@@ -152,15 +167,19 @@ export function LibrarySidebar({
           className="library-sidebar-toggle"
           onClick={onToggle}
           aria-expanded={!collapsed}
-          aria-label={toggleLabel}
-          title={toggleLabel}
+          aria-label={collapseActionLabel}
+          title={collapseActionLabel}
         >
-          <ToggleIcon className="size-4 shrink-0" strokeWidth={1.7} aria-hidden="true" />
+          {collapsed ? (
+            <PanelLeftOpen className="size-4 shrink-0" strokeWidth={1.7} aria-hidden="true" />
+          ) : (
+            <PanelLeftClose className="size-4 shrink-0" strokeWidth={1.7} aria-hidden="true" />
+          )}
           {!collapsed && <span>{t("libraryCollapse")}</span>}
         </button>
         <button
           type="button"
-          className={`library-trash-item ${scope === "trash" ? "is-selected" : ""}`}
+          className={cn("library-trash-item", scope === "trash" && "is-selected")}
           aria-current={scope === "trash" ? "page" : undefined}
           title={collapsed ? t("libraryScopeTrash") : undefined}
           onClick={() => onScopeChange("trash")}

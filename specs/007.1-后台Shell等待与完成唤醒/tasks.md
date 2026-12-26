@@ -19,7 +19,7 @@
 
 - [x] 1.1 扩展 `botseat-core` 契约、Tier 3 工具登记与唤醒提示词纯函数
   - 状态：DONE
-  - 这一步到底做什么：在 `botseat-core` 补齐 `SandboxAwaitShellRequest/Response`、`SandboxShellCompletion`、`ShellExecRequest` 扩展字段，将 `AwaitShell` 登记为 Tier 3 工具，并编写与 `OutcomeGo` 一致的唤醒提示词渲染函数。
+  - 这一步到底做什么：在 `botseat-core` 补齐 `SandboxAwaitShellRequest/Response`、`SandboxShellCompletion`、`ShellExecRequest` 扩展字段，将 `AwaitShell` 登记为 Tier 3 工具，并编写后台完成唤醒提示词渲染函数。
   - 做完你能看到什么：`botseat-core` 提供完整强类型契约与单一真源登记，顶层 Tier 1 工具清单保持不变。
   - 先依赖什么：无
   - 开始前先看：

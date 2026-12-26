@@ -6,7 +6,7 @@
 
 ## 简介
 
-与原版 OutcomeGo（`/Volumes/MacData/Users/jackson/Code/OutcomeGo`，HEAD `0f9a819b8`）对比，BotSeat-rs Tauri 桌面端（含托管 Web）仍存在三类差距：
+当前 BotSeat-rs Tauri 桌面端（含托管 Web）仍存在三类功能差距：
 
 1. **设置页“本地未实现”占位**：6 个设置行仍带有 `UnimplementedBadge`（“未实现”徽标），控件处于禁用状态。
 2. **服务端已具备、桌面端从未展示的功能**：插件草稿/来源（导入、导出、URL 拉取、安装测试、来源目录刷新）与位置共享（`/api/location*`）。

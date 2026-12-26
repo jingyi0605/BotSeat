@@ -108,7 +108,7 @@ describe("bot activity log", () => {
     createdAt: "2026-12-23T00:00:00Z",
   });
 
-  it("focuses failed, then running, then the last step (OutcomeGo order)", () => {
+  it("focuses failed, then running, then the last step", () => {
     expect(defaultOpId([op("a", "completed"), op("b", "running"), op("c", "failed")])).toBe("c");
     expect(defaultOpId([op("a", "completed"), op("b", "running")])).toBe("b");
     expect(defaultOpId([op("a", "completed"), op("b", "completed")])).toBe("b");

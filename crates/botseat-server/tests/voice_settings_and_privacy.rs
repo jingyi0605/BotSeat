@@ -577,7 +577,7 @@ async fn enterprise_space_redacts_settings_blocks_mutations_and_routes_voice_via
 }
 
 #[tokio::test]
-async fn voice_flat_OutcomeGo_settings_and_unified_note_transcription_end_to_end() {
+async fn voice_flat_settings_and_unified_note_transcription_end_to_end() {
     let _guard = VOICE_SETTINGS_TEST_LOCK.lock().await;
     let pool = setup_pool().await;
     let tmp = TempDir::new().unwrap();
@@ -620,7 +620,7 @@ async fn voice_flat_OutcomeGo_settings_and_unified_note_transcription_end_to_end
 
     let http = reqwest::Client::new();
 
-    // 1. Save flat OutcomeGo-compatible fields + unified transcribeNotes = true
+    // 1. Save flat top-level provider fields + unified transcribeNotes = true
     let put_res = http
         .put(format!("{base}/api/v0/server-settings/voice"))
         .json(&json!({

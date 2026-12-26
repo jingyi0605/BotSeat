@@ -48,7 +48,7 @@
 
 - [x] 1.3 更新 `email` 插件清单、技能与本地化文案
   - 状态：DONE
-  - 这一步到底做什么：将 `email` 清单对齐 `OutcomeGo`，声明 `ListEmailInboxes`、`SearchEmailThreads`、`ReadEmailThread`、`ReadEmailAttachment`（带完整 JSON Schema）、`host_only` 的 `send_reviewed_email`/`poll_new_mail` 及嵌入 `email-mailbox` 技能。
+  - 这一步到底做什么：完善 `email` 插件清单，声明 `ListEmailInboxes`、`SearchEmailThreads`、`ReadEmailThread`、`ReadEmailAttachment`（带完整 JSON Schema）、`host_only` 的 `send_reviewed_email`/`poll_new_mail` 及嵌入 `email-mailbox` 技能。
   - 做完你能看到什么：安装 `email` 插件后自动同步 `email-mailbox` 技能，Bot 仅看到 4 个只读工具，绝不泄露 `send_reviewed_email` / `poll_new_mail`。
   - 先依赖什么：1.2
   - 开始前先看：`requirements.md` 需求 2；`design.md` §3.3、§4.1
@@ -95,7 +95,7 @@
 
 - [x] 3.1 嵌入 `dingtalk-workspace` 真实上游资产、技能、脚本与 `usageTips`
   - 状态：DONE
-  - 这一步到底做什么：同步 `OutcomeGo/packages/plugins/dingtalk-workspace` 全部真实资产到 `crates/botseat-plugins/plugins/dingtalk-workspace/`，更新 `PluginManifest`（支持 `usageTips` 与 `installationSteps`）、`catalog.rs`（`v1.0.68` 四平台真实 SHA-256、双技能、8 条使用示例）及 `builtin_plugin_package_files`。
+  - 这一步到底做什么：在 `crates/botseat-plugins/plugins/dingtalk-workspace/` 嵌入 `dingtalk-workspace` 全部插件资产，更新 `PluginManifest`（支持 `usageTips` 与 `installationSteps`）、`catalog.rs`（`v1.0.68` 四平台真实 SHA-256、双技能、8 条使用示例）及 `builtin_plugin_package_files`。
   - 做完你能看到什么：安装 `dingtalk-workspace` 后自动同步 `dingtalk-setup` 与 `dingtalk-workspace` 两个完整技能，`/api/plugins` 返回 `usageTips`，服务端可取得全部 7 个脚本文件。
   - 先依赖什么：无
   - 开始前先看：`requirements.md` 需求 5；`design.md` §4.1
@@ -151,7 +151,7 @@
 
 - [x] 4.2 委派独立 Agent 执行复核闭环（最多 2 轮）并整改
   - 状态：DONE
-  - 这一步到底做什么：委派独立审查 Subagent 对照 `requirements.md`、`design.md`、工具注入规范和 `OutcomeGo` 原版逐项代码复核，修复发现的问题并完成复审。
+  - 这一步到底做什么：委派独立审查 Subagent 对照 `requirements.md`、`design.md` 与工具注入规范逐项代码复核，修复发现的问题并完成复审。
   - 做完你能看到什么：独立复核无阻塞项，整改全部回归通过。
   - 先依赖什么：4.1
   - 开始前先看：`requirements.md` 需求 6 / 验收 6.2

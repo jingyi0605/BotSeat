@@ -25,7 +25,7 @@
 ### In Scope
 
 - `TaskConfiguration` / `ExecutorProfile` 纯契约数据结构、严格校验与脱敏逻辑；
-- `GET /api/server-settings/tasks` 与 `PATCH /api/server-settings/tasks`（兼容 `/api/v0/server-settings/tasks`），与 `OutcomeGo` 保持一致的 JSON 形态；
+- `GET /api/server-settings/tasks` 与 `PATCH /api/server-settings/tasks`（兼容 `/api/v0/server-settings/tasks`），提供标准 JSON 契约；
 - PG17 `system_settings(namespace = 'tasks')` 持久化与 `subagents` 执行器档案/推理快照字段迁移；
 - `Task` 子代理分派与 Worker 执行时解析所选/默认执行器档案（模型、服务商、推理等级）并校验 `graphicalAvailable`；
 - 在目录构建期（每 Epoch 冻结一次）全局过滤 `disabledToolIdentifiers`，严禁暴露停用工具给机器人（涵盖 Tier 1 直出、Tier 2 预载、Tier 3 动态目录、`FindTools`、`CallTool` 及服务端内部工具路由）；
@@ -42,7 +42,7 @@
 
 ### 需求 1：TaskConfiguration 契约与严格校验
 
-**用户故事：** 作为系统用户与 API 调用方，我希望任务配置具有确定、严格且与 `OutcomeGo` 兼容的数据校验规则，以便错误配置在保存前即被清晰拒绝。
+**用户故事：** 作为系统用户与 API 调用方，我希望任务配置具有确定、严格的数据校验规则，以便错误配置在保存前即被清晰拒绝。
 
 #### 验收标准
 

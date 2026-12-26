@@ -485,8 +485,7 @@ pub async fn dispatch_builtin_connector_tool(
             let profile = get_cfg(values, secrets, "HA_ACCESS_PROFILE");
             let allowed_hr = get_cfg(values, secrets, "HA_ALLOWED_HIGH_RISK_DOMAINS");
             let watch_rules = get_cfg(values, secrets, "HA_WATCH_RULES");
-            let state_dir = get_cfg(values, secrets, "BOTSEAT_PLUGIN_STATE_DIR")
-                .or_else(|| get_cfg(values, secrets, "OUTCOMEGO_PLUGIN_STATE_DIR"));
+            let state_dir = get_cfg(values, secrets, "BOTSEAT_PLUGIN_STATE_DIR");
             let cfg = HaConfig::new(
                 &base,
                 token,

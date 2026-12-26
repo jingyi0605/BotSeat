@@ -1,5 +1,5 @@
 //! Private per-account WhatsApp inbound event loopback HMAC webhook receiver and durable outbox
-//! (`Spec 010.5`, matching `OutcomeGo/packages/plugins/whatsapp/connector/inbound-events.ts`).
+//! (`Spec 010.5`).
 //!
 //! - Binds strictly to `127.0.0.1:0` with a random 32-byte per-process HMAC secret
 //! - Verifies `X-Wacli-Signature: sha256=<64hex>` in constant time (512 KiB body cap)
@@ -521,7 +521,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_incoming_event_filters_and_normalizes_matching_OutcomeGo() {
+    fn parse_incoming_event_filters_and_normalizes_payloads() {
         let now = Utc::now();
         // Valid direct text message
         let valid = json!({

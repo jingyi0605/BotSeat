@@ -1,7 +1,6 @@
 //! Bot Computer side DingTalk Workspace (`dws`) runtime (`Spec 010.3`).
-//! Mirrors `OutcomeGo/apps/computer/src/dingtalk.ts`: credentials and DWS execution stay
-//! strictly on the Bot Computer; only official browser authorization challenges and
-//! sanitized status/prompt snapshots cross the control plane.
+//! Credentials and DWS execution stay strictly on the Bot Computer; only official browser
+//! authorization challenges and sanitized status/prompt snapshots cross the control plane.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};

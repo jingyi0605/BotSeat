@@ -19,7 +19,7 @@
 
 - [x] 1.1 在 `botseat-core` 实现 `TaskConfiguration`、`ExecutorProfile`、校验、企业守卫与工具停用匹配
   - 状态：DONE
-  - 这一步到底做什么：新增 `task_config.rs`，定义与 `OutcomeGo` 一致的 JSON 契约、严格/宽松解析、工具标识符匹配、执行器档案解析与提示词渲染；在 `WorkspaceModelGuard` 增加企业读写守卫与脱敏函数；扩展 `FrozenToolPlan` 与 `Subagent` 可选字段；新增 `SETTINGS_TASKS_UPDATED` 事件主题。
+  - 这一步到底做什么：新增 `task_config.rs`，定义 `TaskConfiguration` / `ExecutorProfile` JSON 契约、严格/宽松解析、工具标识符匹配、执行器档案解析与提示词渲染；在 `WorkspaceModelGuard` 增加企业读写守卫与脱敏函数；扩展 `FrozenToolPlan` 与 `Subagent` 可选字段；新增 `SETTINGS_TASKS_UPDATED` 事件主题。
   - 做完你能看到什么：`botseat-core` 单元测试覆盖所有合法/非法配置、企业隔离与工具匹配边界并全部通过。
   - 先依赖什么：无
   - 开始前先看：

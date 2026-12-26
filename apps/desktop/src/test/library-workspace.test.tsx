@@ -32,7 +32,7 @@ function installMemoryLocalStorage() {
   });
 }
 
-describe("LibraryWorkspace (OutcomeGo 1:1 replication)", () => {
+describe("LibraryWorkspace", () => {
   beforeEach(() => {
     installMemoryLocalStorage();
   });

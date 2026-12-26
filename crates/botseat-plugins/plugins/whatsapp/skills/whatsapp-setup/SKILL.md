@@ -1,31 +1,32 @@
 ---
 name: whatsapp-setup
-description: Check WhatsApp sync and history coverage, explain account-settings linking, recover a disconnected session, or remove the device.
+description: Diagnose WhatsApp sync and archive coverage, guide QR linking in account settings, restore disconnected sessions, or unlink an account.
 ---
 
-# WhatsApp setup and recovery
+# WhatsApp Setup and Recovery
 
-Use the intended WhatsApp account's tools. Each BotSeat WhatsApp account has a private linked-device session and message store on the bot computer. Connector availability means the tools are connected; it does not establish that WhatsApp is paired. Start with `connection_status`.
+Always run diagnostics against the target WhatsApp account's tools. On the bot computer, every BotSeat WhatsApp account maintains an isolated linked-device session and local archive. Seeing the plugin's MCP tools online only confirms connector transport is up, not that a phone is paired—always begin with `connection_status`.
 
-## Link a device
+## Pairing a Device via Account Settings
 
-Direct the user to the intended WhatsApp account in BotSeat plugin settings and choose Connect / Start QR pairing. The shared account-settings view shows the live QR, updates rotations automatically, and offers Cancel and Refresh QR. On the phone, use WhatsApp → Linked devices → Link a device. The profile QR scanner does not link devices. Keep WhatsApp open while approval and initial sync finish.
+Guide the user to open the target account under BotSeat plugin settings and select **Connect / Start QR pairing**. That settings panel displays the live QR code, rotates it automatically, and provides **Cancel** and **Refresh QR** controls. On the handset, navigate to **WhatsApp → Linked devices → Link a device** (scanning from the profile QR screen will not pair a device) and keep WhatsApp open until approval and initial sync finish.
 
-Linking is managed by BotSeat. Do not invoke hidden lifecycle tools, render QR codes in chat, ask for a phone number or code, install another client, or read private state. A new code stops the old approval before starting another. Codes expire within a fixed ten-minute attempt; a temporarily missing QR can mean rotation or bootstrap is underway. Check `connection_status` without claiming that stored keys alone establish readiness.
+BotSeat owns the entire pairing flow:
+- Never invoke hidden lifecycle tools, emit QR codes inside chat, prompt for a phone number or pairing code, install an external WhatsApp client, or inspect private session files.
+- Starting a fresh pairing attempt cancels the prior pending approval. Each attempt runs on a fixed ten-minute expiration timer; a momentarily blank QR area usually indicates startup or code rotation. Verify readiness through `connection_status` rather than assuming saved credentials mean the session is live.
+- If the handset displays **"Check your connection"**, review public status fields (`pairing_running`, `connection_state`, `pairing.requires_rescan`, `qr_secret_rotated`). Fresh codes appear automatically in settings, and a quick phone error by itself does not prove a network outage or passkey block. When the phone reports it cannot link devices right now, have the user cancel pairing in settings, respect any cooldown shown by WhatsApp, and wait until they confirm linking is available again before retrying.
+- Passkey-protected device linking is not supported upstream. Report that limitation clearly so the user can review their Linked devices settings rather than cycling QR codes repeatedly.
 
-If WhatsApp says "Check your connection", inspect public diagnostics such as `pairing_running`, `connection_state`, `pairing.requires_rescan`, and `qr_secret_rotated`. Codes refresh in account settings. An immediate phone error alone does not establish a passkey requirement or network failure. If the phone says it cannot link devices right now, direct the user to cancel in settings and follow any waiting period shown by WhatsApp. Wait for them to report that linking is available before trying again.
+Once the phone approves the link, BotSeat waits for both the send delegate and background sync to become ready, while older history may continue arriving afterward. Confirm health via `connection_status` and a known thread without asserting the archive is exhaustive. Avoid disrupting healthy sessions during routine updates or restart checks.
 
-After approval, BotSeat waits until continuous sync and the send delegate are ready. Initial history can still arrive afterward. Check `connection_status` and a known conversation without claiming complete history. Preserve working sessions during routine updates and restart tests.
+## Sync Recovery and Archive Diagnostics
 
-## Recover sync and inspect history
+- **Logged out or unauthenticated (`logged_out`):** Have the user re-link the account in BotSeat settings; devices revoked on the phone must be paired anew.
+- **Authenticated but stopped or offline:** Review `connection_status` and call `restart_sync` when recovery is requested. Wait for startup to finish before attempting sends—send tools explicitly state when no attempt was made due to sync not being ready.
+- **Verifying real health:** An active worker process and recent timestamp alone do not guarantee an up-to-date or complete store. Examine `local_health`, source metadata on query results, and `history_coverage`. When another process holds the store lock, a local doctor reporting `connected: false` does not by itself mean background sync has stopped.
+- **Storage limits:** If sync pauses or warns about capacity, explain both the configured message cap and the 512 MB database ceiling. Never purge retained history automatically to unblock sync; an admin may adjust the configured message cap under account settings if that threshold was reached.
+- **Fetching older history:** On an explicit backfill request, first check `history_coverage` and resolve the target chat. Call `backfill_history` to pull a bounded batch from the primary phone (this briefly pauses and restarts live sync). Begin with a single call requesting 50 messages. Because the handset must be online and still hold those messages, a timeout or empty batch does not prove messages were deleted—do not loop backfill calls endlessly.
 
-- `logged_out` or unauthenticated: direct the user to reconnect this account in BotSeat settings. Revoked devices require linking again.
-- Authenticated but stopped or disconnected: inspect status and use `restart_sync` for a requested recovery. Allow startup to complete before sending; the tool explicitly reports when no send was attempted because sync is not ready.
-- A running process and an activity timestamp do not prove a fresh, complete archive. Inspect `local_health`, result source metadata, and `history_coverage`; do not interpret a local doctor's `connected: false` under another process's store lock as proof that background sync is offline.
-- Storage-limit warning or stopped sync at a limit: explain the configured message limit and 512 MB database cap. Keep retained history; do not delete it automatically to make sync resume. The administrator can raise the message limit in account settings when that is the reached limit.
-- For an explicit older-history request, inspect `history_coverage` and resolve the chat first. `backfill_history` requests a bounded batch from the primary phone, briefly pauses sync, and resumes it afterwards. Start with one request and 50 messages. The phone must be online and retain the history; a timeout or missing batch does not prove deletion. Do not loop indefinitely.
-- Passkey-gated linking is currently unsupported upstream. Relay the failure and let the user inspect their Linked devices flow; do not cycle QR codes indefinitely.
+## Disconnecting vs. Removing an Account
 
-## Unlink and remove
-
-For an explicit removal request, direct the user to remove the account in BotSeat plugin settings. BotSeat stops the connector and deletes its managed private session and retained archive. Disconnect preserves that state for reconnection. The user can revoke the linked device from WhatsApp → Linked devices. Removing local state does not delete the primary WhatsApp account or its phone history. User-exported attachments in the configured media folder (`WHATSAPP_MEDIA_ROOT`, default `/data/plugin-media`) remain there.
+When the user explicitly asks to remove WhatsApp, direct them to delete the account from BotSeat's plugin settings page. Removal halts the connector and erases BotSeat's managed private session and local message archive, whereas **Disconnect** retains that state for later reconnection. The user may also revoke the companion device from **WhatsApp → Linked devices** on their phone. Deleting BotSeat's local data leaves the primary WhatsApp account and handset history untouched, and any attachments already exported into `WHATSAPP_MEDIA_ROOT` (default `/data/plugin-media`) remain on disk.

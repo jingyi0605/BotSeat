@@ -383,7 +383,7 @@ export function SettingsView({
 }
 
 /**
- * Floating Settings Modal dialog inspired by OutcomeGo's `SettingsPanel`.
+ * Floating Settings Modal dialog.
  * Opens over the active workspace without replacing the current conversation or view.
  */
 export function SettingsModal({ open, onOpenChange, ...viewProps }: SettingsModalProps) {

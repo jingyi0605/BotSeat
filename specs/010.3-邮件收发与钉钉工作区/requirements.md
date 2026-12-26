@@ -4,7 +4,7 @@
 
 ## 简介
 
-在 `Spec 010` 完成插件基础设施后，`FP-074` 仍有两项关键原生连接能力未与 `OutcomeGo`（`0f9a819b8`）对齐：
+在 `Spec 010` 完成插件基础设施后，`FP-074` 仍有两项关键原生连接能力尚未补齐：
 
 1. **邮箱插件（`email`）**：当前仅支持通过 `SMTP_GATEWAY_URL` 转发 HTTP 请求，缺少原生 IMAP/SMTP over TLS 客户端、收件箱线程检索、会话与附件读取、连接登录探活、Bot 侧 `DraftExternalMessage` 内部工具接线，以及新邮件轮询到 `AutomationQueueHandler` 唤醒 Bot 的闭环（当前内置邮箱连接既未被轮询，`plugin_event_routine` 队列任务也会被消费者静默忽略）。
 2. **钉钉个人工作区（`dingtalk-workspace`）**：当前仅有占位清单与 `botseat-computer` 的 echo 占位路由，缺少真实 `v1.0.68` 上游资产与脚本、Computer 端 `DingTalkRuntime`、Server 端 `/api/plugins/dingtalk-workspace/runtime` 路由以及桌面端设置与交互式设备流授权面板。

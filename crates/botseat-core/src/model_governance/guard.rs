@@ -156,8 +156,8 @@ impl WorkspaceModelGuard {
     }
 
     /// Reject `executorProfiles` / `defaultExecutorProfile` writes in enterprise mode while still
-    /// permitting non-model task settings (`graphicalAvailable`, `disabledToolIdentifiers`),
-    /// matching `OutcomeGo`'s `assertTaskSettingsWritable` semantics 1:1 (`Spec 005.3`).
+    /// permitting non-model task settings (`graphicalAvailable`, `disabledToolIdentifiers`)
+    /// per `Spec 005.3`.
     pub fn assert_task_settings_writable(
         space_type: SpaceType,
         input: &Value,

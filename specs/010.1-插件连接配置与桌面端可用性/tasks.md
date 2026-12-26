@@ -254,9 +254,9 @@
   - 对应设计：§4
 
 - [ ] 4.4 独立复核与整改（最多 2 轮）
-  - 状态：IN_PROGRESS（已完成与参考实现 `OutcomeGo` 的全量逻辑对照与偏差修正，对照表见 `docs/OutcomeGo-对照.md`；仍待真实验收解除阻塞后完成最终独立复核）
+  - 状态：IN_PROGRESS（已完成全量插件连接配置核对与偏差修正，核对清单见 `docs/20261223-功能核对清单.md`；仍待真实验收解除阻塞后完成最终独立复核）
   - 这一步到底做什么：由独立 Agent 对照需求逐条复核代码与验收记录，整改后再复核，最多 2 轮；不得自行宣布 Spec 结束。
-  - 做完你能看到什么：复核结论写入 `docs/acceptance-result.md`，`OutcomeGo` 逻辑对照写入 `docs/OutcomeGo-对照.md`，所有任务状态已回写。
+  - 做完你能看到什么：复核结论写入 `docs/acceptance-result.md`，功能与架构核对清单写入 `docs/20261223-功能核对清单.md`，所有任务状态已回写。
   - 先依赖什么：4.3
   - 开始前先看：`requirements.md`、`design.md`、`docs/acceptance-result.md`
   - 主要改哪里：`tasks.md` 与整改涉及文件

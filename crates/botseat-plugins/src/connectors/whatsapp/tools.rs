@@ -1,5 +1,5 @@
 //! Full WhatsApp MCP tool definitions, argument validation, result paging (`read_result`),
-//! and dispatch (`Spec 010.5`, exact parity with `OutcomeGo/packages/plugins/whatsapp/connector/tools.ts`).
+//! and dispatch (`Spec 010.5`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, LazyLock};
@@ -551,7 +551,7 @@ pub async fn dispatch_whatsapp_tool(
         CoreError::validation("invalid_tool_args", "Tool arguments must be a JSON object")
     })?;
 
-    // Host-only event long-poll returns structuredContent directly (matching OutcomeGo server.ts)
+    // Host-only event long-poll returns structuredContent directly.
     if tool_name == "whatsapp_poll_events" {
         let Some(ref inbound) = account.inbound_events else {
             return Err(CoreError::not_found(

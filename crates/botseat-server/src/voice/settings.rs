@@ -812,7 +812,7 @@ impl VoiceSettingsService {
             }
         }
 
-        // Provider secret updates (nested `providers.*` + flat OutcomeGo-compatible fields)
+        // Provider secret updates (nested `providers.*` and flat top-level fields)
         if let Some(provs) = obj.get("providers").and_then(Value::as_object) {
             apply_provider_update(secret, provs.get("volcengine"), &mut next.volcengine)?;
             apply_provider_update(secret, provs.get("deepgram"), &mut next.deepgram)?;
@@ -830,7 +830,7 @@ impl VoiceSettingsService {
                 }
             }
         }
-        // Flat OutcomeGo-compatible provider fields (omit = keep, null = delete, string = update)
+        // Flat top-level provider fields (omit = keep, null = delete, string = update)
         if let Some(v) = obj.get("volcengineApiKey") {
             apply_key_mutation(secret, v, &mut next.volcengine.encrypted_api_key)?;
         }

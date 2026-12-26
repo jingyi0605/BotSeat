@@ -3,7 +3,7 @@
 //!   `pause`, `resume` recomputing future `next_run_at`, `delete`), Chinese-name non-empty slug,
 //!   and rejection of one-time fixed ISO date with `CreateOutcome(scheduled_once)` guidance
 //! - `ReadSkill` (managed `routines` without sandbox + saved skills) & `UpdateSkill` (`write`/`delete` + duplicate guard)
-//! - `UpdateProfile`, `UpdateMemory` OutcomeGo `type` compatibility, `TodoWrite(merge)`
+//! - `UpdateProfile`, `UpdateMemory` shorthand `type` mapping, `TodoWrite(merge)`
 //! - `CreateOutcome(kind="scheduled_once")` bridging to `outcome_work_items` + reschedule/cancel invalidation
 //! - `QueryOutcomes` / `ListOutcomes`, `ReadTranscript` (`session`, sibling bot, `before`/`next_before`), `ReadAgentActivity`
 
@@ -413,7 +413,7 @@ async fn read_update_skill_memory_todo_outcome_scheduled_once_and_transcript_too
     .await;
     assert_eq!(del_skill["ok"], true);
 
-    // 3. UpdateMemory OutcomeGo `type: shared_profile` compatibility & TodoWrite(merge)
+    // 3. UpdateMemory shorthand `type: shared_profile` mapping & TodoWrite(merge)
     let mem_res = response_json(
         app.send(internal_tool_req(
             &app,

@@ -2475,61 +2475,76 @@ fn probe_docker_inside_managed(
 
 const LIMA_DOCKER_PROVISION_SCRIPT: &str = r#"#!/bin/sh
 set -eu
-if [ -x /usr/bin/docker ] && /usr/bin/docker compose version >/dev/null 2>&1; then
+
+DOCKER_BIN="/usr/bin/docker"
+APT_PKGS="ca-certificates docker.io docker-compose-v2"
+
+docker_is_installed() {
+  [ -x "$DOCKER_BIN" ] && "$DOCKER_BIN" compose version >/dev/null 2>&1
+}
+
+if docker_is_installed; then
   systemctl enable --now docker.service
   exit 0
 fi
+
 export DEBIAN_FRONTEND=noninteractive
-install_docker() {
-  attempt=1
-  while [ "$attempt" -le 3 ]; do
-    if apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates docker.io docker-compose-v2; then
+
+run_apt_install() {
+  for try in 1 2 3; do
+    if apt-get -qq update && apt-get -yq --no-install-recommends install $APT_PKGS; then
       return 0
     fi
-    if [ "$attempt" -lt 3 ]; then
-      sleep $((attempt * 2))
+    if [ "$try" -lt 3 ]; then
+      sleep $((try * 2))
     fi
-    attempt=$((attempt + 1))
   done
   return 1
 }
-cp /etc/apt/sources.list /etc/apt/sources.list.orig
-if command -v curl >/dev/null 2>&1; then
-  arch="$(dpkg --print-architecture)"
-  if [ "$arch" = "arm64" ]; then
-    orig_host="ports.ubuntu.com"
-    repo_path="ubuntu-ports"
+
+select_fastest_apt_mirror() {
+  command -v curl >/dev/null 2>&1 || return 0
+  if [ "$(dpkg --print-architecture)" = "arm64" ]; then
+    default_host="ports.ubuntu.com"
+    archive_dir="ubuntu-ports"
   else
-    orig_host="archive.ubuntu.com"
-    repo_path="ubuntu"
+    default_host="archive.ubuntu.com"
+    archive_dir="ubuntu"
   fi
-  best_mirror=""
-  best_ms=999999
-  for host in "$orig_host" mirrors.aliyun.com mirrors.tuna.tsinghua.edu.cn mirrors.ustc.edu.cn; do
-    t="$(curl -fsS -o /dev/null --connect-timeout 2 --max-time 3 -w '%{time_total}' "http://${host}/${repo_path}/dists/jammy-updates/Release" 2>/dev/null || true)"
-    if [ -n "$t" ]; then
-      ms="$(awk "BEGIN { printf \"%d\", ($t * 1000) }")"
-      if [ "$ms" -lt "$best_ms" ]; then
-        best_ms="$ms"
-        best_mirror="$host"
-      fi
+  chosen_host=""
+  fastest_ms=999999
+  candidate_hosts="$default_host mirrors.ustc.edu.cn mirrors.aliyun.com mirrors.tuna.tsinghua.edu.cn"
+  for mirror in $candidate_hosts; do
+    elapsed="$(curl -fsS -o /dev/null --connect-timeout 2 --max-time 3 -w '%{time_total}' "http://${mirror}/${archive_dir}/dists/jammy-updates/Release" 2>/dev/null || true)"
+    [ -n "$elapsed" ] || continue
+    ms="$(awk "BEGIN { printf \"%d\", ($elapsed * 1000) }")"
+    if [ "$ms" -lt "$fastest_ms" ]; then
+      fastest_ms="$ms"
+      chosen_host="$mirror"
     fi
   done
-  if [ -n "$best_mirror" ] && [ "$best_mirror" != "$orig_host" ]; then
-    sed -i "s|https\?://[^/]*/${repo_path}|http://${best_mirror}/${repo_path}|g" /etc/apt/sources.list
+  if [ -n "$chosen_host" ] && [ "$chosen_host" != "$default_host" ]; then
+    sed -i "s|https\?://[^/]*/${archive_dir}|http://${chosen_host}/${archive_dir}|g" /etc/apt/sources.list
   fi
-fi
-if ! install_docker; then
+}
+
+cp /etc/apt/sources.list /etc/apt/sources.list.orig
+select_fastest_apt_mirror
+if ! run_apt_install; then
   cp /etc/apt/sources.list.orig /etc/apt/sources.list
-  install_docker
+  run_apt_install
 fi
 systemctl enable --now docker.service
 "#;
 
 const LIMA_DOCKER_PROBE_SCRIPT: &str = r#"#!/bin/sh
 set -eu
-/usr/bin/sudo -n /usr/bin/docker --host=unix:///var/run/docker.sock info >/dev/null 2>&1
-/usr/bin/sudo -n /usr/bin/docker --host=unix:///var/run/docker.sock compose version >/dev/null 2>&1
+DOCKER_SOCK="unix:///var/run/docker.sock"
+run_docker_check() {
+  /usr/bin/sudo -n /usr/bin/docker --host="$DOCKER_SOCK" "$@" >/dev/null 2>&1
+}
+run_docker_check info
+run_docker_check compose version
 "#;
 
 /// Build Apple Virtualization (`vz`) Lima configuration (valid YAML via JSON) bound to a verified
@@ -2631,7 +2646,9 @@ provision:
       #!/bin/sh
       set -eux
       if ! command -v docker >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates docker.io docker-compose-v2
+        APT_PKGS="ca-certificates docker.io docker-compose-v2"
+        DEBIAN_FRONTEND=noninteractive apt-get -qq update
+        DEBIAN_FRONTEND=noninteractive apt-get -yq --no-install-recommends install $APT_PKGS
       fi
       systemctl enable --now docker
 "#
@@ -2729,7 +2746,7 @@ mod tests {
         assert_eq!(spec.env.get("WSL_UTF8").map(String::as_str), Some("1"));
     }
 
-    // --- Stage 5 recovery & compatibility tests (mirroring OutcomeGo managed-engine.test.ts) ---
+    // --- Stage 5 recovery & compatibility tests ---
 
     use crate::config::manifest::InstallationManifest;
     use crate::process::{CommandOutput, MockCommandRunner};
@@ -2768,8 +2785,8 @@ mod tests {
         let raw = build_lima_vz_config(dir, img, 16 * 1024 * 1024 * 1024, 8, 8787);
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let script = parsed["provision"][0]["script"].as_str().unwrap();
-        assert!(script.contains(r#"while [ "$attempt" -le 3 ]; do"#));
-        assert!(script.contains("sleep $((attempt * 2))"));
+        assert!(script.contains("for try in 1 2 3; do"));
+        assert!(script.contains("sleep $((try * 2))"));
         assert!(script.contains("mirrors.aliyun.com"));
         assert!(script.contains("cp /etc/apt/sources.list.orig /etc/apt/sources.list"));
     }

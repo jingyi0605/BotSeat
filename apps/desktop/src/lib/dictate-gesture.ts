@@ -1,24 +1,25 @@
 /**
- * Hold-to-dictate / double-press hands-free gesture for a held key such as standalone Fn
- * (Spec 012.1 requirement 5; ported from the original `hooks/dictate-gesture.ts`).
+ * Dual-mode dictation key state machine supporting push-to-hold and quick
+ * double-tap hands-free capture (e.g., bound to a standalone Fn key).
  *
- * - Hold it: records while held; letting go transcribes.
- * - Press it twice quickly: keeps recording hands-free until it is pressed again.
- *
- * The first press starts the microphone at once (a hold needs it); released quickly, the
- * recording waits a moment for the second press and is dropped quietly if none comes.
+ * Behavior summary:
+ * - Holding the key records while depressed and submits on release.
+ * - Tapping twice within the double-tap window locks recording open until a
+ *   subsequent key press concludes it.
+ * - Because capture starts immediately on key-down, a lone short tap silently
+ *   discards the recording once the double-tap window expires.
  */
 
-/** A press shorter than this is a tap (half of a double press), not a hold. */
+/** Maximum press duration (ms) classified as a tap rather than a hold. */
 export const DICTATE_TAP_MS = 300;
-/** How soon the second press of a double press must come. */
+/** Window (ms) after releasing a tap to detect the second tap for hands-free lock. */
 export const DICTATE_DOUBLE_MS = 350;
-/** Recordings shorter than this would only report "too short": they are dropped quietly. */
+/** Minimum recording duration (ms) below which hands-free stops cancel quietly. */
 export const DICTATE_MIN_RECORDING_MS = 400;
 
 export interface DictateTarget {
   state(): string;
-  /** Recording, or about to (the microphone is being opened). */
+  /** True while microphone acquisition or recording is in flight. */
   active(): boolean;
   start(): void;
   stop(): void;
@@ -32,73 +33,97 @@ export interface DictateGesture {
   reset(): void;
 }
 
+type GesturePhase = "idle" | "holding" | "tapWindow" | "locked";
+
 export function createDictateGesture(
   target: DictateTarget,
-  now: () => number = Date.now,
+  clock: () => number = Date.now,
 ): DictateGesture {
-  let mode: "idle" | "holding" | "waiting" | "handsFree" = "idle";
-  let pressedAt = 0;
-  let waitTimer: ReturnType<typeof setTimeout> | undefined;
-  const clearWait = () => {
-    if (waitTimer) clearTimeout(waitTimer);
-    waitTimer = undefined;
+  let phase: GesturePhase = "idle";
+  let downTimestamp = 0;
+  let tapWindowTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const cancelTapTimer = () => {
+    if (tapWindowTimer !== null) {
+      clearTimeout(tapWindowTimer);
+      tapWindowTimer = null;
+    }
   };
-  const finish = () => {
-    if (target.state() === "requesting" || target.elapsedMs() < DICTATE_MIN_RECORDING_MS) {
+
+  const concludeRecording = () => {
+    const tooShort = target.elapsedMs() < DICTATE_MIN_RECORDING_MS;
+    if (target.state() === "requesting" || tooShort) {
       target.cancel();
     } else {
       target.stop();
     }
   };
 
+  const armDoubleTapWindow = () => {
+    phase = "tapWindow";
+    tapWindowTimer = setTimeout(() => {
+      tapWindowTimer = null;
+      if (phase !== "tapWindow") return;
+      phase = "idle";
+      if (target.active()) {
+        target.cancel();
+      }
+    }, DICTATE_DOUBLE_MS);
+  };
+
   return {
     press() {
-      // Esc, an error or the mic button may have ended it meanwhile.
-      if (mode !== "idle" && mode !== "holding" && !target.active()) {
-        clearWait();
-        mode = "idle";
+      // Reconcile if recording was aborted externally (Escape, mic toggle, or error).
+      if ((phase === "tapWindow" || phase === "locked") && !target.active()) {
+        cancelTapTimer();
+        phase = "idle";
       }
-      if (mode === "handsFree") {
-        mode = "idle";
-        finish();
+
+      if (phase === "locked") {
+        phase = "idle";
+        concludeRecording();
         return;
       }
-      if (mode === "waiting") {
-        // The second press: keep going, hands-free.
-        clearWait();
-        mode = "handsFree";
+
+      if (phase === "tapWindow") {
+        cancelTapTimer();
+        phase = "locked";
         return;
       }
-      if (mode === "holding" || target.state() === "processing") return;
+
+      if (phase === "holding" || target.state() === "processing") {
+        return;
+      }
+
       if (target.active()) {
-        // Started another way (the mic button): the key ends it.
-        finish();
+        // Recording began outside this gesture (e.g., mic button); press ends it.
+        concludeRecording();
         return;
       }
-      mode = "holding";
-      pressedAt = now();
+
+      phase = "holding";
+      downTimestamp = clock();
       target.start();
     },
+
     release() {
-      if (mode !== "holding") return;
-      if (now() - pressedAt >= DICTATE_TAP_MS) {
-        // A deliberate hold always ends as a recording.
-        mode = "idle";
-        if (target.state() === "requesting") target.cancel();
-        else target.stop();
+      if (phase !== "holding") return;
+      const heldDuration = clock() - downTimestamp;
+      if (heldDuration >= DICTATE_TAP_MS) {
+        phase = "idle";
+        if (target.state() === "requesting") {
+          target.cancel();
+        } else {
+          target.stop();
+        }
         return;
       }
-      mode = "waiting";
-      waitTimer = setTimeout(() => {
-        waitTimer = undefined;
-        if (mode !== "waiting") return;
-        mode = "idle";
-        if (target.active()) target.cancel();
-      }, DICTATE_DOUBLE_MS);
+      armDoubleTapWindow();
     },
+
     reset() {
-      clearWait();
-      mode = "idle";
+      cancelTapTimer();
+      phase = "idle";
     },
   };
 }

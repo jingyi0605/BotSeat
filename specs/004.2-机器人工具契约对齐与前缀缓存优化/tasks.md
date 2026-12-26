@@ -26,11 +26,11 @@
 
 ## 阶段 1：最终生效契约资产单一真源与核心加载基座
 
-- [x] 1.1 编写最终生效契约导出脚本并生成 `botseat-core` 静态资产
+- [x] 1.1 建立 `botseat-core` 静态契约资产真源与校验脚本
   - 状态：DONE
-  - 这一步到底做什么：编写导出脚本，求值并导出 `/Volumes/MacData/Users/jackson/Code/OutcomeGo` 经运行时适配后的**最终生效资产**：
-    1. 工具契约（来自 `tool-contracts.ts` 与 `outcome-chat.ts`，固定上游版本、移除 `WebSearch` 动态当天日期、将模型可见引用统一替换为 `FindTools`/`CallTool`，并显式保留 Spec 016 `SendToUser(presentation/question/secret)`、Spec 018 `SendToUser(file/desktop_job)` 与 `ReadChannelAttachment`、Spec 011 `GetTokenUsage` 与企业模板边界，新增 `ReadSkill` 与 `UpdateRoutine(list)`）；
-    2. 完整组装后的平台系统提示词（合并 `platform.json` 与 `platform-system-prompt.ts` 的 `## Routines`、`## Skills`、`## Enterprise Templates` 等段落）；
+  - 这一步到底做什么：在 `crates/botseat-core/assets/` 建立并维护**最终生效静态资产**，并配备 `scripts/check-tool-contracts.mjs` 校验其确定性、键排序、无动态日期及无 `FindTools` 旧名称残留：
+    1. 工具契约（移除 `WebSearch` 动态当天日期、将模型可见引用统一替换为 `FindTools`/`CallTool`，并显式保留 Spec 016 `SendToUser(presentation/question/secret)`、Spec 018 `SendToUser(file/desktop_job)` 与 `ReadChannelAttachment`、Spec 011 `GetTokenUsage` 与企业模板边界，新增 `ReadSkill` 与 `UpdateRoutine(list)`）；
+    2. 完整组装后的平台系统提示词（含 `## Routines`、`## Skills`、`## Enterprise Templates` 等段落）；
     3. 经 `managed-catalog.ts` 修订后的 25 项托管技能正文。
   - 做完你能看到什么：`crates/botseat-core/assets/` 下有三份干净、键序确定、跨日不漂移的最终生效静态 JSON 资产。
   - 先依赖什么：无
@@ -38,7 +38,7 @@
     - `requirements.md` 需求 1
     - `design.md` §2.1「系统结构」、§3.1「核心组件」
   - 主要改哪里：
-    - `scripts/sync-tool-contracts.mjs`（新增）
+    - `scripts/check-tool-contracts.mjs`（校验脚本）
     - `crates/botseat-core/assets/tool_contracts.json`（新增）
     - `crates/botseat-core/assets/platform_prompt.json`（新增）
     - `crates/botseat-core/assets/managed_skills.json`（新增）

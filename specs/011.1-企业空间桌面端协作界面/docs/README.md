@@ -3,7 +3,7 @@
 | 文档 | 作用 |
 | --- | --- |
 | [api.md](api.md) | 桌面端 ↔ BotSeat Server 的接口映射与**真实**返回形状（来自 PG17 黑盒，不是推断） |
-| [OutcomeGo-对照.md](OutcomeGo-对照.md) | 原版 `OutcomeGo` 企业界面逐项对照：保留、重做、不做及原因 |
+| [企业界面功能清单](20261225-界面功能清单.md) | BotSeat 企业空间界面模块拆解、实现范围与明确不做项 |
 | [acceptance-checklist.md](acceptance-checklist.md) | 真实 Hub 双账号验收清单（执行步骤与判定标准） |
 | [acceptance-result.md](acceptance-result.md) | 验收与自动化结果，含**未验证项**与独立复核记录 |
 

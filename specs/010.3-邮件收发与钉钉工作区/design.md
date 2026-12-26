@@ -8,7 +8,7 @@
 
 - 以纯 Rust 原生方式实现 IMAP/SMTP over TLS & STARTTLS 完整收发引擎，彻底消除 `email` 插件对 HTTP 网关的依赖。
 - 打通「Bot `DraftExternalMessage` → 审核卡片 → 发前二次账号核验 → 原生 SMTP 投递 + IMAP 已发送存档」与「Worker 定时轮询 `poll_new_mail` → 去重事件 → `AutomationQueueHandler` → 唤醒 Bot」两条核心业务链路。
-- 端到端还原 `OutcomeGo` 钉钉个人工作区（`dingtalk-workspace` / `dws`）架构：插件真实资产嵌入、Computer 侧 `DingTalkRuntime`、Server 侧 `/api/plugins/dingtalk-workspace/runtime` 与桌面端设置及设备流交互授权界面。
+- 端到端落地钉钉个人工作区（`dingtalk-workspace` / `dws`）架构：插件资产嵌入、Computer 侧 `DingTalkRuntime`、Server 侧 `/api/plugins/dingtalk-workspace/runtime` 与桌面端设置及设备流交互授权界面。
 
 ### 1.2 覆盖需求
 
@@ -108,7 +108,7 @@ flowchart LR
 
 ### 3.2 DMARC / DKIM 发件人核验（`connectors/email/auth.rs`）
 
-完整对齐 `OutcomeGo/packages/plugins/email/connector/authentication.ts`：
+按 RFC 5322 与标准邮件认证规则执行发件人核验：
 
 1. 展开 RFC 5322 折叠头（`\r?\n[ \t]+` → 空格），按原文从上到下提取全部 `Authentication-Results`。
 2. **仅采信最顶部第 1 条** `Authentication-Results`（由收件方邮件服务器在投递时插入，防止发件人伪造下方头）。
@@ -177,13 +177,13 @@ flowchart LR
 
 覆盖需求：5。
 
-### 4.1 上游资产与清单嵌入
+### 4.1 插件资产与清单嵌入
 
-- 将 `OutcomeGo/packages/plugins/dingtalk-workspace` 的真实资产同步至 `crates/botseat-plugins/plugins/dingtalk-workspace/`：
+- 在 `crates/botseat-plugins/plugins/dingtalk-workspace/` 维护并嵌入钉钉工作区插件资产：
   - `20261115-上游资产清单.json`、`LICENSE`、`NOTICE`、`locales/zh-CN.json`
   - `skills/dingtalk-setup/SKILL.md` 及 7 个脚本（`ensure-dws.sh`、`dws.sh`、`dws-status.sh`、`dws-upgrade.sh`、`dws-logout.sh`、`dws-auth-export.sh`、`dws-auth-import.sh`）
   - `skills/dingtalk-workspace/SKILL.md` 及 3 份参考文档（`20261115-待办操作.md`、`20261115-消息操作.md`、`20261115-文档操作.md`）
-- 同步 `OutcomeGo/packages/plugins/email/skills/email-mailbox/SKILL.md` 到 `crates/botseat-plugins/plugins/email/skills/email-mailbox/SKILL.md`。
+- 在 `crates/botseat-plugins/plugins/email/skills/email-mailbox/SKILL.md` 维护并嵌入邮箱技能文档。
 - 在 `PluginManifest` 中增加可选字段（向后兼容 `#[serde(default, skip_serializing_if = "Vec::is_empty")]`）：
   - `usage_tips: Vec<PluginUsageTip>`（含 `title`、`prompt` 及中英文 i18n）
   - `installation_steps: Vec<String>`
@@ -192,7 +192,7 @@ flowchart LR
 
 ### 4.2 Bot Computer 侧 `DingTalkRuntime`（`crates/botseat-computer/src/dingtalk.rs`）
 
-完整对标 `OutcomeGo/apps/computer/src/dingtalk.ts`：
+核心设计如下：
 
 - **数据结构**：
   - `DingTalkStatus`：`computer`（`"bot"`）、`installed`、`version`、`connection`（`"connected" | "disconnected" | "unknown"`）、`latestVersion`、`updateAvailable`、`updateCheck`（`"current" | "available" | "unavailable"`）、`account?: { userName, corpName }`、`error?`、`updateError?`、`operation?`。
@@ -226,7 +226,7 @@ flowchart LR
 
 - `apps/desktop/src/lib/types.ts`：新增 `DingTalkStatus`、`DingTalkOperation`、`DingTalkActionInput`、`PluginUsageTip`（并扩展 `PluginCatalogEntry` 含 `usageTips`）。
 - `apps/desktop/src/lib/api-client.ts` & `demo-adapter.ts`：新增 `getDingTalkWorkspaceRuntime()` 与 `postDingTalkWorkspaceRuntime(input)`。
-- `apps/desktop/src/features/plugins/DingTalkWorkspacePanel.tsx`：复刻 `OutcomeGo` 交互流程与全部状态文案（支持 `zh-CN` / `en-US`）。
+- `apps/desktop/src/features/plugins/DingTalkWorkspacePanel.tsx`：实现钉钉工作区设备流授权交互流程与全部状态文案（支持 `zh-CN` / `en-US`）。
 - `apps/desktop/src/features/workspace/PluginsView.tsx`：
   - 当 `plugin.key === "dingtalk-workspace"` 且已安装、未被企业锁定时挂载 `DingTalkWorkspacePanel`；
   - 当插件包含 `usageTips` 时渲染「使用示例 / Usage tips」区块，点击示例关闭弹窗并将提示词填入主 Bot 输入框（不自动发送）。

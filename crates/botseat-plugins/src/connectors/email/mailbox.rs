@@ -1,5 +1,4 @@
 //! Native Rust IMAP + SMTP over TLS/STARTTLS mailbox engine (`Spec 010.3`).
-//! Mirrors `OutcomeGo/packages/plugins/email/connector/mailbox.ts`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;

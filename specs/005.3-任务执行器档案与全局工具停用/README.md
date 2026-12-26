@@ -5,7 +5,7 @@
 
 ## 简介
 
-本子规格补齐 BotSeat Rust 重写中相对参考实现（`OutcomeGo`）缺失的**任务设置（Task Settings）**能力，提供：
+本子规格为 BotSeat 补齐全局**任务设置（Task Settings）**能力，提供：
 
 1. **任务执行器档案（Executor Profiles）**：在个人空间中允许用户配置最多 20 套命名执行器档案（`name`、`description`、`providerId`、`modelId`、`reasoning`，可选上下文窗口与压缩阈值）及默认执行器档案（`defaultExecutorProfile`），供 `executor` / `knowledgeWork` 子代理按档案或默认档案路由推理模型；
 2. **图形化子代理开关（`graphicalAvailable`）**：控制 `computerUse` 图形/浏览器子代理与沙箱桌面/浏览器能力是否启用；

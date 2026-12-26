@@ -3,7 +3,21 @@ import { useEffect, useMemo, useState } from "react";
 import { Button, Modal } from "../../../components/ui";
 import type { AppMessageKey } from "../../../i18n";
 import type { WorkspaceApi } from "../../../lib/api-client";
-import type { LibraryEntryView, LibraryOutcomeSearchItem } from "../../../lib/types";
+import type {
+  LibraryEntryView,
+  LibraryLinkedOutcomeView,
+  LibraryOutcomeSearchItem,
+} from "../../../lib/types";
+
+function actionButtonCaption(
+  existing: LibraryLinkedOutcomeView | undefined,
+  pending: boolean,
+  t: (key: AppMessageKey) => string,
+): string {
+  if (pending) return existing ? t("libraryRemoving") : t("libraryLinking");
+  if (!existing) return t("libraryAddLink");
+  return existing.removable ? t("libraryRemoveLink") : t("librarySystemLink");
+}
 
 export function LibraryLinkDialog({
   api,
@@ -20,87 +34,92 @@ export function LibraryLinkDialog({
   entry: LibraryEntryView | null;
   onChanged?: (entry: LibraryEntryView) => void;
 }) {
-  const [query, setQuery] = useState("");
-  const [results, setResults] = useState<LibraryOutcomeSearchItem[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [searchText, setSearchText] = useState("");
+  const [matches, setMatches] = useState<LibraryOutcomeSearchItem[]>([]);
+  const [fetching, setFetching] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [pendingId, setPendingId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    setQuery("");
-    setResults([]);
-    setError(false);
+    setSearchText("");
+    setMatches([]);
+    setFailed(false);
   }, [entry?.id, open]);
 
-  const entryId = entry?.id;
+  const currentEntryId = entry?.id;
   useEffect(() => {
-    if (!open || !entryId || !api) return;
-    let active = true;
-    const timer = window.setTimeout(() => {
-      setLoading(true);
-      setError(false);
-      const searchPromise = api.searchLibraryOutcomes
-        ? api.searchLibraryOutcomes(query.trim() || undefined, 20)
-        : api.listOutcomes().then((list) =>
-            list
+    if (!open || !currentEntryId || !api) return;
+    let mounted = true;
+    const handle = window.setTimeout(() => {
+      setFetching(true);
+      setFailed(false);
+      const needle = searchText.trim();
+      const lookup = api.searchLibraryOutcomes
+        ? api.searchLibraryOutcomes(needle || undefined, 20)
+        : api.listOutcomes().then((items) =>
+            items
               .filter(
-                (o) =>
-                  !query.trim() ||
-                  o.title.toLowerCase().includes(query.trim().toLowerCase()),
+                (item) => !needle || item.title.toLowerCase().includes(needle.toLowerCase()),
               )
-              .map((o) => ({
-                id: o.id,
-                title: o.title,
+              .map((item) => ({
+                id: item.id,
+                title: item.title,
                 kind: "standard",
-                status: o.status,
+                status: item.status,
               })),
           );
-      void searchPromise
-        .then((items) => {
-          if (active) setResults(items);
+      void lookup
+        .then((rows) => {
+          if (mounted) setMatches(rows);
         })
         .catch(() => {
-          if (active) {
-            setResults([]);
-            setError(true);
+          if (mounted) {
+            setMatches([]);
+            setFailed(true);
           }
         })
         .finally(() => {
-          if (active) setLoading(false);
+          if (mounted) setFetching(false);
         });
     }, 200);
     return () => {
-      active = false;
-      window.clearTimeout(timer);
+      mounted = false;
+      window.clearTimeout(handle);
     };
-  }, [api, entryId, open, query]);
+  }, [api, currentEntryId, open, searchText]);
 
-  const linkedById = useMemo(
-    () => new Map((entry?.linkedOutcomes ?? []).map((linked) => [linked.id, linked])),
-    [entry?.linkedOutcomes],
-  );
+  const existingLinkMap = useMemo(() => {
+    const table = new Map<string, LibraryLinkedOutcomeView>();
+    if (entry?.linkedOutcomes) {
+      for (const item of entry.linkedOutcomes) {
+        table.set(item.id, item);
+      }
+    }
+    return table;
+  }, [entry?.linkedOutcomes]);
 
-  const changeLink = async (outcome: LibraryOutcomeSearchItem) => {
-    if (!api || !entry || busyId) return;
-    const linked = linkedById.get(outcome.id);
-    if (linked && !linked.removable) return;
-    setBusyId(outcome.id);
-    setError(false);
+  const toggleOutcomeLink = async (candidate: LibraryOutcomeSearchItem) => {
+    if (!api || !entry || pendingId) return;
+    const current = existingLinkMap.get(candidate.id);
+    if (current && !current.removable) return;
+
+    setPendingId(candidate.id);
+    setFailed(false);
     try {
-      if (linked) {
+      if (current) {
         if (!api.removeLibraryEntryLink) return;
-        const result = await api.removeLibraryEntryLink(entry.id, outcome.id);
-        onChanged?.(result.entry);
+        const res = await api.removeLibraryEntryLink(entry.id, candidate.id);
+        onChanged?.(res.entry);
       } else {
         if (!api.addLibraryEntryLink) return;
-        const result = await api.addLibraryEntryLink(entry.id, outcome.id);
-        onChanged?.(result);
+        const updated = await api.addLibraryEntryLink(entry.id, candidate.id);
+        onChanged?.(updated);
       }
     } catch {
-      setError(true);
+      setFailed(true);
     } finally {
-      setBusyId(null);
+      setPendingId(null);
     }
   };
 
@@ -125,13 +144,13 @@ export function LibraryLinkDialog({
           <input
             autoFocus
             className="min-w-0 flex-1 bg-transparent text-sm text-[var(--text-primary)] outline-none"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
             placeholder={t("librarySearchOutcomes")}
+            value={searchText}
+            onChange={(ev) => setSearchText(ev.target.value)}
           />
         </label>
 
-        {loading && (
+        {fetching && (
           <p
             className="flex items-center gap-2 text-sm text-[var(--text-secondary)]"
             role="status"
@@ -141,24 +160,25 @@ export function LibraryLinkDialog({
           </p>
         )}
 
-        {error && (
+        {failed && (
           <p className="text-sm text-[var(--status-danger-fg)]" role="alert">
             {t("libraryLinkUpdateFailed")}
           </p>
         )}
 
-        {!loading && !error && results.length === 0 && (
+        {!fetching && !failed && matches.length === 0 && (
           <p className="text-sm text-[var(--text-secondary)]">{t("libraryNoOutcomesFound")}</p>
         )}
 
-        {results.length > 0 && (
+        {matches.length > 0 && (
           <div className="max-h-72 space-y-1.5 overflow-y-auto" role="list">
-            {results.map((outcome) => {
-              const linked = linkedById.get(outcome.id);
-              const busy = busyId === outcome.id;
+            {matches.map((candidate) => {
+              const existing = existingLinkMap.get(candidate.id);
+              const isPending = pendingId === candidate.id;
+              const isLockedSystemLink = Boolean(existing && !existing.removable);
               return (
                 <div
-                  key={outcome.id}
+                  key={candidate.id}
                   className="flex items-center gap-2 rounded-md border border-[var(--border-subtle)] px-2.5 py-2"
                   role="listitem"
                 >
@@ -168,28 +188,20 @@ export function LibraryLinkDialog({
                   />
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-medium text-[var(--text-primary)]">
-                      {outcome.title}
+                      {candidate.title}
                     </p>
                     <p className="text-xs text-[var(--text-secondary)]">
-                      {outcome.kind} · {outcome.status}
+                      {`${candidate.kind} · ${candidate.status}`}
                     </p>
                   </div>
                   <Button
                     type="button"
                     size="xs"
-                    variant={linked ? "ghost" : "secondary"}
-                    disabled={busy || Boolean(linked && !linked.removable)}
-                    onClick={() => void changeLink(outcome)}
+                    variant={existing ? "ghost" : "secondary"}
+                    disabled={isPending || isLockedSystemLink}
+                    onClick={() => void toggleOutcomeLink(candidate)}
                   >
-                    {busy
-                      ? linked
-                        ? t("libraryRemoving")
-                        : t("libraryLinking")
-                      : linked
-                        ? linked.removable
-                          ? t("libraryRemoveLink")
-                          : t("librarySystemLink")
-                        : t("libraryAddLink")}
+                    {actionButtonCaption(existing, isPending, t)}
                   </Button>
                 </div>
               );

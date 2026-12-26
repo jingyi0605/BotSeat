@@ -1,23 +1,28 @@
-// Adapted from OutcomeGo's outcome-source-info, outcome-brief and contract-confirmation.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   ChevronRight,
-  Info,
-  Target,
   CircleAlert,
+  Info,
   ListChecks,
   ShieldCheck,
+  Target,
 } from "lucide-react";
-import type { WorkspaceApi } from "../../lib/api-client";
-import type { OutcomeRecord } from "../../lib/types";
-import { deliverablesObject, type OutcomeBrief } from "../../lib/outcome-wire";
-import { workStatuses } from "./goal-model";
 import { Badge, Button, type BadgeTone } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
+import type { WorkspaceApi } from "../../lib/api-client";
+import { deliverablesObject, type OutcomeBrief } from "../../lib/outcome-wire";
 import type { Locale } from "../../lib/theme";
+import type { OutcomeRecord } from "../../lib/types";
+import { workStatuses } from "./goal-model";
 
-/** Hover previews; a deliberate click pins the source until Escape or outside dismissal. */
+type PopoverVisibility = "hidden" | "preview" | "locked";
+
+function blockAutoFocus(ev: Event): void {
+  ev.preventDefault();
+}
+
+/** Displays a source quote on hover/focus and locks it open on click until dismissed. */
 export function OutcomeSourceInfo({
   locale,
   text,
@@ -29,69 +34,75 @@ export function OutcomeSourceInfo({
   name: string;
   children?: ReactNode;
 }) {
-  const [mode, setMode] = useState<"closed" | "hover" | "pinned">("closed");
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const cancel = () => clearTimeout(timer.current);
-  useEffect(() => () => clearTimeout(timer.current), []);
-  const leave = () => {
-    cancel();
-    timer.current = setTimeout(
-      () => setMode((value) => (value === "hover" ? "closed" : value)),
-      150,
-    );
+  const [visibility, setVisibility] = useState<PopoverVisibility>("hidden");
+  const hideDelayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+
+  const stopHideTimer = () => {
+    if (hideDelayRef.current !== null) {
+      clearTimeout(hideDelayRef.current);
+      hideDelayRef.current = null;
+    }
   };
+
+  useEffect(() => () => stopHideTimer(), []);
+
+  const revealPreview = () => {
+    stopHideTimer();
+    setVisibility((prev) => (prev === "hidden" ? "preview" : prev));
+  };
+
+  const schedulePreviewHide = () => {
+    stopHideTimer();
+    hideDelayRef.current = setTimeout(() => {
+      hideDelayRef.current = null;
+      setVisibility((prev) => (prev === "preview" ? "hidden" : prev));
+    }, 150);
+  };
+
+  const dialogHost = buttonRef.current?.closest<HTMLElement>('[role="dialog"]');
+
   return (
     <Popover.Root
-      open={mode !== "closed"}
-      onOpenChange={(open) => {
-        cancel();
-        setMode(open ? "pinned" : "closed");
+      open={visibility !== "hidden"}
+      onOpenChange={(nextOpen) => {
+        stopHideTimer();
+        setVisibility(nextOpen ? "locked" : "hidden");
       }}
     >
       <Popover.Trigger asChild>
         <button
-          ref={trigger}
+          ref={buttonRef}
           type="button"
           className="outcome-source-info"
           aria-label={translateVars(locale, "goSourceFor", { name })}
-          onPointerEnter={() => {
-            cancel();
-            setMode((value) => (value === "closed" ? "hover" : value));
-          }}
-          onPointerLeave={leave}
-          onFocus={() => {
-            cancel();
-            setMode((value) => (value === "closed" ? "hover" : value));
-          }}
-          onBlur={leave}
-          onClick={(event) => {
-            event.preventDefault();
-            cancel();
-            setMode((value) => (value === "pinned" ? "closed" : "pinned"));
+          onPointerEnter={revealPreview}
+          onPointerLeave={schedulePreviewHide}
+          onFocus={revealPreview}
+          onBlur={schedulePreviewHide}
+          onClick={(ev) => {
+            ev.preventDefault();
+            stopHideTimer();
+            setVisibility((prev) => (prev === "locked" ? "hidden" : "locked"));
           }}
         >
           <Info size={13} aria-hidden="true" />
         </button>
       </Popover.Trigger>
-      <Popover.Portal
-        container={trigger.current?.closest<HTMLElement>('[role="dialog"]')}
-      >
+      <Popover.Portal container={dialogHost}>
         <Popover.Content
           sideOffset={4}
-          collisionBoundary={trigger.current?.closest<HTMLElement>(
-            '[role="dialog"]',
-          )}
+          collisionBoundary={dialogHost}
           collisionPadding={16}
           align="start"
           side="top"
           className="outcome-source-popover"
           aria-label={translate(locale, "goOriginal")}
           data-outcome-source=""
-          onPointerEnter={cancel}
-          onPointerLeave={leave}
-          onOpenAutoFocus={(event) => event.preventDefault()}
-          onCloseAutoFocus={(event) => event.preventDefault()}
+          onPointerEnter={stopHideTimer}
+          onPointerLeave={schedulePreviewHide}
+          onOpenAutoFocus={blockAutoFocus}
+          onCloseAutoFocus={blockAutoFocus}
         >
           <p className="outcome-source-heading">{name}</p>
           <div className="outcome-source-content">
@@ -114,25 +125,24 @@ export function BriefSection({
   preview: ReactNode;
   children: ReactNode;
 }) {
-  const [visited, setVisited] = useState(false);
+  const [hasOpened, setHasOpened] = useState(false);
+
   return (
     <details
       className="outcome-brief-section"
-      onToggle={(event) => {
-        if (event.currentTarget.open) setVisited(true);
+      onToggle={(ev) => {
+        if (ev.currentTarget.open && !hasOpened) {
+          setHasOpened(true);
+        }
       }}
     >
       <summary>
         <Icon size={15} aria-hidden="true" />
         <span className="outcome-brief-label">{title}</span>
         <span className="outcome-brief-preview">{preview}</span>
-        <ChevronRight
-          size={13}
-          className="outcome-brief-chevron"
-          aria-hidden="true"
-        />
+        <ChevronRight size={13} className="outcome-brief-chevron" aria-hidden="true" />
       </summary>
-      {visited && <div className="outcome-brief-body">{children}</div>}
+      {hasOpened && <div className="outcome-brief-body">{children}</div>}
     </details>
   );
 }
@@ -153,14 +163,23 @@ export function ContractConfirmation({
   comment: string;
   onComment: (value: string) => void;
   onApprove: () => void;
-  /** The owner's words go to the bot as written; what to do with them is the bot's call. */
+  /** Sends raw user feedback directly to the bot to decide how to respond. */
   onRequestChanges: (text: string) => void;
-  /** The bot is working on an earlier message: approving now could approve a plan about to change. */
+  /** Blocks approval while the bot is still processing an earlier revision message. */
   waiting?: boolean;
   canMessage: boolean;
   unverified: boolean;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
+  const hasFeedbackText = comment.trim().length > 0;
+  const approveDisabled = busy || waiting || unverified;
+  const feedbackDisabled = busy || !hasFeedbackText;
+
+  const handleSendFeedback = () => {
+    if (feedbackDisabled) return;
+    onRequestChanges(comment);
+  };
+
   return (
     <section aria-label={t("goDecision")} className="outcome-approval">
       <label className="outcome-approval-comment">
@@ -173,16 +192,16 @@ export function ContractConfirmation({
           rows={1}
           value={comment}
           disabled={busy}
-          onChange={(event) => onComment(event.target.value)}
+          onChange={(ev) => onComment(ev.target.value)}
         />
       </label>
       <div className="outcome-direct-buttons">
         <Button
           size="sm"
           variant="primary"
-          disabled={busy || waiting || unverified}
+          disabled={approveDisabled}
           onClick={() => {
-            if (!busy && !waiting && !unverified) onApprove();
+            if (!approveDisabled) onApprove();
           }}
         >
           {t(busy ? "goSubmitting" : "goApproveRun")}
@@ -190,12 +209,9 @@ export function ContractConfirmation({
         {canMessage && (
           <Button
             size="sm"
-            // Sending stays available while the bot works: a new message queues behind the running one.
-            disabled={busy || !comment.trim()}
-            onClick={() => {
-              if (busy || !comment.trim()) return;
-              onRequestChanges(comment);
-            }}
+            // Allow queueing follow-up messages even while a turn is already running.
+            disabled={feedbackDisabled}
+            onClick={handleSendFeedback}
           >
             {t("goSendBot")}
           </Button>
@@ -210,51 +226,52 @@ export function ContractConfirmation({
   );
 }
 
-// As in OutcomeGo, the optional brief supplies context only, never decision authority.
+// The optional outcome brief adds readable context without overriding authoritative state.
 export function useOutcomeBrief(api: WorkspaceApi, item: OutcomeRecord) {
   const id = item.id;
   const revision = item.raw?.revision;
   const revisionId = item.raw?.contractRevision?.id ?? null;
   const version = item.contractVersion;
-  const key = JSON.stringify([id, revision, revisionId, version]);
-  const [state, setState] = useState<{ key: string; brief?: OutcomeBrief }>();
-  const [attempt, retry] = useState(0);
+  const cacheKey = JSON.stringify([id, revision, revisionId, version]);
+  const [record, setRecord] = useState<{ key: string; brief?: OutcomeBrief }>();
+  const [reloadTick, setReloadTick] = useState(0);
+
   useEffect(() => {
     if (!api.getOutcomeBrief) return;
-    let current = true;
-    setState(undefined);
+    let mounted = true;
+    setRecord(undefined);
     void api.getOutcomeBrief(id).then(
       (brief) => {
-        if (!current) return;
-        const valid =
+        if (!mounted) return;
+        const matchesRevision =
           brief?.outcomeId === id &&
           !brief.summaryUnavailable &&
-          brief.sourceKey &&
-          (brief.outcomeRevision === undefined ||
-            brief.outcomeRevision === revision) &&
+          Boolean(brief.sourceKey) &&
+          (brief.outcomeRevision === undefined || brief.outcomeRevision === revision) &&
           (brief.revisionId === undefined
             ? brief.contractRevision === version
             : brief.revisionId === revisionId);
-        setState(valid ? { key, brief } : { key });
+        setRecord(matchesRevision ? { key: cacheKey, brief } : { key: cacheKey });
       },
       () => {
-        if (current) setState({ key });
+        if (mounted) setRecord({ key: cacheKey });
       },
     );
     return () => {
-      current = false;
+      mounted = false;
     };
-  }, [api, id, key, revisionId, revision, version, attempt]);
-  const snapshot = state?.key === key ? state : undefined;
+  }, [api, id, cacheKey, revisionId, revision, version, reloadTick]);
+
+  const current = record?.key === cacheKey ? record : undefined;
   return {
-    brief: snapshot?.brief,
-    loading: !!api.getOutcomeBrief && !snapshot,
-    error: !!snapshot && !snapshot.brief,
-    retry: () => retry((n) => n + 1),
+    brief: current?.brief,
+    loading: Boolean(api.getOutcomeBrief) && !current,
+    error: Boolean(current) && !current?.brief,
+    retry: () => setReloadTick((count) => count + 1),
   };
 }
 
-const statusTones: Partial<Record<AppMessageKey, BadgeTone>> = {
+const BADGE_TONE_BY_KEY: Partial<Record<AppMessageKey, BadgeTone>> = {
   goMet: "success",
   goUnmet: "warning",
   goalComplete: "success",
@@ -279,12 +296,10 @@ function BriefItemHeading({
     <div className="outcome-item-heading">
       <strong>{title}</strong>
       <span className="outcome-item-state">
-        <Badge size="sm" tone={statusTones[status]}>
+        <Badge size="sm" tone={BADGE_TONE_BY_KEY[status]}>
           {translate(locale, status)}
         </Badge>
-        {source && (
-          <OutcomeSourceInfo locale={locale} name={title} text={source} />
-        )}
+        {source && <OutcomeSourceInfo locale={locale} name={title} text={source} />}
       </span>
     </div>
   );
@@ -300,8 +315,7 @@ export function BriefFacts({
   overview: ReturnType<typeof useOutcomeBrief>;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
-  const tv = (key: AppMessageKey, count: number) =>
-    translateVars(locale, key, { count });
+  const tv = (key: AppMessageKey, count: number) => translateVars(locale, key, { count });
   const { brief } = overview;
   const raw = item.raw;
   const revision = raw?.contractRevision;
@@ -315,54 +329,51 @@ export function BriefFacts({
     explanation?: string;
     quote?: string;
   }[] = [];
+
   conditions.push({
     title: t("goPlanApproval"),
     status: approved ? "met" : "unmet",
     explanation: t(approved ? "goApproved" : "goReviewFirst"),
   });
-  if (Array.isArray(data.conflicts))
+
+  if (Array.isArray(data.conflicts)) {
     for (const conflict of data.conflicts) {
-      if (
-        conflict?.severity === "blocking" &&
-        typeof conflict.message === "string"
-      )
+      if (conflict?.severity === "blocking" && typeof conflict.message === "string") {
         conditions.push({
           title: t("goBlocking"),
           status: "unmet",
           explanation: conflict.message,
         });
+      }
     }
-  const dependencies = new Set(
-    tasks.flatMap((task) => task.prerequisites ?? []),
-  );
-  for (const title of dependencies) {
-    const dependency = tasks.find((task) => task.title === title);
-    const record = raw?.workItems?.find((w) => w.id === dependency?.id);
+  }
+
+  const dependencies = new Set(tasks.flatMap((task) => task.prerequisites ?? []));
+  for (const depTitle of dependencies) {
+    const depTask = tasks.find((task) => task.title === depTitle);
+    const wireItem = raw?.workItems?.find((w) => w.id === depTask?.id);
+    const depSatisfied = wireItem
+      ? wireItem.status === "completed" || wireItem.status === "accepted"
+      : depTask?.status === "done";
     conditions.push({
-      title,
-      status: !dependency
-        ? "unknown"
-        : (
-              record
-                ? ["completed", "accepted"].includes(record.status)
-                : dependency.status === "done"
-            )
-          ? "met"
-          : "unmet",
+      title: depTitle,
+      status: !depTask ? "unknown" : depSatisfied ? "met" : "unmet",
     });
   }
-  for (const check of brief?.prerequisites ?? [])
-    if (!conditions.some((c) => c.title === check.title))
+
+  for (const check of brief?.prerequisites ?? []) {
+    if (!conditions.some((c) => c.title === check.title)) {
       conditions.push({ ...check, status: "unknown" });
+    }
+  }
+
   const pending = conditions.filter((c) => c.status === "unmet").length;
   const unknown = conditions.filter((c) => c.status === "unknown").length;
   const risks = brief?.risks?.length
     ? brief.risks
     : Array.isArray(data.risks)
       ? data.risks
-          .filter(
-            (risk): risk is string => typeof risk === "string" && !!risk.trim(),
-          )
+          .filter((risk): risk is string => typeof risk === "string" && Boolean(risk.trim()))
           .map((title) => ({ title, explanation: "", quote: "" }))
       : [];
   const proposed = brief?.proposedTasks ?? [];
@@ -372,6 +383,7 @@ export function BriefFacts({
       !raw?.workItems?.some((r) => r.id === w.id && r.status === "cancelled"),
   ).length;
   const running = tasks.filter((w) => w.status === "in_progress").length;
+
   return (
     <div className="outcome-brief-facts">
       <BriefSection
@@ -384,11 +396,7 @@ export function BriefFacts({
         }
       >
         {brief?.background?.explanation ?? t("goOriginalAvailable")}
-        <OutcomeSourceInfo
-          locale={locale}
-          name={t("goBackgroundSource")}
-          text={source}
-        />
+        <OutcomeSourceInfo locale={locale} name={t("goBackgroundSource")} text={source} />
       </BriefSection>
       <BriefSection
         icon={ShieldCheck}
@@ -405,16 +413,12 @@ export function BriefFacts({
           .join(" · ")}
       >
         <ul className="outcome-brief-list">
-          {conditions.map((c, i) => (
-            <li key={i}>
+          {conditions.map((c, idx) => (
+            <li key={idx}>
               <BriefItemHeading
                 title={c.title}
                 status={
-                  c.status === "met"
-                    ? "goMet"
-                    : c.status === "unmet"
-                      ? "goUnmet"
-                      : "goUnknown"
+                  c.status === "met" ? "goMet" : c.status === "unmet" ? "goUnmet" : "goUnknown"
                 }
                 source={c.quote}
                 locale={locale}
@@ -429,21 +433,13 @@ export function BriefFacts({
         <BriefSection
           icon={CircleAlert}
           title={t("goRisks")}
-          preview={
-            risks.length === 1
-              ? risks[0].title
-              : tv("goRiskCount", risks.length)
-          }
+          preview={risks.length === 1 ? risks[0].title : tv("goRiskCount", risks.length)}
         >
-          {risks.map((risk, i) => (
-            <p key={i}>
+          {risks.map((risk, idx) => (
+            <p key={idx}>
               {risk.title} {risk.explanation}
               {risk.quote && (
-                <OutcomeSourceInfo
-                  locale={locale}
-                  name={risk.title}
-                  text={risk.quote}
-                />
+                <OutcomeSourceInfo locale={locale} name={risk.title} text={risk.quote} />
               )}
             </p>
           ))}
@@ -463,20 +459,17 @@ export function BriefFacts({
         {tasks.length ? (
           <ol className="outcome-brief-list">
             {tasks.map((w) => {
-              const record = raw?.workItems?.find((r) => r.id === w.id);
+              const wireRow = raw?.workItems?.find((r) => r.id === w.id);
               return (
                 <li key={w.id}>
                   <BriefItemHeading
                     title={w.title}
-                    status={
-                      workStatuses[record?.displayState ?? w.status] ??
-                      "goalWaiting"
-                    }
+                    status={workStatuses[wireRow?.displayState ?? w.status] ?? "goalWaiting"}
                     locale={locale}
                     source={[
                       w.instructions,
-                      record && "WorkItem " + record.id,
-                      "Revision " + item.contractVersion,
+                      wireRow && `WorkItem ${wireRow.id}`,
+                      `Revision ${item.contractVersion}`,
                     ]
                       .filter(Boolean)
                       .join("\n")}
@@ -488,14 +481,10 @@ export function BriefFacts({
         ) : proposed.length ? (
           <>
             <p>{t("goSuggestedOnly")}</p>
-            {proposed.map((task, i) => (
-              <p key={i}>
+            {proposed.map((task, idx) => (
+              <p key={idx}>
                 {task.title} {task.explanation}
-                <OutcomeSourceInfo
-                  locale={locale}
-                  name={task.title}
-                  text={task.quote}
-                />
+                <OutcomeSourceInfo locale={locale} name={task.title} text={task.quote} />
               </p>
             ))}
           </>
@@ -524,19 +513,21 @@ export function Disclosure({
   initial?: boolean;
   children: ReactNode;
 }) {
-  const [open, setOpen] = useState(initial);
-  const [visited, setVisited] = useState(initial);
+  const [expanded, setExpanded] = useState(initial);
+  const [mountedOnce, setMountedOnce] = useState(initial);
+
   return (
     <details
       className="outcome-disclosure"
-      open={open}
-      onToggle={(event) => {
-        setOpen(event.currentTarget.open);
-        if (event.currentTarget.open) setVisited(true);
+      open={expanded}
+      onToggle={(ev) => {
+        const isOpen = ev.currentTarget.open;
+        setExpanded(isOpen);
+        if (isOpen) setMountedOnce(true);
       }}
     >
       <summary>{title}</summary>
-      {visited && children}
+      {mountedOnce && children}
     </details>
   );
 }

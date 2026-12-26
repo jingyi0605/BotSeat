@@ -14,30 +14,38 @@ import {
   VOLCENGINE_GROUP_ZH,
   VOLCENGINE_VOICE_GROUPS,
   VOLCENGINE_VOICES,
-  voiceOptionLabel,
   volcengineVoiceLabel,
+  voiceOptionLabel,
 } from "../../lib/voice-catalog";
 
-const KEY_PAGES = {
-  volcengine: "https://console.volcengine.com/speech/new/setting/apikeys?projectName=default",
-  deepgram: "https://console.deepgram.com/signup?jump=keys",
-  gemini: "https://aistudio.google.com/apikey",
-  openai: "https://platform.openai.com/api-keys",
-} as const;
+type KeyPortalProvider = "volcengine" | "deepgram" | "gemini" | "openai";
+
+function resolveKeyPortalUrl(provider: KeyPortalProvider): string {
+  switch (provider) {
+    case "volcengine":
+      return "https://console.volcengine.com/speech/new/setting/apikeys?projectName=default";
+    case "deepgram":
+      return "https://console.deepgram.com/signup?jump=keys";
+    case "gemini":
+      return "https://aistudio.google.com/apikey";
+    case "openai":
+      return "https://platform.openai.com/api-keys";
+  }
+}
 
 export function VoiceKeyLink({
   provider,
   locale,
 }: {
-  provider: keyof typeof KEY_PAGES;
+  provider: KeyPortalProvider;
   locale: Locale;
 }) {
   return (
     <a
-      className="inline-flex items-center gap-1 text-[12px] text-[var(--accent)] hover:underline underline-offset-2"
-      href={KEY_PAGES[provider]}
-      rel="noopener noreferrer"
+      href={resolveKeyPortalUrl(provider)}
       target="_blank"
+      rel="noopener noreferrer"
+      className="inline-flex items-center gap-1 text-[12px] text-[var(--accent)] underline-offset-2 hover:underline"
     >
       {tVoice(locale, "pickerGetKey")}
       <ExternalLink className="size-3" strokeWidth={1.75} />
@@ -45,7 +53,7 @@ export function VoiceKeyLink({
   );
 }
 
-const AUTOMATIC_VALUE = "__automatic__";
+const AUTO_SENTINEL = "__automatic__";
 
 export function ProviderVoiceSelect({
   value,
@@ -70,43 +78,50 @@ export function ProviderVoiceSelect({
   ariaLabel?: string;
   onChange: (value: string) => void;
 }) {
-  const autoText = automaticLabel ?? tVoice(locale, "pickerAuto");
-  const defaultVoice = voices.find((item) => item.id === defaultVoiceId);
+  const autoCaption = automaticLabel ?? tVoice(locale, "pickerAuto");
 
-  const options = useMemo<SelectOption[]>(() => {
-    const list: SelectOption[] = [];
+  const selectItems = useMemo<SelectOption[]>(() => {
+    const items: SelectOption[] = [];
+    const fallbackEntry = voices.find((candidate) => candidate.id === defaultVoiceId);
+
     if (allowAutomatic) {
-      list.push({
-        value: AUTOMATIC_VALUE,
-        label: defaultVoiceLabel(autoText, defaultVoice, locale),
+      items.push({
+        value: AUTO_SENTINEL,
+        label: defaultVoiceLabel(autoCaption, fallbackEntry, locale),
       });
     }
-    if (value && !voices.some((item) => item.id === value)) {
-      list.push({ value, label: value });
-    }
-    for (const v of voices) {
-      list.push({
-        value: v.id,
-        label: voiceOptionLabel(v, locale),
-        keywords: v.id,
-      });
-    }
-    return list;
-  }, [allowAutomatic, autoText, defaultVoice, locale, value, voices]);
 
-  const effectiveValue = value || (allowAutomatic ? AUTOMATIC_VALUE : defaultVoiceId);
+    const hasExplicitValue = value.length > 0 && voices.some((candidate) => candidate.id === value);
+    if (value.length > 0 && !hasExplicitValue) {
+      items.push({ value, label: value });
+    }
+
+    for (const candidate of voices) {
+      items.push({
+        value: candidate.id,
+        label: voiceOptionLabel(candidate, locale),
+        keywords: candidate.id,
+      });
+    }
+    return items;
+  }, [allowAutomatic, autoCaption, defaultVoiceId, locale, value, voices]);
+
+  const currentSelection = value.length > 0 ? value : allowAutomatic ? AUTO_SENTINEL : defaultVoiceId;
+  const handleSelect = (picked: string) => {
+    onChange(picked === AUTO_SENTINEL ? "" : picked);
+  };
 
   return (
     <Select
       aria-label={ariaLabel ?? tVoice(locale, "pickerDefaultVoice")}
       variant={variant}
       className={cn(variant === "default" && "w-[260px] max-w-full", className)}
-      value={effectiveValue}
-      options={options}
+      value={currentSelection}
+      options={selectItems}
       searchable={voices.length > 8}
       searchPlaceholder={tVoice(locale, "pickerSearchPlaceholder")}
       emptyText={tVoice(locale, "pickerNoMatch")}
-      onValueChange={(next) => onChange(next === AUTOMATIC_VALUE ? "" : next)}
+      onValueChange={handleSelect}
     />
   );
 }
@@ -130,38 +145,50 @@ export function VolcengineVoiceSelect({
   ariaLabel?: string;
   onChange: (value: string) => void;
 }) {
-  const autoText = automaticLabel ?? tVoice(locale, "pickerAuto");
+  const autoCaption = automaticLabel ?? tVoice(locale, "pickerAuto");
 
-  const options = useMemo<SelectOption[]>(() => {
-    const defaultVoice = VOLCENGINE_VOICES.find((v) => v.id === defaultVoiceId);
-    const automaticText = defaultVoiceLabel(autoText, defaultVoice, locale);
-    const list: SelectOption[] = [
+  const groupedOptions = useMemo<SelectOption[]>(() => {
+    const fallbackEntry = VOLCENGINE_VOICES.find((entry) => entry.id === defaultVoiceId);
+    const autoLabel = defaultVoiceLabel(autoCaption, fallbackEntry, locale);
+
+    const rows: SelectOption[] = [
       {
         value: "",
-        label: automaticText,
-        keywords: `${tVoice(locale, "pickerAutoHaystack")} ${automaticText}`,
+        label: autoLabel,
+        keywords: `${tVoice(locale, "pickerAutoHaystack")} ${autoLabel}`,
       },
     ];
-    if (value && !VOLCENGINE_VOICES.some((v) => v.id === value)) {
-      list.push({ value, label: value, group: "Current" });
+
+    if (value && !VOLCENGINE_VOICES.some((entry) => entry.id === value)) {
+      rows.push({ value, label: value, group: "Current" });
     }
-    for (const groupName of VOLCENGINE_VOICE_GROUPS) {
-      const displayGroup =
-        locale === "zh-CN" ? (VOLCENGINE_GROUP_ZH[groupName] ?? groupName) : groupName;
-      for (const v of VOLCENGINE_VOICES) {
-        if (v.group !== groupName) continue;
-        const label = volcengineVoiceLabel(v, locale);
-        const groupZh = VOLCENGINE_GROUP_ZH[v.group] ?? v.group;
-        list.push({
-          value: v.id,
-          label,
-          group: displayGroup,
-          keywords: `${v.name} ${v.id} ${v.group} ${groupZh} ${v.gender}`,
+
+    const byGroup = new Map<string, typeof VOLCENGINE_VOICES[number][]>();
+    for (const entry of VOLCENGINE_VOICES) {
+      const bucket = byGroup.get(entry.group);
+      if (bucket) bucket.push(entry);
+      else byGroup.set(entry.group, [entry]);
+    }
+
+    for (const category of VOLCENGINE_VOICE_GROUPS) {
+      const entries = byGroup.get(category);
+      if (!entries) continue;
+      const localizedGroup =
+        locale === "zh-CN" ? (VOLCENGINE_GROUP_ZH[category] ?? category) : category;
+      const zhKeyword = VOLCENGINE_GROUP_ZH[category] ?? category;
+
+      for (const entry of entries) {
+        rows.push({
+          value: entry.id,
+          label: volcengineVoiceLabel(entry, locale),
+          group: localizedGroup,
+          keywords: `${entry.name} ${entry.id} ${entry.group} ${zhKeyword} ${entry.gender}`,
         });
       }
     }
-    return list;
-  }, [autoText, defaultVoiceId, locale, value]);
+
+    return rows;
+  }, [autoCaption, defaultVoiceId, locale, value]);
 
   return (
     <Select
@@ -171,7 +198,7 @@ export function VolcengineVoiceSelect({
       contentClassName="w-[280px]"
       align="end"
       value={value}
-      options={options}
+      options={groupedOptions}
       searchable
       searchPlaceholder={tVoice(locale, "pickerSearchPlaceholder")}
       emptyText={tVoice(locale, "pickerNoMatch")}
@@ -179,6 +206,12 @@ export function VolcengineVoiceSelect({
     />
   );
 }
+
+const SIMPLE_VOICE_LISTS = {
+  managed: MANAGED_KOKORO_VOICES,
+  gemini: GEMINI_VOICES,
+  deepgram: DEEPGRAM_VOICES,
+} as const;
 
 export function BotProviderVoiceSelect({
   ttsKind,
@@ -197,11 +230,11 @@ export function BotProviderVoiceSelect({
   className?: string;
   onChange: (value: string) => void;
 }) {
-  const automaticLabel = tVoice(locale, "pickerServerDefault");
+  const defaultLabel = tVoice(locale, "pickerServerDefault");
   if (ttsKind === "volcengine") {
     return (
       <VolcengineVoiceSelect
-        automaticLabel={automaticLabel}
+        automaticLabel={defaultLabel}
         variant={variant}
         className={className}
         defaultVoiceId={defaultVoiceId}
@@ -213,20 +246,14 @@ export function BotProviderVoiceSelect({
   }
   return (
     <ProviderVoiceSelect
-      automaticLabel={automaticLabel}
+      automaticLabel={defaultLabel}
       variant={variant}
       className={className}
       defaultVoiceId={defaultVoiceId}
       locale={locale}
       onChange={onChange}
       value={value}
-      voices={
-        ttsKind === "managed"
-          ? MANAGED_KOKORO_VOICES
-          : ttsKind === "gemini"
-            ? GEMINI_VOICES
-            : DEEPGRAM_VOICES
-      }
+      voices={SIMPLE_VOICE_LISTS[ttsKind]}
     />
   );
 }

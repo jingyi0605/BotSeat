@@ -4,18 +4,18 @@
 
 ## 简介
 
-当前 `botseat-rs` 虽然已在 `botseat-server`、`botseat-db` 与 `botseat-plugins` 中实现了大部分底层业务能力，但面向大模型的 **Agent 工具契约层、上下文回放层与提示词装配层** 仍采用手写简化版实现，导致实际对话体验与原仓库 `/Volumes/MacData/Users/jackson/Code/OutcomeGo` 存在明显断层，同时存在严重的 Prompt Cache 击穿与跨轮上下文丢失问题：
+当前 `botseat-rs` 虽然已在 `botseat-server`、`botseat-db` 与 `botseat-plugins` 中实现了大部分底层业务能力，但面向大模型的 **Agent 工具契约层、上下文回放层与提示词装配层** 仍采用手写简化版实现，导致实际对话体验存在明显功能断层，同时存在严重的 Prompt Cache 击穿与跨轮上下文丢失问题：
 
 - **基础工具能力残缺且前后端链路未闭环**：对话要求“每天早上 8 点搜索新闻并推送给我”时，机器人仅看到接收 `routineId/name/prompt` 的 `UpdateRoutine`，既无法新建定时任务也无法列出已有例程，且桌面端右侧“定时任务”栏仅在本地表单保存时刷新；`UpdateSkill` 只能新建不能改删；`skills_catalog` 只渲染名称与描述，无沙箱时模型无法读取 `routines` 等托管技能正文；`CreateOutcome(kind="scheduled_once")` 仅写元数据而未桥接到 `outcome_work_items` 到期调度器；`ReadTranscript` / `ReadAgentActivity` / `QueryOutcomes` 与 `UpdateMemory` 原仓参数形态尚未对齐。
 - **Prompt Cache 命中率低且跨轮工具上下文断裂**：当前 `DiscoverTools` 轮中改写顶层 `tools`、`DbPluginToolBridge` 直接往顶层 `tools` 追加插件工具、空回复恢复提示被 `pure_rust_gateway` 拼回 Anthropic 顶部 `system`、且 `daemon_executor.rs` 每轮实时重建 `system_prompt` 并仅从 `channel_messages` 重建最近 20 条纯文本历史（丢失上轮 `<timestamp>`、增量状态与 `FindTools`/工具调用回放），导致跨轮前缀反复击穿，或因盲目去重丢失模型可见上下文。
-- **运行时上下文与规范缺失**：缺少 `<automation_status>`（已有定时任务定义、运行态及清空提醒）、`<timestamp>`（用户本地时间、IANA 时区与会话间隔提示）以及 `OutcomeGo` 经运行时代码适配后的最终平台行为规范与托管技能正文。
+- **运行时上下文与规范缺失**：缺少 `<automation_status>`（已有定时任务定义、运行态及清空提醒）、`<timestamp>`（用户本地时间、IANA 时区与会话间隔提示）以及完整的平台行为规范与托管技能正文。
 
-本 Spec 旨在以单一真源方式对齐 `OutcomeGo` 的机器人工具使用体验，补齐从对话调用到真实执行及界面实时刷新的完整闭环，并落地兼顾 **调用效率、上下文占用与高 Prompt Cache 命中率** 的静态分层工具网关与四层前缀冻结架构。
+本 Spec 旨在建立 BotSeat 机器人工具契约单一真源，补齐从对话调用到真实执行及界面实时刷新的完整闭环，并落地兼顾 **调用效率、上下文占用与高 Prompt Cache 命中率** 的静态分层工具网关与四层前缀冻结架构。
 
 ## 术语表
 
 - **System**：`botseat-rs` 后端服务端（`botseat-server`）、内嵌 Worker（`botseat-worker`）、模型网关（`botseat-messaging`）、核心契约层（`botseat-core`）及桌面/托管 Web 前端右栏刷新接线（`apps/desktop`）。
-- **契约资产单一真源（Contract SSoT）**：从原仓库 `OutcomeGo` 经其运行时适配逻辑（`tool-contracts.ts`、`platform-system-prompt.ts`、`managed-catalog.ts`）计算后的最终生效静态 JSON 资产，固定上游版本与无跨日漂移日期文案，经 `include_str!` 嵌入 `botseat-core`。
+- **契约资产单一真源（Contract SSoT）**：直接维护在 `crates/botseat-core/assets/` 下的静态 JSON 资产（`tool_contracts.json`、`platform_prompt.json`、`managed_skills.json`），键序稳定且不含跨日漂移日期文案，由 `scripts/check-tool-contracts.mjs` 校验确定性并经 `include_str!` 嵌入 `botseat-core`。
 - **三级工具分层（Tier 1 / Tier 2 / Tier 3）**：
   - **Tier 1（顶层直出层）**：直接置于顶层 `tools` 数组的高频核心工具 + `FindTools`、`CallTool` 两个静态桥接工具，按 Compaction Epoch 冻结为可重建的工具方案，轮内绝不增删或重排。
   - **Tier 2（预装即用层）**：中频且需零往返直达的工具（含 `ReadSkill`），其完整 Schema 预装在冻结首条 `user_info` 的 `<preloaded_tool_schemas>` 中，可直接通过 `CallTool` 调用。
@@ -29,7 +29,7 @@
 
 ### In Scope
 
-1. 从原仓库 `OutcomeGo` 导出**最终生效**的工具契约（固定版本、无动态日期漂移、统一替换模型可见工具名为 `FindTools`/`CallTool`、保留 Spec 016/018/011 增强能力）、平台系统提示词（含 `## Routines`、`## Skills`、`## Enterprise Templates` 等组装段）与 25 项修订后托管技能正文，并建立分层 Contract Parity 守卫测试。
+1. 在 `crates/botseat-core/assets/` 直接维护**最终生效**的工具契约（键序稳定、无动态日期漂移、统一模型可见工具名为 `FindTools`/`CallTool`、保留 Spec 016/018/011 增强能力）、平台系统提示词（含 `## Routines`、`## Skills`、`## Enterprise Templates` 等组装段）与 25 项托管技能正文，并建立 `scripts/check-tool-contracts.mjs` 校验与分层 Contract Parity 守卫测试。
 2. 补齐核心业务工具的完整动作与端到端执行链路：
    - `UpdateRoutine`（`create`/`get`/`list`/`update`/`pause`/`resume`/`delete`，兼容旧 `routineId` 更新、中文名稳定 slug、暂停/恢复重算 `next_run_at`、trigger 数组与 webhook 真实执行，以及桌面端右栏实时刷新）；
    - `UpdateSkill`（`write`/`delete` + 按 `id` 覆写防重）与 `ReadSkill`（无沙箱也可按 `slug`/`id` 读取托管/共享/私有/插件技能正文）；
@@ -60,7 +60,7 @@
 
 #### 验收标准
 
-1. WHEN 执行契约导出脚本 THEN System SHALL 从 `OutcomeGo` 导出经运行时适配后的最终生效资产：权威工具 Schema（固定上游 commit/版本号、消除 `WebSearch` 动态当天日期、将模型可见工具引用统一为 `FindTools`/`CallTool`、显式保留 Spec 016 `SendToUser(presentation/question/secret)`、Spec 018 `SendToUser(file/desktop_job)` 与 `ReadChannelAttachment`、Spec 011 主 Bot `GetTokenUsage` 与企业模板边界）、包含 `## Routines` / `## Skills` / `## Enterprise Templates` 等完整组装段落的平台系统提示词，以及经 `managed-catalog` 修订后的 25 项托管技能正文；任意日期重复导出结果逐字节一致。
+1. WHEN 执行契约校验脚本 `scripts/check-tool-contracts.mjs` THEN System SHALL 校验 `crates/botseat-core/assets/` 下的静态真源资产满足：权威工具 Schema 键序稳定且序列化确定、无 `WebSearch` 动态当天日期、模型可见工具引用统一为 `FindTools`/`CallTool`（无旧工具名残留）、显式保留 Spec 016 `SendToUser(presentation/question/secret)`、Spec 018 `SendToUser(file/desktop_job)` 与 `ReadChannelAttachment`、Spec 011 主 Bot `GetTokenUsage` 与企业模板边界，平台系统提示词包含 `## Routines` / `## Skills` / `## Enterprise Templates` 等完整组装段落，以及 25 项托管技能正文完整可用。
 2. WHEN 运行 `botseat-core` 与 `botseat-worker` 的分层 Contract Parity 守卫测试 THEN System SHALL 校验：
    - 所有标记为 `Implemented` 的静态内置与沙箱工具均源自静态契约资产，且与服务端 `/api/internal/tools/call` 或沙箱驱动存在一一对应路由及逐动作执行验证（禁止仅检查工具名存在）；
    - 动态 MCP 工具与运行时发现目录单独做结构与路由校验，不与静态内置资产混淆；
@@ -165,7 +165,7 @@
 
 ### 非功能需求 3：可维护性
 
-1. WHEN 后续同步 `OutcomeGo` 契约更新 THEN System SHALL 仅需重跑导出脚本并运行分层 Parity 测试即可定位全部需要补齐或适配的路由与参数。
+1. WHEN 后续调整 `crates/botseat-core/assets/` 中的工具契约 THEN System SHALL 仅需直接编辑静态 JSON、运行 `scripts/check-tool-contracts.mjs` 校验并运行分层 Parity 测试即可定位全部需要补齐或适配的路由与参数。
 2. WHEN 排查前缀漂移或缓存未命中 THEN System SHALL 可直接从单次请求日志的 `tools_sha`、`system_sha`、`frozen_prefix_sha`、`compaction_epoch` 与细分 cache token 计数定位变更点。
 
 ## 成功定义

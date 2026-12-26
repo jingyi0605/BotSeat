@@ -1,6 +1,6 @@
 {
   "setup": {
-    "instructions": "In WhatsApp on your phone, open Settings → Linked devices → Link a device, then scan this code. Keep WhatsApp open while linking and initial history sync finish. New codes appear automatically.",
+    "instructions": "Open WhatsApp on your mobile device, go to Settings → Linked devices → Link a device, and point the camera at this QR code. Leave the app in the foreground until pairing and the first chat sync complete; expired codes refresh on their own.",
     "fields": {
       "WHATSAPP_READ_ONLY": {
         "label": "Read-only mode",
