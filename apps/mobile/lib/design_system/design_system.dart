@@ -15,3 +15,4 @@ export 'liquid_glass_surface.dart';
 export 'robot_looks.dart';
 export 'spatial_transitions.dart';
 export 'theme_tokens.dart';
+export 'user_avatar.dart';

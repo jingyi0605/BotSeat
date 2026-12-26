@@ -463,13 +463,11 @@ class AccountSpaceCard extends StatelessWidget {
         onTap: () => Navigator.of(context).pushNamed(AppRoutes.account),
         child: Row(
           children: <Widget>[
-            Container(
-              width: 44,
-              height: 44,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(color: p.primary, shape: BoxShape.circle),
-              child: Text(user?.initial ?? '?',
-                  style: theme.typography.pageTitle.copyWith(color: p.onPrimary, fontSize: 18)),
+            UserAvatarCircle(
+              initial: user?.initial ?? '?',
+              imageBytes: controller.avatarBytesFor(user?.avatarUrl),
+              size: 44,
+              fontSize: 18,
             ),
             const SizedBox(width: 11),
             Expanded(

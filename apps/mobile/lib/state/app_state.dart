@@ -156,6 +156,26 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Applies profile edits (display name / avatar) to the signed-in user.
+  void updateUserProfile({
+    String? displayName,
+    String? avatarUrl,
+    bool clearAvatarUrl = false,
+    String? addressName,
+    bool clearAddressName = false,
+  }) {
+    final current = _user;
+    if (current == null) return;
+    _user = current.copyWith(
+      displayName: displayName,
+      avatarUrl: avatarUrl,
+      clearAvatarUrl: clearAvatarUrl,
+      addressName: addressName,
+      clearAddressName: clearAddressName,
+    );
+    notifyListeners();
+  }
+
   void switchSpace(String spaceId) {
     final target = _spaces.where((s) => s.id == spaceId).firstOrNull;
     if (target == null || target.id == _activeSpaceId) return;

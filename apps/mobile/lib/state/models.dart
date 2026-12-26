@@ -34,11 +34,38 @@ class SidebarSectionSpec {
 
 @immutable
 class AppUser {
-  const AppUser({required this.id, required this.displayName, required this.username});
+  const AppUser({
+    required this.id,
+    required this.displayName,
+    required this.username,
+    this.avatarUrl,
+    this.addressName,
+  });
 
   final String id;
   final String displayName;
   final String username;
+
+  /// Authenticated server path of the uploaded profile photo (cache-busted with `?v=`).
+  final String? avatarUrl;
+
+  /// How bots address the user; null falls back to the display name.
+  final String? addressName;
+
+  AppUser copyWith({
+    String? displayName,
+    String? avatarUrl,
+    bool clearAvatarUrl = false,
+    String? addressName,
+    bool clearAddressName = false,
+  }) =>
+      AppUser(
+        id: id,
+        displayName: displayName ?? this.displayName,
+        username: username,
+        avatarUrl: clearAvatarUrl ? null : (avatarUrl ?? this.avatarUrl),
+        addressName: clearAddressName ? null : (addressName ?? this.addressName),
+      );
 
   String get initial => displayName.isEmpty ? '?' : String.fromCharCode(displayName.runes.first).toUpperCase();
 }
