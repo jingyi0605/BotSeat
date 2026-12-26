@@ -25,10 +25,19 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
+            // Shrink DEX + resources even in debug: the APK is sideloaded/shared, so size matters more than
+            // build speed. Keep rules live in proguard-rules.pro.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         release {
             // Signing with debug keys until release keystore is configured.
             signingConfig = signingConfigs.getByName("debug")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
 }
@@ -83,4 +92,16 @@ dependencies {
 
 flutter {
     source = "../.."
+}
+
+// Single APK output: `flutter-apk/` (the path `flutter build apk` prints) is the only place an APK is kept.
+// AGP's own `outputs/apk/<variant>/` copy is removed once the assemble task finished. This also forces a
+// clean repackage on the next build, so incremental packaging can never leave dead space inside the APK.
+val pruneGradleApkOutputs = tasks.register<Delete>("pruneGradleApkOutputs") {
+    delete(layout.buildDirectory.dir("outputs/apk"))
+}
+tasks.configureEach {
+    if (name == "assembleDebug" || name == "assembleProfile" || name == "assembleRelease") {
+        finalizedBy(pruneGradleApkOutputs)
+    }
 }

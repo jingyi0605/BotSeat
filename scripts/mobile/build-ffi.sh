@@ -2,7 +2,8 @@
 # Build `crates/botseat-mobile-ffi` for iOS (BotSeatMobileCore.xcframework),
 # Android (arm64-v8a / armeabi-v7a / x86_64 .so via cargo-ndk), and optional macOS host.
 # Usage:
-#   bash scripts/mobile/build-ffi.sh [--ios] [--android] [--host] [--debug]
+#   bash scripts/mobile/build-ffi.sh [--ios] [--android] [--host] [--debug] [--abi <arm64-v8a|armeabi-v7a|x86_64>]...
+#   --abi limits the Android build to the given ABI(s) (repeatable); default is all three.
 #   (With no platform flags, builds both --ios and --android in release mode.)
 set -euo pipefail
 
@@ -13,19 +14,27 @@ BUILD_IOS=0
 BUILD_ANDROID=0
 BUILD_HOST=0
 PROFILE="release"
+ANDROID_ABIS=()
 
-for arg in "$@"; do
-  case "$arg" in
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --ios) BUILD_IOS=1 ;;
     --android) BUILD_ANDROID=1 ;;
     --host) BUILD_HOST=1 ;;
     --debug) PROFILE="debug" ;;
+    --abi)
+      [[ $# -ge 2 ]] || { echo "--abi needs a value" >&2; exit 1; }
+      ANDROID_ABIS+=("$2")
+      shift
+      ;;
     *)
-      echo "Unknown option: $arg" >&2
+      echo "Unknown option: $1" >&2
       exit 1
       ;;
   esac
+  shift
 done
+[[ ${#ANDROID_ABIS[@]} -gt 0 ]] || ANDROID_ABIS=(arm64-v8a armeabi-v7a x86_64)
 
 if [[ "$BUILD_IOS" -eq 0 && "$BUILD_ANDROID" -eq 0 && "$BUILD_HOST" -eq 0 ]]; then
   BUILD_IOS=1
@@ -65,12 +74,12 @@ if [[ "$BUILD_ANDROID" -eq 1 ]]; then
     echo "[build-ffi] ERROR: ANDROID_NDK_HOME is not set and no NDK found under ~/Library/Android/sdk/ndk" >&2
     exit 1
   fi
-  echo "[build-ffi] Building Android .so (arm64-v8a, armeabi-v7a, x86_64) using NDK=${ANDROID_NDK_HOME}..."
+  echo "[build-ffi] Building Android .so (${ANDROID_ABIS[*]}) using NDK=${ANDROID_NDK_HOME}..."
   mkdir -p apps/mobile/android/app/src/main/jniLibs
+  NDK_TARGET_ARGS=()
+  for abi in "${ANDROID_ABIS[@]}"; do NDK_TARGET_ARGS+=(-t "$abi"); done
   cargo ndk \
-    -t arm64-v8a \
-    -t armeabi-v7a \
-    -t x86_64 \
+    "${NDK_TARGET_ARGS[@]}" \
     -o apps/mobile/android/app/src/main/jniLibs \
     build -p botseat-mobile-ffi ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
   echo "[build-ffi] Android .so artifacts:"
