@@ -367,6 +367,8 @@ class LibraryEntry {
     this.pinned = false,
     this.linkedGoals = 0,
     this.preview,
+    this.previewAsset,
+    this.fileExtension,
     this.sizeLabel,
   });
 
@@ -380,6 +382,10 @@ class LibraryEntry {
 
   /// Short text preview (notes, contracts, JSON samples).
   final LocalizedText? preview;
+
+  /// Authenticated image or UTF-8 file suitable for a small inline preview.
+  final ({String cacheKey, String apiPath})? previewAsset;
+  final String? fileExtension;
   final String? sizeLabel;
 
   LibraryEntry copyWith({bool? pinned}) => LibraryEntry(
@@ -391,6 +397,8 @@ class LibraryEntry {
         pinned: pinned ?? this.pinned,
         linkedGoals: linkedGoals,
         preview: preview,
+        previewAsset: previewAsset,
+        fileExtension: fileExtension,
         sizeLabel: sizeLabel,
       );
 }

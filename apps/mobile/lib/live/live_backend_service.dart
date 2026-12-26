@@ -1159,19 +1159,50 @@ class LiveBackendService extends ChangeNotifier {
       final list = decoded is Map
           ? (decoded['items'] as List? ?? decoded['entries'] as List? ?? const <dynamic>[])
           : (decoded is List ? decoded : const <dynamic>[]);
-      final entries = <LibraryEntry>[
-        for (final e in list.whereType<Map>())
-          LibraryEntry(
-            id: (e['id'] ?? '').toString(),
-            title: LocalizedText.same((e['title'] ?? e['fileName'] ?? '文件').toString()),
-            kind: _parseLibraryKind((e['fileName'] ?? e['title'] ?? '').toString()),
-            meta: LocalizedText.same((e['sourceLabel'] ?? e['mimeType'] ?? '').toString()),
-            botId: e['botId']?.toString(),
-            pinned: e['pinned'] == true,
-          ),
-      ];
-      controller.applyLibrary(entries);
+      controller.applyLibrary(list.whereType<Map>().map(parseLibraryEntry).toList());
     } catch (_) {}
+  }
+
+  static LibraryEntry parseLibraryEntry(Map entry) {
+    final file = entry['file'] is Map ? entry['file'] as Map : null;
+    final note = entry['kind'] == 'note';
+    final name = (file?['fileName'] ?? entry['fileName'] ?? entry['title'] ?? '').toString().trim();
+    final mime = (file?['mimeType'] ?? entry['mimeType'] ?? '').toString().toLowerCase();
+    final extension = note ? null : RegExp(r'\.([a-z0-9]{1,5})$').firstMatch(name.toLowerCase())?.group(1);
+    final kind = note ? LibraryKind.note : _parseLibraryKind(extension, mime);
+    final snippet = entry['searchSnippet']?.toString().trim() ?? '';
+    final size = int.tryParse((file?['byteSize'] ?? entry['byteSize']).toString()) ?? 0;
+    final text = mime.startsWith('text/') ||
+        mime == 'application/json' ||
+        const {'txt', 'md', 'csv', 'tsv', 'json', 'log'}.contains(extension);
+
+    // These endpoints return the whole file. Match desktop's image limit and
+    // only load small text files when the library has no excerpt.
+    ({String cacheKey, String apiPath})? asset;
+    final canPreview = kind == LibraryKind.image
+        ? size <= 10 * 1024 * 1024
+        : text && snippet.isEmpty && size <= 256 * 1024;
+    if (!note && canPreview) {
+      final sha = entry['assetSha256']?.toString() ??
+          _assetRefRe.firstMatch(entry['assetRef']?.toString() ?? '')?.group(1);
+      final output = entry['outputFileUrl']?.toString() ?? '';
+      if (sha != null && RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(sha)) {
+        asset = (cacheKey: sha, apiPath: '/api/v0/assets/$sha');
+      } else if (output.startsWith('/api/v0/outcomes/') && output.endsWith('/file')) {
+        asset = (cacheKey: output, apiPath: output);
+      }
+    }
+    return LibraryEntry(
+      id: (entry['id'] ?? '').toString(),
+      title: LocalizedText.same((entry['title'] ?? (name.isEmpty ? '文件' : name)).toString()),
+      kind: kind,
+      meta: LocalizedText.same((entry['sourceLabel'] ?? entry['mimeType'] ?? mime).toString()),
+      botId: entry['botId']?.toString(),
+      pinned: entry['pinned'] == true,
+      preview: snippet.isEmpty ? null : LocalizedText.same(snippet),
+      previewAsset: asset,
+      fileExtension: extension,
+    );
   }
 
   Future<void> _syncPlugins() async {
@@ -1360,16 +1391,18 @@ class LiveBackendService extends ChangeNotifier {
     return NeedsMeKind.todo;
   }
 
-  static LibraryKind _parseLibraryKind(String name) {
-    final lower = name.toLowerCase();
-    if (lower.endsWith('.pdf')) return LibraryKind.pdf;
-    if (lower.endsWith('.xlsx') || lower.endsWith('.csv')) return LibraryKind.xlsx;
-    if (lower.endsWith('.pptx')) return LibraryKind.pptx;
-    if (lower.endsWith('.docx')) return LibraryKind.docx;
-    if (lower.endsWith('.json')) return LibraryKind.json;
-    if (lower.endsWith('.mp4') || lower.endsWith('.mov')) return LibraryKind.video;
-    if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return LibraryKind.image;
-    return LibraryKind.note;
+  static LibraryKind _parseLibraryKind(String? extension, String mime) {
+    if (mime.startsWith('image/')) return LibraryKind.image;
+    return switch (extension) {
+      'pdf' => LibraryKind.pdf,
+      'xlsx' || 'csv' || 'tsv' => LibraryKind.xlsx,
+      'pptx' => LibraryKind.pptx,
+      'docx' => LibraryKind.docx,
+      'json' => LibraryKind.json,
+      'mp4' || 'mov' => LibraryKind.video,
+      'png' || 'jpg' || 'jpeg' || 'gif' || 'webp' || 'bmp' || 'avif' || 'heic' || 'tif' || 'tiff' => LibraryKind.image,
+      _ => LibraryKind.note,
+    };
   }
 
   static LocalizedText _formatIsoShort(String? iso) {
