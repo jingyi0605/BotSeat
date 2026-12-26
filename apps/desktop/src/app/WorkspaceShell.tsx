@@ -386,6 +386,9 @@ function DesktopOverlayBridge({
       name: b.name,
       title: b.title ?? null,
       isPrimary: b.isPrimary ?? idx === 0,
+      icon: b.icon ?? null,
+      color: b.color ?? null,
+      avatarDataUrl: dockAvatars[b.id] ?? null,
     }));
 
     void bridge

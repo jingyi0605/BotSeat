@@ -136,8 +136,9 @@ describe("Spec 012 Phase 4 — ScreenBot & BotDock Native Collaboration Surfaces
     expect(screen.getByTestId("screenbot-overlay")).toBeInTheDocument();
     expect(screen.getByDisplayValue("Explain this error stack")).toBeInTheDocument();
 
-    // Switch target Bot to Lex and send via Cmd+Enter
-    fireEvent.click(screen.getByRole("button", { name: "@Lex" }));
+    // Switch target Bot to Lex via compact BotPicker menu and send via Cmd+Enter
+    fireEvent.click(screen.getByRole("button", { name: "Send to Atlas. Change Bot" }));
+    fireEvent.click(screen.getByRole("option", { name: /Lex/ }));
     fireEvent.keyDown(screen.getByDisplayValue("Explain this error stack"), {
       key: "Enter",
       metaKey: true,

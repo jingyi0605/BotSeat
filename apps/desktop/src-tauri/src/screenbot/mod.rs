@@ -72,6 +72,12 @@ pub struct ScreenBotRosterBot {
     pub title: Option<String>,
     #[serde(default)]
     pub is_primary: bool,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub avatar_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +198,7 @@ struct ScreenBotInner {
     hidden_since: Option<Instant>,
     shortcut_config: ScreenBotShortcutConfig,
     interactive_rect: Option<InteractiveRect>,
+    last_display_offset: (i32, i32),
     hit_test_running: bool,
 }
 
@@ -233,6 +240,7 @@ impl ScreenBotController {
                 hidden_since: None,
                 shortcut_config,
                 interactive_rect: None,
+                last_display_offset: (0, 0),
                 hit_test_running: false,
             }),
         }
@@ -497,6 +505,7 @@ impl ScreenBotController {
             encoded: encoded_slot,
             staged_id: None,
         });
+        guard.last_display_offset = (frame.offset_x, frame.offset_y);
         guard.last_trigger_at = Some(now);
         guard.phase = ScreenBotPhase::AwaitingReveal;
         guard.hidden_since = None;
@@ -529,13 +538,19 @@ impl ScreenBotController {
     }
 
     /// Tests whether a desktop cursor point (logical OS coordinates) lies inside the floating
-    /// capsule's interactive hit region.
+    /// capsule's interactive hit region (including the post-send confirmation pill while visible).
     pub fn hit_test_point(&self, cursor_logical_x: f64, cursor_logical_y: f64) -> Option<bool> {
         let guard = self.inner.lock().ok()?;
-        if !matches!(
+        let (offset_x, offset_y) = if matches!(
             guard.phase,
             ScreenBotPhase::Visible | ScreenBotPhase::Sending | ScreenBotPhase::AwaitingReveal
         ) {
+            let active = guard.active_shot.as_ref()?;
+            (active.payload.offset_x, active.payload.offset_y)
+        } else if guard.interactive_rect.is_some() {
+            // Post-send confirmation pill remains clickable while the rest of the screen passes through.
+            guard.last_display_offset
+        } else {
             return None;
         }
         let active = guard.active_shot.as_ref()?;
@@ -543,9 +558,11 @@ impl ScreenBotController {
             // Until frontend reports its capsule bounding box, keep window interactive so clicks work
             return Some(true);
         };
-        let local_x = cursor_logical_x - active.payload.offset_x as f64;
-        let local_y = cursor_logical_y - active.payload.offset_y as f64;
-        let inside = local_x >= rect.x
+        let local_x = cursor_logical_x - offset_x as f64;
+        let local_y = cursor_logical_y - offset_y as f64;
+        let inside = rect.width > 0.0
+            && rect.height > 0.0
+            && local_x >= rect.x
             && local_x <= rect.x + rect.width
             && local_y >= rect.y
             && local_y <= rect.y + rect.height;
@@ -1158,6 +1175,7 @@ pub fn screenbot_set_interactive(window: WebviewWindow, interactive: bool) -> De
 #[tauri::command]
 pub fn screenbot_set_interactive_rect(
     window: WebviewWindow,
+    app: AppHandle,
     controller: State<'_, ScreenBotController>,
     rect: Option<InteractiveRect>,
 ) -> DesktopResult<()> {
@@ -1166,7 +1184,12 @@ pub fn screenbot_set_interactive_rect(
         &[SCREENBOT_WINDOW_LABEL],
         "screenbot_set_interactive_rect",
     )?;
-    controller.set_interactive_rect(rect)
+    let should_track = rect.is_some();
+    controller.set_interactive_rect(rect)?;
+    if should_track {
+        start_hit_test_loop_if_needed(app);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1317,9 +1340,6 @@ pub fn screenbot_reply_delivery(
     if controller.handle_delivery_reply(&reply, &durable_store)? {
         if let Some(overlay) = app.get_webview_window(SCREENBOT_WINDOW_LABEL) {
             let _ = overlay.emit("screenbot:delivery-result", &reply);
-            if reply.ok {
-                let _ = overlay.hide();
-            }
         }
     }
     Ok(())
@@ -1407,6 +1427,9 @@ mod tests {
                 name: "Atlas".to_string(),
                 title: Some("PM".to_string()),
                 is_primary: true,
+                icon: None,
+                color: None,
+                avatar_data_url: None,
             }],
         }
     }
