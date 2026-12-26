@@ -513,6 +513,7 @@ class ActiveTask {
     this.step,
     this.totalSteps,
     this.queued = false,
+    this.collaboration = false,
   });
 
   final String id;
@@ -522,6 +523,14 @@ class ActiveTask {
   final int? step;
   final int? totalSteps;
   final bool queued;
+  final bool collaboration;
+
+  double? get progress {
+    final current = step;
+    final total = totalSteps;
+    if (queued || current == null || total == null || total <= 0 || current < 0 || current > total) return null;
+    return current / total;
+  }
 }
 
 @immutable

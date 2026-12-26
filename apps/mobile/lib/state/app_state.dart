@@ -447,6 +447,14 @@ class AppController extends ChangeNotifier {
         _memories = <BotMemory>[..._memories.where((m) => m.botId != botId), ...value];
       }, true);
   void applyTasks(List<ActiveTask> value) => _set(() => _tasks = List<ActiveTask>.of(value), true);
+  void applyBotTasks(String botId, List<ActiveTask> tasks) {
+    _tasks = [..._tasks.where((t) => t.botId != botId), ...tasks];
+    _bots = [
+      for (final bot in _bots) bot.id == botId ? bot.copyWith(working: tasks.isNotEmpty) : bot,
+    ];
+    notifyListeners();
+  }
+
   void applyProviders(List<ModelProviderSummary> value) => _set(() => _providers = List<ModelProviderSummary>.of(value), true);
   void applyTokenUsage(TokenUsageSummary value) => _set(() => _tokenUsage = value, true);
 

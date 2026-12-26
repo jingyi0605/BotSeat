@@ -13,6 +13,7 @@ import '../features/auth/sign_in_screen.dart';
 import '../features/outbox/outbox_store.dart' as ui_outbox;
 import '../l10n/app_strings.dart';
 import '../state/app_state.dart';
+import 'bot_activity.dart';
 
 /// Bridges the Flutter Liquid Glass UI ([AppController]) to the real BotSeat
 /// backend via `crates/botseat-mobile-ffi` (Rust Core encrypted storage,
@@ -42,6 +43,10 @@ class LiveBackendService extends ChangeNotifier {
   StreamSubscription<ffi_types.ProjectionDelta>? _projSub;
   StreamSubscription<ffi_types.SpacePolicySnapshot>? _policySub;
   Timer? _refreshDebounce;
+  bool _fullRefreshPending = false;
+  bool _activityRefreshPending = false;
+  final _activityWatchers = <String, int>{};
+  final _activityRequests = <String, Object>{};
 
   bool get coreReady => _coreReady;
   ffi_types.SyncState get syncState => _syncState;
@@ -123,6 +128,7 @@ class LiveBackendService extends ChangeNotifier {
 
       final snap = await ffi.bootstrapActiveSpace();
       _applyBootstrapJson(snap);
+      _refreshWatchedActivity();
 
       // Start fetching real uploaded bot & channel avatars immediately so the
       // directory and chat headers show custom photos without waiting for
@@ -175,15 +181,21 @@ class LiveBackendService extends ChangeNotifier {
             notifyListeners();
             return;
           }
+          final activity = delta.topic.startsWith('run.') ||
+              delta.topic == 'request.stopped' ||
+              delta.topic == 'runtime.recovered' ||
+              delta.topic == 'channel.cleared' ||
+              delta.topic.startsWith('routine.execution.');
           if (delta.topic == 'snapshot.required') {
             _scheduleRefresh(full: true);
           } else if (delta.topic.startsWith('message.') ||
               delta.topic.startsWith('channel.') ||
-              delta.topic.startsWith('run.') ||
+              activity ||
               delta.topic.startsWith('bot.') ||
               delta.topic.startsWith('sidebar.') ||
               delta.topic.startsWith('outcome.')) {
             _scheduleRefresh(
+              activity: activity,
               full: delta.topic.startsWith('outcome.') ||
                   delta.topic.startsWith('bot.') ||
                   delta.topic.startsWith('sidebar.'),
@@ -215,6 +227,9 @@ class LiveBackendService extends ChangeNotifier {
   Future<void> stopLiveStreams() async {
     _refreshDebounce?.cancel();
     _refreshDebounce = null;
+    _fullRefreshPending = false;
+    _activityRefreshPending = false;
+    _activityRequests.clear();
     final projSub = _projSub;
     _projSub = null;
     if (projSub != null) unawaited(projSub.cancel());
@@ -228,12 +243,20 @@ class LiveBackendService extends ChangeNotifier {
     }
   }
 
-  void _scheduleRefresh({required bool full}) {
-    _refreshDebounce?.cancel();
-    _refreshDebounce = Timer(const Duration(milliseconds: 250), () async {
-      if (full) {
+  void _scheduleRefresh({required bool full, bool activity = false}) {
+    // A message arriving just after a run transition must not cancel its refresh.
+    _fullRefreshPending |= full;
+    _activityRefreshPending |= activity;
+    _refreshDebounce ??= Timer(const Duration(milliseconds: 250), () async {
+      _refreshDebounce = null;
+      final refreshAll = _fullRefreshPending;
+      final refreshActivity = _activityRefreshPending;
+      _fullRefreshPending = false;
+      _activityRefreshPending = false;
+      if (refreshAll) {
         await syncActiveSpace();
       } else {
+        if (refreshActivity) _refreshWatchedActivity();
         final active = _activeChannelId;
         if (active != null) {
           await loadChannelHistory(active);
@@ -242,6 +265,54 @@ class LiveBackendService extends ChangeNotifier {
         await syncOutboxFromCore();
       }
     });
+  }
+
+  /// The profile and its modal sheet share one subscription per bot.
+  VoidCallback? watchBotActivity(String botId) {
+    if (!controller.isLive) return null;
+    _activityWatchers[botId] = (_activityWatchers[botId] ?? 0) + 1;
+    if (!_activityRequests.containsKey(botId)) unawaited(refreshBotActivity(botId));
+    return () {
+      final remaining = (_activityWatchers[botId] ?? 1) - 1;
+      if (remaining == 0) {
+        _activityWatchers.remove(botId);
+        _activityRequests.remove(botId);
+      } else {
+        _activityWatchers[botId] = remaining;
+      }
+    };
+  }
+
+  void _refreshWatchedActivity() {
+    for (final id in _activityWatchers.keys) {
+      unawaited(refreshBotActivity(id));
+    }
+  }
+
+  Future<String> fetchBotActivity(String botId) =>
+      ffi.apiRequest(method: 'GET', apiPath: '/api/v0/activity/panel/bots/${Uri.encodeComponent(botId)}');
+
+  Future<void> refreshBotActivity(String botId) async {
+    if (!controller.isLive || !controller.isSignedIn || controller.botById(botId) == null) return;
+    final space = controller.activeSpace?.id;
+    final request = Object();
+    _activityRequests[botId] = request;
+    bool current() => _activityRequests[botId] == request &&
+        controller.isLive && controller.isSignedIn && controller.activeSpace?.id == space &&
+        controller.botById(botId) != null;
+    try {
+      final panel = jsonDecode(await fetchBotActivity(botId));
+      if (!current() || panel is! Map || panel['today'] is! List) return;
+      // The server keeps unresolved runs in today even across midnight.
+      controller.applyBotTasks(botId, activeTasksFromRuns(panel['today'] as List, botId: botId));
+    } catch (error) {
+      // Retain the bootstrap snapshot on a transient network failure.
+      if (current() && error is ffi_err.MobileError && const {401, 403, 404}.contains(error.httpStatus)) {
+        controller.applyBotTasks(botId, const []);
+      }
+    } finally {
+      if (_activityRequests[botId] == request) _activityRequests.remove(botId);
+    }
   }
 
   /// Loads live message history (`GET /api/v0/channels/{id}/history`) into [AppController].
@@ -831,26 +902,8 @@ class LiveBackendService extends ChangeNotifier {
     final policyState = (spaceCtx['policyState'] ?? 'active').toString().toLowerCase();
     controller.setEnterpriseFailClosed(policyState == 'paused' || policyState == 'blocked');
 
-    // Real active runs determine which bots are actually working right now.
-    final activeRunsRaw = (root['activeRuns'] as List? ?? const <dynamic>[]).whereType<Map<String, dynamic>>();
-    final runningBotIds = <String>{};
-    final tasks = <ActiveTask>[];
-    for (final run in activeRunsRaw) {
-      final bid = run['botId']?.toString() ?? '';
-      final status = (run['status'] ?? 'running').toString().toLowerCase();
-      if (bid.isNotEmpty && (status == 'running' || status == 'queued')) {
-        runningBotIds.add(bid);
-        tasks.add(
-          ActiveTask(
-            id: (run['id'] ?? 'run-${tasks.length}').toString(),
-            botId: bid,
-            title: LocalizedText.same((run['origin'] ?? '后台任务').toString()),
-            detail: LocalizedText.same(status == 'queued' ? '排队等待执行' : '正在运行中'),
-            queued: status == 'queued',
-          ),
-        );
-      }
-    }
+    final tasks = activeTasksFromRuns(root['activeRuns'] as List? ?? const []);
+    final runningBotIds = tasks.map((task) => task.botId).toSet();
     controller.applyTasks(tasks);
 
     final botsRaw = (root['bots'] as List? ?? const <dynamic>[]).whereType<Map<String, dynamic>>();
