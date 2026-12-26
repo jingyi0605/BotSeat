@@ -322,12 +322,15 @@ impl RealWacliProcess {
             }
         }
 
-        cmd.spawn().map_err(|e| {
+        let child = cmd.spawn().map_err(|e| {
             CoreError::unavailable(
                 "wacli_spawn_failed",
                 format!("Failed spawning wacli executable: {e}"),
             )
-        })
+        })?;
+        // Windows: Job Object so a killed connector never leaves `wacli` holding the account LOCK.
+        crate::process_guard::bind_child_to_parent_lifetime(&child);
+        Ok(child)
     }
 }
 
@@ -520,14 +523,28 @@ impl WacliBackend for RealWacliProcess {
             let code = tokio::select! {
                 status = child.wait() => status.ok().and_then(|s| s.code()),
                 _ = &mut stop_rx => {
+                    // Unix: SIGTERM lets wacli checkpoint SQLite and release the LOCK. Windows has no
+                    // signal wacli can receive (no shared console), so terminate immediately instead
+                    // of waiting out a grace period that can never succeed; SQLite WAL recovers on
+                    // the next open and the OS drops the file lock with the process.
                     #[cfg(unix)]
-                    if let Some(p) = child.id() {
-                        // SAFETY: send SIGTERM to our direct wacli child process.
-                        unsafe { libc::kill(p as libc::pid_t, libc::SIGTERM); }
-                    }
-                    match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-                        Ok(Ok(s)) => s.code(),
-                        _ => {
+                    let exited = {
+                        if let Some(p) = child.id() {
+                            // SAFETY: send SIGTERM to our direct wacli child process.
+                            unsafe {
+                                libc::kill(p as libc::pid_t, libc::SIGTERM);
+                            }
+                        }
+                        tokio::time::timeout(Duration::from_secs(5), child.wait())
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                    };
+                    #[cfg(not(unix))]
+                    let exited: Option<std::process::ExitStatus> = None;
+                    match exited {
+                        Some(status) => status.code(),
+                        None => {
                             let _ = child.kill().await;
                             child.wait().await.ok().and_then(|s| s.code())
                         }

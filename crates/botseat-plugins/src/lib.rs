@@ -21,6 +21,7 @@ pub mod openapi;
 pub mod package_cache;
 pub mod package_import;
 pub mod permission_gate;
+pub mod process_guard;
 pub mod redactor;
 pub mod storage;
 pub mod supervisor;

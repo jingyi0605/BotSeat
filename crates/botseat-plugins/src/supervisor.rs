@@ -672,6 +672,8 @@ impl PersistentConnectorSupervisor {
                 )
             })?;
 
+            // Windows: Job Object so a killed worker/daemon never orphans connectors (and their `wacli`).
+            crate::process_guard::bind_child_to_parent_lifetime(&child);
             let pid = child.id();
             let mut stdin = child.stdin.take().ok_or_else(|| {
                 CoreError::unavailable("connector_spawn_failed", "Missing connector stdin")

@@ -67,6 +67,8 @@ pub async fn run_whatsapp_stdio_server(cli_args: &[String]) -> Result<(), CoreEr
         max_messages_arg.as_deref(),
     )?;
     prepare_store(&settings)?;
+    // macOS has no parent-death signal: reclaim a `wacli` orphaned by a killed connector.
+    crate::process_guard::reap_orphaned_wacli(&settings.store).await;
 
     let runtime_root = env_map
         .get("BOTSEAT_PLUGIN_RUNTIME_DIR")
