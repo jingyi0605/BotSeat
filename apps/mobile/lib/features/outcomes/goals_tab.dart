@@ -1,5 +1,9 @@
+import 'dart:async';
+
 import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
@@ -51,24 +55,48 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
           return;
         }
       case NeedsMeKind.todo:
+        if (item.id.startsWith('inbox-ha-')) {
+          final wid = item.id.substring('inbox-ha-'.length);
+          if (store.humanActionById(wid) != null) {
+            _push(HumanActionScreen(humanActionId: wid));
+            return;
+          }
+        }
         break;
     }
     showNotice(s.tr('该事项正在同步，请稍后再试', 'This item is still syncing — try again shortly'), error: true);
   }
 
-  void _postpone(OutcomesStore store, TodoEntry todo, PostponeOption option) {
+  Future<void> _postpone(OutcomesStore store, TodoEntry todo, PostponeOption option) async {
     final s = S.of(context);
+    final app = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(app);
     final before = todo.due;
     final after = store.postponeTodo(todo.id, option);
     if (after == before) {
       showNotice(s.tr('原期限更晚，已保持不变', 'The current due date is later — kept unchanged'));
-    } else {
-      showNotice(s.tr('已延期到 ${_dueLabel(after, store.now, s)}', 'Postponed to ${_dueLabel(after, store.now, s)}'));
+      return;
     }
+    if (app.isLive && live != null) {
+      try {
+        await live.outcomes.postponeTodo(store, todo, after);
+        if (mounted) {
+          showNotice(s.tr('已延期到 ${_dueLabel(after, store.now, s)}', 'Postponed to ${_dueLabel(after, store.now, s)}'));
+        }
+      } catch (err) {
+        // Roll back optimistic due-date change when the server rejects the write.
+        store.setTodoDue(todo.id, before);
+        if (mounted) showNotice(FfiSignInDelegate.formatMobileError(err), error: true);
+      }
+      return;
+    }
+    showNotice(s.tr('已延期到 ${_dueLabel(after, store.now, s)}', 'Postponed to ${_dueLabel(after, store.now, s)}'));
   }
 
   Future<void> _todoMore(OutcomesStore store, TodoEntry todo) async {
     final s = S.of(context);
+    final app = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(app);
     final choice = await showOptionSheet<String>(
       context,
       title: s.text(todo.title),
@@ -79,11 +107,29 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
     );
     if (!mounted || choice == null) return;
     if (choice == 'convert') {
+      if (app.isLive && live != null) {
+        try {
+          await live.outcomes.convertTodo(store, todo);
+          if (mounted) showNotice(s.tr('已转为目标「${s.text(todo.title)}」', 'Converted to goal "${s.text(todo.title)}"'));
+        } catch (err) {
+          if (mounted) showNotice(FfiSignInDelegate.formatMobileError(err), error: true);
+        }
+        return;
+      }
       final record = store.convertTodo(todo.id);
       showNotice(s.tr('已转为目标「${s.text(record.title)}」', 'Converted to goal "${s.text(record.title)}"'));
     } else {
+      if (app.isLive && live != null) {
+        try {
+          await live.outcomes.completeTodo(store, todo);
+          if (mounted) showNotice(s.tr('已完成', 'Done'));
+        } catch (err) {
+          if (mounted) showNotice(FfiSignInDelegate.formatMobileError(err), error: true);
+        }
+        return;
+      }
       store.completeTodo(todo.id);
-      showNotice(s.tr('已完成', 'Done'));
+      if (mounted) showNotice(s.tr('已完成', 'Done'));
     }
   }
 
@@ -99,8 +145,16 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
 
   Widget _build(BuildContext context, AppController app, OutcomesStore store) {
     final s = S.of(context);
+    final liveSyncError = app.isLive
+        ? (store.syncError ?? LiveBackendService.maybeOf(app)?.outcomes.lastSyncError)
+        : null;
     final needsCount = app.needsMe.length + store.todos.length;
     final children = <Widget>[
+      if (liveSyncError != null && liveSyncError.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+          child: ShellNotice(tone: NoticeTone.danger, message: liveSyncError),
+        ),
       if (_searching)
         Padding(
           padding: const EdgeInsets.only(bottom: 4),
@@ -218,11 +272,23 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                 todo: t,
                 dueLabel: _dueLabel(t.due, store.now, s),
                 dueSoon: !t.due.isAfter(DateTime(store.now.year, store.now.month, store.now.day, 23, 59)),
-                onComplete: () {
-                  store.completeTodo(t.id);
-                  showNotice(s.tr('已完成「${s.text(t.title)}」', 'Completed "${s.text(t.title)}"'));
+                onComplete: () async {
+                  final live = LiveBackendService.maybeOf(app);
+                  if (app.isLive && live != null) {
+                    try {
+                      await live.outcomes.completeTodo(store, t);
+                      if (mounted) {
+                        showNotice(s.tr('已完成「${s.text(t.title)}」', 'Completed "${s.text(t.title)}"'));
+                      }
+                    } catch (err) {
+                      if (mounted) showNotice(FfiSignInDelegate.formatMobileError(err), error: true);
+                    }
+                  } else {
+                    store.completeTodo(t.id);
+                    showNotice(s.tr('已完成「${s.text(t.title)}」', 'Completed "${s.text(t.title)}"'));
+                  }
                 },
-                onPostpone: (o) => _postpone(store, t, o),
+                onPostpone: (o) => unawaited(_postpone(store, t, o)),
                 onMore: () => _todoMore(store, t),
               ),
           ],
@@ -351,9 +417,24 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                               key: ValueKey<String>('plugin-ack-${w.id}'),
                               label: s.tr('确认处理 r${w.revision}', 'Acknowledge r${w.revision}'),
                               primary: true,
-                              onTap: () {
-                                store.acknowledgePluginWork(w.id);
-                                showNotice(s.tr('已确认 ${s.text(w.plugin)} r${w.revision}', 'Acknowledged ${s.text(w.plugin)} r${w.revision}'));
+                              onTap: () async {
+                                final app = AppScope.of(context);
+                                final live = LiveBackendService.maybeOf(app);
+                                if (app.isLive && live != null) {
+                                  try {
+                                    await live.outcomes.acknowledgePluginWork(store, w);
+                                    if (mounted) {
+                                      showNotice(s.tr('已确认 ${s.text(w.plugin)} r${w.revision}', 'Acknowledged ${s.text(w.plugin)} r${w.revision}'));
+                                    }
+                                  } catch (err) {
+                                    if (mounted) showNotice(FfiSignInDelegate.formatMobileError(err), error: true);
+                                  }
+                                } else {
+                                  store.acknowledgePluginWork(w.id);
+                                  if (mounted) {
+                                    showNotice(s.tr('已确认 ${s.text(w.plugin)} r${w.revision}', 'Acknowledged ${s.text(w.plugin)} r${w.revision}'));
+                                  }
+                                }
                               },
                             ),
                         ],

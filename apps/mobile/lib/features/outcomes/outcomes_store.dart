@@ -12,7 +12,9 @@ import 'package:flutter/foundation.dart';
 /// One store per [AppController] — obtain it with [OutcomesStore.of].
 class OutcomesStore extends ChangeNotifier {
   OutcomesStore._(this.app) {
-    _seed();
+    if (!app.isLive) {
+      _seed();
+    }
   }
 
   static final Expando<OutcomesStore> _stores = Expando<OutcomesStore>('OutcomesStore');
@@ -28,6 +30,17 @@ class OutcomesStore extends ChangeNotifier {
   /// When true, the next write fails with a 409 conflict (tests / offline
   /// replay). Screens must keep the user's input intact on failure.
   bool simulateConflictOnce = false;
+
+  String? _syncError;
+
+  /// Latest live synchronization error (notifies listeners on change so GoalsTab rebuilds).
+  String? get syncError => _syncError;
+
+  void setSyncError(String? error) {
+    if (_syncError == error) return;
+    _syncError = error;
+    notifyListeners();
+  }
 
   // ---------------------------------------------------------------------------
   // Todos
@@ -48,6 +61,14 @@ class OutcomesStore extends ChangeNotifier {
     _todos[index] = todo.copyWith(due: next);
     notifyListeners();
     return next;
+  }
+
+  /// Restores a todo's due date (used to roll back an optimistic postpone on live failure).
+  void setTodoDue(String id, DateTime due) {
+    final index = _todos.indexWhere((t) => t.id == id);
+    if (index < 0) return;
+    _todos[index] = _todos[index].copyWith(due: due);
+    notifyListeners();
   }
 
   void completeTodo(String id) {
@@ -81,6 +102,81 @@ class OutcomesStore extends ChangeNotifier {
 
   /// Outcome behind a NeedsMe item (approval / acceptance), if any.
   OutcomeRecord? outcomeForNeedsMe(String needsMeId) => _outcomes.where((o) => o.needsMeId == needsMeId).firstOrNull;
+
+  /// Live-mode hydration hooks (replaces local lists cleanly without leaking preview data).
+  void applyLiveOutcomes(List<OutcomeRecord> records) {
+    _outcomes
+      ..clear()
+      ..addAll(records);
+    notifyListeners();
+  }
+
+  void upsertLiveOutcome(OutcomeRecord record) {
+    final i = _outcomes.indexWhere((o) => o.id == record.id);
+    if (i >= 0) {
+      _outcomes[i] = record;
+    } else {
+      _outcomes.insert(0, record);
+    }
+    notifyListeners();
+  }
+
+  void bindNeedsMeToOutcome(String outcomeId, String needsMeId) {
+    final i = _outcomes.indexWhere((o) => o.id == outcomeId);
+    if (i < 0) return;
+    _outcomes[i] = _outcomes[i].copyWith(needsMeId: needsMeId);
+    notifyListeners();
+  }
+
+  void applyWorkItemTranscript(String outcomeId, List<TranscriptEntry> entries) {
+    final i = _outcomes.indexWhere((o) => o.id == outcomeId);
+    if (i < 0) return;
+    _outcomes[i] = _outcomes[i].copyWith(transcript: entries);
+    notifyListeners();
+  }
+
+  void applyLiveTodos(List<TodoEntry> entries) {
+    _todos
+      ..clear()
+      ..addAll(entries);
+    notifyListeners();
+  }
+
+  void applyLiveDecisions(List<DecisionRecord> records) {
+    _decisions
+      ..clear()
+      ..addAll(records);
+    notifyListeners();
+  }
+
+  void upsertLiveDecision(DecisionRecord record) {
+    final i = _decisions.indexWhere((d) => d.id == record.id);
+    if (i >= 0) {
+      _decisions[i] = record;
+    } else {
+      _decisions.insert(0, record);
+    }
+    notifyListeners();
+  }
+
+  void mergeLiveHumanActions(List<HumanActionRecord> records) {
+    for (final rec in records) {
+      final i = _humanActions.indexWhere((h) => h.id == rec.id);
+      if (i >= 0) {
+        _humanActions[i] = rec;
+      } else {
+        _humanActions.add(rec);
+      }
+    }
+    notifyListeners();
+  }
+
+  void applyLivePluginWork(List<PluginWorkItem> items) {
+    _pluginWork
+      ..clear()
+      ..addAll(items);
+    notifyListeners();
+  }
 
   void _replaceOutcome(OutcomeRecord next) {
     final i = _outcomes.indexWhere((o) => o.id == next.id);
@@ -830,14 +926,27 @@ extension PostponeOptionX on PostponeOption {
 
 @immutable
 class TodoEntry {
-  const TodoEntry({required this.id, required this.title, required this.due, this.done = false});
+  const TodoEntry({
+    required this.id,
+    required this.title,
+    required this.due,
+    this.done = false,
+    this.serverRevision = 1,
+  });
 
   final String id;
   final LocalizedText title;
   final DateTime due;
   final bool done;
+  final int serverRevision;
 
-  TodoEntry copyWith({DateTime? due, bool? done}) => TodoEntry(id: id, title: title, due: due ?? this.due, done: done ?? this.done);
+  TodoEntry copyWith({DateTime? due, bool? done, int? serverRevision}) => TodoEntry(
+        id: id,
+        title: title,
+        due: due ?? this.due,
+        done: done ?? this.done,
+        serverRevision: serverRevision ?? this.serverRevision,
+      );
 }
 
 enum OutcomePhase { planning, awaitingApproval, approved, running, waiting, awaitingAcceptance, accepted, cancelled }
@@ -932,15 +1041,53 @@ extension CredibilityLevelX on CredibilityLevel {
 
 @immutable
 class EvidenceItem {
-  const EvidenceItem({required this.id, required this.title, required this.level, required this.note, this.adopted = false});
+  const EvidenceItem({
+    required this.id,
+    required this.title,
+    required this.level,
+    required this.note,
+    this.adopted = false,
+    this.criterionId,
+  });
 
   final String id;
   final LocalizedText title;
   final CredibilityLevel level;
   final LocalizedText note;
   final bool adopted;
+  final String? criterionId;
 
-  EvidenceItem copyWith({bool? adopted}) => EvidenceItem(id: id, title: title, level: level, note: note, adopted: adopted ?? this.adopted);
+  EvidenceItem copyWith({bool? adopted}) => EvidenceItem(
+        id: id,
+        title: title,
+        level: level,
+        note: note,
+        adopted: adopted ?? this.adopted,
+        criterionId: criterionId,
+      );
+}
+
+@immutable
+class WorkItemRecord {
+  const WorkItemRecord({
+    required this.id,
+    required this.outcomeId,
+    required this.title,
+    required this.executorType,
+    required this.status,
+    required this.summary,
+    this.dueAt,
+  });
+
+  final String id;
+  final String outcomeId;
+  final LocalizedText title;
+  final String executorType;
+  final String status;
+  final LocalizedText summary;
+  final DateTime? dueAt;
+
+  bool get isHuman => executorType == 'human';
 }
 
 enum TranscriptKind { system, bot, tool, user }
@@ -970,6 +1117,10 @@ class OutcomeRecord {
     this.statusLine,
     this.approvedRevision,
     this.revising = false,
+    this.serverRevision = 1,
+    this.contractRevision = 1,
+    this.prereviewTurnId,
+    this.workItems = const <WorkItemRecord>[],
     this.transcript = const <TranscriptEntry>[],
     this.evidence = const <EvidenceItem>[],
     this.budget,
@@ -991,6 +1142,10 @@ class OutcomeRecord {
   final LocalizedText? statusLine;
   final int? approvedRevision;
   final bool revising;
+  final int serverRevision;
+  final int contractRevision;
+  final String? prereviewTurnId;
+  final List<WorkItemRecord> workItems;
   final List<TranscriptEntry> transcript;
   final List<EvidenceItem> evidence;
   final String? budget;
@@ -1003,9 +1158,14 @@ class OutcomeRecord {
 
   OutcomeRecord copyWith({
     OutcomePhase? phase,
+    String? needsMeId,
     int? approvedRevision,
     bool? revising,
+    int? serverRevision,
+    int? contractRevision,
+    String? prereviewTurnId,
     List<ContractRevision>? revisions,
+    List<WorkItemRecord>? workItems,
     List<TranscriptEntry>? transcript,
     List<EvidenceItem>? evidence,
     String? acceptanceNote,
@@ -1021,10 +1181,14 @@ class OutcomeRecord {
       stepsDone: stepsDone,
       stepsTotal: stepsTotal,
       revisions: revisions ?? this.revisions,
-      needsMeId: needsMeId,
+      needsMeId: needsMeId ?? this.needsMeId,
       statusLine: statusLine,
       approvedRevision: approvedRevision ?? this.approvedRevision,
       revising: revising ?? this.revising,
+      serverRevision: serverRevision ?? this.serverRevision,
+      contractRevision: contractRevision ?? this.contractRevision,
+      prereviewTurnId: prereviewTurnId ?? this.prereviewTurnId,
+      workItems: workItems ?? this.workItems,
       transcript: transcript ?? this.transcript,
       evidence: evidence ?? this.evidence,
       budget: budget,
@@ -1073,6 +1237,8 @@ class DecisionRecord {
     required this.context,
     required this.options,
     this.needsMeId,
+    this.outcomeId,
+    this.expectedContractRevision = 1,
     this.botId,
     this.status = DecisionStatus.open,
     this.chosenOptionId,
@@ -1084,6 +1250,8 @@ class DecisionRecord {
   final LocalizedText context;
   final List<DecisionOption> options;
   final String? needsMeId;
+  final String? outcomeId;
+  final int expectedContractRevision;
   final String? botId;
   final DecisionStatus status;
   final String? chosenOptionId;
@@ -1095,6 +1263,8 @@ class DecisionRecord {
         context: context,
         options: options,
         needsMeId: needsMeId,
+        outcomeId: outcomeId,
+        expectedContractRevision: expectedContractRevision,
         botId: botId,
         status: status ?? this.status,
         chosenOptionId: chosenOptionId ?? this.chosenOptionId,
@@ -1134,6 +1304,8 @@ class HumanActionRecord {
     required this.id,
     required this.title,
     required this.instructions,
+    this.outcomeId,
+    this.expectedContractRevision = 1,
     this.eventId,
     this.botId,
     this.status = HumanActionStatus.notStarted,
@@ -1144,6 +1316,8 @@ class HumanActionRecord {
   final String id;
   final LocalizedText title;
   final LocalizedText instructions;
+  final String? outcomeId;
+  final int expectedContractRevision;
   final String? eventId;
   final String? botId;
   final HumanActionStatus status;
@@ -1154,6 +1328,8 @@ class HumanActionRecord {
         id: id,
         title: title,
         instructions: instructions,
+        outcomeId: outcomeId,
+        expectedContractRevision: expectedContractRevision,
         eventId: eventId,
         botId: botId,
         status: status ?? this.status,

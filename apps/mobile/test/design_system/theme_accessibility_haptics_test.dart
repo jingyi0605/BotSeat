@@ -514,12 +514,14 @@ void main() {
 
   group('AppRoutes', () {
     test('patterns resolve with parameters', () {
-      expect(AppRoutes.all, hasLength(30));
+      expect(AppRoutes.all, hasLength(31));
       expect(AppRoutes.match(AppRoutes.chatPath('conv-researcher'))!.pattern, AppRoutes.chat);
       expect(AppRoutes.match('/chat/conv-researcher')!.id, 'conv-researcher');
       final details = AppRoutes.match(AppRoutes.botDetailsPath('bot-1', tab: 'settings'))!;
       expect(details.pattern, AppRoutes.botDetails);
       expect(details.query['tab'], 'settings');
+      expect(AppRoutes.match('/bot/bot-1/computer')!.pattern, AppRoutes.botComputer);
+      expect(AppRoutes.match('/share')!.pattern, AppRoutes.share);
       expect(AppRoutes.match('/conversation/create')!.pattern, AppRoutes.conversationCreate);
       expect(AppRoutes.match('/conversation/c1/profile')!.pattern, AppRoutes.conversationProfile);
       expect(AppRoutes.match('/settings/token-usage')!.pattern, AppRoutes.settingsTokenUsage);

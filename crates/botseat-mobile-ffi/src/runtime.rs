@@ -9,8 +9,9 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth;
+use crate::egress::{EgressStatusSnapshot, MobileEgressManager};
 use crate::error::MobileError;
-use crate::fingerprint::derive_mobile_machine_id;
+use crate::fingerprint::{derive_hardware_fingerprint, derive_mobile_machine_id};
 use crate::http_client::MobileHttpClient;
 use crate::migration::{
     LegacyAndroidMigrationPayload, LegacyIosMigrationPayload, MigrationReport,
@@ -21,9 +22,12 @@ use crate::space_guard::{EnterpriseFailClosedGuard, check_enterprise_write_allow
 use crate::storage::StorageManager;
 use crate::sync::{SyncConfig, SyncEngine};
 use crate::types::{
-    BootstrapSnapshot, ChannelFeedDelta, DraftPayload, HeartbeatEvent, MobileHandshake,
-    MobileInitConfig, MobileSpaceSession, OutboxMessageEntry, ProjectionDelta, SendMessageRequest,
-    SignInRequest, SpacePolicySnapshot,
+    BootstrapSnapshot, ChannelFeedDelta, DraftPayload, HeartbeatEvent, LocalAttachmentRef,
+    MobileHandshake, MobileInitConfig, MobileSpaceSession, OutboxMessageEntry, ProjectionDelta,
+    SendMessageRequest, SignInRequest, SpacePolicySnapshot,
+};
+use crate::voice::{
+    LiveVoiceEvent, MobileVoiceManager, StartLiveVoiceRequest, VoiceSessionHandleDto,
 };
 
 pub const MOBILE_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -71,6 +75,8 @@ pub struct MobileCoreRuntime {
     feed_tx: broadcast::Sender<ChannelFeedDelta>,
     policy_tx: broadcast::Sender<SpacePolicySnapshot>,
     sync_cancel: RwLock<Option<CancellationToken>>,
+    voice: MobileVoiceManager,
+    egress: MobileEgressManager,
 }
 
 impl MobileCoreRuntime {
@@ -78,16 +84,21 @@ impl MobileCoreRuntime {
         let storage = Arc::new(StorageManager::new(&config.data_dir, &config.master_key)?);
         let http = MobileHttpClient::new(&config.platform, &config.client_version)?;
 
-        // Derive and persist machine_id ONLY if no legacy/persisted machine_id exists yet
-        if storage.get_persisted_machine_id()?.is_none()
-            && let Some(raw_hw) = config
-                .raw_hardware_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+        // Derive and persist machine_id & hardware_fingerprint ONLY if not yet persisted
+        if let Some(raw_hw) = config
+            .raw_hardware_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            let derived = derive_mobile_machine_id(&config.platform, raw_hw);
-            storage.set_persisted_machine_id(&derived)?;
+            if storage.get_persisted_machine_id()?.is_none() {
+                let derived = derive_mobile_machine_id(&config.platform, raw_hw);
+                storage.set_persisted_machine_id(&derived)?;
+            }
+            if storage.get_persisted_hardware_fingerprint()?.is_none() {
+                let fp = derive_hardware_fingerprint(&config.platform, raw_hw);
+                storage.set_persisted_hardware_fingerprint(&fp)?;
+            }
         }
 
         let (proj_tx, _) = broadcast::channel(256);
@@ -102,6 +113,8 @@ impl MobileCoreRuntime {
             feed_tx,
             policy_tx,
             sync_cancel: RwLock::new(None),
+            voice: MobileVoiceManager::new(),
+            egress: MobileEgressManager::new(),
         })
     }
 
@@ -480,6 +493,60 @@ impl MobileCoreRuntime {
         }
     }
 
+    pub async fn upload_asset_file(
+        &self,
+        file_path: &str,
+        file_name: &str,
+        mime_type: &str,
+    ) -> Result<LocalAttachmentRef, MobileError> {
+        let session = self.active_session()?;
+        let token = self
+            .storage
+            .load_session_token(&session.space_partition_key)?;
+        match self
+            .http
+            .upload_asset_file(
+                &session,
+                token.as_deref(),
+                std::path::Path::new(file_path),
+                file_name,
+                mime_type,
+                Duration::from_secs(120),
+            )
+            .await
+        {
+            Ok(att) => Ok(att),
+            Err(err) => {
+                self.handle_auth_error_if_401(&err);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn next_presence_seq(&self) -> Result<i64, MobileError> {
+        let session = self.active_session()?;
+        self.storage
+            .next_presence_seq(&session.space_partition_key, Utc::now().timestamp_millis())
+    }
+
+    pub fn secure_kv_put(&self, key: &str, value: &str) -> Result<(), MobileError> {
+        let session = self.active_session()?;
+        self.storage
+            .put_client_kv(&session.space_partition_key, key, value)
+    }
+
+    pub fn secure_kv_get(&self, key: &str) -> Result<Option<String>, MobileError> {
+        let session = self.active_session()?;
+        self.storage
+            .get_client_kv(&session.space_partition_key, key)
+    }
+
+    pub fn secure_kv_delete(&self, key: &str) -> Result<(), MobileError> {
+        let session = self.active_session()?;
+        self.storage
+            .delete_client_kv(&session.space_partition_key, key)
+    }
+
     pub fn guard_enterprise_write_path(
         &self,
         http_method: &str,
@@ -501,5 +568,107 @@ impl MobileCoreRuntime {
         payload: &LegacyIosMigrationPayload,
     ) -> Result<MigrationReport, MobileError> {
         migrate_legacy_ios(&self.storage, payload)
+    }
+
+    // --- Real-Time Voice (Opus + SPSC Ring + `botseat-voice.v1`) ---
+
+    pub fn subscribe_live_voice(&self) -> broadcast::Receiver<LiveVoiceEvent> {
+        self.voice.subscribe()
+    }
+
+    pub async fn voice_start_session(
+        &self,
+        req: StartLiveVoiceRequest,
+    ) -> Result<VoiceSessionHandleDto, MobileError> {
+        let session = self.active_session()?;
+        let token = self
+            .storage
+            .load_session_token(&session.space_partition_key)?;
+        let instance_id = self
+            .storage
+            .get_persisted_machine_id()?
+            .unwrap_or_else(|| "mobile-client".to_owned());
+        self.voice
+            .start_session(
+                &self.http,
+                &session,
+                token.as_deref(),
+                &self.platform,
+                &instance_id,
+                req,
+            )
+            .await
+    }
+
+    pub async fn voice_stop_session(&self, session_id: &str) -> Result<(), MobileError> {
+        let session = self.active_session()?;
+        let token = self
+            .storage
+            .load_session_token(&session.space_partition_key)?;
+        self.voice
+            .stop_session(&self.http, &session, token.as_deref(), session_id)
+            .await
+    }
+
+    pub fn voice_control_action(
+        &self,
+        action: &str,
+        value_u32: Option<u32>,
+    ) -> Result<(), MobileError> {
+        self.voice.control_action(action, value_u32)
+    }
+
+    pub fn voice_notify_audio_interruption(&self, kind: &str) -> Result<(), MobileError> {
+        self.voice.notify_audio_interruption(kind)
+    }
+
+    // --- Browser Network Sharing (`botseat-host-bridge::browser_network`) ---
+
+    pub fn subscribe_network_egress(&self) -> broadcast::Receiver<EgressStatusSnapshot> {
+        self.egress.subscribe()
+    }
+
+    pub async fn egress_set_enabled(
+        &self,
+        enabled: bool,
+        device_label: String,
+    ) -> Result<EgressStatusSnapshot, MobileError> {
+        let session = self.active_session()?;
+        let token = self
+            .storage
+            .load_session_token(&session.space_partition_key)?;
+        self.egress
+            .set_enabled(
+                &self.http,
+                &self.storage,
+                &self.platform,
+                &session,
+                token.as_deref(),
+                enabled,
+                device_label,
+            )
+            .await
+    }
+
+    pub fn egress_status(&self) -> Result<EgressStatusSnapshot, MobileError> {
+        let mid = self.storage.get_persisted_machine_id()?;
+        Ok(self.egress.snapshot(mid.as_deref()))
+    }
+
+    pub fn egress_notify_lifecycle(
+        &self,
+        is_foreground: bool,
+    ) -> Result<EgressStatusSnapshot, MobileError> {
+        let mid = self.storage.get_persisted_machine_id()?;
+        Ok(self
+            .egress
+            .notify_lifecycle(&self.http, is_foreground, mid.as_deref()))
+    }
+
+    pub fn egress_notify_network_change(&self) -> Result<EgressStatusSnapshot, MobileError> {
+        let mid = self.storage.get_persisted_machine_id()?;
+        Ok(self
+            .egress
+            .notify_network_change(&self.http, mid.as_deref()))
     }
 }

@@ -3,11 +3,13 @@
 
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
+import 'egress.dart';
 import 'error.dart';
 import 'frb_generated.dart';
 import 'migration.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'types.dart';
+import 'voice.dart';
 
 /// Initialize Rust Core with data directory, 32-byte hardware master key, and device identity.
 Future<MobileHandshake> mobileInit({required MobileInitConfig config}) =>
@@ -96,6 +98,28 @@ Future<String> apiRequest({required String method, required String apiPath, Stri
 Future<Uint8List> apiGetBytes({required String apiPath}) =>
     RustLib.instance.api.crateApiApiGetBytes(apiPath: apiPath);
 
+/// Stream a local file to `POST /api/v0/assets` and return its content-addressed `LocalAttachmentRef`.
+Future<LocalAttachmentRef> uploadAssetFile(
+        {required String filePath, required String fileName, required String mimeType}) =>
+    RustLib.instance.api
+        .crateApiUploadAssetFile(filePath: filePath, fileName: fileName, mimeType: mimeType);
+
+/// Return a strictly monotonic persisted notification presence sequence for the active space.
+Future<PlatformInt64> nextPresenceSeq() => RustLib.instance.api.crateApiNextPresenceSeq();
+
+/// Store an encrypted UTF-8 string value inside the active space partition's `secure_kv` store
+/// (namespaced under `client_kv:`).
+Future<void> secureKvPut({required String key, required String value}) =>
+    RustLib.instance.api.crateApiSecureKvPut(key: key, value: value);
+
+/// Read an encrypted UTF-8 string value from the active space partition's `secure_kv` store.
+Future<String?> secureKvGet({required String key}) =>
+    RustLib.instance.api.crateApiSecureKvGet(key: key);
+
+/// Delete a key from the active space partition's `secure_kv` store.
+Future<void> secureKvDelete({required String key}) =>
+    RustLib.instance.api.crateApiSecureKvDelete(key: key);
+
 /// Guard check for enterprise write endpoints (`enterprise_model_managed_by_hub`).
 Future<void> guardEnterpriseWritePath({required String httpMethod, required String apiPath}) =>
     RustLib.instance.api.crateApiGuardEnterpriseWritePath(httpMethod: httpMethod, apiPath: apiPath);
@@ -135,3 +159,43 @@ Future<MigrationReport> migrateLegacyAndroid({required LegacyAndroidMigrationPay
 /// One-shot idempotent migration from legacy iOS `DiskStore` + `.attachments/` + Keychain.
 Future<MigrationReport> migrateLegacyIos({required LegacyIosMigrationPayload payload}) =>
     RustLib.instance.api.crateApiMigrateLegacyIos(payload: payload);
+
+/// Start a real-time Opus voice session (`POST /api/v0/voice/sessions` + `botseat-voice.v1` WS).
+/// Audio PCM flows strictly between native OS audio callbacks and Rust C-ABI ring buffers.
+Future<VoiceSessionHandleDto> voiceStartSession({required StartLiveVoiceRequest req}) =>
+    RustLib.instance.api.crateApiVoiceStartSession(req: req);
+
+/// Stop the active real-time voice session (`DELETE /api/v0/voice/sessions/{id}`).
+Future<void> voiceStopSession({required String sessionId}) =>
+    RustLib.instance.api.crateApiVoiceStopSession(sessionId: sessionId);
+
+/// Send a voice control action (`mute` | `unmute` | `ptt_start` | `ptt_end` | `barge_in` | `set_end_silence_ms`).
+Future<void> voiceControlAction({required String action, int? valueU32}) =>
+    RustLib.instance.api.crateApiVoiceControlAction(action: action, valueU32: valueU32);
+
+/// Notify Rust Core of OS audio interruption (`began` | `ended_resume` | `route_changed`).
+Future<void> voiceNotifyAudioInterruption({required String kind}) =>
+    RustLib.instance.api.crateApiVoiceNotifyAudioInterruption(kind: kind);
+
+/// Subscribe to low-frequency live voice state, RMS energy, and transcripts (`StreamSink`).
+Stream<LiveVoiceEvent> subscribeLiveVoice() => RustLib.instance.api.crateApiSubscribeLiveVoice();
+
+/// Enable or disable mobile browser network sharing (`POST /api/v0/machines/enroll` + `BrowserNetworkProviderEngine`).
+Future<EgressStatusSnapshot> egressSetEnabled(
+        {required bool enabled, required String deviceLabel}) =>
+    RustLib.instance.api.crateApiEgressSetEnabled(enabled: enabled, deviceLabel: deviceLabel);
+
+/// Return current mobile browser network sharing status snapshot.
+Future<EgressStatusSnapshot> egressStatus() => RustLib.instance.api.crateApiEgressStatus();
+
+/// Notify Rust Core of app foreground/background transition (fences egress immediately on background).
+Future<EgressStatusSnapshot> egressNotifyLifecycle({required bool isForeground}) =>
+    RustLib.instance.api.crateApiEgressNotifyLifecycle(isForeground: isForeground);
+
+/// Notify Rust Core of OS network path change (fences & reconnects if foreground-active).
+Future<EgressStatusSnapshot> egressNotifyNetworkChange() =>
+    RustLib.instance.api.crateApiEgressNotifyNetworkChange();
+
+/// Subscribe to browser network egress status updates (`StreamSink`).
+Stream<EgressStatusSnapshot> subscribeNetworkEgress() =>
+    RustLib.instance.api.crateApiSubscribeNetworkEgress();

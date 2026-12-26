@@ -822,3 +822,28 @@ pub async fn delete_internal_notification_settings(
         .await?;
     Ok(Json(json!({ "ok": true, "configured": false })))
 }
+
+#[cfg(test)]
+mod notification_preferences_contract_tests {
+    use super::*;
+
+    #[test]
+    fn mobile_patch_notification_preferences_contract_deserializes() {
+        let req1: PatchNotificationPreferencesRequest =
+            serde_json::from_str(r#"{"smartEnabled":true}"#)
+                .expect("mobile smartEnabled JSON must deserialize");
+        assert_eq!(req1.smart_enabled, Some(true));
+        assert_eq!(req1.bot_message_level, None);
+
+        let req2: PatchNotificationPreferencesRequest =
+            serde_json::from_str(r#"{"smartEnabled":true,"botMessageLevel":"final_only"}"#)
+                .expect("mobile smartEnabled + botMessageLevel JSON must deserialize");
+        assert_eq!(req2.smart_enabled, Some(true));
+        assert_eq!(req2.bot_message_level.as_deref(), Some("final_only"));
+
+        let req3: PatchNotificationPreferencesRequest =
+            serde_json::from_str(r#"{"botMessageLevel":"every_message"}"#)
+                .expect("mobile every_message JSON must deserialize");
+        assert_eq!(req3.bot_message_level.as_deref(), Some("every_message"));
+    }
+}

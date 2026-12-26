@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
 
@@ -36,9 +39,32 @@ class _NewOutcomeScreenState extends State<NewOutcomeScreen> {
     });
   }
 
-  void _confirm(OutcomesStore store) {
+  bool _submitting = false;
+
+  Future<void> _confirm(OutcomesStore store) async {
     final draft = _draft;
-    if (draft == null) return;
+    if (draft == null || _submitting) return;
+    final app = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(app);
+    if (app.isLive && live != null) {
+      setState(() {
+        _submitting = true;
+        _error = null;
+      });
+      try {
+        final joined = draft.items.where((i) => i.included).map((i) => i.title).join('\n');
+        await live.outcomes.submitIntake(store, text: joined.isEmpty ? _input.text : joined);
+        if (mounted) Navigator.of(context).pop();
+      } catch (e) {
+        if (mounted) {
+          setState(() {
+            _submitting = false;
+            _error = FfiSignInDelegate.formatMobileError(e);
+          });
+        }
+      }
+      return;
+    }
     try {
       store.confirmIntake(draft);
       Navigator.of(context).pop();
@@ -73,21 +99,22 @@ class _NewOutcomeScreenState extends State<NewOutcomeScreen> {
                 ),
               ),
             ),
-            GroupedRow(
-              title: _attachment ?? s.tr('附加文件（可选）', 'Attach file (optional)'),
-              icon: BotSeatIcons.clip,
-              trailing: _attachment == null
-                  ? ChipPill(
-                      label: s.tr('添加示例附件', 'Add sample'),
-                      selected: false,
-                      onTap: () => setState(() => _attachment = 'SSO-Quotes-2026.pdf'),
-                    )
-                  : ChipPill(
-                      label: s.tr('移除', 'Remove'),
-                      selected: false,
-                      onTap: () => setState(() => _attachment = null),
-                    ),
-            ),
+            if (!app.isLive)
+              GroupedRow(
+                title: _attachment ?? s.tr('附加文件（可选）', 'Attach file (optional)'),
+                icon: BotSeatIcons.clip,
+                trailing: _attachment == null
+                    ? ChipPill(
+                        label: s.tr('添加示例附件', 'Add sample'),
+                        selected: false,
+                        onTap: () => setState(() => _attachment = 'SSO-Quotes-2026.pdf'),
+                      )
+                    : ChipPill(
+                        label: s.tr('移除', 'Remove'),
+                        selected: false,
+                        onTap: () => setState(() => _attachment = null),
+                      ),
+              ),
           ],
         ),
         if (_error != null)
@@ -149,6 +176,36 @@ class _OutcomeDetailScreenState extends State<OutcomeDetailScreen> {
   final TextEditingController _reworkInput = TextEditingController();
   int _transcriptLimit = 6;
   String? _error;
+  bool _loadingLive = false;
+  bool _busy = false;
+  bool _liveFetched = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_liveFetched) {
+      _liveFetched = true;
+      final app = AppScope.of(context);
+      final live = LiveBackendService.maybeOf(app);
+      if (app.isLive && live != null) {
+        unawaited(_refreshLive(app, live));
+      }
+    }
+  }
+
+  Future<void> _refreshLive(AppController app, LiveBackendService live) async {
+    setState(() => _loadingLive = true);
+    try {
+      final store = OutcomesStore.of(app);
+      final rec = await live.outcomes.loadOutcomeDetail(store, widget.outcomeId);
+      if (rec != null && rec.workItems.isNotEmpty) {
+        final firstBot = rec.workItems.where((w) => !w.isHuman).firstOrNull ?? rec.workItems.first;
+        await live.outcomes.loadWorkItemTranscript(store, widget.outcomeId, firstBot.id);
+      }
+    } finally {
+      if (mounted) setState(() => _loadingLive = false);
+    }
+  }
 
   @override
   void dispose() {
@@ -156,10 +213,27 @@ class _OutcomeDetailScreenState extends State<OutcomeDetailScreen> {
     super.dispose();
   }
 
-  void _runAction(VoidCallback fn) {
+  Future<void> _runAction(VoidCallback previewFn, Future<void> Function(LiveBackendService live)? liveFn) async {
+    final app = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(app);
+    if (app.isLive && live != null && liveFn != null) {
+      if (_busy) return;
+      setState(() {
+        _busy = true;
+        _error = null;
+      });
+      try {
+        await liveFn(live);
+      } catch (e) {
+        if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(e));
+      } finally {
+        if (mounted) setState(() => _busy = false);
+      }
+      return;
+    }
     try {
       setState(() => _error = null);
-      fn();
+      previewFn();
     } on OutcomeActionException catch (e) {
       setState(() => _error = e.message.resolve(S.of(context).locale));
     }
@@ -215,29 +289,87 @@ class _OutcomeDetailScreenState extends State<OutcomeDetailScreen> {
                     PrimaryActionPill(
                       key: const ValueKey<String>('outcome-approve-btn'),
                       label: s.tr('批准合同 v${latest.number}', 'Approve v${latest.number}'),
-                      onPressed: o.revising ? null : () => _runAction(() => store.approveContract(o.id, latest.number)),
+                      onPressed: o.revising || _busy
+                          ? null
+                          : () => _runAction(
+                                () => store.approveContract(o.id, latest.number),
+                                (live) => live.outcomes.approveContract(
+                                  store,
+                                  o.id,
+                                  latest.number,
+                                  expectedRevision: o.serverRevision,
+                                ),
+                              ),
                     ),
                   if (o.phase == OutcomePhase.approved)
                     PrimaryActionPill(
                       key: const ValueKey<String>('outcome-start-btn'),
                       label: s.tr('启动运行', 'Start Run'),
-                      onPressed: () => _runAction(() => store.startRun(o.id)),
+                      onPressed: _busy
+                          ? null
+                          : () => _runAction(
+                                () => store.startRun(o.id),
+                                (live) => live.outcomes.startRun(store, o.id, expectedRevision: o.serverRevision),
+                              ),
                     ),
                   if (o.phase == OutcomePhase.running || o.phase == OutcomePhase.waiting)
                     PrimaryActionPill(
                       label: s.tr('取消运行', 'Cancel Run'),
                       secondary: true,
-                      onPressed: () => _runAction(() => store.cancelRun(o.id)),
+                      onPressed: _busy
+                          ? null
+                          : () => _runAction(
+                                () => store.cancelRun(o.id),
+                                (live) => live.outcomes.cancelRun(store, o.id),
+                              ),
                     ),
                   if (o.phase == OutcomePhase.awaitingAcceptance)
                     PrimaryActionPill(
                       key: const ValueKey<String>('outcome-accept-btn'),
                       label: s.tr('验收通过', 'Accept Deliverable'),
-                      onPressed: () => _runAction(() => store.acceptOutcome(o.id)),
+                      onPressed: _busy
+                          ? null
+                          : () => _runAction(
+                                () => store.acceptOutcome(o.id),
+                                (live) => live.outcomes.acceptOutcome(store, o.id, expectedRevision: o.serverRevision),
+                              ),
                     ),
                 ],
               ),
             ),
+            if (_loadingLive)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 6, 18, 0),
+                child: Text(s.tr('正在同步工作项与合同…', 'Syncing work items & contract…'), style: theme.typography.caption),
+              ),
+            if (o.workItems.isNotEmpty)
+              GroupedSection(
+                key: const ValueKey<String>('outcome-work-items-section'),
+                header: s.tr('工作项（${o.workItems.length}）', 'WORK ITEMS (${o.workItems.length})'),
+                children: <Widget>[
+                  for (final wi in o.workItems)
+                    GroupedRow(
+                      key: ValueKey<String>('work-item-${wi.id}'),
+                      icon: wi.isHuman ? BotSeatIcons.person : BotSeatIcons.bolt,
+                      title: wi.title.resolve(s.locale),
+                      subtitle: '${wi.isHuman ? s.tr("人工步骤", "Human") : s.tr("机器人执行", "Bot")} · ${wi.status}'
+                          '${wi.summary.resolve(s.locale).isEmpty ? "" : " · ${wi.summary.resolve(s.locale)}"}',
+                      showChevron: true,
+                      onTap: () {
+                        if (wi.isHuman) {
+                          Navigator.of(context).push(
+                            SpatialDepthPageRoute<void>(builder: (_) => HumanActionScreen(humanActionId: wi.id)),
+                          );
+                        } else {
+                          final live = LiveBackendService.maybeOf(app);
+                          if (app.isLive && live != null) {
+                            unawaited(live.outcomes.loadWorkItemTranscript(store, o.id, wi.id));
+                          }
+                        }
+                      },
+                    ),
+                ],
+              ),
             if (o.evidence.isNotEmpty)
               GroupedSection(
                 header: s.tr('可信度证据评审（5 级）', 'EVIDENCE REVIEW (5 LEVELS)'),
@@ -251,7 +383,12 @@ class _OutcomeDetailScreenState extends State<OutcomeDetailScreen> {
                           : ChipPill(
                               label: s.tr('采纳', 'Adopt'),
                               selected: false,
-                              onTap: () => store.adoptEvidence(o.id, ev.id),
+                              onTap: _busy
+                                  ? null
+                                  : () => _runAction(
+                                        () => store.adoptEvidence(o.id, ev.id),
+                                        (live) => live.outcomes.adoptPrereview(store, o.id, ev.id),
+                                      ),
                             ),
                     ),
                 ],
@@ -278,7 +415,22 @@ class _OutcomeDetailScreenState extends State<OutcomeDetailScreen> {
                             key: const ValueKey<String>('outcome-rework-btn'),
                             label: s.tr('退回返工', 'Send for Rework'),
                             secondary: true,
-                            onPressed: () => _runAction(() => store.requestRework(o.id, _reworkInput.text)),
+                            onPressed: _busy
+                                ? null
+                                : () => _runAction(
+                                      () => store.requestRework(o.id, _reworkInput.text),
+                                      (live) => live.outcomes.requestRework(
+                                        store,
+                                        o.id,
+                                        expectedRevision: o.serverRevision,
+                                        comment: _reworkInput.text,
+                                        criterionIds: o.evidence
+                                            .map((e) => e.criterionId)
+                                            .whereType<String>()
+                                            .toSet()
+                                            .toList(),
+                                      ),
+                                    ),
                           ),
                         ),
                       ],
@@ -322,6 +474,21 @@ class _DecisionDetailScreenState extends State<DecisionDetailScreen> {
   String? _selectedOption;
   final TextEditingController _rationale = TextEditingController();
   String? _error;
+  bool _busy = false;
+  bool _liveFetched = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_liveFetched) {
+      _liveFetched = true;
+      final app = AppScope.of(context);
+      final live = LiveBackendService.maybeOf(app);
+      if (app.isLive && live != null) {
+        unawaited(live.outcomes.presentDecision(OutcomesStore.of(app), widget.decisionId));
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -391,13 +558,31 @@ class _DecisionDetailScreenState extends State<DecisionDetailScreen> {
                       child: PrimaryActionPill(
                         label: s.tr('撤回', 'Withdraw'),
                         secondary: true,
-                        onPressed: () {
-                          try {
-                            store.withdrawDecision(d.id, _rationale.text);
-                          } on OutcomeActionException catch (e) {
-                            setState(() => _error = e.message.resolve(s.locale));
-                          }
-                        },
+                        onPressed: _busy
+                            ? null
+                            : () async {
+                                final app = AppScope.of(context);
+                                final live = LiveBackendService.maybeOf(app);
+                                if (app.isLive && live != null) {
+                                  setState(() {
+                                    _busy = true;
+                                    _error = null;
+                                  });
+                                  try {
+                                    await live.outcomes.withdrawDecision(store, d, reason: _rationale.text);
+                                  } catch (e) {
+                                    if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(e));
+                                  } finally {
+                                    if (mounted) setState(() => _busy = false);
+                                  }
+                                  return;
+                                }
+                                try {
+                                  store.withdrawDecision(d.id, _rationale.text);
+                                } on OutcomeActionException catch (e) {
+                                  setState(() => _error = e.message.resolve(s.locale));
+                                }
+                              },
                       ),
                     ),
                     const SizedBox(width: 10),
@@ -405,11 +590,32 @@ class _DecisionDetailScreenState extends State<DecisionDetailScreen> {
                       child: PrimaryActionPill(
                         key: const ValueKey<String>('decision-resolve-btn'),
                         label: s.tr('确认裁决', 'Resolve'),
-                        onPressed: chosen == null
+                        onPressed: (chosen == null && _rationale.text.trim().isEmpty) || _busy
                             ? null
-                            : () {
+                            : () async {
+                                final app = AppScope.of(context);
+                                final live = LiveBackendService.maybeOf(app);
+                                if (app.isLive && live != null) {
+                                  setState(() {
+                                    _busy = true;
+                                    _error = null;
+                                  });
+                                  try {
+                                    await live.outcomes.resolveDecision(
+                                      store,
+                                      d,
+                                      optionId: chosen,
+                                      customText: _rationale.text,
+                                    );
+                                  } catch (e) {
+                                    if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(e));
+                                  } finally {
+                                    if (mounted) setState(() => _busy = false);
+                                  }
+                                  return;
+                                }
                                 try {
-                                  store.resolveDecision(d.id, chosen, _rationale.text);
+                                  store.resolveDecision(d.id, chosen!, _rationale.text);
                                 } on OutcomeActionException catch (e) {
                                   setState(() => _error = e.message.resolve(s.locale));
                                 }
@@ -440,11 +646,26 @@ class _HumanActionScreenState extends State<HumanActionScreen> {
   final TextEditingController _receipt = TextEditingController();
   final TextEditingController _knowledgeQuery = TextEditingController();
   String? _error;
+  bool _busy = false;
+  List<KnowledgeDoc>? _liveDocs;
 
   @override
   void initState() {
     super.initState();
-    _knowledgeQuery.addListener(() => setState(() {}));
+    _knowledgeQuery.addListener(() {
+      setState(() {});
+      final app = AppScope.maybeOf(context);
+      final live = app == null ? null : LiveBackendService.maybeOf(app);
+      if (app != null && app.isLive && live != null) {
+        final h = OutcomesStore.of(app).humanActionById(widget.humanActionId);
+        final oid = h?.outcomeId;
+        if (oid != null && oid.isNotEmpty) {
+          unawaited(live.outcomes.searchOutcomeKnowledge(oid, _knowledgeQuery.text).then((hits) {
+            if (mounted) setState(() => _liveDocs = hits);
+          }));
+        }
+      }
+    });
   }
 
   @override
@@ -472,7 +693,8 @@ class _HumanActionScreenState extends State<HumanActionScreen> {
             ],
           );
         }
-        final docs = store.searchKnowledge(h.id, _knowledgeQuery.text);
+        final app = AppScope.of(context);
+        final docs = app.isLive ? (_liveDocs ?? h.knowledge) : store.searchKnowledge(h.id, _knowledgeQuery.text);
         return ShellPage(
           title: h.title.resolve(s.locale),
           children: <Widget>[
@@ -493,10 +715,33 @@ class _HumanActionScreenState extends State<HumanActionScreen> {
                     child: PrimaryActionPill(
                       label: h.status == HumanActionStatus.inProgress ? s.tr('暂停', 'Pause') : s.tr('开始处理', 'Start'),
                       secondary: true,
-                      onPressed: () => store.setHumanActionStatus(
-                        h.id,
-                        h.status == HumanActionStatus.inProgress ? HumanActionStatus.paused : HumanActionStatus.inProgress,
-                      ),
+                      onPressed: _busy
+                          ? null
+                          : () async {
+                              final live = LiveBackendService.maybeOf(app);
+                              if (app.isLive && live != null) {
+                                setState(() {
+                                  _busy = true;
+                                  _error = null;
+                                });
+                                try {
+                                  if (h.status == HumanActionStatus.inProgress) {
+                                    await live.outcomes.pauseHumanAction(store, h);
+                                  } else {
+                                    await live.outcomes.startHumanAction(store, h);
+                                  }
+                                } catch (e) {
+                                  if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(e));
+                                } finally {
+                                  if (mounted) setState(() => _busy = false);
+                                }
+                                return;
+                              }
+                              store.setHumanActionStatus(
+                                h.id,
+                                h.status == HumanActionStatus.inProgress ? HumanActionStatus.paused : HumanActionStatus.inProgress,
+                              );
+                            },
                     ),
                   ),
                 ],
@@ -527,14 +772,35 @@ class _HumanActionScreenState extends State<HumanActionScreen> {
                             const SizedBox(height: 10),
                             PrimaryActionPill(
                               label: s.tr('提交回执', 'Submit Receipt'),
-                              onPressed: () {
-                                try {
-                                  setState(() => _error = null);
-                                  store.setHumanActionStatus(h.id, HumanActionStatus.submitted, receipt: _receipt.text);
-                                } on OutcomeActionException catch (e) {
-                                  setState(() => _error = e.message.resolve(s.locale));
-                                }
-                              },
+                              onPressed: _busy
+                                  ? null
+                                  : () async {
+                                      final live = LiveBackendService.maybeOf(app);
+                                      if (app.isLive && live != null) {
+                                        if (_receipt.text.trim().isEmpty) {
+                                          setState(() => _error = s.tr('请填写回执内容', 'Please write a receipt'));
+                                          return;
+                                        }
+                                        setState(() {
+                                          _busy = true;
+                                          _error = null;
+                                        });
+                                        try {
+                                          await live.outcomes.submitHumanReceipt(store, h, text: _receipt.text);
+                                        } catch (e) {
+                                          if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(e));
+                                        } finally {
+                                          if (mounted) setState(() => _busy = false);
+                                        }
+                                        return;
+                                      }
+                                      try {
+                                        setState(() => _error = null);
+                                        store.setHumanActionStatus(h.id, HumanActionStatus.submitted, receipt: _receipt.text);
+                                      } on OutcomeActionException catch (e) {
+                                        setState(() => _error = e.message.resolve(s.locale));
+                                      }
+                                    },
                             ),
                           ],
                         ),
@@ -680,6 +946,14 @@ class _EnterpriseCollabScreenState extends State<EnterpriseCollabScreen> {
               ),
           ],
           children: <Widget>[
+            if (app.isLive)
+              ShellNotice(
+                tone: NoticeTone.info,
+                message: s.tr(
+                  '企业委派与角色模板尚未接入实时企业 Hub，当前页面仅用于本地预览。',
+                  'Enterprise delegation & role template sync are not yet connected to a live Hub (local preview only).',
+                ),
+              ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
               child: GlassSegmentedControl<int>(

@@ -265,6 +265,17 @@ impl BrowserNetworkProviderEngine {
         consent: Option<&NetworkConsentStore>,
         cancel: CancellationToken,
     ) -> Result<(), CoreError> {
+        self.run_session_with_ready(consent, cancel, None).await
+    }
+
+    /// Same as [`Self::run_session`], optionally signaling `on_connected` ONLY after the
+    /// WebSocket handshake succeeds and the initial lease frame is queued.
+    pub async fn run_session_with_ready(
+        &self,
+        consent: Option<&NetworkConsentStore>,
+        cancel: CancellationToken,
+        on_connected: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<(), CoreError> {
         if let Some(store) = consent {
             self.assert_local_consent(store)?;
         }
@@ -359,6 +370,9 @@ impl BrowserNetworkProviderEngine {
             self.config.deployment_id,
             self.config.max_window,
         );
+        if let Some(tx) = on_connected {
+            let _ = tx.send(());
+        }
 
         let mut renew_interval = tokio::time::interval(Duration::from_millis(RENEW_MS));
         renew_interval.tick().await; // consume initial immediate tick

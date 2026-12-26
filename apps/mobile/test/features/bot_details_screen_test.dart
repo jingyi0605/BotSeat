@@ -2,9 +2,11 @@ import 'package:botseat_mobile/features/bot_details/bot_details_screen.dart';
 import 'package:botseat_mobile/features/bot_details/bot_memory_and_library_screens.dart';
 import 'package:botseat_mobile/features/bot_details/bot_settings_screen.dart';
 import 'package:botseat_mobile/features/chat/chat_screen.dart';
+import 'package:botseat_mobile/features/computer/computer_viewer_screen.dart';
 import 'package:botseat_mobile/features/rich_media/document_viewer_screen.dart';
 import 'package:botseat_mobile/features/rich_media/media_viewer_screen.dart';
 import 'package:botseat_mobile/features/routines/routines_screens.dart';
+import 'package:botseat_mobile/features/voice/live_voice_sheet.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
@@ -158,17 +160,16 @@ void main() {
       await _pop(tester);
 
       await tapAndPump(tester, byKey('bot-details-qa-computer'), frames: 10);
-      expect(find.byType(BotDetailsScreen, skipOffstage: false), findsNWidgets(2));
+      expect(find.byType(ComputerViewerScreen), findsOneWidget);
       await _pop(tester);
 
       await tapAndPump(tester, byKey('bot-details-settings-btn'), frames: 10);
       expect(find.byType(BotSettingsScreen), findsOneWidget);
       await _pop(tester);
 
-      await tapAndPump(tester, byKey('bot-details-qa-call'));
-      expect(find.text('实时语音模块将在阶段 4 启用'), findsOneWidget);
-      await pumpFrames(tester, frames: 25);
-      expect(byKey('bot-details-toast'), findsNothing);
+      await tapAndPump(tester, byKey('bot-details-qa-call'), frames: 10);
+      expect(find.byType(LiveVoiceSheet), findsOneWidget);
+      await _pop(tester);
 
       expect(tester.takeException(), isNull);
       expectGlassBudget(tester);

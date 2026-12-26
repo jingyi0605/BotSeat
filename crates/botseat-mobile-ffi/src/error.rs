@@ -61,6 +61,18 @@ impl MobileError {
         Self::new(MobileErrorKind::Transport, code, None, true, msg_zh, msg_en)
     }
 
+    pub fn internal(code: impl Into<String>, msg_en: impl Into<String>) -> Self {
+        let msg = msg_en.into();
+        Self::new(
+            MobileErrorKind::Internal,
+            code,
+            None,
+            false,
+            msg.clone(),
+            msg,
+        )
+    }
+
     pub fn auth_required(msg_zh: impl Into<String>, msg_en: impl Into<String>) -> Self {
         Self::new(
             MobileErrorKind::AuthAndSpace,

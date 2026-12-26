@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::egress::EgressStatusSnapshot;
 use crate::error::MobileError;
 use crate::fingerprint::{
     compute_legacy_kotlin_partition_hash, compute_space_partition_key, derive_hardware_fingerprint,
@@ -10,10 +11,11 @@ use crate::fingerprint::{
 use crate::migration::{LegacyAndroidMigrationPayload, LegacyIosMigrationPayload, MigrationReport};
 use crate::runtime::{MobileCoreRuntime, current_runtime, init_global_runtime};
 use crate::types::{
-    BootstrapSnapshot, ChannelFeedDelta, DraftPayload, HeartbeatEvent, MobileHandshake,
-    MobileInitConfig, MobileSpaceKind, MobileSpaceSession, OutboxMessageEntry, ProjectionDelta,
-    SendMessageRequest, SignInRequest, SpacePolicySnapshot,
+    BootstrapSnapshot, ChannelFeedDelta, DraftPayload, HeartbeatEvent, LocalAttachmentRef,
+    MobileHandshake, MobileInitConfig, MobileSpaceKind, MobileSpaceSession, OutboxMessageEntry,
+    ProjectionDelta, SendMessageRequest, SignInRequest, SpacePolicySnapshot,
 };
+use crate::voice::{LiveVoiceEvent, StartLiveVoiceRequest, VoiceSessionHandleDto};
 
 #[flutter_rust_bridge::frb(init)]
 pub fn init_app() {
@@ -213,6 +215,38 @@ pub async fn api_get_bytes(api_path: String) -> Result<Vec<u8>, MobileError> {
     current_runtime()?.api_get_bytes(&api_path).await
 }
 
+/// Stream a local file to `POST /api/v0/assets` and return its content-addressed `LocalAttachmentRef`.
+pub async fn upload_asset_file(
+    file_path: String,
+    file_name: String,
+    mime_type: String,
+) -> Result<LocalAttachmentRef, MobileError> {
+    current_runtime()?
+        .upload_asset_file(&file_path, &file_name, &mime_type)
+        .await
+}
+
+/// Return a strictly monotonic persisted notification presence sequence for the active space.
+pub async fn next_presence_seq() -> Result<i64, MobileError> {
+    current_runtime()?.next_presence_seq()
+}
+
+/// Store an encrypted UTF-8 string value inside the active space partition's `secure_kv` store
+/// (namespaced under `client_kv:`).
+pub async fn secure_kv_put(key: String, value: String) -> Result<(), MobileError> {
+    current_runtime()?.secure_kv_put(&key, &value)
+}
+
+/// Read an encrypted UTF-8 string value from the active space partition's `secure_kv` store.
+pub async fn secure_kv_get(key: String) -> Result<Option<String>, MobileError> {
+    current_runtime()?.secure_kv_get(&key)
+}
+
+/// Delete a key from the active space partition's `secure_kv` store.
+pub async fn secure_kv_delete(key: String) -> Result<(), MobileError> {
+    current_runtime()?.secure_kv_delete(&key)
+}
+
 /// Guard check for enterprise write endpoints (`enterprise_model_managed_by_hub`).
 pub async fn guard_enterprise_write_path(
     http_method: String,
@@ -279,4 +313,95 @@ pub async fn migrate_legacy_ios(
     payload: LegacyIosMigrationPayload,
 ) -> Result<MigrationReport, MobileError> {
     current_runtime()?.migrate_legacy_ios(&payload)
+}
+
+/// Start a real-time Opus voice session (`POST /api/v0/voice/sessions` + `botseat-voice.v1` WS).
+/// Audio PCM flows strictly between native OS audio callbacks and Rust C-ABI ring buffers.
+pub async fn voice_start_session(
+    req: StartLiveVoiceRequest,
+) -> Result<VoiceSessionHandleDto, MobileError> {
+    current_runtime()?.voice_start_session(req).await
+}
+
+/// Stop the active real-time voice session (`DELETE /api/v0/voice/sessions/{id}`).
+pub async fn voice_stop_session(session_id: String) -> Result<(), MobileError> {
+    current_runtime()?.voice_stop_session(&session_id).await
+}
+
+/// Send a voice control action (`mute` | `unmute` | `ptt_start` | `ptt_end` | `barge_in` | `set_end_silence_ms`).
+pub async fn voice_control_action(
+    action: String,
+    value_u32: Option<u32>,
+) -> Result<(), MobileError> {
+    current_runtime()?.voice_control_action(&action, value_u32)
+}
+
+/// Notify Rust Core of OS audio interruption (`began` | `ended_resume` | `route_changed`).
+pub async fn voice_notify_audio_interruption(kind: String) -> Result<(), MobileError> {
+    current_runtime()?.voice_notify_audio_interruption(&kind)
+}
+
+/// Subscribe to low-frequency live voice state, RMS energy, and transcripts (`StreamSink`).
+pub async fn subscribe_live_voice(
+    sink: crate::frb_generated::StreamSink<LiveVoiceEvent>,
+) -> Result<(), MobileError> {
+    let mut rx = current_runtime()?.subscribe_live_voice();
+    loop {
+        match rx.recv().await {
+            Ok(ev) => {
+                if sink.add(ev).is_err() {
+                    break;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+    Ok(())
+}
+
+/// Enable or disable mobile browser network sharing (`POST /api/v0/machines/enroll` + `BrowserNetworkProviderEngine`).
+pub async fn egress_set_enabled(
+    enabled: bool,
+    device_label: String,
+) -> Result<EgressStatusSnapshot, MobileError> {
+    current_runtime()?
+        .egress_set_enabled(enabled, device_label)
+        .await
+}
+
+/// Return current mobile browser network sharing status snapshot.
+pub async fn egress_status() -> Result<EgressStatusSnapshot, MobileError> {
+    current_runtime()?.egress_status()
+}
+
+/// Notify Rust Core of app foreground/background transition (fences egress immediately on background).
+pub async fn egress_notify_lifecycle(
+    is_foreground: bool,
+) -> Result<EgressStatusSnapshot, MobileError> {
+    current_runtime()?.egress_notify_lifecycle(is_foreground)
+}
+
+/// Notify Rust Core of OS network path change (fences & reconnects if foreground-active).
+pub async fn egress_notify_network_change() -> Result<EgressStatusSnapshot, MobileError> {
+    current_runtime()?.egress_notify_network_change()
+}
+
+/// Subscribe to browser network egress status updates (`StreamSink`).
+pub async fn subscribe_network_egress(
+    sink: crate::frb_generated::StreamSink<EgressStatusSnapshot>,
+) -> Result<(), MobileError> {
+    let mut rx = current_runtime()?.subscribe_network_egress();
+    loop {
+        match rx.recv().await {
+            Ok(snap) => {
+                if sink.add(snap).is_err() {
+                    break;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+    Ok(())
 }

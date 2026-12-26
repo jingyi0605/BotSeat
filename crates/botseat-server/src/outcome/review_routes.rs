@@ -1036,3 +1036,24 @@ pub async fn delete_auto_accept_rule_handler(
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
+
+#[cfg(test)]
+mod outcome_review_contract_tests {
+    use super::*;
+
+    #[test]
+    fn mobile_adopt_prereview_contract_deserializes() {
+        let turn_id = Uuid::new_v4();
+        let raw = serde_json::json!({
+            "expectedRevision": 4,
+            "turnId": turn_id,
+            "clientRequestId": "mob-adopt-123"
+        })
+        .to_string();
+        let req: AdoptPrereviewRequest =
+            serde_json::from_str(&raw).expect("mobile AdoptPrereviewRequest JSON must deserialize");
+        assert_eq!(req.expected_revision, 4);
+        assert_eq!(req.turn_id, turn_id);
+        assert_eq!(req.client_request_id, "mob-adopt-123");
+    }
+}
