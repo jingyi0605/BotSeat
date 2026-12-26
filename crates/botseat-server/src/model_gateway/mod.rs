@@ -4,6 +4,7 @@ pub mod acp_proxy;
 pub mod hub_client;
 pub mod image_generation;
 pub mod inference_routes;
+mod local_inference;
 pub mod task_settings;
 pub mod transcription;
 pub mod usage;
@@ -103,6 +104,10 @@ pub fn mount_model_gateway_routes(router: Router<AppState>) -> Router<AppState> 
         .route(
             "/api/inference-provider-presets",
             get(inference_routes::get_inference_provider_presets),
+        )
+        .route(
+            "/api/inference-provider-presets/local",
+            get(local_inference::detect),
         )
         .route(
             "/api/server-settings",

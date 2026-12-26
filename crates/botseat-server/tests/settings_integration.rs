@@ -298,6 +298,20 @@ async fn enterprise_feature_settings_redacts_models_and_blocks_model_writes_with
     let ctx_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&ctx).unwrap());
     let sig_b64 = URL_SAFE_NO_PAD.encode(kp.sign(ctx_b64.as_bytes()).as_ref());
 
+    let local = app
+        .send(
+            Request::builder()
+                .uri("/api/v0/inference-provider-presets/local")
+                .header("x-botseat-client-capabilities", ENTERPRISE_CAPS_HEADER)
+                .header("x-botseat-hub-context", &ctx_b64)
+                .header("x-botseat-hub-signature", &sig_b64)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(local.status(), StatusCode::OK);
+    assert_eq!(response_json(local).await, json!([]));
+
     // GET /api/v0/feature-settings redacts all model override fields
     let get_resp = app
         .send(
@@ -716,4 +730,74 @@ async fn provider_profiles_keep_credentials_catalogs_and_selection_independent()
         assert!(repo.get(template).await.unwrap().is_none());
     }
     server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires an existing Magpie /v1/models service on 127.0.0.1:3425"]
+async fn discover_and_apply_running_magpie_in_ephemeral_workspace() {
+    let app = TestApp::new_personal().await;
+    let bearer = setup_bearer(&app).await;
+    let request = |method: Method, uri: &str, body: serde_json::Value| {
+        app.send(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let found = response_json(
+        request(
+            Method::GET,
+            "/api/v0/inference-provider-presets/local",
+            json!(null),
+        )
+        .await,
+    )
+    .await;
+    let endpoint = found
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["presetIds"] == json!(["magpie-local"]))
+        .expect("Magpie endpoint");
+    assert_eq!(endpoint["baseUrl"], "http://127.0.0.1:3425/v1");
+    let ids = endpoint["modelIds"].as_array().unwrap();
+    assert!(!ids.is_empty());
+    let repo = botseat_db::InferenceProviderRepo::new(app.pool.clone());
+    assert!(repo.list().await.unwrap().is_empty());
+    let profile = response_json(
+        request(
+            Method::POST,
+            "/api/v0/inference-providers",
+            json!({
+                "presetId":"magpie-local","baseUrl":endpoint["baseUrl"],"noAuth":true
+            }),
+        )
+        .await,
+    )
+    .await;
+    let model = &profile["models"][0];
+    assert_eq!(model["id"], ids[0]);
+    let saved = request(
+        Method::PATCH,
+        "/api/v0/server-settings/inference",
+        json!({
+            "providerId":profile["id"],"modelId":model["id"],
+            "reasoning":model["reasoningLevels"][0].as_str().unwrap_or("off")
+        }),
+    )
+    .await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let view =
+        response_json(request(Method::GET, "/api/v0/server-settings", json!(null)).await).await;
+    assert_eq!(view["inference"]["providerId"], profile["id"]);
+    assert_eq!(view["inference"]["modelId"], ids[0]);
+    assert_eq!(view["models"].as_array().unwrap().len(), ids.len());
+    println!(
+        "Detected {} models and restored the selected profile",
+        ids.len()
+    );
 }

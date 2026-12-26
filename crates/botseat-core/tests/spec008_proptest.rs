@@ -102,8 +102,8 @@ proptest! {
 }
 
 #[test]
-fn all_38_presets_have_non_empty_names_and_icons() {
-    assert_eq!(INFERENCE_PROVIDER_PRESETS.len(), 38);
+fn all_presets_have_non_empty_names_and_icons() {
+    assert_eq!(INFERENCE_PROVIDER_PRESETS.len(), 43);
     for p in INFERENCE_PROVIDER_PRESETS {
         assert!(!p.name.is_empty());
         assert!(!p.icon.is_empty());

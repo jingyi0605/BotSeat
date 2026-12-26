@@ -1,4 +1,4 @@
-//! 7 built-in chat providers and 38 declarative provider presets (`FP-061`).
+//! 7 built-in chat providers and 43 declarative provider presets (`FP-061`).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -225,7 +225,7 @@ pub struct BuiltinProviderSpec {
     pub recommended_models: &'static [&'static str],
 }
 
-/// Static specification for one of the 38 declarative provider presets.
+/// Static specification for one of the 43 declarative provider presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderPresetSpec {
@@ -333,7 +333,29 @@ pub const BUILTIN_CHAT_PROVIDERS: &[BuiltinProviderSpec] = &[
     },
 ];
 
-/// 38 declarative provider presets (17 vendor + 5 cloud + 13 relay + 3 local).
+const fn local_chat_preset(
+    id: &'static str,
+    name: &'static str,
+    icon: &'static str,
+    url: &'static str,
+) -> ProviderPresetSpec {
+    ProviderPresetSpec {
+        id,
+        name,
+        icon,
+        group: ProviderGroup::Local,
+        catalog: None,
+        endpoints: ProviderEndpointSet {
+            openai_completions: Some(url),
+            openai_responses: None,
+            anthropic_messages: None,
+        },
+        key_policy: ProviderKeyPolicy::Optional,
+        key_url: "",
+    }
+}
+
+/// 43 declarative provider presets (17 vendor + 5 cloud + 13 relay + 8 local).
 pub const INFERENCE_PROVIDER_PRESETS: &[ProviderPresetSpec] = &[
     // --- 17 Vendors ---
     ProviderPresetSpec {
@@ -828,7 +850,7 @@ pub const INFERENCE_PROVIDER_PRESETS: &[ProviderPresetSpec] = &[
         key_policy: ProviderKeyPolicy::Required,
         key_url: "https://opencode.ai/console",
     },
-    // --- 3 Local ---
+    // --- 8 Local ---
     ProviderPresetSpec {
         id: "magpie-local",
         group: ProviderGroup::Local,
@@ -871,6 +893,31 @@ pub const INFERENCE_PROVIDER_PRESETS: &[ProviderPresetSpec] = &[
         key_policy: ProviderKeyPolicy::NoKey,
         key_url: "",
     },
+    local_chat_preset(
+        "mlx-lm-local",
+        "MLX LM",
+        "apple",
+        "http://127.0.0.1:8080/v1",
+    ),
+    local_chat_preset("omlx-local", "oMLX", "omlx", "http://127.0.0.1:8000/v1"),
+    local_chat_preset(
+        "llama-cpp-local",
+        "llama.cpp",
+        "llama-cpp",
+        "http://127.0.0.1:8080/v1",
+    ),
+    local_chat_preset(
+        "localai-local",
+        "LocalAI",
+        "localai",
+        "http://127.0.0.1:8080/v1",
+    ),
+    local_chat_preset(
+        "vllm-local",
+        "vLLM",
+        "vllm-color",
+        "http://127.0.0.1:8000/v1",
+    ),
 ];
 
 pub fn find_builtin_provider(id: &str) -> Option<&'static BuiltinProviderSpec> {
@@ -1094,7 +1141,7 @@ mod tests {
     #[test]
     fn preset_catalog_has_exact_counts_and_unique_ids() {
         assert_eq!(BUILTIN_CHAT_PROVIDERS.len(), 7);
-        assert_eq!(INFERENCE_PROVIDER_PRESETS.len(), 38);
+        assert_eq!(INFERENCE_PROVIDER_PRESETS.len(), 43);
 
         let vendor_cnt = INFERENCE_PROVIDER_PRESETS
             .iter()
@@ -1114,7 +1161,7 @@ mod tests {
             .count();
         assert_eq!(
             (vendor_cnt, cloud_cnt, relay_cnt, local_cnt),
-            (17, 5, 13, 3)
+            (17, 5, 13, 8)
         );
 
         let mut ids = HashSet::new();
