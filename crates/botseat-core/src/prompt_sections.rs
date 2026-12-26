@@ -293,6 +293,7 @@ pub fn decide_automation_status_delta(
 pub fn section_label(section_key: &str) -> &'static str {
     match section_key {
         "active_bots" => "Teammates and active bots",
+        "user_profile" => "User profile",
         "bot_instructions" => "Identity",
         "memory_private" => "Memory",
         "memory_shared" => "Shared user memory",
