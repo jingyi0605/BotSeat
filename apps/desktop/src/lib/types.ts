@@ -403,7 +403,74 @@ export type ChatInteractiveCard =
       argumentsPreview?: string | null;
       cardState: "pending" | "approved" | "rejected" | "failed";
       isStorageWrite?: boolean;
+    }
+  | {
+      kind: "bot_template";
+      cardId: string;
+      cardState: BotTemplateCardState;
+      version: number;
+      digest?: string | null;
+      shareUrl?: string | null;
+      outcomeText?: string | null;
+      recipe: BotTemplateRecipe;
     };
+
+export type BotTemplateCardState = "draft" | "published" | "unpublished";
+export type BotTemplateMutationAction = "import" | "publish" | "unpublish";
+
+export interface BotTemplateRecipeProfile {
+  name: string;
+  description: string;
+  avatarColor?: string;
+  avatarShape?: string;
+}
+
+export interface BotTemplateRecipeMemory {
+  kind?: string;
+  createdAt?: string;
+  content: string;
+}
+
+export interface BotTemplateRecipeSkill {
+  name: string;
+  description?: string;
+  content: string;
+}
+
+export interface BotTemplateRecipeRoutine {
+  slug: string;
+  name?: string;
+  description: string;
+  content: string;
+}
+
+export interface BotTemplateRecipePlugin {
+  pluginId: string;
+  name?: string;
+  description?: string;
+}
+
+export interface BotTemplateRecipe {
+  profile: BotTemplateRecipeProfile;
+  memory: BotTemplateRecipeMemory[];
+  skills: BotTemplateRecipeSkill[];
+  routines: BotTemplateRecipeRoutine[];
+  plugins: BotTemplateRecipePlugin[];
+  visibility: "team" | "public";
+}
+
+export interface BotTemplateMutationResult {
+  accepted: boolean;
+  botId?: string | null;
+  bot?: BotSummary | null;
+  dmChannelId?: string | null;
+  installedRecipe?: BotTemplateRecipe | null;
+  message?: {
+    id: string;
+    metadata?: Record<string, unknown> | null;
+  } | null;
+  runId?: string | null;
+}
 
 /** Display snapshot of a quoted message (sender + short excerpt). */
 export interface ReplyQuoteSnapshot {
@@ -1303,6 +1370,9 @@ export interface PluginDeviceLinkState {
   instructions?: string | null;
 }
 
+export type OAuthCallbackMode = "auto" | "desktop" | "server" | "manual";
+export type ResolvedOAuthCallbackMode = "desktop" | "server" | "manual";
+
 export interface PluginConnection {
   id: string;
   pluginKey: string;
@@ -1313,6 +1383,11 @@ export interface PluginConnection {
   secretsConfigured: Record<string, boolean>;
   deviceLink: PluginDeviceLinkState | null;
   instructions?: string | null;
+  oauthCallbackMode?: OAuthCallbackMode;
+  resolvedOAuthCallbackMode?: ResolvedOAuthCallbackMode;
+  oauthLoopbackPort?: number;
+  manualCallbackUrl?: string;
+  callbackUrl?: string | null;
 }
 
 /** Calendar of a connected Google account (Spec 012.1 external overlay). */
@@ -1408,6 +1483,11 @@ export interface PluginConnectionConfiguration {
   values: Record<string, unknown>;
   secretsConfigured: Record<string, boolean>;
   instructions?: string | null;
+  oauthCallbackMode?: OAuthCallbackMode;
+  resolvedOAuthCallbackMode?: ResolvedOAuthCallbackMode;
+  oauthLoopbackPort?: number;
+  manualCallbackUrl?: string;
+  callbackUrl?: string | null;
 }
 
 export type PluginSecretEditMode = "keep" | "replace" | "clear";
@@ -1421,6 +1501,8 @@ export interface ConfigureConnectionRequest {
   values: Record<string, unknown>;
   secrets: Record<string, PluginSecretEdit>;
   accountLabel?: string;
+  oauthCallbackMode?: OAuthCallbackMode;
+  oauthLoopbackPort?: number;
 }
 
 export interface PluginConnectionStatusItem {
@@ -1467,15 +1549,29 @@ export interface StartPluginOAuthRequest {
   authorizationEndpoint: string;
   tokenEndpoint?: string;
   clientId: string;
-  redirectUri: string;
+  redirectUri?: string;
   scope?: string;
   state?: string;
+  oauthCallbackMode?: OAuthCallbackMode;
+  force?: boolean;
 }
 
 export interface StartPluginOAuthResult {
   authorizationUrl: string;
   state: string;
   codeChallengeMethod?: string;
+  oauthCallbackMode?: ResolvedOAuthCallbackMode;
+  redirectUri?: string;
+}
+
+export interface PluginOAuthCallbackRequest {
+  state: string;
+  code?: string;
+  error?: string;
+  errorDescription?: string;
+  redirectUri?: string;
+  oauthCallbackMode?: ResolvedOAuthCallbackMode;
+  iss?: string;
 }
 
 export interface ManualPluginAuthRequest {
@@ -1486,6 +1582,9 @@ export interface ManualPluginAuthRequest {
 
 export interface PluginOAuthExchangeResult {
   authenticated: boolean;
+  cancelled?: boolean;
+  error?: string;
+  errorDescription?: string;
   connection?: PluginConnection;
 }
 
@@ -2865,4 +2964,35 @@ export interface CreateOrUpdateRoutineInput {
   cronExpressions?: string[];
   intervalSeconds?: number | null;
   enabled?: boolean;
+}
+
+// ============================================================================
+// Spec 005.3 — Task Executor Profiles & Global Disabled Tools
+// (`/api/v0/server-settings/tasks`)
+// ============================================================================
+
+export type TaskReasoningLevel =
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+
+export interface ExecutorProfile {
+  name: string;
+  description: string;
+  providerId: string;
+  modelId: string;
+  reasoning: TaskReasoningLevel;
+  contextWindowLimit?: number;
+  compactionThresholdPercent?: number;
+}
+
+export interface TaskConfiguration {
+  executorProfiles: ExecutorProfile[];
+  defaultExecutorProfile?: string;
+  graphicalAvailable?: boolean;
+  disabledToolIdentifiers?: string[];
 }

@@ -1815,6 +1815,37 @@ impl Spec005GroupRepo {
         prompt: &str,
         model: Option<&str>,
     ) -> Result<Subagent, DbError> {
+        self.create_subagent_with_profile(
+            parent_bot_id,
+            parent_run_id,
+            parent_channel_id,
+            launch_call_id,
+            raw_subagent_type,
+            description,
+            prompt,
+            model,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_subagent_with_profile(
+        &self,
+        parent_bot_id: Uuid,
+        parent_run_id: Uuid,
+        parent_channel_id: Option<Uuid>,
+        launch_call_id: &str,
+        raw_subagent_type: Option<&str>,
+        description: Option<&str>,
+        prompt: &str,
+        model: Option<&str>,
+        executor_profile: Option<&str>,
+        inference_provider: Option<&str>,
+        inference_reasoning: Option<&str>,
+    ) -> Result<Subagent, DbError> {
         let canonical_type = normalize_subagent_type(raw_subagent_type);
         let title = normalize_subagent_title(description, prompt);
         let id = new_uuid_v7();
@@ -1825,12 +1856,14 @@ impl Spec005GroupRepo {
             r#"
             INSERT INTO subagents (
                 id, parent_bot_id, child_bot_id, parent_run_id, request_run_id, parent_channel_id,
-                current_run_id, launch_call_id, subagent_type, model, description, prompt, status,
+                current_run_id, launch_call_id, subagent_type, model, executor_profile,
+                inference_provider, inference_reasoning, description, prompt, status,
                 attempts_json, result, error, created_at, updated_at
             )
-            VALUES ($1, $2, NULL, $3, $3, $4, NULL, $5, $6, $7, $8, $9, 'queued', $10, NULL, NULL, now(), now())
+            VALUES ($1, $2, NULL, $3, $3, $4, NULL, $5, $6, $7, $8, $9, $10, $11, $12, 'queued', $13, NULL, NULL, now(), now())
             RETURNING id, parent_bot_id, child_bot_id, parent_run_id, request_run_id, parent_channel_id,
-                      current_run_id, launch_call_id, subagent_type, model, description, prompt, status,
+                      current_run_id, launch_call_id, subagent_type, model, executor_profile,
+                      inference_provider, inference_reasoning, description, prompt, status,
                       attempts_json, result, error, created_at, updated_at
             "#,
         )
@@ -1841,6 +1874,9 @@ impl Spec005GroupRepo {
         .bind(launch_call_id)
         .bind(canonical_type.as_str())
         .bind(model)
+        .bind(executor_profile)
+        .bind(inference_provider)
+        .bind(inference_reasoning)
         .bind(&title)
         .bind(prompt)
         .bind(&attempts)
@@ -1858,6 +1894,7 @@ impl Spec005GroupRepo {
                     "parentBotId": parent_bot_id,
                     "parentChannelId": parent_channel_id,
                     "subagentType": canonical_type.as_str(),
+                    "executorProfile": executor_profile,
                     "status": "queued",
                 }),
             },
@@ -1883,7 +1920,8 @@ impl Spec005GroupRepo {
         let row = sqlx::query(
             r#"
             SELECT id, parent_bot_id, child_bot_id, parent_run_id, request_run_id, parent_channel_id,
-                   current_run_id, launch_call_id, subagent_type, model, description, prompt, status,
+                   current_run_id, launch_call_id, subagent_type, model, executor_profile,
+                   inference_provider, inference_reasoning, description, prompt, status,
                    attempts_json, result, error, created_at, updated_at
             FROM subagents WHERE id = $1
             "#,
@@ -1911,7 +1949,8 @@ impl Spec005GroupRepo {
                 updated_at = now()
             WHERE id = $1
             RETURNING id, parent_bot_id, child_bot_id, parent_run_id, request_run_id, parent_channel_id,
-                      current_run_id, launch_call_id, subagent_type, model, description, prompt, status,
+                      current_run_id, launch_call_id, subagent_type, model, executor_profile,
+                      inference_provider, inference_reasoning, description, prompt, status,
                       attempts_json, result, error, created_at, updated_at
             "#,
         )
@@ -2421,6 +2460,9 @@ fn row_to_subagent(r: &sqlx::postgres::PgRow) -> Result<Subagent, DbError> {
         launch_call_id: r.try_get("launch_call_id")?,
         subagent_type: r.try_get("subagent_type")?,
         model: r.try_get("model")?,
+        executor_profile: r.try_get("executor_profile").ok().flatten(),
+        inference_provider: r.try_get("inference_provider").ok().flatten(),
+        inference_reasoning: r.try_get("inference_reasoning").ok().flatten(),
         description: r.try_get("description")?,
         prompt: r.try_get("prompt")?,
         status: r.try_get("status")?,

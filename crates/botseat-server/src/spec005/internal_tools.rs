@@ -40,14 +40,15 @@ use botseat_core::outcome::{
 };
 use botseat_core::routine::{compute_next_cron_naive, validate_cron_schedules};
 use botseat_core::subagent::{
-    build_parent_tool_reminder, normalize_subagent_type, parent_only_tools_for,
+    SubagentType, build_parent_tool_reminder, is_task_tool_enabled, normalize_subagent_type,
+    parent_only_tools_for, resolve_executor_profile,
 };
 use botseat_core::tool_contracts::ToolContractRegistry;
 use botseat_db::{
     AddMemoryInput, BotRepo, CreateRoutineInput, ModelUsageRepo, OutcomeEventMeta, OutcomeRepo,
     RuntimeRepo, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo, Spec005GroupRepo,
-    Spec005MemoryRepo, Spec005RoutineRepo, Spec005SkillRepo, Spec010PluginRepo, UpdateBotParams,
-    UpdateRoutineInput,
+    Spec005MemoryRepo, Spec005RoutineRepo, Spec005SkillRepo, Spec010PluginRepo, TaskSettingsRepo,
+    UpdateBotParams, UpdateRoutineInput,
 };
 use botseat_messaging::{inspect_image_for_vision, process_avatar_image};
 use chrono::{DateTime, Utc};
@@ -280,6 +281,21 @@ pub async fn post_internal_tool_call(
             None,
         )
     };
+
+    // Global disabled tool enforcement (`Spec 005.3`)
+    let task_cfg = TaskSettingsRepo::new(state.pool.clone())
+        .get_task_configuration()
+        .await?;
+    let disabled_tool_set = task_cfg.disabled_tool_set();
+    if !is_task_tool_enabled(&disabled_tool_set, &req.tool_name) {
+        return Err(ApiError::forbidden(
+            "tool_disabled",
+            format!(
+                "Tool '{}' is disabled by workspace task settings",
+                req.tool_name
+            ),
+        ));
+    }
 
     // Hard server-side subagent tool isolation (`Spec 005` §10.2)
     if effective_is_subagent {
@@ -3250,6 +3266,178 @@ pub async fn post_internal_tool_call(
             Ok(Json(json!({ "ok": true, "remaps": remaps })))
         }
 
+        "RemapUserFormTargets" => {
+            let remaps = validate_user_form_remap(&req.arguments)?;
+            let mut tx = state.pool.begin().await?;
+            let row: Option<(Uuid, Uuid, Value)> = sqlx::query_as(
+                r#"
+                SELECT id, channel_id, metadata
+                FROM channel_messages
+                WHERE sender_bot_id = $1
+                  AND metadata->>'type' = 'user-form'
+                  AND ($2::uuid IS NULL OR channel_id = $2)
+                ORDER BY created_at DESC, sequence DESC
+                LIMIT 1
+                FOR UPDATE
+                "#,
+            )
+            .bind(bot.id)
+            .bind(effective_channel_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            let Some((msg_id, msg_channel_id, metadata)) = row else {
+                tx.rollback().await?;
+                return Ok(Json(json!({
+                    "ok": true,
+                    "kind": "no_hold",
+                    "message": "No held form fields remain for this bot; nothing was written.",
+                })));
+            };
+
+            if metadata.get("userFormRemappedAt").is_some() {
+                tx.rollback().await?;
+                return Ok(Json(json!({
+                    "ok": true,
+                    "kind": "no_hold",
+                    "message": "No held form fields remain for this bot; the previous hold was already consumed.",
+                })));
+            }
+
+            let Some(receipt_val) = metadata.get("userFormReceipt") else {
+                tx.rollback().await?;
+                return Ok(Json(json!({
+                    "ok": true,
+                    "kind": "no_hold",
+                    "message": "No held form fields remain for this bot; nothing was written.",
+                })));
+            };
+            let mut receipt: botseat_core::chat::UserFormReceipt = match serde_json::from_value(
+                receipt_val.clone(),
+            ) {
+                Ok(r) => r,
+                Err(_) => {
+                    tx.rollback().await?;
+                    return Ok(Json(json!({
+                        "ok": true,
+                        "kind": "no_hold",
+                        "message": "No held form fields remain for this bot; nothing was written.",
+                    })));
+                }
+            };
+
+            let held_field_ids: Vec<String> = receipt
+                .fields
+                .iter()
+                .filter(|f| {
+                    matches!(
+                        f.status,
+                        botseat_core::chat::UserFormReceiptStatus::Held
+                            | botseat_core::chat::UserFormReceiptStatus::Pending
+                    )
+                })
+                .map(|f| f.field_id.clone())
+                .collect();
+            if held_field_ids.is_empty() {
+                tx.rollback().await?;
+                return Ok(Json(json!({
+                    "ok": true,
+                    "kind": "no_hold",
+                    "message": "No held form fields remain for this bot; nothing was written.",
+                })));
+            }
+
+            let held_set: std::collections::BTreeSet<&str> =
+                held_field_ids.iter().map(String::as_str).collect();
+            let unknown_field_ids: Vec<String> = remaps
+                .iter()
+                .filter(|r| !held_set.contains(r.field_id.as_str()))
+                .map(|r| r.field_id.clone())
+                .collect();
+            if !unknown_field_ids.is_empty() {
+                tx.rollback().await?;
+                return Ok(Json(json!({
+                    "ok": true,
+                    "kind": "unknown_fields",
+                    "unknownFieldIds": unknown_field_ids,
+                    "heldFieldIds": held_field_ids,
+                    "message": format!(
+                        "Unknown or non-held fieldId(s): {}. Currently held fields: {}.",
+                        unknown_field_ids.join(", "),
+                        held_field_ids.join(", ")
+                    ),
+                })));
+            }
+
+            let remapped_set: std::collections::BTreeSet<&str> =
+                remaps.iter().map(|r| r.field_id.as_str()).collect();
+            let mut remapped_field_ids = Vec::new();
+            let mut dropped_field_ids = Vec::new();
+            for field in &mut receipt.fields {
+                if matches!(
+                    field.status,
+                    botseat_core::chat::UserFormReceiptStatus::Held
+                        | botseat_core::chat::UserFormReceiptStatus::Pending
+                ) {
+                    if remapped_set.contains(field.field_id.as_str()) {
+                        field.status = botseat_core::chat::UserFormReceiptStatus::Pending;
+                        field.diagnostic = Some("pending_host_fill".to_owned());
+                        remapped_field_ids.push(field.field_id.clone());
+                    } else {
+                        field.status = botseat_core::chat::UserFormReceiptStatus::Dropped;
+                        field.diagnostic = None;
+                        dropped_field_ids.push(field.field_id.clone());
+                    }
+                }
+            }
+
+            let mut updated_meta = metadata.as_object().cloned().unwrap_or_default();
+            updated_meta.insert(
+                "userFormReceipt".to_owned(),
+                serde_json::to_value(&receipt).unwrap_or_else(|_| json!({})),
+            );
+            updated_meta.insert(
+                "userFormRemappedTargets".to_owned(),
+                serde_json::to_value(&remaps).unwrap_or_else(|_| json!([])),
+            );
+            updated_meta.insert("userFormRemappedAt".to_owned(), json!(Utc::now()));
+
+            sqlx::query(
+                "UPDATE channel_messages SET metadata = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(msg_id)
+            .bind(Value::Object(updated_meta))
+            .execute(&mut *tx)
+            .await?;
+
+            botseat_db::EventLogRepo::append_in_tx(
+                &mut tx,
+                &botseat_core::models::NewEvent {
+                    topic: botseat_core::event_topics::CHANNEL_MESSAGE_UPDATED.to_owned(),
+                    entity_id: Some(msg_channel_id.to_string()),
+                    payload: json!({
+                        "channelId": msg_channel_id,
+                        "messageId": msg_id,
+                        "reason": "form-remap",
+                        "userFormReceipt": receipt,
+                    }),
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            state.wakeup.notify();
+
+            Ok(Json(json!({
+                "ok": true,
+                "kind": "remapped",
+                "messageId": msg_id,
+                "remappedFieldIds": remapped_field_ids,
+                "droppedFieldIds": dropped_field_ids,
+                "remaps": remaps,
+                "receipt": receipt,
+            })))
+        }
+
         "CreateBotShareJson" => {
             let cid = effective_channel_id
                 .ok_or_else(|| ApiError::bad_request("invalid_request", "channelId required"))?;
@@ -3700,7 +3888,23 @@ pub async fn post_internal_tool_call(
         // Subagents (`Task`, `CheckSubagent`, `MessageSubagent`, `StopSubagent`)
         // --------------------------------------------------------------------
         "Task" => {
-            if req.arguments.get("model").is_some() && bot.space_type == SpaceType::Enterprise {
+            let is_enterprise_space = bot.space_type == SpaceType::Enterprise
+                || state.config.space_env.space_type == SpaceType::Enterprise;
+            let raw_explicit_profile = req
+                .arguments
+                .get("executorProfile")
+                .or_else(|| req.arguments.get("executor_profile"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let raw_model = req
+                .arguments
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if (raw_model.is_some() || raw_explicit_profile.is_some()) && is_enterprise_space {
                 let ctx = botseat_core::SpaceContext::enterprise(
                     "",
                     bot.owner_user_id.clone(),
@@ -3722,6 +3926,32 @@ pub async fn post_internal_tool_call(
                 .or_else(|| req.arguments.get("subagentType"))
                 .and_then(Value::as_str);
             let canonical_type = normalize_subagent_type(raw_type);
+            if canonical_type == SubagentType::ComputerUse && !task_cfg.is_graphical_available() {
+                return Err(ApiError::conflict(
+                    "graphical_worker_unavailable",
+                    "Browser and desktop workers are unavailable on this computer.",
+                ));
+            }
+
+            let (resolved_model, resolved_profile, resolved_provider, resolved_reasoning) =
+                if is_enterprise_space {
+                    (None, None, None, None)
+                } else if let Some(resolved) = resolve_executor_profile(
+                    &task_cfg,
+                    canonical_type,
+                    raw_explicit_profile,
+                    raw_model,
+                )? {
+                    (
+                        Some(resolved.model_id),
+                        Some(resolved.profile_name),
+                        Some(resolved.provider_id),
+                        Some(resolved.reasoning.as_str().to_owned()),
+                    )
+                } else {
+                    (raw_model.map(str::to_owned), None, None, None)
+                };
+
             let reminder = build_parent_tool_reminder(prompt, canonical_type);
             let parent_run_id = req.run_id.unwrap_or_else(Uuid::now_v7);
             let call_id = req
@@ -3732,7 +3962,7 @@ pub async fn post_internal_tool_call(
                 .unwrap_or_else(|| format!("call-{}", Uuid::now_v7().simple()));
             let group_repo = Spec005GroupRepo::new(state.pool.clone());
             let sub = group_repo
-                .create_subagent(
+                .create_subagent_with_profile(
                     bot.id,
                     parent_run_id,
                     effective_channel_id,
@@ -3740,7 +3970,10 @@ pub async fn post_internal_tool_call(
                     raw_type,
                     req.arguments.get("description").and_then(Value::as_str),
                     prompt,
-                    req.arguments.get("model").and_then(Value::as_str),
+                    resolved_model.as_deref(),
+                    resolved_profile.as_deref(),
+                    resolved_provider.as_deref(),
+                    resolved_reasoning.as_deref(),
                 )
                 .await?;
             state.wakeup.notify();
@@ -6054,12 +6287,19 @@ pub async fn post_internal_tool_call(
                     | PluginConnectionStatus::Error
                     | PluginConnectionStatus::Revoked => "error",
                 };
+                let custom_instructions = conn
+                    .config
+                    .get("instructions")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 servers.push(json!({
                     "server_id": conn.plugin_key,
                     "connectionId": conn.id,
                     "account": conn.account_label,
                     "status": catalog_status,
                     "dbStatus": conn.status.as_str(),
+                    "instructions": custom_instructions,
                     "lastError": conn.last_error,
                     "updatedAt": conn.updated_at,
                 }));
@@ -6439,6 +6679,391 @@ pub async fn post_internal_tool_call(
                 "restartedCount": restarted.len(),
                 "servers": restarted,
             })))
+        }
+
+        "UninstallMcpServer" => {
+            if bot.space_type == SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_plugin_policy",
+                    "Enterprise bots cannot uninstall custom MCP servers",
+                ));
+            }
+            let server_id = req
+                .arguments
+                .get("server_id")
+                .or_else(|| req.arguments.get("serverId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_server_id",
+                        "UninstallMcpServer requires server_id",
+                    )
+                })?;
+
+            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            let owner_conns = list_owner_mcp_connections(&plugins_repo, &bot).await?;
+            let matched_conns = match_mcp_connections_by_server_id(&owner_conns, server_id);
+
+            // Resolve installation either from matched connections or directly from plugin_installations
+            let (plugin_key, installation) = if let Some(first) = matched_conns.first() {
+                let pkey = first.plugin_key.clone();
+                let inst = plugins_repo.get_installation(&pkey).await?;
+                (pkey, inst)
+            } else if let Some(inst) = plugins_repo.get_installation(server_id).await? {
+                (inst.plugin_key.clone(), Some(inst))
+            } else if let Some(inst) = plugins_repo
+                .get_installation(&format!("mcp:{server_id}"))
+                .await?
+            {
+                (inst.plugin_key.clone(), Some(inst))
+            } else {
+                return Err(ApiError::not_found(
+                    "connection_not_found",
+                    format!(
+                        "No installed MCP server '{server_id}'. Run GetMcpServerStatus to list every server with its identifier."
+                    ),
+                ));
+            };
+
+            if !is_custom_mcp_server(&plugin_key, installation.as_ref()) {
+                return Err(ApiError::conflict(
+                    "marketplace_plugin_required",
+                    format!(
+                        "Server '{plugin_key}' was installed from a plugin rather than AddMcpServer. Removing it would uninstall that whole plugin. Use UninstallPlugin with plugin_id '{plugin_key}' instead."
+                    ),
+                ));
+            }
+
+            let display_name = installation
+                .as_ref()
+                .and_then(|i| i.manifest.get("name").and_then(Value::as_str))
+                .unwrap_or(&plugin_key)
+                .to_owned();
+
+            let all_server_conns = plugins_repo.list_connections(Some(&plugin_key)).await?;
+            let removed_accounts = all_server_conns.len();
+            for conn in &all_server_conns {
+                state.plugins.purge_connection_leases(conn.id);
+                let _ = plugins_repo
+                    .revoke_credential_approvals_for_connection(conn.id, "mcp_server_uninstalled")
+                    .await;
+                let _ = plugins_repo
+                    .cancel_pending_notifications_for_connection(conn.id, "mcp_server_uninstalled")
+                    .await;
+            }
+            crate::plugins::lifecycle::cleanup_persistent_plugin_on_uninstall(
+                &state,
+                &plugins_repo,
+                &plugin_key,
+            )
+            .await;
+            let uninstalled = plugins_repo.uninstall_plugin(&plugin_key).await?;
+            state.wakeup.notify();
+
+            Ok(Json(json!({
+                "ok": true,
+                "server_id": plugin_key,
+                "name": display_name,
+                "uninstalled": uninstalled,
+                "removedAccounts": removed_accounts,
+            })))
+        }
+
+        "RenameMcpAccount" => {
+            let server_id = req
+                .arguments
+                .get("server_id")
+                .or_else(|| req.arguments.get("serverId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_server_id",
+                        "RenameMcpAccount requires server_id",
+                    )
+                })?;
+            let raw_account = req
+                .arguments
+                .get("account_label")
+                .or_else(|| req.arguments.get("accountLabel"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_account_label",
+                        "RenameMcpAccount requires account_label",
+                    )
+                })?;
+            let raw_new_label = req
+                .arguments
+                .get("new_account_label")
+                .or_else(|| req.arguments.get("newAccountLabel"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_new_account_label",
+                        "RenameMcpAccount requires new_account_label",
+                    )
+                })?;
+            let current_label = normalize_mcp_account_label(raw_account)?;
+            let new_label = normalize_mcp_account_label(raw_new_label)?;
+
+            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            let owner_conns = list_owner_mcp_connections(&plugins_repo, &bot).await?;
+            let target = resolve_single_mcp_account(&owner_conns, server_id, Some(&current_label))?;
+
+            let duplicate = owner_conns.iter().any(|c| {
+                c.plugin_key == target.plugin_key
+                    && c.id != target.id
+                    && normalize_mcp_account_label(&c.account_label)
+                        .ok()
+                        .as_deref()
+                        == Some(new_label.as_str())
+            });
+            if duplicate {
+                return Err(ApiError::conflict(
+                    "connection_alias_exists",
+                    format!(
+                        "Account label '{new_label}' already exists on server '{}'",
+                        target.plugin_key
+                    ),
+                ));
+            }
+
+            let previous_label = target.account_label.clone();
+            let updated = plugins_repo
+                .rename_connection_account(target.id, &new_label)
+                .await?
+                .unwrap_or(target);
+            state.wakeup.notify();
+
+            Ok(Json(json!({
+                "ok": true,
+                "server_id": updated.plugin_key,
+                "connectionId": updated.id,
+                "previousAccountLabel": previous_label,
+                "accountLabel": updated.account_label,
+                "status": updated.status.as_str(),
+            })))
+        }
+
+        "RemoveMcpAccount" => {
+            let server_id = req
+                .arguments
+                .get("server_id")
+                .or_else(|| req.arguments.get("serverId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_server_id",
+                        "RemoveMcpAccount requires server_id",
+                    )
+                })?;
+            let raw_account = req
+                .arguments
+                .get("account_label")
+                .or_else(|| req.arguments.get("accountLabel"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_account_label",
+                        "RemoveMcpAccount requires account_label",
+                    )
+                })?;
+            let target_label = normalize_mcp_account_label(raw_account)?;
+
+            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            let owner_conns = list_owner_mcp_connections(&plugins_repo, &bot).await?;
+            let target = resolve_single_mcp_account(&owner_conns, server_id, Some(&target_label))?;
+
+            let sibling_count = owner_conns
+                .iter()
+                .filter(|c| c.plugin_key == target.plugin_key)
+                .count();
+
+            state.plugins.purge_connection_leases(target.id);
+            let _ = plugins_repo
+                .revoke_credential_approvals_for_connection(target.id, "account_removed")
+                .await;
+            let _ = plugins_repo
+                .cancel_pending_notifications_for_connection(target.id, "account_removed")
+                .await;
+            let _ = plugins_repo
+                .clear_storage_bot_grants_for_connection(target.id)
+                .await;
+
+            if sibling_count <= 1 {
+                // Keep the server slot intact while signing out and resetting the sole account.
+                let mut clean_cfg = target.config.as_object().cloned().unwrap_or_default();
+                for secret_key in ["values", "env", "headers", "clientSecret", "autoAlias"] {
+                    clean_cfg.remove(secret_key);
+                }
+                sqlx::query(
+                    r#"
+                    UPDATE plugin_connections
+                    SET account_label = 'default',
+                        status = 'needs_auth',
+                        config = $2,
+                        secrets_enc = NULL,
+                        device_link_state = NULL,
+                        last_error = 'Authentication has not been configured.',
+                        updated_at = now()
+                    WHERE id = $1
+                    "#,
+                )
+                .bind(target.id)
+                .bind(Value::Object(clean_cfg))
+                .execute(&state.pool)
+                .await?;
+                state.wakeup.notify();
+                return Ok(Json(json!({
+                    "ok": true,
+                    "server_id": target.plugin_key,
+                    "connectionId": target.id,
+                    "accountLabel": target.account_label,
+                    "removed": true,
+                    "reset": true,
+                    "status": "needsAuth",
+                })));
+            }
+
+            plugins_repo.delete_connection(target.id).await?;
+            state.wakeup.notify();
+            Ok(Json(json!({
+                "ok": true,
+                "server_id": target.plugin_key,
+                "connectionId": target.id,
+                "accountLabel": target.account_label,
+                "removed": true,
+                "reset": false,
+            })))
+        }
+
+        "SetMcpInstructions" => {
+            let server_id = req
+                .arguments
+                .get("server_id")
+                .or_else(|| req.arguments.get("serverId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_server_id",
+                        "SetMcpInstructions requires server_id",
+                    )
+                })?;
+            let raw_instructions = req
+                .arguments
+                .get("instructions")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_instructions",
+                        "SetMcpInstructions requires string 'instructions' (pass empty string to clear)",
+                    )
+                })?;
+            let trimmed_instructions = raw_instructions.trim();
+            if trimmed_instructions.chars().count() > 4000 {
+                return Err(ApiError::bad_request(
+                    "instructions_too_long",
+                    "MCP server instructions must be at most 4000 characters",
+                ));
+            }
+            let account_filter = req
+                .arguments
+                .get("account_label")
+                .or_else(|| req.arguments.get("accountLabel"))
+                .and_then(Value::as_str)
+                .map(normalize_mcp_account_label)
+                .transpose()?;
+
+            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            let owner_conns = list_owner_mcp_connections(&plugins_repo, &bot).await?;
+            let mut targets = match_mcp_connections_by_server_id(&owner_conns, server_id);
+            if let Some(ref acct) = account_filter {
+                targets.retain(|c| {
+                    normalize_mcp_account_label(&c.account_label)
+                        .ok()
+                        .as_deref()
+                        == Some(acct.as_str())
+                });
+            }
+            if targets.is_empty() {
+                return Err(ApiError::not_found(
+                    "connection_not_found",
+                    format!(
+                        "No installed MCP server '{server_id}'. Run GetMcpServerStatus to list every server with its identifier."
+                    ),
+                ));
+            }
+
+            let cleared = trimmed_instructions.is_empty();
+            let mut updated_ids = Vec::with_capacity(targets.len());
+            let resolved_server_id = targets[0].plugin_key.clone();
+            for conn in targets {
+                let mut cfg = conn.config.as_object().cloned().unwrap_or_default();
+                if cleared {
+                    cfg.remove("instructions");
+                } else {
+                    cfg.insert("instructions".to_owned(), json!(trimmed_instructions));
+                }
+                plugins_repo
+                    .update_connection_state(
+                        conn.id,
+                        conn.status,
+                        &Value::Object(cfg),
+                        None,
+                        conn.last_error.as_deref(),
+                    )
+                    .await?;
+                updated_ids.push(conn.id);
+            }
+            state.wakeup.notify();
+
+            Ok(Json(json!({
+                "ok": true,
+                "server_id": resolved_server_id,
+                "updatedCount": updated_ids.len(),
+                "connectionIds": updated_ids,
+                "instructions": if cleared { Value::Null } else { json!(trimmed_instructions) },
+                "cleared": cleared,
+                "note": "Custom instructions saved. They will appear in GetMcpServerStatus immediately and take effect in the tool catalog on the next compaction epoch to preserve prompt cache stability.",
+            })))
+        }
+
+        "UploadFile" => {
+            let research_readonly = effective_is_subagent
+                && effective_subagent_type
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("research_readonly"));
+            let out = super::connector_transfer::execute_upload_file_internal(
+                &state,
+                &bot,
+                &req.arguments,
+                research_readonly,
+            )
+            .await?;
+            Ok(Json(out))
+        }
+
+        "DownloadFile" => {
+            let research_readonly = effective_is_subagent
+                && effective_subagent_type
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("research_readonly"));
+            let out = super::connector_transfer::execute_download_file_internal(
+                &state,
+                &bot,
+                &req.arguments,
+                research_readonly,
+            )
+            .await?;
+            Ok(Json(out))
         }
 
         "DraftExternalMessage" => {
@@ -7769,4 +8394,139 @@ fn extract_channel_attachment_content(
         "byteSize": byte_size,
         "note": "Binary attachment cannot be decoded directly as UTF-8 text.",
     }))
+}
+
+fn normalize_mcp_account_label(raw: &str) -> ApiResult<String> {
+    let mut s = raw.trim();
+    if let Some(rest) = s
+        .strip_prefix("account=")
+        .or_else(|| s.strip_prefix("ACCOUNT="))
+    {
+        s = rest.trim();
+    }
+    if ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+        && s.len() >= 2
+    {
+        s = &s[1..s.len() - 1];
+    }
+    let normalized = s.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.chars().count() > 64
+        || normalized.chars().any(char::is_control)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_account_label",
+            "account_label must be 1..=64 printable characters",
+        ));
+    }
+    Ok(normalized)
+}
+
+fn is_custom_mcp_server(plugin_key: &str, installation: Option<&PluginInstallation>) -> bool {
+    if plugin_key.starts_with("mcp:") || plugin_key.starts_with("custom-mcp-") {
+        return true;
+    }
+    if let Some(inst) = installation {
+        if inst.install_path.starts_with("custom-mcp://") {
+            return true;
+        }
+        if inst.manifest.get("kind").and_then(Value::as_str) == Some("custom_mcp") {
+            return true;
+        }
+    }
+    false
+}
+
+async fn list_owner_mcp_connections(
+    repo: &Spec010PluginRepo,
+    bot: &Bot,
+) -> ApiResult<Vec<PluginConnection>> {
+    let conns = repo.list_connections(None).await?;
+    Ok(conns
+        .into_iter()
+        .filter(|c| {
+            let owner = c
+                .config
+                .get("ownerUserId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match owner {
+                Some(o) => o == bot.owner_user_id,
+                None => bot.space_type == SpaceType::Personal,
+            }
+        })
+        .collect())
+}
+
+fn match_mcp_connections_by_server_id(
+    owner_conns: &[PluginConnection],
+    server_id: &str,
+) -> Vec<PluginConnection> {
+    let needle = server_id.trim();
+    let mcp_prefixed = format!("mcp:{needle}");
+    owner_conns
+        .iter()
+        .filter(|c| {
+            let id_str = c.id.to_string();
+            let qual_label = format!("{}@{}", c.plugin_key, c.account_label);
+            let qual_id = format!("{}@{id_str}", c.plugin_key);
+            needle == id_str
+                || needle.eq_ignore_ascii_case(&c.plugin_key)
+                || c.plugin_key.eq_ignore_ascii_case(&mcp_prefixed)
+                || needle.eq_ignore_ascii_case(&qual_label)
+                || needle.eq_ignore_ascii_case(&qual_id)
+        })
+        .cloned()
+        .collect()
+}
+
+fn resolve_single_mcp_account(
+    owner_conns: &[PluginConnection],
+    server_id: &str,
+    account_label: Option<&str>,
+) -> ApiResult<PluginConnection> {
+    let matches = match_mcp_connections_by_server_id(owner_conns, server_id);
+    if matches.is_empty() {
+        return Err(ApiError::not_found(
+            "connection_not_found",
+            format!(
+                "No installed MCP server '{server_id}'. Run GetMcpServerStatus to list every server with its identifier."
+            ),
+        ));
+    }
+    let filtered: Vec<PluginConnection> = if let Some(target_label) = account_label {
+        matches
+            .into_iter()
+            .filter(|c| {
+                normalize_mcp_account_label(&c.account_label)
+                    .ok()
+                    .as_deref()
+                    == Some(target_label)
+            })
+            .collect()
+    } else {
+        matches
+    };
+
+    if filtered.is_empty() {
+        return Err(ApiError::not_found(
+            "account_not_found",
+            format!(
+                "Account '{}' was not found on server '{server_id}'. Run GetMcpServerStatus to see available accounts.",
+                account_label.unwrap_or_default()
+            ),
+        ));
+    }
+    if filtered.len() > 1 {
+        let labels: Vec<String> = filtered.iter().map(|c| c.account_label.clone()).collect();
+        return Err(ApiError::conflict(
+            "account_ambiguous",
+            format!(
+                "Multiple accounts matched '{server_id}': {}. Specify account_label or connectionId from GetMcpServerStatus.",
+                labels.join(", ")
+            ),
+        ));
+    }
+    Ok(filtered.into_iter().next().unwrap())
 }

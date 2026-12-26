@@ -157,7 +157,7 @@
    - 容器级（`computer` 内存/CPU、`desktop` 内存、`worker` 并发，含轻量/均衡/高性能档位与当前值回显）及托管引擎级（macOS Lima VM 内存/CPU；Windows WSL2 当前值读取与备份后增量修改 `.wslconfig`）资源配置，失败自动回滚；
    - 本地服务与托管引擎代理配置（直连 / 跟随系统代理 / 手动 HTTP·HTTPS·SOCKS5 + `NO_PROXY`），支持自动探测操作系统代理（macOS `scutil --proxy` / Windows 注册表 `Internet Settings`），回环代理自动映射为容器可达宿主机网关并强制保留内网保护 `NO_PROXY`（含 `worker`、`computer` 与私有网段），提供一键连通性测试且严禁明文回显代理密码。
 5. WHEN 用户执行插件 OAuth 授权、外部深链跳转或桌面端自更新 THEN System SHALL：
-   - 在 `oauthCallbackMode = desktop` 时于 `127.0.0.1:<port>/callback` 启动带超时（5 分钟）、最大并发（8）、严格响应头（`no-store`/`frame-ancestors 'none'`）与恒定时间 `state` 比对的一次性本地回环服务器，将授权码转交当前选中服务端换取凭据（桌面端绝不自存第三方 Token），同时支持 `botseat://` 深度链接回调；
+   - 支持按连接配置并解析 `oauthCallbackMode`（`auto` / `desktop` / `server` / `manual`）与 `oauthLoopbackPort`（`0` 自动或 `1024..=65535`）；在 `oauthCallbackMode = desktop` 时于 `127.0.0.1:<port>/callback` 启动带超时（5 分钟）、最大并发（8）、严格响应头（`no-store`/`frame-ancestors 'none'`）、重复参数拦截与恒定时间 `state` 比对的一次性本地回环服务器（并支持 `botseat://app/v1/oauth/callback` 深度链接回调），仅将授权码与 `state`/`redirectUri`（或提供商错误）转交当前选中服务端 `POST /api/v0/plugin-connections/:id/authenticate/callback` 完成 PKCE `S256` 换码与凭据加密落库（桌面端绝不自存第三方 Token）；
    - 统一通过 `tauri-plugin-updater` 支持 `stable` / `beta` 双轨道检查更新、展示 Markdown Release Notes（限长 64,000 字符）、分类报告网络/HTTP/清单/签名/不支持等失败类型，且验签通过后安全安装重启；桌面自更新后若 CLI 载体版本不一致由 `VerifiedDownloader` 自动校验换版，不破坏服务端更新代理。
 
 ### 需求 7：服务端托管 Web 端、免地址登录与移动浏览器 `dvh` 安全区适配（`FP-089`）

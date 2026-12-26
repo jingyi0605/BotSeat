@@ -382,7 +382,9 @@ pub struct TurnModelContext {
     pub capability: String,
     pub run_origin: Option<String>,
     pub has_routine_origin: bool,
+    pub provider_override: Option<String>,
     pub model_override: Option<String>,
+    pub reasoning_override: Option<ReasoningLevel>,
     pub voice_stream: Option<VoiceSpeechStreamContext>,
     pub preview_publisher: Option<PreviewPublisher>,
     pub cache_hints: Option<PromptCacheHints>,
@@ -761,10 +763,17 @@ impl RoutedModelTurnProvider {
         let settings_repo = ModelSettingsRepo::new(self.runtime.pool.clone());
         let provider_repo = InferenceProviderRepo::new(self.runtime.pool.clone());
 
-        let selection = settings_repo
+        let selection_opt = settings_repo
             .get_inference_selection()
             .await
-            .map_err(|e| e.to_core_error())?
+            .map_err(|e| e.to_core_error())?;
+
+        let provider_id = self
+            .ctx
+            .provider_override
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| selection_opt.as_ref().map(|s| s.provider_id.clone()))
             .ok_or_else(|| {
                 CoreError::unavailable(
                     "inference_not_configured",
@@ -773,13 +782,13 @@ impl RoutedModelTurnProvider {
             })?;
 
         let provider = provider_repo
-            .get(&selection.provider_id)
+            .get(&provider_id)
             .await
             .map_err(|e| e.to_core_error())?
             .ok_or_else(|| {
                 CoreError::unavailable(
                     "provider_not_connected",
-                    format!("Inference provider '{}' not found", selection.provider_id),
+                    format!("Inference provider '{provider_id}' not found"),
                 )
             })?;
 
@@ -789,8 +798,19 @@ impl RoutedModelTurnProvider {
             .model_override
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| selection.model_id.clone());
-        let reasoning = ReasoningLevel::parse(&selection.reasoning).ok();
+            .or_else(|| selection_opt.as_ref().map(|s| s.model_id.clone()))
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                CoreError::unavailable(
+                    "inference_not_configured",
+                    "No active personal inference model configured",
+                )
+            })?;
+        let reasoning = self.ctx.reasoning_override.or_else(|| {
+            selection_opt
+                .as_ref()
+                .and_then(|s| ReasoningLevel::parse(&s.reasoning).ok())
+        });
         let model_meta = resolve_provider_model_metadata(&provider.models_json, &model_id);
         let model_disables_images = model_meta.supports_image_input == Some(false);
         let effective_messages = if model_disables_images {
@@ -799,8 +819,10 @@ impl RoutedModelTurnProvider {
             messages
         };
         let has_images = effective_messages.iter().any(|m| !m.images.is_empty());
-        let effective_context_window = selection
-            .context_window_limit
+        let effective_context_window = selection_opt
+            .as_ref()
+            .filter(|s| s.provider_id == provider.id && s.model_id == model_id)
+            .and_then(|s| s.context_window_limit)
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v > 0)
             .or(model_meta.context_window);

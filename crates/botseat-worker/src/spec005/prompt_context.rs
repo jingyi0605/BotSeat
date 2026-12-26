@@ -31,6 +31,7 @@ pub struct AssembledPromptContext {
     pub group_task_board: Option<String>,
     pub group_goal_block: Option<String>,
     pub group_memory_block: Option<String>,
+    pub task_profiles_block: String,
 }
 
 impl AssembledPromptContext {
@@ -66,6 +67,9 @@ impl AssembledPromptContext {
         {
             parts.push(gmem);
         }
+        if !self.task_profiles_block.trim().is_empty() {
+            parts.push(&self.task_profiles_block);
+        }
         parts.join("\n\n")
     }
 
@@ -97,6 +101,9 @@ impl AssembledPromptContext {
         {
             parts.push(gmem);
         }
+        if !self.task_profiles_block.trim().is_empty() {
+            parts.push(&self.task_profiles_block);
+        }
         if !dynamic_tool_catalog.trim().is_empty() {
             parts.push(dynamic_tool_catalog);
         }
@@ -124,6 +131,7 @@ impl AssembledPromptContext {
             (None, None) => String::new(),
         };
         out.insert("group_goal", group_goal_combined);
+        out.insert("task_profiles", self.task_profiles_block.clone());
         out.insert("dynamic_catalog", dynamic_tool_catalog.to_owned());
         out
     }
@@ -291,6 +299,7 @@ impl PromptContextAssembler {
             group_task_board,
             group_goal_block,
             group_memory_block,
+            task_profiles_block: String::new(),
         })
     }
 }

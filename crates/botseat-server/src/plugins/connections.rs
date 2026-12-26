@@ -148,6 +148,20 @@ pub async fn get_connection_configuration(
         })
         .unwrap_or_default();
 
+    let configured_cb_mode =
+        crate::plugins::oauth_and_device::configured_oauth_callback_mode(&conn.config);
+    let resolved_cb_mode = crate::plugins::oauth_and_device::resolve_oauth_callback_mode(
+        state.config.public_url.as_deref(),
+        &conn.config,
+    );
+    let loopback_port =
+        crate::plugins::oauth_and_device::configured_oauth_loopback_port(&conn.config);
+    let server_callback_url = state
+        .config
+        .public_url
+        .as_deref()
+        .map(|u| format!("{}/api/v0/plugin-oauth/callback", u.trim_end_matches('/')));
+
     Ok(Json(json!({
         "connectionId": conn.id,
         "pluginKey": conn.plugin_key,
@@ -156,6 +170,11 @@ pub async fn get_connection_configuration(
         "values": conn.config.get("values").cloned().unwrap_or_else(|| json!({})),
         "secrets": secret_presence,
         "instructions": conn.config.get("instructions").cloned().unwrap_or(Value::Null),
+        "oauthCallbackMode": configured_cb_mode,
+        "resolvedOAuthCallbackMode": resolved_cb_mode.as_str(),
+        "oauthLoopbackPort": loopback_port,
+        "manualCallbackUrl": crate::plugins::oauth_and_device::MANUAL_OAUTH_REDIRECT,
+        "callbackUrl": server_callback_url,
     })))
 }
 
@@ -176,6 +195,10 @@ pub struct ConfigureConnectionRequest {
     pub secrets: BTreeMap<String, SecretEdit>,
     #[serde(default)]
     pub account_label: Option<String>,
+    #[serde(default)]
+    pub oauth_callback_mode: Option<String>,
+    #[serde(default)]
+    pub oauth_loopback_port: Option<u16>,
 }
 
 /// `PUT /api/plugin-connections/:id/configuration` & `POST /api/plugin-connections/:id/configure`
@@ -252,6 +275,17 @@ pub async fn put_connection_configuration(
     // Clear stale OAuth session tokens when configuration changes (aligned with OutcomeGo).
     sec_map.remove("oauth");
 
+    let validated_cb_mode = match req.oauth_callback_mode.as_deref() {
+        Some(raw) => {
+            Some(crate::plugins::oauth_and_device::validate_oauth_callback_mode_setting(raw)?)
+        }
+        None => None,
+    };
+    let validated_loopback_port = match req.oauth_loopback_port {
+        Some(port) => Some(crate::plugins::oauth_and_device::validate_oauth_loopback_port(port)?),
+        None => None,
+    };
+
     let mut cfg = conn.config.clone();
     if !cfg.is_object() {
         cfg = json!({});
@@ -261,6 +295,12 @@ pub async fn put_connection_configuration(
         &req.values,
     );
     cfg["values"] = serde_json::to_value(&req.values).unwrap_or_else(|_| json!({}));
+    if let Some(mode) = validated_cb_mode {
+        cfg["oauthCallbackMode"] = json!(mode);
+    }
+    if let Some(port) = validated_loopback_port {
+        cfg["oauthLoopbackPort"] = json!(port);
+    }
     let next_gen = cfg
         .get("runtime_generation")
         .and_then(Value::as_u64)

@@ -2,12 +2,15 @@
 //! as single source of truth) and HTTP dispatcher bridging `NativeAgentLoop` to `botseat-server`'s
 //! unified `POST /api/internal/tools/call` endpoint (`Spec 004.2`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use botseat_core::CoreError;
 use botseat_core::enums::{ChannelKind, GroupMode};
-use botseat_core::subagent::{normalize_subagent_type, parent_only_tools_for};
+use botseat_core::subagent::{
+    TaskConfiguration, is_task_tool_enabled, is_task_tool_enabled_in_namespace,
+    normalize_subagent_type, parent_only_tools_for,
+};
 use botseat_core::tool_contracts::{
     FrozenToolPlan, TIER2_PRELOADED_TOOLS, ToolContractRegistry, canonical_json_string,
 };
@@ -54,11 +57,51 @@ impl InternalToolTurnContext {
         supports_screen: bool,
         has_web_search: bool,
     ) -> FrozenToolPlan {
+        self.to_frozen_tool_plan_with_task_config(
+            has_sandbox,
+            supports_browser,
+            supports_screen,
+            has_web_search,
+            &TaskConfiguration::default(),
+        )
+    }
+
+    pub fn to_frozen_tool_plan_with_task_config(
+        &self,
+        has_sandbox: bool,
+        supports_browser: bool,
+        supports_screen: bool,
+        has_web_search: bool,
+        task_cfg: &TaskConfiguration,
+    ) -> FrozenToolPlan {
+        self.to_frozen_tool_plan_with_task_config_and_transfers(
+            has_sandbox,
+            supports_browser,
+            supports_screen,
+            has_web_search,
+            task_cfg,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn to_frozen_tool_plan_with_task_config_and_transfers(
+        &self,
+        has_sandbox: bool,
+        supports_browser: bool,
+        supports_screen: bool,
+        has_web_search: bool,
+        task_cfg: &TaskConfiguration,
+        has_file_upload: bool,
+        has_file_download: bool,
+    ) -> FrozenToolPlan {
         let is_group = self.channel_kind == Some(ChannelKind::Group);
+        let graphical_available = task_cfg.is_graphical_available();
         FrozenToolPlan {
             has_sandbox,
-            supports_browser: has_sandbox && supports_browser,
-            supports_screen: has_sandbox && supports_screen,
+            supports_browser: has_sandbox && supports_browser && graphical_available,
+            supports_screen: has_sandbox && supports_screen && graphical_available,
             has_web_search,
             has_channel: self.channel_id.is_some(),
             is_primary_bot: self.is_primary_bot,
@@ -66,6 +109,10 @@ impl InternalToolTurnContext {
             is_coordinated_group: is_group && self.group_mode == Some(GroupMode::Coordinated),
             is_group_coordinator: self.is_group_coordinator,
             is_enterprise: self.is_enterprise,
+            graphical_available,
+            disabled_tool_identifiers: task_cfg.disabled_tool_set(),
+            has_file_upload,
+            has_file_download,
         }
     }
 }
@@ -141,15 +188,36 @@ pub fn build_internal_tool_plan_with_frozen(
     ctx: &InternalToolTurnContext,
     frozen: Option<&FrozenToolPlan>,
 ) -> InternalToolPlan {
+    let empty_disabled = BTreeSet::new();
+    let disabled = frozen
+        .map(|f| &f.disabled_tool_identifiers)
+        .unwrap_or(&empty_disabled);
+
+    let filter_plan = |mut plan: InternalToolPlan| -> InternalToolPlan {
+        if disabled.is_empty() {
+            return plan;
+        }
+        plan.direct_tools
+            .retain(|t| is_task_tool_enabled(disabled, &t.name));
+        plan.tier2_preloaded
+            .retain(|t| is_task_tool_enabled_in_namespace(disabled, "builtin", &t.name));
+        for cat in &mut plan.lazy_categories {
+            cat.tools
+                .retain(|t| is_task_tool_enabled_in_namespace(disabled, cat.id, &t.name));
+        }
+        plan.lazy_categories.retain(|cat| !cat.tools.is_empty());
+        plan
+    };
+
     if ctx.is_silent_digest {
-        return InternalToolPlan {
+        return filter_plan(InternalToolPlan {
             direct_tools: vec![
                 contract_tool("RecallMemory", "core", false, false),
                 contract_tool("UpdateMemory", "core", false, false),
             ],
             tier2_preloaded: Vec::new(),
             lazy_categories: Vec::new(),
-        };
+        });
     }
 
     if ctx.is_subagent {
@@ -174,7 +242,10 @@ pub fn build_internal_tool_plan_with_frozen(
             .collect();
         // `computerUse` subagents may invoke saved credential providers via Tier 3 `builtin`
         // (static contracts from `ToolContractRegistry`, keeping top-level `tools` immutable).
-        // All other subagent types and background automation origins stay strictly blocked.
+        // `executor` and `knowledgeWork` subagents may invoke `UploadFile` / `DownloadFile` via
+        // Tier 3 `builtin` when the bot has authorized ready storage connections (`Spec 004.3`).
+        let has_file_upload = frozen.is_some_and(|f| f.has_file_upload);
+        let has_file_download = frozen.is_some_and(|f| f.has_file_download);
         let mut lazy_categories = Vec::new();
         if stype == botseat_core::subagent::SubagentType::ComputerUse
             && !ctx.is_background_automation()
@@ -192,12 +263,35 @@ pub fn build_internal_tool_plan_with_frozen(
                     .to_owned(),
                 tools: cred_tools,
             });
+        } else if matches!(
+            stype,
+            botseat_core::subagent::SubagentType::Executor
+                | botseat_core::subagent::SubagentType::KnowledgeWork
+        ) && (has_file_upload || has_file_download)
+        {
+            let mut transfer_tools = Vec::new();
+            if has_file_upload && !forbidden.contains(&"UploadFile") {
+                transfer_tools.push(contract_tool("UploadFile", "builtin", false, false));
+            }
+            if has_file_download && !forbidden.contains(&"DownloadFile") {
+                transfer_tools.push(contract_tool("DownloadFile", "builtin", false, false));
+            }
+            transfer_tools.sort_by(|a, b| a.name.cmp(&b.name));
+            if !transfer_tools.is_empty() {
+                lazy_categories.push(InternalToolCategory {
+                    id: "builtin",
+                    description:
+                        "First-party BotSeat connector file transfer tools (`UploadFile` / `DownloadFile`)."
+                            .to_owned(),
+                    tools: transfer_tools,
+                });
+            }
         }
-        return InternalToolPlan {
+        return filter_plan(InternalToolPlan {
             direct_tools,
             tier2_preloaded: Vec::new(),
             lazy_categories,
-        };
+        });
     }
 
     let is_bg = ctx.is_background_automation();
@@ -218,11 +312,11 @@ pub fn build_internal_tool_plan_with_frozen(
         if ctx.is_primary_bot && matches!(ctx.run_origin.as_str(), "routine" | "automation") {
             tools.push(contract_tool("GetTokenUsage", "core", false, false));
         }
-        return InternalToolPlan {
+        return filter_plan(InternalToolPlan {
             direct_tools: tools,
             tier2_preloaded: Vec::new(),
             lazy_categories: Vec::new(),
-        };
+        });
     }
 
     let has_channel = frozen.map_or(ctx.channel_id.is_some(), |f| f.has_channel);
@@ -235,6 +329,8 @@ pub fn build_internal_tool_plan_with_frozen(
     );
     let is_coordinator = frozen.map_or(ctx.is_group_coordinator, |f| f.is_group_coordinator);
     let is_enterprise = frozen.map_or(ctx.is_enterprise, |f| f.is_enterprise);
+    let has_file_upload = frozen.is_some_and(|f| f.has_file_upload);
+    let has_file_download = frozen.is_some_and(|f| f.has_file_download);
 
     // Tier 1: Immutable high-frequency direct internal tools (zero discovery hops).
     let mut direct_tools = vec![
@@ -321,6 +417,17 @@ pub fn build_internal_tool_plan_with_frozen(
     if has_channel {
         push_builtin("request_box_help");
         push_builtin("UpdateComputerNetworkPolicy");
+        push_builtin("RemapUserFormTargets");
+    }
+
+    // Storage / drive connector file transfers (`Spec 004.3`, Tier 3 `builtin`):
+    // exposed ONLY when the bot has an authorized ready connection supporting upload/download
+    // (decided once per Compaction Epoch via `FrozenToolPlan`).
+    if has_file_upload {
+        push_builtin("UploadFile");
+    }
+    if has_file_download {
+        push_builtin("DownloadFile");
     }
 
     // Saved credential providers (`Spec 010.4` — Tier 3 builtin, zero-plaintext).
@@ -343,6 +450,10 @@ pub fn build_internal_tool_plan_with_frozen(
     push_builtin("UninstallPlugin");
     push_builtin("AuthenticateMcpServer");
     push_builtin("AddMcpServer");
+    push_builtin("UninstallMcpServer");
+    push_builtin("RenameMcpAccount");
+    push_builtin("RemoveMcpAccount");
+    push_builtin("SetMcpInstructions");
     push_builtin("RestartMcpServers");
 
     builtin_tools.sort_by(|a, b| a.name.cmp(&b.name));
@@ -406,11 +517,11 @@ pub fn build_internal_tool_plan_with_frozen(
         });
     }
 
-    InternalToolPlan {
+    filter_plan(InternalToolPlan {
         direct_tools,
         tier2_preloaded,
         lazy_categories,
-    }
+    })
 }
 
 /// Build the full context-filtered set of server-side internal tools with authoritative JSON Schemas.
@@ -425,6 +536,7 @@ pub struct CatalogNamespaceSummary {
     pub source: String,
     pub status: String,
     pub status_message: Option<String>,
+    pub instructions: Option<String>,
     pub tools: Vec<String>,
 }
 
@@ -451,85 +563,142 @@ pub fn render_dynamic_tool_catalog_with_caps(
     supports_screen: bool,
     extra_namespaces: &[CatalogNamespaceSummary],
 ) -> String {
+    render_dynamic_tool_catalog_with_caps_and_disabled(
+        plan,
+        has_sandbox_tools,
+        supports_browser,
+        supports_screen,
+        extra_namespaces,
+        &BTreeSet::new(),
+    )
+}
+
+pub fn render_dynamic_tool_catalog_with_caps_and_disabled(
+    plan: &InternalToolPlan,
+    has_sandbox_tools: bool,
+    supports_browser: bool,
+    supports_screen: bool,
+    extra_namespaces: &[CatalogNamespaceSummary],
+    disabled_tools: &BTreeSet<String>,
+) -> String {
     let mut ns_map: BTreeMap<String, CatalogNamespaceSummary> = BTreeMap::new();
     for cat in &plan.lazy_categories {
-        let mut names: Vec<String> = cat.tools.iter().map(|t| t.name.clone()).collect();
+        let mut names: Vec<String> = cat
+            .tools
+            .iter()
+            .map(|t| t.name.clone())
+            .filter(|name| is_task_tool_enabled_in_namespace(disabled_tools, cat.id, name))
+            .collect();
         names.sort();
         names.dedup();
-        ns_map.insert(
-            cat.id.to_owned(),
-            CatalogNamespaceSummary {
-                name: cat.id.to_owned(),
-                source: "builtin".to_owned(),
-                status: "ready".to_owned(),
-                status_message: None,
-                tools: names,
-            },
-        );
-    }
-    if has_sandbox_tools {
-        ns_map.insert(
-            "sandbox".to_owned(),
-            CatalogNamespaceSummary {
-                name: "sandbox".to_owned(),
-                source: "builtin".to_owned(),
-                status: "ready".to_owned(),
-                status_message: None,
-                tools: vec!["AwaitShell".to_owned()],
-            },
-        );
-        if supports_browser {
+        if !names.is_empty() {
             ns_map.insert(
-                "browser".to_owned(),
+                cat.id.to_owned(),
                 CatalogNamespaceSummary {
-                    name: "browser".to_owned(),
+                    name: cat.id.to_owned(),
                     source: "builtin".to_owned(),
                     status: "ready".to_owned(),
                     status_message: None,
-                    tools: vec![
-                        "browser_click",
-                        "browser_console_messages",
-                        "browser_drag",
-                        "browser_file_upload",
-                        "browser_fill_form",
-                        "browser_find",
-                        "browser_handle_dialog",
-                        "browser_hover",
-                        "browser_navigate",
-                        "browser_navigate_back",
-                        "browser_press_key",
-                        "browser_run_code",
-                        "browser_select_option",
-                        "browser_snapshot",
-                        "browser_tabs",
-                        "browser_take_screenshot",
-                        "browser_type",
-                        "browser_wait_for",
-                    ]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
+                    instructions: None,
+                    tools: names,
                 },
             );
         }
-        if supports_screen {
+    }
+    if has_sandbox_tools {
+        let sandbox_tools: Vec<String> = ["AwaitShell"]
+            .into_iter()
+            .filter(|name| is_task_tool_enabled_in_namespace(disabled_tools, "sandbox", name))
+            .map(str::to_owned)
+            .collect();
+        if !sandbox_tools.is_empty() {
             ns_map.insert(
-                "desktop".to_owned(),
+                "sandbox".to_owned(),
                 CatalogNamespaceSummary {
-                    name: "desktop".to_owned(),
+                    name: "sandbox".to_owned(),
                     source: "builtin".to_owned(),
                     status: "ready".to_owned(),
                     status_message: None,
-                    tools: vec!["Computer".to_owned(), "Screenshot".to_owned()],
+                    instructions: None,
+                    tools: sandbox_tools,
                 },
             );
+        }
+        if supports_browser {
+            let browser_tools: Vec<String> = [
+                "browser_click",
+                "browser_console_messages",
+                "browser_drag",
+                "browser_file_upload",
+                "browser_fill_form",
+                "browser_find",
+                "browser_handle_dialog",
+                "browser_hover",
+                "browser_navigate",
+                "browser_navigate_back",
+                "browser_press_key",
+                "browser_run_code",
+                "browser_select_option",
+                "browser_snapshot",
+                "browser_tabs",
+                "browser_take_screenshot",
+                "browser_type",
+                "browser_wait_for",
+            ]
+            .into_iter()
+            .filter(|name| is_task_tool_enabled_in_namespace(disabled_tools, "browser", name))
+            .map(str::to_owned)
+            .collect();
+            if !browser_tools.is_empty() {
+                ns_map.insert(
+                    "browser".to_owned(),
+                    CatalogNamespaceSummary {
+                        name: "browser".to_owned(),
+                        source: "builtin".to_owned(),
+                        status: "ready".to_owned(),
+                        status_message: None,
+                        instructions: None,
+                        tools: browser_tools,
+                    },
+                );
+            }
+        }
+        if supports_screen {
+            let desktop_tools: Vec<String> = ["Computer", "Screenshot"]
+                .into_iter()
+                .filter(|name| is_task_tool_enabled_in_namespace(disabled_tools, "desktop", name))
+                .map(str::to_owned)
+                .collect();
+            if !desktop_tools.is_empty() {
+                ns_map.insert(
+                    "desktop".to_owned(),
+                    CatalogNamespaceSummary {
+                        name: "desktop".to_owned(),
+                        source: "builtin".to_owned(),
+                        status: "ready".to_owned(),
+                        status_message: None,
+                        instructions: None,
+                        tools: desktop_tools,
+                    },
+                );
+            }
         }
     }
     for extra in extra_namespaces {
         let mut entry = extra.clone();
+        let ns_name = entry.name.clone();
+        entry
+            .tools
+            .retain(|name| is_task_tool_enabled_in_namespace(disabled_tools, &ns_name, name));
         entry.tools.sort();
         entry.tools.dedup();
-        ns_map.insert(entry.name.clone(), entry);
+        let has_instructions = entry
+            .instructions
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if entry.status != "ready" || !entry.tools.is_empty() || has_instructions {
+            ns_map.insert(entry.name.clone(), entry);
+        }
     }
 
     if ns_map.is_empty() && plan.tier2_preloaded.is_empty() {
@@ -543,6 +712,13 @@ pub fn render_dynamic_tool_catalog_with_caps(
     ];
 
     for ns in ns_map.values() {
+        let inst_attr = ns
+            .instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|m| format!(" namespaceUseInstructions=\"{}\"", escape_xml_attr(m)))
+            .unwrap_or_default();
         if ns.status != "ready" {
             let note = ns
                 .status_message
@@ -550,17 +726,19 @@ pub fn render_dynamic_tool_catalog_with_caps(
                 .map(|m| format!(" message=\"{}\"", escape_xml_attr(m)))
                 .unwrap_or_default();
             lines.push(format!(
-                "<namespace name=\"{}\" status=\"{}\" source=\"{}\"{} />",
+                "<namespace name=\"{}\" status=\"{}\" source=\"{}\"{}{} />",
                 escape_xml_attr(&ns.name),
                 escape_xml_attr(&ns.status),
                 escape_xml_attr(&ns.source),
+                inst_attr,
                 note
             ));
-        } else if !ns.tools.is_empty() {
+        } else if !ns.tools.is_empty() || !inst_attr.is_empty() {
             lines.push(format!(
-                "<namespace name=\"{}\" tools=\"{}\" source=\"{}\" />",
+                "<namespace name=\"{}\" tools=\"{}\"{} source=\"{}\" />",
                 escape_xml_attr(&ns.name),
                 escape_xml_attr(&ns.tools.join(", ")),
+                inst_attr,
                 escape_xml_attr(&ns.source)
             ));
         }
@@ -1266,6 +1444,181 @@ impl InternalToolsHttpClient {
             bytes: bytes.to_vec(),
         })
     }
+
+    fn build_connector_transfer_header(
+        ctx: &InternalToolTurnContext,
+        tool: &str,
+        args: &Value,
+    ) -> Result<String, CoreError> {
+        use base64::Engine as _;
+        let env = json!({
+            "tool": tool,
+            "botId": ctx.bot_id,
+            "runId": ctx.run_id,
+            "channelId": ctx.channel_id,
+            "runOrigin": ctx.run_origin,
+            "isSubagent": ctx.is_subagent,
+            "subagentType": ctx.subagent_type,
+            "arguments": args,
+        });
+        let raw = serde_json::to_vec(&env).map_err(|e| {
+            CoreError::validation(
+                "invalid_transfer_header",
+                format!("Failed serializing transfer envelope: {e}"),
+            )
+        })?;
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    /// Stream raw file bytes (up to `CONNECTOR_TRANSFER_MAX_BYTES`) from sandbox to
+    /// `POST /api/internal/connector-transfer` for `UploadFile`.
+    pub async fn upload_connector_file(
+        &self,
+        ctx: &InternalToolTurnContext,
+        args: &Value,
+        bytes: Vec<u8>,
+    ) -> Result<String, CoreError> {
+        let max_bytes = botseat_core::tool_contracts::CONNECTOR_TRANSFER_MAX_BYTES;
+        if bytes.len() as u64 > max_bytes {
+            return Err(CoreError::validation(
+                "file_transfer_too_large",
+                format!(
+                    "File ({} bytes) exceeds UploadFile limit of {} MiB",
+                    bytes.len(),
+                    max_bytes / (1024 * 1024)
+                ),
+            ));
+        }
+        let header_val = Self::build_connector_transfer_header(ctx, "UploadFile", args)?;
+        let url = format!("{}/api/internal/connector-transfer", self.base_url);
+        let mut req = self
+            .http
+            .post(&url)
+            .header("content-type", "application/octet-stream")
+            .header("x-botseat-transfer", header_val)
+            .body(bytes);
+        if let Some(tok) = self
+            .control_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.map_err(|e| {
+            CoreError::unavailable(
+                "connector_transfer_failed",
+                format!("Failed uploading file via connector transfer: {e}"),
+            )
+        })?;
+        let status = resp.status();
+        let body_text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(match status.as_u16() {
+                400 => CoreError::validation("invalid_tool_args", body_text),
+                401 | 403 => CoreError::forbidden("tool_forbidden", body_text),
+                404 => CoreError::not_found("tool_target_not_found", body_text),
+                413 => CoreError::validation("file_transfer_too_large", body_text),
+                _ => CoreError::unavailable("connector_transfer_failed", body_text),
+            });
+        }
+        Ok(body_text)
+    }
+
+    /// Stream raw file bytes (up to `CONNECTOR_TRANSFER_MAX_BYTES`) from
+    /// `POST /api/internal/connector-transfer` for `DownloadFile`.
+    pub async fn download_connector_file(
+        &self,
+        ctx: &InternalToolTurnContext,
+        args: &Value,
+    ) -> Result<ConnectorDownloadResponse, CoreError> {
+        use base64::Engine as _;
+        use futures_util::StreamExt;
+
+        let header_val = Self::build_connector_transfer_header(ctx, "DownloadFile", args)?;
+        let url = format!("{}/api/internal/connector-transfer", self.base_url);
+        let mut req = self
+            .http
+            .post(&url)
+            .header("content-type", "application/octet-stream")
+            .header("x-botseat-transfer", header_val);
+        if let Some(tok) = self
+            .control_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.map_err(|e| {
+            CoreError::unavailable(
+                "connector_transfer_failed",
+                format!("Failed downloading file via connector transfer: {e}"),
+            )
+        })?;
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(match status.as_u16() {
+                400 => CoreError::validation("invalid_tool_args", err_text),
+                401 | 403 => CoreError::forbidden("tool_forbidden", err_text),
+                404 => CoreError::not_found("tool_target_not_found", err_text),
+                413 => CoreError::validation("file_transfer_too_large", err_text),
+                _ => CoreError::unavailable("connector_transfer_failed", err_text),
+            });
+        }
+        if content_type.contains("application/json") {
+            let body_text = resp.text().await.unwrap_or_default();
+            return Ok(ConnectorDownloadResponse::OutcomeJson(body_text));
+        }
+
+        let meta_hdr = resp
+            .headers()
+            .get("x-botseat-transfer-result")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let metadata: Value = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(meta_hdr.trim())
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_else(|| json!({}));
+
+        let max_bytes = botseat_core::tool_contracts::CONNECTOR_TRANSFER_MAX_BYTES;
+        let mut out = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| {
+                CoreError::unavailable(
+                    "connector_transfer_failed",
+                    format!("Stream read error during DownloadFile: {e}"),
+                )
+            })?;
+            if (out.len() + bytes.len()) as u64 > max_bytes {
+                return Err(CoreError::validation(
+                    "file_transfer_too_large",
+                    "Downloaded file exceeds 64 MiB transfer limit",
+                ));
+            }
+            out.extend_from_slice(&bytes);
+        }
+        Ok(ConnectorDownloadResponse::Bytes {
+            bytes: out,
+            metadata,
+        })
+    }
+}
+
+/// Response from `POST /api/internal/connector-transfer` for `DownloadFile`.
+#[derive(Debug, Clone)]
+pub enum ConnectorDownloadResponse {
+    Bytes { bytes: Vec<u8>, metadata: Value },
+    OutcomeJson(String),
 }
 
 /// Verified raw attachment payload downloaded from `botseat-server` for materialization into a
@@ -1542,5 +1895,185 @@ mod os_sandbox_prompt_tests {
             headless_guidance.contains("without a sandbox, use `SendToUser(type='desktop_job')`")
         );
         assert!(!headless_guidance.contains("sourcePath="));
+    }
+
+    #[test]
+    fn spec004_3_tools_expose_conditionally_in_tier3_and_render_namespace_instructions() {
+        let ctx = InternalToolTurnContext {
+            bot_id: Uuid::nil(),
+            is_primary_bot: true,
+            is_enterprise: false,
+            run_id: None,
+            channel_id: Some(Uuid::nil()),
+            channel_kind: Some(ChannelKind::BotDm),
+            group_mode: None,
+            is_group_coordinator: false,
+            run_origin: "user".to_owned(),
+            is_subagent: false,
+            subagent_type: None,
+            is_silent_digest: false,
+            user_message_id: None,
+        };
+        let no_transfer_frozen = ctx.to_frozen_tool_plan_with_task_config_and_transfers(
+            true,
+            false,
+            false,
+            false,
+            &TaskConfiguration::default(),
+            false,
+            false,
+        );
+        let plan_none = build_internal_tool_plan_with_frozen(&ctx, Some(&no_transfer_frozen));
+        let names_none: BTreeSet<String> =
+            plan_none.all_tools().into_iter().map(|t| t.name).collect();
+        for always_builtin in [
+            "UninstallMcpServer",
+            "RenameMcpAccount",
+            "RemoveMcpAccount",
+            "SetMcpInstructions",
+            "RemapUserFormTargets",
+        ] {
+            assert!(
+                names_none.contains(always_builtin),
+                "Tier 3 builtin must expose '{always_builtin}'"
+            );
+            assert!(
+                !plan_none
+                    .direct_tools
+                    .iter()
+                    .any(|t| t.name == always_builtin),
+                "'{always_builtin}' must stay in Tier 3, never Tier 1 direct_tools"
+            );
+        }
+        assert!(!names_none.contains("UploadFile"));
+        assert!(!names_none.contains("DownloadFile"));
+
+        // With read-only file transfer capability -> only DownloadFile exposed
+        let ro_frozen = ctx.to_frozen_tool_plan_with_task_config_and_transfers(
+            true,
+            false,
+            false,
+            false,
+            &TaskConfiguration::default(),
+            false,
+            true,
+        );
+        let plan_ro = build_internal_tool_plan_with_frozen(&ctx, Some(&ro_frozen));
+        let names_ro: BTreeSet<String> = plan_ro.all_tools().into_iter().map(|t| t.name).collect();
+        assert!(!names_ro.contains("UploadFile"));
+        assert!(names_ro.contains("DownloadFile"));
+
+        // With read+write file transfer capability -> both exposed in Tier 3 builtin
+        let rw_frozen = ctx.to_frozen_tool_plan_with_task_config_and_transfers(
+            true,
+            false,
+            false,
+            false,
+            &TaskConfiguration::default(),
+            true,
+            true,
+        );
+        let plan_rw = build_internal_tool_plan_with_frozen(&ctx, Some(&rw_frozen));
+        let names_rw: BTreeSet<String> = plan_rw.all_tools().into_iter().map(|t| t.name).collect();
+        assert!(names_rw.contains("UploadFile"));
+        assert!(names_rw.contains("DownloadFile"));
+        assert!(!plan_rw.direct_tools.iter().any(|t| t.name == "UploadFile"));
+        assert!(
+            !plan_rw
+                .direct_tools
+                .iter()
+                .any(|t| t.name == "DownloadFile")
+        );
+
+        // Spec 005.3 disabled tools filter still removes any of the 7 tools cleanly
+        let disabled_cfg = TaskConfiguration {
+            disabled_tool_identifiers: Some(vec![
+                "SET_MCP_INSTRUCTIONS".to_owned(),
+                "UPLOAD_FILE".to_owned(),
+            ]),
+            ..Default::default()
+        };
+        let disabled_frozen = ctx.to_frozen_tool_plan_with_task_config_and_transfers(
+            true,
+            false,
+            false,
+            false,
+            &disabled_cfg,
+            true,
+            true,
+        );
+        let plan_disabled = build_internal_tool_plan_with_frozen(&ctx, Some(&disabled_frozen));
+        let names_disabled: BTreeSet<String> = plan_disabled
+            .all_tools()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(!names_disabled.contains("SetMcpInstructions"));
+        assert!(!names_disabled.contains("UploadFile"));
+        assert!(names_disabled.contains("DownloadFile"));
+
+        // Catalog renders per-server custom instructions as `namespaceUseInstructions`
+        let catalog = render_dynamic_tool_catalog(
+            &plan_rw,
+            true,
+            &[CatalogNamespaceSummary {
+                name: "mcp:slack".to_owned(),
+                source: "mcp".to_owned(),
+                status: "ready".to_owned(),
+                status_message: None,
+                instructions: Some("Always reply in threads & keep concise.".to_owned()),
+                tools: vec!["mcp:slack:post_message".to_owned()],
+            }],
+        );
+        assert!(
+            catalog.contains(
+                "namespaceUseInstructions=\"Always reply in threads &amp; keep concise.\""
+            )
+        );
+
+        // Subagent exposure: Executor/KnowledgeWork get Tier 3 UploadFile/DownloadFile when frozen,
+        // while ComputerUse and zero-tool subagents NEVER receive them.
+        for (sub_type, expect_upload, expect_download) in [
+            ("executor", true, true),
+            ("knowledgeWork", true, true),
+            ("computerUse", false, false),
+            ("videoReview", false, false),
+        ] {
+            let sub_ctx = InternalToolTurnContext {
+                is_subagent: true,
+                subagent_type: Some(sub_type.to_owned()),
+                run_origin: "subagent".to_owned(),
+                ..ctx.clone()
+            };
+            let sub_frozen = sub_ctx.to_frozen_tool_plan_with_task_config_and_transfers(
+                true,
+                false,
+                false,
+                false,
+                &TaskConfiguration::default(),
+                true,
+                true,
+            );
+            let sub_plan = build_internal_tool_plan_with_frozen(&sub_ctx, Some(&sub_frozen));
+            let sub_names: BTreeSet<String> =
+                sub_plan.all_tools().into_iter().map(|t| t.name).collect();
+            assert_eq!(
+                sub_names.contains("UploadFile"),
+                expect_upload,
+                "subagent '{sub_type}' UploadFile mismatch"
+            );
+            assert_eq!(
+                sub_names.contains("DownloadFile"),
+                expect_download,
+                "subagent '{sub_type}' DownloadFile mismatch"
+            );
+            assert!(
+                !sub_plan
+                    .direct_tools
+                    .iter()
+                    .any(|t| t.name == "UploadFile" || t.name == "DownloadFile"),
+                "subagent '{sub_type}' must never put UploadFile/DownloadFile in Tier 1 direct_tools"
+            );
+        }
     }
 }

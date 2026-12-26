@@ -22,6 +22,9 @@ import type {
   BotMemorySnapshotSummary,
   BotMemoryUpdateInput,
   BotSummary,
+  BotTemplateMutationAction,
+  BotTemplateMutationResult,
+  BotTemplateRecipe,
   BrowserNetworkConfigView,
   CreateOrUpdateRoutineInput,
   GroupCoordinationUpdateInput,
@@ -118,8 +121,10 @@ import type {
   BotRoutine,
   SearchResponse,
   ServerRuntimeConfig,
+  TaskConfiguration,
   ServerUpdateView,
   SettingsWorkspaceSnapshot,
+  PluginOAuthCallbackRequest,
   SpaceKind,
   StartPluginOAuthRequest,
   StartPluginOAuthResult,
@@ -1911,6 +1916,122 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     return structuredClone(snap);
   }
 
+  private readonly demoTemplateImports = new Map<string, BotTemplateMutationResult>();
+
+  private findTemplateMessage(messageId: string): ChatMessage | null {
+    for (const snap of Object.values(this.channels)) {
+      const found = snap.messages.find((m) => m.id === messageId);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  async getSharedTemplateRecipe(messageId: string): Promise<BotTemplateRecipe> {
+    const msg = this.findTemplateMessage(messageId);
+    if (!msg?.card || msg.card.kind !== "bot_template") {
+      throw new BotSeatApiError({
+        code: "bot_template_not_found",
+        message: "Shared bot template not found",
+        status: 404,
+      });
+    }
+    return structuredClone(msg.card.recipe);
+  }
+
+  async mutateSharedTemplate(
+    messageId: string,
+    action: BotTemplateMutationAction,
+    clientId?: string,
+  ): Promise<BotTemplateMutationResult> {
+    const msg = this.findTemplateMessage(messageId);
+    if (!msg?.card || msg.card.kind !== "bot_template") {
+      throw new BotSeatApiError({
+        code: "bot_template_not_found",
+        message: "Shared bot template not found",
+        status: 404,
+      });
+    }
+    const card = msg.card;
+    if (action === "publish") {
+      if (card.cardState === "draft") {
+        if (msg.senderBotId) {
+          for (const snap of Object.values(this.channels)) {
+            for (const other of snap.messages) {
+              if (
+                other.id !== msg.id &&
+                other.senderBotId === msg.senderBotId &&
+                other.card?.kind === "bot_template" &&
+                other.card.cardState === "published"
+              ) {
+                other.card.cardState = "unpublished";
+                other.card.shareUrl = null;
+                other.metadata = {
+                  ...(other.metadata ?? {}),
+                  cardState: "unpublished",
+                  shareUrl: null,
+                };
+              }
+            }
+          }
+        }
+        card.cardState = "published";
+        msg.metadata = { ...(msg.metadata ?? {}), cardState: "published" };
+      }
+      return {
+        accepted: true,
+        message: { id: msg.id, metadata: structuredClone(msg.metadata ?? { cardState: card.cardState }) },
+        runId: null,
+      };
+    }
+    if (action === "unpublish") {
+      if (card.cardState === "published") {
+        card.cardState = "unpublished";
+        card.shareUrl = null;
+        msg.metadata = { ...(msg.metadata ?? {}), cardState: "unpublished", shareUrl: null };
+      }
+      return {
+        accepted: true,
+        message: { id: msg.id, metadata: structuredClone(msg.metadata ?? { cardState: card.cardState }) },
+        runId: null,
+      };
+    }
+    if (card.cardState !== "published") {
+      throw new BotSeatApiError({
+        code: "template_unavailable",
+        message:
+          card.cardState === "draft"
+            ? "Publish this template before importing"
+            : "This template has been unpublished and cannot be imported",
+        status: 409,
+      });
+    }
+    const idemKey = clientId ? `${messageId}:${clientId}` : null;
+    if (idemKey) {
+      const cached = this.demoTemplateImports.get(idemKey);
+      if (cached) return structuredClone(cached);
+    }
+    const created = await this.createBot({
+      name: card.recipe.profile.name,
+      description: card.recipe.profile.description,
+      instructions: card.recipe.profile.description,
+      color: card.recipe.profile.avatarColor,
+      icon: card.recipe.profile.avatarShape,
+    });
+    const result: BotTemplateMutationResult = {
+      accepted: true,
+      botId: created.bot.id,
+      bot: structuredClone(created.bot),
+      dmChannelId: created.dmChannelId,
+      installedRecipe: structuredClone(card.recipe),
+      message: { id: msg.id, metadata: structuredClone(msg.metadata ?? { cardState: card.cardState }) },
+      runId: null,
+    };
+    if (idemKey) {
+      this.demoTemplateImports.set(idemKey, structuredClone(result));
+    }
+    return result;
+  }
+
   async listOutcomes(): Promise<OutcomeRecord[]> {
     return structuredClone(this.outcomes);
   }
@@ -2649,6 +2770,8 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     connectionId: string,
   ): Promise<PluginConnectionConfiguration> {
     const conn = this.requireDemoConnection(connectionId);
+    const configured = conn.oauthCallbackMode ?? "auto";
+    const resolved = configured === "auto" ? "server" : configured;
     return {
       connectionId: conn.id,
       pluginKey: conn.pluginKey,
@@ -2657,6 +2780,11 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       values: structuredClone(conn.values),
       secretsConfigured: structuredClone(conn.secretsConfigured),
       instructions: conn.instructions ?? null,
+      oauthCallbackMode: configured,
+      resolvedOAuthCallbackMode: resolved,
+      oauthLoopbackPort: conn.oauthLoopbackPort ?? 0,
+      manualCallbackUrl: "http://127.0.0.1:42813/callback",
+      callbackUrl: null,
     };
   }
 
@@ -2682,6 +2810,14 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     conn.secretsConfigured = configured;
     if (req.accountLabel && req.accountLabel.trim()) {
       conn.accountLabel = req.accountLabel.trim();
+    }
+    if (req.oauthCallbackMode) {
+      conn.oauthCallbackMode = req.oauthCallbackMode;
+      conn.resolvedOAuthCallbackMode =
+        req.oauthCallbackMode === "auto" ? "server" : req.oauthCallbackMode;
+    }
+    if (typeof req.oauthLoopbackPort === "number") {
+      conn.oauthLoopbackPort = req.oauthLoopbackPort;
     }
     conn.status = "disconnected";
     conn.lastError = null;
@@ -2848,12 +2984,24 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   ): Promise<StartPluginOAuthResult> {
     const conn = this.requireDemoConnection(connectionId);
     const state = req.state?.trim() || `demo-oauth-state-${++this.demoConnectionSeq}`;
+    const resolvedMode =
+      req.oauthCallbackMode && req.oauthCallbackMode !== "auto"
+        ? req.oauthCallbackMode
+        : req.redirectUri?.startsWith("http://127.0.0.1:") ||
+            req.redirectUri === "botseat://app/v1/oauth/callback"
+          ? "desktop"
+          : "server";
+    const redirectUri =
+      req.redirectUri ||
+      (resolvedMode === "manual"
+        ? "http://127.0.0.1:42813/callback"
+        : "http://127.0.0.1:8787/api/v0/plugin-oauth/callback");
     conn.status = "needs_auth";
     conn.lastError = null;
     this.syncDemoPluginSummary(conn.pluginKey);
     const url = new URL(req.authorizationEndpoint || "https://example.com/oauth/authorize");
     url.searchParams.set("client_id", req.clientId);
-    url.searchParams.set("redirect_uri", req.redirectUri);
+    url.searchParams.set("redirect_uri", redirectUri);
     url.searchParams.set("state", state);
     if (req.scope) {
       url.searchParams.set("scope", req.scope);
@@ -2862,14 +3010,29 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       authorizationUrl: url.toString(),
       state,
       codeChallengeMethod: "S256",
+      oauthCallbackMode: resolvedMode,
+      redirectUri,
     };
   }
 
   async completePluginOAuthCallback(
     connectionId: string,
-    _req: { state: string; code: string },
+    req: PluginOAuthCallbackRequest,
   ): Promise<PluginOAuthExchangeResult> {
     const conn = this.requireDemoConnection(connectionId);
+    if (req.error) {
+      const cancelled = req.error === "access_denied";
+      conn.status = cancelled ? "disconnected" : "error";
+      conn.lastError = cancelled ? null : req.errorDescription || req.error;
+      this.syncDemoPluginSummary(conn.pluginKey);
+      return {
+        authenticated: false,
+        cancelled,
+        error: req.error,
+        errorDescription: req.errorDescription,
+        connection: structuredClone(conn),
+      };
+    }
     conn.status = "ready";
     conn.lastError = null;
     this.syncDemoPluginSummary(conn.pluginKey);
@@ -3971,6 +4134,12 @@ export class DemoWorkspaceApi implements WorkspaceApi {
 
   private demoUpdateChannel: "stable" | "beta" = "stable";
 
+  private demoTaskSettings: TaskConfiguration = {
+    executorProfiles: [],
+    graphicalAvailable: true,
+    disabledToolIdentifiers: [],
+  };
+
   private demoWebProvidersFull: WebProvidersFullView = {
     enterpriseManaged: false,
     search: { strategy: "failover", providers: ["tavily"], selected: "tavily", cursor: 0 },
@@ -4819,6 +4988,44 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     if (mode === "offline") {
       this.demoMachines = this.demoMachines.filter((m) => m.connected);
     }
+  }
+
+  async getTaskSettings(): Promise<TaskConfiguration> {
+    if (this.spaceKind === "enterprise") {
+      return {
+        executorProfiles: [],
+        ...(this.demoTaskSettings.graphicalAvailable === undefined
+          ? {}
+          : { graphicalAvailable: this.demoTaskSettings.graphicalAvailable }),
+        ...(this.demoTaskSettings.disabledToolIdentifiers === undefined
+          ? {}
+          : { disabledToolIdentifiers: [...this.demoTaskSettings.disabledToolIdentifiers] }),
+      };
+    }
+    return structuredClone(this.demoTaskSettings);
+  }
+
+  async updateTaskSettings(config: TaskConfiguration): Promise<TaskConfiguration> {
+    if (this.spaceKind === "enterprise") {
+      if (
+        (Array.isArray(config.executorProfiles) && config.executorProfiles.length > 0) ||
+        config.defaultExecutorProfile !== undefined
+      ) {
+        this.assertPersonalModelSurface();
+      }
+      this.demoTaskSettings = {
+        executorProfiles: [],
+        ...(config.graphicalAvailable === undefined
+          ? {}
+          : { graphicalAvailable: config.graphicalAvailable }),
+        ...(config.disabledToolIdentifiers === undefined
+          ? {}
+          : { disabledToolIdentifiers: [...new Set(config.disabledToolIdentifiers)] }),
+      };
+      return this.getTaskSettings();
+    }
+    this.demoTaskSettings = structuredClone(config);
+    return structuredClone(this.demoTaskSettings);
   }
 
   async getWebProvidersConfig(): Promise<WebProvidersFullView> {

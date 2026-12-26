@@ -276,6 +276,10 @@ export interface ChatViewProps {
   onOpenStoragePlugins?: () => void;
   /** Incremented when Plugin Center closes so connected storage drives refresh. */
   storageRefreshSeq?: number;
+  /** Optional callback to open a newly imported bot's chat (defaults to WorkspaceContext.selectBot). */
+  onSelectBot?: (botId: string) => void;
+  /** Optional callback to refresh workspace bots/channels (defaults to WorkspaceContext.refreshSnapshot). */
+  onRefreshWorkspace?: () => Promise<void> | void;
 }
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
@@ -315,6 +319,8 @@ export function ChatView({
   onActivityRunsChange,
   onOpenStoragePlugins,
   storageRefreshSeq = 0,
+  onSelectBot,
+  onRefreshWorkspace,
 }: ChatViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const isGroupChat = channelKind === "group";
@@ -572,7 +578,26 @@ export function ChatView({
   const isHistoryLoading =
     workspaceLoading || Boolean(api && channelId && activeDetail === null);
   const sharedDurableSend = useDurableSend();
-  const currentUserId = useOptionalWorkspace()?.snapshot?.workspace.userId ?? null;
+  const workspace = useOptionalWorkspace();
+  const currentUserId = workspace?.snapshot?.workspace.userId ?? null;
+  const handleSelectBot = useCallback(
+    (botId: string) => {
+      if (onSelectBot) {
+        onSelectBot(botId);
+        return;
+      }
+      workspace?.selectBot(botId);
+      workspace?.setActiveSection("chat");
+    },
+    [onSelectBot, workspace],
+  );
+  const handleRefreshWorkspace = useCallback(async () => {
+    if (onRefreshWorkspace) {
+      await onRefreshWorkspace();
+      return;
+    }
+    await workspace?.refreshSnapshot();
+  }, [onRefreshWorkspace, workspace]);
 
   const handleToggleReaction = useCallback(
     async (msg: ChatMessage, emoji: string) => {
@@ -1884,8 +1909,10 @@ export function ChatView({
     const showDesktopJob = Boolean(
       options.interactive && msg.senderKind === "bot" && api && msg.metadata?.desktopJob != null,
     );
+    const isStandaloneBotTemplate = Boolean(msg.card?.kind === "bot_template");
     const caption = attachmentCaption(msg.content, msg.attachments);
-    const hasBubble = hasPresentation || (!showDesktopJob && Boolean(caption));
+    const hasBubble =
+      hasPresentation || (!showDesktopJob && !isStandaloneBotTemplate && Boolean(caption));
     const attachments =
       hasAttachments && !hasBubble ? (
         <MessageAttachments
@@ -2021,6 +2048,9 @@ export function ChatView({
                       card={msg.card}
                       locale={locale}
                       disabled={enterprisePaused || !options.interactive}
+                      api={api}
+                      messageCreatedAt={msg.createdAt}
+                      isEnterprise={isEnterprise}
                       onAnswerQuestion={(value) => handleAnswerQuestion(msg.id, value)}
                       onDismissQuestion={() => handleDismissQuestion(msg.id)}
                       onSubmitUserForm={(values) => handleSubmitUserForm(msg.id, values)}
@@ -2032,6 +2062,8 @@ export function ChatView({
                       }
                       onSubmitSecret={(payload) => handleSubmitSecret(msg.id, payload)}
                       onRefreshCard={handleRefreshChannel}
+                      onOpenBot={handleSelectBot}
+                      onRefreshWorkspace={handleRefreshWorkspace}
                     />
                   </Suspense>
                 </div>

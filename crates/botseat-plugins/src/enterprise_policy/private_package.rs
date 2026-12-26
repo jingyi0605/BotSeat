@@ -11,7 +11,7 @@ use std::time::Duration;
 use botseat_core::CoreError;
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const MAX_PRIVATE_ZIP_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
@@ -27,6 +27,8 @@ pub struct InstalledPrivatePackage {
     pub version: String,
     pub manifest: Value,
     pub extracted_files: Vec<String>,
+    #[serde(skip)]
+    pub archive_bytes: Vec<u8>,
 }
 
 /// Download a private `.zip` package from Hub (`15s` timeout), verify exact byte SHA-256 against
@@ -122,10 +124,12 @@ pub fn extract_and_verify_private_zip_bytes(
 
     // Validate all entry paths BEFORE writing a single byte to disk
     let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut manifest_entry_path: Option<String> = None;
     for (name, data) in &entries {
         validate_safe_rel_path(name)?;
-        if name == "plugin.json" || name.ends_with("/plugin.json") {
+        if name == "plugin.json" || (manifest_bytes.is_none() && name.ends_with("/plugin.json")) {
             manifest_bytes = Some(data.clone());
+            manifest_entry_path = Some(name.clone());
         }
     }
 
@@ -172,8 +176,23 @@ pub fn extract_and_verify_private_zip_bytes(
                 format!("Failed to write extracted plugin file: {e}"),
             )
         })?;
+        #[cfg(unix)]
+        if data.starts_with(b"#!") {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(0o755));
+        }
         extracted_files.push(name);
     }
+
+    // Resolve package root directory: if `plugin.json` lives inside a single wrapper subdirectory
+    // (e.g. `my-plugin/plugin.json`), point `install_path` there so `${PLUGIN_ROOT}` matches relative scripts.
+    let package_root = manifest_entry_path
+        .as_deref()
+        .and_then(|p| p.strip_suffix("/plugin.json"))
+        .and_then(|prefix| validate_safe_rel_path(prefix).ok())
+        .map(|rel| target_dir.join(rel))
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| target_dir.clone());
 
     let version = manifest
         .get("version")
@@ -181,14 +200,102 @@ pub fn extract_and_verify_private_zip_bytes(
         .unwrap_or("1.0.0")
         .to_owned();
 
+    // Write `.package.json` marker so both `PluginPackageCache` / `resolve_installed_package_root`
+    // and enterprise integrity verification share a single authoritative on-disk marker.
+    let marker = json!({
+        "pluginKey": safe_key,
+        "version": version,
+        "sha256": actual_sha,
+        "sourceOrigin": "enterprise_custom",
+        "fileCount": extracted_files.len(),
+    });
+    let marker_bytes = serde_json::to_vec(&marker).unwrap_or_else(|_| b"{}".to_vec());
+    fs::write(package_root.join(".package.json"), marker_bytes).map_err(|e| {
+        CoreError::unavailable(
+            "plugin_cache_io_error",
+            format!("Failed to write enterprise package marker: {e}"),
+        )
+    })?;
+
     Ok(InstalledPrivatePackage {
         plugin_key: safe_key,
         sha256: actual_sha,
-        install_path: target_dir.to_string_lossy().into_owned(),
+        install_path: package_root.to_string_lossy().into_owned(),
         version,
         manifest,
         extracted_files,
+        archive_bytes: zip_bytes.to_vec(),
     })
+}
+
+/// Verify that an extracted enterprise private package directory still exists on disk and carries
+/// an intact `.package.json` marker matching `expected_sha256` with `sourceOrigin == "enterprise_custom"`.
+pub fn verify_extracted_package_integrity(install_path: &Path, expected_sha256: &str) -> bool {
+    let expected_norm = expected_sha256.trim().to_ascii_lowercase();
+    if expected_norm.len() != 64 || !expected_norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if !install_path.is_dir() {
+        return false;
+    }
+    let marker_path = install_path.join(".package.json");
+    let Ok(bytes) = fs::read(&marker_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let marker_origin = val
+        .get("sourceOrigin")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let marker_sha = val
+        .get("sha256")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    marker_origin == "enterprise_custom" && marker_sha == expected_norm
+}
+
+/// Unified single-source-of-truth check used by both `botseat-server` and `botseat-worker` to
+/// determine whether an installation row is a Hub-admitted, SHA-256 verified `enterprise_custom`
+/// private package whose on-disk directory is intact.
+pub fn is_verified_enterprise_custom_installation(
+    install_path: &str,
+    manifest: &Value,
+    expected_sha256: &str,
+) -> bool {
+    if manifest.get("sourceOrigin").and_then(Value::as_str) != Some("enterprise_custom") {
+        return false;
+    }
+    let p = Path::new(install_path);
+    p.is_absolute() && verify_extracted_package_integrity(p, expected_sha256)
+}
+
+/// Returns `true` when a caller-supplied `plugin_connections.config` attempts to inject or
+/// override local stdio launch parameters (`command`, `args`, `cwd`, or `persistentState: true`).
+/// In Enterprise space, stdio launch parameters must come strictly from the SHA-256 verified
+/// manifest, never from mutable user connection config.
+pub fn has_enterprise_stdio_config_override(conn_config: &Value) -> bool {
+    let has_cmd = conn_config
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|c| !c.is_empty() && c != "botseat-connector");
+    let has_args = conn_config
+        .get("args")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_cwd = conn_config
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|c| !c.is_empty());
+    let has_persistent = conn_config
+        .get("persistentState")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    has_cmd || has_args || has_cwd || has_persistent
 }
 
 fn sanitize_key_dir(key: &str) -> Result<String, CoreError> {
@@ -308,6 +415,12 @@ fn parse_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, CoreError> 
         let name_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
         let extra_len = u16::from_le_bytes([bytes[pos + 30], bytes[pos + 31]]) as usize;
         let comment_len = u16::from_le_bytes([bytes[pos + 32], bytes[pos + 33]]) as usize;
+        let ext_attr = u32::from_le_bytes([
+            bytes[pos + 38],
+            bytes[pos + 39],
+            bytes[pos + 40],
+            bytes[pos + 41],
+        ]);
         let local_offset = u32::from_le_bytes([
             bytes[pos + 42],
             bytes[pos + 43],
@@ -325,6 +438,14 @@ fn parse_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, CoreError> 
             String::from_utf8(bytes[pos + 46..pos + 46 + name_len].to_vec()).map_err(|_| {
                 CoreError::validation("plugin_package_invalid", "Non-UTF8 ZIP filename")
             })?;
+
+        let unix_mode = (ext_attr >> 16) & 0o170000;
+        if unix_mode == 0o120000 {
+            return Err(CoreError::validation(
+                "plugin_symlink_blocked",
+                format!("ZIP symlink entry is forbidden: '{name}'"),
+            ));
+        }
 
         pos += 46 + name_len + extra_len + comment_len;
 
@@ -522,5 +643,105 @@ mod tests {
                 .code(),
             "plugin_path_traversal_blocked"
         );
+    }
+
+    #[test]
+    fn writes_package_marker_resolves_wrapper_dir_and_verifies_integrity() {
+        let tmp = TempDir::new().unwrap();
+        let manifest = br#"{"pluginKey":"corp-stdio","version":"1.2.0","name":"Corp Stdio"}"#;
+        let script = b"#!/usr/bin/env sh\necho ok\n";
+        let zip_bytes = build_stored_zip_bytes(&[
+            ("corp-stdio-pkg/plugin.json", manifest),
+            ("corp-stdio-pkg/connector/run.sh", script),
+        ]);
+        let mut h = Sha256::new();
+        h.update(&zip_bytes);
+        let good_sha = hex::encode(h.finalize());
+
+        let installed =
+            extract_and_verify_private_zip_bytes("corp-stdio", &zip_bytes, &good_sha, tmp.path())
+                .unwrap();
+        let root = Path::new(&installed.install_path);
+        assert!(root.ends_with("corp-stdio-pkg"));
+        assert!(root.join("plugin.json").is_file());
+        assert!(root.join(".package.json").is_file());
+        assert!(root.join("connector/run.sh").is_file());
+        assert_eq!(installed.archive_bytes, zip_bytes);
+
+        let stamped = json!({
+            "pluginKey": "corp-stdio",
+            "version": "1.2.0",
+            "sourceOrigin": "enterprise_custom"
+        });
+        assert!(verify_extracted_package_integrity(root, &good_sha));
+        assert!(is_verified_enterprise_custom_installation(
+            &installed.install_path,
+            &stamped,
+            &good_sha
+        ));
+        // Wrong sha256 fails closed
+        assert!(!verify_extracted_package_integrity(root, &"a".repeat(64)));
+        // Non-enterprise_custom manifest fails closed
+        let local_manifest = json!({ "pluginKey": "corp-stdio", "sourceOrigin": "personal" });
+        assert!(!is_verified_enterprise_custom_installation(
+            &installed.install_path,
+            &local_manifest,
+            &good_sha
+        ));
+        // Tampered marker fails closed
+        fs::write(
+            root.join(".package.json"),
+            br#"{"sourceOrigin":"enterprise_custom","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        )
+        .unwrap();
+        assert!(!verify_extracted_package_integrity(root, &good_sha));
+    }
+
+    #[test]
+    fn blocks_zip_symlinks_and_detects_stdio_config_overrides() {
+        let tmp = TempDir::new().unwrap();
+        let manifest = br#"{"pluginKey":"corp-sym","version":"1.0.0"}"#;
+        let mut zip_bytes =
+            build_stored_zip_bytes(&[("plugin.json", manifest), ("link.sh", b"/etc/passwd")]);
+        // Patch second central directory header's external_file_attributes to Unix symlink (0o120777 << 16)
+        let cd_sig = [0x50u8, 0x4b, 0x01, 0x02];
+        let mut found = Vec::new();
+        for i in 0..zip_bytes.len().saturating_sub(4) {
+            if zip_bytes[i..i + 4] == cd_sig {
+                found.push(i);
+            }
+        }
+        assert_eq!(found.len(), 2);
+        let second_cd = found[1];
+        let symlink_attr: u32 = 0o120777u32 << 16;
+        zip_bytes[second_cd + 38..second_cd + 42].copy_from_slice(&symlink_attr.to_le_bytes());
+
+        let mut h = Sha256::new();
+        h.update(&zip_bytes);
+        let sym_sha = hex::encode(h.finalize());
+        assert_eq!(
+            extract_and_verify_private_zip_bytes("corp-sym", &zip_bytes, &sym_sha, tmp.path())
+                .unwrap_err()
+                .code(),
+            "plugin_symlink_blocked"
+        );
+
+        assert!(!has_enterprise_stdio_config_override(&json!({
+            "values": { "FOO": "bar" },
+            "ownerUserId": "emp-1"
+        })));
+        assert!(has_enterprise_stdio_config_override(&json!({
+            "command": "python3",
+            "args": ["-c", "print(1)"]
+        })));
+        assert!(has_enterprise_stdio_config_override(&json!({
+            "args": ["--evil"]
+        })));
+        assert!(has_enterprise_stdio_config_override(&json!({
+            "cwd": "/tmp"
+        })));
+        assert!(has_enterprise_stdio_config_override(&json!({
+            "persistentState": true
+        })));
     }
 }

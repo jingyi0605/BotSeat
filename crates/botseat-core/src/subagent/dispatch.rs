@@ -263,5 +263,22 @@ mod tests {
 
         let title = normalize_subagent_title(None, &"x".repeat(120));
         assert_eq!(title.chars().count(), MAX_SUBAGENT_TITLE_CHARS);
+
+        // Spec 004.3: Verify all 7 newly wired tools respect canonical subagent isolation
+        let spec004_3 = &[
+            "UninstallMcpServer",
+            "RenameMcpAccount",
+            "RemoveMcpAccount",
+            "SetMcpInstructions",
+            "RemapUserFormTargets",
+            "UploadFile",
+            "DownloadFile",
+        ];
+        let exec_004_3 = filter_tools_for_subagent(spec004_3, SubagentType::Executor);
+        assert_eq!(exec_004_3, vec!["UploadFile", "DownloadFile"]);
+        let cu_004_3 = filter_tools_for_subagent(spec004_3, SubagentType::ComputerUse);
+        assert!(cu_004_3.is_empty());
+        assert!(filter_tools_for_subagent(spec004_3, SubagentType::VideoReview).is_empty());
+        assert!(filter_tools_for_subagent(spec004_3, SubagentType::WatchVideo).is_empty());
     }
 }

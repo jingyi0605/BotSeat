@@ -28,6 +28,7 @@ import {
   type SettingsTabId,
 } from "./settingsNavigation";
 import { SettingsHeading } from "./SettingsUi";
+import { TasksSection } from "./TasksSection";
 import { UpdatesSection } from "./UpdatesSection";
 import { VoiceSection } from "./VoiceSection";
 
@@ -339,6 +340,15 @@ export function SettingsView({
 
               {activeTab === "providers" && !isEnterprise ? (
                 <ProvidersSection api={api} locale={locale} isEnterprise={isEnterprise} />
+              ) : null}
+
+              {activeTab === "tasks" ? (
+                <TasksSection
+                  api={api}
+                  locale={locale}
+                  isEnterprise={isEnterprise}
+                  enterprisePaused={enterprisePaused}
+                />
               ) : null}
 
               {activeTab === "tools" ? (

@@ -21,6 +21,8 @@ use botseat_core::execution_env::{
     SaidLog, VOICE_NARRATION_MAX_PER_TURN, VOICE_NARRATION_OPENING_RESERVE_MS,
     VOICE_NARRATION_SILENCE_MS, sanitize_voice_tool_label,
 };
+use botseat_core::inference::ReasoningLevel;
+use botseat_core::model_governance::WorkspaceModelGuard;
 use botseat_core::models::{Bot, Computer, Routine};
 use botseat_core::prompt_sections::{
     PrefixFreezeSnapshot, PromptSnapshotState, ReplayMessage, ReplayToolCall, ReplayTurnEntry,
@@ -29,13 +31,16 @@ use botseat_core::prompt_sections::{
 };
 use botseat_core::sandbox::SandboxCapabilitiesMetadata;
 use botseat_core::space_env::SandboxProviderKind;
-use botseat_core::subagent::{normalize_subagent_type, parent_only_tools_for};
+use botseat_core::subagent::{
+    is_task_tool_enabled, normalize_subagent_type, parent_only_tools_for,
+    render_task_profiles_prompt_section, resolve_executor_profile,
+};
 use botseat_core::tool_contracts::{canonical_json_string, sha256_short_hex};
 use botseat_core::voice::{VOICE_DIGEST_SILENT_SOURCE, apply_voice_digest_isolation};
 use botseat_core::{CoreError, EnterprisePluginPolicyHook};
 use botseat_db::{
     ComputersRepo, DbError, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo, Spec005GroupRepo,
-    Spec005MemoryRepo, Spec005RoutineRepo,
+    Spec005MemoryRepo, Spec005RoutineRepo, TaskSettingsRepo,
 };
 use botseat_messaging::{MessageImage, PromptCacheHints, inspect_image_for_vision};
 use chrono::{DateTime, Utc};
@@ -66,9 +71,8 @@ use crate::spec005::executor::{
 };
 use crate::spec005::internal_tool_bridge::{
     CatalogNamespaceSummary, InternalToolTurnContext, InternalToolsHttpClient,
-    build_internal_tool_plan, build_internal_tool_plan_with_frozen,
-    render_dynamic_tool_catalog_with_caps, render_platform_tool_guidance_with_caps,
-    render_rich_output_guidance,
+    build_internal_tool_plan_with_frozen, render_dynamic_tool_catalog_with_caps_and_disabled,
+    render_platform_tool_guidance_with_caps, render_rich_output_guidance,
 };
 use crate::spec005::memory_learning::{TurnMemoryExtractionRequest, run_turn_memory_extraction};
 use crate::spec005::preview_publisher::{PreviewPublisher, retract_preview_directly};
@@ -1344,10 +1348,178 @@ impl CustomToolHandler for ChannelSendToUserHandler {
                 serde_json::to_string(&out_val).unwrap_or_default(),
             )));
         }
+        // `UploadFile` with an active sandbox reads file bytes from `/workspace` (or agent dir)
+        // and streams them directly over `/api/internal/connector-transfer` (up to 64 MiB).
+        if tool_name == "UploadFile"
+            && let Some(handle) = sandbox_handle
+            && args.get("contentBase64").is_none()
+            && let Some(source_path) = args
+                .get("sourcePath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            if !is_allowed_connector_transfer_sandbox_path(source_path) {
+                return Ok(Some(ToolExecutionOutput::text(
+                    json!({
+                        "ok": false,
+                        "outcome": {
+                            "kind": "source_refused",
+                            "allowedRoots": ["/workspace", "/home/box/sand-data/agents"],
+                        },
+                        "result": "Nothing was uploaded: UploadFile only sends files under /workspace or /home/box/sand-data/agents. Copy or save the file under one of those directories first, then retry with that path.",
+                    })
+                    .to_string(),
+                )));
+            }
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to invoke UploadFile",
+                ));
+            };
+            let max_bytes = botseat_core::tool_contracts::CONNECTOR_TRANSFER_MAX_BYTES;
+            let raw_bytes = match sandbox
+                .read_file_bytes(handle, source_path, max_bytes)
+                .await
+            {
+                Ok(b) => b,
+                Err(err) => {
+                    let msg = err.message().to_owned();
+                    let kind = if err.code().contains("large") || msg.contains("limit") {
+                        "too_large"
+                    } else {
+                        "source_missing"
+                    };
+                    return Ok(Some(ToolExecutionOutput::text(
+                        json!({
+                            "ok": false,
+                            "outcome": { "kind": kind, "maxBytes": max_bytes, "message": msg },
+                            "result": format!("Nothing was uploaded: {msg}"),
+                        })
+                        .to_string(),
+                    )));
+                }
+            };
+            let out_text = client
+                .upload_connector_file(&self.internal_ctx, args, raw_bytes)
+                .await?;
+            return Ok(Some(ToolExecutionOutput::text(out_text)));
+        }
+        // `DownloadFile` with an active sandbox streams raw bytes from `/api/internal/connector-transfer`
+        // and writes them directly into `/workspace` (or `/workspace/downloads/<fileName>`).
+        if tool_name == "DownloadFile"
+            && let Some(handle) = sandbox_handle
+        {
+            let requested_dest = args
+                .get("destination")
+                .and_then(|d| d.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(p) = requested_dest
+                && !is_allowed_connector_transfer_sandbox_path(p)
+            {
+                return Ok(Some(ToolExecutionOutput::text(
+                    json!({
+                        "ok": false,
+                        "outcome": {
+                            "kind": "destination_refused",
+                            "allowedRoots": ["/workspace", "/home/box/sand-data/agents"],
+                        },
+                        "result": "Nothing was downloaded: DownloadFile only writes under /workspace or /home/box/sand-data/agents. Pass a destination.path under one of those directories, or omit it to use your downloads folder.",
+                    })
+                    .to_string(),
+                )));
+            }
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to invoke DownloadFile",
+                ));
+            };
+            match client
+                .download_connector_file(&self.internal_ctx, args)
+                .await?
+            {
+                crate::spec005::internal_tool_bridge::ConnectorDownloadResponse::OutcomeJson(
+                    text,
+                ) => {
+                    return Ok(Some(ToolExecutionOutput::text(text)));
+                }
+                crate::spec005::internal_tool_bridge::ConnectorDownloadResponse::Bytes {
+                    bytes,
+                    mut metadata,
+                } => {
+                    let safe_name = metadata
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .and_then(|n| std::path::Path::new(n).file_name())
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.replace(['/', '\\', '\0'], "_"))
+                        .filter(|n| !n.is_empty() && n != "." && n != "..")
+                        .unwrap_or_else(|| "download".to_owned());
+                    let target_path = requested_dest
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("/workspace/downloads/{safe_name}"));
+                    write_bytes_to_sandbox(
+                        sandbox,
+                        handle,
+                        &self.internal_ctx,
+                        &target_path,
+                        &bytes,
+                    )
+                    .await?;
+                    metadata["boxPath"] = json!(target_path);
+                    metadata["sizeBytes"] = json!(bytes.len() as u64);
+                    let conn_name = args
+                        .get("connection")
+                        .and_then(Value::as_str)
+                        .unwrap_or("storage");
+                    let summary = format!(
+                        "Downloaded from {conn_name} to {target_path} ({} bytes, {}).\nname: {}\nid: {}\nThe file is on your computer now; open it with Shell or the file tools. Its bytes are not in this conversation.",
+                        bytes.len(),
+                        metadata
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("application/octet-stream"),
+                        metadata
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&safe_name),
+                        metadata.get("id").and_then(Value::as_str).unwrap_or(""),
+                    );
+                    return Ok(Some(ToolExecutionOutput::text(
+                        json!({
+                            "ok": true,
+                            "outcome": metadata,
+                            "result": summary,
+                        })
+                        .to_string(),
+                    )));
+                }
+            }
+        }
         self.handle_tool(call_id, tool_name, args, cfg)
             .await
             .map(|opt| opt.map(ToolExecutionOutput::text))
     }
+}
+
+fn is_allowed_connector_transfer_sandbox_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    if !(trimmed == "/workspace"
+        || trimmed.starts_with("/workspace/")
+        || trimmed.starts_with("/home/box/sand-data/agents/"))
+    {
+        return false;
+    }
+    !std::path::Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
 fn normalize_credential_reference(raw: &str) -> Option<String> {
@@ -2304,23 +2476,17 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let live_supports_browser = live_has_sandbox && sandbox.supports_browser();
         let live_supports_screen = live_has_sandbox && sandbox.supports_screen();
 
-        // Freeze or reuse the Epoch's deterministic tool plan so transient sandbox/capability
-        // disconnects never mutate top-level `tools` mid-epoch.
-        let frozen_tool_plan = existing_freeze
-            .as_ref()
-            .map(|pf| pf.tool_plan.clone())
-            .unwrap_or_else(|| {
-                internal_ctx.to_frozen_tool_plan_with_caps(
-                    live_has_sandbox,
-                    live_supports_browser,
-                    live_supports_screen,
-                    self.web_search.is_some(),
-                )
-            });
-        let internal_plan =
-            build_internal_tool_plan_with_frozen(&internal_ctx, Some(&frozen_tool_plan));
-        let direct_internal_descriptors = internal_plan.direct_tools.clone();
-        let internal_descriptors = internal_plan.all_tools();
+        let raw_task_cfg = TaskSettingsRepo::new(self.pool.clone())
+            .get_task_configuration()
+            .await
+            .unwrap_or_default();
+        let space_type = if is_enterprise {
+            SpaceType::Enterprise
+        } else {
+            SpaceType::Personal
+        };
+        let task_cfg =
+            WorkspaceModelGuard::sanitize_task_configuration_view(space_type, &raw_task_cfg);
 
         let exclude_cred_plugins = matches!(
             req.origin.as_str(),
@@ -2332,6 +2498,32 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             false,
             exclude_cred_plugins,
         );
+
+        // Freeze or reuse the Epoch's deterministic tool plan so transient sandbox/capability
+        // disconnects never mutate top-level `tools` mid-epoch.
+        let frozen_tool_plan = match existing_freeze.as_ref() {
+            Some(pf) => pf.tool_plan.clone(),
+            None => {
+                let (has_file_upload, has_file_download) =
+                    PluginToolBridge::file_transfer_capabilities(plugin_bridge.as_ref())
+                        .await
+                        .unwrap_or((false, false));
+                internal_ctx.to_frozen_tool_plan_with_task_config_and_transfers(
+                    live_has_sandbox,
+                    live_supports_browser,
+                    live_supports_screen,
+                    self.web_search.is_some(),
+                    &task_cfg,
+                    has_file_upload,
+                    has_file_download,
+                )
+            }
+        };
+        let internal_plan =
+            build_internal_tool_plan_with_frozen(&internal_ctx, Some(&frozen_tool_plan));
+        let direct_internal_descriptors = internal_plan.direct_tools.clone();
+        let internal_descriptors = internal_plan.all_tools();
+
         let plugin_ns_summaries: Vec<CatalogNamespaceSummary> =
             match PluginToolBridge::dynamic_plugin_namespaces(plugin_bridge.as_ref(), "").await {
                 Ok(list) => list
@@ -2341,6 +2533,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                         source: "mcp".to_owned(),
                         status: ns.status,
                         status_message: ns.status_message,
+                        instructions: ns.instructions,
                         tools: ns.tools.into_iter().map(|t| t.name).collect(),
                     })
                     .collect(),
@@ -2350,18 +2543,20 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 }
             };
 
-        let live_dynamic_catalog = render_dynamic_tool_catalog_with_caps(
+        let live_dynamic_catalog = render_dynamic_tool_catalog_with_caps_and_disabled(
             &internal_plan,
             frozen_tool_plan.has_sandbox,
             frozen_tool_plan.supports_browser,
             frozen_tool_plan.supports_screen,
             &plugin_ns_summaries,
+            &frozen_tool_plan.disabled_tool_identifiers,
         );
 
         // Assemble live Spec 005 ambient prompt blocks (`RetireMemory`/`ListMemory` live in Tier 3 `builtin`).
-        let ambient = PromptContextAssembler::new(self.pool.clone())
+        let mut ambient = PromptContextAssembler::new(self.pool.clone())
             .assemble_with_options(req.bot_id, Some(req.channel_id), true)
             .await?;
+        ambient.task_profiles_block = render_task_profiles_prompt_section(&task_cfg, is_enterprise);
         let live_user_info = ambient.render_user_info_sections(&live_dynamic_catalog);
         let live_sections = ambient.dynamic_sections_map(&bot.instructions, &live_dynamic_catalog);
 
@@ -2771,7 +2966,9 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 .get("routineOrigin")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            provider_override: None,
             model_override,
+            reasoning_override: None,
             voice_stream: voice_stream.clone(),
             preview_publisher: preview_publisher.clone(),
             cache_hints: Some(turn_cache_hints),
@@ -2812,7 +3009,9 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     capability: "chat".to_owned(),
                     run_origin: Some("voice_narration".to_owned()),
                     has_routine_origin: false,
+                    provider_override: None,
                     model_override: Some(model_id),
+                    reasoning_override: None,
                     voice_stream: None,
                     preview_publisher: None,
                     cache_hints: None,
@@ -2840,6 +3039,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     .register_lazy_category(cat.id, cat.description, cat.tools);
             }
         }
+        if !frozen_tool_plan.supports_browser {
+            agent_loop.catalog_mut().remove_lazy_category("browser");
+        }
+        if !frozen_tool_plan.supports_screen {
+            agent_loop.catalog_mut().remove_lazy_category("desktop");
+        }
         if let Some(ws) = &self.web_search {
             agent_loop = agent_loop.with_web_search_provider(Arc::clone(ws));
         }
@@ -2858,6 +3063,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             allowed_tools: effective_allowed_tools,
             visible_find_tools_in_history,
             freeze_sandbox_tools: Some(frozen_tool_plan.has_sandbox),
+            disabled_tools: frozen_tool_plan.disabled_tool_identifiers.clone(),
             ..AgentTurnConfig::default()
         };
 
@@ -3125,12 +3331,56 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             ))
         })?;
 
-        let model_override = if self.model_runtime.is_enterprise() {
-            None
+        let is_enterprise =
+            self.model_runtime.is_enterprise() || parent_bot.space_type == SpaceType::Enterprise;
+        let stype = normalize_subagent_type(Some(&req.subagent_type));
+        let raw_task_cfg = TaskSettingsRepo::new(self.pool.clone())
+            .get_task_configuration()
+            .await
+            .unwrap_or_default();
+        let task_cfg = WorkspaceModelGuard::sanitize_task_configuration_view(
+            if is_enterprise {
+                SpaceType::Enterprise
+            } else {
+                SpaceType::Personal
+            },
+            &raw_task_cfg,
+        );
+        let disabled_tool_set = task_cfg.disabled_tool_set();
+
+        let (provider_override, model_override, reasoning_override) = if is_enterprise {
+            (None, None, None)
+        } else if let Some(ref prov) = req.inference_provider {
+            (
+                Some(prov.clone()),
+                req.model
+                    .clone()
+                    .or_else(|| extract_bot_model_override(&parent_bot)),
+                req.inference_reasoning
+                    .as_deref()
+                    .and_then(|r| ReasoningLevel::parse(r).ok()),
+            )
+        } else if let Ok(Some(resolved)) = resolve_executor_profile(
+            &task_cfg,
+            stype,
+            req.executor_profile.as_deref(),
+            req.model.as_deref(),
+        ) {
+            (
+                Some(resolved.provider_id),
+                Some(resolved.model_id),
+                Some(resolved.reasoning),
+            )
         } else {
-            req.model
-                .clone()
-                .or_else(|| extract_bot_model_override(&parent_bot))
+            (
+                None,
+                req.model
+                    .clone()
+                    .or_else(|| extract_bot_model_override(&parent_bot)),
+                req.inference_reasoning
+                    .as_deref()
+                    .and_then(|r| ReasoningLevel::parse(r).ok()),
+            )
         };
         let model_provider = self.model_runtime.provider_for_turn(TurnModelContext {
             owner_user_id: parent_bot.owner_user_id.clone(),
@@ -3140,13 +3390,14 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             capability: "chat".to_owned(),
             run_origin: Some("subagent".to_owned()),
             has_routine_origin: false,
+            provider_override,
             model_override,
+            reasoning_override,
             voice_stream: None,
             preview_publisher: None,
             cache_hints: None,
         });
 
-        let stype = normalize_subagent_type(Some(&req.subagent_type));
         let is_zero_tool = stype.is_zero_tool();
         let forbidden = parent_only_tools_for(stype);
 
@@ -3154,11 +3405,46 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .resolve_sandbox_for_bot(&parent_bot, !is_zero_tool)
             .await;
 
+        let is_research_ro = req
+            .subagent_type
+            .trim()
+            .eq_ignore_ascii_case("research_readonly")
+            || req
+                .subagent_type
+                .trim()
+                .eq_ignore_ascii_case("research-readonly");
+        let exclude_cred_plugins = stype != botseat_core::subagent::SubagentType::ComputerUse;
+        let plugin_bridge_opt = if !is_zero_tool {
+            Some(self.build_plugin_bridge(
+                &parent_bot.owner_user_id,
+                Some(req.parent_bot_id),
+                is_research_ro,
+                exclude_cred_plugins,
+            ))
+        } else {
+            None
+        };
+
+        let (sub_has_file_upload, sub_has_file_download) = if matches!(
+            stype,
+            botseat_core::subagent::SubagentType::Executor
+                | botseat_core::subagent::SubagentType::KnowledgeWork
+        ) && let Some(ref plugin_bridge) =
+            plugin_bridge_opt
+        {
+            let (can_up, can_down) =
+                PluginToolBridge::file_transfer_capabilities(plugin_bridge.as_ref())
+                    .await
+                    .unwrap_or((false, false));
+            (can_up && !is_research_ro, can_down)
+        } else {
+            (false, false)
+        };
+
         let internal_ctx = InternalToolTurnContext {
             bot_id: req.parent_bot_id,
             is_primary_bot: false,
-            is_enterprise: self.model_runtime.is_enterprise()
-                || parent_bot.space_type == SpaceType::Enterprise,
+            is_enterprise,
             run_id: Some(req.run_id),
             channel_id: req.parent_channel_id,
             channel_kind: None,
@@ -3166,16 +3452,43 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             is_group_coordinator: false,
             run_origin: "subagent".to_owned(),
             is_subagent: true,
-            subagent_type: Some(stype.as_str().to_owned()),
+            subagent_type: Some(if is_research_ro {
+                "research_readonly".to_owned()
+            } else {
+                stype.as_str().to_owned()
+            }),
             is_silent_digest: false,
             user_message_id: None,
         };
-        let internal_plan = build_internal_tool_plan(&internal_ctx);
+        let sub_has_sandbox = sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some();
+        let sub_frozen_plan = internal_ctx.to_frozen_tool_plan_with_task_config_and_transfers(
+            sub_has_sandbox,
+            sub_has_sandbox && sandbox.supports_browser(),
+            sub_has_sandbox && sandbox.supports_screen(),
+            self.web_search.is_some(),
+            &task_cfg,
+            sub_has_file_upload,
+            sub_has_file_download,
+        );
+        let internal_plan =
+            build_internal_tool_plan_with_frozen(&internal_ctx, Some(&sub_frozen_plan));
+        let internal_client = self.internal_tools_client();
+        let has_internal_client = internal_client.is_some();
+        let sub_dynamic_catalog = if has_internal_client && !is_zero_tool {
+            render_dynamic_tool_catalog_with_caps_and_disabled(
+                &internal_plan,
+                sub_frozen_plan.has_sandbox,
+                sub_frozen_plan.supports_browser,
+                sub_frozen_plan.supports_screen,
+                &[],
+                &sub_frozen_plan.disabled_tool_identifiers,
+            )
+        } else {
+            String::new()
+        };
         let direct_internal_descriptors = internal_plan.direct_tools.clone();
         let internal_descriptors = internal_plan.all_tools();
         let lazy_internal_categories = internal_plan.lazy_categories;
-        let internal_client = self.internal_tools_client();
-        let has_internal_client = internal_client.is_some();
 
         let subagent_handler = Arc::new(ChannelSendToUserHandler {
             pool: self.pool.clone(),
@@ -3197,6 +3510,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let mut agent_loop = NativeAgentLoop::new(model_provider, Arc::clone(&sandbox))
             .with_pg_pool(self.pool.clone())
             .with_custom_tool_handler(subagent_handler);
+        if !sub_frozen_plan.supports_browser {
+            agent_loop.catalog_mut().remove_lazy_category("browser");
+        }
+        if !sub_frozen_plan.supports_screen {
+            agent_loop.catalog_mut().remove_lazy_category("desktop");
+        }
         if has_internal_client && !is_zero_tool {
             for cat in lazy_internal_categories {
                 agent_loop
@@ -3205,22 +3524,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             }
         }
         let mut plugin_tool_names = Vec::new();
-        if !is_zero_tool {
-            let is_research_ro = req
-                .subagent_type
-                .trim()
-                .eq_ignore_ascii_case("research_readonly")
-                || req
-                    .subagent_type
-                    .trim()
-                    .eq_ignore_ascii_case("research-readonly");
-            let exclude_cred_plugins = stype != botseat_core::subagent::SubagentType::ComputerUse;
-            let plugin_bridge = self.build_plugin_bridge(
-                &parent_bot.owner_user_id,
-                Some(req.parent_bot_id),
-                is_research_ro,
-                exclude_cred_plugins,
-            );
+        if let Some(plugin_bridge) = plugin_bridge_opt {
             if let Ok(ptools) = crate::plugins::PluginToolBridge::visible_plugin_tools(
                 plugin_bridge.as_ref(),
                 &req.prompt,
@@ -3233,6 +3537,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     .filter(|name| {
                         !(forbidden.contains(&name.as_str())
                             || (exclude_cred_plugins && is_credential_plugin_tool_name(name)))
+                            && is_task_tool_enabled(&disabled_tool_set, name)
                     })
                     .collect();
             }
@@ -3247,13 +3552,16 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         } else {
             let mut allow: Vec<String> = agent_loop
                 .catalog_mut()
-                .visible_tools(sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some())
+                .visible_tools(sub_has_sandbox)
                 .into_iter()
                 .map(|t| t.name)
-                .filter(|name| !forbidden.contains(&name.as_str()))
+                .filter(|name| {
+                    !forbidden.contains(&name.as_str())
+                        && is_task_tool_enabled(&disabled_tool_set, name)
+                })
                 .collect();
             for t in &internal_descriptors {
-                if !allow.contains(&t.name) {
+                if is_task_tool_enabled(&disabled_tool_set, &t.name) && !allow.contains(&t.name) {
                     allow.push(t.name.clone());
                 }
             }
@@ -3265,15 +3573,22 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             Some(allow)
         };
 
+        let mut sub_system_prompt = format!(
+            "You are an isolated '{}' subagent assisting bot '{}'. Complete the delegated task concisely.",
+            stype.as_str(),
+            parent_bot.name
+        );
+        if !sub_dynamic_catalog.is_empty() {
+            sub_system_prompt.push_str("\n\n");
+            sub_system_prompt.push_str(&sub_dynamic_catalog);
+        }
+
         let cfg = AgentTurnConfig {
             run_id: req.run_id,
             bot_id: req.parent_bot_id.to_string(),
-            system_prompt: Some(format!(
-                "You are an isolated '{}' subagent assisting bot '{}'. Complete the delegated task concisely.",
-                stype.as_str(),
-                parent_bot.name
-            )),
+            system_prompt: Some(sub_system_prompt),
             allowed_tools,
+            disabled_tools: disabled_tool_set,
             ..AgentTurnConfig::default()
         };
 
@@ -3397,6 +3712,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 }
             };
 
+        let routine_task_cfg = TaskSettingsRepo::new(self.pool.clone())
+            .get_task_configuration()
+            .await
+            .unwrap_or_default();
+        let routine_disabled_tools = routine_task_cfg.disabled_tool_set();
+
         let model_override = if self.model_runtime.is_enterprise() {
             None
         } else {
@@ -3410,7 +3731,9 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             capability: "chat".to_owned(),
             run_origin: Some("routine".to_owned()),
             has_routine_origin: true,
+            provider_override: None,
             model_override,
+            reasoning_override: None,
             voice_stream: None,
             preview_publisher: None,
             cache_hints: None,
@@ -3459,7 +3782,15 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 is_silent_digest: false,
                 user_message_id: None,
             };
-            let internal_plan = build_internal_tool_plan(&internal_ctx);
+            let routine_frozen_plan = internal_ctx.to_frozen_tool_plan_with_task_config(
+                false,
+                false,
+                false,
+                self.web_search.is_some(),
+                &routine_task_cfg,
+            );
+            let internal_plan =
+                build_internal_tool_plan_with_frozen(&internal_ctx, Some(&routine_frozen_plan));
             let direct_internal_descriptors = internal_plan.direct_tools.clone();
             let internal_descriptors = internal_plan.all_tools();
             let lazy_internal_categories = internal_plan.lazy_categories;
@@ -3506,6 +3837,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             } else {
                 Some(bot_instructions)
             },
+            disabled_tools: routine_disabled_tools,
             ..AgentTurnConfig::default()
         };
 
@@ -3570,7 +3902,9 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             capability: "chat".to_owned(),
             run_origin: Some("curation".to_owned()),
             has_routine_origin: false,
+            provider_override: None,
             model_override,
+            reasoning_override: None,
             voice_stream: None,
             preview_publisher: None,
             cache_hints: None,

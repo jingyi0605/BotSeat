@@ -136,11 +136,38 @@ pub struct UserFormReceipt {
     pub fields: Vec<UserFormReceiptField>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserFormTargetKind {
+    Ref,
+    Selector,
+    Label,
+}
+
+impl UserFormTargetKind {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ref => "ref",
+            Self::Selector => "selector",
+            Self::Label => "label",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserFormTargetLocator {
+    pub kind: UserFormTargetKind,
+    pub value: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserFormTargetRemap {
     pub field_id: String,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<UserFormTargetKind>,
 }
 
 fn is_valid_domain(domain: &str) -> bool {
@@ -337,27 +364,55 @@ pub fn parse_user_form_receipt(
     Ok(UserFormReceipt { submitted, fields })
 }
 
-/// Validate `RemapUserFormTargets` payload: must ONLY contain `{ fieldId, target }` pairs
-/// and strictly reject any `value` / `values` / `secret` keys.
+/// Validate `RemapUserFormTargets` payload:
+/// - Accepts canonical contract shape `{ "targets": [{ "fieldId": "...", "target": { "kind": "ref"|"selector"|"label", "value": "..." } }] }`
+///   as well as legacy `{ "remaps": [{ "fieldId": "...", "target": "#selector" }] }` (or a bare array).
+/// - Strictly rejects any extra keys (especially `value`/`values`/`secret`/`password`/`plaintext`),
+///   duplicate `fieldId`s, or empty locators so user field values can NEVER pass through.
 pub fn validate_user_form_remap(raw: &Value) -> Result<Vec<UserFormTargetRemap>, CoreError> {
-    let arr = raw
-        .get("remaps")
-        .and_then(Value::as_array)
-        .or_else(|| raw.as_array())
-        .ok_or_else(|| {
-            CoreError::validation(
+    let arr = match raw {
+        Value::Object(top) => {
+            for key in top.keys() {
+                if key != "targets" && key != "remaps" {
+                    return Err(CoreError::validation(
+                        "user_form_invalid",
+                        "RemapUserFormTargets payload only accepts 'targets' (never field values or extra keys)",
+                    ));
+                }
+            }
+            if top.contains_key("targets") && top.contains_key("remaps") {
+                return Err(CoreError::validation(
+                    "user_form_invalid",
+                    "RemapUserFormTargets payload cannot specify both 'targets' and 'remaps'",
+                ));
+            }
+            top.get("targets")
+                .or_else(|| top.get("remaps"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    CoreError::validation(
+                        "user_form_invalid",
+                        "RemapUserFormTargets payload must contain a 'targets' array",
+                    )
+                })?
+        }
+        Value::Array(items) => items,
+        _ => {
+            return Err(CoreError::validation(
                 "user_form_invalid",
-                "Remap payload must contain remaps array",
-            )
-        })?;
+                "RemapUserFormTargets payload must contain a 'targets' array",
+            ));
+        }
+    };
 
     if arr.is_empty() || arr.len() > MAX_USER_FORM_FIELDS {
         return Err(CoreError::validation(
             "user_form_invalid",
-            format!("remaps must contain 1..={MAX_USER_FORM_FIELDS} entries"),
+            format!("targets must contain 1..={MAX_USER_FORM_FIELDS} entries"),
         ));
     }
 
+    let mut seen_ids = BTreeSet::new();
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let obj = item.as_object().ok_or_else(|| {
@@ -366,11 +421,11 @@ pub fn validate_user_form_remap(raw: &Value) -> Result<Vec<UserFormTargetRemap>,
                 "Each remap entry must be a JSON object",
             )
         })?;
-        for forbidden in ["value", "values", "secret", "password", "plaintext"] {
-            if obj.contains_key(forbidden) {
+        for key in obj.keys() {
+            if key != "fieldId" && key != "target" {
                 return Err(CoreError::validation(
                     "user_form_invalid",
-                    "RemapUserFormTargets must only specify target locators, never field values",
+                    "RemapUserFormTargets must only specify 'fieldId' and 'target' locators, never field values",
                 ));
             }
         }
@@ -378,21 +433,76 @@ pub fn validate_user_form_remap(raw: &Value) -> Result<Vec<UserFormTargetRemap>,
             .get("fieldId")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s.chars().count() <= 64)
             .ok_or_else(|| {
-                CoreError::validation("user_form_invalid", "remap.fieldId must be non-empty")
+                CoreError::validation(
+                    "user_form_invalid",
+                    "remap.fieldId must be 1..=64 non-empty characters",
+                )
             })?;
-        let target = obj
-            .get("target")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                CoreError::validation("user_form_invalid", "remap.target must be non-empty")
-            })?;
+        if !seen_ids.insert(field_id.to_owned()) {
+            return Err(CoreError::validation(
+                "user_form_invalid",
+                format!("Duplicate remap fieldId '{field_id}'"),
+            ));
+        }
+
+        let (target_str, target_kind) = match obj.get("target") {
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err(CoreError::validation(
+                        "user_form_invalid",
+                        "remap.target must be non-empty",
+                    ));
+                }
+                (trimmed.to_owned(), None)
+            }
+            Some(Value::Object(tobj)) => {
+                for key in tobj.keys() {
+                    if key != "kind" && key != "value" {
+                        return Err(CoreError::validation(
+                            "user_form_invalid",
+                            "remap.target object only accepts 'kind' and 'value'",
+                        ));
+                    }
+                }
+                let kind = match tobj.get("kind").and_then(Value::as_str) {
+                    Some("ref") => UserFormTargetKind::Ref,
+                    Some("selector") => UserFormTargetKind::Selector,
+                    Some("label") => UserFormTargetKind::Label,
+                    _ => {
+                        return Err(CoreError::validation(
+                            "user_form_invalid",
+                            "remap.target.kind must be one of 'ref', 'selector', or 'label'",
+                        ));
+                    }
+                };
+                let locator_val = tobj
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::validation(
+                            "user_form_invalid",
+                            "remap.target.value must be non-empty",
+                        )
+                    })?;
+                (locator_val.to_owned(), Some(kind))
+            }
+            _ => {
+                return Err(CoreError::validation(
+                    "user_form_invalid",
+                    "remap.target must be a { kind, value } locator object or non-empty selector string",
+                ));
+            }
+        };
+
         out.push(UserFormTargetRemap {
             field_id: field_id.to_owned(),
-            target: target.to_owned(),
+            target: target_str,
+            target_kind,
         });
     }
     Ok(out)
@@ -470,5 +580,45 @@ mod tests {
             "remaps": [{ "fieldId": "pwd", "target": "#new", "value": "oops" }]
         });
         assert!(validate_user_form_remap(&dirty_remap).is_err());
+
+        // Canonical contract schema `{ targets: [{ fieldId, target: { kind, value } }] }`
+        let canonical = json!({
+            "targets": [
+                { "fieldId": "otp", "target": { "kind": "ref", "value": "e12" } },
+                { "fieldId": "pwd", "target": { "kind": "selector", "value": "#password-input" } }
+            ]
+        });
+        let parsed = validate_user_form_remap(&canonical).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].field_id, "otp");
+        assert_eq!(parsed[0].target, "e12");
+        assert_eq!(parsed[0].target_kind, Some(UserFormTargetKind::Ref));
+        assert_eq!(parsed[1].target_kind, Some(UserFormTargetKind::Selector));
+
+        // Duplicate fieldId rejected
+        let dup = json!({
+            "targets": [
+                { "fieldId": "otp", "target": { "kind": "ref", "value": "e1" } },
+                { "fieldId": "otp", "target": { "kind": "label", "value": "OTP" } }
+            ]
+        });
+        assert!(validate_user_form_remap(&dup).is_err());
+
+        // Invalid kind rejected
+        let bad_kind = json!({
+            "targets": [
+                { "fieldId": "otp", "target": { "kind": "xpath", "value": "//input" } }
+            ]
+        });
+        assert!(validate_user_form_remap(&bad_kind).is_err());
+
+        // Top-level extra/value keys rejected
+        let top_level_values = json!({
+            "targets": [
+                { "fieldId": "otp", "target": { "kind": "ref", "value": "e1" } }
+            ],
+            "values": { "otp": "123456" }
+        });
+        assert!(validate_user_form_remap(&top_level_values).is_err());
     }
 }

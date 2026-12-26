@@ -299,6 +299,7 @@ pub fn section_label(section_key: &str) -> &'static str {
         "group_board" => "Group task board",
         "group_goal" => "Group goal",
         "dynamic_catalog" => "Dynamic tool catalog",
+        "task_profiles" => "Subagent executor profiles",
         _ => "Context update",
     }
 }

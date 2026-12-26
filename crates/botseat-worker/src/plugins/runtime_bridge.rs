@@ -62,7 +62,10 @@ use botseat_plugins::package_cache::{
 };
 use botseat_plugins::permission_gate::{ToolGateDecision, ToolPermissionGate, ToolPermissionMode};
 use botseat_plugins::work_tracking::RawExternalWorkSession;
-use botseat_plugins::{PersistentConnectorSupervisor, SupervisedConnectorTransport};
+use botseat_plugins::{
+    PersistentConnectorSupervisor, SupervisedConnectorTransport,
+    has_enterprise_stdio_config_override, is_verified_enterprise_custom_installation,
+};
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -297,6 +300,16 @@ impl McpTransport for BuiltinConnectorTransport {
     }
 }
 
+async fn is_enterprise_admitted_private_package(
+    repo: &Spec010PluginRepo,
+    plugin_key: &str,
+) -> bool {
+    let Ok(Some(inst)) = repo.get_installation(plugin_key).await else {
+        return false;
+    };
+    is_verified_enterprise_custom_installation(&inst.install_path, &inst.manifest, &inst.sha256)
+}
+
 async fn resolve_supervised_connector_transport(
     supervisor: &Arc<PersistentConnectorSupervisor>,
     repo: &Spec010PluginRepo,
@@ -311,7 +324,11 @@ async fn resolve_supervised_connector_transport(
     else {
         return Ok(None);
     };
+    let enterprise_admitted_pkg = !allow_stdio
+        && !has_enterprise_stdio_config_override(&conn.config)
+        && is_enterprise_admitted_private_package(repo, &conn.plugin_key).await;
     if !allow_stdio
+        && !enterprise_admitted_pkg
         && !is_enterprise_whitelisted_persistent_connector(&spec.plugin_key, &spec.command)
     {
         return Err(CoreError::forbidden(
@@ -378,7 +395,10 @@ async fn build_transport_for_connection_with_supervisor(
     {
         return Some(Box::new(http));
     }
-    if allow_stdio
+    let allow_verified_stdio = allow_stdio
+        || (!has_enterprise_stdio_config_override(&conn.config)
+            && is_enterprise_admitted_private_package(repo, &conn.plugin_key).await);
+    if allow_verified_stdio
         && let Ok(Some(stdio)) =
             build_worker_stdio_client(supervisor, repo, conn, conn_def, secrets, timeout).await
     {
@@ -1209,6 +1229,7 @@ pub struct PluginDynamicNamespace {
     pub status: String,
     pub status_message: Option<String>,
     pub description: String,
+    pub instructions: Option<String>,
     pub tools: Vec<ToolDescriptor>,
 }
 
@@ -1243,9 +1264,16 @@ pub trait PluginToolBridge: Send + Sync {
                 name,
                 status: "ready".to_owned(),
                 status_message: None,
+                instructions: None,
                 tools,
             })
             .collect())
+    }
+
+    /// Returns `(can_upload, can_download)` indicating whether this bot currently has at least
+    /// one authorized `ready` storage connection supporting upload / download (`Spec 004.3`).
+    async fn file_transfer_capabilities(&self) -> Result<(bool, bool), CoreError> {
+        Ok((false, false))
     }
 
     async fn execute_plugin_tool(
@@ -1967,16 +1995,23 @@ impl DbPluginToolBridge {
         // Enterprise stdio enforcement BEFORE `begin_invocation` so blocked calls never leave
         // a stuck `Running` row in `plugin_invocations`.
         let manifest = load_plugin_manifest(&repo, &conn.plugin_key).await;
+        let has_config_override = has_enterprise_stdio_config_override(&conn.config);
+        let enterprise_admitted_pkg = self.space_type == SpaceType::Enterprise
+            && !has_config_override
+            && is_enterprise_admitted_private_package(&repo, &conn.plugin_key).await;
         let persistent_spec = build_persistent_connector_spec(
             conn.id,
             &conn.plugin_key,
             &conn.config,
             conn_def.as_ref(),
         );
-        let is_enterprise_allowed_persistent = persistent_spec.as_ref().is_some_and(|s| {
-            is_enterprise_whitelisted_persistent_connector(&s.plugin_key, &s.command)
-        });
-        let is_external_stdio = persistent_spec.is_some()
+        let is_enterprise_allowed_persistent = enterprise_admitted_pkg
+            || (!has_config_override
+                && persistent_spec.as_ref().is_some_and(|s| {
+                    is_enterprise_whitelisted_persistent_connector(&s.plugin_key, &s.command)
+                }));
+        let is_external_stdio = has_config_override
+            || persistent_spec.is_some()
             || conn
                 .config
                 .get("command")
@@ -1989,6 +2024,7 @@ impl DbPluginToolBridge {
                     .is_some_and(|d| d.transport == ConnectorTransport::Stdio));
         if self.space_type == SpaceType::Enterprise
             && !is_enterprise_allowed_persistent
+            && !enterprise_admitted_pkg
             && is_external_stdio
         {
             return Err(CoreError::forbidden(
@@ -2691,17 +2727,39 @@ impl PluginToolBridge for DbPluginToolBridge {
                     status: "ready".to_owned(),
                     status_message: None,
                     description: format!("Connected plugin '{ns}'"),
+                    instructions: None,
                     tools: Vec::new(),
                 });
             entry.tools.push(desc);
         }
 
-        // 2. Surface non-ready owner connections with accurate status mapping (`Spec 004.2` Req 6.2).
+        // 2. Surface non-ready owner connections with accurate status mapping (`Spec 004.2` Req 6.2),
+        //    and collect per-server custom instructions (`Spec 004.3` `SetMcpInstructions`).
         let repo = Spec010PluginRepo::new(self.pool.clone());
         let conns = repo
             .list_connections(None)
             .await
             .map_err(|e| e.to_core_error())?;
+        let mut custom_instructions_by_plugin: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for conn in &conns {
+            if self.effective_conn_owner(conn).as_deref() != Some(self.owner_user_id.as_str()) {
+                continue;
+            }
+            if let Some(inst) = conn
+                .config
+                .get("instructions")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let list = custom_instructions_by_plugin
+                    .entry(conn.plugin_key.clone())
+                    .or_default();
+                if !list.iter().any(|existing| existing == inst) {
+                    list.push(inst.to_owned());
+                }
+            }
+        }
         for conn in conns {
             let owner_ok = conn
                 .config
@@ -2761,6 +2819,7 @@ impl PluginToolBridge for DbPluginToolBridge {
                     status,
                     status_message: msg,
                     description: format!("Plugin '{}' ({})", conn.plugin_key, conn.account_label),
+                    instructions: None,
                     tools: Vec::new(),
                 },
             );
@@ -2789,6 +2848,7 @@ impl PluginToolBridge for DbPluginToolBridge {
                         description:
                             "DingTalk Workspace CLI (`dws`) hosted directly on BotSeat (no computer container required)."
                                 .to_owned(),
+                        instructions: None,
                         tools: vec![ToolDescriptor {
                             name: "dingtalk-workspace:dws".to_owned(),
                             namespace: "plugin:dingtalk-workspace".to_owned(),
@@ -2813,7 +2873,83 @@ impl PluginToolBridge for DbPluginToolBridge {
             }
         }
 
+        // 2c. Attach per-server custom instructions (`Spec 004.3`) to matching namespaces.
+        for (pkey, notes) in custom_instructions_by_plugin {
+            if notes.is_empty() {
+                continue;
+            }
+            let joined = notes.join(" | ");
+            if let Some(entry) = by_ns.get_mut(&pkey) {
+                entry.description = format!("{} Instructions: {}", entry.description, joined);
+                entry.instructions = Some(joined);
+            } else if !(self.exclude_credential_plugins && is_credential_plugin_key(&pkey))
+                && Self::resolve_storage_def(&repo, &pkey).await.is_none()
+            {
+                by_ns.insert(
+                    pkey.clone(),
+                    PluginDynamicNamespace {
+                        name: pkey.clone(),
+                        status: "ready".to_owned(),
+                        status_message: None,
+                        description: format!("Connected plugin '{pkey}'. Instructions: {joined}"),
+                        instructions: Some(joined),
+                        tools: Vec::new(),
+                    },
+                );
+            }
+        }
+
         Ok(by_ns.into_values().collect())
+    }
+
+    async fn file_transfer_capabilities(&self) -> Result<(bool, bool), CoreError> {
+        let Some(bot_id) = self.bot_id else {
+            return Ok((false, false));
+        };
+        let repo = Spec010PluginRepo::new(self.pool.clone());
+        let grants = repo
+            .list_storage_bot_grants_for_bot(bot_id)
+            .await
+            .map_err(|e| e.to_core_error())?;
+        let grants_by_conn: HashMap<Uuid, StorageBotGrant> = grants
+            .into_iter()
+            .filter(|g| !g.is_empty() && g.owner_user_id == self.owner_user_id)
+            .map(|g| (g.connection_id, g))
+            .collect();
+        if grants_by_conn.is_empty() {
+            return Ok((false, false));
+        }
+        let conns = repo
+            .list_connections(None)
+            .await
+            .map_err(|e| e.to_core_error())?;
+        let mut can_upload = false;
+        let mut can_download = false;
+        for conn in conns {
+            if conn.status != PluginConnectionStatus::Ready {
+                continue;
+            }
+            if self.effective_conn_owner(&conn).as_deref() != Some(self.owner_user_id.as_str()) {
+                continue;
+            }
+            let Some(grant) = grants_by_conn.get(&conn.id) else {
+                continue;
+            };
+            let Some(def) = Self::resolve_storage_def(&repo, &conn.plugin_key).await else {
+                continue;
+            };
+            let caps = def.effective_capabilities();
+            if grant.has(StoragePermission::Write) && caps.writable {
+                can_upload = true;
+            }
+            if grant.has(StoragePermission::Read) {
+                can_download = true;
+            }
+            if can_upload && can_download {
+                break;
+            }
+        }
+        Ok((can_upload, can_download))
     }
 
     async fn visible_plugin_tools(

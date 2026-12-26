@@ -97,8 +97,11 @@ fn default_true_cap() -> bool {
     true
 }
 
+/// Hard raw-byte cap for `UploadFile` / `DownloadFile` connector file transfers (64 MiB).
+pub const CONNECTOR_TRANSFER_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Deterministic frozen tool plan persisted per Compaction Epoch so top-level `tools` and
-/// Layer 0/1 prompts stay byte-identical across turns (`Spec 004.2`, `Spec 007.2`).
+/// Layer 0/1 prompts stay byte-identical across turns (`Spec 004.2`, `Spec 007.2`, `Spec 005.3`, `Spec 004.3`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrozenToolPlan {
@@ -114,6 +117,16 @@ pub struct FrozenToolPlan {
     pub is_coordinated_group: bool,
     pub is_group_coordinator: bool,
     pub is_enterprise: bool,
+    #[serde(default = "default_true_cap")]
+    pub graphical_available: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled_tool_identifiers: BTreeSet<String>,
+    /// True when the bot has at least one authorized `ready` file-transfer connection supporting upload.
+    #[serde(default)]
+    pub has_file_upload: bool,
+    /// True when the bot has at least one authorized `ready` file-transfer connection supporting download.
+    #[serde(default)]
+    pub has_file_download: bool,
 }
 
 /// Authoritative Tier 1 direct tool names (excluding conditional sandbox/search/channel guards).
@@ -434,6 +447,7 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "CreateChannel",
     "CreateTodo",
     "DisconnectChannel",
+    "DownloadFile",
     "DraftExternalMessage",
     "GetCredentialProviderStatus",
     "GetMcpServerStatus",
@@ -452,13 +466,18 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "ReadAgentActivity",
     "ReadCredential",
     "ReadTranscript",
+    "RemapUserFormTargets",
+    "RemoveMcpAccount",
+    "RenameMcpAccount",
     "RequestCookieOriginApproval",
     "RequestCredentialReadApproval",
     "RestartMcpServers",
     "RetireMemory",
     "SearchPlugins",
+    "SetMcpInstructions",
     "SuggestTodo",
     "TrackOutcome",
+    "UninstallMcpServer",
     "UninstallPlugin",
     "UpdateAgent",
     "UpdateAvatar",
@@ -466,6 +485,7 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "UpdateComputerNetworkPolicy",
     "UpdateOutcome",
     "UpdateProfile",
+    "UploadFile",
     "WakeParent",
     "request_box_help",
     // Tier 3 group_ops
@@ -619,5 +639,22 @@ mod tests {
         ));
         assert!(is_strictly_read_only_tool("ReadSkill", &json!({})));
         assert!(!is_strictly_read_only_tool("Shell", &json!({})));
+    }
+
+    #[test]
+    fn frozen_tool_plan_defaults_file_transfer_flags_for_legacy_snapshots() {
+        let legacy = json!({
+            "hasSandbox": true,
+            "hasWebSearch": false,
+            "hasChannel": true,
+            "isPrimaryBot": true,
+            "isGroup": false,
+            "isCoordinatedGroup": false,
+            "isGroupCoordinator": false,
+            "isEnterprise": false
+        });
+        let parsed: FrozenToolPlan = serde_json::from_value(legacy).unwrap();
+        assert!(!parsed.has_file_upload);
+        assert!(!parsed.has_file_download);
     }
 }

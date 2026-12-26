@@ -139,6 +139,22 @@
 2. WHEN 用户点击某条快照记录 THEN System SHALL 展开变更详情：逐条显示操作类型、事实正文（永久删除项显示「已永久删除」脱敏占位）、替换前原文与本地化原因说明；点击「查看快照对比」按 `(logicalId, tier)` 精确分为「快照后已移除」「快照后新增」「未变化」三组展示。
 3. WHEN 用户点击「恢复此快照」并二次确认 THEN System SHALL 调用 `POST /api/bots/:id/memory-snapshots/:sid/restore`，明确说明当前独有记忆会被软退役而非永久删除，恢复成功后刷新记忆列表与变更记录。
 
+### 需求 9：聊天内共享机器人角色模板卡片（阶段 6）
+
+**用户故事：** 作为 BotSeat 用户，当机器人在聊天中通过 `CreateBotShareJson` 工具分享角色模板时，我希望在桌面端聊天时间线直接看到结构化的角色模板卡片、查阅完整配置详情、按需发布或取消发布，并一键幂等导入创建一个仅归属我自己的新机器人。
+
+#### 验收标准
+
+1. WHEN 机器人发送 `metadata.type === "bot-template"` 且携带有效角色模板（兼容 `metadata.botTemplateRecipe` 与 `metadata.template.recipe` 两种结构）的消息 THEN System SHALL 在桌面端聊天时间线将其渲染为液态玻璃风格的共享角色模板卡片，展示模板名称、状态徽章（`已发布` / `草稿` / `已取消发布`）、机器人头像预览、角色说明摘要及包含的记忆/技能/例程/插件概览；非机器人消息或缺失有效模板数据的消息不得误渲染为模板卡片。
+2. WHEN 用户点击卡片的头像预览或「查看详情」按钮 THEN System SHALL 打开只读模板详情弹窗，支持在「概览」「上下文（角色指令/记忆/技能）」「例程」「集成（插件）」与条目正文之间层级浏览与返回，且查看模板绝不修改原机器人数据。
+3. WHEN 客户端调用 `POST /api/channel-messages/:mid/bot-template` 执行 `publish`、`unpublish` 或 `import`（缺省 `action` 兼容旧版直接导入）THEN System SHALL：
+   - 对 `publish`：仅当卡片处于 `draft` 状态时在事务与咨询锁保护下切换为 `published`，自动将同一发送机器人的旧版 `published` 模板卡片置为 `unpublished` 并写入 `channel.message.updated` 事件（若已处于 `published`/`unpublished` 则幂等返回当前消息）；
+   - 对 `unpublish`：当卡片处于 `published`（含旧版未显式写 `cardState` 的默认发布态）时切换为 `unpublished`、清空 `shareUrl` 并写入 `channel.message.updated` 事件；
+   - 对 `import`：仅允许在 `published` 状态下导入（`draft`/`unpublished` 返回 `409 template_unavailable`）；当传入 `clientId`（或别名 `importId`，长度 8～120 字符）时通过 `idempotency_keys` 严格幂等，重复提交返回同一已创建机器人而不重复建号；
+   - 导入永远创建归属当前导入用户的**独立新机器人**（遵循「每个机器人仅有一位所有者，角色模板可共享，机器人不可共享」红线），写入清洗后的模板记忆（`profile`/`log`）与私有技能，并通过 `create_and_register_enterprise_bot` 完成企业空间登记。
+4. WHEN 处于企业空间 THEN System SHALL 在 `GET /api/channel-messages/:mid/bot-template/recipe` 与 `POST /api/channel-messages/:mid/bot-template` 均递归剥离全部 25 个模型/凭据/主机敏感字段，导入的新机器人 `inference_config` 必须为空，严禁生成对外公开 `shareUrl`；前端卡片在企业空间明确展示「仅团队/企业内」可见性，并提示企业级统一分发与审核由企业模板中心（Hub）管理。
+5. WHEN 用户在桌面端卡片点击「使用模板」完成导入 THEN System SHALL 展示导入中状态与完成态，自动刷新工作区侧栏快照，并提供「打开机器人」按钮直接跳转进入新机器人的私聊对话；更多菜单支持下载清洗后的模板 JSON（调用 `GET /api/channel-messages/:mid/bot-template/recipe`）以及在已发布态执行「取消发布」；全部新增文案完整支持 `zh-CN` 与 `en-US` 双语切换。
+
 ## 非功能需求
 
 ### 非功能需求 1：液态玻璃视觉一致性与无障碍
@@ -162,6 +178,6 @@
 
 ## 成功定义
 
-- 需求 R1～R8 全部验收标准在自动化测试与真实运行环境中逐项通过。
+- 需求 R1～R9 全部验收标准在自动化测试与真实运行环境中逐项通过。
 - 机器人右栏三模式（`summary` / `settings` / `routine`）、群聊右栏三模式（成员/设置/统筹群/群例程）、记忆管理系统（CRUD/整理/快照对比恢复）、身份历史弹窗与聊天时间线联动全部端到端可用。
 - 独立复核 Agent 完成代码与业务验收复核（最多 2 轮闭环）并确认无阻塞问题。

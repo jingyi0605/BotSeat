@@ -26,6 +26,7 @@ use botseat_core::outcome::{
 use botseat_core::{CoreError, EnterprisePluginPolicyHook};
 use botseat_db::{
     DbError, JobQueueRepo, OutcomeEventMeta, OutcomeRepo, RuntimeRepo, Spec005BotRepo,
+    TaskSettingsRepo,
 };
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
@@ -1589,7 +1590,9 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
             capability: "chat".to_owned(),
             run_origin: Some(format!("outcome_{}", ctx.plan_mode)),
             has_routine_origin: false,
+            provider_override: None,
             model_override: None,
+            reasoning_override: None,
             voice_stream: None,
             preview_publisher: None,
             cache_hints: None,
@@ -1599,6 +1602,11 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
         let mut agent_loop =
             NativeAgentLoop::new(model_provider, sandbox).with_custom_tool_handler(plan_handler);
 
+        let disabled_tools = TaskSettingsRepo::new(self.pool.clone())
+            .get_task_configuration()
+            .await
+            .unwrap_or_default()
+            .disabled_tool_set();
         let cfg = AgentTurnConfig {
             run_id: new_uuid_v7(),
             bot_id: outcome
@@ -1612,6 +1620,7 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
                 allowed_tools.join(", ")
             )),
             allowed_tools: Some(allowed_tools),
+            disabled_tools,
             ..AgentTurnConfig::default()
         };
 
@@ -1739,7 +1748,9 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
             capability: "chat".to_owned(),
             run_origin: Some("outcome_work_item".to_owned()),
             has_routine_origin: false,
+            provider_override: None,
             model_override,
+            reasoning_override: None,
             voice_stream: None,
             preview_publisher: None,
             cache_hints: None,
@@ -1767,6 +1778,11 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
             agent_loop = agent_loop.with_pg_pool(self.pool.clone());
         }
 
+        let disabled_tools = TaskSettingsRepo::new(self.pool.clone())
+            .get_task_configuration()
+            .await
+            .unwrap_or_default()
+            .disabled_tool_set();
         let cfg = AgentTurnConfig {
             run_id,
             bot_id: bot_id
@@ -1777,6 +1793,7 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
                 bot_instructions,
                 outcome_rich_guidance()
             )),
+            disabled_tools,
             ..AgentTurnConfig::default()
         };
 

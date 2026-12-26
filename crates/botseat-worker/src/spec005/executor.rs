@@ -39,6 +39,9 @@ pub struct SubagentTurnRequest {
     pub subagent_type: String,
     pub prompt: String,
     pub model: Option<String>,
+    pub executor_profile: Option<String>,
+    pub inference_provider: Option<String>,
+    pub inference_reasoning: Option<String>,
 }
 
 /// Execution context for a routine execution (`routine_execution`).

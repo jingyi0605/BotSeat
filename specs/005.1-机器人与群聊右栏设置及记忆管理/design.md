@@ -12,7 +12,7 @@
 
 ### 1.2 覆盖需求
 
-- `requirements.md` 需求 1 ～ 需求 8，以及非功能需求 1 ～ 4。
+- `requirements.md` 需求 1 ～ 需求 9，以及非功能需求 1 ～ 4。
 
 ### 1.3 技术约束
 
@@ -325,3 +325,51 @@ BotMemoryModal (由 summary/settings 顶栏大脑图标拉起)
 ### 8.2 待确认项
 
 - 无阻塞待确认项；4 项关键决策（群聊完整复刻、头像方案 A、记忆入口方案 B、编号 `005.1`）已于 2026-12-24 经用户确认。
+
+---
+
+## 9. 阶段 6 补充设计：聊天内共享机器人角色模板卡片（对应需求 9）
+
+### 9.1 问题与契约对齐
+
+`CreateBotShareJson`（`crates/botseat-server/src/spec005/internal_tools.rs`）向频道写入的聊天消息元数据为：
+
+```json
+{
+  "type": "bot-template",
+  "botTemplateRecipe": { "profile": {...}, "memory": [...], "skills": [...], "routines": [...], "plugins": [...], "visibility": "team" }
+}
+```
+
+而参考实现 `OutcomeGo`（`shared-template-service.ts` / `shared-template-card.tsx`）同时使用 `metadata.template.recipe`、`metadata.template.version`、`metadata.cardState`（`draft` / `published` / `unpublished`）。为同时保证 `botseat-rs` 既有测试兼容与 `OutcomeGo` 完整交互语义，阶段 6 采用统一兼容解析策略：
+
+1. **模板载体兼容**：前后端均优先按 `metadata.botTemplateRecipe` → `metadata.template.recipe` → `metadata.recipe` 提取 `BotRecipe`。
+2. **默认发布态兼容**：当 `metadata.cardState` 缺失时（例如当前 `CreateBotShareJson` 写入的消息），前后端默认视为 `published`；显式为 `draft` 时需先发布再导入；显式为 `unpublished` 时禁止导入。
+
+### 9.2 后端状态机与幂等设计（`crates/botseat-server/src/spec005/bots.rs`）
+
+- **`GET /api/channel-messages/{mid}/bot-template/recipe`**：
+  - 校验频道访问权限（`verify_channel_access`）及消息存在有效模板；
+  - 企业空间经 `sanitize_recipe_for_enterprise` 与 `parse_and_validate_recipe` 清洗并校验后返回 `{ "recipe": validated }`。
+- **`POST /api/channel-messages/{mid}/bot-template`**：
+  - 请求体：`{ action?: "import" | "publish" | "unpublish", clientId?: string (alias importId), nameOverride?: string, recipe?: object }`；缺省 `action` 等价于 `"import"` 以保持向后兼容。
+  - **`publish`**：事务内获取 `pg_advisory_xact_lock(hashtext('rich-message:' || mid))` 与 `pg_advisory_xact_lock(hashtext('template-publish:' || sender_bot_id))`。若当前为 `draft`，将同一 `sender_bot_id` 下其他处于 `published`（或未写 `cardState`）的 `bot-template` 消息更新为 `unpublished`（清空 `shareUrl` 并写 `channel.message.updated`），再将本消息更新为 `published`（仅个人空间且 `visibility == "public"` 且配置 `BOTSEAT_PUBLIC_URL` 时生成 `shareUrl`；企业空间严禁生成公开链接），写 `channel.message.updated` 并唤醒事件流，返回 `200 OK` `{ accepted: true, message, runId: null }`。
+  - **`unpublish`**：事务内加行级咨询锁，若当前为 `published`，切换为 `unpublished`、清空 `shareUrl`、写 `outcomeText` 与 `channel.message.updated` 事件，返回 `200 OK` `{ accepted: true, message, runId: null }`。
+  - **`import`**：仅允许在 `published` 态执行，否则返回 `409 template_unavailable`。当提供 `clientId`（长度 8～120）时，以 `scope = "bot-template:import:{user_id}:{message_id}"`、`key = clientId` 复用既有 `IdempotencyRepo`（`idempotency_keys` 表，零新增迁移）；命中 `Completed` 时直接返回缓存响应，绝不重复创建机器人。新机器人固定 `owner_user_id = auth.user_id`、`inference_config = None`，经 `resolve_owner_bot_look` 归一 `robot-v1` 造型配色，并通过 `crate::enterprise::create_and_register_enterprise_bot` 落库（企业空间同步向 Hub 登记），写入 `profile`/`log` 记忆与 `bot_template` 技能，返回 `201 Created` `{ accepted: true, botId, bot, dmChannelId, installedRecipe, message, runId: null }`。
+
+### 9.3 桌面端组件与交互拓扑（`apps/desktop/src/features/chat/**`）
+
+```text
+api-client.ts (mapMetadataToInteractiveCard -> kind: "bot_template")
+  └── ChatView.tsx (对 bot_template 隐藏冗余纯文本占位气泡，传递 api/isEnterprise/onOpenBot/onRefreshWorkspace)
+       └── ChatCards.tsx (ChatCardRenderer 分发 kind === "bot_template")
+            └── SharedTemplateCard.tsx (液态玻璃卡片：状态徽章、头像预览、说明摘要、能力计数、发布/使用模板/打开机器人、溢出菜单下载JSON/取消发布)
+                 └── TemplateDetailsModal.tsx (基于 ui/Modal 的只读层级详情：概览 -> 上下文[指令/记忆/技能] / 例程 / 集成[插件] -> 正文视图)
+```
+
+- **视觉与无障碍**：全部使用 `components/ui`（`Card`、`Badge`、`Button`、`IconButton`、`DropdownMenu`、`Modal`）与 `BotAvatar`，严守 `tokens.css` 语义令牌，兼容浅色/深色/液态玻璃主题。
+- **幂等与导航**：每个 `SharedTemplateCard` 实例在组件生命周期内生成稳定 `importId = crypto.randomUUID()`，重试导入不产生重复 Bot；导入成功后自动调用工作区 `refreshSnapshot()` 并渲染「打开机器人」按钮直达新机器人私聊。
+- **验证映射（需求 9）**：
+  - 后端 PG17 集成测试：`crates/botseat-server/tests/spec005_bot_template_card.rs`（覆盖 `CreateBotShareJson`、幂等导入、发布/覆盖旧版/取消发布、企业空间 25 字段剥离与单所有者隔离）；
+  - 前端组件与映射测试：`apps/desktop/src/test/shared-template-card.test.tsx`（覆盖两种元数据映射、卡片状态流转、详情弹窗钻取、导入跳转、企业空间约束与中英文 i18n）；
+  - 实机端到端业务验收：连接临时 PG17 启动真实 `botseat-server` 与桌面端 Web，验证端到端 HTTP + UI 完整链路并记录于 `specs/005.1-机器人与群聊右栏设置及记忆管理/docs/`。

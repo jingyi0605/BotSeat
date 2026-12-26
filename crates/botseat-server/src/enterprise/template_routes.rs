@@ -10,7 +10,8 @@ use axum::extract::{Extension, Multipart, Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use botseat_core::enterprise::{
-    EnterprisePolicyDirective, TemplateKind, TemplateSanitizer, find_unknown_mandatory_policies,
+    EnterprisePluginPolicyStatus, EnterprisePolicyDirective, TemplateKind, TemplateSanitizer,
+    find_unknown_mandatory_policies,
 };
 use botseat_core::enums::{
     BotStatus, EnterpriseAssetKind, EnterpriseLifecycle, OutcomeKind, SpacePolicyState,
@@ -1344,7 +1345,7 @@ async fn pull_and_apply_directives_inner(
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
 
-    let summary = apply_directives(state, &ent_id, &directives).await?;
+    let summary = apply_directives_for_member(state, &ent_id, Some(member_id), &directives).await?;
     Ok(Json(summary))
 }
 
@@ -1377,10 +1378,20 @@ fn apply_runtime_policy_from_json(state: &AppState, val: &Value) {
 /// Apply Hub policy directives monotonically.
 /// Enforces:
 /// - Unknown `enforcement = mandatory` policy type => immediate Fail-Closed (`paused_by_policy`)
-/// - `APP_PLUGIN_POLICY_CHANGED` / `TOOL_SUSPENDED` / `MEMBER_REVOKED` => immediate plugin cache eviction & connection revocation.
+/// - `APP_PLUGIN_POLICY_CHANGED` / `TOOL_SUSPENDED` / `MEMBER_REVOKED` => immediate plugin cache eviction,
+///   supervised persistent connector termination & connection revocation.
 pub async fn apply_directives(
     state: &AppState,
     enterprise_id: &str,
+    directives: &[EnterprisePolicyDirective],
+) -> ApiResult<Value> {
+    apply_directives_for_member(state, enterprise_id, None, directives).await
+}
+
+async fn apply_directives_for_member(
+    state: &AppState,
+    enterprise_id: &str,
+    member_id_hint: Option<&str>,
     directives: &[EnterprisePolicyDirective],
 ) -> ApiResult<Value> {
     let assets_repo = Spec011AssetsRepo::new(state.pool.clone());
@@ -1431,7 +1442,7 @@ pub async fn apply_directives(
             .trim()
             .to_ascii_lowercase();
 
-        // Plugin policy cache invalidation & active connection revocation (`FP-082` Req 7.7)
+        // Plugin policy cache invalidation, active connection revocation & supervised runtime stop (`FP-082` Req 7.7)
         if matches!(
             ptype.as_str(),
             "app_plugin_policy_changed"
@@ -1441,15 +1452,94 @@ pub async fn apply_directives(
                 | "plugin_suspended"
         ) {
             state.enterprise.plugin_policy.invalidate_all().await;
-            if let Some(ref pkey) = dir.plugin_key {
-                let norm = botseat_core::enterprise::normalize_enterprise_plugin_key(pkey);
+            let target_plugin_key = dir
+                .plugin_key
+                .as_deref()
+                .map(botseat_core::enterprise::normalize_enterprise_plugin_key)
+                .filter(|s| !s.is_empty());
+            if let Some(norm) = target_plugin_key {
+                if let Ok(conns) = plugin_repo.list_connections(Some(&norm)).await {
+                    for conn in conns {
+                        let _ = state
+                            .connector_supervisor
+                            .stop(&conn.id.to_string(), &norm)
+                            .await;
+                    }
+                }
+                if let Ok(Some(inst)) = plugin_repo.get_installation(&norm).await {
+                    let _ = state
+                        .connector_supervisor
+                        .stop(&inst.id.to_string(), &norm)
+                        .await;
+                }
                 revoked_plugin_connections += plugin_repo
                     .revoke_connections_for_plugins(&[norm], &ptype)
                     .await?;
             } else if ptype == "member_revoked" {
+                state.connector_supervisor.stop_all().await;
                 revoked_plugin_connections += plugin_repo
                     .revoke_connections_not_in_allowlist(&[], "member_revoked")
                     .await?;
+            } else {
+                // Tenant-wide plugin policy directive (`plugin_key: None`): refresh effective Hub
+                // policy, stop persistent connectors for every disallowed plugin, and revoke all
+                // disallowed connections (fail closed if Hub policy cannot be refreshed).
+                let hub_cfg = state.config.plugin_hub_config();
+                let policy_member = member_id_hint
+                    .filter(|s| !s.trim().is_empty())
+                    .or(state.config.enterprise_owner_user_id.as_deref())
+                    .unwrap_or("system");
+                let policy = state
+                    .enterprise
+                    .plugin_policy
+                    .get_effective_policy(&hub_cfg, policy_member, true)
+                    .await;
+                if policy.managed {
+                    if policy.policy_status != EnterprisePluginPolicyStatus::Synced {
+                        state.connector_supervisor.stop_all().await;
+                        revoked_plugin_connections += plugin_repo
+                            .revoke_connections_not_in_allowlist(&[], &ptype)
+                            .await?;
+                    } else {
+                        let allowed_keys: Vec<String> = policy
+                            .allowed_plugins
+                            .iter()
+                            .filter(|(_, item)| item.enabled)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        if let Ok(installations) = plugin_repo.list_installations().await {
+                            for inst in installations {
+                                let norm =
+                                    botseat_core::enterprise::normalize_enterprise_plugin_key(
+                                        &inst.plugin_key,
+                                    );
+                                if policy.check_plugin_allowed(&norm).is_err() {
+                                    let _ = state
+                                        .connector_supervisor
+                                        .stop(&inst.id.to_string(), &norm)
+                                        .await;
+                                }
+                            }
+                        }
+                        if let Ok(conns) = plugin_repo.list_connections(None).await {
+                            for conn in conns {
+                                let norm =
+                                    botseat_core::enterprise::normalize_enterprise_plugin_key(
+                                        &conn.plugin_key,
+                                    );
+                                if policy.check_plugin_allowed(&norm).is_err() {
+                                    let _ = state
+                                        .connector_supervisor
+                                        .stop(&conn.id.to_string(), &norm)
+                                        .await;
+                                }
+                            }
+                        }
+                        revoked_plugin_connections += plugin_repo
+                            .revoke_connections_not_in_allowlist(&allowed_keys, &ptype)
+                            .await?;
+                    }
+                }
             }
         }
 

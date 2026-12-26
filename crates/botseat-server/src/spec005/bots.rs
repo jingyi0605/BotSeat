@@ -8,27 +8,31 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use botseat_core::SpacePolicyGuard;
 use botseat_core::bot::{
-    IdentityWriteDecision, IdentityWriteInput, MAX_AVATAR_BYTES, bot_avatar_url_from_preferences,
-    default_robot_look, evaluate_identity_write, parse_and_validate_recipe, resolve_owner_bot_look,
-    sanitize_recipe_for_enterprise, sniff_avatar_image,
+    BotRecipeVisibility, IdentityWriteDecision, IdentityWriteInput, MAX_AVATAR_BYTES,
+    bot_avatar_url_from_preferences, default_robot_look, evaluate_identity_write,
+    parse_and_validate_recipe, resolve_owner_bot_look, sanitize_recipe_for_enterprise,
+    sniff_avatar_image,
 };
 use botseat_core::enums::{
     BotStatus, EnterpriseLifecycle, JobQueueName, MemoryScope, MemoryTier, MemoryVisibility,
     SpaceType,
 };
+use botseat_core::event_topics;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::memory::{
     DREAM_JOURNAL_LIMIT, DreamApplyMode, PRE_CURATION_SNAPSHOT_RETENTION_DAYS,
 };
-use botseat_core::models::{Bot, EnqueueJob};
+use botseat_core::models::{Bot, EnqueueJob, NewEvent};
+use botseat_core::sha256_hex;
 use botseat_db::{
-    AddMemoryInput, BotRepo, DreamReviewDecision, JobQueueRepo, Spec005BotRepo,
-    Spec005CalendarRepo, Spec005ChatRepo, Spec005DreamRepo, Spec005MemoryRepo, Spec005SkillRepo,
-    UpdateBotParams,
+    AddMemoryInput, BotRepo, DreamReviewDecision, EventLogRepo, IdempotencyAcquire,
+    IdempotencyRepo, JobQueueRepo, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo,
+    Spec005DreamRepo, Spec005MemoryRepo, Spec005SkillRepo, UpdateBotParams,
 };
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
+use sqlx::Row;
 use uuid::Uuid;
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -933,8 +937,71 @@ pub async fn get_bot_transcript(
 }
 
 // ----------------------------------------------------------------------------
-// Bot Template Sharing & Installation Cards (`FP-026`)
+// Bot Template Sharing & Installation Cards (`FP-026`, `Spec 005.1` Stage 6)
 // ----------------------------------------------------------------------------
+
+fn extract_raw_recipe_from_metadata(meta: &Value) -> Option<&Value> {
+    meta.get("botTemplateRecipe")
+        .or_else(|| meta.get("template").and_then(|t| t.get("recipe")))
+        .or_else(|| meta.get("recipe"))
+}
+
+fn sanitize_template_metadata_for_enterprise(meta: &Value) -> Value {
+    let Some(map) = meta.as_object() else {
+        return meta.clone();
+    };
+    let mut clean = map.clone();
+    if let Some(raw) = clean.get("botTemplateRecipe").cloned() {
+        clean.insert(
+            "botTemplateRecipe".to_owned(),
+            sanitize_recipe_for_enterprise(&raw),
+        );
+    }
+    if let Some(raw) = clean.get("recipe").cloned() {
+        clean.insert("recipe".to_owned(), sanitize_recipe_for_enterprise(&raw));
+    }
+    if let Some(tpl) = clean.get_mut("template").and_then(Value::as_object_mut)
+        && let Some(raw) = tpl.get("recipe").cloned()
+    {
+        tpl.insert("recipe".to_owned(), sanitize_recipe_for_enterprise(&raw));
+    }
+    if clean.contains_key("shareUrl") {
+        clean.insert("shareUrl".to_owned(), Value::Null);
+    }
+    Value::Object(clean)
+}
+
+fn sanitize_template_message_for_space(
+    mut msg: botseat_core::models::ChannelMessage,
+    is_enterprise: bool,
+) -> botseat_core::models::ChannelMessage {
+    if is_enterprise {
+        msg.metadata = sanitize_template_metadata_for_enterprise(&msg.metadata);
+    }
+    msg
+}
+
+fn effective_template_card_state(meta: &Value) -> &str {
+    meta.get("cardState")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("published")
+}
+
+fn extract_template_version(meta: &Value) -> u64 {
+    meta.get("template")
+        .and_then(|t| t.get("version"))
+        .and_then(Value::as_u64)
+        .or_else(|| meta.get("version").and_then(Value::as_u64))
+        .unwrap_or(1)
+}
+
+fn is_template_sharing_disabled() -> bool {
+    std::env::var("BOTSEAT_TEMPLATE_SHARING")
+        .map(|v| v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+}
 
 pub async fn get_message_bot_template_recipe(
     State(state): State<AppState>,
@@ -950,28 +1017,43 @@ pub async fn get_message_bot_template_recipe(
         .verify_channel_access(msg.channel_id, &auth.user_id, auth.actor_ownership_epoch)
         .await?;
 
-    let raw_recipe = msg
-        .metadata
-        .get("botTemplateRecipe")
-        .or_else(|| msg.metadata.get("recipe"))
-        .ok_or_else(|| {
-            ApiError::not_found(
-                "bot_template_not_found",
-                "Message does not contain a bot template recipe",
-            )
-        })?;
-    let sanitized = if auth.space_type == SpaceType::Enterprise {
+    if msg.sender_bot_id.is_none() {
+        return Err(ApiError::not_found(
+            "bot_template_not_found",
+            "Message does not contain a bot template recipe",
+        ));
+    }
+
+    let is_enterprise = auth.space_type == SpaceType::Enterprise || state.config.is_enterprise();
+    let effective_space = if is_enterprise {
+        SpaceType::Enterprise
+    } else {
+        auth.space_type
+    };
+    let raw_recipe = extract_raw_recipe_from_metadata(&msg.metadata).ok_or_else(|| {
+        ApiError::not_found(
+            "bot_template_not_found",
+            "Message does not contain a bot template recipe",
+        )
+    })?;
+    let sanitized = if is_enterprise {
         sanitize_recipe_for_enterprise(raw_recipe)
     } else {
         raw_recipe.clone()
     };
-    let validated = parse_and_validate_recipe(&sanitized, auth.space_type)?;
+    let validated = parse_and_validate_recipe(&sanitized, effective_space)?;
     Ok(Json(json!({ "recipe": validated })))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallBotTemplateRequest {
+    /// Action to perform: `"import"`, `"publish"`, or `"unpublish"`.
+    /// Omitting `action` defaults to `"import"` for backward compatibility.
+    pub action: Option<String>,
+    /// Client-supplied idempotency ID for `"import"` (8..=120 chars when provided).
+    #[serde(alias = "importId")]
+    pub client_id: Option<String>,
     pub name_override: Option<String>,
     pub recipe: Option<Value>,
 }
@@ -982,6 +1064,20 @@ pub async fn install_bot_template_from_message(
     Path(message_id): Path<Uuid>,
     body: Option<Json<InstallBotTemplateRequest>>,
 ) -> ApiResult<Response> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let action = req
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("import");
+    if !matches!(action, "import" | "publish" | "unpublish") {
+        return Err(ApiError::conflict(
+            "template_unavailable",
+            "Choose import, publish or unpublish",
+        ));
+    }
+
     let chat_repo = Spec005ChatRepo::new(state.pool.clone());
     let msg = chat_repo
         .get_message(message_id)
@@ -991,12 +1087,410 @@ pub async fn install_bot_template_from_message(
         .verify_channel_access(msg.channel_id, &auth.user_id, auth.actor_ownership_epoch)
         .await?;
 
-    let req = body.map(|b| b.0);
+    let channel_archived: Option<bool> =
+        sqlx::query_scalar("SELECT archived_at IS NOT NULL FROM channels WHERE id = $1")
+            .bind(msg.channel_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    if channel_archived == Some(true) || msg.sender_bot_id.is_none() {
+        return Err(ApiError::conflict(
+            "template_unavailable",
+            "Shared template not found",
+        ));
+    }
+
+    let is_template_msg = msg.metadata.get("type").and_then(Value::as_str) == Some("bot-template")
+        || extract_raw_recipe_from_metadata(&msg.metadata).is_some();
+    if !is_template_msg {
+        return Err(ApiError::not_found(
+            "bot_template_not_found",
+            "No bot template recipe found on message",
+        ));
+    }
+
+    match action {
+        "publish" => publish_bot_template_message(&state, &auth, &chat_repo, message_id).await,
+        "unpublish" => unpublish_bot_template_message(&state, &auth, &chat_repo, message_id).await,
+        "import" => import_bot_template_message(&state, &auth, &chat_repo, message_id, &req).await,
+        _ => unreachable!(),
+    }
+}
+
+async fn publish_bot_template_message(
+    state: &AppState,
+    auth: &AuthContext,
+    chat_repo: &Spec005ChatRepo,
+    message_id: Uuid,
+) -> ApiResult<Response> {
+    if is_template_sharing_disabled() {
+        return Err(ApiError::conflict(
+            "template_unavailable",
+            "Template sharing is disabled on this deployment",
+        ));
+    }
+    let is_enterprise = auth.space_type == SpaceType::Enterprise || state.config.is_enterprise();
+    let effective_space = if is_enterprise {
+        SpaceType::Enterprise
+    } else {
+        auth.space_type
+    };
+
+    let mut tx = state.pool.begin().await?;
+    let msg_lock = format!("rich-message:{message_id}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(&msg_lock)
+        .execute(&mut *tx)
+        .await?;
+
+    let row = sqlx::query(
+        "SELECT channel_id, sender_bot_id, metadata FROM channel_messages WHERE id = $1 FOR UPDATE",
+    )
+    .bind(message_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::not_found("message_not_found", "Message not found"))?;
+
+    let channel_id: Uuid = row.try_get("channel_id")?;
+    let sender_bot_id: Option<Uuid> = row.try_get("sender_bot_id")?;
+    let metadata: Value = row.try_get("metadata")?;
+
+    if effective_template_card_state(&metadata) != "draft" {
+        tx.commit().await?;
+        let current = chat_repo
+            .get_message(message_id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("message_not_found", "Message not found"))?;
+        let safe_current = sanitize_template_message_for_space(current, is_enterprise);
+        return Ok((
+            StatusCode::OK,
+            Json(json!({
+                "accepted": true,
+                "message": safe_current,
+                "runId": Value::Null,
+            })),
+        )
+            .into_response());
+    }
+
+    let raw_recipe = extract_raw_recipe_from_metadata(&metadata).ok_or_else(|| {
+        ApiError::not_found(
+            "bot_template_not_found",
+            "No bot template recipe found on message",
+        )
+    })?;
+    let recipe = parse_and_validate_recipe(raw_recipe, effective_space)?;
+
+    if let Some(bot_id) = sender_bot_id {
+        let publish_lock = format!("template-publish:{bot_id}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(&publish_lock)
+            .execute(&mut *tx)
+            .await?;
+
+        let older_rows = sqlx::query(
+            r#"
+            SELECT id, channel_id, metadata
+            FROM channel_messages
+            WHERE sender_bot_id = $1
+              AND id <> $2
+              AND metadata->>'type' = 'bot-template'
+              AND COALESCE(NULLIF(btrim(metadata->>'cardState'), ''), 'published') = 'published'
+            FOR UPDATE
+            "#,
+        )
+        .bind(bot_id)
+        .bind(message_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for prior in older_rows {
+            let prior_id: Uuid = prior.try_get("id")?;
+            let prior_channel_id: Uuid = prior.try_get("channel_id")?;
+            let prior_raw: Value = prior.try_get("metadata")?;
+            let prior_base = if is_enterprise {
+                sanitize_template_metadata_for_enterprise(&prior_raw)
+            } else {
+                prior_raw
+            };
+            let mut prior_meta = prior_base.as_object().cloned().unwrap_or_default();
+            prior_meta.insert("cardState".to_owned(), json!("unpublished"));
+            prior_meta.insert("shareUrl".to_owned(), Value::Null);
+            prior_meta.insert("outcomeId".to_owned(), json!(new_uuid_v7().to_string()));
+            prior_meta.insert(
+                "outcomeText".to_owned(),
+                json!("A newer template version replaced this publication."),
+            );
+            prior_meta.insert("outcomeEchoed".to_owned(), json!(false));
+
+            sqlx::query(
+                "UPDATE channel_messages SET metadata = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(prior_id)
+            .bind(Value::Object(prior_meta))
+            .execute(&mut *tx)
+            .await?;
+
+            EventLogRepo::append_in_tx(
+                &mut tx,
+                &NewEvent {
+                    topic: event_topics::CHANNEL_MESSAGE_UPDATED.to_owned(),
+                    entity_id: Some(prior_channel_id.to_string()),
+                    payload: json!({
+                        "channelId": prior_channel_id,
+                        "messageId": prior_id,
+                        "cardState": "unpublished",
+                    }),
+                },
+            )
+            .await?;
+        }
+    }
+
+    let version = extract_template_version(&metadata);
+    let visibility_label = if is_enterprise {
+        "team"
+    } else if recipe.visibility == BotRecipeVisibility::Public {
+        "public"
+    } else {
+        "team"
+    };
+
+    let base_meta = if is_enterprise {
+        sanitize_template_metadata_for_enterprise(&metadata)
+    } else {
+        metadata
+    };
+    let mut next_meta = base_meta.as_object().cloned().unwrap_or_default();
+    next_meta.insert("cardState".to_owned(), json!("published"));
+    // Enterprise spaces never mint external public share URLs (Hub governs enterprise distribution).
+    let configured_public_url = state
+        .config
+        .public_url
+        .clone()
+        .or_else(|| std::env::var("BOTSEAT_PUBLIC_URL").ok());
+    if !is_enterprise
+        && recipe.visibility == BotRecipeVisibility::Public
+        && let Some(public_url) = configured_public_url
+        && !public_url.trim().is_empty()
+    {
+        next_meta.insert(
+            "shareUrl".to_owned(),
+            json!(format!(
+                "{}/api/v0/templates/{message_id}",
+                public_url.trim().trim_end_matches('/')
+            )),
+        );
+    } else {
+        next_meta.insert("shareUrl".to_owned(), Value::Null);
+    }
+    next_meta.insert("outcomeId".to_owned(), json!(new_uuid_v7().to_string()));
+    next_meta.insert(
+        "outcomeText".to_owned(),
+        json!(format!(
+            "The user published template version {version} with {visibility_label} visibility."
+        )),
+    );
+    next_meta.insert("outcomeEchoed".to_owned(), json!(false));
+
+    sqlx::query("UPDATE channel_messages SET metadata = $2, updated_at = now() WHERE id = $1")
+        .bind(message_id)
+        .bind(Value::Object(next_meta))
+        .execute(&mut *tx)
+        .await?;
+
+    EventLogRepo::append_in_tx(
+        &mut tx,
+        &NewEvent {
+            topic: event_topics::CHANNEL_MESSAGE_UPDATED.to_owned(),
+            entity_id: Some(channel_id.to_string()),
+            payload: json!({
+                "channelId": channel_id,
+                "messageId": message_id,
+                "cardState": "published",
+            }),
+        },
+    )
+    .await?;
+
+    tx.commit().await?;
+    state.wakeup.notify();
+
+    let updated = chat_repo
+        .get_message(message_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("message_not_found", "Message not found"))?;
+    let safe_updated = sanitize_template_message_for_space(updated, is_enterprise);
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "accepted": true,
+            "message": safe_updated,
+            "runId": Value::Null,
+        })),
+    )
+        .into_response())
+}
+
+async fn unpublish_bot_template_message(
+    state: &AppState,
+    auth: &AuthContext,
+    chat_repo: &Spec005ChatRepo,
+    message_id: Uuid,
+) -> ApiResult<Response> {
+    let is_enterprise = auth.space_type == SpaceType::Enterprise || state.config.is_enterprise();
+    let mut tx = state.pool.begin().await?;
+    let msg_lock = format!("rich-message:{message_id}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(&msg_lock)
+        .execute(&mut *tx)
+        .await?;
+
+    let row =
+        sqlx::query("SELECT channel_id, metadata FROM channel_messages WHERE id = $1 FOR UPDATE")
+            .bind(message_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| ApiError::not_found("message_not_found", "Message not found"))?;
+
+    let channel_id: Uuid = row.try_get("channel_id")?;
+    let metadata: Value = row.try_get("metadata")?;
+
+    if effective_template_card_state(&metadata) != "published" {
+        tx.commit().await?;
+        let current = chat_repo
+            .get_message(message_id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("message_not_found", "Message not found"))?;
+        let safe_current = sanitize_template_message_for_space(current, is_enterprise);
+        return Ok((
+            StatusCode::OK,
+            Json(json!({
+                "accepted": true,
+                "message": safe_current,
+                "runId": Value::Null,
+            })),
+        )
+            .into_response());
+    }
+
+    let base_meta = if is_enterprise {
+        sanitize_template_metadata_for_enterprise(&metadata)
+    } else {
+        metadata
+    };
+    let mut next_meta = base_meta.as_object().cloned().unwrap_or_default();
+    next_meta.insert("cardState".to_owned(), json!("unpublished"));
+    next_meta.insert("shareUrl".to_owned(), Value::Null);
+    next_meta.insert("outcomeId".to_owned(), json!(new_uuid_v7().to_string()));
+    next_meta.insert(
+        "outcomeText".to_owned(),
+        json!("The template was unpublished. Its public link no longer serves the recipe."),
+    );
+    next_meta.insert("outcomeEchoed".to_owned(), json!(false));
+
+    sqlx::query("UPDATE channel_messages SET metadata = $2, updated_at = now() WHERE id = $1")
+        .bind(message_id)
+        .bind(Value::Object(next_meta))
+        .execute(&mut *tx)
+        .await?;
+
+    EventLogRepo::append_in_tx(
+        &mut tx,
+        &NewEvent {
+            topic: event_topics::CHANNEL_MESSAGE_UPDATED.to_owned(),
+            entity_id: Some(channel_id.to_string()),
+            payload: json!({
+                "channelId": channel_id,
+                "messageId": message_id,
+                "cardState": "unpublished",
+            }),
+        },
+    )
+    .await?;
+
+    tx.commit().await?;
+    state.wakeup.notify();
+
+    let updated = chat_repo
+        .get_message(message_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("message_not_found", "Message not found"))?;
+    let safe_updated = sanitize_template_message_for_space(updated, is_enterprise);
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "accepted": true,
+            "message": safe_updated,
+            "runId": Value::Null,
+        })),
+    )
+        .into_response())
+}
+
+async fn import_bot_template_message(
+    state: &AppState,
+    auth: &AuthContext,
+    chat_repo: &Spec005ChatRepo,
+    message_id: Uuid,
+    req: &InstallBotTemplateRequest,
+) -> ApiResult<Response> {
+    let is_enterprise = auth.space_type == SpaceType::Enterprise || state.config.is_enterprise();
+    let effective_space = if is_enterprise {
+        SpaceType::Enterprise
+    } else {
+        auth.space_type
+    };
+
+    // Serialize state check with concurrent publish/unpublish via the same per-message advisory lock.
+    let latest_metadata: Value = {
+        let mut tx = state.pool.begin().await?;
+        let msg_lock = format!("rich-message:{message_id}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(&msg_lock)
+            .execute(&mut *tx)
+            .await?;
+        let meta: Value = sqlx::query_scalar("SELECT metadata FROM channel_messages WHERE id = $1")
+            .bind(message_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| ApiError::not_found("message_not_found", "Message not found"))?;
+        let card_state = effective_template_card_state(&meta);
+        if card_state != "published" {
+            let reason = if card_state == "draft" {
+                "Publish this template before importing"
+            } else {
+                "This template has been unpublished and cannot be imported"
+            };
+            return Err(ApiError::conflict("template_unavailable", reason));
+        }
+        tx.commit().await?;
+        meta
+    };
+
+    let msg = chat_repo
+        .get_message(message_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("message_not_found", "Message not found"))?;
+    let safe_msg = sanitize_template_message_for_space(msg, is_enterprise);
+
+    let client_id = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(cid) = client_id
+        && !(8..=120).contains(&cid.len())
+    {
+        return Err(ApiError::conflict(
+            "template_unavailable",
+            "An import request ID must be between 8 and 120 characters",
+        ));
+    }
+
     let raw_recipe = req
+        .recipe
         .as_ref()
-        .and_then(|r| r.recipe.as_ref())
-        .or_else(|| msg.metadata.get("botTemplateRecipe"))
-        .or_else(|| msg.metadata.get("recipe"))
+        .or_else(|| extract_raw_recipe_from_metadata(&latest_metadata))
         .ok_or_else(|| {
             ApiError::not_found(
                 "bot_template_not_found",
@@ -1004,106 +1498,189 @@ pub async fn install_bot_template_from_message(
             )
         })?;
 
-    let recipe = parse_and_validate_recipe(raw_recipe, auth.space_type)?;
+    let recipe = parse_and_validate_recipe(raw_recipe, effective_space)?;
     let bot_name = req
-        .as_ref()
-        .and_then(|r| r.name_override.as_deref())
+        .name_override
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&recipe.profile.name)
         .to_owned();
 
-    let now = Utc::now();
-    let bot_id = new_uuid_v7();
-    let recipe_val = serde_json::to_value(&recipe).unwrap_or_else(|_| json!({}));
-    let bot = Bot {
-        id: bot_id,
-        owner_user_id: auth.user_id.clone(),
-        name: bot_name,
-        title: None,
-        description: Some(recipe.profile.description.clone()),
-        instructions: recipe.profile.description.clone(),
-        voice: None,
-        icon: recipe.profile.avatar_shape.clone(),
-        color: recipe.profile.avatar_color.clone(),
-        named_by: Some("template".to_owned()),
-        is_primary: false,
-        status: BotStatus::Active,
-        onboarding_status: "ready".to_owned(),
-        space_type: auth.space_type,
-        enterprise_lifecycle: EnterpriseLifecycle::Active,
-        freeze_reason: None,
-        ownership_epoch: 1,
-        environment_mode: "box".to_owned(),
-        target_computer_id: None,
-        required_isolation_rank: 0,
-        default_working_directory: None,
-        inference_config: None,
-        drafting_policy: json!({}),
-        template_recipe: Some(recipe_val),
-        notify_level: "every_message".to_owned(),
-        preferences: json!({}),
-        created_at: now,
-        updated_at: now,
-        archived_at: None,
-    };
+    let idem_repo = IdempotencyRepo::new(state.pool.clone());
+    let mut idem_lease: Option<(String, String, chrono::DateTime<Utc>)> = None;
+    if let Some(cid) = client_id {
+        let scope = format!("bot-template:import:{}:{}", auth.user_id, message_id);
+        let recipe_canonical = serde_json::to_string(&recipe).unwrap_or_default();
+        let request_hash =
+            sha256_hex(format!("{message_id}|{bot_name}|{recipe_canonical}").as_bytes());
+        match idem_repo
+            .begin(&scope, cid, &request_hash, 86_400 * 30)
+            .await?
+        {
+            IdempotencyAcquire::Completed {
+                response_status,
+                response_body,
+            } => {
+                let status = response_status
+                    .and_then(|code| StatusCode::from_u16(code as u16).ok())
+                    .unwrap_or(StatusCode::CREATED);
+                let payload = response_body.unwrap_or_else(|| json!({ "accepted": true }));
+                return Ok((status, Json(payload)).into_response());
+            }
+            IdempotencyAcquire::InProgress => {
+                return Err(ApiError::conflict(
+                    "request_in_progress",
+                    "Template import is already in progress",
+                ));
+            }
+            IdempotencyAcquire::HashConflict => {
+                return Err(ApiError::conflict(
+                    "idempotency_conflict",
+                    "Import request ID was already used for different content",
+                ));
+            }
+            IdempotencyAcquire::Acquired { lease_stamp } => {
+                idem_lease = Some((scope, cid.to_owned(), lease_stamp));
+            }
+        }
+    }
 
-    let bot_repo = Spec005BotRepo::new(state.pool.clone());
-    let (created, dm_channel_id) = bot_repo.create_bot_with_dm(&bot).await?;
-
-    // Seed template memory facts (`profile`/`log` only, already filtered)
-    let mem_repo = Spec005MemoryRepo::new(state.pool.clone());
-    for mem in &recipe.memory {
-        let tier = match mem.kind.as_deref() {
-            Some("log") => MemoryTier::Log,
-            _ => MemoryTier::Profile,
+    let outcome: ApiResult<Value> = async {
+        let now = Utc::now();
+        let bot_id = new_uuid_v7();
+        let recipe_val = serde_json::to_value(&recipe).unwrap_or_else(|_| json!({}));
+        let (resolved_icon, resolved_color) = resolve_owner_bot_look(
+            &bot_name,
+            recipe.profile.avatar_shape.clone(),
+            recipe.profile.avatar_color.clone(),
+        );
+        // Rule: each bot has strictly one owner; importing a shared role template always creates
+        // a brand-new independent bot owned exclusively by the importer, with zero custom model config.
+        let bot = Bot {
+            id: bot_id,
+            owner_user_id: auth.user_id.clone(),
+            name: bot_name,
+            title: None,
+            description: Some(recipe.profile.description.clone()),
+            instructions: recipe.profile.description.clone(),
+            voice: None,
+            icon: Some(resolved_icon),
+            color: Some(resolved_color),
+            named_by: Some("template".to_owned()),
+            is_primary: false,
+            status: BotStatus::Active,
+            onboarding_status: "ready".to_owned(),
+            space_type: effective_space,
+            enterprise_lifecycle: EnterpriseLifecycle::Active,
+            freeze_reason: None,
+            ownership_epoch: 1,
+            environment_mode: "box".to_owned(),
+            target_computer_id: None,
+            required_isolation_rank: 0,
+            default_working_directory: None,
+            inference_config: None,
+            drafting_policy: json!({}),
+            template_recipe: Some(recipe_val),
+            notify_level: "every_message".to_owned(),
+            preferences: json!({}),
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
         };
-        let _ = mem_repo
-            .add_memory_fact(&AddMemoryInput {
-                bot_id: Some(created.id),
-                owner_user_id: auth.user_id.clone(),
-                scope: MemoryScope::Agent,
-                tier,
-                visibility_class: MemoryVisibility::BusinessApproved,
-                fact: mem.content.clone(),
-                logical_id: None,
-                importance: 0.6,
-                origin: "template".to_owned(),
-                source: "template".to_owned(),
-                run_id: None,
-                actor_user_id: Some(auth.user_id.clone()),
-                ownership_epoch: created.ownership_epoch,
-                reason: Some("Imported from template".to_owned()),
-            })
-            .await?;
-    }
 
-    // Seed template skills into bot private skills
-    let skill_repo = Spec005SkillRepo::new(state.pool.clone());
-    for skill in &recipe.skills {
-        let _ = skill_repo
-            .create_skill(
-                Some(created.id),
-                &skill.name,
-                &skill.name,
-                skill.description.as_deref(),
-                &json!({ "source": "bot_template" }),
-                &skill.content,
-                None,
-            )
-            .await;
-    }
+        let (created, dm_channel_id, hub_registered) =
+            crate::enterprise::create_and_register_enterprise_bot(state, &bot).await?;
 
-    enqueue_bot_introduction(&state, created.id, dm_channel_id, None).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "bot": created,
+        // Seed template memory facts (`profile`/`log` only, already filtered)
+        let mem_repo = Spec005MemoryRepo::new(state.pool.clone());
+        for mem in &recipe.memory {
+            let tier = match mem.kind.as_deref() {
+                Some("log") => MemoryTier::Log,
+                _ => MemoryTier::Profile,
+            };
+            let _ = mem_repo
+                .add_memory_fact(&AddMemoryInput {
+                    bot_id: Some(created.id),
+                    owner_user_id: auth.user_id.clone(),
+                    scope: MemoryScope::Agent,
+                    tier,
+                    visibility_class: MemoryVisibility::BusinessApproved,
+                    fact: mem.content.clone(),
+                    logical_id: None,
+                    importance: 0.6,
+                    origin: "template".to_owned(),
+                    source: "template".to_owned(),
+                    run_id: None,
+                    actor_user_id: Some(auth.user_id.clone()),
+                    ownership_epoch: created.ownership_epoch,
+                    reason: Some("Imported from template".to_owned()),
+                })
+                .await?;
+        }
+
+        // Seed template skills into bot private skills
+        let skill_repo = Spec005SkillRepo::new(state.pool.clone());
+        for skill in &recipe.skills {
+            let _ = skill_repo
+                .create_skill(
+                    Some(created.id),
+                    &skill.name,
+                    &skill.name,
+                    skill.description.as_deref(),
+                    &json!({ "source": "bot_template" }),
+                    &skill.content,
+                    None,
+                )
+                .await;
+        }
+
+        enqueue_bot_introduction(state, created.id, dm_channel_id, None).await?;
+        let bot_view = serialize_bot_view_for_state(state, &created, is_enterprise).await;
+        Ok(json!({
+            "accepted": true,
+            "botId": created.id,
+            "bot": bot_view,
             "dmChannelId": dm_channel_id,
+            "hubRegistered": hub_registered,
             "installedRecipe": recipe,
-        })),
-    )
-        .into_response())
+            "message": safe_msg,
+            "runId": Value::Null,
+        }))
+    }
+    .await;
+
+    match outcome {
+        Ok(payload) => {
+            if let Some((scope, key, lease_stamp)) = idem_lease {
+                let _ = idem_repo
+                    .complete(
+                        &scope,
+                        &key,
+                        lease_stamp,
+                        StatusCode::CREATED.as_u16() as i32,
+                        &payload,
+                    )
+                    .await;
+            }
+            state.wakeup.notify();
+            Ok((StatusCode::CREATED, Json(payload)).into_response())
+        }
+        Err(err) => {
+            if let Some((scope, key, lease_stamp)) = idem_lease {
+                let _ = idem_repo
+                    .fail(
+                        &scope,
+                        &key,
+                        lease_stamp,
+                        StatusCode::INTERNAL_SERVER_ERROR.as_u16() as i32,
+                        &json!({ "error": "import_failed" }),
+                    )
+                    .await;
+            }
+            Err(err)
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------

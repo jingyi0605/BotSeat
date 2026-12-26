@@ -5,6 +5,7 @@ import {
   Cpu,
   Globe,
   Keyboard,
+  ListChecks,
   Server,
   Settings,
   Target,
@@ -23,6 +24,7 @@ export type SettingsTabId =
   | "goals"
   | "server"
   | "providers"
+  | "tasks"
   | "tools"
   | "updates";
 
@@ -42,6 +44,7 @@ const ALL_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
   { id: "goals", labelKey: "settingsTabGoals", icon: Target },
   { id: "server", labelKey: "settingsTabServer", icon: Server },
   { id: "providers", labelKey: "settingsTabProviders", icon: Globe },
+  { id: "tasks", labelKey: "settingsTabTasks", icon: ListChecks },
   { id: "tools", labelKey: "settingsTabTools", icon: Wrench },
   { id: "updates", labelKey: "settingsTabUpdates", icon: CloudDownload },
 ];
@@ -69,7 +72,7 @@ export function getVisibleSettingsTabs(params: {
   if (!params.isEnterprise) {
     tabs.push("providers");
   }
-  tabs.push("tools", "updates");
+  tabs.push("tasks", "tools", "updates");
   return tabs;
 }
 
@@ -106,6 +109,8 @@ export function resolveDeepLinkTab(section?: string | null): SettingsTabId {
       return "goals";
     case "providers":
       return "providers";
+    case "tasks":
+      return "tasks";
     case "tools":
       return "tools";
     case "notifications":

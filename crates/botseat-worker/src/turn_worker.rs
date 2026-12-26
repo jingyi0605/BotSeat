@@ -15,7 +15,7 @@ use botseat_core::sandbox::SandboxCapabilitiesMetadata;
 use botseat_core::space_env::SandboxProviderKind;
 use botseat_core::voice::apply_voice_digest_isolation;
 use botseat_core::{CoreError, EnterprisePluginPolicyHook};
-use botseat_db::{ComputersRepo, DbError, RuntimeRepo};
+use botseat_db::{ComputersRepo, DbError, RuntimeRepo, TaskSettingsRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -632,7 +632,9 @@ impl JobHandler for AgentTurnJobHandler {
                 capability: "chat".to_owned(),
                 run_origin: payload.kind.clone().or_else(|| Some("user".to_owned())),
                 has_routine_origin: false,
+                provider_override: None,
                 model_override: None,
+                reasoning_override: None,
                 voice_stream,
                 preview_publisher: None,
                 cache_hints: None,
@@ -711,6 +713,15 @@ impl JobHandler for AgentTurnJobHandler {
             .await;
         }
 
+        let task_cfg = TaskSettingsRepo::new(self.pool.clone())
+            .get_task_configuration()
+            .await
+            .unwrap_or_default();
+        if !task_cfg.is_graphical_available() {
+            agent_loop.catalog_mut().remove_lazy_category("browser");
+            agent_loop.catalog_mut().remove_lazy_category("desktop");
+        }
+        let disabled_tools = task_cfg.disabled_tool_set();
         let staging = self.workspace_staging_dir.join(&bot_id);
         let cfg = AgentTurnConfig {
             run_id,
@@ -718,6 +729,7 @@ impl JobHandler for AgentTurnJobHandler {
             channel_id: payload.channel_id.map(|u| u.to_string()),
             computer_id: computer_opt.as_ref().map(|c| c.id.to_string()),
             allowed_tools: effective_allowed_tools,
+            disabled_tools,
             ..AgentTurnConfig::default()
         };
         let outcome = agent_loop

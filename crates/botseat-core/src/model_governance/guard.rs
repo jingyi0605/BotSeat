@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::enums::SpaceType;
 use crate::error::CoreError;
+use crate::subagent::TaskConfiguration;
 
 /// Exact 8 JSON keys permitted in `PersonalEnterpriseTokenUsageView`.
 pub const ENTERPRISE_TOKEN_USAGE_ALLOWED_KEYS: [&str; 8] = [
@@ -152,6 +153,66 @@ impl WorkspaceModelGuard {
             })));
         }
         Ok(())
+    }
+
+    /// Reject `executorProfiles` / `defaultExecutorProfile` writes in enterprise mode while still
+    /// permitting non-model task settings (`graphicalAvailable`, `disabledToolIdentifiers`),
+    /// matching `OutcomeGo`'s `assertTaskSettingsWritable` semantics 1:1 (`Spec 005.3`).
+    pub fn assert_task_settings_writable(
+        space_type: SpaceType,
+        input: &Value,
+    ) -> Result<(), CoreError> {
+        if space_type != SpaceType::Enterprise {
+            return Ok(());
+        }
+        let Some(obj) = input.as_object() else {
+            return Err(CoreError::forbidden(
+                "enterprise_model_managed_by_hub",
+                "Task executor profiles are managed by your enterprise Hub.",
+            )
+            .with_details(json!({
+                "spaceMode": "enterprise",
+                "surface": "task_settings",
+            })));
+        };
+        let has_executor_profiles = obj
+            .get("executorProfiles")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let has_default_profile = obj.contains_key("defaultExecutorProfile");
+        let has_non_model_field =
+            obj.contains_key("graphicalAvailable") || obj.contains_key("disabledToolIdentifiers");
+        if has_executor_profiles
+            || has_default_profile
+            || (!has_non_model_field && obj.contains_key("executorProfiles"))
+        {
+            return Err(CoreError::forbidden(
+                "enterprise_model_managed_by_hub",
+                "Task executor profiles are managed by your enterprise Hub.",
+            )
+            .with_details(json!({
+                "spaceMode": "enterprise",
+                "surface": "task_settings",
+            })));
+        }
+        Ok(())
+    }
+
+    /// Strip `executorProfiles` and `defaultExecutorProfile` from `TaskConfiguration` in
+    /// enterprise mode while preserving `graphicalAvailable` and `disabledToolIdentifiers`.
+    pub fn sanitize_task_configuration_view(
+        space_type: SpaceType,
+        config: &TaskConfiguration,
+    ) -> TaskConfiguration {
+        if space_type != SpaceType::Enterprise {
+            return config.clone();
+        }
+        TaskConfiguration {
+            executor_profiles: Vec::new(),
+            default_executor_profile: None,
+            graphical_available: config.graphical_available,
+            disabled_tool_identifiers: config.disabled_tool_identifiers.clone(),
+        }
     }
 
     pub fn enterprise_server_settings_view() -> EnterpriseServerSettingsView {
@@ -346,5 +407,89 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.http_status(), 403);
         assert_eq!(err.code(), "enterprise_model_managed_by_hub");
+    }
+
+    #[test]
+    fn enterprise_task_settings_guard_blocks_profiles_and_permits_non_model_fields() {
+        let profile_write = json!({
+            "executorProfiles": [
+                {
+                    "name": "quick",
+                    "description": "Fast",
+                    "providerId": "openai",
+                    "modelId": "gpt-5-mini",
+                    "reasoning": "low"
+                }
+            ]
+        });
+        assert!(
+            WorkspaceModelGuard::assert_task_settings_writable(SpaceType::Personal, &profile_write)
+                .is_ok()
+        );
+        let err = WorkspaceModelGuard::assert_task_settings_writable(
+            SpaceType::Enterprise,
+            &profile_write,
+        )
+        .unwrap_err();
+        assert_eq!(err.http_status(), 403);
+        assert_eq!(err.code(), "enterprise_model_managed_by_hub");
+
+        // Writing empty executorProfiles alone or explicit defaultExecutorProfile: null is blocked in enterprise
+        assert!(
+            WorkspaceModelGuard::assert_task_settings_writable(
+                SpaceType::Enterprise,
+                &json!({ "executorProfiles": [] })
+            )
+            .is_err()
+        );
+        assert!(
+            WorkspaceModelGuard::assert_task_settings_writable(
+                SpaceType::Enterprise,
+                &json!({
+                    "executorProfiles": [],
+                    "defaultExecutorProfile": null,
+                    "graphicalAvailable": false
+                })
+            )
+            .is_err()
+        );
+
+        // Non-model settings with empty executorProfiles are permitted in enterprise
+        assert!(
+            WorkspaceModelGuard::assert_task_settings_writable(
+                SpaceType::Enterprise,
+                &json!({
+                    "executorProfiles": [],
+                    "graphicalAvailable": false,
+                    "disabledToolIdentifiers": ["SHELL"]
+                })
+            )
+            .is_ok()
+        );
+
+        let full = crate::subagent::parse_task_configuration(&json!({
+            "executorProfiles": [
+                {
+                    "name": "quick",
+                    "description": "Fast",
+                    "providerId": "openai",
+                    "modelId": "gpt-5-mini",
+                    "reasoning": "low"
+                }
+            ],
+            "defaultExecutorProfile": "quick",
+            "graphicalAvailable": false,
+            "disabledToolIdentifiers": ["SHELL"]
+        }))
+        .unwrap();
+        let sanitized =
+            WorkspaceModelGuard::sanitize_task_configuration_view(SpaceType::Enterprise, &full);
+        assert!(sanitized.executor_profiles.is_empty());
+        assert_eq!(sanitized.default_executor_profile, None);
+        assert_eq!(sanitized.graphical_available, Some(false));
+        assert_eq!(
+            sanitized.disabled_tool_identifiers,
+            Some(vec!["SHELL".to_owned()])
+        );
     }
 }

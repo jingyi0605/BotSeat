@@ -5,6 +5,7 @@ pub mod bots;
 pub mod caldav;
 pub mod calendar;
 pub mod channels;
+pub mod connector_transfer;
 mod delivery;
 mod documents;
 pub mod external_calendar;
@@ -255,6 +256,14 @@ pub fn mount_routes(router: Router<AppState>) -> Router<AppState> {
             "/api/internal/tools/call",
             post(internal_tools::post_internal_tool_call)
                 .layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
+        .route(
+            "/api/internal/connector-transfer",
+            post(connector_transfer::post_internal_connector_transfer).layer(
+                DefaultBodyLimit::max(
+                    botseat_core::tool_contracts::CONNECTOR_TRANSFER_MAX_BYTES as usize,
+                ),
+            ),
         )
         .route(
             "/api/internal/channels/{channel_id}/deliver-file",

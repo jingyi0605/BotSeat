@@ -141,6 +141,12 @@ export function useConnections({
               values: cfg.values,
               secretsConfigured: cfg.secretsConfigured,
               instructions: cfg.instructions ?? conn.instructions ?? null,
+              oauthCallbackMode: cfg.oauthCallbackMode ?? conn.oauthCallbackMode,
+              resolvedOAuthCallbackMode:
+                cfg.resolvedOAuthCallbackMode ?? conn.resolvedOAuthCallbackMode,
+              oauthLoopbackPort: cfg.oauthLoopbackPort ?? conn.oauthLoopbackPort,
+              manualCallbackUrl: cfg.manualCallbackUrl ?? conn.manualCallbackUrl,
+              callbackUrl: cfg.callbackUrl ?? conn.callbackUrl,
             };
           } catch {
             // Keep management snapshot on individual configuration failure
@@ -461,6 +467,21 @@ export function useConnections({
             : Object.keys(updated.secretsConfigured).length > 0
               ? updated.secretsConfigured
               : prev[idx].secretsConfigured,
+          oauthCallbackMode: replaceConfig
+            ? updated.oauthCallbackMode
+            : updated.oauthCallbackMode ?? prev[idx].oauthCallbackMode,
+          resolvedOAuthCallbackMode: replaceConfig
+            ? updated.resolvedOAuthCallbackMode
+            : updated.resolvedOAuthCallbackMode ?? prev[idx].resolvedOAuthCallbackMode,
+          oauthLoopbackPort: replaceConfig
+            ? updated.oauthLoopbackPort
+            : updated.oauthLoopbackPort ?? prev[idx].oauthLoopbackPort,
+          manualCallbackUrl: replaceConfig
+            ? updated.manualCallbackUrl
+            : updated.manualCallbackUrl ?? prev[idx].manualCallbackUrl,
+          callbackUrl: replaceConfig
+            ? updated.callbackUrl
+            : updated.callbackUrl ?? prev[idx].callbackUrl,
         };
         return next;
       });

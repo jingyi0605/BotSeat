@@ -4,6 +4,7 @@ pub mod acp_proxy;
 pub mod hub_client;
 pub mod image_generation;
 pub mod inference_routes;
+pub mod task_settings;
 pub mod transcription;
 pub mod usage;
 pub mod web_providers;
@@ -126,6 +127,11 @@ pub fn mount_model_gateway_routes(router: Router<AppState>) -> Router<AppState> 
         .route(
             "/api/server-settings/inference/test",
             post(inference_routes::test_inference_settings),
+        )
+        // Global Task Settings: executor profiles, graphical toggle & disabled tools (`Spec 005.3`)
+        .route(
+            "/api/server-settings/tasks",
+            get(task_settings::get_task_settings).patch(task_settings::patch_task_settings),
         )
         // 5-state OAuth / API Key auth sessions (`FP-062`)
         .route(

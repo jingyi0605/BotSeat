@@ -319,12 +319,14 @@ export interface PluginOAuthCallbackEvent {
   flowId: string;
   connectionId: string;
   scope: string;
+  redirectUri?: string | null;
   status: string;
   ok: boolean;
   code?: string | null;
   state?: string | null;
   error?: string | null;
   errorDescription?: string | null;
+  iss?: string | null;
 }
 
 export interface CliCommandOutcome {
@@ -374,6 +376,8 @@ export interface DeepLinkRouteEvent {
   code?: string | null;
   state?: string | null;
   error?: string | null;
+  errorDescription?: string | null;
+  iss?: string | null;
 }
 
 export interface FaviconFetchView {
@@ -654,6 +658,8 @@ export interface HostBridge {
     connectionId: string,
     force?: boolean,
     expectedState?: string,
+    loopbackPort?: number,
+    useDeepLink?: boolean,
   ): Promise<{
     flowId: string;
     connectionId: string;
@@ -1395,6 +1401,8 @@ export const hostBridge: HostBridge = {
     connectionId: string,
     force = false,
     expectedState?: string,
+    loopbackPort?: number,
+    useDeepLink?: boolean,
   ) {
     return invoke<{
       flowId: string;
@@ -1403,7 +1411,14 @@ export const hostBridge: HostBridge = {
       redirectUri: string;
       state: string;
       expiresInSecs: number;
-    }>("plugin_oauth_start", { scope, connectionId, force, expectedState });
+    }>("plugin_oauth_start", {
+      scope,
+      connectionId,
+      force,
+      expectedState,
+      loopbackPort,
+      useDeepLink,
+    });
   },
 
   async pluginOAuthCancel(flowId: string): Promise<boolean> {

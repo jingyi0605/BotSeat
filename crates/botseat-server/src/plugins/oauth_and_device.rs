@@ -22,20 +22,141 @@ use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use url::Url;
 use uuid::Uuid;
 
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
-use crate::plugins::{PendingOAuthState, PreparedFileTransfer, ensure_connection_owner};
+use crate::plugins::{
+    OAuthCallbackMode, PendingOAuthState, PreparedFileTransfer, ensure_connection_owner,
+};
 use crate::state::AppState;
 
 /// Hard QR code PNG Data URL limit: 70 KB (Requirement 4.4).
 pub const MAX_QR_DATA_URL_BYTES: usize = 70 * 1024;
 
+/// Fixed loopback redirect URI used when `oauthCallbackMode = manual` (user copies address bar).
+pub const MANUAL_OAUTH_REDIRECT: &str = "http://127.0.0.1:42813/callback";
+
+/// Desktop deep-link OAuth callback URI (`Spec 012` task 5.3).
+pub const DESKTOP_DEEP_LINK_OAUTH_REDIRECT: &str = "botseat://app/v1/oauth/callback";
+
 // -----------------------------------------------------------------------------
-// OAuth 2.1 + Strict CSP Callback Page + Manual Auth
+// OAuth 2.1 + Desktop Callback Mode + Strict CSP Callback Page + Manual Auth
 // -----------------------------------------------------------------------------
+
+pub fn configured_oauth_callback_mode(config: &Value) -> &'static str {
+    match config
+        .get("oauthCallbackMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        Some("desktop") => "desktop",
+        Some("server") => "server",
+        Some("manual") => "manual",
+        _ => "auto",
+    }
+}
+
+pub fn resolve_oauth_callback_mode(public_url: Option<&str>, config: &Value) -> OAuthCallbackMode {
+    match configured_oauth_callback_mode(config) {
+        "desktop" => OAuthCallbackMode::Desktop,
+        "server" => OAuthCallbackMode::Server,
+        "manual" => OAuthCallbackMode::Manual,
+        _ => {
+            if public_url
+                .and_then(|u| Url::parse(u.trim()).ok())
+                .is_some_and(|u| u.scheme() == "https")
+            {
+                OAuthCallbackMode::Server
+            } else {
+                OAuthCallbackMode::Manual
+            }
+        }
+    }
+}
+
+pub fn configured_oauth_loopback_port(config: &Value) -> u16 {
+    match config.get("oauthLoopbackPort").and_then(Value::as_u64) {
+        Some(0) => 0,
+        Some(p) if (1024..=65535).contains(&p) => p as u16,
+        _ => 0,
+    }
+}
+
+pub fn validate_oauth_callback_mode_setting(raw: &str) -> ApiResult<&'static str> {
+    match raw.trim() {
+        "auto" => Ok("auto"),
+        "desktop" => Ok("desktop"),
+        "server" => Ok("server"),
+        "manual" => Ok("manual"),
+        _ => Err(ApiError::bad_request(
+            "plugin_oauth_callback_mode_invalid",
+            "oauthCallbackMode must be one of: auto, desktop, server, manual",
+        )),
+    }
+}
+
+pub fn validate_oauth_loopback_port(port: u16) -> ApiResult<u16> {
+    if port == 0 || port >= 1024 {
+        Ok(port)
+    } else {
+        Err(ApiError::bad_request(
+            "plugin_oauth_port_invalid",
+            "oauthLoopbackPort must be 0 (automatic) or between 1024 and 65535",
+        ))
+    }
+}
+
+/// Validates that `raw` is an allowed desktop OAuth callback URI:
+/// - Loopback HTTP on `127.0.0.1:<port>/callback` with explicit port `1024..=65535`, or
+/// - Deep-link `botseat://app/v1/oauth/callback`.
+///
+/// The server never fetches this address; it is only passed as `redirect_uri` to the provider
+/// and matched when the desktop client posts the authorization code back.
+pub fn validate_desktop_redirect_uri(raw: &str) -> ApiResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2000 {
+        return Err(invalid_desktop_redirect_error());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| invalid_desktop_redirect_error())?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(invalid_desktop_redirect_error());
+    }
+    let is_loopback = parsed.scheme() == "http"
+        && parsed.host_str() == Some("127.0.0.1")
+        && parsed.port().is_some_and(|p| p >= 1024)
+        && parsed.path() == "/callback"
+        && parsed.as_str() == trimmed;
+    let is_deep_link = parsed.scheme() == "botseat"
+        && parsed.host_str() == Some("app")
+        && parsed.path() == "/v1/oauth/callback"
+        && parsed.as_str() == trimmed;
+    if is_loopback || is_deep_link {
+        Ok(parsed.to_string())
+    } else {
+        Err(invalid_desktop_redirect_error())
+    }
+}
+
+fn invalid_desktop_redirect_error() -> ApiError {
+    ApiError::bad_request(
+        "plugin_oauth_redirect_invalid",
+        "Use a desktop loopback callback on http://127.0.0.1:<port>/callback (port >= 1024) or botseat://app/v1/oauth/callback",
+    )
+}
+
+fn constant_time_str_eq(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    bool::from(left.as_bytes().ct_eq(right.as_bytes()))
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,13 +164,20 @@ pub struct StartOAuthRequest {
     pub authorization_endpoint: String,
     pub token_endpoint: Option<String>,
     pub client_id: String,
-    pub redirect_uri: String,
+    #[serde(default, alias = "redirectUrl")]
+    pub redirect_uri: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
     /// Optional client-supplied state (e.g. from Tauri loopback OAuth listener) so
     /// desktop loopback verification and server single-use state match exactly.
     #[serde(default)]
     pub state: Option<String>,
+    /// Optional explicit callback mode (`auto` | `desktop` | `server` | `manual`).
+    #[serde(default, alias = "callbackMode")]
+    pub oauth_callback_mode: Option<String>,
+    /// When true, replaces any in-progress OAuth state for this connection.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// `POST /api/plugin-connections/:id/authenticate`
@@ -70,6 +198,110 @@ pub async fn start_oauth(
     state
         .plugins
         .check_policy(&auth, Some(&conn.plugin_key), PluginPolicyAction::Connect)?;
+
+    let req_redirect = req
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let requested_mode = match req
+        .oauth_callback_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(validate_oauth_callback_mode_setting(raw)?),
+        None => None,
+    };
+
+    let callback_mode = match requested_mode {
+        Some("desktop") => OAuthCallbackMode::Desktop,
+        Some("server") => OAuthCallbackMode::Server,
+        Some("manual") => OAuthCallbackMode::Manual,
+        Some("auto") | None => match configured_oauth_callback_mode(&conn.config) {
+            "desktop" => OAuthCallbackMode::Desktop,
+            "server" => OAuthCallbackMode::Server,
+            "manual" => OAuthCallbackMode::Manual,
+            _ => {
+                if let Some(uri) = req_redirect {
+                    if validate_desktop_redirect_uri(uri).is_ok() {
+                        OAuthCallbackMode::Desktop
+                    } else {
+                        OAuthCallbackMode::Server
+                    }
+                } else {
+                    resolve_oauth_callback_mode(state.config.public_url.as_deref(), &conn.config)
+                }
+            }
+        },
+        _ => unreachable!(),
+    };
+
+    let final_redirect_uri = match callback_mode {
+        OAuthCallbackMode::Desktop => {
+            let Some(uri) = req_redirect else {
+                return Err(ApiError::conflict(
+                    "plugin_oauth_desktop_required",
+                    "Open this connection in the desktop app, or select Automatic or Server callback in connection settings.",
+                ));
+            };
+            validate_desktop_redirect_uri(uri)?
+        }
+        OAuthCallbackMode::Manual => req_redirect.unwrap_or(MANUAL_OAUTH_REDIRECT).to_owned(),
+        OAuthCallbackMode::Server => {
+            if let Some(uri) = req_redirect {
+                uri.to_owned()
+            } else if let Some(pub_url) = state.config.public_url.as_deref() {
+                format!(
+                    "{}/api/v0/plugin-oauth/callback",
+                    pub_url.trim_end_matches('/')
+                )
+            } else {
+                return Err(ApiError::bad_request(
+                    "plugin_oauth_redirect_invalid",
+                    "Server OAuth callback requires redirectUri or BOTSEAT_PUBLIC_URL",
+                ));
+            }
+        }
+    };
+
+    // If not forced and no custom state was provided, reuse an identical unexpired pending flow
+    // for the same connection/session/mode/redirectUri/endpoints/scope (aligned with OutcomeGo).
+    if !req.force && req.state.is_none() {
+        let now = Utc::now();
+        let existing = {
+            let guard = state.plugins.oauth_states.lock().expect("oauth_states");
+            guard.iter().find_map(|(st, pending)| {
+                if pending.connection_id == id
+                    && pending.owner_user_id == auth.user_id
+                    && pending.session_id == auth.session_id
+                    && pending.callback_mode == callback_mode
+                    && pending.redirect_uri == final_redirect_uri
+                    && pending.client_id == req.client_id
+                    && pending.scope == req.scope
+                    && pending.token_endpoint == req.token_endpoint
+                    && pending
+                        .authorization_url
+                        .starts_with(req.authorization_endpoint.trim())
+                    && pending.expires_at > now
+                {
+                    Some((st.clone(), pending.authorization_url.clone()))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((existing_state, existing_url)) = existing {
+            return Ok(Json(json!({
+                "authorizationUrl": existing_url,
+                "state": existing_state,
+                "codeChallengeMethod": "S256",
+                "oauthCallbackMode": callback_mode.as_str(),
+                "redirectUri": final_redirect_uri,
+            })));
+        }
+    }
 
     let mut raw_state = [0u8; 24];
     let mut raw_verifier = [0u8; 32];
@@ -115,7 +347,7 @@ pub async fn start_oauth(
         let mut qp = auth_url.query_pairs_mut();
         qp.append_pair("response_type", "code");
         qp.append_pair("client_id", &req.client_id);
-        qp.append_pair("redirect_uri", &req.redirect_uri);
+        qp.append_pair("redirect_uri", &final_redirect_uri);
         qp.append_pair("state", &oauth_state);
         qp.append_pair("code_challenge", &challenge);
         qp.append_pair("code_challenge_method", "S256");
@@ -132,26 +364,30 @@ pub async fn start_oauth(
         }
     }
 
-    state
-        .plugins
-        .oauth_states
-        .lock()
-        .expect("oauth_states")
-        .insert(
+    let authorization_url = auth_url.to_string();
+    {
+        let mut guard = state.plugins.oauth_states.lock().expect("oauth_states");
+        let now = Utc::now();
+        // Clean up expired entries and replace any previous pending attempt for this connection.
+        guard.retain(|_, v| v.connection_id != id && v.expires_at > now);
+        guard.insert(
             oauth_state.clone(),
             PendingOAuthState {
                 connection_id: id,
                 owner_user_id: auth.user_id.clone(),
                 session_id: auth.session_id.clone(),
                 code_verifier,
-                redirect_uri: req.redirect_uri,
+                redirect_uri: final_redirect_uri.clone(),
                 token_endpoint: req.token_endpoint,
                 client_id: req.client_id,
                 scope: req.scope,
+                callback_mode,
+                authorization_url: authorization_url.clone(),
                 // Aligned with OutcomeGo's 15-minute OAuth state lifetime.
-                expires_at: Utc::now() + Duration::minutes(15),
+                expires_at: now + Duration::minutes(15),
             },
         );
+    }
 
     repo.update_connection_state(
         id,
@@ -163,9 +399,11 @@ pub async fn start_oauth(
     .await?;
 
     Ok(Json(json!({
-        "authorizationUrl": auth_url.as_str(),
+        "authorizationUrl": authorization_url,
         "state": oauth_state,
         "codeChallengeMethod": "S256",
+        "oauthCallbackMode": callback_mode.as_str(),
+        "redirectUri": final_redirect_uri,
     })))
 }
 
@@ -173,17 +411,152 @@ pub async fn start_oauth(
 #[serde(rename_all = "camelCase")]
 pub struct OAuthCallbackRequest {
     pub state: String,
-    pub code: String,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub error_description: Option<String>,
+    #[serde(default, alias = "redirectUrl")]
+    pub redirect_uri: Option<String>,
+    #[serde(default, alias = "callbackMode")]
+    pub oauth_callback_mode: Option<String>,
+    #[serde(default)]
+    pub iss: Option<String>,
 }
 
 /// `POST /api/plugin-connections/:id/authenticate/callback`
+/// Exchanges an authorization code (or records a provider error/denial) returned from either
+/// a desktop loopback / `botseat://` callback (`oauthCallbackMode = desktop`) or a browser popup.
 pub async fn post_oauth_callback(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Uuid>,
     Json(req): Json<OAuthCallbackRequest>,
 ) -> ApiResult<Json<Value>> {
-    complete_oauth_exchange(&state, &auth, id, &req.state, &req.code).await
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    state
+        .plugins
+        .check_policy(&auth, Some(&conn.plugin_key), PluginPolicyAction::Connect)?;
+
+    let incoming_state = req.state.trim();
+    if incoming_state.is_empty() || incoming_state.len() > 4096 {
+        return Err(ApiError::bad_request(
+            "plugin_oauth_state_invalid",
+            "OAuth state is invalid, expired, or already consumed",
+        ));
+    }
+
+    let code_opt = req.code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let error_opt = req
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let iss_opt = req.iss.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if code_opt.is_some() == error_opt.is_some()
+        || code_opt.is_some_and(|c| c.len() > 8192)
+        || error_opt.is_some_and(|e| e.len() > 1000)
+        || iss_opt.is_some_and(|i| i.len() > 2000)
+    {
+        return Err(ApiError::bad_request(
+            "plugin_oauth_callback_invalid",
+            "Expected an authorization code or provider error.",
+        ));
+    }
+
+    let expected_mode = match req
+        .oauth_callback_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some("desktop") => Some(OAuthCallbackMode::Desktop),
+        Some("server") => Some(OAuthCallbackMode::Server),
+        Some("manual") => Some(OAuthCallbackMode::Manual),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "plugin_oauth_callback_mode_invalid",
+                "oauthCallbackMode must be one of: desktop, server, manual",
+            ));
+        }
+        None => None,
+    };
+
+    let req_redirect = req
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if expected_mode == Some(OAuthCallbackMode::Desktop)
+        && let Some(uri) = req_redirect
+    {
+        validate_desktop_redirect_uri(uri)?;
+    }
+
+    let pending = consume_pending_oauth_state(
+        &state,
+        &auth,
+        id,
+        incoming_state,
+        expected_mode,
+        req_redirect,
+    )?;
+
+    if let Some(oauth_err) = error_opt {
+        let cancelled = oauth_err == "access_denied";
+        if cancelled {
+            let updated = repo
+                .update_connection_state(
+                    id,
+                    PluginConnectionStatus::Disconnected,
+                    &conn.config,
+                    None,
+                    None,
+                )
+                .await?
+                .unwrap_or(conn);
+            return Ok(Json(json!({
+                "authenticated": false,
+                "cancelled": true,
+                "error": oauth_err,
+                "connection": updated,
+            })));
+        }
+        let desc = req
+            .error_description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|d| redact_text(d, &[incoming_state]))
+            .unwrap_or_else(|| format!("Provider returned OAuth error: {oauth_err}"));
+        let updated = repo
+            .update_connection_state(
+                id,
+                PluginConnectionStatus::Error,
+                &conn.config,
+                None,
+                Some(&desc),
+            )
+            .await?
+            .unwrap_or(conn);
+        return Ok(Json(json!({
+            "authenticated": false,
+            "cancelled": false,
+            "error": oauth_err,
+            "errorDescription": desc,
+            "connection": updated,
+        })));
+    }
+
+    complete_oauth_exchange_with_pending(&state, &conn, pending, code_opt.unwrap()).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -320,11 +693,21 @@ pub async fn post_manual_auth(
     ))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelOAuthRequest {
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default, alias = "redirectUrl")]
+    pub redirect_uri: Option<String>,
+}
+
 /// `POST /api/plugin-connections/:id/authenticate/cancel`
 pub async fn cancel_oauth(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Uuid>,
+    body: Option<Json<CancelOAuthRequest>>,
 ) -> ApiResult<Json<Value>> {
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let conn = repo.get_connection(id).await?.ok_or_else(|| {
@@ -339,12 +722,46 @@ pub async fn cancel_oauth(
         Some(&conn.plugin_key),
         PluginPolicyAction::Disconnect,
     )?;
-    state
-        .plugins
-        .oauth_states
-        .lock()
-        .expect("oauth_states")
-        .retain(|_, v| v.connection_id != id);
+    let cancel_req = body.map(|Json(v)| v).unwrap_or_default();
+    if let Some(target_state) = cancel_req
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let target_redirect = cancel_req
+            .redirect_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut guard = state.plugins.oauth_states.lock().expect("oauth_states");
+        let matched_key = guard.iter().find_map(|(k, v)| {
+            let redirect_ok = target_redirect.is_none_or(|r| v.redirect_uri == r);
+            if constant_time_str_eq(k, target_state)
+                && v.connection_id == id
+                && v.owner_user_id == auth.user_id
+                && v.session_id == auth.session_id
+                && redirect_ok
+            {
+                Some(k.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(k) = matched_key {
+            guard.remove(&k);
+        } else {
+            // Stale or non-matching state must NOT downgrade an active or already-ready connection.
+            return Ok(Json(json!({ "cancelled": false })));
+        }
+    } else {
+        state
+            .plugins
+            .oauth_states
+            .lock()
+            .expect("oauth_states")
+            .retain(|_, v| v.connection_id != id);
+    }
     repo.update_connection_state(
         id,
         PluginConnectionStatus::Disconnected,
@@ -357,7 +774,7 @@ pub async fn cancel_oauth(
 }
 
 /// Public `GET /api/plugin-oauth/callback` browser landing page:
-/// - Rejects duplicate `state` or `code` query parameters
+/// - Rejects duplicate `state`, `code`, `error`, or `iss` query parameters
 /// - Sets strict CSP (`script-src 'nonce-<random>'`, `frame-ancestors 'none'`),
 ///   `Referrer-Policy: no-referrer`, `Cache-Control: no-store`
 /// - Calls `history.replaceState` to scrub `code`/`state` from browser URL bar/history.
@@ -368,16 +785,39 @@ pub async fn get_oauth_callback_page(RawQuery(raw_query): RawQuery) -> Response 
         .collect();
     let state_count = pairs.iter().filter(|(k, _)| k == "state").count();
     let code_count = pairs.iter().filter(|(k, _)| k == "code").count();
+    let error_count = pairs.iter().filter(|(k, _)| k == "error").count();
+    let iss_count = pairs.iter().filter(|(k, _)| k == "iss").count();
 
     let mut nonce_bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut nonce_bytes);
     let nonce = hex::encode(nonce_bytes);
 
-    let (status, message) = if state_count != 1 || code_count != 1 {
+    let valid_params = state_count == 1
+        && code_count <= 1
+        && error_count <= 1
+        && iss_count <= 1
+        && (code_count == 1) != (error_count == 1);
+
+    let (status, message) = if !valid_params {
         (
             StatusCode::BAD_REQUEST,
             "OAuth callback parameters are invalid or duplicated. Please retry authentication.",
         )
+    } else if error_count == 1 {
+        let is_denied = pairs
+            .iter()
+            .any(|(k, v)| k == "error" && v == "access_denied");
+        if is_denied {
+            (
+                StatusCode::OK,
+                "Authorization cancelled. You may close this window and return to BotSeat.",
+            )
+        } else {
+            (
+                StatusCode::OK,
+                "Could not finish sign-in. Return to BotSeat for connection details and try again.",
+            )
+        }
     } else {
         (
             StatusCode::OK,
@@ -391,8 +831,11 @@ try {
   var params = new URLSearchParams(window.location.search);
   var st = params.get("state");
   var cd = params.get("code");
-  if (st && cd && window.opener && !window.opener.closed) {
-    window.opener.postMessage({ type: "botseat:plugin-oauth-callback", state: st, code: cd }, window.location.origin);
+  var er = params.get("error");
+  var desc = params.get("error_description");
+  var iss = params.get("iss");
+  if (st && (cd || er) && window.opener && !window.opener.closed) {
+    window.opener.postMessage({ type: "botseat:plugin-oauth-callback", state: st, code: cd || undefined, error: er || undefined, errorDescription: desc || undefined, iss: iss || undefined }, window.location.origin);
   }
 } catch (_) {}
 "#
@@ -431,6 +874,64 @@ try {
     resp
 }
 
+/// Validates and consumes a single-use `PendingOAuthState` using constant-time state comparison.
+fn consume_pending_oauth_state(
+    state: &AppState,
+    auth: &AuthContext,
+    connection_id: Uuid,
+    incoming_state: &str,
+    expected_mode: Option<OAuthCallbackMode>,
+    expected_redirect_uri: Option<&str>,
+) -> ApiResult<PendingOAuthState> {
+    let mut guard = state.plugins.oauth_states.lock().expect("oauth_states");
+    let matched_key = guard
+        .keys()
+        .find(|k| constant_time_str_eq(k, incoming_state))
+        .cloned();
+    let Some(key) = matched_key else {
+        return Err(ApiError::bad_request(
+            "plugin_oauth_state_invalid",
+            "OAuth state is invalid, expired, or already consumed",
+        ));
+    };
+
+    let pending = guard.get(&key).expect("key exists");
+    if Utc::now() > pending.expires_at {
+        guard.remove(&key);
+        return Err(ApiError::bad_request(
+            "plugin_oauth_state_invalid",
+            "OAuth state does not match initiating session or has expired",
+        ));
+    }
+    if pending.connection_id != connection_id
+        || pending.owner_user_id != auth.user_id
+        || pending.session_id != auth.session_id
+    {
+        return Err(ApiError::bad_request(
+            "plugin_oauth_state_invalid",
+            "OAuth state does not match initiating session or has expired",
+        ));
+    }
+    if let Some(mode) = expected_mode
+        && pending.callback_mode != mode
+    {
+        return Err(ApiError::bad_request(
+            "plugin_oauth_session_changed",
+            "Authorization belongs to a different callback mode. Start sign-in again.",
+        ));
+    }
+    if let Some(uri) = expected_redirect_uri
+        && pending.redirect_uri != uri
+    {
+        return Err(ApiError::bad_request(
+            "plugin_oauth_session_changed",
+            "Authorization callback URI does not match the active sign-in session. Start sign-in again.",
+        ));
+    }
+
+    Ok(guard.remove(&key).expect("validated key exists"))
+}
+
 async fn complete_oauth_exchange(
     state: &AppState,
     auth: &AuthContext,
@@ -438,31 +939,7 @@ async fn complete_oauth_exchange(
     oauth_state: &str,
     code: &str,
 ) -> ApiResult<Json<Value>> {
-    // Single-use state consumption
-    let pending = state
-        .plugins
-        .oauth_states
-        .lock()
-        .expect("oauth_states")
-        .remove(oauth_state)
-        .ok_or_else(|| {
-            ApiError::bad_request(
-                "plugin_oauth_state_invalid",
-                "OAuth state is invalid, expired, or already consumed",
-            )
-        })?;
-
-    if pending.connection_id != connection_id
-        || pending.owner_user_id != auth.user_id
-        || pending.session_id != auth.session_id
-        || Utc::now() > pending.expires_at
-    {
-        return Err(ApiError::bad_request(
-            "plugin_oauth_state_invalid",
-            "OAuth state does not match initiating session or has expired",
-        ));
-    }
-
+    let pending = consume_pending_oauth_state(state, auth, connection_id, oauth_state, None, None)?;
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let conn = repo.get_connection(connection_id).await?.ok_or_else(|| {
         ApiError::not_found(
@@ -470,6 +947,17 @@ async fn complete_oauth_exchange(
             "Plugin connection not found",
         )
     })?;
+    complete_oauth_exchange_with_pending(state, &conn, pending, code).await
+}
+
+async fn complete_oauth_exchange_with_pending(
+    state: &AppState,
+    conn: &botseat_core::models::PluginConnection,
+    pending: PendingOAuthState,
+    code: &str,
+) -> ApiResult<Json<Value>> {
+    let connection_id = conn.id;
+    let repo = Spec010PluginRepo::new(state.pool.clone());
 
     let token_payload = if let Some(ref token_url) = pending.token_endpoint {
         let client = reqwest::Client::builder()
@@ -477,7 +965,7 @@ async fn complete_oauth_exchange(
             .build()
             .map_err(|e| ApiError::unavailable("oauth_exchange_failed", e.to_string()))?;
         let existing_secrets = repo
-            .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+            .decrypt_connection_secrets(conn, &state.config.auth_secret)
             .await
             .unwrap_or_else(|_| json!({}));
         let client_secret = existing_secrets
@@ -537,7 +1025,7 @@ async fn complete_oauth_exchange(
     };
 
     let mut secrets = repo
-        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+        .decrypt_connection_secrets(conn, &state.config.auth_secret)
         .await
         .unwrap_or_else(|_| json!({}));
     let existing_rt = extract_refresh_token(&secrets);
@@ -605,6 +1093,10 @@ async fn complete_oauth_exchange(
         if let Some(ref subj) = new_subject {
             meta.insert("subject".to_owned(), json!(subj));
         }
+        meta.insert(
+            "callbackMode".to_owned(),
+            json!(pending.callback_mode.as_str()),
+        );
         cfg_obj.insert("oauthMeta".to_owned(), Value::Object(meta));
     }
 
@@ -625,7 +1117,7 @@ async fn complete_oauth_exchange(
             None,
         )
         .await?
-        .unwrap_or(conn);
+        .unwrap_or_else(|| conn.clone());
 
     Ok(Json(
         json!({ "authenticated": true, "connection": updated }),
@@ -1577,4 +2069,94 @@ pub async fn execute_file_transfer(
 
     transfer.status = "completed".to_owned();
     Ok(Json(json!({ "transfer": transfer.clone() })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_desktop_loopback_and_deep_link_redirect_uris() {
+        assert_eq!(
+            validate_desktop_redirect_uri("http://127.0.0.1:41234/callback").unwrap(),
+            "http://127.0.0.1:41234/callback"
+        );
+        assert_eq!(
+            validate_desktop_redirect_uri("botseat://app/v1/oauth/callback").unwrap(),
+            "botseat://app/v1/oauth/callback"
+        );
+
+        for invalid in [
+            "",
+            "https://evil.example/callback",
+            "http://localhost:41234/callback",
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:80/callback",
+            "http://127.0.0.1:1023/callback",
+            "http://127.0.0.1:41234/other",
+            "http://127.0.0.1:41234/callback?foo=1",
+            "http://127.0.0.1:41234/callback#frag",
+            "http://user:pass@127.0.0.1:41234/callback",
+            "botseat://other/v1/oauth/callback",
+            "botseat://app/v1/settings",
+            "botseat://app/v1/oauth/callback?code=1",
+        ] {
+            let err = validate_desktop_redirect_uri(invalid).unwrap_err();
+            let ApiError::Core(core_err) = err else {
+                panic!("expected Core error for input={invalid}");
+            };
+            assert_eq!(
+                core_err.to_envelope().error.code,
+                "plugin_oauth_redirect_invalid",
+                "input={invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_oauth_callback_mode_and_validates_settings() {
+        assert_eq!(
+            resolve_oauth_callback_mode(Some("https://botseat.example.com"), &json!({})),
+            OAuthCallbackMode::Server
+        );
+        assert_eq!(
+            resolve_oauth_callback_mode(Some("http://127.0.0.1:8787"), &json!({})),
+            OAuthCallbackMode::Manual
+        );
+        assert_eq!(
+            resolve_oauth_callback_mode(None, &json!({ "oauthCallbackMode": "desktop" })),
+            OAuthCallbackMode::Desktop
+        );
+        assert_eq!(
+            resolve_oauth_callback_mode(
+                Some("https://botseat.example.com"),
+                &json!({ "oauthCallbackMode": "manual" })
+            ),
+            OAuthCallbackMode::Manual
+        );
+
+        assert_eq!(
+            validate_oauth_callback_mode_setting("desktop").unwrap(),
+            "desktop"
+        );
+        assert!(validate_oauth_callback_mode_setting("invalid").is_err());
+
+        assert_eq!(validate_oauth_loopback_port(0).unwrap(), 0);
+        assert_eq!(validate_oauth_loopback_port(41234).unwrap(), 41234);
+        assert!(validate_oauth_loopback_port(80).is_err());
+        assert!(validate_oauth_loopback_port(1023).is_err());
+    }
+
+    #[test]
+    fn constant_time_state_comparison_matches_exact_strings() {
+        assert!(constant_time_str_eq(
+            "state-abc-12345678",
+            "state-abc-12345678"
+        ));
+        assert!(!constant_time_str_eq(
+            "state-abc-12345678",
+            "state-abc-12345679"
+        ));
+        assert!(!constant_time_str_eq("short", "longer-string"));
+    }
 }

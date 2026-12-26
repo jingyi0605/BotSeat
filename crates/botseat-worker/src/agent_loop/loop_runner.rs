@@ -23,6 +23,7 @@ use botseat_core::sandbox::{
     compute_output_token_budget, normalize_tool_arguments, settle_interrupted_tool_calls,
     wrap_untrusted_tool_output,
 };
+use botseat_core::subagent::{is_task_tool_enabled, is_task_tool_enabled_in_namespace};
 use botseat_core::tool_contracts::{
     ToolContractRegistry, canonical_json_string, is_strictly_read_only_tool, sha256_short_hex,
 };
@@ -85,6 +86,7 @@ pub struct DynamicToolCatalog {
     static_tools: Vec<ToolDescriptor>,
     lazy_namespaces: BTreeMap<String, Vec<ToolDescriptor>>,
     lazy_namespace_meta: BTreeMap<String, DynamicNamespaceMeta>,
+    disabled_tools: BTreeSet<String>,
 }
 
 fn tool_find_tools() -> ToolDescriptor {
@@ -291,6 +293,12 @@ impl DynamicToolCatalog {
         self.lazy_namespace_meta.remove(namespace);
     }
 
+    /// Pin the Epoch's globally disabled tool identifiers before constructing the immutable turn
+    /// tool catalog (`Spec 005.3`). Never called mid-turn.
+    pub fn set_disabled_tools(&mut self, disabled: BTreeSet<String>) {
+        self.disabled_tools = disabled;
+    }
+
     pub fn is_mcp_namespace(&self, namespace: &str) -> bool {
         self.lazy_namespace_meta
             .get(namespace)
@@ -317,6 +325,7 @@ impl DynamicToolCatalog {
                     .filter(|t| {
                         (sandbox_enabled || !t.requires_sandbox)
                             && allowed.is_none_or(|a| a.contains(&t.name))
+                            && is_task_tool_enabled_in_namespace(&self.disabled_tools, ns, &t.name)
                     })
                     .count();
                 if count == 0 && !non_ready_mcp {
@@ -398,6 +407,11 @@ impl DynamicToolCatalog {
                         .filter(|t| {
                             (sandbox_enabled || !t.requires_sandbox)
                                 && allowed.is_none_or(|a| a.contains(&t.name))
+                                && is_task_tool_enabled_in_namespace(
+                                    &self.disabled_tools,
+                                    ns,
+                                    &t.name,
+                                )
                         })
                         .collect()
                 })
@@ -428,7 +442,11 @@ impl DynamicToolCatalog {
                     None,
                 );
             };
-            if self.static_tools.iter().any(|t| t.name == tname) {
+            if self
+                .static_tools
+                .iter()
+                .any(|t| t.name == tname && is_task_tool_enabled(&self.disabled_tools, &t.name))
+            {
                 return (
                     json!({
                         "ok": true,
@@ -621,6 +639,7 @@ impl DynamicToolCatalog {
             .filter(|t| {
                 (sandbox_enabled || !t.requires_sandbox)
                     && allowed.is_none_or(|a| a.contains(&t.name))
+                    && is_task_tool_enabled(&self.disabled_tools, &t.name)
             })
             .cloned()
             .collect();
@@ -815,6 +834,8 @@ pub struct AgentTurnConfig {
     /// Optional frozen sandbox-tool visibility flag pinned for the current Compaction Epoch so
     /// temporary sandbox disconnects never mutate top-level `tools`.
     pub freeze_sandbox_tools: Option<bool>,
+    /// Globally disabled tool identifiers pinned for this Epoch/turn (`Spec 005.3`).
+    pub disabled_tools: BTreeSet<String>,
 }
 
 impl Default for AgentTurnConfig {
@@ -833,6 +854,7 @@ impl Default for AgentTurnConfig {
             allowed_tools: None,
             visible_find_tools_in_history: BTreeMap::new(),
             freeze_sandbox_tools: None,
+            disabled_tools: BTreeSet::new(),
         }
     }
 }
@@ -986,6 +1008,7 @@ impl NativeAgentLoop {
         if !self.sandbox.supports_screen() {
             self.catalog.remove_lazy_category("desktop");
         }
+        self.catalog.set_disabled_tools(cfg.disabled_tools.clone());
         let allowed_set: Option<BTreeSet<String>> = cfg
             .allowed_tools
             .as_ref()
@@ -998,6 +1021,9 @@ impl NativeAgentLoop {
             .visible_tools_filtered(sandbox_enabled, allowed_set.as_ref());
         if let Some(custom) = &self.custom_tools {
             for extra in custom.extra_tools() {
+                if !is_task_tool_enabled(&cfg.disabled_tools, &extra.name) {
+                    continue;
+                }
                 if let Some(ref allow) = allowed_set
                     && !allow.contains(&extra.name)
                 {
@@ -1243,6 +1269,21 @@ impl NativeAgentLoop {
                                 )),
                             };
                         }
+                        if !is_task_tool_enabled_in_namespace(&cfg.disabled_tools, &ns, &tname) {
+                            return PreparedCall {
+                                idx,
+                                raw_call_id: call.call_id.clone(),
+                                raw_tool_name: call.tool_name.clone(),
+                                effective_namespace: ns,
+                                effective_tool_name: tname.clone(),
+                                effective_args: norm,
+                                is_mcp_target: false,
+                                unwrap_error: Some(CoreError::forbidden(
+                                    "tool_disabled",
+                                    format!("Tool '{tname}' is disabled by workspace task settings"),
+                                )),
+                            };
+                        }
                         let is_mcp = self.catalog.is_mcp_namespace(&ns) || tname.contains(':');
                         match repair_lenient_tool_arguments(norm.get("arguments")) {
                             Ok(repaired) => PreparedCall {
@@ -1267,6 +1308,24 @@ impl NativeAgentLoop {
                             },
                         }
                     } else {
+                        if !is_task_tool_enabled(&cfg.disabled_tools, &call.tool_name) {
+                            return PreparedCall {
+                                idx,
+                                raw_call_id: call.call_id.clone(),
+                                raw_tool_name: call.tool_name.clone(),
+                                effective_namespace: String::new(),
+                                effective_tool_name: call.tool_name.clone(),
+                                effective_args: norm,
+                                is_mcp_target: false,
+                                unwrap_error: Some(CoreError::forbidden(
+                                    "tool_disabled",
+                                    format!(
+                                        "Tool '{}' is disabled by workspace task settings",
+                                        call.tool_name
+                                    ),
+                                )),
+                            };
+                        }
                         let is_mcp = call.tool_name.contains(':')
                             || matches!(
                                 call.tool_name.as_str(),
@@ -2080,10 +2139,22 @@ impl NativeAgentLoop {
                 }
             }
             "Screenshot" => {
+                if self.catalog.namespace_meta("desktop").is_none() {
+                    return Err(CoreError::forbidden(
+                        "graphical_worker_unavailable",
+                        "Desktop graphical tools are unavailable or disabled by workspace task settings",
+                    ));
+                }
                 let png = self.sandbox.screen_screenshot(handle).await?;
                 format_inspected_image_output("Captured cloud computer desktop screenshot", &png)
             }
             "Computer" => {
+                if self.catalog.namespace_meta("desktop").is_none() {
+                    return Err(CoreError::forbidden(
+                        "graphical_worker_unavailable",
+                        "Desktop graphical tools are unavailable or disabled by workspace task settings",
+                    ));
+                }
                 let is_pure_screenshot = args
                     .get("action")
                     .and_then(|v| v.as_str())
@@ -2111,6 +2182,12 @@ impl NativeAgentLoop {
                 )
             }
             name if name.starts_with("browser_") => {
+                if self.catalog.namespace_meta("browser").is_none() {
+                    return Err(CoreError::forbidden(
+                        "graphical_worker_unavailable",
+                        "Browser tools are unavailable or disabled by workspace task settings",
+                    ));
+                }
                 let out = self.sandbox.browser_call(handle, name, args).await?;
                 if name == "browser_take_screenshot" {
                     let b64_opt = out

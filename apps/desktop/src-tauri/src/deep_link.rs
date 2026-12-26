@@ -47,6 +47,8 @@ pub enum DeepLinkRoute {
         code: Option<String>,
         state: Option<String>,
         error: Option<String>,
+        error_description: Option<String>,
+        iss: Option<String>,
     },
 }
 
@@ -81,7 +83,12 @@ fn is_safe_identifier(value: &str) -> bool {
 /// Strictly validates and parses `botseat://app/v1/...` deep links against an explicit allowlist.
 pub fn parse_deep_link(raw_url: &str) -> DesktopResult<DeepLinkRoute> {
     let trimmed = raw_url.trim();
-    if trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
+    let max_len = if trimmed.starts_with("botseat://app/v1/oauth/callback") {
+        16_384
+    } else {
+        2048
+    };
+    if trimmed.len() > max_len || trimmed.chars().any(|c| c.is_control()) {
         return Err(DesktopError::new(
             "INVALID_DEEP_LINK",
             "Deep link contains invalid control characters or exceeds length limit",
@@ -98,7 +105,13 @@ pub fn parse_deep_link(raw_url: &str) -> DesktopResult<DeepLinkRoute> {
         ));
     }
 
-    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    let mut param_counts: HashMap<String, usize> = HashMap::new();
+    let mut params: HashMap<String, String> = HashMap::new();
+    for (k, v) in parsed.query_pairs() {
+        let key = k.into_owned();
+        *param_counts.entry(key.clone()).or_insert(0) += 1;
+        params.insert(key, v.into_owned());
+    }
 
     match parsed.path() {
         "/v1/settings" => {
@@ -154,12 +167,74 @@ pub fn parse_deep_link(raw_url: &str) -> DesktopResult<DeepLinkRoute> {
             }
             Ok(DeepLinkRoute::Outcomes { outcome_id })
         }
-        "/v1/oauth/callback" => Ok(DeepLinkRoute::OAuthCallback {
-            flow_id: params.get("flowId").cloned(),
-            code: params.get("code").cloned(),
-            state: params.get("state").cloned(),
-            error: params.get("error").cloned(),
-        }),
+        "/v1/oauth/callback" => {
+            if [
+                "flowId",
+                "code",
+                "state",
+                "error",
+                "error_description",
+                "iss",
+            ]
+            .iter()
+            .any(|k| param_counts.get(*k).copied().unwrap_or(0) > 1)
+            {
+                return Err(DesktopError::new(
+                    "INVALID_DEEP_LINK",
+                    "Duplicate OAuth callback query parameters are not permitted",
+                ));
+            }
+            let flow_id = params
+                .get("flowId")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(ref fid) = flow_id {
+                if !is_safe_identifier(fid) {
+                    return Err(DesktopError::new("INVALID_DEEP_LINK", "Invalid flowId"));
+                }
+            }
+            let state = params
+                .get("state")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let code = params
+                .get("code")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let error = params
+                .get("error")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let error_description = params
+                .get("error_description")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let iss = params
+                .get("iss")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if state.is_none()
+                || code.is_some() == error.is_some()
+                || state.as_ref().is_some_and(|s| s.len() > 4096)
+                || code.as_ref().is_some_and(|c| c.len() > 8192)
+                || error.as_ref().is_some_and(|e| e.len() > 1000)
+                || error_description.as_ref().is_some_and(|d| d.len() > 1000)
+                || iss.as_ref().is_some_and(|i| i.len() > 2000)
+            {
+                return Err(DesktopError::new(
+                    "INVALID_DEEP_LINK",
+                    "OAuth callback deep link must contain state and either code or error",
+                ));
+            }
+            Ok(DeepLinkRoute::OAuthCallback {
+                flow_id,
+                code,
+                state,
+                error,
+                error_description,
+                iss,
+            })
+        }
         other => Err(DesktopError::new(
             "INVALID_DEEP_LINK",
             format!("Deep link route '{other}' is not allowlisted"),
@@ -178,9 +253,38 @@ pub fn buffer_cold_start_deep_link(app: &AppHandle, raw_url: &str) -> DesktopRes
 
 /// Validates and dispatches a live runtime deep link strictly to the `main` window without
 /// re-buffering into cold-start pending state (prevents duplicate replay on remount).
+/// When an `OAuthCallback` deep link matches an active `DesktopPluginOAuth` flow, it resolves
+/// that flow directly (emitting `plugin-oauth:result`) and suppresses redundant `deep-link:open`.
 pub fn dispatch_deep_link(app: &AppHandle, raw_url: &str) -> DesktopResult<DeepLinkRoute> {
     let route = parse_deep_link(raw_url)?;
     focus_main_window(app);
+    if let DeepLinkRoute::OAuthCallback {
+        ref flow_id,
+        ref code,
+        ref state,
+        ref error,
+        ref error_description,
+        ref iss,
+    } = route
+    {
+        if let (Some(oauth), Some(st)) = (
+            app.try_state::<crate::plugin_oauth::DesktopPluginOAuth>(),
+            state.as_ref(),
+        ) {
+            let consumed =
+                oauth.complete_from_deep_link(crate::plugin_oauth::DeepLinkOAuthDelivery {
+                    flow_id: flow_id.clone(),
+                    state: st.clone(),
+                    code: code.clone(),
+                    error: error.clone(),
+                    error_description: error_description.clone(),
+                    iss: iss.clone(),
+                });
+            if consumed {
+                return Ok(route);
+            }
+        }
+    }
     let _ = app.emit_to(MAIN_WINDOW_LABEL, DEEP_LINK_OPEN_EVENT, &route);
     Ok(route)
 }
@@ -227,9 +331,31 @@ mod tests {
             "botseat://app/v1/settings?id=../../etc/passwd",
             "botseat://app/v1/chat?channelId=../../secret",
             "botseat://app/v1/settings\r\nInjected",
+            "botseat://app/v1/oauth/callback?state=s1",
+            "botseat://app/v1/oauth/callback?state=s1&code=c1&error=access_denied",
+            "botseat://app/v1/oauth/callback?state=s1&code=c1&code=c2",
         ] {
             let err = parse_deep_link(bad).unwrap_err();
             assert_eq!(err.code, "INVALID_DEEP_LINK");
         }
+    }
+
+    #[test]
+    fn parses_valid_oauth_callback_deep_link() {
+        let parsed = parse_deep_link(
+            "botseat://app/v1/oauth/callback?code=abc123&state=state_0123456789abcdef&iss=https%3A%2F%2Fauth.example",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            DeepLinkRoute::OAuthCallback {
+                flow_id: None,
+                code: Some("abc123".into()),
+                state: Some("state_0123456789abcdef".into()),
+                error: None,
+                error_description: None,
+                iss: Some("https://auth.example".into()),
+            }
+        );
     }
 }

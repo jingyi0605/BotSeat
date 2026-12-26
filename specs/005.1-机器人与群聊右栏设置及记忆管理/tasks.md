@@ -4,7 +4,7 @@
 
 ## 这份文档是干什么的
 
-这份任务清单把 `Spec 005.1` 拆成 5 个清晰阶段，每一步都写清楚改哪些文件、做到什么程度算完成、怎么验证，方便逐步施工并在完成后逐项回写状态。
+这份任务清单把 `Spec 005.1` 拆成 6 个清晰阶段，每一步都写清楚改哪些文件、做到什么程度算完成、怎么验证，方便逐步施工并在完成后逐项回写状态。
 
 ## 状态说明
 
@@ -24,6 +24,7 @@
 3. 阶段 3：多模式右栏（机器人设置 + 群聊设置 + 例程编辑）
 4. 阶段 4：记忆管理系统弹窗与身份修订历史联动
 5. 阶段 5：自动化测试、实机业务验收与独立 Agent 复核闭环
+6. 阶段 6：聊天内共享机器人角色模板卡片（前后端闭环与实机验收）
 
 ---
 
@@ -399,3 +400,118 @@
     - 独立复核报告与最终全量检查命令输出。
   - 对应需求：`requirements.md` 全部需求
   - 对应设计：`design.md` 全文
+
+---
+
+## 阶段 6：聊天内共享机器人角色模板卡片
+
+- [x] 6.1 补齐服务端 `bot-template` 状态流转、幂等导入与企业空间合规逻辑
+  - 状态：DONE
+  - 这一步到底做什么：升级 `crates/botseat-server/src/spec005/bots.rs` 中的 `get_message_bot_template_recipe` 与 `install_bot_template_from_message`，使其完整支持 `import`/`publish`/`unpublish`、兼容 `botTemplateRecipe` 与 `template.recipe`、`IdempotencyRepo` 幂等 `clientId`、同 Bot 旧发布自动下线、单所有者独立建号与 `create_and_register_enterprise_bot` 企业登记，以及企业空间 25 字段剥离与零公开链接。
+  - 做完你能看到什么：服务端 `POST /api/channel-messages/{mid}/bot-template` 与 `GET /api/channel-messages/{mid}/bot-template/recipe` 完整对齐 `OutcomeGo` 语义且 100% 兼容既有接口与测试。
+  - 先依赖什么：阶段 5 完成
+  - 开始前先看：
+    - `requirements.md` 需求 9
+    - `design.md` §9.1、§9.2
+  - 主要改哪里：
+    - `crates/botseat-server/src/spec005/bots.rs`
+    - `crates/botseat-server/tests/spec005_bot_template_card.rs`（新建 PG17 集成测试）
+  - 这一步先不做什么：不新增数据库迁移，不改动其他 Agent 负责的 `internal_tools.rs` 或 `enterprise/**`。
+  - 怎么算完成：
+    1. 支持 `action: "import" | "publish" | "unpublish"` 及缺省 `action` 兼容导入。
+    2. 重复 `clientId` 幂等返回同一 `botId`，绝不重复创建机器人；导入机器人 `owner_user_id` 恒为当前调用者且企业空间强制清空模型配置。
+    3. `publish` 自动下线同 Bot 旧版 `published` 卡片并写入 `channel.message.updated`；`unpublish` 清空 `shareUrl` 并阻断后续导入。
+    4. 临时 PG17 集成测试 `spec005_bot_template_card` 与既有 `spec005_stage1_bot_memory_skills` 全绿。
+  - 怎么验证：
+    - `HEAVY_OWNER=S3 /tmp/botseat-agent-tools/heavy.sh bash scripts/test-db.sh --test spec005_bot_template_card --test spec005_stage1_bot_memory_skills`
+  - 对应需求：`requirements.md` 需求 9
+  - 对应设计：`design.md` §9.1、§9.2
+
+- [x] 6.2 扩展前端类型、API 客户端、Demo 适配器与双语词典
+  - 状态：DONE
+  - 这一步到底做什么：在 `types.ts`、`api-client.ts`、`demo-adapter.ts` 补齐 `bot_template` 卡片类型、元数据映射、`mutateSharedTemplate` / `getSharedTemplateRecipe` 方法，并在 `zh-CN.ts` 与 `en-US.ts` 补齐全部中英文文案。
+  - 做完你能看到什么：桌面端拉取聊天历史时自动将有效 `bot-template` 机器人消息映射为强类型 `ChatInteractiveCard`，且在线/演示模式均具备完整接口。
+  - 先依赖什么：6.1
+  - 开始前先看：
+    - `requirements.md` 需求 9
+    - `design.md` §9.1、§9.3
+  - 主要改哪里：
+    - `apps/desktop/src/lib/types.ts`
+    - `apps/desktop/src/lib/api-client.ts`
+    - `apps/desktop/src/lib/demo-adapter.ts`
+    - `apps/desktop/src/i18n/zh-CN.ts`
+    - `apps/desktop/src/i18n/en-US.ts`
+  - 这一步先不做什么：暂不渲染最终卡片 UI。
+  - 怎么算完成：
+    1. `mapMetadataToInteractiveCard` 正确映射 `botTemplateRecipe` 与 `template.recipe`，忽略用户消息与无 recipe 的占位元数据。
+    2. `WorkspaceApi`、`HttpWorkspaceApi` 与 `DemoWorkspaceApi` 实现 `mutateSharedTemplate` 和 `getSharedTemplateRecipe`。
+    3. `zh-CN.ts` 与 `en-US.ts` 键集合完全对齐。
+  - 怎么验证：
+    - `npx tsc --noEmit` 通过。
+  - 对应需求：`requirements.md` 需求 9
+  - 对应设计：`design.md` §9.1、§9.3
+
+- [x] 6.3 实现桌面端 `SharedTemplateCard`、`TemplateDetailsModal` 并接入 `ChatCards` 与 `ChatView`
+  - 状态：DONE
+  - 这一步到底做什么：基于组件画廊液态玻璃原语实现聊天内共享角色模板卡片与只读层级详情弹窗，接入 `ChatCardRenderer` 和 `ChatView`，支持发布/取消发布、幂等导入、进度/完成态、刷新侧栏并跳转新机器人、下载模板 JSON 与企业空间合规提示。
+  - 做完你能看到什么：用户在聊天时间线可直接看到美观的共享角色模板卡片，点开查看角色指令/记忆/技能/例程/插件，点击导入创建自己的新机器人并一键跳转对话。
+  - 先依赖什么：6.2
+  - 开始前先看：
+    - `requirements.md` 需求 9
+    - `design.md` §9.3
+    - `apps/desktop/src/app/showcase/ComponentsTab.tsx`、`TokensTab.tsx`
+  - 主要改哪里：
+    - `apps/desktop/src/features/chat/SharedTemplateCard.tsx`（新建）
+    - `apps/desktop/src/features/chat/TemplateDetailsModal.tsx`（新建）
+    - `apps/desktop/src/features/chat/ChatCards.tsx`
+    - `apps/desktop/src/features/chat/ChatView.tsx`
+    - `apps/desktop/src/test/shared-template-card.test.tsx`（新建）
+  - 这一步先不做什么：不修改 `apps/mobile/**`，不修改 `WorkspaceShell.tsx` 等其他模块。
+  - 怎么算完成：
+    1. 卡片完整展示名称、状态徽章、头像、指令摘要、能力计数及主操作/详情/溢出菜单。
+    2. 详情弹窗支持概览/上下文/例程/集成/正文层级钻取与返回。
+    3. 导入使用稳定 `importId`，完成后刷新工作区并支持一键跳转新机器人；企业空间隐藏公开链接语义并提示企业模板中心边界。
+    4. Vitest 单元测试全部通过，`tsc --noEmit` 与 `vite build` 通过。
+  - 怎么验证：
+    - `npx vitest run src/test/shared-template-card.test.tsx src/test/presentation-and-cards.test.tsx`、`npx tsc --noEmit`、`npx vite build`。
+  - 对应需求：`requirements.md` 需求 9
+  - 对应设计：`design.md` §9.3
+
+- [x] 6.4 真实环境端到端业务验收（临时 PG17 + 真实 Server + 托管 Web UI）
+  - 状态：DONE
+  - 这一步到底做什么：启动临时 PG17 容器与真实 `botseat-server` 守护进程，端到端演练 `CreateBotShareJson` → 卡片展示 → 详情查看 → 发布/取消发布 → 幂等导入创建独立新机器人 → 下载模板 JSON → 企业空间清洗验证，并将真实证据记录到 `docs/` 中文验收文档。
+  - 做完你能看到什么：真实运行环境 HTTP 与前端渲染全链路走通，验收记录完整归档。
+  - 先依赖什么：6.3
+  - 开始前先看：
+    - `requirements.md` 需求 9
+    - `design.md` §9
+  - 主要改哪里：
+    - `specs/005.1-机器人与群聊右栏设置及记忆管理/docs/20261226-共享角色模板卡片验收记录.md`（新建）
+  - 这一步先不做什么：不连接开发调试库 `.env`，验收后务必关闭所有临时进程与容器。
+  - 怎么算完成：
+    1. 临时 PG17 + 真实 server 端到端链路全部通过，无报错。
+    2. 验收文档记录真实命令、响应与界面验证结果。
+  - 怎么验证：
+    - 实机请求输出与验收文档核对。
+  - 对应需求：`requirements.md` 需求 9
+  - 对应设计：`design.md` §9
+
+- [x] 6.5 独立只读 Agent 复核闭环、全量门禁与文档收口
+  - 状态：DONE
+  - 这一步到底做什么：委派独立只读复核 Agent 审查阶段 6 全部代码、测试与验收记录（最多 2 轮复核与整改），通过全量门禁后将阶段 6 任务状态回写为 `DONE` 并勾选 `[x]`。
+  - 做完你能看到什么：独立复核通过、工程门禁全绿、Spec 状态完整收口。
+  - 先依赖什么：6.4
+  - 开始前先看：
+    - `requirements.md` 需求 9
+    - `design.md` §9
+    - `tasks.md` 阶段 6
+  - 主要改哪里：复核发现需修复的文件及 `tasks.md` 状态
+  - 这一步先不做什么：不自行跳过独立复核，不提交或推送代码。
+  - 怎么算完成：
+    1. 独立复核 Agent 输出通过结论（或完成整改后复检通过）。
+    2. 仅格式化己方文件后的 `cargo fmt --check`、全量 `cargo clippy --workspace --all-targets -- -D warnings`（若有非己方文件报错则明确记录）、PG17 集成测试与桌面端检查全部通过。
+    3. 阶段 6 全部任务回写 `状态：DONE` 并勾选 `[x]`。
+  - 怎么验证：
+    - 门禁命令实际输出与复核报告。
+  - 对应需求：`requirements.md` 需求 9
+  - 对应设计：`design.md` §9

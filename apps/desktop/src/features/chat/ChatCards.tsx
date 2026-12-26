@@ -16,12 +16,14 @@ import {
 import { Badge, Button, Card, Input, PasswordInput, Select, Textarea } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import { translateRich } from "../../i18n/rich";
+import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import type {
   ChatInteractiveCard,
   ExternalDraftCardState,
   ExternalDraftContent,
 } from "../../lib/types";
+import { SharedTemplateCard } from "./SharedTemplateCard";
 
 export interface SecretSubmissionPayload {
   name: string;
@@ -34,6 +36,9 @@ export interface ChatCardRendererProps {
   card: ChatInteractiveCard;
   locale?: Locale;
   disabled?: boolean;
+  api?: WorkspaceApi | null;
+  messageCreatedAt?: string;
+  isEnterprise?: boolean;
   onAnswerQuestion?: (value: string | string[]) => Promise<void>;
   onDismissQuestion?: () => Promise<void>;
   onSubmitUserForm?: (values: Record<string, unknown>) => Promise<void>;
@@ -47,6 +52,8 @@ export interface ChatCardRendererProps {
   ) => Promise<void>;
   onSubmitSecret?: (payload: SecretSubmissionPayload) => Promise<void>;
   onRefreshCard?: () => Promise<void>;
+  onOpenBot?: (botId: string) => void;
+  onRefreshWorkspace?: () => Promise<void> | void;
 }
 
 function getErrorStatus(err: unknown): number | null {
@@ -75,6 +82,9 @@ export function ChatCardRenderer({
   card,
   locale = "zh-CN",
   disabled = false,
+  api = null,
+  messageCreatedAt,
+  isEnterprise = false,
   onAnswerQuestion,
   onDismissQuestion,
   onSubmitUserForm,
@@ -82,6 +92,8 @@ export function ChatCardRenderer({
   onActOnPluginWrite,
   onSubmitSecret,
   onRefreshCard,
+  onOpenBot,
+  onRefreshWorkspace,
 }: ChatCardRendererProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const tr = (key: Parameters<typeof translateRich>[1]) => translateRich(locale, key);
@@ -949,6 +961,25 @@ export function ChatCardRenderer({
           </div>
         )}
       </Card>
+    );
+  }
+
+  if (card.kind === "bot_template") {
+    return (
+      <SharedTemplateCard
+        messageId={card.cardId}
+        cardState={card.cardState}
+        version={card.version}
+        recipe={card.recipe}
+        createdAt={messageCreatedAt}
+        locale={locale}
+        isEnterprise={isEnterprise}
+        disabled={disabled}
+        api={api}
+        onOpenBot={onOpenBot}
+        onRefreshWorkspace={onRefreshWorkspace}
+        onRefreshCard={onRefreshCard}
+      />
     );
   }
 

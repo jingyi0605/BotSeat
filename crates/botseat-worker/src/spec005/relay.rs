@@ -657,6 +657,9 @@ impl BotWakeQueueHandler {
                 subagent_type: sub.subagent_type.clone(),
                 prompt: sub.prompt.clone(),
                 model: sub.model.clone(),
+                executor_profile: sub.executor_profile.clone(),
+                inference_provider: sub.inference_provider.clone(),
+                inference_reasoning: sub.inference_reasoning.clone(),
             }),
         )
         .await;

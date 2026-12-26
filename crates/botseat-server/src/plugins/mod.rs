@@ -48,6 +48,25 @@ use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
+/// Resolved OAuth callback delivery mode for a plugin connection (`Spec 012` C3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthCallbackMode {
+    Desktop,
+    Server,
+    Manual,
+}
+
+impl OAuthCallbackMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Server => "server",
+            Self::Manual => "manual",
+        }
+    }
+}
+
 /// Single-use OAuth 2.1 state record bound to initiating user/session & connection.
 #[derive(Debug, Clone)]
 pub struct PendingOAuthState {
@@ -59,6 +78,8 @@ pub struct PendingOAuthState {
     pub token_endpoint: Option<String>,
     pub client_id: String,
     pub scope: Option<String>,
+    pub callback_mode: OAuthCallbackMode,
+    pub authorization_url: String,
     pub expires_at: DateTime<Utc>,
 }
 

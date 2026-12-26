@@ -22,6 +22,10 @@ import type {
   BotMemorySnapshotDetail,
   BotMemorySnapshotSummary,
   BotMemoryUpdateInput,
+  BotTemplateCardState,
+  BotTemplateMutationAction,
+  BotTemplateMutationResult,
+  BotTemplateRecipe,
   BrowserNetworkConfigView,
   BrowserNetworkEgressView,
   BrowserNetworkQualityView,
@@ -153,9 +157,11 @@ import type {
   SearchHit,
   SearchResponse,
   ServerRuntimeConfig,
+  TaskConfiguration,
   BusyBotsView,
   ServerUpdateView,
   SettingsWorkspaceSnapshot,
+  PluginOAuthCallbackRequest,
   StartPluginOAuthRequest,
   StartPluginOAuthResult,
   StorageBotAccessSnapshot,
@@ -239,8 +245,9 @@ export function mapMetadataToPresentation(
 
 /**
  * Pure mapper from real server `channel_messages.metadata` to `ChatInteractiveCard`
- * (Spec 016 Task 6.1). Strictly maps `question`, `user-form`, `secret`, and `external-draft`
- * for bot senders only; ignores `bot-template`, `coordination-*`, unknown types, and user messages.
+ * (Spec 016 Task 6.1 & Spec 005.1 Stage 6). Strictly maps `question`, `user-form`, `secret`,
+ * `external-draft`, `plugin-tool-write`, and `bot-template` (when a valid recipe is present)
+ * for bot senders only; ignores `coordination-*`, unknown types, and user messages.
  */
 export function mapMetadataToInteractiveCard(
   meta: Record<string, unknown> | null,
@@ -445,6 +452,91 @@ export function mapMetadataToInteractiveCard(
     };
   }
 
+  if (metaType === "bot-template") {
+    const templateObj = asOptionalRecord(meta.template);
+    const rawRecipe =
+      asOptionalRecord(meta.botTemplateRecipe) ??
+      asOptionalRecord(templateObj?.recipe) ??
+      asOptionalRecord(meta.recipe);
+    const rawProfile = asOptionalRecord(rawRecipe?.profile);
+    const name = typeof rawProfile?.name === "string" ? rawProfile.name.trim() : "";
+    if (!rawRecipe || !rawProfile || !name) return undefined;
+
+    const rawState = typeof meta.cardState === "string" ? meta.cardState.trim() : "published";
+    const cardState: BotTemplateCardState =
+      rawState === "draft" || rawState === "unpublished" ? rawState : "published";
+    const rawVersion = templateObj?.version ?? meta.version;
+    const version =
+      typeof rawVersion === "number" && Number.isFinite(rawVersion) && rawVersion > 0
+        ? Math.floor(rawVersion)
+        : 1;
+    const recipe: BotTemplateRecipe = {
+      profile: {
+        name,
+        description: typeof rawProfile.description === "string" ? rawProfile.description : "",
+        ...(typeof rawProfile.avatarColor === "string" && rawProfile.avatarColor.trim()
+          ? { avatarColor: rawProfile.avatarColor.trim() }
+          : {}),
+        ...(typeof rawProfile.avatarShape === "string" && rawProfile.avatarShape.trim()
+          ? { avatarShape: rawProfile.avatarShape.trim() }
+          : {}),
+      },
+      memory: Array.isArray(rawRecipe.memory)
+        ? rawRecipe.memory
+            .filter((m): m is Record<string, unknown> => Boolean(asOptionalRecord(m)))
+            .map((m) => ({
+              ...(typeof m.kind === "string" ? { kind: m.kind } : {}),
+              ...(typeof m.createdAt === "string" ? { createdAt: m.createdAt } : {}),
+              content: typeof m.content === "string" ? m.content : "",
+            }))
+            .filter((m) => m.content.trim().length > 0)
+        : [],
+      skills: Array.isArray(rawRecipe.skills)
+        ? rawRecipe.skills
+            .filter((s): s is Record<string, unknown> => Boolean(asOptionalRecord(s)))
+            .map((s) => ({
+              name: typeof s.name === "string" ? s.name : "",
+              ...(typeof s.description === "string" ? { description: s.description } : {}),
+              content: typeof s.content === "string" ? s.content : "",
+            }))
+            .filter((s) => s.name.trim().length > 0)
+        : [],
+      routines: Array.isArray(rawRecipe.routines)
+        ? rawRecipe.routines
+            .filter((r): r is Record<string, unknown> => Boolean(asOptionalRecord(r)))
+            .map((r) => ({
+              slug: typeof r.slug === "string" ? r.slug : "",
+              ...(typeof r.name === "string" ? { name: r.name } : {}),
+              description: typeof r.description === "string" ? r.description : "",
+              content: typeof r.content === "string" ? r.content : "",
+            }))
+            .filter((r) => r.slug.trim().length > 0 || (r.name?.trim().length ?? 0) > 0)
+        : [],
+      plugins: Array.isArray(rawRecipe.plugins)
+        ? rawRecipe.plugins
+            .filter((p): p is Record<string, unknown> => Boolean(asOptionalRecord(p)))
+            .map((p) => ({
+              pluginId: typeof p.pluginId === "string" ? p.pluginId : "",
+              ...(typeof p.name === "string" ? { name: p.name } : {}),
+              ...(typeof p.description === "string" ? { description: p.description } : {}),
+            }))
+            .filter((p) => p.pluginId.trim().length > 0 || (p.name?.trim().length ?? 0) > 0)
+        : [],
+      visibility: rawRecipe.visibility === "public" ? "public" : "team",
+    };
+
+    return {
+      kind: "bot_template",
+      cardId: messageId,
+      cardState,
+      version,
+      digest: typeof templateObj?.digest === "string" ? templateObj.digest : null,
+      shareUrl: typeof meta.shareUrl === "string" ? meta.shareUrl : null,
+      outcomeText: typeof meta.outcomeText === "string" ? meta.outcomeText : null,
+      recipe,
+    };
+  }
+
   return undefined;
 }
 
@@ -591,6 +683,12 @@ export interface WorkspaceApi {
     messageId: string,
     payload: { name: string; value: string; botId?: string | null; protected?: boolean },
   ): Promise<ChannelDetailSnapshot>;
+  mutateSharedTemplate?(
+    messageId: string,
+    action: BotTemplateMutationAction,
+    clientId?: string,
+  ): Promise<BotTemplateMutationResult>;
+  getSharedTemplateRecipe?(messageId: string): Promise<BotTemplateRecipe>;
 
   // Spec 006 Outcomes & Decision Inbox endpoints
   listOutcomes(): Promise<OutcomeRecord[]>;
@@ -784,13 +882,16 @@ export interface WorkspaceApi {
   ): Promise<StartPluginOAuthResult>;
   completePluginOAuthCallback?(
     connectionId: string,
-    req: { state: string; code: string },
+    req: PluginOAuthCallbackRequest,
   ): Promise<PluginOAuthExchangeResult>;
   submitPluginManualAuth?(
     connectionId: string,
     req: ManualPluginAuthRequest,
   ): Promise<PluginOAuthExchangeResult>;
-  cancelPluginOAuth?(connectionId: string): Promise<void>;
+  cancelPluginOAuth?(
+    connectionId: string,
+    req?: { state?: string; redirectUri?: string },
+  ): Promise<void>;
   getPluginNotificationSubscription?(
     connectionId: string,
   ): Promise<PluginNotificationSubscription>;
@@ -1055,6 +1156,10 @@ export interface WorkspaceApi {
     keys?: Array<{ tool: WebToolKind; provider: string; apiKey: string | null }>;
   }): Promise<WebProvidersFullView>;
   checkWebProviderConfig?(tool: WebToolKind, provider: string): Promise<WebProvidersFullView>;
+
+  // Spec 005.3 — Task Executor Profiles & Global Disabled Tools
+  getTaskSettings?(): Promise<TaskConfiguration>;
+  updateTaskSettings?(config: TaskConfiguration): Promise<TaskConfiguration>;
 
   // Spec 005.1 — Bot & Group Inspector Settings, Identity History, Memory & Routines
   getBotDetail?(botId: string): Promise<BotSummary>;
@@ -1901,6 +2006,34 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       },
     );
     return this.getChannelDetail(channelId);
+  }
+
+  async mutateSharedTemplate(
+    messageId: string,
+    action: BotTemplateMutationAction,
+    clientId?: string,
+  ): Promise<BotTemplateMutationResult> {
+    const body: Record<string, unknown> = { action };
+    if (clientId) {
+      body.clientId = clientId;
+    }
+    return this.request<BotTemplateMutationResult>(
+      `/api/v0/channel-messages/${encodeURIComponent(messageId)}/bot-template`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    );
+  }
+
+  async getSharedTemplateRecipe(messageId: string): Promise<BotTemplateRecipe> {
+    const raw = await this.request<{ recipe?: BotTemplateRecipe } | BotTemplateRecipe>(
+      `/api/v0/channel-messages/${encodeURIComponent(messageId)}/bot-template/recipe`,
+    );
+    if (raw && typeof raw === "object" && "recipe" in raw && raw.recipe) {
+      return raw.recipe;
+    }
+    return raw as BotTemplateRecipe;
   }
 
   private async outcomePages<T>(path: string, params: Record<string, string> = {}): Promise<T[]> {
@@ -3242,19 +3375,29 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         body: JSON.stringify(req),
       },
     );
+    const cbMode = raw?.oauthCallbackMode;
     return {
       authorizationUrl: typeof raw?.authorizationUrl === "string" ? raw.authorizationUrl : "",
       state: typeof raw?.state === "string" ? raw.state : "",
       codeChallengeMethod:
         typeof raw?.codeChallengeMethod === "string" ? raw.codeChallengeMethod : undefined,
+      oauthCallbackMode:
+        cbMode === "desktop" || cbMode === "server" || cbMode === "manual" ? cbMode : undefined,
+      redirectUri: typeof raw?.redirectUri === "string" ? raw.redirectUri : undefined,
     };
   }
 
   async completePluginOAuthCallback(
     connectionId: string,
-    req: { state: string; code: string },
+    req: PluginOAuthCallbackRequest,
   ): Promise<PluginOAuthExchangeResult> {
-    const raw = await this.request<{ authenticated?: unknown; connection?: unknown }>(
+    const raw = await this.request<{
+      authenticated?: unknown;
+      cancelled?: unknown;
+      error?: unknown;
+      errorDescription?: unknown;
+      connection?: unknown;
+    }>(
       `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/authenticate/callback`,
       {
         method: "POST",
@@ -3263,6 +3406,10 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
     return {
       authenticated: raw?.authenticated === true,
+      cancelled: typeof raw?.cancelled === "boolean" ? raw.cancelled : undefined,
+      error: typeof raw?.error === "string" ? raw.error : undefined,
+      errorDescription:
+        typeof raw?.errorDescription === "string" ? raw.errorDescription : undefined,
       connection: raw?.connection
         ? normalizePluginConnection(raw.connection, connectionId)
         : undefined,
@@ -3288,10 +3435,15 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     };
   }
 
-  async cancelPluginOAuth(connectionId: string): Promise<void> {
+  async cancelPluginOAuth(
+    connectionId: string,
+    req?: { state?: string; redirectUri?: string },
+  ): Promise<void> {
     await this.request<unknown>(
       `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/authenticate/cancel`,
-      { method: "POST" },
+      req && (req.state || req.redirectUri)
+        ? { method: "POST", body: JSON.stringify(req) }
+        : { method: "POST" },
     );
   }
 
@@ -4305,6 +4457,20 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<WebProvidersFullView>("/api/v0/server-settings/web-providers/check", {
       method: "POST",
       body: JSON.stringify({ tool, provider }),
+    });
+  }
+
+  // Spec 005.3 — Task Executor Profiles & Global Disabled Tools
+  async getTaskSettings(): Promise<TaskConfiguration> {
+    return this.request<TaskConfiguration>("/api/v0/server-settings/tasks", {
+      method: "GET",
+    });
+  }
+
+  async updateTaskSettings(config: TaskConfiguration): Promise<TaskConfiguration> {
+    return this.request<TaskConfiguration>("/api/v0/server-settings/tasks", {
+      method: "PATCH",
+      body: JSON.stringify(config),
     });
   }
 
@@ -5648,6 +5814,32 @@ export function normalizePluginConnection(raw: unknown, fallbackId = ""): Plugin
       r.deviceLink ?? r.deviceLinkState ?? r.device_link_state,
     ),
     instructions: typeof rawInstructions === "string" && rawInstructions ? rawInstructions : null,
+    oauthCallbackMode:
+      r.oauthCallbackMode === "auto" ||
+      r.oauthCallbackMode === "desktop" ||
+      r.oauthCallbackMode === "server" ||
+      r.oauthCallbackMode === "manual"
+        ? r.oauthCallbackMode
+        : cfg.oauthCallbackMode === "auto" ||
+            cfg.oauthCallbackMode === "desktop" ||
+            cfg.oauthCallbackMode === "server" ||
+            cfg.oauthCallbackMode === "manual"
+          ? cfg.oauthCallbackMode
+          : undefined,
+    resolvedOAuthCallbackMode:
+      r.resolvedOAuthCallbackMode === "desktop" ||
+      r.resolvedOAuthCallbackMode === "server" ||
+      r.resolvedOAuthCallbackMode === "manual"
+        ? r.resolvedOAuthCallbackMode
+        : undefined,
+    oauthLoopbackPort:
+      typeof r.oauthLoopbackPort === "number"
+        ? r.oauthLoopbackPort
+        : typeof cfg.oauthLoopbackPort === "number"
+          ? cfg.oauthLoopbackPort
+          : undefined,
+    manualCallbackUrl: typeof r.manualCallbackUrl === "string" ? r.manualCallbackUrl : undefined,
+    callbackUrl: typeof r.callbackUrl === "string" ? r.callbackUrl : null,
   };
 }
 
@@ -5675,6 +5867,23 @@ export function normalizePluginConnectionConfiguration(
     values: asRecord(r.values),
     secretsConfigured: normalizeSecretsConfigured(r.secretsConfigured ?? r.secrets),
     instructions: typeof r.instructions === "string" && r.instructions ? r.instructions : null,
+    oauthCallbackMode:
+      r.oauthCallbackMode === "auto" ||
+      r.oauthCallbackMode === "desktop" ||
+      r.oauthCallbackMode === "server" ||
+      r.oauthCallbackMode === "manual"
+        ? r.oauthCallbackMode
+        : undefined,
+    resolvedOAuthCallbackMode:
+      r.resolvedOAuthCallbackMode === "desktop" ||
+      r.resolvedOAuthCallbackMode === "server" ||
+      r.resolvedOAuthCallbackMode === "manual"
+        ? r.resolvedOAuthCallbackMode
+        : undefined,
+    oauthLoopbackPort:
+      typeof r.oauthLoopbackPort === "number" ? r.oauthLoopbackPort : undefined,
+    manualCallbackUrl: typeof r.manualCallbackUrl === "string" ? r.manualCallbackUrl : undefined,
+    callbackUrl: typeof r.callbackUrl === "string" ? r.callbackUrl : null,
   };
 }
 

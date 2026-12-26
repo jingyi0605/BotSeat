@@ -31,7 +31,8 @@ use tracing::warn;
 pub use enterprise_mcp::call_enterprise_mcp_jsonrpc;
 pub use private_package::{
     InstalledPrivatePackage, download_and_verify_private_zip_package,
-    extract_and_verify_private_zip_bytes,
+    extract_and_verify_private_zip_bytes, has_enterprise_stdio_config_override,
+    is_verified_enterprise_custom_installation, verify_extracted_package_integrity,
 };
 
 #[derive(Debug, Clone)]

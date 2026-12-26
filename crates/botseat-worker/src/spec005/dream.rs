@@ -16,6 +16,7 @@ use botseat_core::memory::{
 use botseat_core::models::Bot;
 use botseat_db::{
     AddMemoryInput, DbError, Spec005CalendarRepo, Spec005DreamRepo, Spec005MemoryRepo,
+    TaskSettingsRepo,
 };
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -423,6 +424,11 @@ pub(crate) async fn run_dream_turn(
     });
 
     let sandbox: Arc<dyn SandboxExecutionDriver> = Arc::new(NoneDriver);
+    let disabled_tools = TaskSettingsRepo::new(pool.clone())
+        .get_task_configuration()
+        .await
+        .unwrap_or_default()
+        .disabled_tool_set();
     let mut agent_loop = NativeAgentLoop::new(model, sandbox)
         .with_pg_pool(pool.clone())
         .with_custom_tool_handler(tools);
@@ -435,6 +441,7 @@ pub(crate) async fn run_dream_turn(
             retire_budget,
         )),
         allowed_tools: Some(vec!["memory_retire".to_owned(), "memory_write".to_owned()]),
+        disabled_tools,
         ..AgentTurnConfig::default()
     };
     let prompt = build_dream_prompt(&bot.name, &facts_summary, &material);

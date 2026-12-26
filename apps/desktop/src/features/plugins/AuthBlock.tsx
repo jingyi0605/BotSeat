@@ -5,7 +5,13 @@ import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { formatDesktopError, type HostBridge } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
-import type { PluginConnection, PluginConnectorSummary } from "../../lib/types";
+import type {
+  OAuthCallbackMode,
+  PluginConnection,
+  PluginConnectorSummary,
+  PluginOAuthCallbackRequest,
+  ResolvedOAuthCallbackMode,
+} from "../../lib/types";
 import { usePluginToast } from "./PluginToast";
 
 export interface AuthBlockProps {
@@ -85,10 +91,20 @@ export function AuthBlock({
   const [waiting, setWaiting] = useState(connection.status === "needs_auth");
   const [desktopFlowId, setDesktopFlowId] = useState<string | null>(null);
   const [pendingState, setPendingState] = useState<string | null>(null);
+  const [activeRedirectUri, setActiveRedirectUri] = useState<string | null>(null);
+  const [activeCallbackMode, setActiveCallbackMode] = useState<ResolvedOAuthCallbackMode | null>(
+    null,
+  );
   const [lastAuthUrl, setLastAuthUrl] = useState<string | null>(null);
   const [showManual, setShowManual] = useState(false);
   const [manualInput, setManualInput] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [callbackMode, setCallbackMode] = useState<OAuthCallbackMode>(
+    () => connection.oauthCallbackMode ?? "auto",
+  );
+  const [loopbackPort, setLoopbackPort] = useState<number>(
+    () => connection.oauthLoopbackPort ?? 0,
+  );
   const [authEndpoint, setAuthEndpoint] = useState(() =>
     typeof connection.values.OAUTH_AUTHORIZATION_ENDPOINT === "string" &&
     connection.values.OAUTH_AUTHORIZATION_ENDPOINT
@@ -115,6 +131,12 @@ export function AuthBlock({
   );
 
   const mountedRef = useRef(true);
+  const consumedStatesRef = useRef<Set<string>>(new Set());
+  const activeFlowIdRef = useRef<string | null>(null);
+  const persistedCallbackRef = useRef<{ mode: OAuthCallbackMode; port: number }>({
+    mode: connection.oauthCallbackMode ?? "auto",
+    port: connection.oauthLoopbackPort ?? 0,
+  });
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -123,10 +145,59 @@ export function AuthBlock({
   }, []);
 
   useEffect(() => {
+    if (connection.oauthCallbackMode) {
+      setCallbackMode(connection.oauthCallbackMode);
+      persistedCallbackRef.current.mode = connection.oauthCallbackMode;
+    }
+  }, [connection.oauthCallbackMode]);
+
+  useEffect(() => {
+    if (typeof connection.oauthLoopbackPort === "number") {
+      setLoopbackPort(connection.oauthLoopbackPort);
+      persistedCallbackRef.current.port = connection.oauthLoopbackPort;
+    }
+  }, [connection.oauthLoopbackPort]);
+
+  const isValidLoopbackPort = (port: number) =>
+    port === 0 || (Number.isInteger(port) && port >= 1024 && port <= 65535);
+
+  const persistCallbackSettings = useCallback(
+    async (nextMode: OAuthCallbackMode, nextPort: number) => {
+      if (!api?.savePluginConnectionConfiguration) return;
+      const saved = await api.savePluginConnectionConfiguration(connection.id, {
+        values: connection.values,
+        secrets: {},
+        oauthCallbackMode: nextMode,
+        oauthLoopbackPort: nextPort,
+      });
+      persistedCallbackRef.current = {
+        mode: saved.oauthCallbackMode ?? nextMode,
+        port: saved.oauthLoopbackPort ?? nextPort,
+      };
+      if (!mountedRef.current) return;
+      onConnectionUpdated({
+        ...connection,
+        status: saved.status,
+        values: saved.values,
+        secretsConfigured: saved.secretsConfigured,
+        oauthCallbackMode: saved.oauthCallbackMode ?? nextMode,
+        resolvedOAuthCallbackMode: saved.resolvedOAuthCallbackMode,
+        oauthLoopbackPort: saved.oauthLoopbackPort ?? nextPort,
+        manualCallbackUrl: saved.manualCallbackUrl ?? connection.manualCallbackUrl,
+        callbackUrl: saved.callbackUrl ?? connection.callbackUrl,
+      });
+      onChanged?.();
+    },
+    [api, connection, onChanged, onConnectionUpdated],
+  );
+
+  useEffect(() => {
     if (connection.status === "ready") {
       setWaiting(false);
       setDesktopFlowId(null);
       setPendingState(null);
+      setActiveRedirectUri(null);
+      setActiveCallbackMode(null);
       setLastAuthUrl(null);
     } else if (connection.status === "needs_auth") {
       setWaiting(true);
@@ -134,24 +205,52 @@ export function AuthBlock({
   }, [connection.status]);
 
   const exchangeCallbackCode = useCallback(
-    async (state: string, code: string) => {
+    async (req: PluginOAuthCallbackRequest) => {
       if (!api?.completePluginOAuthCallback) return;
+      if (req.state && consumedStatesRef.current.has(req.state)) return;
+      if (req.state) consumedStatesRef.current.add(req.state);
+
       await run(connection.id, async () => {
         try {
-          const res = await api.completePluginOAuthCallback!(connection.id, { state, code });
+          const res = await api.completePluginOAuthCallback!(connection.id, req);
           if (!mountedRef.current) return;
           setWaiting(false);
           setDesktopFlowId(null);
           setPendingState(null);
+          setActiveRedirectUri(null);
+          setActiveCallbackMode(null);
           setLastAuthUrl(null);
           if (res.connection) {
             onConnectionUpdated(res.connection);
-          } else {
+          } else if (res.authenticated) {
             onConnectionUpdated({ ...connection, status: "ready", lastError: null });
           }
-          showToast("success", t("pcConnOauthSuccess"));
+          if (res.authenticated) {
+            showToast("success", t("pcConnOauthSuccess"));
+          } else if (res.error) {
+            showToast("danger", res.errorDescription || res.error);
+          }
           onChanged?.();
         } catch (err) {
+          // A lost HTTP response must not cause a second redemption of a one-time code.
+          if (api.getPluginConnectionStatuses) {
+            const statuses = await api
+              .getPluginConnectionStatuses([connection.id])
+              .catch(() => null);
+            const current = statuses?.find((s) => s.id === connection.id);
+            if (current?.status === "ready" && mountedRef.current) {
+              setWaiting(false);
+              setDesktopFlowId(null);
+              setPendingState(null);
+              setActiveRedirectUri(null);
+              setActiveCallbackMode(null);
+              setLastAuthUrl(null);
+              onConnectionUpdated({ ...connection, status: "ready", lastError: null });
+              showToast("success", t("pcConnOauthSuccess"));
+              onChanged?.();
+              return;
+            }
+          }
           if (mountedRef.current) {
             setWaiting(false);
             showToast("danger", formatDesktopError(err));
@@ -162,25 +261,125 @@ export function AuthBlock({
     [api, connection, onChanged, onConnectionUpdated, run, showToast, t],
   );
 
-  // Desktop: listen for Tauri loopback OAuth callback event (Req 4.1)
+  // Desktop: listen for Tauri loopback / deep-link OAuth callback event (Spec 012 Task 5.3 C3)
   useEffect(() => {
     if (!bridge?.isDesktop || !bridge.subscribePluginOAuthResult) return;
     const unsub = bridge.subscribePluginOAuthResult((ev) => {
-      const matchesConn = ev.connectionId === connection.id;
-      const matchesFlow = Boolean(desktopFlowId && ev.flowId === desktopFlowId);
-      if (!matchesConn && !matchesFlow) return;
+      const currentFlow = activeFlowIdRef.current ?? desktopFlowId;
+      if (currentFlow) {
+        if (ev.flowId !== currentFlow) return;
+      } else if (ev.connectionId !== connection.id) {
+        return;
+      }
 
+      // Clean cancellations (user cancel or force-replaced prior flow) must not pop an error toast
+      // or clobber a newer flow.
+      if (ev.status === "cancelled") {
+        if (ev.flowId === currentFlow) {
+          activeFlowIdRef.current = null;
+          setDesktopFlowId(null);
+        }
+        return;
+      }
+
+      activeFlowIdRef.current = null;
       setDesktopFlowId(null);
-      if (ev.ok && ev.code) {
-        const stateToUse = ev.state || pendingState || "";
-        void exchangeCallbackCode(stateToUse, ev.code);
-      } else if (ev.error) {
+      const stateToUse = ev.state || pendingState || "";
+      const redirectUriToUse = ev.redirectUri || activeRedirectUri || undefined;
+      if (ev.status === "timeout") {
+        const stateToCancel = ev.state || pendingState || undefined;
+        const redirectToCancel = ev.redirectUri || activeRedirectUri || undefined;
+        if (api?.cancelPluginOAuth) {
+          void api
+            .cancelPluginOAuth(
+              connection.id,
+              stateToCancel || redirectToCancel
+                ? {
+                    state: stateToCancel,
+                    redirectUri: redirectToCancel,
+                  }
+                : undefined,
+            )
+            .catch(() => {});
+        }
         setWaiting(false);
-        showToast("danger", ev.errorDescription || ev.error);
+        setPendingState(null);
+        setActiveRedirectUri(null);
+        setActiveCallbackMode(null);
+        setLastAuthUrl(null);
+        showToast("danger", ev.errorDescription || ev.error || t("pcConnOauthCancel"));
+        return;
+      }
+
+      if (ev.ok && ev.code) {
+        const callbackReq: PluginOAuthCallbackRequest = {
+          state: stateToUse,
+          code: ev.code,
+        };
+        if (redirectUriToUse) callbackReq.redirectUri = redirectUriToUse;
+        if (activeCallbackMode === "desktop" || ev.redirectUri) {
+          callbackReq.oauthCallbackMode = "desktop";
+        }
+        if (ev.iss) callbackReq.iss = ev.iss;
+        void exchangeCallbackCode(callbackReq);
+      } else if (ev.error) {
+        if (stateToUse && ev.status === "denied") {
+          void exchangeCallbackCode({
+            state: stateToUse,
+            error: ev.error,
+            errorDescription: ev.errorDescription || undefined,
+            redirectUri: redirectUriToUse,
+            oauthCallbackMode: "desktop",
+            iss: ev.iss || undefined,
+          });
+        } else {
+          setWaiting(false);
+          showToast("danger", ev.errorDescription || ev.error);
+        }
       }
     });
     return () => unsub();
-  }, [bridge, connection.id, desktopFlowId, exchangeCallbackCode, pendingState, showToast]);
+  }, [
+    activeCallbackMode,
+    activeRedirectUri,
+    api,
+    bridge,
+    connection.id,
+    desktopFlowId,
+    exchangeCallbackCode,
+    pendingState,
+    showToast,
+    t,
+  ]);
+
+  // Desktop deep-link fallback (`botseat://app/v1/oauth/callback`) when not already consumed by plugin_oauth
+  useEffect(() => {
+    if (!waiting || !pendingState || !bridge?.isDesktop || !bridge.subscribeDeepLink) return;
+    const unsub = bridge.subscribeDeepLink((route) => {
+      if (route.route !== "oAuthCallback") return;
+      const state = route.state || "";
+      if (!state || state !== pendingState) return;
+      if (route.code) {
+        void exchangeCallbackCode({
+          state,
+          code: route.code,
+          redirectUri: activeRedirectUri || "botseat://app/v1/oauth/callback",
+          oauthCallbackMode: "desktop",
+          iss: route.iss || undefined,
+        });
+      } else if (route.error) {
+        void exchangeCallbackCode({
+          state,
+          error: route.error,
+          errorDescription: route.errorDescription || undefined,
+          redirectUri: activeRedirectUri || "botseat://app/v1/oauth/callback",
+          oauthCallbackMode: "desktop",
+          iss: route.iss || undefined,
+        });
+      }
+    });
+    return () => unsub();
+  }, [activeRedirectUri, bridge, exchangeCallbackCode, pendingState, waiting]);
 
   // Web: listen for same-origin `postMessage` from `/api/v0/plugin-oauth/callback` popup (P0-2)
   useEffect(() => {
@@ -191,8 +390,18 @@ export function AuthBlock({
       if (!data || data.type !== WEB_OAUTH_CALLBACK_MSG_TYPE) return;
       const state = typeof data.state === "string" ? data.state : "";
       const code = typeof data.code === "string" ? data.code : "";
-      if (!state || !code || state !== pendingState) return;
-      void exchangeCallbackCode(state, code);
+      const error = typeof data.error === "string" ? data.error : "";
+      if (!state || state !== pendingState) return;
+      if (code) {
+        void exchangeCallbackCode({ state, code });
+      } else if (error) {
+        void exchangeCallbackCode({
+          state,
+          error,
+          errorDescription:
+            typeof data.errorDescription === "string" ? data.errorDescription : undefined,
+        });
+      }
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
@@ -201,6 +410,15 @@ export function AuthBlock({
   if (connector?.auth !== "oauth") {
     return null;
   }
+
+  const effectiveCallbackMode: ResolvedOAuthCallbackMode =
+    callbackMode === "auto"
+      ? bridge?.isDesktop && bridge.pluginOAuthStart
+        ? "desktop"
+        : connection.resolvedOAuthCallbackMode === "manual"
+          ? "manual"
+          : "server"
+      : callbackMode;
 
   const handleStartOAuth = async () => {
     if (!api?.startPluginOAuth || disabled || busy) return;
@@ -213,19 +431,51 @@ export function AuthBlock({
       return;
     }
 
+    if (
+      effectiveCallbackMode === "desktop" &&
+      loopbackPort !== 0 &&
+      (!Number.isInteger(loopbackPort) || loopbackPort < 1024 || loopbackPort > 65535)
+    ) {
+      setShowAdvanced(true);
+      showToast("danger", t("pcConnOauthLoopbackPortInvalid"));
+      return;
+    }
+
     dismissToast();
     await run(connection.id, async () => {
       let startedFlowId: string | null = null;
       try {
-        let redirectUri = defaultRedirectUri();
+        if (
+          (callbackMode !== persistedCallbackRef.current.mode ||
+            loopbackPort !== persistedCallbackRef.current.port) &&
+          api.savePluginConnectionConfiguration
+        ) {
+          await persistCallbackSettings(callbackMode, loopbackPort);
+          if (!mountedRef.current) return;
+        }
+
+        let redirectUri: string | undefined =
+          effectiveCallbackMode === "desktop"
+            ? undefined
+            : effectiveCallbackMode === "manual"
+              ? connection.manualCallbackUrl || "http://127.0.0.1:42813/callback"
+              : defaultRedirectUri();
         let clientState: string | undefined;
 
-        // Desktop: start Tauri loopback listener first and pass its state to the server so both
-        // sides verify the exact same OAuth state (P0-1).
-        if (bridge?.isDesktop && bridge.pluginOAuthStart) {
-          const localFlow = await bridge.pluginOAuthStart(authScope, connection.id, true);
+        // Desktop: start Tauri loopback listener first and pass its state + redirectUri to the
+        // server with `oauthCallbackMode: "desktop"` so both sides verify the exact same state.
+        if (effectiveCallbackMode === "desktop" && bridge?.isDesktop && bridge.pluginOAuthStart) {
+          const validPort = loopbackPort >= 1024 ? loopbackPort : undefined;
+          const localFlow = await bridge.pluginOAuthStart(
+            authScope,
+            connection.id,
+            true,
+            undefined,
+            validPort,
+          );
           redirectUri = localFlow.redirectUri;
           startedFlowId = localFlow.flowId;
+          activeFlowIdRef.current = localFlow.flowId;
           clientState = localFlow.state;
         }
 
@@ -236,6 +486,8 @@ export function AuthBlock({
           redirectUri,
           scope: scope.trim() || undefined,
           state: clientState,
+          oauthCallbackMode: effectiveCallbackMode,
+          force: true,
         });
 
         if (!mountedRef.current) {
@@ -244,10 +496,17 @@ export function AuthBlock({
           }
           return;
         }
+        const resolvedMode = started.oauthCallbackMode ?? effectiveCallbackMode;
+        activeFlowIdRef.current = startedFlowId;
         setDesktopFlowId(startedFlowId);
         setPendingState(started.state || clientState || null);
+        setActiveRedirectUri(started.redirectUri || redirectUri || null);
+        setActiveCallbackMode(resolvedMode);
         setLastAuthUrl(started.authorizationUrl || null);
         setWaiting(true);
+        if (resolvedMode === "manual") {
+          setShowManual(true);
+        }
         onConnectionUpdated({ ...connection, status: "needs_auth", lastError: null });
         onChanged?.();
 
@@ -265,7 +524,10 @@ export function AuthBlock({
           void bridge.pluginOAuthCancel(startedFlowId).catch(() => {});
         }
         if (mountedRef.current) {
+          activeFlowIdRef.current = null;
           setDesktopFlowId(null);
+          setActiveRedirectUri(null);
+          setActiveCallbackMode(null);
           setWaiting(false);
           showToast("danger", formatDesktopError(err));
         }
@@ -277,14 +539,26 @@ export function AuthBlock({
     if (!api?.cancelPluginOAuth || disabled || busy) return;
     await run(connection.id, async () => {
       try {
-        if (desktopFlowId && bridge?.pluginOAuthCancel) {
-          await bridge.pluginOAuthCancel(desktopFlowId).catch(() => {});
+        const flowToCancel = activeFlowIdRef.current ?? desktopFlowId;
+        activeFlowIdRef.current = null;
+        if (flowToCancel && bridge?.pluginOAuthCancel) {
+          await bridge.pluginOAuthCancel(flowToCancel).catch(() => {});
         }
-        await api.cancelPluginOAuth!(connection.id);
+        await api.cancelPluginOAuth!(
+          connection.id,
+          pendingState || activeRedirectUri
+            ? {
+                state: pendingState || undefined,
+                redirectUri: activeRedirectUri || undefined,
+              }
+            : undefined,
+        );
         if (!mountedRef.current) return;
         setWaiting(false);
         setDesktopFlowId(null);
         setPendingState(null);
+        setActiveRedirectUri(null);
+        setActiveCallbackMode(null);
         setLastAuthUrl(null);
         onConnectionUpdated({ ...connection, status: "disconnected", lastError: null });
         onChanged?.();
@@ -378,7 +652,7 @@ export function AuthBlock({
                     }
                   }}
                 >
-                  {locale === "zh-CN" ? "重新打开" : "Reopen"}
+                  {t("pcConnOauthReopen")}
                 </Button>
               )}
               <Button
@@ -481,6 +755,88 @@ export function AuthBlock({
               onChange={(e) => setScope(e.target.value)}
             />
           </div>
+          <div className="bs-plugin-conn-field">
+            <label
+              htmlFor={`oauth-cb-mode-${connection.id}`}
+              className="text-micro text-[var(--text-secondary)]"
+            >
+              {t("pcConnOauthCallbackModeLabel")}
+            </label>
+            <select
+              id={`oauth-cb-mode-${connection.id}`}
+              className="bs-plugin-conn-input"
+              disabled={disabled || busy}
+              value={callbackMode}
+              onChange={(e) => {
+                const nextMode = e.target.value as OAuthCallbackMode;
+                setCallbackMode(nextMode);
+                if (
+                  isValidLoopbackPort(loopbackPort) &&
+                  api?.savePluginConnectionConfiguration &&
+                  !disabled &&
+                  !busy
+                ) {
+                  void run(connection.id, async () => {
+                    try {
+                      await persistCallbackSettings(nextMode, loopbackPort);
+                    } catch (err) {
+                      if (mountedRef.current) {
+                        showToast("danger", formatDesktopError(err));
+                      }
+                    }
+                  });
+                }
+              }}
+            >
+              <option value="auto">{t("pcConnOauthCallbackModeAuto")}</option>
+              <option value="desktop">{t("pcConnOauthCallbackModeDesktop")}</option>
+              <option value="server">{t("pcConnOauthCallbackModeServer")}</option>
+              <option value="manual">{t("pcConnOauthCallbackModeManual")}</option>
+            </select>
+          </div>
+          {(callbackMode === "desktop" || effectiveCallbackMode === "desktop") && (
+            <div className="bs-plugin-conn-field">
+              <label
+                htmlFor={`oauth-port-${connection.id}`}
+                className="text-micro text-[var(--text-secondary)]"
+              >
+                {t("pcConnOauthLoopbackPortLabel")}
+              </label>
+              <input
+                id={`oauth-port-${connection.id}`}
+                type="number"
+                min={0}
+                max={65535}
+                className="bs-plugin-conn-input"
+                disabled={disabled || busy}
+                value={loopbackPort}
+                onChange={(e) => {
+                  const parsed = Number.parseInt(e.target.value, 10);
+                  setLoopbackPort(Number.isFinite(parsed) && parsed >= 0 ? parsed : 0);
+                }}
+                onBlur={() => {
+                  if (
+                    (loopbackPort !== persistedCallbackRef.current.port ||
+                      callbackMode !== persistedCallbackRef.current.mode) &&
+                    isValidLoopbackPort(loopbackPort) &&
+                    api?.savePluginConnectionConfiguration &&
+                    !disabled &&
+                    !busy
+                  ) {
+                    void run(connection.id, async () => {
+                      try {
+                        await persistCallbackSettings(callbackMode, loopbackPort);
+                      } catch (err) {
+                        if (mountedRef.current) {
+                          showToast("danger", formatDesktopError(err));
+                        }
+                      }
+                    });
+                  }
+                }}
+              />
+            </div>
+          )}
         </div>
       )}
 

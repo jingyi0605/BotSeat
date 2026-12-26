@@ -445,7 +445,7 @@
   - 对应设计：`design.md` §2.3.5、§3.3.6、§5、§6.5
 
 - [ ] 5.3 实现桌面端插件 OAuth 回环回调、`botseat://` 深度链接与 `tauri-plugin-updater` 双轨自动更新
-  - 状态：IN_PROGRESS（第 2 轮独立复核代码级闭环；遗留跨 Spec/发布侧依赖：C3 服务端 `oauthCallbackMode=desktop` 换码接口待后端 Spec 补齐；C4 更新源发布与 `TAURI_SIGNING_PRIVATE_KEY` 公私钥注入并入阶段 6 正式打包流水线）
+  - 状态：IN_PROGRESS（第 2 轮独立复核代码级闭环；**C3 已闭环**：服务端 `oauthCallbackMode=desktop` 启流/校验/PKCE 换码/错误与取消接口、Tauri `plugin_oauth.rs` + `deep_link.rs` 回环与 `botseat://` 深链联动及桌面端 `AuthBlock` 均已落地并通过临时 PG17 实跑 `botseat-daemon` + 本地 Mock OAuth 2.1 提供商端到端验收，详见 [docs/20261226-桌面端OAuth回调模式C3验收记录.md](docs/20261226-桌面端OAuth回调模式C3验收记录.md)；**遗留条件 C4**：更新源发布与 `TAURI_SIGNING_PRIVATE_KEY` 公私钥注入仍并入阶段 6 正式打包流水线）
   - 这一步到底做什么：在 Rust 宿主实现 `DesktopPluginOAuth`（`127.0.0.1:<port>/callback` 临时 HTTP 服务，5 分钟超时、最多 8 并发、严格安全响应头、恒定时间 `state` 校验，仅将授权码转交当前选中服务端换 Token）；打通 `botseat://` 深度链接白名单路由（含直达 `settings?id=local-services` 与 OAuth 回调）；实现 `DesktopUpdater` 统一封装 **`tauri-plugin-updater`**（`stable`/`beta` 双轨检测、内置验签与平台原生安装重启、错误分类、Markdown Release Notes 限长 64,000 字符；自更新后若 CLI 载体版本不一致由 `VerifiedDownloader` 独立核对换版，避免两套应用更新机制并行）。
   - 做完你能看到什么：桌面端里连接需要 OAuth 的插件可直接拉起浏览器授权回流成功；点击更新能看见清晰的中英文更新说明、通过单一稳定的 Tauri 更新器验签安装，更新后本地服务更新代理依然稳妥可用。
   - 先依赖什么：5.1、5.2
@@ -453,14 +453,17 @@
     - `requirements.md` 需求 6 / 验收 6.5
     - `design.md` §1.3、§3.2.6、§3.3.6、§5.1、§6.4
   - 主要改哪里：
+    - `crates/botseat-server/src/plugins/{mod.rs,oauth_and_device.rs,connections.rs}`
+    - `crates/botseat-server/tests/spec012_desktop_oauth_pg.rs`
     - `apps/desktop/src-tauri/src/{plugin_oauth.rs,deep_link.rs,updater.rs}`
+    - `apps/desktop/src/features/plugins/{AuthBlock.tsx,useConnections.ts}`
     - `apps/desktop/src/features/settings/UpdatesSection.tsx`
   - 这一步先不做什么：不在桌面端本地存储任何第三方插件 OAuth Token（全部交由服务端换取与保管）；不另起第二套桌面应用安装包下载替换逻辑。
   - 怎么算完成：
-    1. OAuth 恒定时间 `state` 校验、并发上限、超时取消、错误参数 400 拦截单测通过
-    2. `tauri-plugin-updater` 错误全分类与 Release Notes 截断单测通过，签发测试包验证验签安装重启成功
+    1. OAuth 恒定时间 `state` 校验、并发上限、超时取消、错误参数 400 拦截与服务端 `oauthCallbackMode=desktop`（回环 + `botseat://` 深链）PKCE 换码端到端通过（C3 已闭环）
+    2. `tauri-plugin-updater` 错误全分类与 Release Notes 截断单测通过，签发测试包验证验签安装重启成功（C4 待正式签名密钥）
   - 怎么验证：
-    - 执行 `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml plugin_oauth updater` + OAuth 回环与自更新冒烟测试
+    - 执行 `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml plugin_oauth deep_link updater`、`bash scripts/test-db.sh -p botseat-server --test spec012_desktop_oauth_pg`、真实 `botseat-daemon` + 临时 PG17 + Mock OAuth 提供商端到端验收，以及自更新冒烟测试
   - 对应需求：`requirements.md` 需求 6 / 验收 6.5（`FP-088`）
   - 对应设计：`design.md` §1.3、§3.2.6、§3.3.6、§5.1、§6.4
 
@@ -493,7 +496,7 @@
 ### 阶段 5 检查
 
 - [ ] 5.5 阶段 5 检查点（本地部署、托盘、更新器与 `FP-100` 闭环）
-  - 状态：IN_PROGRESS（已完成 2 轮独立复核并达“有条件通过”：Rust 59/59、前端 72/72、Clippy 零警告、`dist` 13.38 MiB、首屏 JS gzip ≈ 201 KiB；所有 4 项 P0 与 C2 已关闭，残余跨 Spec/发布侧条件 C1/C3/C4 与真机 E2E 已登记待收尾闭环）
+  - 状态：IN_PROGRESS（已完成 2 轮独立复核并达“有条件通过”；所有 4 项 P0、C2 与 **C3（服务端 `oauthCallbackMode=desktop` 换码与深链联动）** 均已闭环，残余跨 Spec/发布侧条件 C1/C4 与真机 E2E 已登记待收尾闭环）
   - 这一步到底做什么：验收“CLI/引擎下载验签 → 一键本地部署 → 托盘与 `voice-local` 运维 → OAuth → `tauri-plugin-updater` 自更新 → `FP-100`（Tailscale/`link-favicons`/`open-asset`）”整条桌面端本地生态主链路。
   - 做完你能看到什么：桌面客户端已具备完整的个人自托管全生命周期与桌面原生辅助体验。
   - 先依赖什么：5.1、5.2、5.3、5.4

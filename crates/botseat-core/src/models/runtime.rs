@@ -147,6 +147,12 @@ pub struct Subagent {
     pub launch_call_id: String,
     pub subagent_type: String,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_reasoning: Option<String>,
     pub description: Option<String>,
     pub prompt: String,
     pub status: String,

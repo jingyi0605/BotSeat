@@ -840,14 +840,21 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
         scope: "read write",
         state: tauriState,
         redirectUri: "http://127.0.0.1:41234/callback",
+        oauthCallbackMode: "desktop",
+        force: true,
       }),
     );
     expect(openExternalUrl).toHaveBeenCalledTimes(1);
 
-    // Cancel OAuth
+    // Cancel OAuth passes state + redirectUri
     const cancelSpy = vi.spyOn(api, "cancelPluginOAuth");
     fireEvent.click(screen.getByRole("button", { name: "取消授权" }));
-    await waitFor(() => expect(cancelSpy).toHaveBeenCalledWith(conn.id));
+    await waitFor(() =>
+      expect(cancelSpy).toHaveBeenCalledWith(conn.id, {
+        state: tauriState,
+        redirectUri: "http://127.0.0.1:41234/callback",
+      }),
+    );
 
     // Re-start and simulate desktop callback completion with matching state
     fireEvent.click(screen.getByRole("button", { name: "前往浏览器授权" }));
@@ -857,6 +864,7 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
         flowId: "flow-1",
         connectionId: conn.id,
         scope: "personal",
+        redirectUri: "http://127.0.0.1:41234/callback",
         status: "completed",
         ok: true,
         code: "oauth-code-123",
@@ -868,6 +876,8 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
     expect(callbackSpy).toHaveBeenCalledWith(conn.id, {
       state: tauriState,
       code: "oauth-code-123",
+      redirectUri: "http://127.0.0.1:41234/callback",
+      oauthCallbackMode: "desktop",
     });
 
     // P2-2: Desktop pluginOAuthStart succeeds then server startPluginOAuth fails -> cancels Tauri flow
@@ -955,6 +965,245 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
       }),
     );
     await waitFor(() => expect(screen.queryByLabelText(/回调链接/)).toBeNull());
+  });
+
+  it("supports oauthCallbackMode=desktop loopback port, botseat:// deep-link callback, and access_denied cancellation (Spec 012 C3)", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    await api.togglePluginInstall("notion", true);
+    const mgmt = await api.getPluginManagement();
+    const conn = mgmt.connections.find((c) => c.pluginKey === "notion")!;
+    const connector = mgmt.installations.find((i) => i.pluginKey === "notion")!.manifest.connectors[0];
+
+    let oauthListener: ((ev: PluginOAuthCallbackEvent) => void) | null = null;
+    let deepLinkListener:
+      | ((route: {
+          route: string;
+          code?: string | null;
+          state?: string | null;
+          error?: string | null;
+          iss?: string | null;
+        }) => void)
+      | null = null;
+    const dlState = "deeplink_state_token_0123456789abcdef";
+    const denyState = "deny_state_token_0123456789abcdef";
+    const pluginOAuthStart = vi
+      .fn()
+      .mockResolvedValueOnce({
+        flowId: "flow-dl",
+        connectionId: conn.id,
+        scope: "personal",
+        redirectUri: "http://127.0.0.1:43210/callback",
+        state: dlState,
+        expiresInSecs: 300,
+      })
+      .mockResolvedValueOnce({
+        flowId: "flow-deny",
+        connectionId: conn.id,
+        scope: "personal",
+        redirectUri: "http://127.0.0.1:43210/callback",
+        state: denyState,
+        expiresInSecs: 300,
+      });
+
+    const mockBridge = {
+      isDesktop: true,
+      isHostedWeb: false,
+      pluginOAuthStart,
+      pluginOAuthCancel: vi.fn().mockResolvedValue(true),
+      subscribePluginOAuthResult: vi.fn((cb: (ev: PluginOAuthCallbackEvent) => void) => {
+        oauthListener = cb;
+        return () => {
+          oauthListener = null;
+        };
+      }),
+      subscribeDeepLink: vi.fn(
+        (
+          cb: (route: {
+            route: string;
+            code?: string | null;
+            state?: string | null;
+            error?: string | null;
+            iss?: string | null;
+          }) => void,
+        ) => {
+          deepLinkListener = cb;
+          return () => {
+            deepLinkListener = null;
+          };
+        },
+      ),
+      openExternalUrl: vi.fn().mockResolvedValue(undefined),
+    } as unknown as HostBridge;
+
+    const callbackSpy = vi.spyOn(api, "completePluginOAuthCallback");
+    const onUpdated = vi.fn();
+
+    render(
+      <AuthBlock
+        api={api}
+        bridge={mockBridge}
+        connection={{ ...conn, oauthCallbackMode: "desktop", oauthLoopbackPort: 43210 }}
+        connector={connector}
+        locale="zh-CN"
+        run={(_id, fn) => fn()}
+        onConnectionUpdated={onUpdated}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "OAuth 应用参数设置" }));
+    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "c3-client-id" } });
+    expect((screen.getByLabelText("OAuth 回调模式") as HTMLSelectElement).value).toBe("desktop");
+    expect((screen.getByLabelText(/桌面端回环端口/) as HTMLInputElement).value).toBe("43210");
+
+    // Start OAuth and complete via deep-link fallback (`botseat://app/v1/oauth/callback`)
+    fireEvent.click(screen.getByRole("button", { name: "前往浏览器授权" }));
+    await screen.findByText("等待在浏览器中完成授权...");
+    expect(pluginOAuthStart).toHaveBeenCalledWith("personal", conn.id, true, undefined, 43210);
+
+    act(() => {
+      deepLinkListener?.({
+        route: "oAuthCallback",
+        state: dlState,
+        code: "dl-code-777",
+        iss: "https://provider.example",
+      });
+    });
+    await waitFor(() =>
+      expect(callbackSpy).toHaveBeenCalledWith(conn.id, {
+        state: dlState,
+        code: "dl-code-777",
+        redirectUri: "http://127.0.0.1:43210/callback",
+        oauthCallbackMode: "desktop",
+        iss: "https://provider.example",
+      }),
+    );
+
+    // Start again and simulate provider denial (`access_denied`) via loopback listener
+    fireEvent.click(screen.getByRole("button", { name: "前往浏览器授权" }));
+    await screen.findByText("等待在浏览器中完成授权...");
+    act(() => {
+      oauthListener?.({
+        flowId: "flow-deny",
+        connectionId: conn.id,
+        scope: "personal",
+        redirectUri: "http://127.0.0.1:43210/callback",
+        status: "denied",
+        ok: false,
+        state: denyState,
+        error: "access_denied",
+        errorDescription: "User declined",
+      });
+    });
+    await waitFor(() =>
+      expect(callbackSpy).toHaveBeenCalledWith(conn.id, {
+        state: denyState,
+        error: "access_denied",
+        errorDescription: "User declined",
+        redirectUri: "http://127.0.0.1:43210/callback",
+        oauthCallbackMode: "desktop",
+        iss: undefined,
+      }),
+    );
+  });
+
+  it("cancels pending server OAuth on desktop timeout and persists oauthCallbackMode/oauthLoopbackPort changes", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    await api.togglePluginInstall("notion", true);
+    const mgmt = await api.getPluginManagement();
+    const conn = mgmt.connections.find((c) => c.pluginKey === "notion")!;
+    const connector = mgmt.installations.find((i) => i.pluginKey === "notion")!.manifest.connectors[0];
+
+    let oauthListener: ((ev: PluginOAuthCallbackEvent) => void) | null = null;
+    const timeoutState = "timeout_state_token_0123456789ab";
+    const mockBridge = {
+      isDesktop: true,
+      isHostedWeb: false,
+      pluginOAuthStart: vi.fn().mockResolvedValue({
+        flowId: "flow-timeout",
+        connectionId: conn.id,
+        scope: "personal",
+        redirectUri: "http://127.0.0.1:43215/callback",
+        state: timeoutState,
+        expiresInSecs: 300,
+      }),
+      pluginOAuthCancel: vi.fn().mockResolvedValue(true),
+      subscribePluginOAuthResult: vi.fn((cb: (ev: PluginOAuthCallbackEvent) => void) => {
+        oauthListener = cb;
+        return () => {
+          oauthListener = null;
+        };
+      }),
+      openExternalUrl: vi.fn().mockResolvedValue(undefined),
+    } as unknown as HostBridge;
+
+    const saveConfigSpy = vi.spyOn(api, "savePluginConnectionConfiguration");
+    const cancelSpy = vi.spyOn(api, "cancelPluginOAuth");
+    const onUpdated = vi.fn();
+
+    render(
+      <AuthBlock
+        api={api}
+        bridge={mockBridge}
+        connection={conn}
+        connector={connector}
+        locale="zh-CN"
+        run={(_id, fn) => fn()}
+        onConnectionUpdated={onUpdated}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "OAuth 应用参数设置" }));
+    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "persist-cid" } });
+
+    // Changing callback mode persists immediately via PUT /configuration
+    fireEvent.change(screen.getByLabelText("OAuth 回调模式"), { target: { value: "desktop" } });
+    await waitFor(() =>
+      expect(saveConfigSpy).toHaveBeenCalledWith(conn.id, {
+        values: conn.values,
+        secrets: {},
+        oauthCallbackMode: "desktop",
+        oauthLoopbackPort: 0,
+      }),
+    );
+
+    // Changing loopback port and starting OAuth persists port before startPluginOAuth
+    saveConfigSpy.mockClear();
+    fireEvent.change(screen.getByLabelText(/桌面端回环端口/), { target: { value: "43215" } });
+    fireEvent.click(screen.getByRole("button", { name: "前往浏览器授权" }));
+
+    await screen.findByText("等待在浏览器中完成授权...");
+    expect(saveConfigSpy).toHaveBeenCalledWith(conn.id, {
+      values: conn.values,
+      secrets: {},
+      oauthCallbackMode: "desktop",
+      oauthLoopbackPort: 43215,
+    });
+    const persisted = await api.getPluginConnectionConfiguration(conn.id);
+    expect(persisted.oauthCallbackMode).toBe("desktop");
+    expect(persisted.oauthLoopbackPort).toBe(43215);
+
+    // Desktop loopback timeout must cancel the pending server OAuth session best-effort
+    act(() => {
+      oauthListener?.({
+        flowId: "flow-timeout",
+        connectionId: conn.id,
+        scope: "personal",
+        redirectUri: "http://127.0.0.1:43215/callback",
+        status: "timeout",
+        ok: false,
+        state: null,
+        error: "oauth_timeout",
+        errorDescription: "OAuth authorization timed out",
+      });
+    });
+
+    await waitFor(() =>
+      expect(cancelSpy).toHaveBeenCalledWith(conn.id, {
+        state: timeoutState,
+        redirectUri: "http://127.0.0.1:43215/callback",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByText("等待在浏览器中完成授权...")).toBeNull());
   });
 
   it("disables test notification until configured, toggles subscription, hides test for non-notify bots, and has zero act warnings (P1-7c & P2-11)", async () => {
