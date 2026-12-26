@@ -1399,7 +1399,6 @@ export function ChatView({
   // history so the reply replaces the thinking row even if its event is delayed.
   useEffect(() => {
     setActivityRuns([]);
-    setExchange(null);
     if (!api?.getChannelActivity || !channelId) return;
     let cancelled = false;
     let timer: number | undefined;
@@ -1436,13 +1435,18 @@ export function ChatView({
       }
     };
     pollActivityNowRef.current = () => void tick();
-    void tick();
     return () => {
       cancelled = true;
       pollActivityNowRef.current = null;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [api, channelId, refreshSeq]);
+  }, [api, authScope, channelId]);
+
+  // Poll on open and on live updates without clearing the last confirmed runs mid-refresh.
+  useEffect(() => {
+    setExchange(null);
+    pollActivityNowRef.current?.();
+  }, [api, authScope, channelId, refreshSeq]);
 
   const stop = useConversationStop({
     api, channelId, channelKind, runs: activityRuns, disabled: enterprisePaused, t,

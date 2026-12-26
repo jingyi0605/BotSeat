@@ -4,7 +4,7 @@ import { TooltipProvider } from "../components/ui";
 import { ChatView } from "../features/chat/ChatView";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import { clearWorkspaceCacheForScope, writeCachedChannelDetail } from "../lib/workspace-cache";
-import type { BotSummary, ChannelDetailSnapshot } from "../lib/types";
+import type { BotSummary, ChannelActivityRun, ChannelDetailSnapshot } from "../lib/types";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -48,6 +48,41 @@ describe("ChatView history loading state", () => {
 
   beforeEach(() => {
     clearWorkspaceCacheForScope(scope);
+  });
+
+  it.each(["bot_dm", "group"])("keeps %s activity visible across live refreshes until the run ends", async (channelKind) => {
+    const api = new DemoWorkspaceApi("personal");
+    const channelId = "chan-alpha";
+    const run = {
+      channelId, botId: "bot-alpha", runId: "run-alpha", status: "running",
+      committed: true, createdAt: "2026-12-23T00:00:00Z",
+    };
+    const refresh = deferred<ChannelActivityRun[]>();
+    const activity = vi.spyOn(api, "getChannelActivity").mockResolvedValue([run]);
+    vi.spyOn(api, "getChannelDetail").mockResolvedValue({ channelId, messages: [] });
+    const chat = (refreshSeq: number) => (
+      <TooltipProvider>
+        <ChatView
+          api={api} channelId={channelId} channelKind={channelKind} channelTitle="Alpha"
+          bots={BOTS} locale="en-US" enterprisePaused={false} isEnterprise={false}
+          refreshSeq={refreshSeq}
+        />
+      </TooltipProvider>
+    );
+    const view = render(chat(0));
+    const slot = await screen.findByTestId("bot-thinking-slot");
+    activity.mockReturnValueOnce(refresh.promise);
+    await act(async () => view.rerender(chat(1)));
+    expect(slot).toHaveAttribute("data-phase", "visible");
+    expect(screen.getByRole("button", { name: "Stop reply" })).toBeEnabled();
+
+    await act(async () => refresh.reject(new Error("offline")));
+    expect(screen.getByTestId("bot-thinking-slot")).toBe(slot);
+    expect(slot).toHaveAttribute("data-phase", "visible");
+
+    activity.mockResolvedValue([]);
+    await act(async () => view.rerender(chat(2)));
+    await waitFor(() => expect(screen.queryByTestId("bot-thinking-slot")).toBeNull());
   });
 
   it("shows loading animation immediately on initial open and when switching bots, never flashing empty state", async () => {
