@@ -344,7 +344,7 @@ impl HostCapabilityHandler for MacMessagesCapabilityHandler {
                     if atts.is_empty() {
                         return Err(CoreError::validation(
                             "imessage_send_invalid",
-                            "At least one attachment is required for attachment delivery.",
+                            "Attachment delivery requires a non-empty attachments list.",
                         ));
                     }
                 }

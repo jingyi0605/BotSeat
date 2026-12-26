@@ -284,12 +284,14 @@ impl MessagesAccess {
                                 cancel,
                             )
                             .await;
-                        self.note_automation(if res.is_ok() {
-                            MessagesGrantState::Granted
-                        } else {
-                            MessagesGrantState::Denied
-                        })
-                        .await;
+                        let next_state = match res {
+                            Ok(_) => MessagesGrantState::Granted,
+                            Err(err) if err.code == "automation_denied" => {
+                                MessagesGrantState::Denied
+                            }
+                            Err(_) => MessagesGrantState::Unknown,
+                        };
+                        self.note_automation(next_state).await;
                     }
                 }
                 "contacts" => {
@@ -325,5 +327,72 @@ impl MessagesAccess {
                 cancel,
             )
             .await;
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::messages::NativeCmdError;
+    use std::sync::Mutex as StdMutex;
+
+    struct AutomationGrantRunner {
+        outcome: StdMutex<Result<String, NativeCmdError>>,
+    }
+
+    #[async_trait::async_trait]
+    impl NativeCommandRunner for AutomationGrantRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            _stdin: Option<&[u8]>,
+            _timeout: Duration,
+            _cancel: &CancellationToken,
+        ) -> Result<String, NativeCmdError> {
+            if program == "/usr/bin/osascript" {
+                let joined = args.join(" ");
+                if joined.contains("authorizationStatusForEntityType") {
+                    return Ok("0".to_owned());
+                }
+                return self.outcome.lock().unwrap().clone();
+            }
+            Ok("[]".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn request_grant_automation_marks_denied_only_on_1743_and_keeps_unknown_on_timeout_or_cancel()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        for (outcome, expected) in [
+            (
+                Err(NativeCmdError::new("native_command_timeout", "timed out")),
+                MessagesGrantState::Unknown,
+            ),
+            (
+                Err(NativeCmdError::new("cancelled", "cancelled")),
+                MessagesGrantState::Unknown,
+            ),
+            (
+                Err(NativeCmdError::new("automation_denied", "refused (-1743)")),
+                MessagesGrantState::Denied,
+            ),
+            (Ok("1\n".to_owned()), MessagesGrantState::Granted),
+        ] {
+            let runner = Arc::new(AutomationGrantRunner {
+                outcome: StdMutex::new(outcome),
+            });
+            let access = MessagesAccess::new(
+                runner,
+                tmp.path().to_path_buf(),
+                tmp.path().join("TCC.db"),
+                vec![],
+            );
+            let perms = access.request_grant("automation", &cancel).await.unwrap();
+            assert_eq!(perms.automation, expected);
+        }
     }
 }
