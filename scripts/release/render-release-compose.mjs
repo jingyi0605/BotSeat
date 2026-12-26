@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Renders a digest-pinned release `compose.yaml` from `deploy/compose.yaml` and a directory
-// containing `botseat-worker.digest`, `botseat-computer.digest`, and `botseat-voice-local.digest`.
+// containing `botseat-worker.digest` and `botseat-computer.digest`.
 //
 // Usage:
 //   node scripts/release/render-release-compose.mjs <source> <output> <digest-dir> [--allow-unpinned]
@@ -9,7 +9,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const SERVICES = ["worker", "computer", "voice-local"];
+const SERVICES = ["worker", "computer"];
 const DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
 
 export function renderReleaseCompose(composeSource, digestsByService, { allowUnpinned = false } = {}) {
@@ -41,7 +41,7 @@ export function renderReleaseCompose(composeSource, digestsByService, { allowUnp
   }
 
   if (!allowUnpinned) {
-    const mutableRe = /^\s*image:.*botseat-(?:worker|computer|voice-local):/m;
+    const mutableRe = /^\s*image:.*botseat-(?:worker|computer):/m;
     if (mutableRe.test(rendered)) {
       throw new Error("Rendered release compose.yaml still contains mutable BotSeat image tags");
     }

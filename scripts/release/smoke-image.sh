@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Smoke-checks built BotSeat release images without starting full services.
-# Usage: bash scripts/release/smoke-image.sh <worker|computer|voice-local> <image-ref>
+# Usage: bash scripts/release/smoke-image.sh <worker|computer> <image-ref>
 set -euo pipefail
 
 KIND="${1:-}"
 IMAGE="${2:-}"
 
 if [ -z "$KIND" ] || [ -z "$IMAGE" ]; then
-  echo "Usage: $0 <worker|computer|voice-local> <image-ref>" >&2
+  echo "Usage: $0 <worker|computer> <image-ref>" >&2
   exit 1
 fi
 
@@ -38,16 +38,8 @@ case "$KIND" in
       python3 -c "import openpyxl, PIL, pandas"
     '
     ;;
-  voice-local)
-    docker run --rm --entrypoint sh "$IMAGE" -ceu '
-      test -f /app/server.py
-      test -f /app/runtime.py
-      test -f /app/catalog.json
-      python3 -c "import json, sherpa_onnx; json.load(open(\"/app/catalog.json\")); print(\"sherpa-onnx ok\")"
-    '
-    ;;
   *)
-    echo "Unknown image kind: $KIND (expected worker, computer, or voice-local)" >&2
+    echo "Unknown image kind: $KIND (expected worker or computer)" >&2
     exit 1
     ;;
 esac
