@@ -67,7 +67,7 @@ class AppUser {
         addressName: clearAddressName ? null : (addressName ?? this.addressName),
       );
 
-  String get initial => displayName.isEmpty ? '?' : String.fromCharCode(displayName.runes.first).toUpperCase();
+  String get initial => displayName.isEmpty ? '?' : String.fromCharCodes(<int>[displayName.runes.first]).toUpperCase();
 }
 
 @immutable
