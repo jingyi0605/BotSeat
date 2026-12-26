@@ -1188,7 +1188,7 @@ impl CustomToolHandler for ChannelSendToUserHandler {
                 return Err(CoreError::validation(
                     "imessage_send_invalid",
                     format!(
-                        "attachmentPaths must contain 1–{} absolute file paths",
+                        "Too many sandbox paths in attachmentPaths (maximum {}).",
                         botseat_core::host_bridge::MESSAGES_SEND_MAX_FILES
                     ),
                 ));
@@ -1235,7 +1235,7 @@ impl CustomToolHandler for ChannelSendToUserHandler {
                 if total_bytes > botseat_core::host_bridge::MESSAGES_SEND_MAX_BYTES {
                     return Err(CoreError::validation(
                         "imessage_attachments_too_large",
-                        "Attachments exceed 25 MiB in total",
+                        "Combined sandbox attachments exceed the 25 MiB delivery ceiling.",
                     ));
                 }
                 let file_name = std::path::Path::new(box_path)

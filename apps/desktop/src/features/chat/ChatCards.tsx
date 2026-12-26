@@ -224,7 +224,7 @@ export function ChatCardRenderer({
             {state === "unknown"
               ? isZh
                 ? `发送被中断——请在 ${card.machineLabel} 的「信息」应用中确认是否已发出`
-                : `The send was interrupted — check Messages on ${card.machineLabel} to see whether it went out`
+                : `Delivery status is unconfirmed — inspect the Messages app on ${card.machineLabel} before retrying`
               : `${isSent ? (isZh ? "已发送给" : "Sent to") : isZh ? "收件人" : "To"} ${displayName}${
                   firstLine ? ` — “${firstLine}”` : ""
                 }`}
@@ -237,7 +237,7 @@ export function ChatCardRenderer({
                   : `Later messages to ${displayName} from this Mac won't ask`
                 : isZh
                   ? `已按 ${card.machineLabel} 上的免确认规则直接发送`
-                  : `Sent without asking, as allowed on ${card.machineLabel}`}
+                  : `Delivered automatically under the allowlist configured on ${card.machineLabel}`}
             </div>
           ) : null}
           {state === "failed" && card.sendError ? (
@@ -328,7 +328,7 @@ export function ChatCardRenderer({
           <div className="text-caption text-[var(--text-tertiary)]">
             {isZh
               ? `将通过 ${card.machineLabel} 发送`
-              : `The message will be sent from ${card.machineLabel}`}
+              : `Outbound delivery will run through ${card.machineLabel}`}
           </div>
         </div>
 

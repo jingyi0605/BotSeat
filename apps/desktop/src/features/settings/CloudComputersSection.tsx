@@ -1341,7 +1341,7 @@ export function CloudComputersSection({
                               : "Loading…"
                           : locale === "zh-CN"
                             ? "开启后将跳过所有短信/iMessage 发送审批卡片"
-                            : "Skips the approval card for every text from this Mac"
+                            : "Bypass confirmation cards for all outbound texts sent through this Mac"
                       }
                       locale={locale}
                       control={
@@ -1394,7 +1394,7 @@ export function CloudComputersSection({
                           description={
                             locale === "zh-CN"
                               ? "机器人给以下联系人发消息时无需再次确认"
-                              : "BotSeat can text these people without asking first"
+                              : "Deliver messages to these saved recipients immediately without confirmation"
                           }
                           locale={locale}
                           control={

@@ -493,13 +493,13 @@ pub fn validate_messages_send_files(
         let Some(obj) = item.as_object() else {
             return Err(CoreError::validation(
                 "imessage_send_invalid",
-                "Attachment filename is invalid",
+                "Attachment fileName must be a safe basename without path separators.",
             ));
         };
         let Some(file_name) = obj.get("fileName").and_then(serde_json::Value::as_str) else {
             return Err(CoreError::validation(
                 "imessage_send_invalid",
-                "Attachment filename is invalid",
+                "Attachment fileName must be a safe basename without path separators.",
             ));
         };
         if file_name.is_empty()
@@ -512,20 +512,20 @@ pub fn validate_messages_send_files(
         {
             return Err(CoreError::validation(
                 "imessage_send_invalid",
-                "Attachment filename is invalid",
+                "Attachment fileName must be a safe basename without path separators.",
             ));
         }
 
         let Some(b64) = obj.get("bytesBase64").and_then(serde_json::Value::as_str) else {
             return Err(CoreError::validation(
                 "imessage_send_invalid",
-                "Attachment data is invalid or exceeds 25 MiB",
+                "Attachment bytesBase64 must be valid standard base64 within the 25 MiB ceiling.",
             ));
         };
         if b64.len() > max_b64_len || !is_valid_standard_base64(b64) {
             return Err(CoreError::validation(
                 "imessage_send_invalid",
-                "Attachment data is invalid or exceeds 25 MiB",
+                "Attachment bytesBase64 must be valid standard base64 within the 25 MiB ceiling.",
             ));
         }
         let padding = if b64.ends_with("==") {

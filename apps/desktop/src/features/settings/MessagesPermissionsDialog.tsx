@@ -28,7 +28,8 @@ const GRANT_ROWS: GrantRowSpec[] = [
     descZh: "以只读方式检索本机信息历史和附件",
     descEn: "Read-only access to search your Messages history and attachments",
     deniedZh: "请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中启用 BotSeat",
-    deniedEn: "Enable BotSeat in System Settings → Privacy & Security → Full Disk Access",
+    deniedEn:
+      "Open Privacy & Security → Full Disk Access in macOS System Settings and turn on BotSeat.",
   },
   {
     key: "automation",
@@ -38,7 +39,7 @@ const GRANT_ROWS: GrantRowSpec[] = [
     descEn: "Send texts through macOS Messages after your approval",
     deniedZh: "macOS 已阻止自动化访问。请在「隐私与安全性 → 自动化」中打开 BotSeat 下的「信息」",
     deniedEn:
-      "macOS is blocking Messages Automation. Turn on Messages under BotSeat in Privacy & Security → Automation.",
+      "Automation permission for Messages is currently blocked. Enable Messages beneath BotSeat inside System Settings (Privacy & Security → Automation).",
   },
   {
     key: "contacts",
@@ -47,7 +48,8 @@ const GRANT_ROWS: GrantRowSpec[] = [
     descZh: "按姓名查找联系人手机号和邮箱，并为聊天记录显示联系人姓名",
     descEn: "Find people by name and show contact names alongside phone numbers",
     deniedZh: "macOS 已阻止通讯录访问。请在「隐私与安全性 → 通讯录」中启用 BotSeat",
-    deniedEn: "macOS is blocking Contacts. Turn on BotSeat in Privacy & Security → Contacts.",
+    deniedEn:
+      "Contacts access is currently denied. Enable BotSeat inside System Settings (Privacy & Security → Contacts).",
   },
 ];
 
@@ -152,10 +154,10 @@ export function MessagesPermissionsDialog({
               key === "automation"
                 ? isZh
                   ? "macOS 未弹出授权框，请先打开「信息」应用后再试。"
-                  : "macOS didn't show the permission prompt. Open Messages, then try again."
+                  : "No system consent prompt appeared. Launch the Messages app first and retry."
                 : isZh
                   ? "macOS 未弹出授权框，请重试或前往系统设置授权。"
-                  : "macOS didn't show the permission prompt. Try again or grant access in System Settings.",
+                  : "No system consent prompt appeared. Retry or enable access directly in System Settings.",
           }));
         }
       }
@@ -174,7 +176,7 @@ export function MessagesPermissionsDialog({
       open={open}
       onOpenChange={onOpenChange}
       size="sm"
-      title={isZh ? "允许 BotSeat 使用「信息」" : "Allow BotSeat to Use Messages"}
+      title={isZh ? "允许 BotSeat 使用「信息」" : "Messages Permissions for BotSeat"}
       footer={
         <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
           {isZh ? "完成" : "Done"}
@@ -191,7 +193,7 @@ export function MessagesPermissionsDialog({
           <p>
             {isZh
               ? "BotSeat 需要以下 macOS 权限，才能在您要求时检索信息、查找通讯录并经您确认后发送消息。"
-              : "BotSeat needs these macOS permissions to search your texts, find contacts by name, and send messages when approved."}
+              : "Grant these macOS permissions so BotSeat can look up your conversations, match people in Contacts, and deliver messages you approve."}
           </p>
         </div>
 
