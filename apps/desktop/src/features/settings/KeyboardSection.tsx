@@ -88,6 +88,17 @@ export function KeyboardSection({
 
   if (!shortcuts) return null;
 
+  const screenbotModeLabel = screenbotStatus?.mode
+    ? screenbotStatus.mode === "tap"
+      ? t("screenbotModeTap")
+      : screenbotStatus.mode === "poll"
+        ? t("screenbotModePoll")
+        : t("screenbotModeShortcut")
+    : null;
+  const screenbotShortcutTip = screenbotModeLabel
+    ? `${t("settingsShortcutScreenbotHint")}\n${screenbotModeLabel}`
+    : t("settingsShortcutScreenbotHint");
+
   return (
     <div data-testid="settings-keyboard-panel">
       {shortcutError ? (
@@ -107,21 +118,8 @@ export function KeyboardSection({
       <SettingsGroup>
         <SettingsRow
           stackControl
-          title={
-            <span className="inline-flex items-center gap-2">
-              <span>{t("settingsShortcutScreenbotTitle")}</span>
-              {screenbotStatus?.mode ? (
-                <Badge tone={screenbotStatus.mode === "tap" ? "success" : "info"} size="sm">
-                  {screenbotStatus.mode === "tap"
-                    ? t("screenbotModeTap")
-                    : screenbotStatus.mode === "poll"
-                      ? t("screenbotModePoll")
-                      : t("screenbotModeShortcut")}
-                </Badge>
-              ) : null}
-            </span>
-          }
-          description={t("settingsShortcutScreenbotHint")}
+          title={t("settingsShortcutScreenbotTitle")}
+          tip={screenbotShortcutTip}
           control={
             <div className="flex flex-wrap items-center gap-2">
               <kbd className="bs-kbd">
@@ -226,7 +224,7 @@ export function KeyboardSection({
 
             <SettingsRow
               title={t("screenbotWatchFnLabel")}
-              description={t("screenbotWatchFnDesc")}
+              tip={t("screenbotWatchFnDesc")}
               control={
                 <Switch
                   checked={screenbotStatus.watchFn}
@@ -249,8 +247,8 @@ export function KeyboardSection({
             />
 
             <SettingsRow
-              title={t("screenbotInputMonitoringBtn")}
-              description={
+              title={t("screenbotInputMonitoringTitle")}
+              tip={
                 screenbotStatus.inputMonitoringGranted
                   ? t("screenbotInputMonitoringGranted")
                   : t("screenbotInputMonitoringNeeded")

@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
-import { Construction } from "lucide-react";
-import { Badge } from "../../components/ui";
+import { CircleHelp, Construction } from "lucide-react";
+import { Badge, Tooltip } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import { cn } from "../../lib/cn";
 import type { Locale } from "../../lib/theme";
@@ -111,6 +111,7 @@ export function UnimplementedBadge({
 
 export function SettingsRow({
   title,
+  tip,
   description,
   control,
   unimplemented,
@@ -121,6 +122,7 @@ export function SettingsRow({
   className,
 }: {
   title: ReactNode;
+  tip?: ReactNode;
   description?: ReactNode;
   control?: ReactNode;
   unimplemented?: boolean;
@@ -143,7 +145,24 @@ export function SettingsRow({
     >
       <div className="min-w-0 flex-1 space-y-0.5">
         <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium leading-[18px] text-[var(--text-primary)]">
-          <span>{title}</span>
+          <span className="inline-flex items-center gap-1.5">
+            <span>{title}</span>
+            {tip ? (
+              <Tooltip
+                content={<span className="whitespace-pre-line">{tip}</span>}
+                align="start"
+                delayDuration={200}
+              >
+                <button
+                  type="button"
+                  aria-label={typeof tip === "string" ? tip : undefined}
+                  className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-[var(--text-tertiary)] transition-colors hover:text-[var(--text-primary)] outline-none focus-visible:shadow-[var(--shadow-focus)]"
+                >
+                  <CircleHelp size={13} strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              </Tooltip>
+            ) : null}
+          </span>
           {unimplemented && locale ? (
             <UnimplementedBadge locale={locale} reasonKey={unimplementedReasonKey} />
           ) : null}
