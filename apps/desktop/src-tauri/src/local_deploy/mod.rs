@@ -2017,9 +2017,14 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let ptr = dir.path().join("installation-location.json");
-        write_installation_location(&ptr, "/tmp/botseat-home").unwrap();
+        let sample_dir = if cfg!(windows) {
+            r"C:\BotSeat"
+        } else {
+            "/tmp/botseat-home"
+        };
+        write_installation_location(&ptr, sample_dir).unwrap();
         let loaded = read_installation_location(&ptr).unwrap();
-        assert_eq!(loaded.directory, "/tmp/botseat-home");
+        assert_eq!(loaded.directory, sample_dir);
     }
 
     #[tokio::test]
