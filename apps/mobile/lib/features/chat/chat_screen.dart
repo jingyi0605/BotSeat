@@ -7,6 +7,7 @@ import 'package:botseat_mobile/live/bot_activity.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -68,6 +69,8 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _animatingToBottom = false;
   bool _streaming = false;
   String _streamingText = '';
+  Map<String, String> _livePreviews = const {};
+  String? _previewScope;
   SimulatedStream? _simStream;
   LiveBackendService? _liveRef;
   ChatMediaHooks? _cachedLiveHooks;
@@ -130,6 +133,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _animatingToBottom = false;
       _stopActivityPolling();
       _activityRuns = const <ChannelActivityRun>[];
+      _livePreviews = const {};
       _previousActiveRuns = 0;
       _awaitingReply = false;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -199,10 +203,16 @@ class _ChatScreenState extends State<ChatScreen> {
     _activityTimer?.cancel();
     _activityTimer = null;
     final channelId = widget.conversationId;
+    final scope = controller.activeSpace?.id;
 
     try {
       final fetched = await loader(channelId);
-      if (!mounted || reqId != _activityRequestId || channelId != widget.conversationId) return;
+      if (!mounted ||
+          reqId != _activityRequestId ||
+          channelId != widget.conversationId ||
+          scope != controller.activeSpace?.id) {
+        return;
+      }
       final active = fetched.where((r) => r.isActive).toList(growable: false);
       final dropped = active.length < _previousActiveRuns;
       _previousActiveRuns = active.length;
@@ -213,6 +223,17 @@ class _ChatScreenState extends State<ChatScreen> {
       }
       if (!_sameActivityRuns(_activityRuns, active)) {
         setState(() => _activityRuns = active);
+      }
+      if (controller.isLive && live != null) {
+        final previews = await live.fetchReplyPreviews(channelId, active).catchError((Object _) => <String, String>{});
+        if (!mounted || reqId != _activityRequestId || scope != controller.activeSpace?.id) return;
+        if (!mapEquals(_livePreviews, previews) || _previewScope != scope) {
+          setState(() {
+            _previewScope = scope;
+            _livePreviews = previews;
+          });
+          if (_followStream && previews.isNotEmpty) _scrollToBottom();
+        }
       }
       if (dropped && controller.isLive && live != null) {
         unawaited(live.loadChannelHistory(channelId));
@@ -239,7 +260,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final distanceFromBottom = pos.pixels.clamp(0.0, double.infinity);
     final atBottom = distanceFromBottom < _kAtBottomThreshold;
     var nextFollow = _followStream;
-    if (_streaming && !atBottom && _followStream) {
+    if ((_streaming || _livePreviews.isNotEmpty) && !atBottom && _followStream) {
       nextFollow = false;
     } else if (atBottom && !_followStream) {
       nextFollow = true;
@@ -585,7 +606,14 @@ class _ChatScreenState extends State<ChatScreen> {
     final primaryRun = effectiveRuns.where((r) => r.status == 'running').firstOrNull ?? effectiveRuns.firstOrNull;
     final groupActivity = isGroupChat ? computeGroupChatActivity(effectiveRuns, botsById, s.locale) : null;
     final wantsThinking = groupActivity != null ? groupActivity.isActive : primaryRun != null;
-    final showThinkingSlot = wantsThinking && !(_streaming && _streamingText.isNotEmpty && !isGroupChat);
+    final previews = <String, String>{
+      if (controller.settings.streamReplies)
+        if (controller.isLive && controller.activeSpace?.id == _previewScope)
+          ..._livePreviews
+        else if (!controller.isLive && _streaming && _streamingText.isNotEmpty)
+          bot?.id ?? '': _streamingText,
+    };
+    final showThinkingSlot = wantsThinking && (previews.isEmpty || isGroupChat);
     final thinkingBotId = primaryRun?.botId.isNotEmpty == true ? primaryRun!.botId : bot?.id;
     final thinkingBot = thinkingBotId == null ? bot : (botsById[thinkingBotId] ?? bot);
     final thinkingText =
@@ -597,10 +625,12 @@ class _ChatScreenState extends State<ChatScreen> {
     ];
     final threadItems = <Widget>[
       ..._buildThread(context, messages, s, conv, controller),
-      if (_streaming && _streamingText.isNotEmpty) ...<Widget>[
+      for (final preview in previews.entries) ...<Widget>[
+        if (isGroupChat && botsById.containsKey(preview.key))
+          Text(botsById[preview.key]!.name.resolve(s.locale), style: TextStyle(color: p.link)),
         _BotBubble(
-          key: const ValueKey<String>('chat-streaming-bubble'),
-          child: MarkdownView(data: _streamingText, streaming: true, enableRichBlocks: true),
+          key: ValueKey<String>(isGroupChat ? 'chat-streaming-bubble-${preview.key}' : 'chat-streaming-bubble'),
+          child: MarkdownView(data: preview.value, streaming: true, enableRichBlocks: true),
         ),
         const SizedBox(height: 10),
       ],

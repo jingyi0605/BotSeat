@@ -400,6 +400,28 @@ class LiveBackendService extends ChangeNotifier {
   Future<String> fetchBotActivity(String botId) =>
       ffi.apiRequest(method: 'GET', apiPath: '/api/v0/activity/panel/bots/${Uri.encodeComponent(botId)}');
 
+  Future<Map<String, String>> fetchReplyPreviews(String channelId, List<ChannelActivityRun> active) async {
+    if (!controller.isLive || !controller.settings.streamReplies || active.isEmpty) return const {};
+    final raw = await ffi.apiRequest(
+      method: 'GET',
+      apiPath: '/api/v0/channels/${Uri.encodeComponent(channelId)}/reply-preview',
+    );
+    final data = jsonDecode(raw) as Map<String, dynamic>;
+    final items = data['previews'] as List? ?? [data];
+    final previews = <String, String>{};
+    for (final item in items.whereType<Map<String, dynamic>>()) {
+      if (item['active'] != true || item['retracted'] == true) continue;
+      final botId = item['botId'];
+      final runId = item['runId'];
+      final text = item['text'];
+      if (botId is! String || text is! String || text.isEmpty) continue;
+      if (active.any((run) => run.botId == botId && (runId == null || run.runId == runId))) {
+        previews[botId] = text;
+      }
+    }
+    return previews;
+  }
+
   /// Fetches live channel run activity (`GET /api/v0/channels/{id}/activity`)
   /// matching desktop `ChatView` thinking/tool status polling.
   Future<List<ChannelActivityRun>> fetchChannelActivity(String channelId) async {
