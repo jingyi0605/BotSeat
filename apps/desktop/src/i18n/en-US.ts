@@ -1409,9 +1409,9 @@ export const EN_US: Record<AppMessageKey, string> = {
   onbProvArk: "Volcengine Ark",
 
   // Floating Settings Modal — Navigation, Common & Unimplemented Annotations
-  settingsModalSubtitle: "Configure BotSeat workspace, models, voice, dedicated computers, and server.",
+  settingsModalSubtitle: "Configure BotSeat workspace, models, voice, computers, and server.",
   settingsTabVoice: "Voice",
-  settingsTabCloudComputers: "Dedicated computers",
+  settingsTabCloudComputers: "Computers",
   settingsTabGoals: "Goal management",
   settingsUnimplementedBadge: "Not implemented",
   settingsUnimplementedHostHint: "Not implemented in local desktop host yet",

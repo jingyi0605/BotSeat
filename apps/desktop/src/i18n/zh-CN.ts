@@ -1397,9 +1397,9 @@ export const ZH_CN = {
   onbProvArk: "火山方舟",
 
   // Floating Settings Modal — Navigation, Common & Unimplemented Annotations
-  settingsModalSubtitle: "配置 BotSeat 工作区、模型、语音、专用电脑与服务。",
+  settingsModalSubtitle: "配置 BotSeat 工作区、模型、语音、电脑与服务。",
   settingsTabVoice: "语音",
-  settingsTabCloudComputers: "专用电脑",
+  settingsTabCloudComputers: "电脑",
   settingsTabGoals: "目标管理",
   settingsUnimplementedBadge: "本地尚未实现",
   settingsUnimplementedHostHint: "本地桌面宿主尚未实现此能力",
