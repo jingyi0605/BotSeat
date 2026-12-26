@@ -31,4 +31,5 @@ output/
 *.log
 
 # Local development docs
+/AGENTS.md
 docs/development/
