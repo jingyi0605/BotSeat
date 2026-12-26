@@ -59,12 +59,7 @@ void openLibraryEntry(BuildContext context, LibraryEntry entry) {
   final media = entry.kind == LibraryKind.image || entry.kind == LibraryKind.video;
   Navigator.of(context).pushNamed(
     media ? AppRoutes.mediaViewer : AppRoutes.documentViewer,
-    arguments: <String, Object?>{
-      'libraryEntryId': entry.id,
-      'kind': entry.kind.name,
-      'title': entry.title,
-      if (entry.botId != null) 'botId': entry.botId,
-    },
+    arguments: entry,
   );
 }
 

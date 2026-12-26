@@ -309,11 +309,10 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
-  Future<void> _openDocument(String fileName, {String? kind}) async {
-    final s = S.of(context);
+  Future<void> _openDocument(DocumentPreviewData document) async {
     final res = await Navigator.of(context).pushNamed(
       AppRoutes.documentViewer,
-      arguments: DocumentSamples.forAttachment(fileName, kind, s.locale),
+      arguments: document,
     );
     if (mounted && res is ViewerReplyRequest) {
       setState(() => _quote = QuotedReply(messageId: 'doc', author: res.title, excerpt: res.excerpt));
@@ -616,7 +615,14 @@ class _ChatScreenState extends State<ChatScreen> {
       ], 0);
       return;
     }
-    await _openDocument(tapped.name);
+    final path = tapped.apiPath;
+    await _openDocument(DocumentPreviewData(
+      id: tapped.id,
+      fileName: tapped.name,
+      kind: DocumentPreviewKindX.fromFileName(tapped.name),
+      fileBytes: tappedBytes,
+      asset: path == null ? null : (cacheKey: tapped.cacheKey, apiPath: path),
+    ));
   }
 
   ({String? senderName, String excerpt})? _resolveReplyPreview(
@@ -784,7 +790,7 @@ class _ChatScreenState extends State<ChatScreen> {
           fileName: text,
           meta: _pair(msg.data, s),
           kind: kind == 'pdf' ? DocumentPreviewKind.pdf : DocumentPreviewKindX.fromFileName(text),
-          onTap: () => _openDocument(text, kind: kind),
+          onTap: () => _openDocument(DocumentSamples.forAttachment(text, kind, s.locale)),
         );
       case ChatBlockKind.text:
       case ChatBlockKind.toolSummary:

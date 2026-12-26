@@ -1,8 +1,12 @@
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
-import 'package:botseat_mobile/state/models.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
+import 'package:botseat_mobile/state/app_state.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
+import 'package:pdfx/pdfx.dart' as pdf;
 
+import 'document_decoder.dart';
 import 'media_models.dart';
 import 'media_widgets.dart';
 
@@ -24,6 +28,36 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
   int _sheetIndex = 0;
   bool _playing = false;
   String? _toast;
+  Future<DocumentPreviewData>? _preview;
+
+  @override
+  void didUpdateWidget(DocumentViewerScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.document != widget.document || oldWidget.libraryEntry != widget.libraryEntry) {
+      _preview = null;
+      _pageIndex = _sheetIndex = 0;
+    }
+  }
+
+  Future<DocumentPreviewData> _load(DocumentPreviewData file) async {
+    final asset = file.asset;
+    var bytes = file.fileBytes;
+    if (bytes == null && asset != null) {
+      final controller = AppScope.read(context);
+      bytes = controller.assetBytesFor(asset.cacheKey) ??
+          await LiveBackendService.maybeOf(controller)?.openDocumentAsset(asset);
+    }
+    if (bytes == null || bytes.isEmpty) throw const FormatException('Missing file');
+    final data = DocumentPreviewData(
+      id: file.id,
+      fileName: file.fileName,
+      kind: file.kind,
+      fileExtension: file.fileExtension,
+      fileBytes: bytes,
+    );
+    if (file.kind == DocumentPreviewKind.pdf) return data;
+    return compute(decodeDocument, data);
+  }
 
   DocumentPreviewData _resolve(AppLocale locale) {
     if (widget.document != null) return widget.document!;
@@ -43,10 +77,30 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
+    final doc = _resolve(s.locale);
+    if ((doc.asset == null && doc.fileBytes == null) ||
+        doc.kind == DocumentPreviewKind.unsupported ||
+        doc.kind == DocumentPreviewKind.video ||
+        doc.kind == DocumentPreviewKind.audio) {
+      return _viewer(context, doc);
+    }
+    return FutureBuilder<DocumentPreviewData>(
+      future: _preview ??= _load(doc),
+      builder: (context, snapshot) {
+        final loading = snapshot.connectionState != ConnectionState.done;
+        return _viewer(context, loading ? doc : snapshot.data ?? doc, loading: loading, failed: snapshot.hasError);
+      },
+    );
+  }
+
+  Widget _viewer(BuildContext context, DocumentPreviewData doc, {bool loading = false, bool failed = false}) {
+    final s = S.of(context);
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
     final safe = MediaQuery.paddingOf(context);
-    final doc = _resolve(s.locale);
+    final padding = EdgeInsets.fromLTRB(
+      16, BotSeatMetrics.contentTop(safe) + 8, 16, BotSeatMetrics.contentBottom(safe),
+    );
 
     return GlassBudgetScope(
       child: ColoredBox(
@@ -54,21 +108,23 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
         child: Stack(
           children: <Widget>[
             Positioned.fill(
-              child: ScrollEdgeFeather.underBars(
-                context,
-                hasBottomBar: true,
-                child: ListView(
-                  padding: EdgeInsets.fromLTRB(
-                    16,
-                    BotSeatMetrics.contentTop(safe) + 8,
-                    16,
-                    BotSeatMetrics.contentBottom(safe),
-                  ),
-                  children: <Widget>[
-                    _buildBody(context, doc),
-                  ],
-                ),
-              ),
+              child: loading
+                  ? Center(child: Text(s.tr('正在加载文档…', 'Loading document…'), style: theme.typography.body))
+                  : doc.kind == DocumentPreviewKind.pdf && doc.fileBytes != null && !failed
+                      ? Padding(padding: padding, child: _PdfPreview(bytes: doc.fileBytes!))
+                      : ScrollEdgeFeather.underBars(
+                          context,
+                          hasBottomBar: true,
+                          child: ListView(
+                            padding: padding,
+                            children: <Widget>[
+                              if (failed)
+                                _PreviewUnavailable(excerpt: doc.text)
+                              else
+                                _buildBody(context, doc),
+                            ],
+                          ),
+                        ),
             ),
             Positioned(
               top: 0,
@@ -188,26 +244,23 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
 
+    Widget fallback() => doc.text.trim().isEmpty
+        ? const _PreviewUnavailable()
+        : _PaperCard(child: Text(doc.text, style: theme.typography.body));
+
     switch (doc.kind) {
       case DocumentPreviewKind.pdf:
+      case DocumentPreviewKind.docx:
+        if (doc.pages.isEmpty && doc.docxTitle == null && doc.docxSections.isEmpty) return fallback();
         final page = doc.pages.isEmpty ? const <DocBlock>[] : doc.pages[_pageIndex.clamp(0, doc.pages.length - 1)];
         return _PaperCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               for (final block in page) ...<Widget>[
-                _buildPdfBlock(context, block),
+                _buildDocumentBlock(context, block),
                 const SizedBox(height: 10),
               ],
-            ],
-          ),
-        );
-
-      case DocumentPreviewKind.docx:
-        return _PaperCard(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
               if (doc.docxTitle != null) ...<Widget>[
                 Text(doc.docxTitle!, style: theme.typography.pageTitle.copyWith(fontSize: 18)),
                 const SizedBox(height: 12),
@@ -236,7 +289,8 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
         );
 
       case DocumentPreviewKind.spreadsheet:
-        final sheet = doc.sheets.isEmpty ? null : doc.sheets[_sheetIndex.clamp(0, doc.sheets.length - 1)];
+        if (doc.sheets.isEmpty) return fallback();
+        final sheet = doc.sheets[_sheetIndex.clamp(0, doc.sheets.length - 1)];
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
@@ -258,50 +312,49 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
               ),
               const SizedBox(height: 10),
             ],
-            if (sheet != null)
-              _PaperCard(
-                padding: EdgeInsets.zero,
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      for (var r = 0; r < sheet.rows.length; r++)
-                        Container(
-                          color: r == 0 ? p.surface : null,
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                          child: Row(
-                            children: <Widget>[
-                              for (final cell in sheet.rows[r])
-                                SizedBox(
-                                  width: 112,
-                                  child: Text(
-                                    cell,
-                                    style: r == 0
-                                        ? theme.typography.caption.copyWith(fontWeight: FontWeight.w700, color: p.text)
-                                        : theme.typography.caption.copyWith(color: p.text),
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
+            _PaperCard(
+              padding: EdgeInsets.zero,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    for (var r = 0; r < sheet.rows.length; r++)
+                      Container(
+                        color: r == 0 ? p.surface : null,
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                        child: Row(
+                          children: <Widget>[
+                            for (final cell in sheet.rows[r])
+                              SizedBox(
+                                width: 112,
+                                child: Text(
+                                  cell,
+                                  style: r == 0
+                                      ? theme.typography.caption.copyWith(fontWeight: FontWeight.w700, color: p.text)
+                                      : theme.typography.caption.copyWith(color: p.text),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
                                 ),
-                            ],
-                          ),
+                              ),
+                          ],
                         ),
-                    ],
-                  ),
+                      ),
+                  ],
                 ),
               ),
+            ),
           ],
         );
 
       case DocumentPreviewKind.pptx:
         final slide = doc.slides.isEmpty ? null : doc.slides[_pageIndex.clamp(0, doc.slides.length - 1)];
-        if (slide == null) return const SizedBox.shrink();
+        if (slide == null || (slide.title.isEmpty && slide.bullets.isEmpty)) return fallback();
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
-            AspectRatio(
-              aspectRatio: 16 / 10,
+            ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 180),
               child: Container(
                 padding: const EdgeInsets.all(20),
                 decoration: BoxDecoration(
@@ -352,6 +405,7 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
       case DocumentPreviewKind.markdown:
       case DocumentPreviewKind.json:
       case DocumentPreviewKind.text:
+        if (doc.text.trim().isEmpty) return fallback();
         return _PaperCard(
           child: Text(
             doc.text,
@@ -395,7 +449,7 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: <Widget>[
-                  Text(doc.fileName, style: theme.typography.rowTitle),
+                  Expanded(child: Text(doc.fileName, style: theme.typography.rowTitle, overflow: TextOverflow.ellipsis)),
                   Text(formatDuration(doc.duration ?? const Duration(seconds: 94)), style: theme.typography.caption),
                 ],
               ),
@@ -465,7 +519,7 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
     }
   }
 
-  Widget _buildPdfBlock(BuildContext context, DocBlock block) {
+  Widget _buildDocumentBlock(BuildContext context, DocBlock block) {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
     switch (block.type) {
@@ -559,6 +613,57 @@ class _PaperCard extends StatelessWidget {
         border: Border.all(color: p.settingsBorder, width: 0.5),
       ),
       child: child,
+    );
+  }
+}
+
+class _PreviewUnavailable extends StatelessWidget {
+  const _PreviewUnavailable({this.excerpt = ''});
+  final String excerpt;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = S.of(context);
+    final theme = BotSeatTheme.of(context);
+    return _PaperCard(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(s.tr('无法预览此文档', 'Unable to preview this document'), style: theme.typography.rowTitle),
+          if (excerpt.isNotEmpty) Text(excerpt, style: theme.typography.body),
+        ],
+      ),
+    );
+  }
+}
+
+class _PdfPreview extends StatefulWidget {
+  const _PdfPreview({required this.bytes});
+  final Uint8List bytes;
+
+  @override
+  State<_PdfPreview> createState() => _PdfPreviewState();
+}
+
+class _PdfPreviewState extends State<_PdfPreview> {
+  late final _controller = pdf.PdfControllerPinch(document: pdf.PdfDocument.openData(widget.bytes));
+
+  @override
+  void dispose() {
+    _controller.document.then<void>((document) => document.close(), onError: (_) {});
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return pdf.PdfViewPinch(
+      controller: _controller,
+      builders: pdf.PdfViewPinchBuilders<pdf.DefaultBuilderOptions>(
+        options: const pdf.DefaultBuilderOptions(),
+        documentLoaderBuilder: (context) => Center(child: Text(S.of(context).tr('正在加载文档…', 'Loading document…'))),
+        errorBuilder: (context, error) => const Center(child: _PreviewUnavailable()),
+      ),
     );
   }
 }

@@ -10,6 +10,10 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  archive: ^4.0.7
+  csv: ^6.0.0
+  pdfx: ^2.11.1
+  xml: ^6.6.1
   flutter_rust_bridge: 2.13.0
 
 dev_dependencies:
