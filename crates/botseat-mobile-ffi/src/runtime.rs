@@ -457,6 +457,53 @@ impl MobileCoreRuntime {
         }
     }
 
+    /// Authenticated request with a raw binary body; returns the JSON response as a string.
+    pub async fn api_upload_bytes(
+        &self,
+        method: &str,
+        api_path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<String, MobileError> {
+        let req_method = Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
+            .map_err(|e| {
+                MobileError::validation(
+                    "invalid_http_method",
+                    "不支持的 HTTP 请求方法。",
+                    format!("Invalid HTTP method '{method}': {e}"),
+                )
+            })?;
+        let session = self.active_session()?;
+        let token = self
+            .storage
+            .load_session_token(&session.space_partition_key)?;
+        match self
+            .http
+            .request_upload(
+                &session,
+                token.as_deref(),
+                req_method,
+                api_path,
+                content_type,
+                body,
+                Duration::from_secs(60),
+            )
+            .await
+        {
+            Ok((_status, val)) => serde_json::to_string(&val).map_err(|e| {
+                MobileError::transport(
+                    "json_serialize_failed",
+                    "序列化服务端响应失败。",
+                    e.to_string(),
+                )
+            }),
+            Err(err) => {
+                self.handle_auth_error_if_401(&err);
+                Err(err)
+            }
+        }
+    }
+
     pub async fn api_get_bytes(&self, api_path: &str) -> Result<Vec<u8>, MobileError> {
         let session = self.active_session()?;
         let token = self

@@ -252,3 +252,100 @@ async fn runtime_e2e_login_bootstrap_sse_offline_outbox_and_space_isolation() {
         personal.space_partition_key
     );
 }
+
+struct UploadSeen {
+    bot_id: String,
+    content_type: String,
+    body: Vec<u8>,
+    authed: bool,
+}
+
+#[derive(Default)]
+struct UploadCapture {
+    seen: tokio::sync::Mutex<Vec<UploadSeen>>,
+}
+
+async fn handle_put_avatar(
+    State(cap): State<Arc<UploadCapture>>,
+    Path(bot_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Json<Value> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let authed = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("Bearer "));
+    cap.seen.lock().await.push(UploadSeen {
+        bot_id: bot_id.clone(),
+        content_type,
+        body: body.to_vec(),
+        authed,
+    });
+    Json(json!({ "bot": { "id": bot_id, "avatarAssetSha256": "abc" } }))
+}
+
+#[tokio::test]
+async fn runtime_api_upload_bytes_sends_raw_body_with_content_type_and_auth() {
+    let cap = Arc::new(UploadCapture::default());
+    let app = Router::new()
+        .route("/api/v0/auth/login", post(handle_login))
+        .route(
+            "/api/v0/bots/{id}/avatar",
+            axum::routing::put(handle_put_avatar),
+        )
+        .with_state(Arc::clone(&cap));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = MobileCoreRuntime::new(MobileInitConfig {
+        data_dir: tmp.path().to_string_lossy().into_owned(),
+        master_key: vec![0xABu8; 32],
+        platform: "android".to_owned(),
+        client_version: "1.0.0".to_owned(),
+        raw_hardware_id: Some("9774d56d682e549c".to_owned()),
+    })
+    .unwrap();
+    rt.sign_in(SignInRequest {
+        server_url: format!("http://{addr}"),
+        username: "owner".to_owned(),
+        password: "pw".to_owned(),
+        space_kind: MobileSpaceKind::Personal,
+        enterprise_id: None,
+        enterprise_name: None,
+    })
+    .await
+    .unwrap();
+
+    let png = vec![0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 7, 7];
+    let out = rt
+        .api_upload_bytes("PUT", "/api/v0/bots/bot-1/avatar", "image/png", png.clone())
+        .await
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["bot"]["id"], "bot-1");
+
+    let seen = cap.seen.lock().await;
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].bot_id, "bot-1");
+    assert_eq!(seen[0].content_type, "image/png");
+    assert_eq!(seen[0].body, png);
+    assert!(seen[0].authed, "upload must carry the session bearer token");
+    drop(seen);
+
+    // Empty bodies are rejected locally without hitting the server.
+    let err = rt
+        .api_upload_bytes("PUT", "/api/v0/bots/bot-1/avatar", "image/png", Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "invalid_upload_size");
+    assert_eq!(cap.seen.lock().await.len(), 1);
+}

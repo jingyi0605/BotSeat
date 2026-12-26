@@ -115,6 +115,57 @@ impl MobileHttpClient {
         Self::decode_json_response(resp).await
     }
 
+    /// Execute an authenticated request with a raw binary body (e.g. `PUT /api/bots/{id}/avatar`),
+    /// returning the decoded JSON response. Bodies are capped at 10 MiB.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_upload(
+        &self,
+        session: &MobileSpaceSession,
+        token: Option<&str>,
+        method: Method,
+        api_path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<(u16, serde_json::Value), MobileError> {
+        const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+        check_enterprise_write_allowed(session, method.as_str(), api_path)?;
+        if body.is_empty() || body.len() > MAX_UPLOAD_BYTES {
+            return Err(MobileError::validation(
+                "invalid_upload_size",
+                "上传文件体积无效。",
+                format!("Upload body {} bytes is outside 1 B..10 MiB", body.len()),
+            ));
+        }
+        let url = Self::build_url(&session.server_url, api_path);
+        let mut headers = self.headers_for(session.space_kind, token)?;
+        let content_type = reqwest::header::HeaderValue::from_str(content_type).map_err(|e| {
+            MobileError::validation(
+                "invalid_content_type",
+                "上传文件类型无效。",
+                format!("Invalid content-type '{content_type}': {e}"),
+            )
+        })?;
+        headers.insert(reqwest::header::CONTENT_TYPE, content_type);
+        let resp = self
+            .client
+            .request(method, &url)
+            .headers(headers)
+            .timeout(timeout)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                MobileError::transport(
+                    "network_request_failed",
+                    "网络请求失败，请检查网络连接。",
+                    format!("HTTP upload failed: {e}"),
+                )
+                .with_diagnostic(e.to_string())
+            })?;
+        Self::decode_json_response(resp).await
+    }
+
     /// Execute an authenticated GET returning raw bytes (e.g. bot/channel avatars, capped at 10 MiB).
     pub async fn request_bytes(
         &self,

@@ -21,16 +21,13 @@ Stream<HeartbeatEvent> subscribeHeartbeat({required BigInt intervalMs, required 
     RustLib.instance.api.crateApiSubscribeHeartbeat(intervalMs: intervalMs, maxTicks: maxTicks);
 
 /// Sign in to a Personal server or Enterprise Hub (`POST /api/v0/auth/login`).
-Future<MobileSpaceSession> signIn({required SignInRequest req}) =>
-    RustLib.instance.api.crateApiSignIn(req: req);
+Future<MobileSpaceSession> signIn({required SignInRequest req}) => RustLib.instance.api.crateApiSignIn(req: req);
 
 /// Fetch `GET /api/v0/client-bootstrap` for the active space partition.
-Future<BootstrapSnapshot> bootstrapActiveSpace() =>
-    RustLib.instance.api.crateApiBootstrapActiveSpace();
+Future<BootstrapSnapshot> bootstrapActiveSpace() => RustLib.instance.api.crateApiBootstrapActiveSpace();
 
 /// List all saved spaces isolated under `spaces/<partition_key>/`.
-Future<List<MobileSpaceSession>> listSavedSpaces() =>
-    RustLib.instance.api.crateApiListSavedSpaces();
+Future<List<MobileSpaceSession>> listSavedSpaces() => RustLib.instance.api.crateApiListSavedSpaces();
 
 /// Switch active space partition without deleting offline drafts of any space.
 Future<MobileSpaceSession> switchSavedSpace({required String partitionKey}) =>
@@ -47,16 +44,14 @@ Future<void> startSync() => RustLib.instance.api.crateApiStartSync();
 Future<void> stopSync() => RustLib.instance.api.crateApiStopSync();
 
 /// Subscribe to projection & sync state deltas (`StreamSink`).
-Stream<ProjectionDelta> subscribeProjections() =>
-    RustLib.instance.api.crateApiSubscribeProjections();
+Stream<ProjectionDelta> subscribeProjections() => RustLib.instance.api.crateApiSubscribeProjections();
 
 /// Subscribe to channel message & outbox reconciliation deltas (`StreamSink`).
 Stream<ChannelFeedDelta> subscribeChannelMessages({required String channelId}) =>
     RustLib.instance.api.crateApiSubscribeChannelMessages(channelId: channelId);
 
 /// Subscribe to enterprise space policy / Fail-Closed state snapshots (`StreamSink`).
-Stream<SpacePolicySnapshot> subscribeSpacePolicy() =>
-    RustLib.instance.api.crateApiSubscribeSpacePolicy();
+Stream<SpacePolicySnapshot> subscribeSpacePolicy() => RustLib.instance.api.crateApiSubscribeSpacePolicy();
 
 /// Persist or clear a per-channel draft inside the active space partition.
 Future<void> saveDraft({required String channelId, required DraftPayload draft}) =>
@@ -69,8 +64,7 @@ Future<DraftPayload?> loadDraft({required String channelId}) =>
 /// Optimistically enqueue a UUIDv7 message into the encrypted outbox and optionally attempt immediate delivery.
 Future<OutboxMessageEntry> sendMessageOptimistic(
         {required SendMessageRequest req, required bool attemptImmediateSend}) =>
-    RustLib.instance.api
-        .crateApiSendMessageOptimistic(req: req, attemptImmediateSend: attemptImmediateSend);
+    RustLib.instance.api.crateApiSendMessageOptimistic(req: req, attemptImmediateSend: attemptImmediateSend);
 
 /// List durable outbox items for the active space (optionally filtered by channel).
 Future<List<OutboxMessageEntry>> listOutbox({String? channelId}) =>
@@ -92,9 +86,14 @@ Future<String> probeServer({required String serverUrl, required MobileSpaceKind 
 Future<String> apiRequest({required String method, required String apiPath, String? bodyJson}) =>
     RustLib.instance.api.crateApiApiRequest(method: method, apiPath: apiPath, bodyJson: bodyJson);
 
+/// Execute an authenticated request with a raw binary body (e.g. bot avatar upload) and
+/// return the JSON response. Enterprise write guards and 401 handling match `api_request`.
+Future<String> apiUploadBytes(
+        {required String method, required String apiPath, required String contentType, required List<int> body}) =>
+    RustLib.instance.api.crateApiApiUploadBytes(method: method, apiPath: apiPath, contentType: contentType, body: body);
+
 /// Execute an authenticated GET returning raw bytes (e.g. bot/channel avatars).
-Future<Uint8List> apiGetBytes({required String apiPath}) =>
-    RustLib.instance.api.crateApiApiGetBytes(apiPath: apiPath);
+Future<Uint8List> apiGetBytes({required String apiPath}) => RustLib.instance.api.crateApiApiGetBytes(apiPath: apiPath);
 
 /// Guard check for enterprise write endpoints (`enterprise_model_managed_by_hub`).
 Future<void> guardEnterpriseWritePath({required String httpMethod, required String apiPath}) =>
@@ -102,29 +101,21 @@ Future<void> guardEnterpriseWritePath({required String httpMethod, required Stri
 
 /// Derive deterministic byte-exact `machineId` matching Kotlin / Rust / Swift fixed vectors.
 String deriveMobileMachineId({required String platform, required String rawHardwareId}) =>
-    RustLib.instance.api
-        .crateApiDeriveMobileMachineId(platform: platform, rawHardwareId: rawHardwareId);
+    RustLib.instance.api.crateApiDeriveMobileMachineId(platform: platform, rawHardwareId: rawHardwareId);
 
 /// Derive 64-char hex hardware fingerprint matching `Spec 013` / `Spec 014` §2.3.
 String deriveMobileHardwareFingerprint({required String platform, required String rawHardwareId}) =>
-    RustLib.instance.api
-        .crateApiDeriveMobileHardwareFingerprint(platform: platform, rawHardwareId: rawHardwareId);
+    RustLib.instance.api.crateApiDeriveMobileHardwareFingerprint(platform: platform, rawHardwareId: rawHardwareId);
 
 /// Compute canonical `botseat-core::SpacePartitionKey` SHA-256 hex digest.
 String computePartitionKeySha256(
-        {required MobileSpaceKind spaceKind,
-        required String serverUrl,
-        String? enterpriseId,
-        String? userId}) =>
+        {required MobileSpaceKind spaceKind, required String serverUrl, String? enterpriseId, String? userId}) =>
     RustLib.instance.api.crateApiComputePartitionKeySha256(
         spaceKind: spaceKind, serverUrl: serverUrl, enterpriseId: enterpriseId, userId: userId);
 
 /// Compute legacy Kotlin `SpaceAccess.kt` partition hash (for migration & vector verification).
 String computeLegacyKotlinPartitionSha256(
-        {required MobileSpaceKind spaceKind,
-        required String serverUrl,
-        String? enterpriseId,
-        String? userId}) =>
+        {required MobileSpaceKind spaceKind, required String serverUrl, String? enterpriseId, String? userId}) =>
     RustLib.instance.api.crateApiComputeLegacyKotlinPartitionSha256(
         spaceKind: spaceKind, serverUrl: serverUrl, enterpriseId: enterpriseId, userId: userId);
 

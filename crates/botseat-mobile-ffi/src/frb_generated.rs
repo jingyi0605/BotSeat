@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1671543792;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 368454755;
 
 // Section: executor
 
@@ -115,6 +115,51 @@ fn wire__crate__api__api_request_impl(
                         let output_ok =
                             crate::api::api_request(api_method, api_api_path, api_body_json)
                                 .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__api_upload_bytes_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "api_upload_bytes",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_method = <String>::sse_decode(&mut deserializer);
+            let api_api_path = <String>::sse_decode(&mut deserializer);
+            let api_content_type = <String>::sse_decode(&mut deserializer);
+            let api_body = <Vec<u8>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::error::MobileError>(
+                    (move || async move {
+                        let output_ok = crate::api::api_upload_bytes(
+                            api_method,
+                            api_api_path,
+                            api_content_type,
+                            api_body,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -2014,30 +2059,31 @@ fn pde_ffi_dispatcher_primary_impl(
     match func_id {
         1 => wire__crate__api__api_get_bytes_impl(port, ptr, rust_vec_len, data_len),
         2 => wire__crate__api__api_request_impl(port, ptr, rust_vec_len, data_len),
-        3 => wire__crate__api__bootstrap_active_space_impl(port, ptr, rust_vec_len, data_len),
-        8 => wire__crate__api__flush_outbox_impl(port, ptr, rust_vec_len, data_len),
-        9 => wire__crate__api__guard_enterprise_write_path_impl(port, ptr, rust_vec_len, data_len),
-        10 => wire__crate__api__init_app_impl(port, ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__list_outbox_impl(port, ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__list_saved_spaces_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__load_draft_impl(port, ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__migrate_legacy_android_impl(port, ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__migrate_legacy_ios_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__mobile_handshake_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__mobile_init_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__probe_server_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__retry_outbox_item_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__save_draft_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__send_message_optimistic_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__sign_in_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__sign_out_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__start_sync_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__stop_sync_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__subscribe_channel_messages_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__subscribe_heartbeat_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__subscribe_projections_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__subscribe_space_policy_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__switch_saved_space_impl(port, ptr, rust_vec_len, data_len),
+        3 => wire__crate__api__api_upload_bytes_impl(port, ptr, rust_vec_len, data_len),
+        4 => wire__crate__api__bootstrap_active_space_impl(port, ptr, rust_vec_len, data_len),
+        9 => wire__crate__api__flush_outbox_impl(port, ptr, rust_vec_len, data_len),
+        10 => wire__crate__api__guard_enterprise_write_path_impl(port, ptr, rust_vec_len, data_len),
+        11 => wire__crate__api__init_app_impl(port, ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__list_outbox_impl(port, ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__list_saved_spaces_impl(port, ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__load_draft_impl(port, ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__migrate_legacy_android_impl(port, ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__migrate_legacy_ios_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__mobile_handshake_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__mobile_init_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__probe_server_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__retry_outbox_item_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__save_draft_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__send_message_optimistic_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__sign_in_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__sign_out_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__start_sync_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__stop_sync_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__subscribe_channel_messages_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__subscribe_heartbeat_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__subscribe_projections_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__subscribe_space_policy_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__switch_saved_space_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2050,14 +2096,14 @@ fn pde_ffi_dispatcher_sync_impl(
 ) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        4 => wire__crate__api__compute_legacy_kotlin_partition_sha256_impl(
+        5 => wire__crate__api__compute_legacy_kotlin_partition_sha256_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        5 => wire__crate__api__compute_partition_key_sha256_impl(ptr, rust_vec_len, data_len),
-        6 => wire__crate__api__derive_mobile_hardware_fingerprint_impl(ptr, rust_vec_len, data_len),
-        7 => wire__crate__api__derive_mobile_machine_id_impl(ptr, rust_vec_len, data_len),
+        6 => wire__crate__api__compute_partition_key_sha256_impl(ptr, rust_vec_len, data_len),
+        7 => wire__crate__api__derive_mobile_hardware_fingerprint_impl(ptr, rust_vec_len, data_len),
+        8 => wire__crate__api__derive_mobile_machine_id_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

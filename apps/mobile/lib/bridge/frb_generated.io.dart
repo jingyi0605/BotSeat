@@ -55,8 +55,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
-  LegacyAndroidMigrationPayload dco_decode_box_autoadd_legacy_android_migration_payload(
-      dynamic raw);
+  LegacyAndroidMigrationPayload dco_decode_box_autoadd_legacy_android_migration_payload(dynamic raw);
 
   @protected
   LegacyIosMigrationPayload dco_decode_box_autoadd_legacy_ios_migration_payload(dynamic raw);
@@ -129,6 +128,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<OutboxMessageEntry> dco_decode_list_outbox_message_entry(dynamic raw);
+
+  @protected
+  List<int> dco_decode_list_prim_u_8_loose(dynamic raw);
 
   @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
@@ -227,20 +229,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Map<String, String> sse_decode_Map_String_String_None(SseDeserializer deserializer);
 
   @protected
-  RustStreamSink<ChannelFeedDelta> sse_decode_StreamSink_channel_feed_delta_Sse(
-      SseDeserializer deserializer);
+  RustStreamSink<ChannelFeedDelta> sse_decode_StreamSink_channel_feed_delta_Sse(SseDeserializer deserializer);
 
   @protected
-  RustStreamSink<HeartbeatEvent> sse_decode_StreamSink_heartbeat_event_Sse(
-      SseDeserializer deserializer);
+  RustStreamSink<HeartbeatEvent> sse_decode_StreamSink_heartbeat_event_Sse(SseDeserializer deserializer);
 
   @protected
-  RustStreamSink<ProjectionDelta> sse_decode_StreamSink_projection_delta_Sse(
-      SseDeserializer deserializer);
+  RustStreamSink<ProjectionDelta> sse_decode_StreamSink_projection_delta_Sse(SseDeserializer deserializer);
 
   @protected
-  RustStreamSink<SpacePolicySnapshot> sse_decode_StreamSink_space_policy_snapshot_Sse(
-      SseDeserializer deserializer);
+  RustStreamSink<SpacePolicySnapshot> sse_decode_StreamSink_space_policy_snapshot_Sse(SseDeserializer deserializer);
 
   @protected
   String sse_decode_String(SseDeserializer deserializer);
@@ -258,12 +256,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
-  LegacyAndroidMigrationPayload sse_decode_box_autoadd_legacy_android_migration_payload(
-      SseDeserializer deserializer);
+  LegacyAndroidMigrationPayload sse_decode_box_autoadd_legacy_android_migration_payload(SseDeserializer deserializer);
 
   @protected
-  LegacyIosMigrationPayload sse_decode_box_autoadd_legacy_ios_migration_payload(
-      SseDeserializer deserializer);
+  LegacyIosMigrationPayload sse_decode_box_autoadd_legacy_ios_migration_payload(SseDeserializer deserializer);
 
   @protected
   MobileInitConfig sse_decode_box_autoadd_mobile_init_config(SseDeserializer deserializer);
@@ -302,8 +298,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
 
   @protected
-  LegacyAndroidMigrationPayload sse_decode_legacy_android_migration_payload(
-      SseDeserializer deserializer);
+  LegacyAndroidMigrationPayload sse_decode_legacy_android_migration_payload(SseDeserializer deserializer);
 
   @protected
   LegacyIosDiskStoreEntry sse_decode_legacy_ios_disk_store_entry(SseDeserializer deserializer);
@@ -312,8 +307,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LegacyIosMigrationPayload sse_decode_legacy_ios_migration_payload(SseDeserializer deserializer);
 
   @protected
-  LegacyIosNetworkProviderKeychain sse_decode_legacy_ios_network_provider_keychain(
-      SseDeserializer deserializer);
+  LegacyIosNetworkProviderKeychain sse_decode_legacy_ios_network_provider_keychain(SseDeserializer deserializer);
 
   @protected
   LegacyIosSessionEntry sse_decode_legacy_ios_session_entry(SseDeserializer deserializer);
@@ -322,12 +316,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<ChannelSummary> sse_decode_list_channel_summary(SseDeserializer deserializer);
 
   @protected
-  List<LegacyIosDiskStoreEntry> sse_decode_list_legacy_ios_disk_store_entry(
-      SseDeserializer deserializer);
+  List<LegacyIosDiskStoreEntry> sse_decode_list_legacy_ios_disk_store_entry(SseDeserializer deserializer);
 
   @protected
-  List<LegacyIosSessionEntry> sse_decode_list_legacy_ios_session_entry(
-      SseDeserializer deserializer);
+  List<LegacyIosSessionEntry> sse_decode_list_legacy_ios_session_entry(SseDeserializer deserializer);
 
   @protected
   List<LocalAttachmentRef> sse_decode_list_local_attachment_ref(SseDeserializer deserializer);
@@ -337,6 +329,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<OutboxMessageEntry> sse_decode_list_outbox_message_entry(SseDeserializer deserializer);
+
+  @protected
+  List<int> sse_decode_list_prim_u_8_loose(SseDeserializer deserializer);
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
@@ -435,16 +430,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_Map_String_String_None(Map<String, String> self, SseSerializer serializer);
 
   @protected
-  void sse_encode_StreamSink_channel_feed_delta_Sse(
-      RustStreamSink<ChannelFeedDelta> self, SseSerializer serializer);
+  void sse_encode_StreamSink_channel_feed_delta_Sse(RustStreamSink<ChannelFeedDelta> self, SseSerializer serializer);
 
   @protected
-  void sse_encode_StreamSink_heartbeat_event_Sse(
-      RustStreamSink<HeartbeatEvent> self, SseSerializer serializer);
+  void sse_encode_StreamSink_heartbeat_event_Sse(RustStreamSink<HeartbeatEvent> self, SseSerializer serializer);
 
   @protected
-  void sse_encode_StreamSink_projection_delta_Sse(
-      RustStreamSink<ProjectionDelta> self, SseSerializer serializer);
+  void sse_encode_StreamSink_projection_delta_Sse(RustStreamSink<ProjectionDelta> self, SseSerializer serializer);
 
   @protected
   void sse_encode_StreamSink_space_policy_snapshot_Sse(
@@ -470,8 +462,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       LegacyAndroidMigrationPayload self, SseSerializer serializer);
 
   @protected
-  void sse_encode_box_autoadd_legacy_ios_migration_payload(
-      LegacyIosMigrationPayload self, SseSerializer serializer);
+  void sse_encode_box_autoadd_legacy_ios_migration_payload(LegacyIosMigrationPayload self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_mobile_init_config(MobileInitConfig self, SseSerializer serializer);
@@ -480,8 +471,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_outbox_status(OutboxStatus self, SseSerializer serializer);
 
   @protected
-  void sse_encode_box_autoadd_send_message_request(
-      SendMessageRequest self, SseSerializer serializer);
+  void sse_encode_box_autoadd_send_message_request(SendMessageRequest self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_sign_in_request(SignInRequest self, SseSerializer serializer);
@@ -499,8 +489,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_draft_payload(DraftPayload self, SseSerializer serializer);
 
   @protected
-  void sse_encode_enterprise_connection_state(
-      EnterpriseConnectionState self, SseSerializer serializer);
+  void sse_encode_enterprise_connection_state(EnterpriseConnectionState self, SseSerializer serializer);
 
   @protected
   void sse_encode_heartbeat_event(HeartbeatEvent self, SseSerializer serializer);
@@ -512,20 +501,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
 
   @protected
-  void sse_encode_legacy_android_migration_payload(
-      LegacyAndroidMigrationPayload self, SseSerializer serializer);
+  void sse_encode_legacy_android_migration_payload(LegacyAndroidMigrationPayload self, SseSerializer serializer);
 
   @protected
-  void sse_encode_legacy_ios_disk_store_entry(
-      LegacyIosDiskStoreEntry self, SseSerializer serializer);
+  void sse_encode_legacy_ios_disk_store_entry(LegacyIosDiskStoreEntry self, SseSerializer serializer);
 
   @protected
-  void sse_encode_legacy_ios_migration_payload(
-      LegacyIosMigrationPayload self, SseSerializer serializer);
+  void sse_encode_legacy_ios_migration_payload(LegacyIosMigrationPayload self, SseSerializer serializer);
 
   @protected
-  void sse_encode_legacy_ios_network_provider_keychain(
-      LegacyIosNetworkProviderKeychain self, SseSerializer serializer);
+  void sse_encode_legacy_ios_network_provider_keychain(LegacyIosNetworkProviderKeychain self, SseSerializer serializer);
 
   @protected
   void sse_encode_legacy_ios_session_entry(LegacyIosSessionEntry self, SseSerializer serializer);
@@ -534,24 +519,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_list_channel_summary(List<ChannelSummary> self, SseSerializer serializer);
 
   @protected
-  void sse_encode_list_legacy_ios_disk_store_entry(
-      List<LegacyIosDiskStoreEntry> self, SseSerializer serializer);
+  void sse_encode_list_legacy_ios_disk_store_entry(List<LegacyIosDiskStoreEntry> self, SseSerializer serializer);
 
   @protected
-  void sse_encode_list_legacy_ios_session_entry(
-      List<LegacyIosSessionEntry> self, SseSerializer serializer);
+  void sse_encode_list_legacy_ios_session_entry(List<LegacyIosSessionEntry> self, SseSerializer serializer);
 
   @protected
-  void sse_encode_list_local_attachment_ref(
-      List<LocalAttachmentRef> self, SseSerializer serializer);
+  void sse_encode_list_local_attachment_ref(List<LocalAttachmentRef> self, SseSerializer serializer);
 
   @protected
-  void sse_encode_list_mobile_space_session(
-      List<MobileSpaceSession> self, SseSerializer serializer);
+  void sse_encode_list_mobile_space_session(List<MobileSpaceSession> self, SseSerializer serializer);
 
   @protected
-  void sse_encode_list_outbox_message_entry(
-      List<OutboxMessageEntry> self, SseSerializer serializer);
+  void sse_encode_list_outbox_message_entry(List<OutboxMessageEntry> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_prim_u_8_loose(List<int> self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_prim_u_8_strict(Uint8List self, SseSerializer serializer);
@@ -647,8 +630,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 // Section: wire_class
 
 class RustLibWire implements BaseWire {
-  factory RustLibWire.fromExternalLibrary(ExternalLibrary lib) =>
-      RustLibWire(lib.ffiDynamicLibrary);
+  factory RustLibWire.fromExternalLibrary(ExternalLibrary lib) => RustLibWire(lib.ffiDynamicLibrary);
 
   /// Holds the symbol lookup function.
   final ffi.Pointer<T> Function<T extends ffi.NativeType>(String symbolName) _lookup;

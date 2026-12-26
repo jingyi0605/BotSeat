@@ -208,6 +208,19 @@ pub async fn api_request(
         .await
 }
 
+/// Execute an authenticated request with a raw binary body (e.g. bot avatar upload) and
+/// return the JSON response. Enterprise write guards and 401 handling match `api_request`.
+pub async fn api_upload_bytes(
+    method: String,
+    api_path: String,
+    content_type: String,
+    body: Vec<u8>,
+) -> Result<String, MobileError> {
+    current_runtime()?
+        .api_upload_bytes(&method, &api_path, &content_type, body)
+        .await
+}
+
 /// Execute an authenticated GET returning raw bytes (e.g. bot/channel avatars).
 pub async fn api_get_bytes(api_path: String) -> Result<Vec<u8>, MobileError> {
     current_runtime()?.api_get_bytes(&api_path).await
