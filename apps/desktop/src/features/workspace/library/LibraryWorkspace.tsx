@@ -4,7 +4,7 @@ import { formatAttachmentSize } from "../../../components/ui/FileGlyph";
 import { translate, type AppMessageKey } from "../../../i18n";
 import { BotSeatApiError, type WorkspaceApi } from "../../../lib/api-client";
 import { classifyAttachmentKind } from "../../../lib/attachments";
-import type { Locale } from "../../../lib/theme";
+import type { AppearanceMode, Locale } from "../../../lib/theme";
 import type {
   BotSummary,
   LibraryEntryBotView,
@@ -29,6 +29,7 @@ import { LibraryGridView } from "./LibraryGridView";
 import { LibraryLinkDialog } from "./LibraryLinkDialog";
 import { LibraryListView } from "./LibraryListView";
 import { LibraryNewNoteDialog } from "./LibraryNewNoteDialog";
+import { LibraryNoteEditor } from "./LibraryNoteEditor";
 import { LibraryNavigation } from "./LibraryNavigation";
 import { LibraryTagDialog } from "./LibraryTagDialog";
 import { LibraryToolbar } from "./LibraryToolbar";
@@ -46,6 +47,9 @@ export interface LibraryWorkspaceProps {
   locale: Locale;
   accountName?: string;
   initialScope?: LibraryScope;
+  initialNoteId?: string | null;
+  onInitialNoteConsumed?: () => void;
+  appearance?: AppearanceMode;
   enterprisePaused: boolean;
   refreshSeq: number;
   onPreviewDocument?: (doc: PreviewDocumentTarget) => void;
@@ -75,6 +79,9 @@ export function LibraryWorkspace({
   locale,
   accountName = "Me",
   initialScope = "all",
+  initialNoteId = null,
+  onInitialNoteConsumed,
+  appearance = "system",
   enterprisePaused,
   refreshSeq,
   onPreviewDocument,
@@ -114,6 +121,7 @@ export function LibraryWorkspace({
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [tagModalEntry, setTagModalEntry] = useState<LibraryEntryView | null>(null);
   const [linkModalEntry, setLinkModalEntry] = useState<LibraryEntryView | null>(null);
+  const [activeNoteEntry, setActiveNoteEntry] = useState<LibraryEntryView | null>(null);
   const [newNoteOpen, setNewNoteOpen] = useState(false);
 
   // Forward-to-bot modal state
@@ -272,6 +280,28 @@ export function LibraryWorkspace({
     setScope(initialScope);
   }, [initialScope]);
 
+  const onInitialNoteConsumedRef = useRef(onInitialNoteConsumed);
+  onInitialNoteConsumedRef.current = onInitialNoteConsumed;
+
+  useEffect(() => {
+    if (!initialNoteId || !api?.getLibraryEntry) return;
+    let active = true;
+    void api
+      .getLibraryEntry(initialNoteId)
+      .then((entry) => {
+        if (active && entry.kind === "note") {
+          setActiveNoteEntry(entry);
+          onInitialNoteConsumedRef.current?.();
+        }
+      })
+      .catch(() => {
+        if (active) onInitialNoteConsumedRef.current?.();
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, initialNoteId]);
+
   useEffect(() => {
     const syncWhenVisible = () => {
       if (document.visibilityState !== "hidden") {
@@ -372,26 +402,14 @@ export function LibraryWorkspace({
     setActionNotice(null);
     try {
       if (action === "preview") {
-        if (entry.archivedAt && !entry.trashedAt) {
+        if (entry.kind === "note") {
+          setActiveNoteEntry(entry);
+        } else if (entry.archivedAt && !entry.trashedAt) {
           await downloadLibraryEntry(api, entry);
           return;
-        }
-        if (isLibraryArchive(entry)) {
+        } else if (isLibraryArchive(entry)) {
           await downloadLibraryEntry(api, entry);
           return;
-        }
-        if (entry.kind === "note" && entry.outcomeId) {
-          if (onOpenOutcome) {
-            onOpenOutcome(entry.outcomeId);
-          } else {
-            onPreviewDocument?.({
-              id: entry.id,
-              libraryItemId: entry.id,
-              name: entry.title,
-              mimeType: "text/markdown",
-              textContent: entry.searchSnippet || entry.title,
-            });
-          }
         } else {
           const target = await materializeEntryIfNeeded(api, entry);
           if (!target.assetSha256 && target.outputFileUrl) {
@@ -686,12 +704,51 @@ export function LibraryWorkspace({
         }}
         onChanged={(updated) => {
           setLinkModalEntry(updated);
+          setActiveNoteEntry((prev) =>
+            prev && prev.id === updated.id
+              ? {
+                  ...prev,
+                  ...updated,
+                  noteContent: updated.noteContent ?? prev.noteContent,
+                  syncToMemory: updated.syncToMemory ?? prev.syncToMemory,
+                }
+              : prev,
+          );
           void fetchEntries();
         }}
       />
 
+      <LibraryNoteEditor
+        api={api}
+        t={t}
+        locale={locale}
+        appearance={appearance}
+        entry={activeNoteEntry}
+        bots={bots}
+        disabled={enterprisePaused}
+        onClose={() => setActiveNoteEntry(null)}
+        onEntryUpdated={(updated) => {
+          setActiveNoteEntry((prev) => (prev && prev.id === updated.id ? updated : prev));
+          setListing((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  items: prev.items.map((item) => (item.id === updated.id ? updated : item)),
+                }
+              : prev,
+          );
+          reloadAllRef.current();
+        }}
+        onOpenLinkDialog={(note) => setLinkModalEntry(note)}
+        onOpenOutcome={onOpenOutcome}
+        onOpenChannel={onOpenChannel}
+      />
+
       <LibraryNewNoteDialog
         t={t}
+        locale={locale}
+        appearance={appearance}
+        api={api}
         open={newNoteOpen}
         onOpenChange={setNewNoteOpen}
         onCreate={async (title, content) => {

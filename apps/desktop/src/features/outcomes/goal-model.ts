@@ -68,9 +68,9 @@ export const kinds = {
   explore_idea: "goalIdeas",
 } as const;
 /** Sub-views of the "Goals" section, in display order. */
-export const goalSubTabs = ["goalOverview", "goalRecords", "goalNeedsMe", "goalNotes"] as const;
-/** Top-level sections, matching the mobile workspace: Goals, Calendar, Library. */
-export const sections = ["goGoals", "goalCalendar", "goLibraryTab"] as const;
+export const goalSubTabs = ["goalOverview", "goalRecords", "goalNeedsMe"] as const;
+/** Top-level sections, matching the mobile workspace: Goals, Calendar, Notes, Library. */
+export const sections = ["goGoals", "goalCalendar", "goNotesTab", "goLibraryTab"] as const;
 export type GoalSection = (typeof sections)[number];
 export { isPlanning };
 export { approvalTarget } from "../../lib/outcome-wire";
@@ -111,7 +111,7 @@ export function status(item: OutcomeRecord): AppMessageKey {
   return statuses[item.status] ?? "goalWaiting";
 }
 
-export type GoalTab = (typeof goalSubTabs)[number] | "goalCalendar" | "library";
+export type GoalTab = (typeof goalSubTabs)[number] | "goalCalendar" | "notes" | "library";
 export type RecordScope = "goalAll" | "goAllGoals" | "goAccepted" | "goalWork";
 export const isGoal = (o: OutcomeRecord) =>
   !o.raw || ["standard", "tracked", "scheduled_once"].includes(o.raw.kind);

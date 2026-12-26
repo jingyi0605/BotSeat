@@ -92,6 +92,9 @@ import type {
   LibraryItem,
   LibraryListParams,
   LibraryListResponse,
+  LibraryNoteGenerateTodosResult,
+  LibraryNoteMentionBotResult,
+  LibraryNoteTodoDraft,
   LibraryOutcomeSearchItem,
   LibraryPreferencesView,
   LibraryRecentResponse,
@@ -856,6 +859,31 @@ export interface WorkspaceApi {
   ): Promise<{ removed: boolean; entry: LibraryEntryView }>;
   materializeLibraryEntry?(entryId: string): Promise<LibraryEntryView>;
   createLibraryNote?(title: string, description?: string): Promise<{ id: string }>;
+  getLibraryEntry?(entryId: string): Promise<LibraryEntryView>;
+  updateLibraryNote?(
+    outcomeId: string,
+    patch: {
+      title: string;
+      description: string;
+      tags?: string[];
+      syncToMemory?: boolean;
+      expectedRevision: number;
+    },
+  ): Promise<OutcomeRecord>;
+  mentionBotFromLibraryNote?(
+    entryId: string,
+    input: { targetBotId: string; prompt?: string; selectedText?: string },
+  ): Promise<LibraryNoteMentionBotResult>;
+  generateLibraryNoteTodos?(
+    entryId: string,
+    input: {
+      mode: "direct" | "ai";
+      items?: LibraryNoteTodoDraft[];
+      botId?: string;
+      dryRun?: boolean;
+      clientRequestId?: string;
+    },
+  ): Promise<LibraryNoteGenerateTodosResult>;
   searchLibraryOutcomes?(query?: string, limit?: number): Promise<LibraryOutcomeSearchItem[]>;
   downloadLibraryOutputFile?(outputFileUrl: string): Promise<Uint8Array>;
   updateLibraryItem(
@@ -2871,6 +2899,107 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       }),
     });
     return { id: String(raw.id ?? raw.outcome?.id ?? "") };
+  }
+
+  async getLibraryEntry(entryId: string): Promise<LibraryEntryView> {
+    const raw = await this.request<ServerLibraryEntryRaw>(
+      `/api/v0/library/entries/${encodeURIComponent(entryId)}`,
+      { method: "GET" },
+    );
+    return normalizeServerLibraryEntryView(raw);
+  }
+
+  async updateLibraryNote(
+    outcomeId: string,
+    patch: {
+      title: string;
+      description: string;
+      tags?: string[];
+      syncToMemory?: boolean;
+      expectedRevision: number;
+    },
+  ): Promise<OutcomeRecord> {
+    const raw = await this.request<OutcomeWire>(
+      `/api/v0/outcomes/${encodeURIComponent(outcomeId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          title: patch.title.trim(),
+          description: patch.description,
+          tags: patch.tags,
+          syncToMemory: patch.syncToMemory,
+          expectedRevision: patch.expectedRevision,
+          clientRequestId: `lib-note-save-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        }),
+      },
+    );
+    return outcomeRecord(raw);
+  }
+
+  async mentionBotFromLibraryNote(
+    entryId: string,
+    input: { targetBotId: string; prompt?: string; selectedText?: string },
+  ): Promise<LibraryNoteMentionBotResult> {
+    const raw = await this.request<LibraryNoteMentionBotResult>(
+      `/api/v0/library/entries/${encodeURIComponent(entryId)}/mention-bot`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          targetBotId: input.targetBotId,
+          prompt: input.prompt?.trim() || undefined,
+          selectedText: input.selectedText?.trim() || undefined,
+        }),
+      },
+    );
+    return {
+      ok: Boolean(raw.ok),
+      channelId: String(raw.channelId ?? ""),
+      messageId: String(raw.messageId ?? ""),
+      targetBotId: String(raw.targetBotId ?? input.targetBotId),
+      botName: String(raw.botName ?? ""),
+    };
+  }
+
+  async generateLibraryNoteTodos(
+    entryId: string,
+    input: {
+      mode: "direct" | "ai";
+      items?: LibraryNoteTodoDraft[];
+      botId?: string;
+      dryRun?: boolean;
+      clientRequestId?: string;
+    },
+  ): Promise<LibraryNoteGenerateTodosResult> {
+    const raw = await this.request<{
+      mode: "direct" | "ai";
+      extractionSource: "direct" | "ai" | "heuristic_fallback";
+      created?: Array<{ id?: string; title?: string; kind?: string; status?: string }>;
+      drafts?: LibraryNoteTodoDraft[];
+      entry: ServerLibraryEntryRaw;
+    }>(`/api/v0/library/entries/${encodeURIComponent(entryId)}/todos`, {
+      method: "POST",
+      body: JSON.stringify({
+        mode: input.mode,
+        items: input.items ?? [],
+        botId: input.botId,
+        dryRun: Boolean(input.dryRun),
+        clientRequestId:
+          input.clientRequestId ??
+          (input.dryRun ? undefined : `lib-note-todos-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`),
+      }),
+    });
+    return {
+      mode: raw.mode,
+      extractionSource: raw.extractionSource,
+      created: (raw.created ?? []).map((item) => ({
+        id: String(item.id ?? ""),
+        title: String(item.title ?? ""),
+        kind: String(item.kind ?? "todo"),
+        status: String(item.status ?? "open"),
+      })),
+      drafts: raw.drafts ?? [],
+      entry: normalizeServerLibraryEntryView(raw.entry),
+    };
   }
 
   async searchLibraryOutcomes(query?: string, limit = 20): Promise<LibraryOutcomeSearchItem[]> {
@@ -6460,6 +6589,8 @@ interface ServerLibraryEntryRaw {
   archivePurgeAt?: string | null;
   createdAt?: string;
   updatedAt?: string;
+  noteContent?: string | null;
+  syncToMemory?: boolean | null;
 }
 
 const VALID_SYSTEM_TAGS = new Set<string>(LIBRARY_SYSTEM_TAG_KEYS);
@@ -6542,6 +6673,8 @@ function normalizeServerLibraryEntryView(raw: ServerLibraryEntryRaw): LibraryEnt
     archivePurgeAt: raw.archivePurgeAt ?? null,
     createdAt: raw.createdAt ?? raw.updatedAt ?? new Date().toISOString(),
     updatedAt: raw.updatedAt ?? new Date().toISOString(),
+    noteContent: raw.noteContent !== undefined ? raw.noteContent : undefined,
+    syncToMemory: raw.syncToMemory !== undefined ? raw.syncToMemory : undefined,
   };
 }
 

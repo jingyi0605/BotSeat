@@ -167,6 +167,8 @@ describe("LibraryWorkspace", () => {
     fireEvent.change(within(noteDialog).getByLabelText("笔记标题"), {
       target: { value: "架构评审备忘" },
     });
+    // Switch to Markdown source mode in the new-note dialog to type raw Markdown cleanly in jsdom
+    fireEvent.click(within(noteDialog).getByRole("button", { name: "Markdown 源码" }));
     fireEvent.change(within(noteDialog).getByLabelText("笔记内容"), {
       target: { value: "# 重点结论\n保留兼容性" },
     });

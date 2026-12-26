@@ -888,6 +888,38 @@ export interface LibraryEntryView {
   archivePurgeAt: string | null;
   createdAt: string;
   updatedAt: string;
+  /** Full Markdown body hydrated by `GET /api/v0/library/entries/{eid}` for `kind = "note"`. */
+  noteContent?: string | null;
+  /** Whether the note summary is synced into user memory (`kind = "note"`). */
+  syncToMemory?: boolean | null;
+}
+
+export interface LibraryNoteMentionBotResult {
+  ok: boolean;
+  channelId: string;
+  messageId: string;
+  targetBotId: string;
+  botName: string;
+}
+
+export interface LibraryNoteTodoDraft {
+  title: string;
+  description?: string | null;
+  dueAt?: string | null;
+  urgency?: "low" | "normal" | "high";
+}
+
+export interface LibraryNoteGenerateTodosResult {
+  mode: "direct" | "ai";
+  extractionSource: "direct" | "ai" | "heuristic_fallback";
+  created: Array<{
+    id: string;
+    title: string;
+    kind: string;
+    status: string;
+  }>;
+  drafts: LibraryNoteTodoDraft[];
+  entry: LibraryEntryView;
 }
 
 export interface LibraryTagFacetView {

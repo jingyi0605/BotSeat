@@ -1,6 +1,10 @@
-import { useEffect, useState } from "react";
-import { Button, Input, Modal, Textarea } from "../../../components/ui";
+import { FileCode2, Pencil } from "lucide-react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { Button, Modal, Tooltip } from "../../../components/ui";
 import type { AppMessageKey } from "../../../i18n";
+import type { WorkspaceApi } from "../../../lib/api-client";
+import type { AppearanceMode, Locale } from "../../../lib/theme";
+const LazyTiptapMarkdownEditor = lazy(() => import("./TiptapMarkdownEditor"));
 
 export function LibraryNewNoteDialog({
   t,
@@ -9,12 +13,16 @@ export function LibraryNewNoteDialog({
   onCreate,
 }: {
   t: (key: AppMessageKey) => string;
+  locale?: Locale;
+  appearance?: AppearanceMode;
+  api?: WorkspaceApi | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCreate: (title: string, content: string) => Promise<void>;
 }) {
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
+  const [sourceMode, setSourceMode] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -22,6 +30,7 @@ export function LibraryNewNoteDialog({
     if (!open) return;
     setTitle("");
     setContent("");
+    setSourceMode(false);
     setError(null);
   }, [open]);
 
@@ -45,10 +54,38 @@ export function LibraryNewNoteDialog({
       onOpenChange={(next) => {
         if (!next && !busy) onOpenChange(false);
       }}
-      size="md"
+      size="lg"
       title={t("libraryNewNoteBtn")}
       description={t("libraryNewNoteDesc")}
       closeLabel={t("close")}
+      headerActions={
+        <div
+          className="library-note-mode-toggle"
+          role="group"
+          aria-label={`${t("libraryNoteModeWysiwyg")} / ${t("libraryNoteModeSource")}`}
+        >
+          <Tooltip content={t("libraryNoteModeWysiwyg")} side="bottom">
+            <button
+              type="button"
+              aria-pressed={!sourceMode}
+              aria-label={t("libraryNoteModeWysiwyg")}
+              onClick={() => setSourceMode(false)}
+            >
+              <Pencil size={13} aria-hidden />
+            </button>
+          </Tooltip>
+          <Tooltip content={t("libraryNoteModeSource")} side="bottom">
+            <button
+              type="button"
+              aria-pressed={sourceMode}
+              aria-label={t("libraryNoteModeSource")}
+              onClick={() => setSourceMode(true)}
+            >
+              <FileCode2 size={13} aria-hidden />
+            </button>
+          </Tooltip>
+        </div>
+      }
       footer={
         <>
           <Button variant="ghost" size="sm" disabled={busy} onClick={() => onOpenChange(false)}>
@@ -66,21 +103,54 @@ export function LibraryNewNoteDialog({
         </>
       }
     >
-      <div className="space-y-3">
-        <Input
+      <div
+        className="library-new-note-body"
+        onKeyDown={(ev) => {
+          if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter" && title.trim() && !busy) {
+            ev.preventDefault();
+            void submit();
+          }
+        }}
+      >
+        <input
           autoFocus
-          label={t("libraryNoteTitleLabel")}
+          type="text"
+          className="library-new-note-title-input"
+          aria-label={t("libraryNoteTitleLabel")}
           value={title}
           onChange={(event) => setTitle(event.target.value)}
           placeholder={t("libraryNoteTitlePlaceholder")}
         />
-        <Textarea
-          label={t("libraryNoteContentLabel")}
-          rows={6}
-          value={content}
-          onChange={(event) => setContent(event.target.value)}
-          placeholder={t("libraryNoteContentPlaceholder")}
-        />
+
+        {sourceMode ? (
+          <textarea
+            id="library-new-note-content"
+            rows={9}
+            className="library-note-dialog-textarea is-standalone"
+            aria-label={t("libraryNoteContentLabel")}
+            value={content}
+            onChange={(event) => setContent(event.target.value)}
+            placeholder={t("libraryNoteContentPlaceholder")}
+          />
+        ) : (
+          <Suspense
+            fallback={
+              <div className="library-tiptap-shell is-compact p-4 text-caption text-[var(--text-tertiary)]">
+                {t("libraryNoteLoading")}
+              </div>
+            }
+          >
+            <LazyTiptapMarkdownEditor
+              compact
+              value={content}
+              onChange={setContent}
+              ariaLabel={t("libraryNoteContentLabel")}
+              placeholder={t("libraryNoteContentPlaceholder")}
+              t={t}
+            />
+          </Suspense>
+        )}
+
         {error && (
           <p className="text-caption text-[var(--status-danger-fg)]" role="alert">
             {error}

@@ -183,6 +183,9 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       updatedAtIso: string;
       outcomeId?: string | null;
       channelId?: string | null;
+      noteContent?: string;
+      syncToMemory?: boolean;
+      outcomeRevision?: number;
     }
   >();
   private pluginCenter: PluginCenterSnapshot;
@@ -2224,8 +2227,8 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       outputFileUrl: null,
       canMaterialize: false,
       outcomeId: meta?.outcomeId ?? null,
-      outcomeRevision: null,
-      outcomeStatus: null,
+      outcomeRevision: kind === "note" ? (meta?.outcomeRevision ?? 1) : null,
+      outcomeStatus: kind === "note" ? (item.trashed ? "archived" : "active") : null,
       canRestore: Boolean(item.trashed && !item.archived),
       canDeletePermanently: Boolean(item.trashed && !item.archived && sourceKind === "direct_upload"),
       channelId: meta?.channelId ?? null,
@@ -2244,7 +2247,13 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       systemTags,
       tags: [...(meta?.tags ?? [])],
       linkedOutcomes: structuredClone(linkedOutcomes),
-      noteChildSummary: kind === "note" ? { outcomeCount: 0, deliverableCount: 0 } : null,
+      noteChildSummary:
+        kind === "note"
+          ? {
+              outcomeCount: linkedOutcomes.filter((l) => l.relation === "child").length,
+              deliverableCount: 0,
+            }
+          : null,
       pinnedAt: item.pinned ? updatedAt : null,
       lastOpenedAt: meta?.lastOpenedAt ?? null,
       trashedAt: item.trashed ? updatedAt : null,
@@ -2253,6 +2262,8 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       archivePurgeAt: item.archivePurgeAt ?? null,
       createdAt,
       updatedAt,
+      noteContent: kind === "note" ? (meta?.noteContent ?? item.sourceLabel) : null,
+      syncToMemory: kind === "note" ? Boolean(meta?.syncToMemory) : null,
     };
   }
 
@@ -2502,12 +2513,13 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   async createLibraryNote(title: string, description?: string): Promise<{ id: string }> {
     const id = `lib-note-${++this.cursorSeq}`;
     const now = new Date().toISOString();
+    const content = description?.trim() ?? "";
     const item: LibraryItem = {
       id,
       name: title.trim(),
       kind: "doc",
       sizeLabel: "",
-      sourceLabel: description?.trim() || "笔记",
+      sourceLabel: content || "笔记",
       pinned: false,
       trashed: false,
       updatedAt: "刚刚",
@@ -2525,8 +2537,243 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       createdAt: now,
       updatedAtIso: now,
       outcomeId: id,
+      noteContent: content,
+      syncToMemory: false,
+      outcomeRevision: 1,
     });
     return { id };
+  }
+
+  async getLibraryEntry(entryId: string): Promise<LibraryEntryView> {
+    const item = this.library.find((i) => i.id === entryId);
+    if (!item) {
+      throw new BotSeatApiError({
+        code: "library_entry_not_found",
+        message: "Library entry not found",
+        status: 404,
+      });
+    }
+    return this.toDemoLibraryEntryView(item);
+  }
+
+  async updateLibraryNote(
+    outcomeId: string,
+    patch: {
+      title: string;
+      description: string;
+      tags?: string[];
+      syncToMemory?: boolean;
+      expectedRevision: number;
+    },
+  ): Promise<OutcomeRecord> {
+    const item = this.library.find((i) => {
+      const m = this.libraryEntryMeta.get(i.id);
+      return i.id === outcomeId || m?.outcomeId === outcomeId;
+    });
+    if (!item) {
+      throw new BotSeatApiError({
+        code: "outcome_not_found",
+        message: "Note not found",
+        status: 404,
+      });
+    }
+    const meta = this.libraryEntryMeta.get(item.id);
+    const now = new Date().toISOString();
+    item.name = patch.title.trim();
+    item.sourceLabel = patch.description.trim().slice(0, 240);
+    item.updatedAt = "刚刚";
+    if (meta) {
+      meta.noteContent = patch.description;
+      if (patch.tags !== undefined) meta.tags = [...patch.tags];
+      if (patch.syncToMemory !== undefined) meta.syncToMemory = patch.syncToMemory;
+      meta.outcomeRevision = (meta.outcomeRevision ?? 1) + 1;
+      meta.updatedAtIso = now;
+    }
+    return {
+      id: outcomeId,
+      title: item.name,
+      ownerBotName: "",
+      status: "active",
+      contractVersion: 1,
+      contractSummary: patch.description,
+      autoAcceptEnabled: false,
+      evidences: [],
+      workItems: [],
+      planningNotes: [],
+      decisionNotices: [],
+      dueDate: "",
+      raw: {
+        id: outcomeId,
+        kind: "note",
+        status: "active",
+        title: item.name,
+        summary: patch.description,
+        revision: meta?.outcomeRevision ?? 2,
+        currentContractRevision: 0,
+        updatedAt: now,
+      },
+    };
+  }
+
+  async mentionBotFromLibraryNote(
+    entryId: string,
+    input: { targetBotId: string; prompt?: string; selectedText?: string },
+  ): Promise<{ ok: boolean; channelId: string; messageId: string; targetBotId: string; botName: string }> {
+    const item = this.library.find((i) => i.id === entryId);
+    if (!item) {
+      throw new BotSeatApiError({
+        code: "library_entry_not_found",
+        message: "Library entry not found",
+        status: 404,
+      });
+    }
+    if (this.deletedBotIds.has(input.targetBotId)) {
+      throw new BotSeatApiError({
+        code: "target_bot_archived",
+        message: "Target bot is archived or unavailable",
+        status: 409,
+      });
+    }
+    const channelId = `chan-${input.targetBotId.replace(/^bot-/, "")}`;
+    const messageId = `msg-note-mention-${++this.cursorSeq}`;
+    const meta = this.libraryEntryMeta.get(entryId);
+    const body = meta?.noteContent ?? item.sourceLabel;
+    const content = [
+      input.prompt?.trim() || "请基于以下笔记内容为我解答并给出处理建议：",
+      `---\n**关联笔记**：${item.name}`,
+      input.selectedText?.trim() ? `**关注片段**：\n> ${input.selectedText.trim()}` : "",
+      body ? `**笔记正文**：\n\n${body}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    if (this.channels[channelId]) {
+      this.channels[channelId].messages.push({
+        id: messageId,
+        channelId,
+        senderKind: "user",
+        senderName: this.spaceKind === "enterprise" ? "周明远" : "Jackson",
+        content,
+        createdAt: new Date().toISOString(),
+        readReceipt: true,
+      });
+    }
+    return {
+      ok: true,
+      channelId,
+      messageId,
+      targetBotId: input.targetBotId,
+      botName: input.targetBotId,
+    };
+  }
+
+  async generateLibraryNoteTodos(
+    entryId: string,
+    input: {
+      mode: "direct" | "ai";
+      items?: Array<{ title: string; description?: string | null; dueAt?: string | null; urgency?: "low" | "normal" | "high" }>;
+      botId?: string;
+      dryRun?: boolean;
+      clientRequestId?: string;
+    },
+  ) {
+    const item = this.library.find((i) => i.id === entryId);
+    if (!item) {
+      throw new BotSeatApiError({
+        code: "library_entry_not_found",
+        message: "Library entry not found",
+        status: 404,
+      });
+    }
+    const meta = this.libraryEntryMeta.get(entryId);
+    const content = meta?.noteContent ?? item.sourceLabel;
+    let drafts =
+      input.mode === "direct"
+        ? (input.items ?? []).map((it) => ({
+            title: it.title.trim(),
+            description: it.description ?? null,
+            dueAt: it.dueAt ?? null,
+            urgency: it.urgency ?? ("normal" as const),
+          }))
+        : content
+            .split(/\r?\n/)
+            .map((line) => line.trim().match(/^[-*+]\s+\[\s\]\s+(.+)$/)?.[1]?.trim())
+            .filter((t): t is string => Boolean(t))
+            .map((title) => ({
+              title,
+              description: `来自笔记：《${item.name}》`,
+              dueAt: null,
+              urgency: "normal" as const,
+            }));
+    if (input.mode === "ai" && drafts.length === 0) {
+      drafts = [
+        {
+          title: item.name,
+          description: `来自笔记：《${item.name}》`,
+          dueAt: null,
+          urgency: "normal",
+        },
+      ];
+    }
+    const extractionSource = input.mode === "direct" ? ("direct" as const) : ("ai" as const);
+    if (input.dryRun) {
+      return {
+        mode: input.mode,
+        extractionSource,
+        created: [],
+        drafts,
+        entry: this.toDemoLibraryEntryView(item),
+      };
+    }
+    const now = new Date().toISOString();
+    const created: Array<{ id: string; title: string; kind: string; status: string }> = [];
+    for (const draft of drafts) {
+      const todoId = `out-note-todo-${++this.cursorSeq}`;
+      const record: OutcomeRecord = {
+        id: todoId,
+        title: draft.title,
+        ownerBotName: "",
+        status: "open",
+        contractVersion: 1,
+        contractSummary: draft.description ?? "",
+        autoAcceptEnabled: false,
+        evidences: [],
+        workItems: [],
+        planningNotes: [],
+        decisionNotices: [],
+        dueDate: draft.dueAt ? draft.dueAt.slice(0, 10) : "",
+        raw: {
+          id: todoId,
+          kind: "todo",
+          status: "open",
+          title: draft.title,
+          summary: draft.description ?? "",
+          urgency: draft.urgency ?? "normal",
+          parentOutcomeId: meta?.outcomeId ?? entryId,
+          revision: 1,
+          currentContractRevision: 0,
+          updatedAt: now,
+        },
+      };
+      this.outcomes.unshift(record);
+      if (meta) {
+        meta.linkedOutcomes.push({
+          id: todoId,
+          title: draft.title,
+          kind: "todo",
+          status: "open",
+          relation: "child",
+          removable: false,
+        });
+      }
+      created.push({ id: todoId, title: draft.title, kind: "todo", status: "open" });
+    }
+    return {
+      mode: input.mode,
+      extractionSource,
+      created,
+      drafts,
+      entry: this.toDemoLibraryEntryView(item),
+    };
   }
 
   async searchLibraryOutcomes(query?: string, limit = 20): Promise<LibraryOutcomeSearchItem[]> {

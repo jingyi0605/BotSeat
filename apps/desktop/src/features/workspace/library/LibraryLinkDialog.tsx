@@ -71,7 +71,13 @@ export function LibraryLinkDialog({
           );
       void lookup
         .then((rows) => {
-          if (mounted) setMatches(rows);
+          if (!mounted) return;
+          const filtered = rows.filter((row) => {
+            if (entry?.outcomeId && row.id === entry.outcomeId) return false;
+            if (entry?.kind === "note" && row.kind === "note") return false;
+            return true;
+          });
+          setMatches(filtered);
         })
         .catch(() => {
           if (mounted) {

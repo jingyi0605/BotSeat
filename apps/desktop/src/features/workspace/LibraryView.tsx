@@ -19,7 +19,7 @@ import {
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { classifyAttachmentKind } from "../../lib/attachments";
-import type { Locale } from "../../lib/theme";
+import type { AppearanceMode, Locale } from "../../lib/theme";
 import type {
   BotSummary,
   LibraryEntryView,
@@ -35,6 +35,9 @@ export interface LibraryViewProps {
   locale?: Locale;
   accountName?: string;
   initialScope?: LibraryScope;
+  initialNoteId?: string | null;
+  onInitialNoteConsumed?: () => void;
+  appearance?: AppearanceMode;
   enterprisePaused: boolean;
   refreshSeq?: number;
   onPreviewDocument?: (doc: PreviewDocumentTarget) => void;
@@ -70,6 +73,9 @@ export function LibraryView(props: LibraryViewProps) {
     locale = "zh-CN",
     accountName,
     initialScope,
+    initialNoteId,
+    onInitialNoteConsumed,
+    appearance,
     enterprisePaused,
     refreshSeq = 0,
     onPreviewDocument,
@@ -89,6 +95,9 @@ export function LibraryView(props: LibraryViewProps) {
         locale={locale}
         accountName={accountName}
         initialScope={initialScope}
+        initialNoteId={initialNoteId}
+        onInitialNoteConsumed={onInitialNoteConsumed}
+        appearance={appearance}
         enterprisePaused={enterprisePaused}
         refreshSeq={refreshSeq}
         onPreviewDocument={onPreviewDocument}

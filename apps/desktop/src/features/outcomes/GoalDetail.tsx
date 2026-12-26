@@ -1,10 +1,10 @@
-import { useId, useState, type ReactNode } from "react";
-import { AlertTriangle, Info, RefreshCw, MoreHorizontal } from "lucide-react";
+import { useEffect, useId, useState, type ReactNode } from "react";
+import { AlertTriangle, Info, RefreshCw, MoreHorizontal, StickyNote } from "lucide-react";
 import { Badge, Button, Input, Switch } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
-import type { BotSummary, OutcomeRecord } from "../../lib/types";
+import type { BotSummary, LibraryEntryView, OutcomeRecord } from "../../lib/types";
 import type { OutcomeCommand } from "../../lib/outcome-wire";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import {
@@ -105,6 +105,7 @@ interface DetailProps {
   unconfirmed?: boolean;
   onRetry?: () => void;
   onMessageSent?: () => void;
+  onOpenLibraryNote?: (entryId: string) => void;
 }
 
 export function Detail(props: DetailProps) {
@@ -241,8 +242,57 @@ function RecordDetail({
   );
 }
 
+function LinkedNotesStrip({
+  api,
+  outcomeId,
+  locale,
+  onOpenLibraryNote,
+}: {
+  api: WorkspaceApi;
+  outcomeId: string;
+  locale: Locale;
+  onOpenLibraryNote?: (entryId: string) => void;
+}) {
+  const [notes, setNotes] = useState<LibraryEntryView[]>([]);
+  useEffect(() => {
+    if (!api.listLibraryEntries) return;
+    let active = true;
+    void api
+      .listLibraryEntries({ outcomeId, scope: "notes", limit: 20 })
+      .then((res) => {
+        if (active) setNotes(res.items.filter((entry) => entry.kind === "note"));
+      })
+      .catch(() => {
+        if (active) setNotes([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, outcomeId]);
+
+  if (notes.length === 0) return null;
+  const t = (key: AppMessageKey) => translate(locale, key);
+  return (
+    <div className="go-modal-related" aria-label={t("goalLinkedNotesTitle")}>
+      {notes.map((note) => (
+        <Button
+          key={note.id}
+          size="sm"
+          variant="ghost"
+          leftIcon={<StickyNote size={13} aria-hidden />}
+          disabled={!onOpenLibraryNote}
+          onClick={() => onOpenLibraryNote?.(note.id)}
+        >
+          {t("goalLinkedNotesTitle")} · {note.title}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
 function GoalDetail({
   onMessageSent,
+  onOpenLibraryNote,
   api,
   item,
   disabled,
@@ -580,6 +630,12 @@ function GoalDetail({
             </div>
           )}
           {related && <div className="go-modal-related">{related}</div>}
+          <LinkedNotesStrip
+            api={api}
+            outcomeId={item.id}
+            locale={locale}
+            onOpenLibraryNote={onOpenLibraryNote}
+          />
           {reviewing && (
             <>
               <section

@@ -87,6 +87,11 @@ const LazyRoutinesView = lazyWithRetry(() =>
 const LazyLibraryView = lazyWithRetry(() =>
   import("../features/workspace/LibraryView").then((m) => ({ default: m.LibraryView })),
 );
+const LazyNotesWorkspace = lazyWithRetry(() =>
+  import("../features/workspace/library/NotesWorkspace").then((m) => ({
+    default: m.NotesWorkspace,
+  })),
+);
 const LazyAttachmentPreviewModal = lazyWithRetry(() =>
   import("../features/preview/AttachmentPreviewModal").then((m) => ({
     default: m.AttachmentPreviewModal,
@@ -821,7 +826,17 @@ export function WorkspaceShell({
   const goalBadge = useGoalBadge(
     enterprisePaused ? null : api, session?.authScope, activeSection === "outcomes", goalRefresh + captureSeq,
   );
-  const [goalTarget, setGoalTarget] = useState<{id?:string|null; calendar?:boolean}>({});
+  const [goalTarget, setGoalTarget] = useState<{
+    id?: string | null;
+    calendar?: boolean;
+    libraryNoteId?: string | null;
+    seq?: number;
+  }>({});
+  const handleInitialNoteConsumed = useCallback(() => {
+    setGoalTarget((prev) =>
+      prev.libraryNoteId ? { ...prev, libraryNoteId: null } : prev,
+    );
+  }, []);
   const [captureSaved, setCaptureSaved] = useState<string | null>(null);
   useEffect(() => {
     if (!captureSaved) return;
@@ -2267,7 +2282,15 @@ export function WorkspaceShell({
         ) : activeSection === "outcomes" ? (
           <ChunkErrorBoundary locale={locale}>
             <Suspense fallback={null}>
-              <LazyOutcomesView preview={{ appearance, bridge, onPreviewAttachment: setPreviewDoc }} key={[session?.authScope,captureSeq,goalTarget.id,goalTarget.calendar].join(":")}
+              <LazyOutcomesView
+                preview={{ appearance, bridge, onPreviewAttachment: setPreviewDoc }}
+                key={[
+                  session?.authScope,
+                  captureSeq,
+                  goalTarget.id,
+                  goalTarget.calendar,
+                  goalTarget.seq,
+                ].join(":")}
                 refreshSeq={goalRefresh} onPendingChange={goalBadge.update}
                 api={api} locale={locale} enterprisePaused={enterprisePaused} bots={snapshot?.bots}
                 desktopHost={!!desktopHost} collapsed={!sidebarPresence.shown}
@@ -2283,7 +2306,42 @@ export function WorkspaceShell({
                     open: () => channel ? selectChannel(channel.id) : selectBot(bot.id),
                   }];
                 })}
-                initialTab={goalTarget.calendar ? "goalCalendar" : "goalOverview"}
+                initialTab={
+                  goalTarget.libraryNoteId
+                    ? "notes"
+                    : goalTarget.calendar
+                      ? "goalCalendar"
+                      : "goalOverview"
+                }
+                onOpenLibraryNote={(entryId) => {
+                  setGoalTarget((prev) => ({
+                    libraryNoteId: entryId,
+                    seq: (prev.seq ?? 0) + 1,
+                  }));
+                  setActiveSection("outcomes");
+                }}
+                notes={
+                  <Suspense fallback={null}>
+                    <LazyNotesWorkspace
+                      api={api}
+                      bots={snapshot?.bots ?? []}
+                      locale={locale}
+                      appearance={appearance}
+                      enterprisePaused={enterprisePaused}
+                      refreshSeq={libraryRefreshSeq}
+                      initialNoteId={goalTarget.libraryNoteId}
+                      onInitialNoteConsumed={handleInitialNoteConsumed}
+                      onOpenOutcome={(id) => {
+                        setGoalTarget((prev) => ({ id, seq: (prev.seq ?? 0) + 1 }));
+                        setActiveSection("outcomes");
+                      }}
+                      onOpenChannel={(channelId) => {
+                        selectChannel(channelId);
+                        setActiveSection("chat");
+                      }}
+                    />
+                  </Suspense>
+                }
                 library={
                   <Suspense fallback={null}>
                     <LazyLibraryView
@@ -2293,8 +2351,12 @@ export function WorkspaceShell({
                       accountName={accountDisplayName}
                       enterprisePaused={enterprisePaused}
                       refreshSeq={libraryRefreshSeq}
+                      appearance={appearance}
                       onPreviewDocument={setPreviewDoc}
-                      onOpenOutcome={(id) => {setGoalTarget({id});setActiveSection("outcomes");}}
+                      onOpenOutcome={(id) => {
+                        setGoalTarget((prev) => ({ id, seq: (prev.seq ?? 0) + 1 }));
+                        setActiveSection("outcomes");
+                      }}
                       onOpenChannel={(channelId) => {
                         selectChannel(channelId);
                         setActiveSection("chat");

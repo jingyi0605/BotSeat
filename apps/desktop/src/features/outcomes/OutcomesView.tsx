@@ -10,6 +10,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import {
   BookOpen,
   CalendarDays,
+  FileText,
   FolderOpen,
   Search,
   Target,
@@ -50,15 +51,20 @@ import "./goals.css";
 const sectionIcons = {
   goGoals: Target,
   goalCalendar: CalendarDays,
+  goNotesTab: FileText,
   goLibraryTab: FolderOpen,
 } as const;
 const sectionTarget: Record<GoalSection, GoalTab> = {
   goGoals: "goalOverview",
   goalCalendar: "goalCalendar",
+  goNotesTab: "notes",
   goLibraryTab: "library",
 };
 function sectionOf(tab: GoalTab): GoalSection {
-  return tab === "goalCalendar" ? "goalCalendar" : tab === "library" ? "goLibraryTab" : "goGoals";
+  if (tab === "goalCalendar") return "goalCalendar";
+  if (tab === "notes") return "goNotesTab";
+  if (tab === "library") return "goLibraryTab";
+  return "goGoals";
 }
 export interface OutcomesViewProps {
   preview?: GoalPreview;
@@ -72,9 +78,13 @@ export interface OutcomesViewProps {
   refreshSeq?: number;
   onPendingChange?: (counts: { goals: number; plugins?: number }) => void;
   initialId?: string | null;
-  initialTab?: "goalOverview" | "goalCalendar" | "library";
+  initialTab?: "goalOverview" | "goalCalendar" | "notes" | "library";
+  /** Split-view Notes workspace rendered under the "Notes" top tab; hidden when absent. */
+  notes?: ReactNode;
   /** Library workspace rendered under the "Library" top tab; the tab is hidden when absent. */
   library?: ReactNode;
+  /** Open a linked Library note from a Goal detail view. */
+  onOpenLibraryNote?: (entryId: string) => void;
 }
 export function OutcomesView({
   preview,
@@ -89,14 +99,20 @@ export function OutcomesView({
   refreshSeq = 0,
   onPendingChange,
   initialTab = "goalOverview",
+  notes,
   library,
+  onOpenLibraryNote,
 }: OutcomesViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const [rows, setRows] = useState<OutcomeRecord[]>([]);
   const [selected, setSelected] = useState(initialId);
   const [detail, setDetail] = useState<OutcomeRecord>();
   const [tab, setTab] = useState<GoalTab>(
-    initialTab === "library" && !library ? "goalOverview" : initialTab,
+    initialTab === "library" && !library
+      ? "goalOverview"
+      : initialTab === "notes" && !notes
+        ? "goalOverview"
+        : initialTab,
   );
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("");
@@ -162,7 +178,6 @@ export function OutcomesView({
             (o) =>
               isGoal(o) && (scope === "goAllGoals" || o.status === "accepted"),
           );
-  const notes = visible.filter((o) => o.raw?.kind === "note");
   const reload = useCallback(() => setRefresh((n) => n + 1), []);
   useEffect(() => {
     if (!api?.getOutcome) return;
@@ -392,7 +407,7 @@ export function OutcomesView({
           data-tauri-drag-region={drag}
         >
           {sections
-            .filter((k) => k !== "goLibraryTab" || library)
+            .filter((k) => (k !== "goLibraryTab" || library) && (k !== "goNotesTab" || notes))
             .map((k) => {
               const Icon = sectionIcons[k];
               return (
@@ -411,13 +426,16 @@ export function OutcomesView({
         </nav>
         <div className="go-header-end" data-tauri-drag-region={drag} />
       </header>
-      <div
-        className="go-scroll"
-        ref={scroll}
-        onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 2)}
-      >
-        <div className="go-page">
-          {tab === "library" ? library : (
+      {tab === "notes" ? (
+        <div className="go-notes-stage">{notes}</div>
+      ) : (
+        <div
+          className="go-scroll"
+          ref={scroll}
+          onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 2)}
+        >
+          <div className="go-page">
+            {tab === "library" ? library : (
             <>
               {tab !== "goalCalendar" && (
                 <div className="go-subbar">
@@ -496,15 +514,6 @@ export function OutcomesView({
                     </p>
                   )}
                 </section>
-              ) : tab === "goalNotes" ? (
-                <AllRecords
-                  ctx={ctx}
-                  items={notes}
-                  search={search}
-                  scope="goalAll"
-                  resetScope={() => setScope("goalAll")}
-                  fixedKind="note"
-                />
               ) : (
                 <AllRecords
                   ctx={ctx}
@@ -516,8 +525,9 @@ export function OutcomesView({
               )}
             </>
           )}
+          </div>
         </div>
-      </div>
+      )}
       <GoalRichContext.Provider value={{ locale, api, appearance: "system", ...preview }}>
         <Dialog.Root
           open={!!selected}
@@ -563,6 +573,14 @@ export function OutcomesView({
                         if (selectedRef.current === item.id) setSelected(null);
                       }}
                       onRetry={retryDetail}
+                      onOpenLibraryNote={
+                        onOpenLibraryNote
+                          ? (entryId) => {
+                              setSelected(null);
+                              onOpenLibraryNote(entryId);
+                            }
+                          : undefined
+                      }
                     />
                   ) : detailFailed && detailFailed === id ? (
                     <div className="go-notices" role="alert">

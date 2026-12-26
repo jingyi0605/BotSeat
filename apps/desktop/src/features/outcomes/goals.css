@@ -160,6 +160,16 @@ html:not([data-platform="windows"]):not([data-platform="linux"])
   overflow: auto;
   overscroll-behavior: contain;
 }
+/* Notes keep the shared page column: the shell's edges line up with the
+   header title and the other sections' content. */
+.go-notes-stage {
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 6px var(--go-inset) 20px;
+  overflow: hidden;
+}
 .go-page {
   padding: var(--go-top) var(--go-inset) 80px;
 }

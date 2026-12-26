@@ -305,9 +305,9 @@ describe("Quick capture", () => {
 
 describe("Goal navigation", () => {
   it.each([
-    ["zh-CN", ["目标", "日历", "资料库"], ["总览", "全部记录", "待我处理", "笔记"]],
-    ["en-US", ["Goals", "Calendar", "Library"], ["Overview", "All Records", "Needs me", "Notes"]],
-  ] as const)("shows Goals / Calendar / Library on top and four goal views in %s", async (locale, top, sub) => {
+    ["zh-CN", ["目标", "日历", "资料库"], ["总览", "全部记录", "待我处理"]],
+    ["en-US", ["Goals", "Calendar", "Library"], ["Overview", "All Records", "Needs me"]],
+  ] as const)("shows Goals / Calendar / Library on top and three goal views in %s", async (locale, top, sub) => {
     const api = new DemoWorkspaceApi("personal");
     vi.spyOn(api, "listOutcomes").mockResolvedValue([]);
     render(

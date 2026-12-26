@@ -178,15 +178,12 @@ describe("Goal dashboard", () => {
     expect(screen.getByRole("button", { name: title })).toHaveAttribute("title", title);
     expect(screen.queryByText("Late report")).toBeNull();
   });
-  it("lists only note records under the Notes view without kind chips", async () => {
+  it("omits the standalone Notes sub-tab on the Goals page (consolidated into Library)", async () => {
     fixture();
     await screen.findByText("Late report");
-    click("Notes");
+    expect(screen.queryByRole("button", { name: "Notes" })).toBeNull();
+    click("All Records");
     expect(screen.getByRole("button", { name: "Reference" })).toBeVisible();
-    expect(screen.queryByText("Late report")).toBeNull();
-    expect(screen.queryByRole("group", { name: "Type" })).toBeNull();
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "nothing-matches" } });
-    expect(screen.queryByRole("button", { name: "Reference" })).toBeNull();
   });
   it("keeps the All Records search when closing a detail", async () => {
     fixture();
