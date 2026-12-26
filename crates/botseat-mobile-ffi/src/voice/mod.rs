@@ -1922,18 +1922,24 @@ mod tests {
             let active_handle = Arc::new(AtomicU64::new(0));
             let stale_handle = Arc::new(AtomicU64::new(0));
             let stop = Arc::new(AtomicBool::new(false));
+            let writer_ops = Arc::new(AtomicUsize::new(0));
+            let reader_ops = Arc::new(AtomicUsize::new(0));
             let mut touched_slots = Vec::new();
 
             let h_up = Arc::clone(&active_handle);
             let s_up = Arc::clone(&stop);
+            let w_ops = Arc::clone(&writer_ops);
             let uplink_writer = std::thread::spawn(move || {
                 let samples: [i16; 32] = std::array::from_fn(|i| (i as i16 + 1) * 7);
                 while !s_up.load(Ordering::Acquire) {
                     let h = h_up.load(Ordering::Acquire);
                     if h != 0 {
-                        let _ = unsafe {
+                        let written = unsafe {
                             botseat_voice_ring_write_uplink(h, samples.as_ptr(), samples.len())
                         };
+                        if written > 0 {
+                            w_ops.fetch_add(1, Ordering::Relaxed);
+                        }
                     } else {
                         std::thread::yield_now();
                     }
@@ -1942,6 +1948,7 @@ mod tests {
 
             let h_down = Arc::clone(&active_handle);
             let s_down = Arc::clone(&stop);
+            let r_ops = Arc::clone(&reader_ops);
             let downlink_reader = std::thread::spawn(move || {
                 let mut out = [0i16; 32];
                 while !s_down.load(Ordering::Acquire) {
@@ -1953,6 +1960,9 @@ mod tests {
                         assert!(n <= out.len());
                         // Underrun tail must always be zero-filled.
                         assert!(out[n..].iter().all(|&v| v == 0));
+                        if n > 0 {
+                            r_ops.fetch_add(1, Ordering::Relaxed);
+                        }
                     } else {
                         std::thread::yield_now();
                     }
@@ -2001,6 +2011,12 @@ mod tests {
                 for _ in 0..8 {
                     std::thread::yield_now();
                 }
+                if cycle < 50
+                    && (writer_ops.load(Ordering::Relaxed) == 0
+                        || reader_ops.load(Ordering::Relaxed) == 0)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
 
                 // Release while callbacks are still actively calling with `h`!
                 botseat_voice_ring_release(h);
@@ -2013,6 +2029,15 @@ mod tests {
             downlink_reader.join().unwrap();
             for t in stale_threads {
                 t.join().unwrap();
+            }
+
+            let total_writes = writer_ops.load(Ordering::Relaxed);
+            let total_reads = reader_ops.load(Ordering::Relaxed);
+            if total_writes == 0 || total_reads == 0 {
+                let _ = done_tx.send(Err(format!(
+                    "stress test did not exercise concurrent I/O: writer_ops={total_writes}, reader_ops={total_reads}"
+                )));
+                return;
             }
 
             // Every touched slot must have zero in_flight (no underflow, no lingering CLOSING_BIT)

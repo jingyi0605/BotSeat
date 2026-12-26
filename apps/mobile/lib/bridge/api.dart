@@ -107,6 +107,19 @@ Future<LocalAttachmentRef> uploadAssetFile(
 /// Return a strictly monotonic persisted notification presence sequence for the active space.
 Future<PlatformInt64> nextPresenceSeq() => RustLib.instance.api.crateApiNextPresenceSeq();
 
+/// Store an encrypted UTF-8 string value inside the active space partition's `secure_kv` store
+/// (namespaced under `client_kv:`).
+Future<void> secureKvPut({required String key, required String value}) =>
+    RustLib.instance.api.crateApiSecureKvPut(key: key, value: value);
+
+/// Read an encrypted UTF-8 string value from the active space partition's `secure_kv` store.
+Future<String?> secureKvGet({required String key}) =>
+    RustLib.instance.api.crateApiSecureKvGet(key: key);
+
+/// Delete a key from the active space partition's `secure_kv` store.
+Future<void> secureKvDelete({required String key}) =>
+    RustLib.instance.api.crateApiSecureKvDelete(key: key);
+
 /// Guard check for enterprise write endpoints (`enterprise_model_managed_by_hub`).
 Future<void> guardEnterpriseWritePath({required String httpMethod, required String apiPath}) =>
     RustLib.instance.api.crateApiGuardEnterpriseWritePath(httpMethod: httpMethod, apiPath: apiPath);

@@ -529,6 +529,24 @@ impl MobileCoreRuntime {
             .next_presence_seq(&session.space_partition_key, Utc::now().timestamp_millis())
     }
 
+    pub fn secure_kv_put(&self, key: &str, value: &str) -> Result<(), MobileError> {
+        let session = self.active_session()?;
+        self.storage
+            .put_client_kv(&session.space_partition_key, key, value)
+    }
+
+    pub fn secure_kv_get(&self, key: &str) -> Result<Option<String>, MobileError> {
+        let session = self.active_session()?;
+        self.storage
+            .get_client_kv(&session.space_partition_key, key)
+    }
+
+    pub fn secure_kv_delete(&self, key: &str) -> Result<(), MobileError> {
+        let session = self.active_session()?;
+        self.storage
+            .delete_client_kv(&session.space_partition_key, key)
+    }
+
     pub fn guard_enterprise_write_path(
         &self,
         http_method: &str,

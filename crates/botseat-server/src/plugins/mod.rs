@@ -59,6 +59,7 @@ pub struct PendingOAuthState {
     pub token_endpoint: Option<String>,
     pub client_id: String,
     pub scope: Option<String>,
+    pub mobile_handoff: bool,
     pub expires_at: DateTime<Utc>,
 }
 

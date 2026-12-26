@@ -3007,6 +3007,102 @@ async fn spec010_1_plugin_management_status_notifications_and_accounts() {
     assert!(cb_html.contains("botseat:plugin-oauth-callback"));
     assert!(cb_html.contains("window.opener.postMessage"));
     assert!(cb_html.contains("history.replaceState"));
+    assert!(!cb_html.contains("botseat://app/v1/oauth/callback"));
+
+    // 7b. Mobile OAuth HTTPS relay handoff & peek-then-remove state protection:
+    // - Mismatched connection_id must NOT consume a valid single-use state.
+    // - Mobile-initiated HTTPS callback page renders/redirects to botseat://app/v1/oauth/callback.
+    // - Valid connection_id consumes the state once; replay is rejected.
+    let mobile_state = "mobile_relay_state_0123456789abcdef";
+    let (st_moa, moa) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{notion_cid}/authenticate"),
+        &cookie,
+        Some(json!({
+            "authorizationEndpoint": "https://api.notion.com/v1/oauth/authorize",
+            "clientId": "mobile-client-id",
+            "redirectUri": "https://botseat.example.com/api/v0/plugin-oauth/callback",
+            "state": mobile_state,
+            "mobileHandoff": true
+        })),
+    )
+    .await;
+    assert_eq!(st_moa, StatusCode::OK);
+    assert_eq!(moa["state"], mobile_state);
+
+    let mobile_cb_page = botseat_server::build_app(app.state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/v0/plugin-oauth/callback?state={mobile_state}&code=mobile_code_42"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mobile_cb_page.status(), StatusCode::OK);
+    assert!(
+        mobile_cb_page
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+    let mobile_cb_html = String::from_utf8(
+        to_bytes(mobile_cb_page.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(mobile_cb_html.contains("botseat-mobile-return"));
+    assert!(mobile_cb_html.contains("history.replaceState"));
+    assert!(mobile_cb_html.contains(&format!(
+        "botseat://app/v1/oauth/callback?state={mobile_state}&amp;code=mobile_code_42"
+    )));
+    assert!(mobile_cb_html.contains(&format!(
+        "window.location.replace(\"botseat://app/v1/oauth/callback?state={mobile_state}&code=mobile_code_42\")"
+    )));
+
+    // Wrong connection_id must fail with 400 WITHOUT burning `mobile_state`.
+    let wrong_cid = new_uuid_v7();
+    let (st_wrong_cb, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{wrong_cid}/authenticate/callback"),
+        &cookie,
+        Some(json!({ "state": mobile_state, "code": "mobile_code_42" })),
+    )
+    .await;
+    assert_eq!(st_wrong_cb, StatusCode::BAD_REQUEST);
+
+    // Correct connection_id still succeeds after the mismatched attempt.
+    let (st_good_cb, good_cb) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{notion_cid}/authenticate/callback"),
+        &cookie,
+        Some(json!({ "state": mobile_state, "code": "mobile_code_42" })),
+    )
+    .await;
+    assert_eq!(st_good_cb, StatusCode::OK);
+    assert_eq!(good_cb["authenticated"], true);
+
+    // Replay of the same state after valid consumption must still fail (single-use).
+    let (st_replay_cb, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{notion_cid}/authenticate/callback"),
+        &cookie,
+        Some(json!({ "state": mobile_state, "code": "mobile_code_42" })),
+    )
+    .await;
+    assert_eq!(st_replay_cb, StatusCode::BAD_REQUEST);
 
     // 8. P1-8: Custom MCP plugin can recreate default connection via install after deleting last account
     let custom_manifest = json!({

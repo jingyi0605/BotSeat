@@ -231,6 +231,22 @@ pub async fn next_presence_seq() -> Result<i64, MobileError> {
     current_runtime()?.next_presence_seq()
 }
 
+/// Store an encrypted UTF-8 string value inside the active space partition's `secure_kv` store
+/// (namespaced under `client_kv:`).
+pub async fn secure_kv_put(key: String, value: String) -> Result<(), MobileError> {
+    current_runtime()?.secure_kv_put(&key, &value)
+}
+
+/// Read an encrypted UTF-8 string value from the active space partition's `secure_kv` store.
+pub async fn secure_kv_get(key: String) -> Result<Option<String>, MobileError> {
+    current_runtime()?.secure_kv_get(&key)
+}
+
+/// Delete a key from the active space partition's `secure_kv` store.
+pub async fn secure_kv_delete(key: String) -> Result<(), MobileError> {
+    current_runtime()?.secure_kv_delete(&key)
+}
+
 /// Guard check for enterprise write endpoints (`enterprise_model_managed_by_hub`).
 pub async fn guard_enterprise_write_path(
     http_method: String,

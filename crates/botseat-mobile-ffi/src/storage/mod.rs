@@ -182,6 +182,44 @@ impl StorageManager {
         Ok(next)
     }
 
+    /// Store a UTF-8 string value inside the active partition's AES-256-GCM `secure_kv` table
+    /// under the reserved `client_kv:` namespace (isolated from internal keys like `session_token`).
+    pub fn put_client_kv(
+        &self,
+        partition_key: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), MobileError> {
+        let prefixed = client_kv_prefixed_key(key)?;
+        let part = self.open_partition(partition_key)?;
+        part.put_secure_kv(&prefixed, value.as_bytes())
+    }
+
+    /// Read a UTF-8 string value from the active partition's AES-256-GCM `secure_kv` table
+    /// under the reserved `client_kv:` namespace.
+    pub fn get_client_kv(
+        &self,
+        partition_key: &str,
+        key: &str,
+    ) -> Result<Option<String>, MobileError> {
+        let prefixed = client_kv_prefixed_key(key)?;
+        let part = self.open_partition(partition_key)?;
+        let Some(bytes) = part.get_secure_kv(&prefixed)? else {
+            return Ok(None);
+        };
+        let s = String::from_utf8(bytes).map_err(|e| {
+            MobileError::storage("corrupt_client_kv", "本地加密键值损坏。", e.to_string())
+        })?;
+        Ok(Some(s))
+    }
+
+    /// Delete a key from the active partition's `secure_kv` table under the `client_kv:` namespace.
+    pub fn delete_client_kv(&self, partition_key: &str, key: &str) -> Result<(), MobileError> {
+        let prefixed = client_kv_prefixed_key(key)?;
+        let part = self.open_partition(partition_key)?;
+        part.delete_secure_kv(&prefixed)
+    }
+
     pub fn save_session(
         &self,
         session: &MobileSpaceSession,
@@ -251,6 +289,23 @@ fn validate_partition_key_dirname(partition_key: &str) -> Result<(), MobileError
         ));
     }
     Ok(())
+}
+
+fn client_kv_prefixed_key(key: &str) -> Result<String, MobileError> {
+    let trimmed = key.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+    if !valid {
+        return Err(MobileError::validation(
+            "invalid_secure_kv_key",
+            "加密存储键名无效。",
+            format!("Invalid client secure_kv key: {key}"),
+        ));
+    }
+    Ok(format!("client_kv:{trimmed}"))
 }
 
 #[cfg(test)]
@@ -398,5 +453,60 @@ mod tests {
 
         let raw = std::fs::read(mgr2.open_partition(&pk).unwrap().db_path()).unwrap();
         assert!(!String::from_utf8_lossy(&raw).contains("SECRET_MACHINE_CRED_42"));
+    }
+
+    #[test]
+    fn client_secure_kv_persists_encrypted_across_restart_and_isolates_internal_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let master = [0x77u8; 32];
+        let pk = compute_space_partition_key(
+            MobileSpaceKind::Personal,
+            "https://home.botseat.dev",
+            None,
+            Some("u-oauth"),
+        )
+        .unwrap()
+        .sha256;
+
+        let payload = r#"{"st_secret_123":{"connectionId":"conn-99","createdAtMs":1700000000000}}"#;
+        {
+            let mgr = StorageManager::new(tmp.path(), &master).unwrap();
+            let part = mgr.open_partition(&pk).unwrap();
+            part.put_secure_kv("session_token", b"INTERNAL_SESSION_TOKEN")
+                .unwrap();
+            drop(part);
+
+            // Writing a client_kv key named "session_token" cannot overwrite internal session_token
+            mgr.put_client_kv(&pk, "session_token", "client-val")
+                .unwrap();
+            assert_eq!(
+                mgr.load_session_token(&pk).unwrap().as_deref(),
+                Some("INTERNAL_SESSION_TOKEN")
+            );
+
+            mgr.put_client_kv(&pk, "plugin_oauth_states_v1", payload)
+                .unwrap();
+            assert!(mgr.put_client_kv(&pk, "../escape", "bad").is_err());
+        }
+
+        // Cold restart: reopen StorageManager from disk
+        let mgr2 = StorageManager::new(tmp.path(), &master).unwrap();
+        assert_eq!(
+            mgr2.get_client_kv(&pk, "plugin_oauth_states_v1")
+                .unwrap()
+                .as_deref(),
+            Some(payload)
+        );
+        let raw = std::fs::read(mgr2.open_partition(&pk).unwrap().db_path()).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("st_secret_123"));
+        assert!(!String::from_utf8_lossy(&raw).contains("conn-99"));
+
+        mgr2.delete_client_kv(&pk, "plugin_oauth_states_v1")
+            .unwrap();
+        assert!(
+            mgr2.get_client_kv(&pk, "plugin_oauth_states_v1")
+                .unwrap()
+                .is_none()
+        );
     }
 }
