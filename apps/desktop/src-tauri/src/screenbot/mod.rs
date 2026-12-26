@@ -115,6 +115,10 @@ pub struct ScreenBotSendRequest {
     pub shot_id: String,
     pub bot_id: String,
     pub content: String,
+    #[serde(default)]
+    pub edited_image_base64: Option<String>,
+    #[serde(default)]
+    pub edited_mime_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -803,8 +807,38 @@ impl ScreenBotController {
         };
 
         let result: DesktopResult<ScreenBotDeliverEvent> = (|| {
-            // Wait for background PNG/JPEG encode task instead of duplicating work
-            let encoded = {
+            let encoded = if let Some(raw_b64) = req.edited_image_base64.as_deref() {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(raw_b64.trim())
+                    .map_err(|e| {
+                        DesktopError::invalid_input(format!(
+                            "Invalid base64 in edited ScreenBot image: {e}"
+                        ))
+                    })?;
+                if bytes.is_empty() {
+                    return Err(DesktopError::invalid_input(
+                        "Edited ScreenBot image payload is empty",
+                    ));
+                }
+                const MAX_EDITED_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+                if bytes.len() > MAX_EDITED_IMAGE_BYTES {
+                    return Err(DesktopError::invalid_input(format!(
+                        "Edited ScreenBot image exceeds {} MiB limit",
+                        MAX_EDITED_IMAGE_BYTES / (1024 * 1024)
+                    )));
+                }
+                let (mime_type, extension) = match req.edited_mime_type.as_deref() {
+                    Some("image/jpeg") | Some("image/jpg") => ("image/jpeg", "jpg"),
+                    _ => ("image/png", "png"),
+                };
+                capture::EncodedDeliveryImage {
+                    bytes,
+                    mime_type,
+                    extension,
+                    downgraded_to_jpeg: false,
+                }
+            } else {
+                // Wait for background PNG/JPEG encode task instead of duplicating work
                 let (lock, cvar) = &*encoded_slot;
                 let mut slot = lock
                     .lock()
@@ -1646,6 +1680,8 @@ mod tests {
                     shot_id: shot2.shot_id.clone(),
                     bot_id: "unknown-bot".to_string(),
                     content: "hi".to_string(),
+                    edited_image_base64: None,
+                    edited_mime_type: None,
                 },
                 &durable
             )
@@ -1660,6 +1696,8 @@ mod tests {
                     shot_id: shot2.shot_id.clone(),
                     bot_id: "bot-atlas".to_string(),
                     content: "Keep this draft!".to_string(),
+                    edited_image_base64: None,
+                    edited_mime_type: None,
                 },
                 &durable,
             )
@@ -1705,5 +1743,44 @@ mod tests {
 
         cancel.store(true, Ordering::Relaxed);
         assert!(encode_delivery_image_with_limit(&frame, 10 * 1024 * 1024, &cancel).is_err());
+    }
+
+    #[test]
+    fn stages_edited_image_bytes_when_provided_in_send_request() {
+        let dir = tempdir().unwrap();
+        let ctrl = ScreenBotController::new(dir.path().join("sb.json"));
+        let durable = DurableSendStore::new(dir.path().to_path_buf());
+        let t0 = Instant::now();
+
+        ctrl.publish_roster(Some(sample_roster("scope-edit")))
+            .unwrap();
+        let shot = ctrl
+            .begin_capture_at(t0, sample_frame(32, 32))
+            .unwrap()
+            .expect("shot");
+        ctrl.mark_ready(&shot.shot_id, t0).unwrap();
+
+        let edited_bytes = b"\x89PNG\r\n\x1a\ncropped-and-annotated";
+        let edited_b64 = base64::engine::general_purpose::STANDARD.encode(edited_bytes);
+        let deliver = ctrl
+            .prepare_send(
+                ScreenBotSendRequest {
+                    shot_id: shot.shot_id.clone(),
+                    bot_id: "bot-atlas".to_string(),
+                    content: "Look at the circled area".to_string(),
+                    edited_image_base64: Some(edited_b64),
+                    edited_mime_type: Some("image/png".to_string()),
+                },
+                &durable,
+            )
+            .unwrap();
+
+        assert_eq!(deliver.mime_type, "image/png");
+        assert_eq!(deliver.file_name, "screenbot-capture.png");
+        assert_eq!(deliver.byte_size, edited_bytes.len() as u64);
+        let staged = durable
+            .read_staged("scope-edit", &deliver.staging_id)
+            .unwrap();
+        assert_eq!(staged, edited_bytes);
     }
 }
