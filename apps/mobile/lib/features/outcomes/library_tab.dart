@@ -1,9 +1,13 @@
+import 'dart:typed_data';
+
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
 
+import '../rich_media/media_models.dart';
 import 'outcomes_store.dart';
 import 'outcomes_workspace_screen.dart';
 import 'widgets/workspace_kit.dart';
@@ -55,11 +59,38 @@ enum LibrarySort { recent, name, type }
 
 /// Opens a library entry in the right viewer (`/media-viewer` for images and
 /// video, `/document-viewer` for everything else).
-void openLibraryEntry(BuildContext context, LibraryEntry entry) {
+///
+/// Images are resolved to real bytes first (cache, then an authenticated fetch) so the media viewer never falls
+/// back to its built-in sample gallery.
+Future<void> openLibraryEntry(BuildContext context, LibraryEntry entry) async {
   final media = entry.kind == LibraryKind.image || entry.kind == LibraryKind.video;
-  Navigator.of(context).pushNamed(
-    media ? AppRoutes.mediaViewer : AppRoutes.documentViewer,
-    arguments: entry,
+  if (!media) {
+    await Navigator.of(context).pushNamed(AppRoutes.documentViewer, arguments: entry);
+    return;
+  }
+  final app = AppScope.read(context);
+  final locale = S.of(context).locale;
+  final video = entry.kind == LibraryKind.video;
+  final asset = entry.previewAsset;
+  Uint8List? bytes = video ? null : app.assetBytesFor(asset?.cacheKey);
+  if (bytes == null && !video && asset != null) {
+    bytes = await LiveBackendService.maybeOf(app)?.openDocumentAsset(asset);
+  }
+  if (!context.mounted) return;
+  await Navigator.of(context).pushNamed(
+    AppRoutes.mediaViewer,
+    arguments: MediaViewerArgs(
+      items: <MediaItem>[
+        MediaItem(
+          id: entry.id,
+          title: entry.title.resolve(locale),
+          kind: video ? MediaItemKind.video : MediaItemKind.image,
+          colors: const <Color>[Color(0xFF23262E), Color(0xFF3A3F4B)],
+          caption: entry.meta,
+          imageBytes: bytes,
+        ),
+      ],
+    ),
   );
 }
 
@@ -133,7 +164,9 @@ class _LibraryTabState extends State<LibraryTab> with NoticeState<LibraryTab> {
         for (final v in LibrarySort.values)
           SheetOption<LibrarySort>(
             value: v,
-            label: v == LibrarySort.recent ? s.tr('最近更新', 'Recently updated') : (v == LibrarySort.name ? s.tr('名称', 'Name') : s.tr('类型', 'Type')),
+            label: v == LibrarySort.recent
+                ? s.tr('最近更新', 'Recently updated')
+                : (v == LibrarySort.name ? s.tr('名称', 'Name') : s.tr('类型', 'Type')),
             selected: v == _sort,
           ),
       ],
@@ -162,9 +195,11 @@ class _LibraryTabState extends State<LibraryTab> with NoticeState<LibraryTab> {
       message: s.text(entry.meta),
       options: <SheetOption<String>>[
         SheetOption<String>(value: 'open', label: s.open, icon: BotSeatIcons.doc),
-        SheetOption<String>(value: 'pin', label: entry.pinned ? s.tr('取消置顶', 'Unpin') : s.pinned, icon: BotSeatIcons.pin),
+        SheetOption<String>(
+            value: 'pin', label: entry.pinned ? s.tr('取消置顶', 'Unpin') : s.pinned, icon: BotSeatIcons.pin),
         SheetOption<String>(value: 'forward', label: s.tr('转发给机器人', 'Forward to a bot'), icon: BotSeatIcons.forward),
-        SheetOption<String>(value: 'trash', label: s.tr('移到回收站', 'Move to Trash'), icon: BotSeatIcons.trash, destructive: true),
+        SheetOption<String>(
+            value: 'trash', label: s.tr('移到回收站', 'Move to Trash'), icon: BotSeatIcons.trash, destructive: true),
       ],
     );
     if (!mounted || choice == null) return;
@@ -178,11 +213,14 @@ class _LibraryTabState extends State<LibraryTab> with NoticeState<LibraryTab> {
         final botId = await showOptionSheet<String>(
           context,
           title: s.tr('转发给', 'Forward to'),
-          options: <SheetOption<String>>[for (final b in app.bots) SheetOption<String>(value: b.id, label: s.text(b.name))],
+          options: <SheetOption<String>>[
+            for (final b in app.bots) SheetOption<String>(value: b.id, label: s.text(b.name))
+          ],
         );
         if (botId == null || !mounted) return;
         store.forwardEntry(entry.id, botId);
-        showNotice(s.tr('已转发给 ${s.text(app.botById(botId)!.name)}', 'Forwarded to ${s.text(app.botById(botId)!.name)}'));
+        showNotice(
+            s.tr('已转发给 ${s.text(app.botById(botId)!.name)}', 'Forwarded to ${s.text(app.botById(botId)!.name)}'));
       case 'trash':
         store.trashEntry(entry.id);
         showNotice(s.tr('已移到回收站', 'Moved to Trash'));
@@ -244,7 +282,10 @@ class _LibraryTabState extends State<LibraryTab> with NoticeState<LibraryTab> {
             icon: BotSeatIcons.book,
             title: s.tr('服务器未启用资料库', 'Library is not enabled on this server'),
             message: s.tr('机器人交付的文件仍会出现在对话中。', 'Files delivered by bots still appear in chats.'),
-            action: PrimaryActionPill(label: s.tr('返回目标', 'Back to Goals'), compact: true, onPressed: () => widget.onOpenTab(OutcomesTab.goals)),
+            action: PrimaryActionPill(
+                label: s.tr('返回目标', 'Back to Goals'),
+                compact: true,
+                onPressed: () => widget.onOpenTab(OutcomesTab.goals)),
           ),
         ],
       );
@@ -253,7 +294,9 @@ class _LibraryTabState extends State<LibraryTab> with NoticeState<LibraryTab> {
     final visible = _apply(store.visibleLibrary, s);
     final pinned = visible.where((e) => e.pinned).toList();
     final recent = visible.where((e) => !e.pinned).toList();
-    final botLabel = _botFilter == null ? s.tr('全部机器人', 'All bots') : s.text(app.botById(_botFilter!)?.name ?? const LocalizedText.same('?'));
+    final botLabel = _botFilter == null
+        ? s.tr('全部机器人', 'All bots')
+        : s.text(app.botById(_botFilter!)?.name ?? const LocalizedText.same('?'));
 
     return FeatureScaffold(
       wrapBudget: false,
@@ -333,7 +376,11 @@ class _LibraryTabState extends State<LibraryTab> with NoticeState<LibraryTab> {
           if (pinned.length > 2)
             Padding(
               padding: const EdgeInsets.only(top: 9),
-              child: _EntryGrid(entries: pinned.sublist(2), grid: _grid, onTap: (e) => openLibraryEntry(context, e), onLongPress: (e) => _entryActions(app, store, e)),
+              child: _EntryGrid(
+                  entries: pinned.sublist(2),
+                  grid: _grid,
+                  onTap: (e) => openLibraryEntry(context, e),
+                  onLongPress: (e) => _entryActions(app, store, e)),
             ),
         ],
         FeatureSectionHeader(
@@ -344,7 +391,11 @@ class _LibraryTabState extends State<LibraryTab> with NoticeState<LibraryTab> {
         if (recent.isEmpty)
           EmptyStateCard(icon: BotSeatIcons.folder, title: s.tr('没有匹配的资料', 'No matching files'))
         else
-          _EntryGrid(entries: recent, grid: _grid, onTap: (e) => openLibraryEntry(context, e), onLongPress: (e) => _entryActions(app, store, e)),
+          _EntryGrid(
+              entries: recent,
+              grid: _grid,
+              onTap: (e) => openLibraryEntry(context, e),
+              onLongPress: (e) => _entryActions(app, store, e)),
         Padding(
           padding: const EdgeInsets.fromLTRB(24, 14, 24, 0),
           child: Text(
@@ -375,7 +426,8 @@ class _SortButton extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Text(label, style: theme.typography.secondary.copyWith(color: theme.palette.text2, fontWeight: FontWeight.w500)),
+            Text(label,
+                style: theme.typography.secondary.copyWith(color: theme.palette.text2, fontWeight: FontWeight.w500)),
             Icon(BotSeatIcons.chevronDown, size: 14, color: theme.palette.muted),
           ],
         ),
@@ -411,14 +463,24 @@ class _EntryGrid extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                   child: Row(
                     children: <Widget>[
-                      SizedBox(width: 34, height: 40, child: ClipRRect(borderRadius: BorderRadius.circular(7), child: LibraryPreview(entry: e, compact: true))),
+                      SizedBox(
+                          width: 34,
+                          height: 40,
+                          child: ClipRRect(
+                              borderRadius: BorderRadius.circular(7), child: LibraryPreview(entry: e, compact: true))),
                       const SizedBox(width: 10),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
-                            Text(s.text(e.title), maxLines: 1, overflow: TextOverflow.ellipsis, style: BotSeatTheme.of(context).typography.rowTitle.copyWith(fontSize: 13.5)),
-                            Text('${e.kind.badge} · ${s.text(e.meta)}', maxLines: 1, overflow: TextOverflow.ellipsis, style: BotSeatTheme.of(context).typography.caption),
+                            Text(s.text(e.title),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: BotSeatTheme.of(context).typography.rowTitle.copyWith(fontSize: 13.5)),
+                            Text('${e.kind.badge} · ${s.text(e.meta)}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: BotSeatTheme.of(context).typography.caption),
                           ],
                         ),
                       ),
@@ -511,7 +573,8 @@ class LibraryEntryCard extends StatelessWidget {
                           child: Container(
                             width: 22,
                             height: 22,
-                            decoration: BoxDecoration(color: const Color(0x73000000), borderRadius: BorderRadius.circular(11)),
+                            decoration:
+                                BoxDecoration(color: const Color(0x73000000), borderRadius: BorderRadius.circular(11)),
                             child: const Icon(BotSeatIcons.pin, size: 13, color: Color(0xFFFFFFFF)),
                           ),
                         ),
@@ -523,15 +586,26 @@ class LibraryEntryCard extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
-                      Text(s.text(entry.title), maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.typography.body.copyWith(fontSize: 13, fontWeight: FontWeight.w600)),
+                      Text(s.text(entry.title),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.typography.body.copyWith(fontSize: 13, fontWeight: uiWeight(FontWeight.w600))),
                       const SizedBox(height: 2),
                       Row(
                         children: <Widget>[
-                          if (hero && bot != null) ...<Widget>[BotAvatar(spec: bot!.avatar, size: 14), const SizedBox(width: 5)],
-                          Expanded(child: Text(s.text(entry.meta), maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.typography.caption.copyWith(fontSize: 11))),
+                          if (hero && bot != null) ...<Widget>[
+                            BotAvatar(spec: bot!.avatar, size: 14),
+                            const SizedBox(width: 5)
+                          ],
+                          Expanded(
+                              child: Text(s.text(entry.meta),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.typography.caption.copyWith(fontSize: 11))),
                           if (!hero && entry.linkedGoals > 0) ...<Widget>[
                             Icon(BotSeatIcons.link, size: 12, color: p.link),
-                            Text('${entry.linkedGoals}', style: theme.typography.caption.copyWith(fontSize: 11, color: p.link)),
+                            Text('${entry.linkedGoals}',
+                                style: theme.typography.caption.copyWith(fontSize: 11, color: p.link)),
                           ],
                         ],
                       ),
@@ -587,7 +661,9 @@ class _KindBadge extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
       decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(4)),
-      child: Text(label, style: theme.typography.tag.copyWith(fontSize: 9.5, color: const Color(0xFFFFFFFF), fontWeight: FontWeight.w700)),
+      child: Text(label,
+          style: theme.typography.tag
+              .copyWith(fontSize: 9.5, color: const Color(0xFFFFFFFF), fontWeight: uiWeight(FontWeight.w700))),
     );
   }
 }
@@ -606,7 +682,10 @@ class LibraryPreview extends StatelessWidget {
     Widget line(double w, Color c, {double h = 2.5}) => FractionallySizedBox(
           widthFactor: w,
           alignment: Alignment.centerLeft,
-          child: Container(height: h, margin: const EdgeInsets.only(top: 3.5), decoration: BoxDecoration(color: c, borderRadius: BorderRadius.circular(2))),
+          child: Container(
+              height: h,
+              margin: const EdgeInsets.only(top: 3.5),
+              decoration: BoxDecoration(color: c, borderRadius: BorderRadius.circular(2))),
         );
     switch (entry.kind) {
       case LibraryKind.pdf:
@@ -627,7 +706,10 @@ class LibraryPreview extends StatelessWidget {
                   if (!compact && entry.preview != null)
                     Padding(
                       padding: const EdgeInsets.only(top: 5),
-                      child: Text(s.text(entry.preview!), maxLines: 2, overflow: TextOverflow.ellipsis, style: theme.typography.caption.copyWith(fontSize: 8.5, color: const Color(0xFF444444))),
+                      child: Text(s.text(entry.preview!),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.typography.caption.copyWith(fontSize: 8.5, color: const Color(0xFF444444))),
                     )
                   else
                     line(0.8, const Color(0xFFDDDDDD)),
@@ -672,12 +754,15 @@ class LibraryPreview extends StatelessWidget {
           ),
           child: Align(
             alignment: Alignment(0.55, -0.45),
-            child: SizedBox.square(dimension: 14, child: DecoratedBox(decoration: BoxDecoration(color: Color(0xFFFFE2B0), shape: BoxShape.circle))),
+            child: SizedBox.square(
+                dimension: 14,
+                child: DecoratedBox(decoration: BoxDecoration(color: Color(0xFFFFE2B0), shape: BoxShape.circle))),
           ),
         );
       case LibraryKind.pptx:
         return DecoratedBox(
-          decoration: const BoxDecoration(gradient: LinearGradient(colors: <Color>[Color(0xFFFFE8D6), Color(0xFFFFD2B0)])),
+          decoration:
+              const BoxDecoration(gradient: LinearGradient(colors: <Color>[Color(0xFFFFE8D6), Color(0xFFFFD2B0)])),
           child: compact
               ? const SizedBox.shrink()
               : Padding(
@@ -685,7 +770,11 @@ class LibraryPreview extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
-                      Text(s.text(entry.title).replaceAll('.pptx', ''), maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.typography.caption.copyWith(fontSize: 10, fontWeight: FontWeight.w700, color: const Color(0xFF7A3A12))),
+                      Text(s.text(entry.title).replaceAll('.pptx', ''),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.typography.caption.copyWith(
+                              fontSize: 10, fontWeight: uiWeight(FontWeight.w700), color: const Color(0xFF7A3A12))),
                       const SizedBox(height: 8),
                       Row(
                         crossAxisAlignment: CrossAxisAlignment.end,
@@ -703,7 +792,11 @@ class LibraryPreview extends StatelessWidget {
         );
       case LibraryKind.note:
         return DecoratedBox(
-          decoration: const BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: <Color>[Color(0xFFF7F1E3), Color(0xFFEFE4CC)])),
+          decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: <Color>[Color(0xFFF7F1E3), Color(0xFFEFE4CC)])),
           child: compact
               ? const SizedBox.shrink()
               : Padding(
@@ -711,17 +804,28 @@ class LibraryPreview extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
-                      Text(s.text(entry.title), maxLines: 1, style: theme.typography.caption.copyWith(fontSize: 10, fontWeight: FontWeight.w700, color: const Color(0xFF5B4A2A))),
+                      Text(s.text(entry.title),
+                          maxLines: 1,
+                          style: theme.typography.caption.copyWith(
+                              fontSize: 10, fontWeight: uiWeight(FontWeight.w700), color: const Color(0xFF5B4A2A))),
                       const SizedBox(height: 4),
                       if (entry.preview != null)
-                        Text(s.text(entry.preview!), maxLines: 3, overflow: TextOverflow.ellipsis, style: theme.typography.caption.copyWith(fontSize: 9, color: const Color(0xFF6B5A3A), height: 1.4)),
+                        Text(s.text(entry.preview!),
+                            maxLines: 3,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.typography.caption
+                                .copyWith(fontSize: 9, color: const Color(0xFF6B5A3A), height: 1.4)),
                     ],
                   ),
                 ),
         );
       case LibraryKind.video:
         return DecoratedBox(
-          decoration: const BoxDecoration(gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: <Color>[Color(0xFF1F2937), Color(0xFF0B0F17)])),
+          decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: <Color>[Color(0xFF1F2937), Color(0xFF0B0F17)])),
           child: Center(
             child: Container(
               width: compact ? 16 : 34,
@@ -738,7 +842,9 @@ class LibraryPreview extends StatelessWidget {
               ? const SizedBox.shrink()
               : Padding(
                   padding: const EdgeInsets.all(10),
-                  child: Text(s.text(entry.preview ?? const LocalizedText.same('{ }')), maxLines: 4, style: theme.typography.mono.copyWith(fontSize: 9.5, color: const Color(0xFF9FE2B5))),
+                  child: Text(s.text(entry.preview ?? const LocalizedText.same('{ }')),
+                      maxLines: 4,
+                      style: theme.typography.mono.copyWith(fontSize: 9.5, color: const Color(0xFF9FE2B5))),
                 ),
         );
     }
