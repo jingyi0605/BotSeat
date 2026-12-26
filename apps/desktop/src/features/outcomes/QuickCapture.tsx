@@ -235,6 +235,7 @@ export function QuickCapture({
         const result = await api.createOutcomeIntake(draft.body, bot?.name ?? "", attachments, {
           clientRequestId: requestId.current,
           botId: bot?.id,
+          botSpecified: Boolean(draft.mentioned),
           kind: "auto",
         });
         outcomeId = result.id;

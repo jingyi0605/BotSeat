@@ -90,6 +90,10 @@ pub struct OutcomeIntakeRequest {
     pub text: Option<String>,
     pub attachments: Option<Vec<Value>>,
     pub bot_id: Option<Uuid>,
+    /// True when the owner named the Bot (an `@mention` or an explicit pick) instead of the
+    /// default one; triage then hands the work to that Bot.
+    #[serde(default)]
+    pub bot_specified: bool,
     pub model_override: Option<String>,
     pub client_request_id: String,
 }
@@ -611,6 +615,7 @@ pub async fn intake_outcome_handler(
                     "attachments": req.attachments.clone().unwrap_or_default(),
                     "triageStatus": "pending",
                     "intakeRawText": raw_text,
+                    "intakeBotSpecified": req.bot_specified,
                 }),
                 created_at: now,
                 updated_at: now,

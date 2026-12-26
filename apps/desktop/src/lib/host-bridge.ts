@@ -609,6 +609,7 @@ export interface HostBridge {
       botId: string;
       mode: "chat" | "outcome";
       content: string;
+      botSpecified?: boolean;
       stagedAttachments: Array<{
         stagingId: string;
         fileName: string;

@@ -794,7 +794,12 @@ export interface WorkspaceApi {
     intent: string,
     ownerBotName: string,
     attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>,
-    options?: { botId?: string | null; clientRequestId?: string; kind?: "auto" | "standard" | "todo" },
+    options?: {
+      botId?: string | null;
+      botSpecified?: boolean;
+      clientRequestId?: string;
+      kind?: "auto" | "standard" | "todo";
+    },
   ): Promise<OutcomeRecord>;
   approveOutcomeContract(outcomeId: string, item?: OutcomeRecord, confirmationText?: string): Promise<OutcomeRecord>;
   updateOutcomeDueDate(outcomeId: string, dueDate: string): Promise<OutcomeRecord>;
@@ -2392,6 +2397,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>,
     options?: {
       botId?: string | null;
+      botSpecified?: boolean;
       clientRequestId?: string;
       kind?: "auto" | "standard" | "todo";
     },
@@ -2401,7 +2407,11 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     const kind = options?.kind ?? "auto";
     const input =
       kind === "auto"
-        ? { text: intent, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
+        ? {
+            text: intent,
+            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            botSpecified: options?.botSpecified,
+          }
         : {
             kind,
             title: Array.from(intent.split("\n")[0]).slice(0, 200).join(""),
