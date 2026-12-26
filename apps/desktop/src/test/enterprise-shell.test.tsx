@@ -160,7 +160,8 @@ async function openAccountMenu() {
   const trigger = await screen.findByTestId("sidebar-account-trigger");
   fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
   fireEvent.keyDown(trigger, { key: "Enter" });
-  await screen.findByRole("menuitem", { name: /Refresh/ });
+  await screen.findByRole("menuitem", { name: "Settings" });
+  expect(screen.queryByRole("menuitem", { name: /Refresh Snapshot|Decision Inbox|Library/ })).toBeNull();
 }
 
 describe("account menu entry", () => {

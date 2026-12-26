@@ -203,12 +203,9 @@ describe("Bot deletion & primary bot protection flow", () => {
       within(screen.getByTestId("sidebar-bot-list")).getByRole("button", { name: /项目管家 Atlas/ }),
     ).toBeInTheDocument();
 
-    // Open Library via account menu (Radix DropdownMenu opens on pointerDown/Enter in jsdom)
-    const accountTrigger = screen.getByTestId("sidebar-account-trigger");
-    fireEvent.pointerDown(accountTrigger, { button: 0, ctrlKey: false });
-    fireEvent.keyDown(accountTrigger, { key: "Enter" });
-    const libMenuItem = await screen.findByRole("menuitem", { name: /资料空间/ });
-    fireEvent.click(libMenuItem);
+    // Library is a tab in Goals.
+    fireEvent.click(screen.getByRole("button", { name: "目标管理" }));
+    fireEvent.click(await screen.findByRole("button", { name: "资料库" }));
 
     const libNav = await screen.findByLabelText("资料库导航");
     const libMain = screen.getByRole("main");

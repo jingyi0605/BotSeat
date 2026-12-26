@@ -11,7 +11,7 @@ const statuses: Record<string, AppMessageKey> = {
   approved: "goalReady",
   executing: "outcomesStatusExecuting",
   running: "goalWork",
-  decision_pending: "navInbox",
+  decision_pending: "goalDecisionPending",
   human_action_pending: "goalNeedsMe",
   pending_acceptance: "outcomesStatusPendingAcceptance",
   review_pending: "goalPendingReview",

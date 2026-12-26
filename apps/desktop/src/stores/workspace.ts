@@ -36,9 +36,7 @@ const BOOTSTRAP_RETRY_INTERVAL_MS = 1_500;
 export type WorkspaceNavSection =
   | "chat"
   | "outcomes"
-  | "inbox"
   | "routines"
-  | "library"
   | "plugins"
   | "settings";
 

@@ -26,9 +26,7 @@ import {
   Eraser,
   FolderInput,
   FolderMinus,
-  FolderOpen,
   FolderPlus,
-  Inbox,
   LogOut,
   MoreHorizontal,
   PanelLeft,
@@ -82,9 +80,6 @@ const LazyPresentationView = lazyWithRetry(() =>
 );
 const LazyOutcomesView = lazyWithRetry(() =>
   import("../features/outcomes/OutcomesView").then((m) => ({ default: m.OutcomesView })),
-);
-const LazyDecisionInboxView = lazyWithRetry(() =>
-  import("../features/outcomes/DecisionInboxView").then((m) => ({ default: m.DecisionInboxView })),
 );
 const LazyRoutinesView = lazyWithRetry(() =>
   import("../features/workspace/RoutinesView").then((m) => ({ default: m.RoutinesView })),
@@ -720,7 +715,7 @@ export function WorkspaceShell({
   const goalBadge = useGoalBadge(
     enterprisePaused ? null : api, session?.authScope, activeSection === "outcomes", goalRefresh + captureSeq,
   );
-  const [goalTarget, setGoalTarget] = useState<{id?:string|null; calendar?:boolean; library?:boolean}>({});
+  const [goalTarget, setGoalTarget] = useState<{id?:string|null; calendar?:boolean}>({});
   const [captureSaved, setCaptureSaved] = useState<string | null>(null);
   useEffect(() => {
     if (!captureSaved) return;
@@ -1344,9 +1339,7 @@ export function WorkspaceShell({
   const sectionTitles: Record<WorkspaceNavSection, string> = {
     chat: t("navChat"),
     outcomes: t("navOutcomes"),
-    inbox: t("navInbox"),
     routines: t("navRoutines"),
-    library: t("navLibrary"),
     plugins: t("navPlugins"),
     settings: t("navSettings"),
   };
@@ -1807,25 +1800,6 @@ export function WorkspaceShell({
                 >
                   {t("navSettings")}
                 </DropdownMenuItem>
-                <DropdownMenuItem
-                  icon={<Inbox strokeWidth={1.75} />}
-                  onSelect={() => {
-                    setActiveSection("inbox");
-                    closeSidebarOnMobile();
-                  }}
-                >
-                  {t("navInbox")}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  icon={<FolderOpen strokeWidth={1.75} />}
-                  onSelect={() => {
-                    setGoalTarget({ library: true });
-                    setActiveSection("outcomes");
-                    closeSidebarOnMobile();
-                  }}
-                >
-                  {t("navLibrary")}
-                </DropdownMenuItem>
                 {isEnterprise && (
                   <DropdownMenuItem
                     icon={<Building2 strokeWidth={1.75} />}
@@ -1839,12 +1813,6 @@ export function WorkspaceShell({
                     {enterpriseBadge > 0 ? ` · ${enterpriseBadge}` : ""}
                   </DropdownMenuItem>
                 )}
-                <DropdownMenuItem
-                  icon={<RefreshCw strokeWidth={1.75} />}
-                  onSelect={() => void refreshSnapshot()}
-                >
-                  {t("refreshSnapshot")}
-                </DropdownMenuItem>
                 {isEnterprise && session?.mode === "demo" && (
                   <DropdownMenuItem
                     icon={enterprisePaused ? <Wifi strokeWidth={1.75} /> : <WifiOff strokeWidth={1.75} />}
@@ -2207,7 +2175,7 @@ export function WorkspaceShell({
         ) : activeSection === "outcomes" ? (
           <ChunkErrorBoundary locale={locale}>
             <Suspense fallback={null}>
-              <LazyOutcomesView preview={{ appearance, bridge, onPreviewAttachment: setPreviewDoc }} key={[session?.authScope,captureSeq,goalTarget.id,goalTarget.calendar,goalTarget.library].join(":")}
+              <LazyOutcomesView preview={{ appearance, bridge, onPreviewAttachment: setPreviewDoc }} key={[session?.authScope,captureSeq,goalTarget.id,goalTarget.calendar].join(":")}
                 refreshSeq={goalRefresh} onPendingChange={goalBadge.update}
                 api={api} locale={locale} enterprisePaused={enterprisePaused} bots={snapshot?.bots}
                 desktopHost={!!desktopHost} collapsed={!sidebarPresence.shown}
@@ -2223,7 +2191,7 @@ export function WorkspaceShell({
                     open: () => channel ? selectChannel(channel.id) : selectBot(bot.id),
                   }];
                 })}
-                initialTab={goalTarget.library ? "library" : goalTarget.calendar ? "goalCalendar" : "goalOverview"}
+                initialTab={goalTarget.calendar ? "goalCalendar" : "goalOverview"}
                 library={
                   <Suspense fallback={null}>
                     <LazyLibraryView
@@ -2243,13 +2211,6 @@ export function WorkspaceShell({
                   </Suspense>
                 }
                 initialId={goalTarget.id} />
-            </Suspense>
-          </ChunkErrorBoundary>
-        ) : activeSection === "inbox" ? (
-          <ChunkErrorBoundary locale={locale}>
-            <Suspense fallback={null}>
-              <LazyDecisionInboxView api={api} locale={locale} enterprisePaused={enterprisePaused}
-                onOpenOutcome={(id) => {setGoalTarget({id});setActiveSection("outcomes");}} />
             </Suspense>
           </ChunkErrorBoundary>
         ) : activeSection === "routines" ? (

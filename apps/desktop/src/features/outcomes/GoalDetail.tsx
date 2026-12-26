@@ -351,7 +351,7 @@ function GoalDetail({
   } else if (item.status === "decision_pending") {
     summary = decision?.problem_summary
       ? tv("goSumDecision", { question: decision.problem_summary })
-      : t("goSumDecisionInbox");
+      : t("goSumAwaitingDecision");
   } else if (humanWork) {
     summary = tv("goSumHuman", { task: humanWork.title });
     focus = "human";

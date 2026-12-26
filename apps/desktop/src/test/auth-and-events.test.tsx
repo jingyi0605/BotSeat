@@ -112,6 +112,11 @@ function createFakeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
   };
 }
 
+async function openAccountMenu() {
+  fireEvent.keyDown(await screen.findByTestId("sidebar-account-trigger", {}, { timeout: 4000 }), { key: "Enter" });
+  return screen.findByRole("menuitem", { name: "设置" });
+}
+
 describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard", () => {
   it("keeps production zh-CN and en-US dictionaries 100% key-symmetric", () => {
     const zhKeys = Object.keys(APP_MESSAGES["zh-CN"]).sort();
@@ -666,10 +671,9 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     expect(screen.queryByRole("button", { name: /组件画廊/ })).not.toBeInTheDocument();
 
     fireEvent.click(demo);
-    const settings = await screen.findByRole("button", { name: "设置" });
-    fireEvent.keyDown(settings, { key: "Enter" });
-    await screen.findByRole("menuitem", { name: "刷新快照" });
-    expect(screen.queryByRole("menuitem", { name: /组件画廊/ })).not.toBeInTheDocument();
+    await openAccountMenu();
+    expect(screen.queryByRole("menuitem", { name: /组件画廊|刷新快照|决策收件箱|资料空间/ })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "退出登录" })).toBeVisible();
   });
 
   it("switches demo spaces from one entry without changing the saved live profile", async () => {
