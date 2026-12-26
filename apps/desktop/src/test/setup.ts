@@ -1,9 +1,11 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
 import { afterEach } from "vitest";
+import { resetChatDraftMemoryForTests } from "../lib/chat-drafts";
 
 afterEach(() => {
   cleanup();
+  resetChatDraftMemoryForTests({ clearStorage: true });
 });
 
 // jsdom gaps used by Radix popper / focus management.

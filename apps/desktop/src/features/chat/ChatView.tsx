@@ -79,6 +79,20 @@ import {
   readCachedChannelDetail,
   writeCachedChannelDetail,
 } from "../../lib/workspace-cache";
+import {
+  clearChatDraft,
+  flushChatDraftsToHost,
+  hasUnloadedChatDraftAttachments,
+  hydrateChatDraftAttachments,
+  hydrateChatDraftsFromHost,
+  readChatDraft,
+  readChatDraftAttachments,
+  resolveChatDraftKey,
+  toChatDraftReply,
+  writeChatDraft,
+  writeChatDraftAttachments,
+  type ChatDraftReply,
+} from "../../lib/chat-drafts";
 import type { Locale } from "../../lib/theme";
 import type {
   BotSummary,
@@ -366,9 +380,14 @@ export function ChatView({
     authScope: string;
     snapshot: ChannelDetailSnapshot;
   } | null>(null);
-  const [draft, setDraft] = useState("");
+  const draftKey = resolveChatDraftKey({ channelId, channelKind, defaultBotId });
+  const draftTargetId = draftKey ? `${authScope}\0${draftKey}` : null;
+  const [loadedDraftTarget, setLoadedDraftTarget] = useState<string | null>(draftTargetId);
+  const [draft, setDraft] = useState<string>(() => readChatDraft(authScope, draftKey)?.text ?? "");
   const [sending, setSending] = useState(false);
-  const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
+  const [replyTo, setReplyTo] = useState<ChatDraftReply | null>(
+    () => readChatDraft(authScope, draftKey)?.replyTo ?? null,
+  );
   const [activityRuns, setActivityRuns] = useState<ChannelActivityRun[]>([]);
   const [localRefreshSeq, setLocalRefreshSeq] = useState(0);
   const pollActivityNowRef = useRef<(() => void) | null>(null);
@@ -380,7 +399,15 @@ export function ChatView({
   const [skills, setSkills] = useState<PluginSkillSummary[]>([]);
   const [mentionQuery, setMentionQuery] = useState<ActiveMentionQuery | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
-  const [pendingFiles, setPendingFiles] = useState<IncomingAttachmentFile[]>([]);
+  const [pendingFiles, setPendingFiles] = useState<IncomingAttachmentFile[]>(() =>
+    readChatDraftAttachments(authScope, draftKey),
+  );
+  const draftTargetRef = useRef({ authScope, draftKey, targetId: draftTargetId, bridge });
+  draftTargetRef.current = { authScope, draftKey, targetId: draftTargetId, bridge };
+  const draftTextRef = useRef<string>(draft);
+  draftTextRef.current = draft;
+  const replyToRef = useRef<ChatDraftReply | null>(replyTo);
+  replyToRef.current = replyTo;
   const pendingFilesRef = useRef<IncomingAttachmentFile[]>(pendingFiles);
   pendingFilesRef.current = pendingFiles;
   const [draggingFiles, setDraggingFiles] = useState(false);
@@ -389,6 +416,151 @@ export function ChatView({
   const [activeStoragePicker, setActiveStoragePicker] =
     useState<ComposerStorageConnection | null>(null);
   const [transcriptionReady, setTranscriptionReady] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+
+  // Switch active composer draft synchronously when switching bot/conversation or space
+  // without writing the previous conversation's draft into the new target.
+  if (loadedDraftTarget !== draftTargetId) {
+    setLoadedDraftTarget(draftTargetId);
+    const stored = readChatDraft(authScope, draftKey);
+    const nextText = stored?.text ?? "";
+    const nextReply = stored?.replyTo ?? null;
+    const nextFiles = readChatDraftAttachments(authScope, draftKey);
+    draftTextRef.current = nextText;
+    replyToRef.current = nextReply;
+    pendingFilesRef.current = nextFiles;
+    setDraft(nextText);
+    setReplyTo(nextReply);
+    setPendingFiles(nextFiles);
+    setAttachError(null);
+  }
+
+  const updateDraft = useCallback(
+    (nextOrUpdater: string | ((prev: string) => string), options?: { immediate?: boolean }) => {
+      const { authScope: scope, draftKey: key, bridge: host } = draftTargetRef.current;
+      const prev = draftTextRef.current;
+      const next = typeof nextOrUpdater === "function" ? nextOrUpdater(prev) : nextOrUpdater;
+      draftTextRef.current = next;
+      setDraft(next);
+      writeChatDraft(
+        scope,
+        key,
+        { text: next, replyTo: replyToRef.current },
+        { bridge: host, immediate: options?.immediate },
+      );
+    },
+    [],
+  );
+
+  const updateReplyTo = useCallback(
+    (
+      nextOrUpdater:
+        | ChatMessage
+        | ChatDraftReply
+        | null
+        | ((prev: ChatDraftReply | null) => ChatMessage | ChatDraftReply | null),
+    ) => {
+      const { authScope: scope, draftKey: key, bridge: host } = draftTargetRef.current;
+      const prev = replyToRef.current;
+      const rawNext = typeof nextOrUpdater === "function" ? nextOrUpdater(prev) : nextOrUpdater;
+      const next = toChatDraftReply(rawNext);
+      replyToRef.current = next;
+      setReplyTo(next);
+      writeChatDraft(
+        scope,
+        key,
+        { text: draftTextRef.current, replyTo: next },
+        { bridge: host, immediate: true },
+      );
+    },
+    [],
+  );
+
+  const updatePendingFiles = useCallback(
+    (
+      nextOrUpdater:
+        | IncomingAttachmentFile[]
+        | ((prev: IncomingAttachmentFile[]) => IncomingAttachmentFile[]),
+    ) => {
+      const { authScope: scope, draftKey: key, bridge: host } = draftTargetRef.current;
+      const prev = pendingFilesRef.current;
+      const next = typeof nextOrUpdater === "function" ? nextOrUpdater(prev) : nextOrUpdater;
+      pendingFilesRef.current = next;
+      setPendingFiles(next);
+      writeChatDraftAttachments(scope, key, next, { bridge: host });
+    },
+    [],
+  );
+
+  // Hydrate persisted draft attachments (IndexedDB on Web, native disk on PC) on mount or switch.
+  useEffect(() => {
+    if (!draftKey || !hasUnloadedChatDraftAttachments(authScope, draftKey)) return;
+    let cancelled = false;
+    const expectedTargetId = draftTargetId;
+    void hydrateChatDraftAttachments(authScope, draftKey, bridge).then((restored) => {
+      if (cancelled || restored === null) return;
+      if (draftTargetRef.current.targetId !== expectedTargetId) return;
+      if (pendingFilesRef.current.length === 0 && restored.length > 0) {
+        pendingFilesRef.current = restored;
+        setPendingFiles(restored);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [authScope, bridge, draftKey, draftTargetId]);
+
+  // Hydrate persisted drafts from the native Tauri host store on PC startup / scope switch.
+  useEffect(() => {
+    let cancelled = false;
+    void hydrateChatDraftsFromHost(authScope, bridge).then((changed) => {
+      if (cancelled || !changed) return;
+      const { authScope: scope, draftKey: key, targetId } = draftTargetRef.current;
+      if (scope !== authScope || !key) return;
+      const hydrated = readChatDraft(scope, key);
+      if (!hydrated) return;
+      if (draftTextRef.current === "" && replyToRef.current === null) {
+        draftTextRef.current = hydrated.text;
+        replyToRef.current = hydrated.replyTo ?? null;
+        setDraft(hydrated.text);
+        setReplyTo(hydrated.replyTo ?? null);
+      }
+      if (pendingFilesRef.current.length === 0 && (hydrated.attachments?.length ?? 0) > 0) {
+        void hydrateChatDraftAttachments(scope, key, bridge).then((restored) => {
+          if (cancelled || restored === null) return;
+          if (draftTargetRef.current.targetId !== targetId) return;
+          if (pendingFilesRef.current.length === 0 && restored.length > 0) {
+            pendingFilesRef.current = restored;
+            setPendingFiles(restored);
+          }
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [authScope, bridge]);
+
+  // Flush pending native desktop draft writes on conversation switch, hide, unload, or unmount.
+  useEffect(() => {
+    const flush = () => {
+      void flushChatDraftsToHost(authScope);
+    };
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        flush();
+      }
+    };
+    window.addEventListener("beforeunload", flush);
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("beforeunload", flush);
+      window.removeEventListener("pagehide", flush);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      flush();
+    };
+  }, [authScope, draftTargetId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -445,7 +617,6 @@ export function ChatView({
     },
     [api],
   );
-  const [attachError, setAttachError] = useState<string | null>(null);
   const [localQueuedEntries, setLocalQueuedEntries] = useState<DurableSendEntry[]>([]);
   const [awaitingReplyByChannel, setAwaitingReplyByChannel] = useState<
     Record<string, { startedAt: number; lastBotMessageId: string | null } | undefined>
@@ -473,7 +644,7 @@ export function ChatView({
     const clean = text.trim();
     if (!clean) return;
     const el = composerInputRef.current;
-    setDraft((prev) => {
+    updateDraft((prev) => {
       if (!el) return prev ? `${prev}${/\s$/.test(prev) ? "" : " "}${clean}` : clean;
       const start = el.selectionStart ?? prev.length;
       const end = el.selectionEnd ?? start;
@@ -492,7 +663,7 @@ export function ChatView({
       });
       return `${before}${inserted}${after}`;
     });
-  }, []);
+  }, [updateDraft]);
 
   const voiceNote = useVoiceNote({
     api,
@@ -730,7 +901,7 @@ export function ChatView({
     const inserted = `@${option.handle} `;
     const nextDraft = `${draft.slice(0, mentionQuery.start)}${inserted}${draft.slice(mentionQuery.end)}`;
     const nextCaret = mentionQuery.start + inserted.length;
-    setDraft(nextDraft);
+    updateDraft(nextDraft);
     setMentionQuery(null);
     setMentionIndex(0);
     window.requestAnimationFrame(() => {
@@ -1119,17 +1290,17 @@ export function ChatView({
   useEffect(() => {
     if (!queuedPrompt?.text || consumedPrompt.current === queuedPrompt.id) return;
     consumedPrompt.current = queuedPrompt.id;
-    setDraft(current => current ? current + "\n" + queuedPrompt.text : queuedPrompt.text);
+    updateDraft(current => current ? current + "\n" + queuedPrompt.text : queuedPrompt.text);
     const file = queuedPrompt.file;
     if (file) {
       const size = file.kind === "preuploaded" ? file.byteSize : file.bytes.byteLength;
       const result = validateAttachmentBatch(pendingFilesRef.current.length, [{ name: file.name, size, type: file.mimeType }]);
-      if (result.ok) setPendingFiles(current => [...current, file]);
+      if (result.ok) updatePendingFiles(current => [...current, file]);
       else setAttachError(translate(locale, result.errors[0]?.code === "TOO_MANY_ATTACHMENTS" ? "attachLimitTooMany"
         : result.errors[0]?.code === "VIDEO_TOO_LARGE" ? "attachLimitVideoTooLarge" : "attachLimitFileTooLarge"));
     }
     onPromptConsumed?.();
-  }, [queuedPrompt, onPromptConsumed, locale]);
+  }, [queuedPrompt, onPromptConsumed, locale, updateDraft, updatePendingFiles]);
 
   useEffect(() => {
     setContextMenu(null);
@@ -1172,11 +1343,11 @@ export function ChatView({
   );
 
   const handleReplyMessage = useCallback((msg: ChatMessage) => {
-    setReplyTo(msg);
+    updateReplyTo(msg);
     window.requestAnimationFrame(() => {
       composerInputRef.current?.focus();
     });
-  }, []);
+  }, [updateReplyTo]);
 
   const handleCopyMessage = useCallback(
     async (msg: ChatMessage) => {
@@ -1277,7 +1448,7 @@ export function ChatView({
             delete next[channelId];
             return next;
           });
-          setReplyTo((prev) => (prev?.channelId === channelId ? null : prev));
+          updateReplyTo((prev) => (prev?.channelId === channelId ? null : prev));
           setContextMenu((prev) => (prev?.message.channelId === channelId ? null : prev));
         }
         if (authScope !== "default") {
@@ -1533,7 +1704,7 @@ export function ChatView({
       }
     }
     if (loaded.length > 0) {
-      setPendingFiles((prev) => [...prev, ...loaded]);
+      updatePendingFiles((prev) => [...prev, ...loaded]);
       composerInputRef.current?.focus({ preventScroll: true });
     }
   };
@@ -1638,6 +1809,10 @@ export function ChatView({
       return;
     }
     const targetChannelId = channelId;
+    const targetDraftScope = authScope;
+    const targetDraftKey = draftKey;
+    const targetDraftId = draftTargetId;
+    const rawDraft = draft;
     const filesToSend = pendingFiles;
     const replyTarget = replyTo;
     const replyPreview: ReplyQuoteSnapshot | null = replyTarget
@@ -1650,7 +1825,11 @@ export function ChatView({
     setAttachError(null);
     forceScrollRef.current = true;
     maybeRefreshLocationOnSend(api, bridge);
-    // Clear the composer and switch the action button into stop-ready state immediately on submit.
+    // Clear the composer and persisted draft for this bot/channel immediately on submit.
+    clearChatDraft(targetDraftScope, targetDraftKey, { bridge });
+    draftTextRef.current = "";
+    replyToRef.current = null;
+    pendingFilesRef.current = [];
     setDraft("");
     setReplyTo(null);
     setPendingFiles([]);
@@ -1692,15 +1871,40 @@ export function ChatView({
       }
     } catch {
       clearAwaitingReply(targetChannelId);
-      // Restore the draft if local enqueue failed and the user has not typed a new message.
-      setDraft((current) => (current === "" ? trimmed : current));
-      if (filesToSend.length > 0) {
-        setPendingFiles((current) => (current.length === 0 ? filesToSend : current));
+      // Restore the draft to the original bot/channel if enqueue failed and no new draft was entered there.
+      if (draftTargetRef.current.targetId === targetDraftId) {
+        const nextText = draftTextRef.current === "" ? rawDraft : draftTextRef.current;
+        const nextReply = replyToRef.current === null ? replyTarget : replyToRef.current;
+        draftTextRef.current = nextText;
+        replyToRef.current = nextReply;
+        setDraft(nextText);
+        setReplyTo(nextReply);
+        writeChatDraft(
+          targetDraftScope,
+          targetDraftKey,
+          { text: nextText, replyTo: nextReply },
+          { bridge, immediate: true },
+        );
+        if (filesToSend.length > 0 && pendingFilesRef.current.length === 0) {
+          updatePendingFiles(filesToSend);
+        }
+        setAttachError(t("durableQueueEnqueueFailed"));
+      } else {
+        if (!readChatDraft(targetDraftScope, targetDraftKey)) {
+          writeChatDraft(
+            targetDraftScope,
+            targetDraftKey,
+            { text: rawDraft, replyTo: replyTarget },
+            { bridge, immediate: true },
+          );
+        }
+        if (
+          filesToSend.length > 0 &&
+          readChatDraftAttachments(targetDraftScope, targetDraftKey).length === 0
+        ) {
+          writeChatDraftAttachments(targetDraftScope, targetDraftKey, filesToSend, { bridge });
+        }
       }
-      if (replyTarget) {
-        setReplyTo((current) => (current === null ? replyTarget : current));
-      }
-      setAttachError(t("durableQueueEnqueueFailed"));
     } finally {
       setSending(false);
     }
@@ -2514,7 +2718,7 @@ export function ChatView({
                     ]
               }
               onStarter={(text) => {
-                setDraft(text);
+                updateDraft(text);
                 window.requestAnimationFrame(() => composerInputRef.current?.focus());
               }}
             />
@@ -2721,7 +2925,7 @@ export function ChatView({
               <span className="truncate">
                 {t("chatQuotePrefix")} {resolveSenderDisplayName(replyTo)}: {replyTo.content}
               </span>
-              <IconButton label={t("cancel")} size="sm" onClick={() => setReplyTo(null)}>
+              <IconButton label={t("cancel")} size="sm" onClick={() => updateReplyTo(null)}>
                 <X strokeWidth={1.75} />
               </IconButton>
             </div>
@@ -2731,7 +2935,7 @@ export function ChatView({
             files={pendingFiles}
             labels={attachmentLabels}
             onOpen={onPreviewAttachment ? previewPendingFile : undefined}
-            onRemove={(idx) => setPendingFiles((prev) => prev.filter((_, i) => i !== idx))}
+            onRemove={(idx) => updatePendingFiles((prev) => prev.filter((_, i) => i !== idx))}
           />
 
           {voiceNote.error && (
@@ -2842,7 +3046,7 @@ export function ChatView({
                 value={draft}
                 onChange={(e) => {
                   const next = e.target.value;
-                  setDraft(next);
+                  updateDraft(next);
                   syncMentionAtCaret(next, e.target.selectionStart);
                 }}
                 onClick={(e) => {
@@ -2925,7 +3129,7 @@ export function ChatView({
           mode="files"
           existingAttachmentCount={pendingFiles.length}
           onFilesImported={(imported) => {
-            setPendingFiles((prev) => [...prev, ...imported]);
+            updatePendingFiles((prev) => [...prev, ...imported]);
           }}
           onReauthorize={() => {
             setActiveStoragePicker(null);

@@ -39,9 +39,131 @@ const WEB_SHORTCUTS_STORAGE_KEY = "botseat:keyboard-shortcuts";
 const WEB_DURABLE_JOURNAL_PREFIX = "botseat:durable-send:";
 const WEB_STAGING_IDB_NAME = "botseat-durable-staging";
 const WEB_STAGING_STORE = "files";
+const WEB_DRAFT_ATT_IDB_NAME = "botseat-chat-draft-attachments";
+const WEB_DRAFT_ATT_STORE = "files";
 const webNotificationLastSent = new Map<string, number>();
 const webNotificationClickListeners = new Set<(payload: NotificationClickPayload) => void>();
 const webStagedFallback = new Map<string, Uint8Array>();
+const webDraftAttFallback = new Map<string, Uint8Array>();
+
+function openWebDraftAttachmentsDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === "undefined") {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(WEB_DRAFT_ATT_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(WEB_DRAFT_ATT_STORE)) {
+          db.createObjectStore(WEB_DRAFT_ATT_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function webDraftAttPut(key: string, bytes: Uint8Array): Promise<void> {
+  const db = await openWebDraftAttachmentsDb();
+  if (!db) {
+    webDraftAttFallback.set(key, new Uint8Array(bytes));
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(WEB_DRAFT_ATT_STORE, "readwrite");
+    tx.objectStore(WEB_DRAFT_ATT_STORE).put(new Uint8Array(bytes), key);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error ?? new Error("IndexedDB draft attachment put failed"));
+    };
+  });
+}
+
+async function webDraftAttGet(key: string): Promise<Uint8Array | null> {
+  const db = await openWebDraftAttachmentsDb();
+  if (!db) {
+    const found = webDraftAttFallback.get(key);
+    return found ? new Uint8Array(found) : null;
+  }
+  return new Promise<Uint8Array | null>((resolve) => {
+    const tx = db.transaction(WEB_DRAFT_ATT_STORE, "readonly");
+    const req = tx.objectStore(WEB_DRAFT_ATT_STORE).get(key);
+    req.onsuccess = () => {
+      db.close();
+      const val = req.result;
+      resolve(val instanceof Uint8Array ? new Uint8Array(val) : null);
+    };
+    req.onerror = () => {
+      db.close();
+      resolve(null);
+    };
+  });
+}
+
+async function webDraftAttDelete(key: string): Promise<void> {
+  const db = await openWebDraftAttachmentsDb();
+  if (!db) {
+    webDraftAttFallback.delete(key);
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(WEB_DRAFT_ATT_STORE, "readwrite");
+    tx.objectStore(WEB_DRAFT_ATT_STORE).delete(key);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      resolve();
+    };
+  });
+}
+
+async function webDraftAttPrunePrefix(prefix: string, keepKeys: Set<string>): Promise<number> {
+  const db = await openWebDraftAttachmentsDb();
+  if (!db) {
+    let removed = 0;
+    for (const k of Array.from(webDraftAttFallback.keys())) {
+      if (k.startsWith(prefix) && !keepKeys.has(k)) {
+        webDraftAttFallback.delete(k);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+  return new Promise<number>((resolve) => {
+    const tx = db.transaction(WEB_DRAFT_ATT_STORE, "readwrite");
+    const store = tx.objectStore(WEB_DRAFT_ATT_STORE);
+    const req = store.getAllKeys();
+    let removed = 0;
+    req.onsuccess = () => {
+      const keys = (req.result ?? []) as string[];
+      for (const k of keys) {
+        if (typeof k === "string" && k.startsWith(prefix) && !keepKeys.has(k)) {
+          store.delete(k);
+          removed += 1;
+        }
+      }
+    };
+    tx.oncomplete = () => {
+      db.close();
+      resolve(removed);
+    };
+    tx.onerror = () => {
+      db.close();
+      resolve(removed);
+    };
+  });
+}
 
 function openWebStagingDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") {
@@ -549,6 +671,12 @@ export interface HostBridge {
   durableSendReadStaged(scope: string, stagingId: string): Promise<Uint8Array>;
   durableSendDiscardStaged(scope: string, stagingId: string): Promise<void>;
   durableSendPruneOrphans(scope: string, keepIds: string[]): Promise<number>;
+  readChatDrafts?(scope: string): Promise<Record<string, unknown> | null>;
+  writeChatDrafts?(scope: string, drafts: Record<string, unknown>): Promise<void>;
+  writeChatDraftAttachment?(scope: string, attachmentId: string, bytes: Uint8Array): Promise<void>;
+  readChatDraftAttachment?(scope: string, attachmentId: string): Promise<Uint8Array | null>;
+  deleteChatDraftAttachment?(scope: string, attachmentId: string): Promise<void>;
+  pruneChatDraftAttachments?(scope: string, keepIds: string[]): Promise<number>;
   // Phase 4 — ScreenBot & BotDock desktop overlay coordination (no-op in Hosted Web)
   publishScreenBotRoster?(roster: Record<string, unknown> | null): Promise<number>;
   triggerScreenBotCapture?(): Promise<unknown>;
@@ -1090,6 +1218,65 @@ export const hostBridge: HostBridge = {
     const prefix = `${scope}::`;
     const keepKeys = new Set(keepIds.map((id) => `${prefix}${id}`));
     return webStagingPrunePrefix(prefix, keepKeys);
+  },
+
+  async readChatDrafts(scope: string): Promise<Record<string, unknown> | null> {
+    if (isTauriDesktop()) {
+      return invoke<Record<string, unknown> | null>("chat_drafts_read", { scope });
+    }
+    return null;
+  },
+
+  async writeChatDrafts(scope: string, drafts: Record<string, unknown>): Promise<void> {
+    if (isTauriDesktop()) {
+      await invoke<void>("chat_drafts_write", { scope, drafts });
+    }
+  },
+
+  async writeChatDraftAttachment(
+    scope: string,
+    attachmentId: string,
+    bytes: Uint8Array,
+  ): Promise<void> {
+    if (isTauriDesktop()) {
+      await invoke<void>("chat_draft_attachment_write", bytes, {
+        headers: { "x-scope": encodeURIComponent(scope), "x-attachment-id": attachmentId },
+      });
+      return;
+    }
+    await webDraftAttPut(`${scope}::${attachmentId}`, bytes);
+  },
+
+  async readChatDraftAttachment(scope: string, attachmentId: string): Promise<Uint8Array | null> {
+    if (isTauriDesktop()) {
+      try {
+        const buf = await invoke<ArrayBuffer>("chat_draft_attachment_read", {
+          scope,
+          attachmentId,
+        });
+        return new Uint8Array(buf);
+      } catch {
+        return null;
+      }
+    }
+    return webDraftAttGet(`${scope}::${attachmentId}`);
+  },
+
+  async deleteChatDraftAttachment(scope: string, attachmentId: string): Promise<void> {
+    if (isTauriDesktop()) {
+      await invoke<void>("chat_draft_attachment_delete", { scope, attachmentId });
+      return;
+    }
+    await webDraftAttDelete(`${scope}::${attachmentId}`);
+  },
+
+  async pruneChatDraftAttachments(scope: string, keepIds: string[]): Promise<number> {
+    if (isTauriDesktop()) {
+      return invoke<number>("chat_draft_attachment_prune", { scope, keepIds });
+    }
+    const prefix = `${scope}::`;
+    const keepKeys = new Set(keepIds.map((id) => `${prefix}${id}`));
+    return webDraftAttPrunePrefix(prefix, keepKeys);
   },
 
   async publishScreenBotRoster(roster: Record<string, unknown> | null): Promise<number> {
