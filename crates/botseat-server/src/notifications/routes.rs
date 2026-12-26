@@ -2,7 +2,7 @@
 //! notification preferences, notification state snapshot, channel read/mute, and internal APNs config.
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
@@ -358,10 +358,18 @@ pub async fn patch_notification_preferences(
     Ok(resp)
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationStateQuery {
+    #[serde(default)]
+    pub unread_only: bool,
+}
+
 /// `GET /api/v0/notification-state` (`REPEATABLE READ READ ONLY` snapshot).
 pub async fn get_notification_state(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    Query(query): Query<NotificationStateQuery>,
 ) -> ApiResult<Json<Value>> {
     let mut tx: Transaction<'_, Postgres> = state.pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -371,6 +379,57 @@ pub async fn get_notification_state(
     let cursor: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) FROM events")
         .fetch_one(&mut *tx)
         .await?;
+
+    // Counts and both read boundaries must describe the same snapshot, even
+    // when the notification feed below has been truncated to its latest page.
+    let rows = sqlx::query(
+        r#"
+        SELECT cn.channel_id, c.kind, COUNT(*) AS badge_count,
+               COUNT(*) FILTER (WHERE cn.kind = 'message') AS message_count,
+               MAX(cn.message_sequence) FILTER (WHERE cn.kind = 'message') AS message_seq,
+               MAX(cn.sequence) FILTER (WHERE cn.kind = 'message') AS notification_seq
+        FROM channel_notifications cn
+        INNER JOIN channels c ON c.id = cn.channel_id
+        LEFT JOIN channel_read_states crs ON crs.channel_id = cn.channel_id
+        WHERE cn.revoked = false
+          AND c.archived_at IS NULL
+          AND c.notifications_muted = false
+          AND cn.sequence > GREATEST(
+              COALESCE(crs.last_read_notification_sequence, 0),
+              c.muted_through_notification_seq
+          )
+        GROUP BY cn.channel_id, c.kind
+        "#,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut badge_count = 0_i64;
+    let mut unread_by_channel = serde_json::Map::new();
+    for row in rows {
+        badge_count += row.try_get::<i64, _>("badge_count")?;
+        let Some(sequence) = row.try_get::<Option<i64>, _>("message_seq")? else {
+            continue;
+        };
+        if row.try_get::<&str, _>("kind")? == "agent_dm" {
+            continue;
+        }
+        unread_by_channel.insert(
+            row.try_get::<Uuid, _>("channel_id")?.to_string(),
+            json!({
+                "count": row.try_get::<i64, _>("message_count")?,
+                "throughSequence": sequence.to_string(),
+                "throughNotificationSequence": row.try_get::<i64, _>("notification_seq")?.to_string(),
+            }),
+        );
+    }
+    if query.unread_only {
+        tx.commit().await?;
+        return Ok(Json(json!({
+            "cursor": cursor.to_string(),
+            "unreadByChannel": unread_by_channel,
+        })));
+    }
 
     let routing = compute_notification_routing_in_tx(&mut tx, &auth.user_id, Utc::now()).await?;
 
@@ -429,24 +488,6 @@ pub async fn get_notification_state(
         })
         .collect::<Result<_, _>>()?;
 
-    let badge_count: i64 = sqlx::query_scalar(
-        r#"
-        SELECT COUNT(*)::bigint
-        FROM channel_notifications cn
-        INNER JOIN channels c ON c.id = cn.channel_id
-        LEFT JOIN channel_read_states crs ON crs.channel_id = cn.channel_id
-        WHERE cn.revoked = false
-          AND c.archived_at IS NULL
-          AND c.notifications_muted = false
-          AND cn.sequence > GREATEST(
-              COALESCE(crs.last_read_notification_sequence, 0),
-              c.muted_through_notification_seq
-          )
-        "#,
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-
     tx.commit().await?;
 
     Ok(Json(json!({
@@ -455,6 +496,7 @@ pub async fn get_notification_state(
         "notificationRouting": routing,
         "cursor": cursor.to_string(),
         "badgeCount": badge_count,
+        "unreadByChannel": unread_by_channel,
         "readStates": read_states,
     })))
 }
