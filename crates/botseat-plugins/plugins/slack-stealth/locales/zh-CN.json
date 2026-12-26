@@ -1,0 +1,26 @@
+{
+  "setup": {
+    "instructions": "可使用本机 Chrome 一键导入已登录的个人 Slack 会话（需您显式审批），或在下方手动粘贴浏览器令牌（xoxc-）与会话 Cookie（xoxd-）。切勿在聊天对话框中发送令牌。风险提示：浏览器会话接入以您本人账号身份访问 Slack，操作可能被工作区管理员或安全审计日志可见，并可能受所在组织安全策略或 Slack 服务条款（ToS）约束，请确认合规后使用。",
+    "fields": {
+      "SLACK_BROWSER_TOKEN": {
+        "label": "Slack 浏览器令牌（xoxc-）",
+        "description": "以 xoxc- 开头的个人工作区浏览器令牌，仅加密存储，绝不写入日志或事件。",
+        "placeholder": "xoxc-..."
+      },
+      "SLACK_SESSION_COOKIE": {
+        "label": "Slack 会话 Cookie（xoxd-）",
+        "description": "以 xoxd- 开头的 Slack d Cookie 值，仅加密存储，绝不写入日志或事件。",
+        "placeholder": "xoxd-..."
+      },
+      "SLACK_READ_ONLY": {
+        "label": "只读模式",
+        "description": "启用后仅允许读取频道、线程、用户、搜索消息与新消息唤醒，禁用发送消息和添加/移除表情回应。"
+      },
+      "SLACK_WATCH_POLL_SECONDS": {
+        "label": "降级轮询间隔（秒）",
+        "description": "当工作区禁用 Slack RTM WebSocket 时自动使用的轮询周期（5–120 秒，默认 15 秒）。",
+        "placeholder": "15"
+      }
+    }
+  }
+}

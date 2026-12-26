@@ -15,6 +15,7 @@ pub mod onepassword;
 pub mod productivity;
 pub mod signal;
 pub mod siyuan;
+pub mod slack;
 pub mod whatsapp;
 
 pub use bitwarden::{

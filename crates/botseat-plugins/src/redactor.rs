@@ -10,8 +10,14 @@ static QUERY_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)([?&](?:code|token|access_token|refresh_token|api_key|apikey|key|secret|password|sig|sign|signature)=)[^&\s#]+").unwrap()
 });
 static KEY_VALUE_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)("(?:password|secret|token|api_key|apikey|access_token|refresh_token|client_secret|master_password|authorization|code)"\s*:\s*")[^"]+""#).unwrap()
+    Regex::new(r#"(?i)("(?:password|secret|token|api_key|apikey|access_token|refresh_token|client_secret|master_password|authorization|code|cookie)"\s*:\s*")[^"]+""#).unwrap()
 });
+static SLACK_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:xapp|xoxe\.xox[a-z]|xox[a-z])(?:-|(?i)%2d)[A-Za-z0-9\-_%/.+=]{6,}")
+        .unwrap()
+});
+static SLACK_D_COOKIE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(\bd(?:=|%3d))[^\s;&'\x22]+").unwrap());
 
 /// Fixed mask string required by Spec 010 for exported custom MCP secrets.
 pub const MASKED_SECRET_VALUE: &str = "********";
@@ -31,6 +37,10 @@ pub fn redact_text(input: &str, known_secrets: &[&str]) -> String {
         .into_owned();
     out = KEY_VALUE_SECRET_RE
         .replace_all(&out, "${1}[REDACTED]\"")
+        .into_owned();
+    out = SLACK_TOKEN_RE.replace_all(&out, "[REDACTED]").into_owned();
+    out = SLACK_D_COOKIE_RE
+        .replace_all(&out, "${1}[REDACTED]")
         .into_owned();
     out
 }
@@ -81,6 +91,32 @@ mod tests {
         );
         assert!(!direct.contains("my-super-secret-value"));
         assert!(direct.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_slack_session_tokens_and_d_cookies() {
+        let samples = [
+            ("xoxc-1234567890-abcdef123456", "1234567890"),
+            ("xoxd-9876543210%2Fsecret", "9876543210"),
+            ("xoxd%2D1122334455%2Bencoded%3D", "1122334455"),
+            ("xoxp-5555666677-user-token", "5555666677"),
+            ("xoxb-4444333322-bot-token", "4444333322"),
+            ("xapp-1-A0123456-77778888-secret", "77778888"),
+            ("xoxe.xoxp-1-Mi0yLTExMjIzMy1yb3RhdGVk", "Mi0yLTExMjIzMy"),
+            ("Cookie: d%3Dxoxd%2D9988776655%2Fabc; path=/", "9988776655"),
+            ("Cookie: d=xoxd-7766554433%2Fxyz; path=/", "7766554433"),
+        ];
+        for (raw, needle) in samples {
+            let redacted = redact_text(raw, &[]);
+            assert!(
+                !redacted.contains(needle),
+                "Expected '{needle}' to be redacted in '{raw}', got '{redacted}'"
+            );
+            assert!(
+                redacted.contains("[REDACTED]"),
+                "Expected [REDACTED] in '{redacted}'"
+            );
+        }
     }
 
     #[test]

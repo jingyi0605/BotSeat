@@ -140,10 +140,13 @@ impl ToolPermissionGate {
                 is_destructive,
             }),
             ToolPermissionMode::Default => {
-                // Spec 010.5 (`FP-101`) & Spec 010.7: follow original WhatsApp / Signal send behavior
-                // without adding extra approval gates the original did not have (enterprise policy,
-                // HostOnlyToolSet, research_readonly, and explicit user Ask/Block overrides still apply).
-                if tool.is_read_only() || matches!(plugin_key, "whatsapp" | "signal") {
+                // Spec 010.5 (`FP-101`), Spec 010.7, & Spec 010.8: follow original personal-account
+                // send/reaction behavior without adding extra approval gates the original did not
+                // have (enterprise policy, HostOnlyToolSet, research_readonly, READ_ONLY mode, and
+                // explicit user Ask/Block overrides still apply).
+                if tool.is_read_only()
+                    || matches!(plugin_key, "whatsapp" | "signal" | "slack-stealth")
+                {
                     Ok(ToolGateDecision::Allow)
                 } else {
                     Ok(ToolGateDecision::RequireApproval {

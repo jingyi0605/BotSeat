@@ -11,6 +11,7 @@ pub mod online_directory;
 pub mod online_github;
 pub mod online_modelscope;
 pub mod online_stats;
+pub mod slack_chrome;
 pub mod storage_routes;
 pub mod storage_service;
 pub mod webhooks_and_catalog;
@@ -158,6 +159,8 @@ pub struct PluginServerState {
     pub oauth_refresh_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     pub file_transfers: Mutex<HashMap<String, PreparedFileTransfer>>,
     pub secure_fill_leases: Mutex<HashMap<String, SecureFillLease>>,
+    pub slack_chrome_selections:
+        Mutex<HashMap<String, slack_chrome::PendingSlackWorkspaceSelection>>,
 }
 
 impl Default for PluginServerState {
@@ -174,6 +177,7 @@ impl PluginServerState {
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             file_transfers: Mutex::new(HashMap::new()),
             secure_fill_leases: Mutex::new(HashMap::new()),
+            slack_chrome_selections: Mutex::new(HashMap::new()),
         }
     }
 
@@ -603,6 +607,37 @@ pub async fn resolve_persistent_connector_transport(
             .await?;
     for (k, v) in runtime_env {
         spec.env.insert(k, v);
+    }
+    // Inject decrypted secrets strictly into non-serialized memory-only `spec.secret_env`
+    // (`#[serde(skip)]`, NEVER written to `supervisor.json`, redacted in `Debug`).
+    if let Ok(secrets) = repo
+        .decrypt_connection_secrets(conn, &state.config.auth_secret)
+        .await
+    {
+        botseat_plugins::mcp_client::apply_persistent_connector_secrets(
+            &mut spec, conn_def, &secrets,
+        );
+    }
+    if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY {
+        if let Some(api_base) = conn
+            .config
+            .get("slackApiBaseUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("BOTSEAT_SLACK_API_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+        {
+            spec.env.insert("SLACK_API_BASE_URL".to_owned(), api_base);
+        }
+        if let Some(poll_ms) = conn.config.get("slackWatchPollMs").and_then(Value::as_u64) {
+            spec.env
+                .insert("SLACK_WATCH_POLL_MS".to_owned(), poll_ms.to_string());
+        }
     }
     let transport = botseat_plugins::SupervisedConnectorTransport::new(
         Arc::clone(&state.connector_supervisor),
@@ -1128,6 +1163,14 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/plugin-connections/{id}/device-link/cancel",
             post(oauth_and_device::cancel_device_link),
+        )
+        .route(
+            "/api/plugin-connections/{id}/slack-chrome/discover",
+            get(slack_chrome::discover_slack_chrome),
+        )
+        .route(
+            "/api/plugin-connections/{id}/slack-chrome/connect",
+            post(slack_chrome::connect_slack_chrome),
         )
         .route(
             "/api/plugin-connections/{id}/file-transfers/prepare",

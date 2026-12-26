@@ -676,8 +676,10 @@ for line in sys.stdin:
             command: echo_mcp.display().to_string(),
             args: Vec::new(),
             env: resolved_host,
+            secret_env: BTreeMap::new(),
             runtime_generation: 1,
             media_root: None,
+            persist_auto_start: true,
         };
         // Ensure child launches cleanly through supervisor's env_clear() and receives SIGNAL_CLI_PATH + JAVA_HOME
         let out = sup

@@ -40,6 +40,7 @@ pub const ALL_BUILTIN_PLUGIN_KEYS: &[&str] = &[
     "wechat",
     "whatsapp",
     "signal",
+    "slack-stealth",
     "feishu-bot",
     "feishu-notify",
     "dingtalk-bot",
@@ -485,6 +486,149 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             setup_fields: Vec::new(),
             upstream: None,
             runtime_assets: Vec::new(),
+        });
+        let slack_tools: Vec<PluginToolDef> =
+            crate::connectors::slack::slack_tool_descriptors(false)
+                .into_iter()
+                .map(|d| PluginToolDef {
+                    name: d.name,
+                    description: d.description,
+                    risk: d.risk.unwrap_or(ToolRisk::Read),
+                    input_schema: d.input_schema,
+                    read_only_hint: d.annotations.and_then(|a| a.read_only_hint),
+                    host_only: d
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get("hostOnly"))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                })
+                .collect();
+        let mut slack_instructions_i18n = std::collections::BTreeMap::new();
+        slack_instructions_i18n.insert(
+            "zh-CN".to_owned(),
+            "可使用本机 Chrome 一键导入已登录的个人 Slack 会话（需您显式审批），或在下方手动粘贴浏览器令牌（xoxc-）与会话 Cookie（xoxd-）。切勿在聊天对话框中发送令牌。风险提示：浏览器会话接入以您本人账号身份访问 Slack，操作可能被工作区管理员或安全审计日志可见，并可能受所在组织安全策略或 Slack 服务条款（ToS）约束，请确认合规后使用。".to_owned(),
+        );
+        list.push(PluginManifest {
+            schema_version: 1,
+            key: "slack-stealth".to_owned(),
+            version: "1.0.0".to_owned(),
+            name: PluginLocalizedText {
+                en: "Slack (Personal)".to_owned(),
+                zh_cn: Some("Slack（个人账号）".to_owned()),
+            },
+            description: PluginLocalizedText {
+                en: "Connect your personal Slack workspace via one-click Chrome import or session tokens, read channels and threads, search/send messages, add reactions, and wake bots on new messages.".to_owned(),
+                zh_cn: Some("通过本机 Chrome 一键导入或会话令牌接入个人 Slack 工作区，支持搜索与阅读频道/线程、发消息、表态以及按频道/私信/全工作区新消息唤醒机器人。".to_owned()),
+            },
+            components: vec![ComponentKind::Mcp, ComponentKind::Skills],
+            icon_data_url: None,
+            personal_mode_only: false,
+            author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
+            connections: vec![PluginConnectorDef {
+                id: "slack-stealth".to_owned(),
+                transport: ConnectorTransport::Stdio,
+                auth: ConnectorAuth::None,
+                endpoint: None,
+                command: Some("botseat-connector".to_owned()),
+                args: vec!["slack-stealth".to_owned()],
+                cwd: None,
+                env: std::collections::BTreeMap::new(),
+                persistent_state: true,
+                setup: Some(ConnectorSetupDef {
+                    fields: vec![
+                        PluginFieldDef {
+                            name: "SLACK_BROWSER_TOKEN".to_owned(),
+                            label: Some("Slack browser token (xoxc-)".to_owned()),
+                            required: true,
+                            secret: true,
+                            default: None,
+                            environment: Some("SLACK_MCP_XOXC_TOKEN".to_owned()),
+                            format: None,
+                            description: Some(
+                                "Personal workspace browser token starting with xoxc-. Stored encrypted and never logged.".to_owned(),
+                            ),
+                            placeholder: Some("xoxc-...".to_owned()),
+                            i18n: Default::default(),
+                        },
+                        PluginFieldDef {
+                            name: "SLACK_SESSION_COOKIE".to_owned(),
+                            label: Some("Slack session cookie (xoxd-)".to_owned()),
+                            required: true,
+                            secret: true,
+                            default: None,
+                            environment: Some("SLACK_MCP_XOXD_TOKEN".to_owned()),
+                            format: None,
+                            description: Some(
+                                "Value of Slack's HttpOnly d cookie starting with xoxd-. Stored encrypted and never logged.".to_owned(),
+                            ),
+                            placeholder: Some("xoxd-...".to_owned()),
+                            i18n: Default::default(),
+                        },
+                        PluginFieldDef {
+                            name: "SLACK_READ_ONLY".to_owned(),
+                            label: Some("Read-only mode".to_owned()),
+                            required: false,
+                            secret: false,
+                            default: Some(json!("false")),
+                            environment: Some("SLACK_READ_ONLY".to_owned()),
+                            format: Some("boolean".to_owned()),
+                            description: Some(
+                                "Enable to allow only reading channels, threads, users, search, and incoming message wake while disabling sending messages and reactions.".to_owned(),
+                            ),
+                            placeholder: None,
+                            i18n: Default::default(),
+                        },
+                        PluginFieldDef {
+                            name: "SLACK_WATCH_POLL_SECONDS".to_owned(),
+                            label: Some("Fallback poll interval (seconds)".to_owned()),
+                            required: false,
+                            secret: false,
+                            default: Some(json!("15")),
+                            environment: Some("SLACK_WATCH_POLL_SECONDS".to_owned()),
+                            format: None,
+                            description: Some(
+                                "Polling cadence (5–120s, default 15s) used automatically when a workspace disables Slack RTM WebSocket.".to_owned(),
+                            ),
+                            placeholder: Some("15".to_owned()),
+                            i18n: Default::default(),
+                        },
+                    ],
+                    instructions: Some(
+                        "Connect your personal Slack workspace with one-click import from this computer's Chrome (requires your explicit approval) or paste your browser token (xoxc-) and d session cookie (xoxd-) below. Never share tokens in chat. Notice: browser-session access acts as your personal Slack account, may be visible to workspace administrators/security audit logs, and may be subject to your organization's Acceptable Use Policy or Slack Terms of Service.".to_owned(),
+                    ),
+                    instructions_i18n: slack_instructions_i18n,
+                }),
+                tools: slack_tools,
+                events: Some(ConnectorEventsDef {
+                    source: PluginEventSourceKind::Plugin,
+                    poll_tool: "slack_poll_events".to_owned(),
+                    interval_seconds: None,
+                    long_poll: true,
+                }),
+                drafts: None,
+                notifications: None,
+                messaging: None,
+                device_link: None,
+                work_tracking: None,
+                storage: None,
+            }],
+            skills: vec![PluginSkillDef {
+                slug: "slack-stealth".to_owned(),
+                name: "slack-stealth".to_owned(),
+                description: Some(
+                    "Read Slack channels and threads, search/send messages, add reactions, and create new-message wake routines.".to_owned(),
+                ),
+                path: Some("skills/slack-stealth/SKILL.md".to_owned()),
+                content: Some(
+                    include_str!("../../plugins/slack-stealth/skills/slack-stealth/SKILL.md")
+                        .to_owned(),
+                ),
+                agents: Vec::new(),
+            }],
+            setup_fields: Vec::new(),
+            runtime_assets: Vec::new(),
+            upstream: None,
         });
     }
 
@@ -3473,6 +3617,13 @@ pub fn builtin_plugin_package_files(
                 include_str!("../../plugins/email/skills/email-mailbox/SKILL.md").to_owned(),
             );
         }
+        "slack-stealth" => {
+            files.insert(
+                "skills/slack-stealth/SKILL.md".to_owned(),
+                include_str!("../../plugins/slack-stealth/skills/slack-stealth/SKILL.md")
+                    .to_owned(),
+            );
+        }
         "whatsapp" => {
             files.insert(
                 "LICENSE".to_owned(),
@@ -3525,7 +3676,9 @@ pub fn builtin_plugin_package_files(
 /// Marketplace category of a plugin key; unknown keys fall back to `custom`.
 pub fn plugin_category(plugin_key: &str) -> &'static str {
     match plugin_key {
-        "wechat" | "whatsapp" | "signal" | "feishu-bot" | "dingtalk-bot" => "messaging",
+        "wechat" | "whatsapp" | "signal" | "slack-stealth" | "feishu-bot" | "dingtalk-bot" => {
+            "messaging"
+        }
         "email" | "notion" | "siyuan" | "dingtalk-workspace" | "google-calendar" => "office",
         key if ALL_NOTIFICATION_PLUGIN_KEYS.contains(&key) => "notification",
         "github" | "dsh-web" | "codex-host" | "t3-code" => "developer",

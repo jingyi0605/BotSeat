@@ -422,7 +422,8 @@ impl DaemonBotRunExecutor {
         .with_bot_id(bot_id)
         .with_research_readonly(research_readonly)
         .with_exclude_credential_plugins(exclude_credential_plugins)
-        .with_internal_server(self.internal_server_url.clone(), self.control_token.clone());
+        .with_internal_server(self.internal_server_url.clone(), self.control_token.clone())
+        .with_wakeup(self.wakeup.clone());
         if let Some(hook) = &self.plugin_policy_hook {
             bridge = bridge.with_policy_hook(Arc::clone(hook));
         }

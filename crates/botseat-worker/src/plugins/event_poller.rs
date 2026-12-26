@@ -234,9 +234,12 @@ impl PluginEventPoller {
             .get("event_cursor")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let is_personal_long_poll = matches!(plugin_key, "whatsapp" | "signal");
+        let is_scoped_personal_connector = matches!(
+            plugin_key,
+            "whatsapp" | "signal" | botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+        );
         let cursor_arg: Value = match current_cursor.as_deref() {
-            Some(s) if is_personal_long_poll => s
+            Some(s) if is_scoped_personal_connector => s
                 .trim()
                 .parse::<u64>()
                 .map(|n| Value::Number(n.into()))
@@ -262,7 +265,56 @@ impl PluginEventPoller {
             .map(|s| s.trim().to_ascii_lowercase());
         let authoritative_account_key = plugin_account_key(&connection_id.to_string());
 
-        let poll_args = if is_personal_long_poll {
+        let slack_priority_channels: Vec<String> = if plugin_key
+            == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+            && conn_owner.is_some()
+        {
+            let cfg_rows: Vec<Value> = sqlx::query_scalar(
+                r#"
+                    SELECT r.trigger_config
+                    FROM routines r
+                    LEFT JOIN bots b ON b.id = COALESCE(r.bot_id, r.executor_bot_id)
+                    WHERE r.enabled = true AND r.schedule_kind = 'event'
+                      AND b.owner_user_id = $1
+                    "#,
+            )
+            .bind(conn_owner.as_deref())
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+            let mut seen = std::collections::BTreeSet::new();
+            let mut prio = Vec::new();
+            for tc in cfg_rows {
+                if let Ok(cfg) = serde_json::from_value::<PluginEventTriggerConfig>(tc)
+                    && cfg.plugin.as_deref()
+                        == Some(botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY)
+                    && cfg.account_key.as_deref() == Some(authoritative_account_key.as_str())
+                {
+                    for rid in cfg.resource_ids {
+                        if seen.insert(rid.clone()) {
+                            prio.push(rid);
+                            if prio.len() >= 50 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if prio.len() >= 50 {
+                    break;
+                }
+            }
+            prio
+        } else {
+            Vec::new()
+        };
+
+        let poll_args = if plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY {
+            json!({
+                "cursor": cursor_arg,
+                "waitSeconds": wait_seconds.min(20),
+                "priorityChannels": slack_priority_channels,
+            })
+        } else if is_scoped_personal_connector {
             json!({
                 "cursor": cursor_arg,
                 "waitSeconds": wait_seconds.min(20),
@@ -280,6 +332,17 @@ impl PluginEventPoller {
         let batch: PluginEventBatch = match call_res {
             Ok(res) => {
                 let batch_val = parse_mcp_call_json_content(&res);
+                if plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+                    && (res.is_error
+                        || batch_val.get("sessionExpired").and_then(Value::as_bool) == Some(true))
+                {
+                    let reason = batch_val
+                        .get("errorCode")
+                        .or_else(|| batch_val.get("reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("invalid_auth");
+                    return Err(CoreError::unauthorized("slack_session_expired", reason));
+                }
                 let mut parsed: PluginEventBatch =
                     serde_json::from_value(batch_val).map_err(|e| {
                         CoreError::unavailable(
@@ -312,9 +375,9 @@ impl PluginEventPoller {
         };
 
         // Load enabled event routines with their latest subscription revision creation timestamp
-        // (for Spec 005.5 / Spec 010.5 / Spec 010.7 pre-subscription backlog watermark filtering).
-        // Fail closed for WhatsApp & Signal when `ownerUserId` is missing so no event crosses owners.
-        let routine_rows = if is_personal_long_poll && conn_owner.is_none() {
+        // (for Spec 005.5 / Spec 010.5 / Spec 010.7 / Spec 010.8 pre-subscription backlog watermark filtering).
+        // Fail closed for personal-account connectors (WhatsApp / Signal / Slack) when `ownerUserId` is missing.
+        let routine_rows = if is_scoped_personal_connector && conn_owner.is_none() {
             Vec::new()
         } else {
             sqlx::query(
@@ -402,9 +465,10 @@ impl PluginEventPoller {
                 let subscription_since: Option<DateTime<Utc>> =
                     r.try_get("subscription_since").unwrap_or(None);
 
-                // Spec 005.5 / Spec 010.5 / Spec 010.7: do not fire a WhatsApp or Signal routine
-                // for older queued events that arrived before the current subscription revision was created.
-                if is_personal_long_poll
+                // Spec 005.5 / Spec 010.5 / Spec 010.7 / Spec 010.8: do not fire personal WhatsApp,
+                // Signal, or Slack routines for older queued events that arrived before the current
+                // subscription revision.
+                if is_scoped_personal_connector
                     && let (Some(ev_ts), Some(sub_since)) = (event_received_at, subscription_since)
                     && ev_ts < sub_since
                 {

@@ -119,6 +119,9 @@ import type {
   PluginConnectorSummary,
   PluginDeviceLinkPollRequest,
   PluginDeviceLinkPollResult,
+  SlackChromeConnectRequest,
+  SlackChromeConnectResult,
+  SlackChromeDiscoverResult,
   DingTalkActionInput,
   DingTalkStatus,
   PluginDeviceLinkState,
@@ -852,6 +855,18 @@ export interface WorkspaceApi {
     req: PluginDeviceLinkPollRequest,
   ): Promise<PluginDeviceLinkPollResult>;
   cancelPluginDeviceLink?(connectionId: string): Promise<void>;
+  discoverSlackChrome?(
+    connectionId: string,
+    machineId?: string,
+  ): Promise<SlackChromeDiscoverResult>;
+  connectSlackChrome?(
+    connectionId: string,
+    req: SlackChromeConnectRequest,
+  ): Promise<SlackChromeConnectResult>;
+  decideHostActionApproval?(
+    approvalId: string,
+    decision: "approve" | "deny",
+  ): Promise<void>;
   dshPairPluginConnection?(
     connectionId: string,
     req: DshPairRequest,
@@ -3364,6 +3379,47 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     await this.request<unknown>(
       `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/device-link/cancel`,
       { method: "POST" },
+    );
+  }
+
+  async discoverSlackChrome(
+    connectionId: string,
+    machineId?: string,
+  ): Promise<SlackChromeDiscoverResult> {
+    const qs = machineId ? `?machineId=${encodeURIComponent(machineId)}` : "";
+    return this.request<SlackChromeDiscoverResult>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/slack-chrome/discover${qs}`,
+    );
+  }
+
+  async connectSlackChrome(
+    connectionId: string,
+    req: SlackChromeConnectRequest,
+  ): Promise<SlackChromeConnectResult> {
+    const raw = await this.request<Record<string, unknown>>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/slack-chrome/connect`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      },
+    );
+    const connRaw = raw.connection as Record<string, unknown> | undefined;
+    return {
+      ...(raw as unknown as SlackChromeConnectResult),
+      connection: connRaw ? normalizePluginConnection(connRaw, connectionId) : undefined,
+    };
+  }
+
+  async decideHostActionApproval(
+    approvalId: string,
+    decision: "approve" | "deny",
+  ): Promise<void> {
+    await this.request<unknown>(
+      `/api/v0/host-action-approvals/${encodeURIComponent(approvalId)}/decide`,
+      {
+        method: "POST",
+        body: JSON.stringify({ decision }),
+      },
     );
   }
 

@@ -80,13 +80,23 @@ struct ActiveChild {
     kill_tx: Option<oneshot::Sender<()>>,
     exited_rx: tokio::sync::watch::Receiver<bool>,
     started_at: Instant,
+    /// Set to `true` ONLY after MCP `initialize` completes so pre-init crashes never trigger
+    /// background restart loops.
+    initialized: bool,
 }
 
 struct ManagedInner {
     spec: PersistentConnectorSpec,
     state_dir: PathBuf,
-    auto_start: bool,
+    /// In-memory crash-restart liveness flag: true while active until explicit `stop()`,
+    /// `remove_state()`, or daemon shutdown (independent of disk `supervisor.json` `autoStart`).
+    supervise_restart: bool,
+    /// Persisted to `supervisor.json` as `autoStart` for boot-time `restore_persisted()`.
+    persist_auto_start: bool,
     stopping: bool,
+    /// Guarantees at most ONE supervised restart loop task is active per `ManagedConnector`.
+    restart_task_active: bool,
+    restart_task: Option<tokio::task::JoinHandle<()>>,
     child: Option<ActiveChild>,
     restart_count: u64,
     consecutive_failures: u32,
@@ -100,42 +110,6 @@ struct ManagedConnector {
     /// Serializes process spawn / stop / generation transitions without blocking in-flight RPCs.
     lifecycle_lock: Mutex<()>,
     shutdown_flag: AtomicBool,
-    /// True while a supervised restart loop owns recovery of this connector. Exit watchers of
-    /// children spawned by that loop must not fork another loop, otherwise failed restarts
-    /// multiply loops and flood the log.
-    restart_loop_active: AtomicBool,
-}
-
-/// Clears `ManagedConnector::restart_loop_active` when the restart loop ends for any reason.
-struct RestartLoopGuard {
-    managed: Arc<ManagedConnector>,
-    armed: bool,
-}
-
-impl RestartLoopGuard {
-    fn new(managed: Arc<ManagedConnector>) -> Self {
-        Self {
-            managed,
-            armed: true,
-        }
-    }
-
-    /// Release ownership explicitly (the caller holds `ManagedConnector::inner`, which is also
-    /// where exit watchers decide whether to fork a loop, so release and decision cannot interleave).
-    fn release(&mut self) {
-        if self.armed {
-            self.managed
-                .restart_loop_active
-                .store(false, Ordering::SeqCst);
-            self.armed = false;
-        }
-    }
-}
-
-impl Drop for RestartLoopGuard {
-    fn drop(&mut self) {
-        self.release();
-    }
 }
 
 /// Supervisor owning all persistent `stdio` MCP connectors hosted inside `botseat-worker` / `botseat-daemon`.
@@ -392,8 +366,13 @@ impl PersistentConnectorSupervisor {
             let _life = m.lifecycle_lock.lock().await;
             {
                 let mut guard = m.inner.lock().await;
-                guard.auto_start = false;
+                guard.supervise_restart = false;
+                guard.persist_auto_start = false;
                 guard.stopping = true;
+                if let Some(handle) = guard.restart_task.take() {
+                    handle.abort();
+                }
+                guard.restart_task_active = false;
                 let _ = write_supervisor_record(&guard.state_dir, &guard.spec, false);
             }
             stop_child_locked(&m).await;
@@ -472,8 +451,13 @@ impl PersistentConnectorSupervisor {
             let _life = m.lifecycle_lock.lock().await;
             {
                 let mut guard = m.inner.lock().await;
-                guard.auto_start = false;
+                guard.supervise_restart = false;
+                guard.persist_auto_start = false;
                 guard.stopping = true;
+                if let Some(handle) = guard.restart_task.take() {
+                    handle.abort();
+                }
+                guard.restart_task_active = false;
             }
             stop_child_locked(&m).await;
         }
@@ -512,7 +496,12 @@ impl PersistentConnectorSupervisor {
             let _life = m.lifecycle_lock.lock().await;
             {
                 let mut guard = m.inner.lock().await;
+                guard.supervise_restart = false;
                 guard.stopping = true;
+                if let Some(handle) = guard.restart_task.take() {
+                    handle.abort();
+                }
+                guard.restart_task_active = false;
             }
             stop_child_locked(&m).await;
         }
@@ -529,8 +518,13 @@ impl PersistentConnectorSupervisor {
             let _life = m.lifecycle_lock.lock().await;
             {
                 let mut guard = m.inner.lock().await;
-                guard.auto_start = false;
+                guard.supervise_restart = false;
+                guard.persist_auto_start = false;
                 guard.stopping = true;
+                if let Some(handle) = guard.restart_task.take() {
+                    handle.abort();
+                }
+                guard.restart_task_active = false;
             }
             stop_child_locked(&m).await;
         }
@@ -564,8 +558,11 @@ impl PersistentConnectorSupervisor {
                         inner: Mutex::new(ManagedInner {
                             spec: spec.clone(),
                             state_dir: state_dir.clone(),
-                            auto_start: true,
+                            supervise_restart: true,
+                            persist_auto_start: spec.persist_auto_start,
                             stopping: false,
+                            restart_task_active: false,
+                            restart_task: None,
                             child: None,
                             restart_count: 0,
                             consecutive_failures: 0,
@@ -575,7 +572,6 @@ impl PersistentConnectorSupervisor {
                         }),
                         lifecycle_lock: Mutex::new(()),
                         shutdown_flag: AtomicBool::new(false),
-                        restart_loop_active: AtomicBool::new(false),
                     })
                 })
                 .clone()
@@ -592,19 +588,32 @@ impl PersistentConnectorSupervisor {
                 return Ok(Arc::clone(&managed));
             }
 
+            {
+                let mut guard = managed.inner.lock().await;
+                if let Some(handle) = guard.restart_task.take() {
+                    handle.abort();
+                }
+                guard.restart_task_active = false;
+            }
+
             stop_child_locked(&managed).await;
             prepare_private_state_dir(&self.plugin_state_root, &spec.plugin_key, &state_dir)?;
 
             {
                 let mut guard = managed.inner.lock().await;
                 guard.spec = spec.clone();
-                guard.auto_start = true;
+                guard.supervise_restart = true;
+                guard.persist_auto_start = spec.persist_auto_start;
                 guard.stopping = false;
                 guard.last_error = None;
-                write_supervisor_record(&state_dir, spec, true)?;
+                write_supervisor_record(&state_dir, spec, spec.persist_auto_start)?;
             }
 
-            self.spawn_and_initialize(&managed).await?;
+            if let Err(err) = self.spawn_and_initialize(&managed).await {
+                let mut guard = managed.inner.lock().await;
+                guard.supervise_restart = false;
+                return Err(err);
+            }
         }
         Ok(managed)
     }
@@ -644,6 +653,9 @@ impl PersistentConnectorSupervisor {
                     cmd.env(k, v);
                 }
             }
+            // IMPORTANT (Spec 010.8): NEVER place `spec.secret_env` into child process `env`
+            // or `argv` (which would expose credentials via `/proc/<pid>/environ` or `ps eww`).
+            // Secrets are delivered strictly over the private stdio pipe during `initialize`.
             let media_root = spec
                 .media_root
                 .as_deref()
@@ -745,10 +757,14 @@ impl PersistentConnectorSupervisor {
 
             if let Some(err_stream) = stderr {
                 let managed_err = Arc::clone(managed);
+                let secret_vals: Vec<zeroize::Zeroizing<String>> =
+                    spec.secret_env.values().cloned().collect();
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(err_stream).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
-                        let safe: String = line.chars().take(240).collect();
+                        let refs: Vec<&str> = secret_vals.iter().map(|s| s.as_str()).collect();
+                        let redacted = crate::redactor::redact_text(&line, &refs);
+                        let safe: String = redacted.chars().take(240).collect();
                         let mut guard = managed_err.inner.lock().await;
                         if guard.diag_lines.len() >= MAX_DIAG_LINES {
                             guard.diag_lines.pop_front();
@@ -769,6 +785,7 @@ impl PersistentConnectorSupervisor {
                     kill_tx: Some(kill_tx),
                     exited_rx,
                     started_at,
+                    initialized: false,
                 });
             }
 
@@ -793,102 +810,106 @@ impl PersistentConnectorSupervisor {
                     }
                 }
 
-                let should_restart_delay = {
-                    let mut guard = managed_watch.inner.lock().await;
-                    let was_this_child = guard
-                        .child
-                        .as_ref()
-                        .is_some_and(|c| c.started_at == started_at);
-                    if was_this_child {
-                        guard.child = None;
-                    }
-                    guard.last_exit_code = exit_code;
-
-                    if !was_this_child
-                        || guard.stopping
-                        || !guard.auto_start
-                        || managed_watch.shutdown_flag.load(Ordering::SeqCst)
-                        || managed_watch
-                            .restart_loop_active
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_err()
-                    {
-                        // Either nothing to restart, or an existing restart loop already owns recovery.
-                        None
-                    } else {
-                        if started_at.elapsed() >= Duration::from_secs(60) {
-                            guard.consecutive_failures = 0;
-                        }
-                        let idx = (guard.consecutive_failures as usize)
-                            .min(RESTART_BACKOFF_SECS.len() - 1);
-                        let delay = Duration::from_secs(RESTART_BACKOFF_SECS[idx]);
-                        guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
-                        guard.restart_count = guard.restart_count.saturating_add(1);
-                        guard.last_error = Some(format!(
-                            "Connector exited unexpectedly (code={exit_code:?}); restarting"
-                        ));
-                        Some((
-                            delay,
-                            guard.spec.connection_id.clone(),
-                            guard.spec.plugin_key.clone(),
-                        ))
-                    }
+                let mut guard = managed_watch.inner.lock().await;
+                let (was_this_child, was_initialized) = match guard.child.as_ref() {
+                    Some(c) if c.started_at == started_at => (true, c.initialized),
+                    _ => (false, false),
                 };
+                if was_this_child {
+                    guard.child = None;
+                }
+                guard.last_exit_code = exit_code;
 
-                if let Some((delay, conn_id, plugin_key)) = should_restart_delay {
-                    warn!(
-                        connection_id = %conn_id,
-                        plugin_key = %plugin_key,
-                        delay_secs = delay.as_secs(),
-                        "Persistent connector crashed; scheduling supervised restart"
-                    );
-                    let mut loop_guard = RestartLoopGuard::new(Arc::clone(&managed_watch));
+                // Never schedule a background restart loop if:
+                // - this child never finished MCP `initialize`, OR
+                // - a restart loop is already active for this ManagedConnector, OR
+                // - the connector is stopping / no longer supervised.
+                if !was_this_child
+                    || !was_initialized
+                    || guard.stopping
+                    || !guard.supervise_restart
+                    || guard.restart_task_active
+                    || managed_watch.shutdown_flag.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+
+                if started_at.elapsed() >= Duration::from_secs(60) {
+                    guard.consecutive_failures = 0;
+                }
+                let idx = (guard.consecutive_failures as usize).min(RESTART_BACKOFF_SECS.len() - 1);
+                let delay = Duration::from_secs(RESTART_BACKOFF_SECS[idx]);
+                guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+                guard.restart_count = guard.restart_count.saturating_add(1);
+                guard.last_error = Some(format!(
+                    "Connector exited unexpectedly (code={exit_code:?}); restarting"
+                ));
+                guard.restart_task_active = true;
+                let conn_id = guard.spec.connection_id.clone();
+                let plugin_key = guard.spec.plugin_key.clone();
+
+                warn!(
+                    connection_id = %conn_id,
+                    plugin_key = %plugin_key,
+                    delay_secs = delay.as_secs(),
+                    "Persistent connector crashed; scheduling single supervised restart loop"
+                );
+
+                let managed_loop = Arc::clone(&managed_watch);
+                let handle = tokio::spawn(async move {
                     let mut next_delay = delay;
                     loop {
                         tokio::time::sleep(next_delay).await;
-                        if managed_watch.shutdown_flag.load(Ordering::SeqCst) {
+                        if managed_loop.shutdown_flag.load(Ordering::SeqCst) {
+                            let mut g = managed_loop.inner.lock().await;
+                            g.restart_task_active = false;
+                            g.restart_task = None;
                             return;
                         }
-                        let _life = managed_watch.lifecycle_lock.lock().await;
+                        let _life = managed_loop.lifecycle_lock.lock().await;
                         let still_wanted = {
-                            let guard = managed_watch.inner.lock().await;
-                            let wanted =
-                                guard.auto_start && !guard.stopping && guard.child.is_none();
-                            if !wanted {
-                                // Release under the inner lock so a crash of a manually started
-                                // child cannot slip in between this check and the release.
-                                loop_guard.release();
-                            }
-                            wanted
+                            let g = managed_loop.inner.lock().await;
+                            g.supervise_restart && !g.stopping && g.child.is_none()
                         };
                         if !still_wanted {
+                            let mut g = managed_loop.inner.lock().await;
+                            g.restart_task_active = false;
+                            g.restart_task = None;
                             return;
                         }
-                        match supervisor_clone.spawn_and_initialize(&managed_watch).await {
+                        match supervisor_clone.spawn_and_initialize(&managed_loop).await {
                             Ok(()) => {
-                                // The new child may already have crashed while this loop still owned
-                                // recovery (its watcher then skipped forking). Decide under the inner
-                                // lock so the watcher cannot slip between the check and the release.
-                                let mut guard = managed_watch.inner.lock().await;
-                                let crashed = guard.child.is_none()
-                                    && guard.auto_start
-                                    && !guard.stopping
-                                    && !managed_watch.shutdown_flag.load(Ordering::SeqCst);
-                                if !crashed {
-                                    loop_guard.release();
-                                    return;
+                                let mut g = managed_loop.inner.lock().await;
+                                if g.child.is_none()
+                                    && g.supervise_restart
+                                    && !g.stopping
+                                    && !managed_loop.shutdown_flag.load(Ordering::SeqCst)
+                                {
+                                    let idx = (g.consecutive_failures as usize)
+                                        .min(RESTART_BACKOFF_SECS.len() - 1);
+                                    next_delay = Duration::from_secs(RESTART_BACKOFF_SECS[idx]);
+                                    g.consecutive_failures =
+                                        g.consecutive_failures.saturating_add(1);
+                                    g.restart_count = g.restart_count.saturating_add(1);
+                                    warn!(
+                                        connection_id = %conn_id,
+                                        plugin_key = %plugin_key,
+                                        retry_in_secs = next_delay.as_secs(),
+                                        "Supervised connector exited immediately after initialize; continuing restart loop"
+                                    );
+                                    continue;
                                 }
-                                let idx = (guard.consecutive_failures as usize)
-                                    .min(RESTART_BACKOFF_SECS.len() - 1);
-                                next_delay = Duration::from_secs(RESTART_BACKOFF_SECS[idx]);
-                                guard.consecutive_failures =
-                                    guard.consecutive_failures.saturating_add(1);
-                                guard.restart_count = guard.restart_count.saturating_add(1);
+                                g.restart_task_active = false;
+                                g.restart_task = None;
+                                return;
                             }
                             Err(err) if is_permanent_spawn_error(&err) => {
-                                let mut guard = managed_watch.inner.lock().await;
-                                guard.auto_start = false;
-                                guard.last_error = Some(err.message().to_owned());
+                                let mut g = managed_loop.inner.lock().await;
+                                g.supervise_restart = false;
+                                g.persist_auto_start = false;
+                                g.restart_task_active = false;
+                                g.restart_task = None;
+                                g.last_error = Some(err.message().to_owned());
                                 warn!(
                                     connection_id = %conn_id,
                                     plugin_key = %plugin_key,
@@ -898,9 +919,9 @@ impl PersistentConnectorSupervisor {
                                 return;
                             }
                             Err(err) => {
-                                let mut guard = managed_watch.inner.lock().await;
-                                guard.last_error = Some(err.message().to_owned());
-                                let stderr_tail = guard
+                                let mut g = managed_loop.inner.lock().await;
+                                g.last_error = Some(err.message().to_owned());
+                                let stderr_tail = g
                                     .diag_lines
                                     .iter()
                                     .rev()
@@ -909,24 +930,24 @@ impl PersistentConnectorSupervisor {
                                     .cloned()
                                     .collect::<Vec<_>>()
                                     .join(" | ");
-                                let idx = (guard.consecutive_failures as usize)
+                                let idx = (g.consecutive_failures as usize)
                                     .min(RESTART_BACKOFF_SECS.len() - 1);
                                 next_delay = Duration::from_secs(RESTART_BACKOFF_SECS[idx]);
-                                guard.consecutive_failures =
-                                    guard.consecutive_failures.saturating_add(1);
-                                guard.restart_count = guard.restart_count.saturating_add(1);
+                                g.consecutive_failures = g.consecutive_failures.saturating_add(1);
+                                g.restart_count = g.restart_count.saturating_add(1);
                                 warn!(
                                     connection_id = %conn_id,
                                     plugin_key = %plugin_key,
                                     error = %err,
                                     stderr_tail = %stderr_tail,
                                     retry_in_secs = next_delay.as_secs(),
-                                    "Supervised connector restart failed; retrying after backoff"
+                                    "Supervised connector restart failed; retrying in same loop"
                                 );
                             }
                         }
                     }
-                }
+                });
+                guard.restart_task = Some(handle);
             });
 
             let init_timeout = if matches!(spec.plugin_key.as_str(), "whatsapp" | "signal") {
@@ -935,17 +956,24 @@ impl PersistentConnectorSupervisor {
             } else {
                 Duration::from_secs(20)
             };
+            let mut init_params = json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "botseat-worker", "version": env!("CARGO_PKG_VERSION") }
+            });
+            if !spec.secret_env.is_empty() {
+                let mut private_secrets = serde_json::Map::new();
+                for (k, v) in &spec.secret_env {
+                    if !is_forbidden_plugin_env_key(k) {
+                        private_secrets.insert(k.clone(), Value::String(v.as_str().to_owned()));
+                    }
+                }
+                if !private_secrets.is_empty() {
+                    init_params["_botseatPrivateSecrets"] = Value::Object(private_secrets);
+                }
+            }
             let init_res = self
-                .rpc_call(
-                    managed,
-                    "initialize",
-                    json!({
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {},
-                        "clientInfo": { "name": "botseat-worker", "version": env!("CARGO_PKG_VERSION") }
-                    }),
-                    init_timeout,
-                )
+                .rpc_call(managed, "initialize", init_params, init_timeout)
                 .await;
 
             if let Err(err) = init_res {
@@ -957,19 +985,32 @@ impl PersistentConnectorSupervisor {
                 return Err(err);
             }
 
+            // Mark the active child initialized ONLY after `initialize` succeeds.
+            let init_tx = {
+                let mut guard = managed.inner.lock().await;
+                match guard.child.as_mut() {
+                    Some(c) if c.started_at == started_at => {
+                        c.initialized = true;
+                        Some(c.stdin_tx.clone())
+                    }
+                    _ => None,
+                }
+            };
+            let Some(tx) = init_tx else {
+                return Err(CoreError::unavailable(
+                    "connector_exited_during_init",
+                    "Persistent connector exited immediately after initialize",
+                ));
+            };
+
             // MCP 2025-03-26 handshake: send `notifications/initialized` notification (no id).
-            if let Some(tx) = {
-                let guard = managed.inner.lock().await;
-                guard.child.as_ref().map(|c| c.stdin_tx.clone())
-            } {
-                let _ = tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/initialized",
-                    })
-                    .to_string(),
-                );
-            }
+            let _ = tx.send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized",
+                })
+                .to_string(),
+            );
 
             Ok(())
         })
@@ -1304,7 +1345,9 @@ fn spec_changed(a: &PersistentConnectorSpec, b: &PersistentConnectorSpec) -> boo
         || a.command != b.command
         || a.args != b.args
         || a.env != b.env
+        || a.secret_env != b.secret_env
         || a.media_root != b.media_root
+        || a.persist_auto_start != b.persist_auto_start
 }
 
 /// Errors that retrying can never fix (e.g. connector unsupported on this OS/arch).
@@ -1344,6 +1387,13 @@ fn resolve_connector_command_and_args(raw: &str, args: &[String]) -> (String, Ve
                     dir.join(format!("botseat-connector{}", std::env::consts::EXE_SUFFIX));
                 if sibling.is_file() {
                     return (sibling.display().to_string(), args.to_vec());
+                }
+                // Cargo integration tests run from `target/debug/deps/`; check `target/debug/`.
+                if let Some(parent_dir) = dir.parent() {
+                    let parent_sibling = parent_dir.join("botseat-connector");
+                    if parent_sibling.is_file() {
+                        return (parent_sibling.display().to_string(), args.to_vec());
+                    }
                 }
             }
             // When running inside `botseat-daemon` (e.g. slim Alpine `worker` container without a
@@ -1583,8 +1633,10 @@ for line in sys.stdin:
             command: "sh".to_owned(),
             args: vec!["-c".to_owned(), "exit 1".to_owned()],
             env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
             runtime_generation: 1,
             media_root: None,
+            persist_auto_start: true,
         }
     }
 
@@ -1614,7 +1666,7 @@ for line in sys.stdin:
         // Treated: an active restart loop already owns recovery, so the watcher must stay quiet.
         let owned = init_then_crash_spec("01960000-0000-7000-8000-0000000000a3");
         let managed = sup.ensure_started(&owned).await.unwrap();
-        managed.restart_loop_active.store(true, Ordering::SeqCst);
+        managed.inner.lock().await.restart_task_active = true;
 
         // Poll (bounded) for the control restart instead of relying on a fixed sleep.
         let mut free_st = sup
@@ -1676,12 +1728,12 @@ for line in sys.stdin:
         // Stopping must end the loop and leave no loop ownership behind.
         sup.stop_all().await;
         for _ in 0..80 {
-            if !managed.restart_loop_active.load(Ordering::SeqCst) {
+            if !managed.inner.lock().await.restart_task_active {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(!managed.restart_loop_active.load(Ordering::SeqCst));
+        assert!(!managed.inner.lock().await.restart_task_active);
     }
 
     #[test]
@@ -1715,8 +1767,10 @@ for line in sys.stdin:
             command: "python3".to_owned(),
             args: vec![script.display().to_string()],
             env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
             runtime_generation: 1,
             media_root: Some(media_dir.display().to_string()),
+            persist_auto_start: true,
         };
 
         // 1. Single long-lived process reused across calls + zero secret env leakage
@@ -1807,6 +1861,8 @@ for line in sys.stdin:
         continue
     req = json.loads(line)
     rid = req.get("id")
+    if rid is None:
+        continue
     method = req.get("method")
     if method == "initialize":
         resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": "2025-03-26", "capabilities": {{"tools": {{}}}}}}}}
@@ -1836,8 +1892,10 @@ for line in sys.stdin:
             command: "python3".to_owned(),
             args: vec![script.display().to_string()],
             env: Default::default(),
+            secret_env: BTreeMap::new(),
             runtime_generation: 1,
             media_root: None,
+            persist_auto_start: true,
         };
         let (_, acct_dir) = sup
             .account_state_dir("signal", &spec.connection_id)
@@ -1862,5 +1920,441 @@ for line in sys.stdin:
             "remove_account must be invoked even when account is disconnected"
         );
         assert!(!acct_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn supervisor_passes_secrets_over_stdio_pipe_not_env_and_restarts_on_crash_with_autostart_false()
+     {
+        let td = tempfile::tempdir().unwrap();
+        let state_dir = td.path().join("plugin-state");
+        let media_dir = td.path().join("plugin-media");
+        let script = td.path().join("secret-check-connector.py");
+        let code = r#"#!/usr/bin/env python3
+import json, os, sys
+secrets = {}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    if rid is None:
+        continue
+    method = req.get("method")
+    params = req.get("params") or {}
+    if method == "initialize":
+        secrets = params.get("_botseatPrivateSecrets") or {}
+        sys.stderr.write(f"debug leak test {secrets.get('SLACK_MCP_XOXC_TOKEN', '')}\n")
+        sys.stderr.flush()
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}}
+    elif method == "tools/call":
+        name = params.get("name")
+        if name == "crash":
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "crashing"}], "isError": False}}
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+            os._exit(42)
+        env_leaked = ("SLACK_MCP_XOXC_TOKEN" in os.environ) or ("SLACK_MCP_XOXD_TOKEN" in os.environ)
+        has_xoxc = secrets.get("SLACK_MCP_XOXC_TOKEN", "").startswith("xoxc-")
+        has_xoxd = secrets.get("SLACK_MCP_XOXD_TOKEN", "").startswith("xoxd-")
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"ok:{has_xoxc}:{has_xoxd}:env_leaked={env_leaked}:{os.getpid()}"}], "isError": False}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": []}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        fs::write(&script, code).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let sup = Arc::new(
+            PersistentConnectorSupervisor::new(state_dir.clone(), media_dir.clone()).unwrap(),
+        );
+        let mut secret_env = BTreeMap::new();
+        secret_env.insert(
+            "SLACK_MCP_XOXC_TOKEN".to_owned(),
+            zeroize::Zeroizing::new("xoxc-memory-only-token-123".to_owned()),
+        );
+        secret_env.insert(
+            "SLACK_MCP_XOXD_TOKEN".to_owned(),
+            zeroize::Zeroizing::new("xoxd-memory-only-cookie-456".to_owned()),
+        );
+        let mut spec = PersistentConnectorSpec {
+            connection_id: "01960000-0000-7000-8000-000000000088".to_owned(),
+            plugin_key: "slack-stealth".to_owned(),
+            command: "python3".to_owned(),
+            args: vec![script.display().to_string()],
+            env: BTreeMap::new(),
+            secret_env,
+            runtime_generation: 1,
+            media_root: Some(media_dir.display().to_string()),
+            persist_auto_start: false,
+        };
+
+        let transport = SupervisedConnectorTransport::new(
+            Arc::clone(&sup),
+            spec.clone(),
+            Duration::from_secs(5),
+        );
+        let r1 = transport.call_tool("check", json!({})).await.unwrap();
+        let text1 = r1.content[0]["text"].as_str().unwrap().to_owned();
+        assert!(
+            text1.starts_with("ok:True:True:env_leaked=False:"),
+            "expected secrets via stdio pipe with env_leaked=False, got {text1}"
+        );
+        let pid1 = transport.status().await.unwrap().pid;
+
+        // Verify supervisor.json on disk contains ZERO secret values and autoStart=false
+        let (_, acct_dir) = sup
+            .account_state_dir("slack-stealth", &spec.connection_id)
+            .unwrap();
+        let raw_sup_json = fs::read_to_string(acct_dir.join("supervisor.json")).unwrap();
+        assert!(!raw_sup_json.contains("xoxc-memory-only-token-123"));
+        assert!(!raw_sup_json.contains("xoxd-memory-only-cookie-456"));
+        assert!(raw_sup_json.contains("\"autoStart\": false"));
+
+        // Crash a `persist_auto_start = false` child -> MUST auto-restart in memory while keeping autoStart=false on disk!
+        let _ = transport.call_tool("crash", json!({})).await;
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let st_after_crash = transport.status().await.unwrap();
+        assert!(st_after_crash.running);
+        assert!(st_after_crash.restart_count >= 1);
+        assert_ne!(st_after_crash.pid, pid1);
+        let raw_sup_after = fs::read_to_string(acct_dir.join("supervisor.json")).unwrap();
+        assert!(raw_sup_after.contains("\"autoStart\": false"));
+
+        // Rotating secret_env cleanly restarts the child process
+        spec.secret_env.insert(
+            "SLACK_MCP_XOXC_TOKEN".to_owned(),
+            zeroize::Zeroizing::new("xoxc-rotated-token-789".to_owned()),
+        );
+        let transport2 = SupervisedConnectorTransport::new(
+            Arc::clone(&sup),
+            spec.clone(),
+            Duration::from_secs(5),
+        );
+        let r2 = transport2.call_tool("check", json!({})).await.unwrap();
+        let text2 = r2.content[0]["text"].as_str().unwrap().to_owned();
+        assert!(text2.starts_with("ok:True:True:env_leaked=False:"));
+        assert_ne!(text1, text2);
+
+        sup.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn pre_init_exit_never_explodes_restart_loops_and_stop_terminates_cleanly() {
+        let td = tempfile::tempdir().unwrap();
+        let state_dir = td.path().join("plugin-state");
+        let media_dir = td.path().join("plugin-media");
+        let counter_file = td.path().join("spawn-count.txt");
+        let mode_file = td.path().join("mode.txt");
+
+        let script = td.path().join("flaky-init-connector.py");
+        let code = format!(
+            r#"#!/usr/bin/env python3
+import fcntl, json, os, sys
+counter_path = {counter:?}
+mode_path = {mode:?}
+with open(counter_path, "a+") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    f.seek(0)
+    raw = f.read().strip()
+    n = int(raw) if raw else 0
+    f.seek(0)
+    f.truncate()
+    f.write(str(n + 1))
+    f.flush()
+    fcntl.flock(f, fcntl.LOCK_UN)
+mode = open(mode_path).read().strip() if os.path.exists(mode_path) else "fail_init"
+if mode == "fail_init":
+    os._exit(1)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    if rid is None:
+        continue
+    method = req.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": "2025-03-26", "capabilities": {{"tools": {{}}}}}}}}
+    elif method == "tools/call":
+        # Flip to fail_init for subsequent restarts, reply, then crash!
+        open(mode_path, "w").write("fail_init")
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"content": [{{"type": "text", "text": "crashing"}}], "isError": False}}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+        os._exit(9)
+    else:
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"tools": []}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            counter = counter_file.display().to_string(),
+            mode = mode_file.display().to_string(),
+        );
+        fs::write(&script, code).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let sup = Arc::new(
+            PersistentConnectorSupervisor::new(state_dir.clone(), media_dir.clone()).unwrap(),
+        );
+
+        // Case A: initial ensure_started fails BEFORE initialize -> MUST NOT spawn any background loop!
+        fs::write(&mode_file, "fail_init").unwrap();
+        let spec_a = PersistentConnectorSpec {
+            connection_id: "01960000-0000-7000-8000-000000000091".to_owned(),
+            plugin_key: "slack-stealth".to_owned(),
+            command: "python3".to_owned(),
+            args: vec![script.display().to_string()],
+            env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            runtime_generation: 1,
+            media_root: Some(media_dir.display().to_string()),
+            persist_auto_start: false,
+        };
+        let t_a = SupervisedConnectorTransport::new(
+            Arc::clone(&sup),
+            spec_a.clone(),
+            Duration::from_secs(5),
+        );
+        assert!(t_a.call_tool("ping", json!({})).await.is_err());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let count_a: usize = fs::read_to_string(&counter_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            count_a, 1,
+            "failed initial ensure_started must not schedule background restart loops"
+        );
+
+        // Case B: child initializes successfully, then crashes, and subsequent restarts fail BEFORE
+        // initialize -> MUST stay a SINGLE bounded backoff loop (1s -> 2s -> 5s), never 2^N!
+        fs::write(&counter_file, "0").unwrap();
+        fs::write(&mode_file, "ok_then_crash").unwrap();
+        let spec_b = PersistentConnectorSpec {
+            connection_id: "01960000-0000-7000-8000-000000000092".to_owned(),
+            plugin_key: "slack-stealth".to_owned(),
+            command: "python3".to_owned(),
+            args: vec![script.display().to_string()],
+            env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            runtime_generation: 1,
+            media_root: Some(media_dir.display().to_string()),
+            persist_auto_start: false,
+        };
+        let t_b = SupervisedConnectorTransport::new(
+            Arc::clone(&sup),
+            spec_b.clone(),
+            Duration::from_secs(5),
+        );
+        let _ = t_b.call_tool("crash", json!({})).await;
+        // Over 3.5s: 1 initial spawn + 1s retry + 2s retry = 3 spawns total (next backoff is 5s)
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let count_b: usize = fs::read_to_string(&counter_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            (2..=4).contains(&count_b),
+            "expected bounded single-loop spawn count (2..=4) over 3.5s, got {count_b}"
+        );
+
+        // Calling stop() cleanly terminates the active restart loop so no further spawns happen
+        t_b.stop().await.unwrap();
+        let count_after_stop: usize = fs::read_to_string(&counter_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let count_later: usize = fs::read_to_string(&counter_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            count_later, count_after_stop,
+            "stop() must cancel the restart loop cleanly"
+        );
+
+        sup.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn restart_loop_recovers_post_init_exit_and_ensure_started_aborts_sleeping_restart() {
+        let td = tempfile::tempdir().unwrap();
+        let state_dir = td.path().join("plugin-state");
+        let media_dir = td.path().join("plugin-media");
+        let counter_file = td.path().join("spawn-count.txt");
+        let script = td.path().join("post-init-crash-connector.py");
+
+        // Spawn #1: initializes, crashes on `crash` tool call.
+        // Spawn #2 (from supervised restart loop): replies to `initialize` and immediately exits
+        // right after receiving/around `notifications/initialized` (TOCTOU window).
+        // Spawn #3+: stays healthy and answers `ping` with spawn number.
+        let code = format!(
+            r#"#!/usr/bin/env python3
+import fcntl, json, os, sys
+counter_path = {counter:?}
+with open(counter_path, "a+") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    f.seek(0)
+    raw = f.read().strip()
+    n = int(raw) if raw else 0
+    n += 1
+    f.seek(0)
+    f.truncate()
+    f.write(str(n))
+    f.flush()
+    fcntl.flock(f, fcntl.LOCK_UN)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "notifications/initialized":
+        if n == 2:
+            os._exit(11)
+        continue
+    if rid is None:
+        continue
+    if method == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": "2025-03-26", "capabilities": {{"tools": {{}}}}}}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+        if n == 2:
+            # Exit immediately after initialize reply to exercise the post-init TOCTOU window
+            os._exit(11)
+    elif method == "tools/call":
+        name = (req.get("params") or {{}}).get("name")
+        if name == "crash":
+            resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"content": [{{"type": "text", "text": "crashing"}}], "isError": False}}}}
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+            os._exit(9)
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"content": [{{"type": "text", "text": f"spawn-{{n}}"}}], "isError": False}}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    else:
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"tools": []}}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#,
+            counter = counter_file.display().to_string(),
+        );
+        fs::write(&script, code).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let sup = Arc::new(
+            PersistentConnectorSupervisor::new(state_dir.clone(), media_dir.clone()).unwrap(),
+        );
+        let spec = PersistentConnectorSpec {
+            connection_id: "01960000-0000-7000-8000-000000000093".to_owned(),
+            plugin_key: "slack-stealth".to_owned(),
+            command: "python3".to_owned(),
+            args: vec![script.display().to_string()],
+            env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            runtime_generation: 1,
+            media_root: Some(media_dir.display().to_string()),
+            persist_auto_start: false,
+        };
+        let transport = SupervisedConnectorTransport::new(
+            Arc::clone(&sup),
+            spec.clone(),
+            Duration::from_secs(5),
+        );
+
+        // 1. Trigger crash on spawn #1 -> spawn #2 exits immediately after initialize ->
+        //    restart loop MUST continue backoff and bring up healthy spawn #3.
+        let _ = transport.call_tool("crash", json!({})).await;
+        let mut recovered = false;
+        for _ in 0..45 {
+            let st = transport.status().await.unwrap();
+            let spawns: usize = fs::read_to_string(&counter_file)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            if st.running && spawns >= 3 {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            recovered,
+            "restart loop must recover when restarted child exits immediately after initialize"
+        );
+
+        // 2. Crash healthy spawn #3 -> while restart_task is sleeping in backoff, external
+        //    ensure_started() (via call_tool) must abort the sleeping restart_task and spawn immediately.
+        let _ = transport.call_tool("crash", json!({})).await;
+        // Wait briefly for exit watcher to observe the exit and arm restart_task (sleeping >= 1s)
+        let mut armed = false;
+        for _ in 0..20 {
+            let managed = sup
+                .connectors
+                .lock()
+                .await
+                .get(&spec.connection_id)
+                .cloned();
+            if let Some(m) = managed {
+                let g = m.inner.lock().await;
+                if g.child.is_none() && g.restart_task_active {
+                    armed = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(armed, "expected exit watcher to arm sleeping restart_task");
+
+        let t0 = Instant::now();
+        let res = transport.call_tool("ping", json!({})).await.unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(800),
+            "ensure_started should re-spawn immediately instead of waiting for backoff"
+        );
+        assert!(
+            res.content[0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("spawn-")
+        );
+        let managed = sup
+            .connectors
+            .lock()
+            .await
+            .get(&spec.connection_id)
+            .cloned()
+            .unwrap();
+        {
+            let g = managed.inner.lock().await;
+            assert!(
+                !g.restart_task_active && g.restart_task.is_none(),
+                "ensure_started must abort sleeping restart_task and clear restart_task_active"
+            );
+        }
+
+        sup.stop_all().await;
     }
 }
