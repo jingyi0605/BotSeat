@@ -79,15 +79,17 @@ pub fn signature_release_urls_with_base(
     version: &str,
     base_url_override: Option<&str>,
 ) -> Vec<String> {
-    vec![format!(
-        "{}/compose.yaml.sigstore.json",
-        release_base_url(repository, version, base_url_override)
-    )]
+    let base = release_base_url(repository, version, base_url_override);
+    vec![
+        format!("{base}/SHA256SUMS.sigstore.json"),
+        format!("{base}/compose.yaml.sigstore.json"),
+    ]
 }
 
 pub const WEB_BUNDLE_ASSET_NAME: &str = "botseat-web.tar.gz";
 
-/// Download URLs for platform-specific native `botseat-daemon` binary & Sigstore bundle.
+/// Download URLs for platform-specific native `botseat-daemon` binary & Sigstore bundle
+/// (prefers unified `SHA256SUMS.sigstore.json`, falling back to legacy per-asset bundle).
 pub fn daemon_binary_release_urls_with_base(
     repository: &str,
     version: &str,
@@ -96,8 +98,11 @@ pub fn daemon_binary_release_urls_with_base(
     let base = release_base_url(repository, version, base_url_override);
     let asset = current_platform_daemon_asset_name().to_owned();
     let bin_url = format!("{base}/{asset}");
-    let sig_url = format!("{bin_url}.sigstore.json");
-    (asset, vec![bin_url], vec![sig_url])
+    let sig_urls = vec![
+        format!("{base}/SHA256SUMS.sigstore.json"),
+        format!("{bin_url}.sigstore.json"),
+    ];
+    (asset, vec![bin_url], sig_urls)
 }
 
 /// Platform-specific release asset name for native `botseat-daemon`.
@@ -143,8 +148,11 @@ pub fn web_bundle_release_urls_with_base(
     let base = release_base_url(repository, version, base_url_override);
     let asset = WEB_BUNDLE_ASSET_NAME.to_owned();
     let tar_url = format!("{base}/{asset}");
-    let sig_url = format!("{tar_url}.sigstore.json");
-    (asset, vec![tar_url], vec![sig_url])
+    let sig_urls = vec![
+        format!("{base}/SHA256SUMS.sigstore.json"),
+        format!("{tar_url}.sigstore.json"),
+    ];
+    (asset, vec![tar_url], sig_urls)
 }
 
 /// Returns true if `SHA256SUMS` lists an entry for `asset_name`.
@@ -253,8 +261,11 @@ pub fn cli_binary_release_urls_with_base(
     let base = release_base_url(repository, version, base_url_override);
     let asset = current_platform_cli_asset_name().to_owned();
     let bin_url = format!("{base}/{asset}");
-    let sig_url = format!("{bin_url}.sigstore.json");
-    (asset, vec![bin_url], vec![sig_url])
+    let sig_urls = vec![
+        format!("{base}/SHA256SUMS.sigstore.json"),
+        format!("{bin_url}.sigstore.json"),
+    ];
+    (asset, vec![bin_url], sig_urls)
 }
 
 /// Select the newest release version for `channel` (`stable` or `beta`) from a GitHub Releases API JSON payload.

@@ -5,26 +5,41 @@
 # - ZERO Node/Bun/Python runtime scripts required for BotSeat bootstrap or browser CDP control
 # - All LLM API keys and OAuth tokens stay strictly in `worker`; never enter this container
 
+ARG COMPUTER_BASE=computer-base
+
 FROM rust:1.93-bookworm AS builder
 WORKDIR /src
+ARG TARGETARCH
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release -p botseat-computer \
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=cargo-target-computer-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release -p botseat-computer \
         --bin botseat-box-init \
         --bin botseat-computer \
         --bin botseat-installs && \
-    strip /src/target/release/botseat-box-init \
-          /src/target/release/botseat-computer \
-          /src/target/release/botseat-installs
+    mkdir -p /out && \
+    cp /src/target/release/botseat-box-init /out/botseat-box-init && \
+    cp /src/target/release/botseat-computer /out/botseat-computer && \
+    cp /src/target/release/botseat-installs /out/botseat-installs && \
+    strip /out/botseat-box-init \
+          /out/botseat-computer \
+          /out/botseat-installs
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim AS computer-base
 
-ARG BOTSEAT_BUILD_ID=botseat-computer-0.1.0
+# Bump this revision to refresh mutable Debian/Python transitive packages.
+ARG COMPUTER_BASE_REVISION=2026-12
+ARG TARGETARCH
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && \
+RUN --mount=type=cache,id=apt-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean && \
+    apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -84,7 +99,6 @@ RUN apt-get update && \
         iproute2 \
         iptables \
         procps && \
-    rm -rf /var/lib/apt/lists/* && \
     pip install --no-cache-dir --break-system-packages \
         python-pptx python-docx xlsxwriter pillow pandas && \
     groupadd -g 1000 box && \
@@ -106,19 +120,23 @@ RUN apt-get update && \
         /usr/share/botseat-desktop/wallpaper.png && \
     rm -f /tmp/botseat-wallpaper-base.png /tmp/botseat-wallpaper-ribbon.png && \
     dpkg-query -W -f='${Package}\n' | sort -u > /usr/share/botseat/apt-baseline && \
-    find /etc/apt/sources.list /etc/apt/sources.list.d -type f 2>/dev/null | sort > /usr/share/botseat/apt-sources-baseline && \
-    printf '%s\n' "${BOTSEAT_BUILD_ID}" > /usr/lib/botseat/build-id
+    find /etc/apt/sources.list /etc/apt/sources.list.d -type f 2>/dev/null | sort > /usr/share/botseat/apt-sources-baseline
 
-COPY --from=builder /src/target/release/botseat-box-init /usr/lib/botseat/botseat-box-init
-COPY --from=builder /src/target/release/botseat-computer /usr/lib/botseat/botseat-computer
-COPY --from=builder /src/target/release/botseat-installs /usr/lib/botseat/botseat-installs
+FROM ${COMPUTER_BASE} AS runtime
+
+ARG BOTSEAT_BUILD_ID=botseat-computer-0.1.0
+
+COPY --from=builder /out/botseat-box-init /usr/lib/botseat/botseat-box-init
+COPY --from=builder /out/botseat-computer /usr/lib/botseat/botseat-computer
+COPY --from=builder /out/botseat-installs /usr/lib/botseat/botseat-installs
 COPY docker/desktop /usr/share/botseat-desktop
 COPY docker/fonts/64-botseat-cjk-aliases.conf /etc/fonts/conf.d/64-botseat-cjk-aliases.conf
 COPY docker/botseat-screen-launch /usr/lib/botseat/botseat-screen-launch
 COPY docker/apt-keep-installs.conf /etc/apt/apt.conf.d/99-botseat-keep-installs
 COPY docker/dpkg-keep-installs.cfg /etc/dpkg/dpkg.cfg.d/99-botseat-keep-installs
 
-RUN ln -sf /usr/lib/botseat/botseat-installs /usr/bin/botseat-installs && \
+RUN printf '%s\n' "${BOTSEAT_BUILD_ID}" > /usr/lib/botseat/build-id && \
+    ln -sf /usr/lib/botseat/botseat-installs /usr/bin/botseat-installs && \
     ln -sf /usr/lib/botseat/botseat-screen-launch /usr/bin/botseat-screen-launch && \
     chown -R box:box /usr/share/botseat-desktop && \
     chmod 0755 /usr/lib/botseat/botseat-box-init \

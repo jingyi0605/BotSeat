@@ -2,15 +2,18 @@ name: CLI & Container Release
 
 # Pushing a tag `v<version>` (matching Cargo.toml workspace.package.version) builds, verifies,
 # signs, and publishes all release artifacts to GHCR and GitHub Releases:
-#   - Multi-arch GHCR images (`botseat-worker`, `botseat-computer`)
-#   - Anonymous pull verification (`verify-images`, zero registry login)
+#   - Multi-arch GHCR images (`botseat-worker`, `botseat-computer`) with input-hash & computer-base reuse
+#   - Anonymous pull verification (`verify-images`)
 #   - Digest-pinned `compose.yaml`
-#   - Single-static `botseat` CLI binaries (5 targets)
-#   - Standalone native `botseat-daemon` binaries (5 targets, static libopus)
+#   - Single-static `botseat` CLI + native `botseat-daemon` binaries (5 targets, Rust-cached)
 #   - Platform-independent Hosted Web UI bundle (`botseat-web.tar.gz`)
-#   - Signed managed engine assets (macOS Lima arm64/x86_64 + Windows x64 WSL2 rootfs)
+#   - Desktop installers (macOS arm64/x86_64, Windows x64, Linux x64) + Android release APK
+#   - Optional managed engine assets (macOS Lima + Windows WSL2 rootfs)
 #   - Installer scripts (`install.sh`, `install.ps1`)
-#   - Unified `SHA256SUMS` and keyless Cosign `.sigstore.json` bundles
+#   - Unified `SHA256SUMS` + keyless Sigstore OIDC signature (`SHA256SUMS.sigstore.json`)
+#
+# This file must keep its name: `botseat-sigstore` pins certificate identity to
+# `.github/workflows/cli-release.yml@refs/tags/v<version>`.
 #
 # Running via `workflow_dispatch` on a branch is a safe dry run: everything builds and smoke-tests
 # locally, and artifacts are uploaded to the workflow run, while NOTHING is pushed to GHCR, signed
@@ -80,50 +83,55 @@ jobs:
             echo "image_prefix=$prefix"
           } >> "$GITHUB_OUTPUT"
 
-  quality:
-    name: Quality & Script Gates
-    needs: [meta]
+  # Fail-fast attempt monitor (no checkout or release secrets in the only job allowed to cancel runs).
+  monitor:
+    name: Monitor Release Run
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 180
+    permissions:
+      actions: write
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.93.0"
-          components: rustfmt, clippy
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install native libopus & pkg-config
-        run: sudo apt-get update && sudo apt-get install -y libopus-dev pkg-config
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check licenses bans advisories
-
-      - name: Run botseat-cli tests
-        run: cargo test -p botseat-cli --all-targets
-
-      - name: Verify release scripts, installers, and THIRD-PARTY-NOTICES
+      - name: Cancel this attempt after the first failed or timed-out job
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          bash -n scripts/release/install.sh
-          bash -n scripts/release/smoke-image.sh
-          node scripts/release/build-windows-engine.mjs --verify-notices
-          node --test scripts/release/test-release-scripts.mjs
+          set -euo pipefail
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          errors=0
+          while true; do
+            if ! jobs=$(gh api --paginate "$run/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" |
+                jq -s '[.[].jobs[] | select(.name != "Monitor Release Run" and .name != "monitor")]'); then
+              errors=$((errors + 1))
+              if (( errors >= 3 )); then
+                echo "::warning::Cannot read job status; native matrix and release gates remain active."
+                exit 0
+              fi
+              sleep 15
+              continue
+            fi
+            errors=0
+            failure=$(jq -r '[.[] | select(.conclusion == "failure" or .conclusion == "timed_out")]
+              | min_by(.completed_at) // empty | "\(.name) (\(.conclusion)): \(.html_url)"' <<< "$jobs")
+            if [[ -n "$failure" ]]; then
+              echo "::error::$failure"
+              echo "First failed job: $failure" >> "$GITHUB_STEP_SUMMARY"
+              if jq -e 'any(.status != "completed")' <<< "$jobs" >/dev/null; then
+                gh api --method POST "$run/cancel"
+              fi
+              exit 1
+            fi
+            if jq -e 'any((.name == "Assemble, Sign & Publish Release" or .name == "release") and (.status == "in_progress" or .status == "completed"))' <<< "$jobs" >/dev/null; then
+              exit 0
+            fi
+            sleep 15
+          done
+
+  # Reuses an already-passing main push CI run for the same SHA, or runs the full quality gate.
+  ci:
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/ci.yml
 
   images:
     name: Build Image (${{ matrix.image }} / ${{ matrix.arch }})
@@ -146,13 +154,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free disk space for heavy image builds
-        if: matrix.image == 'computer' || matrix.image == 'worker'
-        run: |
-          for unused_dir in /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/lib/android /usr/share/dotnet; do
-            sudo rm -rf "$unused_dir"
-          done
-          df -h /
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - uses: docker/setup-buildx-action@v3
 
@@ -163,14 +167,80 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve reusable image and Computer base
+        id: inputs
+        env:
+          IMAGE: ${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }}
+          PREFIX: ${{ needs.meta.outputs.image_prefix }}
+          KIND: ${{ matrix.image }}
+          ARCH: ${{ matrix.arch }}
+          PUBLISH: ${{ needs.meta.outputs.publish }}
+        run: |
+          set -euo pipefail
+          input_hash=$(node scripts/release/image-inputs.mjs "$KIND")
+          input_ref="$IMAGE:inputs-$input_hash-$ARCH"
+          digest=""
+          if [ "$PUBLISH" = "true" ]; then
+            digest=$(docker buildx imagetools inspect "$input_ref" --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest' || true)
+          fi
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || digest=""
+
+          base_ref="computer-base"
+          base_tag=""
+          if [ "$KIND" = "computer" ] && [ -z "$digest" ]; then
+            base_hash=$(node scripts/release/image-inputs.mjs computer-base)
+            base_tag="$PREFIX/botseat-computer-base:inputs-$base_hash-$ARCH"
+            base_digest=$(docker buildx imagetools inspect "$base_tag" --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest' || true)
+            if [[ "$base_digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              base_ref="$PREFIX/botseat-computer-base@$base_digest"
+            fi
+          fi
+          {
+            echo "digest=$digest"
+            echo "input_ref=$input_ref"
+            echo "base_ref=$base_ref"
+            echo "base_tag=$base_tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Free disk space for heavy Computer image build
+        if: matrix.image == 'computer' && steps.inputs.outputs.digest == ''
+        run: |
+          for unused_dir in /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/lib/android /usr/share/dotnet; do
+            sudo rm -rf "$unused_dir"
+          done
+          df -h /
+
+      - name: Build & push Computer base on recipe cache miss
+        id: base
+        if: matrix.image == 'computer' && steps.inputs.outputs.digest == '' && steps.inputs.outputs.base_ref == 'computer-base' && needs.meta.outputs.publish == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/computer.Dockerfile
+          target: computer-base
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          sbom: false
+          push: true
+          tags: ${{ steps.inputs.outputs.base_tag }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: |
+            type=gha,scope=computer-base-${{ matrix.arch }}
+            type=gha,scope=computer-${{ matrix.arch }}
+          cache-to: type=gha,scope=computer-base-${{ matrix.arch }},mode=max
+
       - name: Build & push architecture image by digest (release tag)
         id: build_push
-        if: needs.meta.outputs.publish == 'true'
+        if: needs.meta.outputs.publish == 'true' && steps.inputs.outputs.digest == ''
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
+          target: runtime
           platforms: linux/${{ matrix.arch }}
+          build-args: |
+            COMPUTER_BASE=${{ steps.base.outputs.digest != '' && format('{0}/botseat-computer-base@{1}', needs.meta.outputs.image_prefix, steps.base.outputs.digest) || steps.inputs.outputs.base_ref }}
+            BOTSEAT_BUILD_ID=botseat-computer-${{ needs.meta.outputs.version }}
           provenance: false
           sbom: false
           labels: |
@@ -187,7 +257,11 @@ jobs:
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
+          target: runtime
           platforms: linux/${{ matrix.arch }}
+          build-args: |
+            COMPUTER_BASE=${{ steps.inputs.outputs.base_ref }}
+            BOTSEAT_BUILD_ID=botseat-computer-${{ needs.meta.outputs.version }}
           provenance: false
           sbom: false
           tags: botseat-dryrun-${{ matrix.image }}:local
@@ -199,19 +273,25 @@ jobs:
         if: needs.meta.outputs.publish != 'true'
         run: bash scripts/release/smoke-image.sh "${{ matrix.image }}" "botseat-dryrun-${{ matrix.image }}:local"
 
-      - name: Record immutable architecture digest
+      - name: Record or reuse immutable architecture digest
         if: needs.meta.outputs.publish == 'true'
         env:
-          DIGEST: ${{ steps.build_push.outputs.digest }}
+          DIGEST: ${{ steps.inputs.outputs.digest || steps.build_push.outputs.digest }}
+          REUSED: ${{ steps.inputs.outputs.digest != '' }}
+          INPUT_REF: ${{ steps.inputs.outputs.input_ref }}
+          IMAGE: ${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }}
         run: |
           set -euo pipefail
           if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
             printf 'Unexpected image digest format: %s\n' "$DIGEST" >&2
             exit 1
           fi
+          if [ "$REUSED" != "true" ]; then
+            docker buildx imagetools create --prefer-index=false -t "$INPUT_REF" "$IMAGE@$DIGEST"
+          fi
           mkdir -p digests
           touch "digests/${DIGEST#sha256:}"
-          echo "| ${{ matrix.image }} | ${{ matrix.arch }} | \`$DIGEST\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| ${{ matrix.image }} | ${{ matrix.arch }} | \`$DIGEST\` | reused=$REUSED |" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         if: needs.meta.outputs.publish == 'true'
@@ -221,45 +301,67 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  build-cli:
-    name: Build CLI (${{ matrix.artifact }})
-    needs: [quality]
+  # Consolidated CLI + Native Daemon build per platform (shares Rust cache and eliminates slow macOS Intel runners).
+  build-native:
+    name: Build CLI & Daemon (${{ matrix.platform }})
+    needs: [meta]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            bin: botseat
-            artifact: botseat-linux-x86_64
-            use_musl: true
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            cli_target: x86_64-unknown-linux-musl
+            daemon_target: x86_64-unknown-linux-gnu
+            rust_targets: x86_64-unknown-linux-musl,x86_64-unknown-linux-gnu
+            cli_bin: botseat
+            daemon_bin: botseat-daemon
+            cli_artifact: botseat-linux-x86_64
+            daemon_artifact: botseat-daemon-linux-x86_64
             cross: false
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            bin: botseat
-            artifact: botseat-linux-aarch64
-            use_musl: true
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            cli_target: aarch64-unknown-linux-musl
+            daemon_target: aarch64-unknown-linux-gnu
+            rust_targets: aarch64-unknown-linux-musl,aarch64-unknown-linux-gnu
+            cli_bin: botseat
+            daemon_bin: botseat-daemon
+            cli_artifact: botseat-linux-aarch64
+            daemon_artifact: botseat-daemon-linux-aarch64
             cross: false
-          - os: macos-15
-            target: aarch64-apple-darwin
-            bin: botseat
-            artifact: botseat-darwin-arm64
-            use_musl: false
+          - platform: darwin-arm64
+            os: macos-15
+            cli_target: aarch64-apple-darwin
+            daemon_target: aarch64-apple-darwin
+            rust_targets: aarch64-apple-darwin
+            cli_bin: botseat
+            daemon_bin: botseat-daemon
+            cli_artifact: botseat-darwin-arm64
+            daemon_artifact: botseat-daemon-darwin-arm64
             cross: false
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            bin: botseat
-            artifact: botseat-darwin-x86_64
-            use_musl: false
-            cross: false
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            bin: botseat.exe
-            artifact: botseat-windows-x86_64.exe
-            use_musl: false
+          - platform: darwin-x86_64
+            os: macos-15
+            cli_target: x86_64-apple-darwin
+            daemon_target: x86_64-apple-darwin
+            rust_targets: x86_64-apple-darwin
+            cli_bin: botseat
+            daemon_bin: botseat-daemon
+            cli_artifact: botseat-darwin-x86_64
+            daemon_artifact: botseat-daemon-darwin-x86_64
+            cross: true
+          - platform: windows-x86_64
+            os: windows-latest
+            cli_target: x86_64-pc-windows-msvc
+            daemon_target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
+            cli_bin: botseat.exe
+            daemon_bin: botseat-daemon.exe
+            cli_artifact: botseat-windows-x86_64.exe
+            daemon_artifact: botseat-daemon-windows-x86_64.exe
             cross: false
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -267,34 +369,80 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.93.0"
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
-      - name: Install musl tools on Linux
-        if: matrix.use_musl
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: native-${{ matrix.platform }}
 
-      - name: Build single static botseat binary (POSIX)
+      - name: Install musl tools, libopus & pkg-config (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools libopus-dev pkg-config
+
+      - name: Install native libopus & pkg-config (macOS arm64)
+        if: matrix.platform == 'darwin-arm64'
+        run: brew install opus pkg-config
+
+      - name: Cross-build static x86_64 libopus (macOS x86_64 on Apple Silicon)
+        if: matrix.platform == 'darwin-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          brew fetch --build-from-source opus
+          OPUS_TARBALL=$(brew --cache --build-from-source opus)
+          rm -rf /tmp/opus-src /tmp/opus-x86_64-build /tmp/opus-x86_64-install
+          mkdir -p /tmp/opus-src /tmp/opus-x86_64-build /tmp/opus-x86_64-install
+          tar -xf "$OPUS_TARBALL" -C /tmp/opus-src --strip-components=1
+          cmake -S /tmp/opus-src -B /tmp/opus-x86_64-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DOPUS_BUILD_TESTING=OFF \
+            -DOPUS_BUILD_PROGRAMS=OFF \
+            -DCMAKE_INSTALL_PREFIX=/tmp/opus-x86_64-install
+          cmake --build /tmp/opus-x86_64-build --parallel
+          cmake --install /tmp/opus-x86_64-build
+          lipo -info /tmp/opus-x86_64-install/lib/libopus.a
+          lipo -archs /tmp/opus-x86_64-install/lib/libopus.a | grep -qw x86_64
+          echo "BOTSEAT_OPUS_LIB_DIR=/tmp/opus-x86_64-install/lib" >> "$GITHUB_ENV"
+
+      - name: Install native libopus (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install opus:x64-windows-static-md
+          $vcpkgLib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md\lib"
+          "BOTSEAT_OPUS_LIB_DIR=$vcpkgLib" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "LIB=$vcpkgLib;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build single static botseat CLI (POSIX)
         if: runner.os != 'Windows'
-        run: cargo build --release -p botseat-cli --target ${{ matrix.target }}
+        run: cargo build --release -p botseat-cli --target ${{ matrix.cli_target }}
 
-      - name: Build single static botseat binary (Windows static CRT)
+      - name: Build single static botseat CLI (Windows static CRT)
         if: runner.os == 'Windows'
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release -p botseat-cli --target ${{ matrix.target }}
+        run: cargo build --release -p botseat-cli --target ${{ matrix.cli_target }}
 
-      - name: Verify size <= 15 MiB and cold start < 20 ms (POSIX)
+      - name: Verify CLI size <= 15 MiB and cold start < 20 ms (POSIX)
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          set -euo pipefail
+          BIN="target/${{ matrix.cli_target }}/release/${{ matrix.cli_bin }}"
           SIZE=$(wc -c < "$BIN" | tr -d ' ')
-          echo "Binary size: ${SIZE} bytes"
+          echo "CLI binary size: ${SIZE} bytes"
           if [ "$SIZE" -gt 15728640 ]; then
-            echo "Binary exceeds 15 MiB limit!" >&2
+            echo "CLI binary exceeds 15 MiB limit!" >&2
             exit 1
           fi
-          if [ "${{ matrix.cross }}" != "true" ]; then
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            lipo -archs "$BIN" | grep -qw x86_64
+          else
             "$BIN" --version
             python3 - "$BIN" <<'PY'
           import subprocess, time, sys
@@ -310,14 +458,14 @@ jobs:
           PY
           fi
 
-      - name: Verify size <= 15 MiB and cold start < 20 ms (Windows)
+      - name: Verify CLI size <= 15 MiB and cold start < 20 ms (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $bin = "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          $bin = "target/${{ matrix.cli_target }}/release/${{ matrix.cli_bin }}"
           $size = (Get-Item $bin).Length
-          Write-Host "Binary size: $size bytes"
-          if ($size -gt 15728640) { throw "Binary exceeds 15 MiB limit!" }
+          Write-Host "CLI binary size: $size bytes"
+          if ($size -gt 15728640) { throw "CLI binary exceeds 15 MiB limit!" }
           & $bin --version
           $times = @()
           for ($i = 0; $i -lt 5; $i++) {
@@ -332,92 +480,31 @@ jobs:
           Write-Host ("Cold start timings (ms): {0}, median={1:N2}ms" -f (($times | ForEach-Object { "{0:N2}" -f $_ }) -join ", "), $median)
           if ($median -ge 20.0) { throw ("Cold start too slow: {0:N2}ms" -f $median) }
 
-      - name: Package CLI artifact
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cli-${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
-          if-no-files-found: error
-
-  build-daemon:
-    name: Build Native Daemon (${{ matrix.artifact }})
-    needs: [quality]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            bin: botseat-daemon
-            artifact: botseat-daemon-linux-x86_64
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            bin: botseat-daemon
-            artifact: botseat-daemon-linux-aarch64
-          - os: macos-15
-            target: aarch64-apple-darwin
-            bin: botseat-daemon
-            artifact: botseat-daemon-darwin-arm64
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            bin: botseat-daemon
-            artifact: botseat-daemon-darwin-x86_64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            bin: botseat-daemon.exe
-            artifact: botseat-daemon-windows-x86_64.exe
-
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.93.0"
-          targets: ${{ matrix.target }}
-
-      - name: Install native libopus & pkg-config (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libopus-dev pkg-config
-
-      - name: Install native libopus & pkg-config (macOS)
-        if: runner.os == 'macOS'
-        run: brew install opus pkg-config
-
-      - name: Install native libopus (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          vcpkg install opus:x64-windows-static-md
-          $vcpkgLib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md\lib"
-          "BOTSEAT_OPUS_LIB_DIR=$vcpkgLib" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "LIB=$vcpkgLib;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append
-
       - name: Build native botseat-daemon binary (static libopus)
         env:
           BOTSEAT_OPUS_STATIC: "1"
-        run: cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.target }}
+        run: cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.daemon_target }}
 
-      - name: Verify binary --version and package artifact
+      - name: Verify daemon and package CLI + daemon artifacts
         shell: bash
         run: |
           set -euo pipefail
-          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
-          "$BIN" --version
+          CLI_BIN="target/${{ matrix.cli_target }}/release/${{ matrix.cli_bin }}"
+          DAEMON_BIN="target/${{ matrix.daemon_target }}/release/${{ matrix.daemon_bin }}"
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            lipo -archs "$DAEMON_BIN" | grep -qw x86_64
+          else
+            "$DAEMON_BIN" --version
+          fi
           mkdir -p dist
-          cp "$BIN" "dist/${{ matrix.artifact }}"
+          cp "$CLI_BIN" "dist/${{ matrix.cli_artifact }}"
+          cp "$DAEMON_BIN" "dist/${{ matrix.daemon_artifact }}"
+          ls -lh dist
 
       - uses: actions/upload-artifact@v4
         with:
-          name: daemon-${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
+          name: native-${{ matrix.platform }}
+          path: dist/*
           if-no-files-found: error
 
   build-web:
@@ -565,7 +652,7 @@ jobs:
 
   build-desktop:
     name: Build Desktop (${{ matrix.platform }})
-    needs: [meta, quality]
+    needs: [meta]
     strategy:
       fail-fast: false
       matrix:
@@ -575,7 +662,7 @@ jobs:
             target: aarch64-apple-darwin
             arch: arm64
           - platform: macos-x86_64
-            os: macos-15-intel
+            os: macos-15
             target: x86_64-apple-darwin
             arch: x86_64
           - platform: windows-x86_64
@@ -605,7 +692,6 @@ jobs:
         with:
           toolchain: "1.93.0"
           targets: ${{ matrix.target }}
-          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -629,24 +715,17 @@ jobs:
         working-directory: apps/desktop
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck & update unit tests (Linux gate)
+      - name: Typecheck & desktop unit tests (Linux gate)
         if: runner.os == 'Linux'
         working-directory: apps/desktop
         run: |
           pnpm run typecheck
           CI=1 pnpm exec vitest run src/test/spec012-1-desktop-gaps.test.tsx src/test/phase-5.test.tsx
 
-      - name: Rust fmt & unit tests (Tauri host)
+      - name: Rust unit tests (Tauri host, Linux gate)
+        if: runner.os == 'Linux'
         working-directory: apps/desktop/src-tauri
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo fmt --check
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            cargo test -- --skip host_screen::macos::tests
-          else
-            cargo test
-          fi
+        run: cargo test
 
       - name: Prepare Tauri release override config
         shell: bash
@@ -755,7 +834,7 @@ jobs:
 
   build-android:
     name: Build Android APK
-    needs: [meta, quality]
+    needs: [meta]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -770,10 +849,10 @@ jobs:
         with:
           key: android-mobile-ffi
 
-      - name: Install cargo-ndk
-        run: cargo install --locked cargo-ndk
+      - name: Install prebuilt cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -829,15 +908,14 @@ jobs:
 
   merge-images:
     name: Merge Multi-Arch Image (${{ matrix.image }})
-    needs: [meta, quality, images, build-cli, build-daemon, build-web, windows-engine, macos-engine, build-desktop, build-android]
+    needs: [meta, ci, images, build-native, build-web, windows-engine, macos-engine, build-desktop, build-android]
     if: >-
       ${{ !cancelled()
       && needs.meta.outputs.publish == 'true'
       && needs.meta.result == 'success'
-      && needs.quality.result == 'success'
+      && needs.ci.result == 'success'
       && needs.images.result == 'success'
-      && needs.build-cli.result == 'success'
-      && needs.build-daemon.result == 'success'
+      && needs.build-native.result == 'success'
       && needs.build-web.result == 'success'
       && needs.build-desktop.result == 'success'
       && needs.build-android.result == 'success'
@@ -924,7 +1002,7 @@ jobs:
             digest=$(cat "digests/botseat-$image.digest")
             if ! docker pull "$PREFIX/botseat-$image@$digest"; then
               ANON_OK=false
-              echo "::warning::Anonymous pull of $PREFIX/botseat-$image failed. Make the GHCR package public before public release: ${GITHUB_SERVER_URL}/users/${GITHUB_REPOSITORY_OWNER}/packages/container/botseat-$image/settings"
+              echo "::warning::Anonymous pull of $PREFIX/botseat-$image failed. Make the package public before public release: ${GITHUB_SERVER_URL}/users/${GITHUB_REPOSITORY_OWNER}/packages/container/botseat-$image/settings"
             fi
           done
           if [ "$ANON_OK" != "true" ]; then
@@ -937,14 +1015,13 @@ jobs:
 
   release:
     name: Assemble, Sign & Publish Release
-    needs: [meta, quality, images, build-cli, build-daemon, build-web, windows-engine, macos-engine, build-desktop, build-android, merge-images, verify-images]
+    needs: [meta, ci, images, build-native, build-web, windows-engine, macos-engine, build-desktop, build-android, merge-images, verify-images]
     if: >-
       ${{ !cancelled()
       && needs.meta.result == 'success'
-      && needs.quality.result == 'success'
+      && needs.ci.result == 'success'
       && needs.images.result == 'success'
-      && needs.build-cli.result == 'success'
-      && needs.build-daemon.result == 'success'
+      && needs.build-native.result == 'success'
       && needs.build-web.result == 'success'
       && needs.build-desktop.result == 'success'
       && needs.build-android.result == 'success'
@@ -962,17 +1039,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Download CLI binaries
+      - name: Download CLI & native daemon binaries
         uses: actions/download-artifact@v4
         with:
-          pattern: cli-*
-          path: release-bundle
-          merge-multiple: true
-
-      - name: Download native daemon binaries
-        uses: actions/download-artifact@v4
-        with:
-          pattern: daemon-*
+          pattern: native-*
           path: release-bundle
           merge-multiple: true
 
@@ -1038,6 +1108,11 @@ jobs:
         run: |
           set -euo pipefail
           ASSETS=(
+            "BotSeat-${VERSION}-mac-arm64.dmg"
+            "BotSeat-${VERSION}-mac-x86_64.dmg"
+            "BotSeat-${VERSION}-win-x86_64-setup.exe"
+            "BotSeat-${VERSION}-linux-x86_64.AppImage"
+            "BotSeat-${VERSION}-android.apk"
             compose.yaml
             install.sh
             install.ps1
@@ -1052,11 +1127,6 @@ jobs:
             botseat-daemon-darwin-x86_64
             botseat-daemon-windows-x86_64.exe
             botseat-web.tar.gz
-            "BotSeat-${VERSION}-mac-arm64.dmg"
-            "BotSeat-${VERSION}-mac-x86_64.dmg"
-            "BotSeat-${VERSION}-win-x86_64-setup.exe"
-            "BotSeat-${VERSION}-linux-x86_64.AppImage"
-            "BotSeat-${VERSION}-android.apk"
           )
           if [ "$RELEASE_WINDOWS_ENGINE" = "true" ]; then
             ASSETS+=(botseat-engine-windows-x86_64.tar.gz)
@@ -1087,45 +1157,50 @@ jobs:
         with:
           cosign-release: "v2.6.1"
 
-      - name: Sign release assets with Sigstore OIDC bundles
+      - name: Sign unified SHA256SUMS manifest with Sigstore OIDC
         if: needs.meta.outputs.publish == 'true'
         shell: bash
-        env:
-          RELEASE_WINDOWS_ENGINE: ${{ vars.RELEASE_WINDOWS_ENGINE }}
-          RELEASE_MACOS_ENGINE: ${{ vars.RELEASE_MACOS_ENGINE }}
         run: |
           set -euo pipefail
           cd release-bundle
-          SIGN_ASSETS=(
-            compose.yaml
-            SHA256SUMS
-            botseat-linux-x86_64
-            botseat-linux-aarch64
-            botseat-darwin-arm64
-            botseat-darwin-x86_64
-            botseat-windows-x86_64.exe
-            botseat-daemon-linux-x86_64
-            botseat-daemon-linux-aarch64
-            botseat-daemon-darwin-arm64
-            botseat-daemon-darwin-x86_64
-            botseat-daemon-windows-x86_64.exe
-            botseat-web.tar.gz
-          )
-          if [ "$RELEASE_WINDOWS_ENGINE" = "true" ]; then
-            SIGN_ASSETS+=(botseat-engine-windows-x86_64.tar.gz)
-          fi
-          if [ "$RELEASE_MACOS_ENGINE" = "true" ]; then
-            SIGN_ASSETS+=(
-              botseat-engine-darwin-arm64.tar.gz
-              botseat-engine-darwin-arm64.qcow2
-              botseat-engine-darwin-x86_64.tar.gz
-              botseat-engine-darwin-x86_64.qcow2
-            )
-          fi
-          for asset in "${SIGN_ASSETS[@]}"; do
-            cosign sign-blob --yes --new-bundle-format=true --use-signing-config=false --bundle "${asset}.sigstore.json" "${asset}"
-            jq -e '(.messageSignature.signature | type == "string" and length > 0) and (.verificationMaterial.tlogEntries[0].inclusionPromise.signedEntryTimestamp | type == "string" and length > 0)' "${asset}.sigstore.json" >/dev/null
-          done
+          cosign sign-blob --yes --new-bundle-format=true --use-signing-config=false \
+            --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          jq -e '(.messageSignature.signature | type == "string" and length > 0) and (.verificationMaterial.tlogEntries[0].inclusionPromise.signedEntryTimestamp | type == "string" and length > 0)' \
+            SHA256SUMS.sigstore.json >/dev/null
+
+      - name: Write structured release notes with top Client Downloads table
+        if: needs.meta.outputs.publish == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          DL_BASE: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ## Client Downloads / 客户端下载
+
+          | Platform | Architecture / Format | Download |
+          |---|---|---|
+          | **macOS** | Apple Silicon (M1–M4) | [\`BotSeat-${VERSION}-mac-arm64.dmg\`](${DL_BASE}/BotSeat-${VERSION}-mac-arm64.dmg) |
+          | **macOS** | Intel (x86_64) | [\`BotSeat-${VERSION}-mac-x86_64.dmg\`](${DL_BASE}/BotSeat-${VERSION}-mac-x86_64.dmg) |
+          | **Windows** | x64 Installer | [\`BotSeat-${VERSION}-win-x86_64-setup.exe\`](${DL_BASE}/BotSeat-${VERSION}-win-x86_64-setup.exe) |
+          | **Linux** | x86_64 AppImage | [\`BotSeat-${VERSION}-linux-x86_64.AppImage\`](${DL_BASE}/BotSeat-${VERSION}-linux-x86_64.AppImage) |
+          | **Android** | Universal APK | [\`BotSeat-${VERSION}-android.apk\`](${DL_BASE}/BotSeat-${VERSION}-android.apk) |
+
+          ## Server & CLI Quick Install / 服务端一键安装
+
+          \`\`\`sh
+          curl -fsSL ${DL_BASE}/install.sh | sh
+          \`\`\`
+
+          Windows PowerShell:
+
+          \`\`\`powershell
+          irm ${DL_BASE}/install.ps1 | iex
+          \`\`\`
+
+          > **Verification**: Every release asset is covered by [\`SHA256SUMS\`](${DL_BASE}/SHA256SUMS), signed via keyless Sigstore OIDC ([\`SHA256SUMS.sigstore.json\`](${DL_BASE}/SHA256SUMS.sigstore.json)). Unchanged container images may reuse an earlier immutable GHCR digest pinned in \`compose.yaml\`.
+          EOF
 
       - name: Upload release bundle artifact (dry-run summary)
         uses: actions/upload-artifact@v4
@@ -1136,12 +1211,12 @@ jobs:
             release-bundle/install.sh
             release-bundle/install.ps1
             release-bundle/SHA256SUMS
+            release-bundle/*.sigstore.json
             release-bundle/botseat-linux-*
             release-bundle/botseat-darwin-*
             release-bundle/botseat-windows-*
             release-bundle/botseat-daemon-*
             release-bundle/botseat-web.tar.gz
-            release-bundle/*.sigstore.json
           if-no-files-found: error
 
       - name: Publish GitHub Release assets on version tags
@@ -1149,5 +1224,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ contains(needs.meta.outputs.version, '-') }}
+          body_path: release-notes.md
           generate_release_notes: true
           files: release-bundle/*

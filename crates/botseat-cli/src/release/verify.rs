@@ -80,6 +80,54 @@ pub fn verify_sigstore_bundle_with_root(
         .map_err(map_sigstore_err)
 }
 
+/// Verify a Sigstore bundle against `SHA256SUMS` (unified release manifest signature) with
+/// backward-compatible fallback to verifying a legacy per-asset `.sigstore.json` over `payload`.
+/// Callers MUST verify `verify_sha256_sums(sums_text, asset_name, payload)` first.
+fn verify_manifest_or_payload_sigstore_with_root(
+    bundle_bytes: &[u8],
+    sums_text: &str,
+    payload: &[u8],
+    expected_repository: &str,
+    expected_version: &str,
+    trust_root: &SigstoreTrustRoot,
+) -> CliResult<()> {
+    match verify_sigstore_bundle_with_root(
+        bundle_bytes,
+        sums_text.as_bytes(),
+        expected_repository,
+        expected_version,
+        trust_root,
+    ) {
+        Ok(()) => Ok(()),
+        Err(sums_err) => verify_sigstore_bundle_with_root(
+            bundle_bytes,
+            payload,
+            expected_repository,
+            expected_version,
+            trust_root,
+        )
+        .map_err(|_| sums_err),
+    }
+}
+
+fn verify_manifest_or_payload_sigstore(
+    bundle_bytes: &[u8],
+    sums_text: &str,
+    payload: &[u8],
+    expected_repository: &str,
+    expected_version: &str,
+) -> CliResult<()> {
+    let trust_root = SigstoreTrustRoot::embedded_public_good().map_err(map_sigstore_err)?;
+    verify_manifest_or_payload_sigstore_with_root(
+        bundle_bytes,
+        sums_text,
+        payload,
+        expected_repository,
+        expected_version,
+        &trust_root,
+    )
+}
+
 /// Full release compose verification: YAML topology + SHA256SUMS + Sigstore signature (unless `--allow-unsigned`).
 pub fn verify_compose_release(
     compose_bytes: &[u8],
@@ -105,13 +153,19 @@ pub fn verify_compose_release(
                 "Missing Sigstore signature bundle (pass `--allow-unsigned` to explicitly bypass verification).",
             )
         })?;
-        verify_sigstore_bundle(bundle, compose_bytes, expected_repository, expected_version)?;
+        verify_manifest_or_payload_sigstore(
+            bundle,
+            sums_text,
+            compose_bytes,
+            expected_repository,
+            expected_version,
+        )?;
     }
 
     Ok(digest)
 }
 
-/// Verify any release artifact (such as staged CLI binary) with SHA256SUMS + Sigstore bundle.
+/// Verify any release artifact (such as staged CLI/daemon/web asset) with SHA256SUMS + Sigstore bundle.
 pub fn verify_binary_release(
     asset_name: &str,
     payload: &[u8],
@@ -129,7 +183,13 @@ pub fn verify_binary_release(
                 format!("Missing Sigstore signature bundle for `{asset_name}`."),
             )
         })?;
-        verify_sigstore_bundle(bundle, payload, expected_repository, expected_version)?;
+        verify_manifest_or_payload_sigstore(
+            bundle,
+            sums_text,
+            payload,
+            expected_repository,
+            expected_version,
+        )?;
     }
     Ok(digest)
 }
@@ -301,5 +361,57 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn verifies_unified_sha256sums_bundle_and_legacy_per_asset_bundle() {
+        let payload = b"botseat-daemon-binary-bytes";
+        let sums = format!("{}  botseat-daemon-linux-x86_64\n", sha256_hex(payload));
+        let san = "https://github.com/jingyi0605/BotSeat/.github/workflows/cli-release.yml@refs/tags/v1.0.0";
+
+        // Unified SHA256SUMS.sigstore.json verifies cleanly.
+        let (sums_root, sums_bundle) =
+            build_synthetic_sigstore_bundle(sums.as_bytes(), san, GITHUB_ACTIONS_OIDC_ISSUER);
+        verify_sha256_sums(&sums, "botseat-daemon-linux-x86_64", payload).unwrap();
+        verify_manifest_or_payload_sigstore_with_root(
+            &sums_bundle,
+            &sums,
+            payload,
+            "jingyi0605/BotSeat",
+            "v1.0.0",
+            &sums_root,
+        )
+        .unwrap();
+
+        // Tampered SHA256SUMS fails even if payload matches tampered SHA256SUMS.
+        let tampered_payload = b"evil-binary-bytes";
+        let tampered_sums = format!(
+            "{}  botseat-daemon-linux-x86_64\n",
+            sha256_hex(tampered_payload)
+        );
+        assert!(
+            verify_manifest_or_payload_sigstore_with_root(
+                &sums_bundle,
+                &tampered_sums,
+                tampered_payload,
+                "jingyi0605/BotSeat",
+                "v1.0.0",
+                &sums_root,
+            )
+            .is_err()
+        );
+
+        // Legacy per-asset .sigstore.json (signed over payload) remains compatible.
+        let (asset_root, asset_bundle) =
+            build_synthetic_sigstore_bundle(payload, san, GITHUB_ACTIONS_OIDC_ISSUER);
+        verify_manifest_or_payload_sigstore_with_root(
+            &asset_bundle,
+            &sums,
+            payload,
+            "jingyi0605/BotSeat",
+            "v1.0.0",
+            &asset_root,
+        )
+        .unwrap();
     }
 }

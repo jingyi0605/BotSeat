@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 
 import { renderReleaseCompose } from "./render-release-compose.mjs";
 import { checkVersions, readRootVersion, setVersion } from "./version.mjs";
+import { copySources, extractStageRecipe, imageInputs } from "./image-inputs.mjs";
 import { mkdirSync, writeFileSync } from "node:fs";
 import {
   componentIds,
@@ -262,4 +263,41 @@ test("version.mjs check passes on repository and set/check catches drift", () =>
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("image-inputs hashes worker, computer, and computer-base deterministically and fails closed on globs", () => {
+  for (const kind of ["worker", "computer", "computer-base"]) {
+    const hash = imageInputs(kind, REPO_ROOT);
+    assert.match(hash, /^[a-f0-9]{64}$/, `Expected 64-hex hash for ${kind}`);
+  }
+  assert.throws(
+    () => copySources("FROM alpine\nCOPY apps/desktop/*.html ./\n"),
+    /Unsupported Docker COPY syntax/
+  );
+  const computerDf = readFileSync(join(REPO_ROOT, "docker/computer.Dockerfile"), "utf8");
+  const baseStage = extractStageRecipe(computerDf, "computer-base");
+  assert.match(baseStage, /AS computer-base/);
+  assert.doesNotMatch(baseStage, /AS runtime/);
+  assert.deepEqual(copySources(baseStage), []);
+});
+
+test("release workflows enforce unified SHA256SUMS.sigstore.json, image reuse, monitor, and CI reuse", () => {
+  const releaseYml = readFileSync(join(REPO_ROOT, ".github/workflows/cli-release.yml"), "utf8");
+  const ciYml = readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");
+  const verifyYml = readFileSync(join(REPO_ROOT, ".github/workflows/verify-images.yml"), "utf8");
+
+  assert.match(releaseYml, /uses:\s+\.\/\.github\/workflows\/ci\.yml/);
+  assert.match(releaseYml, /Monitor Release Run/);
+  assert.match(releaseYml, /scripts\/release\/image-inputs\.mjs/);
+  assert.match(releaseYml, /botseat-computer-base/);
+  assert.match(releaseYml, /build-native:/);
+  assert.match(releaseYml, /--bundle SHA256SUMS\.sigstore\.json SHA256SUMS/);
+  assert.match(releaseYml, /Client Downloads \/ 客户端下载/);
+  assert.match(releaseYml, /body_path:\s+release-notes\.md/);
+  assert.doesNotMatch(releaseYml, /SIGN_ASSETS=/);
+
+  assert.match(ciYml, /workflow_call:/);
+  assert.match(ciYml, /scripts\/release\/reuse-ci\.sh/);
+
+  assert.match(verifyYml, /scripts\/release\/image-inputs\.mjs computer-base/);
 });

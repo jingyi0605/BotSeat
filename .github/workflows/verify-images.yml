@@ -36,14 +36,41 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Reclaim runner disk space for large builds
-        if: matrix.image == 'computer' || matrix.image == 'worker'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Reclaim runner disk space for heavy Computer builds
+        if: matrix.image == 'computer'
         run: |
           for unused_dir in /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/lib/android /usr/share/dotnet; do
             sudo rm -rf "$unused_dir"
           done
 
       - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve prebuilt Computer base
+        id: base
+        if: matrix.image == 'computer'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          owner_lower=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          prefix="ghcr.io/$owner_lower"
+          hash=$(node scripts/release/image-inputs.mjs computer-base)
+          digest=$(docker buildx imagetools inspect "$prefix/botseat-computer-base:inputs-$hash-$ARCH" --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest' || true)
+          ref=computer-base
+          if [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            ref="$prefix/botseat-computer-base@$digest"
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
       - name: Verify native Docker daemon architecture
         env:
@@ -60,7 +87,9 @@ jobs:
         with:
           context: .
           file: docker/${{ matrix.image }}.Dockerfile
+          target: runtime
           platforms: linux/${{ matrix.arch }}
+          build-args: COMPUTER_BASE=${{ steps.base.outputs.ref || 'computer-base' }}
           tags: botseat-verify-${{ matrix.image }}:local
           load: true
           provenance: false
