@@ -82,6 +82,7 @@ import type {
   ImageModelRef,
   InferenceModelOption,
   InferenceProviderPreset,
+  LocalInferenceEndpoint,
   ProviderAuthSession,
   InferenceSelection,
   InferenceSettingsView,
@@ -1085,6 +1086,7 @@ export interface WorkspaceApi {
 
   // First-run onboarding: inference provider setup & first bot creation
   listInferencePresets(): Promise<InferenceProviderPreset[]>;
+  detectLocalProviders?(signal?: AbortSignal): Promise<LocalInferenceEndpoint[]>;
   getInferenceSettings(providerId?: string): Promise<InferenceSettingsView>;
   connectInferenceProvider(input: ConnectInferenceProviderInput): Promise<ConnectedInferenceProvider>;
   startProviderAuth(providerId: string, method: ProviderAuthSession["method"], createProfile?: boolean): Promise<ProviderAuthSession>;
@@ -3882,6 +3884,13 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async listInferencePresets(): Promise<InferenceProviderPreset[]> {
     return this.request<InferenceProviderPreset[]>("/api/v0/inference-provider-presets", {
       method: "GET",
+    });
+  }
+
+  async detectLocalProviders(signal?: AbortSignal): Promise<LocalInferenceEndpoint[]> {
+    return this.request<LocalInferenceEndpoint[]>("/api/v0/inference-provider-presets/local", {
+      method: "GET",
+      signal,
     });
   }
 

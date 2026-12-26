@@ -49,3 +49,43 @@ it("adds two profiles from the same template and applies only the selected profi
     expect.objectContaining({ providerId: providers[0].id, modelId: "demo-chat" }),
   );
 });
+
+it("keeps the selected local model through the settings refresh until Apply", async () => {
+  const baseUrl = "http://127.0.0.1:9010/v1";
+  const api = Object.assign(new DemoWorkspaceApi("personal"), {
+    detectLocalProviders: async () => [
+      { baseUrl, presetIds: ["llama-cpp-local"], modelIds: ["demo-chat", "local-chat"] },
+    ],
+  });
+  vi.spyOn(api, "listInferencePresets").mockResolvedValue([{
+    id: "llama-cpp-local", group: "local", name: "llama.cpp", icon: "llama-cpp",
+    endpoints: { openaiCompletions: "http://127.0.0.1:8080/v1" }, keyPolicy: "optional", keyUrl: "",
+  }]);
+  const getSettings = api.getInferenceSettings.bind(api);
+  vi.spyOn(api, "getInferenceSettings").mockImplementation(async (id) => {
+    const view = await getSettings(id);
+    if (id) view.models.push({ id: "local-chat", name: "Local Chat" });
+    return view;
+  });
+  const connect = vi.spyOn(api, "connectInferenceProvider");
+  const apply = vi.spyOn(api, "selectInferenceModel");
+  render(
+    <TooltipProvider>
+      <ModelSection api={api} settings={null} locale="en-US" onSettingsChange={vi.fn()} />
+    </TooltipProvider>,
+  );
+  const add = screen.getByRole("button", { name: "Add profile" });
+  await waitFor(() => expect(add).toBeEnabled());
+  fireEvent.click(add);
+  fireEvent.click(await screen.findByLabelText("Models found on the server"));
+  fireEvent.click(screen.getByRole("option", { name: "local-chat" }));
+  expect(connect).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+  await waitFor(() => expect(screen.getByLabelText("Model")).toHaveTextContent("Local Chat"));
+  expect(connect).toHaveBeenCalledWith(expect.objectContaining({ baseUrl, noAuth: true }));
+  expect(apply).not.toHaveBeenCalled();
+  const primary = within(add.closest<HTMLElement>(".bs-settings-group")!);
+  fireEvent.click(primary.getByRole("button", { name: "Apply" }));
+  await primary.findByText("Saved");
+  expect(apply).toHaveBeenCalledWith(expect.objectContaining({ modelId: "local-chat" }));
+});

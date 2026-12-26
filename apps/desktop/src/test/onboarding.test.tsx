@@ -356,6 +356,63 @@ describe("First-run onboarding", () => {
     }
   });
 
+  const localPreset = {
+    ...preset,
+    id: "omlx-local",
+    name: "oMLX",
+    icon: "omlx",
+    group: "local" as const,
+    endpoints: { openaiCompletions: "http://127.0.0.1:8000/v1" },
+    keyPolicy: "optional" as const,
+  };
+
+  it("prefills a detected local port and carries the chosen model through setup after confirmation", async () => {
+    const baseUrl = "http://127.0.0.1:9050/v1";
+    const api = makeApi({
+      listInferencePresets: async () => [localPreset],
+      detectLocalProviders: async () => [{
+        baseUrl, presetIds: [localPreset.id], modelIds: ["deepseek-chat", "deepseek-reasoner"],
+      }],
+    });
+    renderFlow(api);
+    fireEvent.click(await screen.findByText("自定义服务"));
+    await screen.findByLabelText("服务器发现的模型");
+    expect(screen.getByLabelText("服务商模板")).toHaveTextContent("oMLX");
+    expect(screen.getByLabelText("接口地址")).toHaveValue(baseUrl);
+    pickSelect("服务器发现的模型", "deepseek-reasoner");
+    expect(api.connectInferenceProvider).not.toHaveBeenCalled();
+    expect(api.selectInferenceModel).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "连接" }));
+    await screen.findByText(/已发现 2 个模型/);
+    expect(api.connectInferenceProvider).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "oMLX", presetId: "omlx-local", noAuth: true, baseUrl }),
+    );
+    expect(screen.getByLabelText("模型")).toHaveTextContent("DeepSeek Reasoner");
+    expect(api.selectInferenceModel).not.toHaveBeenCalled();
+  });
+
+  it("asks for the runtime on shared ports and keeps a manually edited URL on rescan", async () => {
+    const other = { ...localPreset, id: "vllm-local", name: "vLLM", icon: "vllm-color" };
+    const detect = vi.fn(async () => [{
+      baseUrl: localPreset.endpoints.openaiCompletions,
+      presetIds: [localPreset.id, other.id],
+      modelIds: ["model-a"],
+    }]);
+    const api = makeApi({ listInferencePresets: async () => [localPreset, other], detectLocalProviders: detect });
+    renderFlow(api);
+    fireEvent.click(await screen.findByText("自定义服务"));
+    await screen.findByText(/服务器上有 1 个地址/);
+    expect(screen.getByLabelText("接口地址")).toHaveValue("");
+    pickSelect("服务商模板", /vLLM/);
+    expect(screen.getByText(/多个服务商共用此端口/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "重新检测" }));
+    fireEvent.change(screen.getByLabelText("接口地址"), { target: { value: "http://localhost:8999/v1" } });
+    await waitFor(() => expect(detect).toHaveBeenCalledTimes(2));
+    expect(screen.queryByLabelText("服务器发现的模型")).toBeNull();
+    expect(screen.getByLabelText("接口地址")).toHaveValue("http://localhost:8999/v1");
+    expect(api.connectInferenceProvider).not.toHaveBeenCalled();
+  });
+
   it("updates preset protocols and clears the secret before a no-key local service", async () => {
     const local = {
       ...preset,

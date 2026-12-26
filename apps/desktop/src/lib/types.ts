@@ -1984,6 +1984,12 @@ export type InferenceApiFormat =
   | "google-generative-ai"
   | "google-interactions";
 
+export interface LocalInferenceEndpoint {
+  baseUrl: string;
+  presetIds: string[];
+  modelIds: string[];
+}
+
 export interface InferenceProviderPreset {
   id: string;
   group: "vendor" | "cloud" | "relay" | "local";

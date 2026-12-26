@@ -1,10 +1,10 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ProviderAuth } from "./ProviderAuth";
 import { KeyInput, OfferLimits } from "./ProviderFields";
 import { Button, Input, Modal, Select } from "../../components/ui";
 import { ProviderLink } from "./ProviderLink";
 import type { WorkspaceApi } from "../../lib/api-client";
-import type { InferenceProviderPreset, InferenceProviderView } from "../../lib/types";
+import type { InferenceProviderPreset, InferenceProviderView, LocalInferenceEndpoint } from "../../lib/types";
 import { ProviderIcon } from "./ProviderIcon";
 import {
   groups,
@@ -51,8 +51,19 @@ export function ProviderForm({ api, t, presets, providers, fixed, draft, onClose
     protocols.find((p) => p.format === (draft?.apiFormat ?? builtin?.apiFormat)) ?? formats(preset)[0],
   );
   const [name, setName] = useState(draft?.name ?? (preset ? presetName(preset, t) : ""));
+  const [local, setLocal] = useState<LocalInferenceEndpoint[]>([]);
+  const [checking, setChecking] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [modelId, setModelId] = useState("");
+  const edited = useRef(false);
+  const detect = !fixed && !draft && !!api.detectLocalProviders && presets.some((p) => p.group === "local");
   const [manualUrl, setManualUrl] = useState(draft?.baseUrl);
-  const url = manualUrl ?? builtin?.baseUrl ?? preset?.endpoints[protocol.key] ?? "";
+  const byPreset = new Map(local.flatMap((entry) => entry.presetIds.map((id) => [id, entry] as const)));
+  const detected = byPreset.get(templateId);
+  const defaultUrl = protocol.key === "openaiCompletions" ? detected?.baseUrl : undefined;
+  const url = manualUrl ?? defaultUrl ?? builtin?.baseUrl ?? preset?.endpoints[protocol.key] ?? "";
+  const matches = defaultUrl && url.trim() === defaultUrl ? detected : undefined;
+  const selectedModel = matches?.modelIds.includes(modelId) ? modelId : matches?.modelIds[0];
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -64,13 +75,50 @@ export function ProviderForm({ api, t, presets, providers, fixed, draft, onClose
     (oauth || (url.trim() && (keyless || optional || key.trim())))
   );
 
+  useEffect(() => {
+    if (!detect || !api.detectLocalProviders) return;
+    const controller = new AbortController();
+    setChecking(true);
+    void api
+      .detectLocalProviders(controller.signal)
+      .then((entries) => {
+        if (controller.signal.aborted) return;
+        setLocal(entries);
+        // Never infer the runtime from a shared port or replace an in-progress edit.
+        const only = entries.length === 1 && entries[0].presetIds.length === 1 ? entries[0] : undefined;
+        if (only && !edited.current && presets.some((p) => p.id === only.presetIds[0])) {
+          selectPreset(only.presetIds[0]);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setLocal([]);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setChecking(false);
+      });
+    return () => controller.abort();
+  }, [api, detect, attempt]);
+
+  function modelCount(entry: LocalInferenceEndpoint) {
+    return t("aiLocalCount").replace("{count}", String(entry.modelIds.length));
+  }
+
+  function localStatus() {
+    if (checking) return t("aiLocalChecking");
+    if (matches) return matches.presetIds.length > 1 ? t("aiLocalShared") : modelCount(matches);
+    if (!templateId && local.length) return t("aiLocalFound").replace("{count}", String(local.length));
+    return t("aiLocalUnavailable");
+  }
+
   function templateOption(p: InferenceProviderPreset, group: string) {
+    const entry = byPreset.get(p.id);
     return {
       value: p.id,
       label: presetName(p, t),
       icon: <ProviderIcon icon={p.icon} />,
       group,
       keywords: p.id,
+      description: entry ? `:${new URL(entry.baseUrl).port} · ${modelCount(entry)}` : undefined,
     };
   }
 
@@ -88,6 +136,7 @@ export function ProviderForm({ api, t, presets, providers, fixed, draft, onClose
     setName(candidate);
     setProtocol(first);
     setManualUrl(undefined);
+    setModelId("");
     setKey("");
     setAccepted(false);
     setError("");
@@ -110,6 +159,7 @@ export function ProviderForm({ api, t, presets, providers, fixed, draft, onClose
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!valid || busy) return;
+    edited.current = true;
     if (oauth) return setAuthorizing(true);
     setBusy(true);
     setError("");
@@ -128,7 +178,7 @@ export function ProviderForm({ api, t, presets, providers, fixed, draft, onClose
       onReady({
         ...result,
         draft: { ...settings, providerId: result.id },
-        recommended: builtin?.recommendedModels,
+        recommended: selectedModel ? [selectedModel] : builtin?.recommendedModels,
         icon: icon ?? "generic-openai-chat",
         pinned: fixed?.offer.model,
         autoTest: !!fixed,
@@ -160,7 +210,13 @@ export function ProviderForm({ api, t, presets, providers, fixed, draft, onClose
         </>
       }
     >
-      <form id="ai-provider-form" onSubmit={submit}>
+      <form
+        id="ai-provider-form"
+        onSubmit={submit}
+        onChangeCapture={() => {
+          edited.current = true;
+        }}
+      >
         <fieldset disabled={busy} className="flex flex-col gap-4 min-w-0">
           {fixed ? (
             <OfferLimits offer={fixed.offer} t={t} />
@@ -179,6 +235,9 @@ export function ProviderForm({ api, t, presets, providers, fixed, draft, onClose
                   emptyText={t("aiNoMatches")}
                   options={[
                     { value: "", label: t("aiCustomEndpoint") },
+                    ...presets
+                      .filter((p) => byPreset.has(p.id))
+                      .map((p) => templateOption(p, t("aiLocalMatches"))),
                     ...builtins.map((p) => ({
                       value: p.id,
                       label: p.displayName,
@@ -188,13 +247,34 @@ export function ProviderForm({ api, t, presets, providers, fixed, draft, onClose
                     })),
                     ...groups.flatMap(([group, label]) =>
                       presets
-                        .filter((p) => p.group === group && formats(p).length)
+                        .filter((p) => p.group === group && formats(p).length && !byPreset.has(p.id))
                         .map((p) => templateOption(p, t(label))),
                     ),
                   ]}
-                  onValueChange={selectPreset}
+                  onValueChange={(id) => {
+                    edited.current = true;
+                    selectPreset(id);
+                  }}
                 />
               </div>
+              {detect &&
+                ((!templateId && !url) ||
+                  (preset?.group === "local" && protocol.key === "openaiCompletions" && !manualUrl)) && (
+                  <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                    <span role="status" className="min-w-0 flex-1">
+                      {localStatus()}
+                    </span>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      disabled={checking}
+                      onClick={() => setAttempt((n) => n + 1)}
+                    >
+                      {t("aiLocalRescan")}
+                    </Button>
+                  </div>
+                )}
               <Input
                 label={t("onbProviderNameLabel")}
                 maxLength={100}
@@ -213,6 +293,7 @@ export function ProviderForm({ api, t, presets, providers, fixed, draft, onClose
                       disabled={busy || !!builtin}
                       options={formats(preset).map((p) => ({ value: p.format, label: p.name }))}
                       onValueChange={(nextFormat) => {
+                        edited.current = true;
                         const next = protocols.find((p) => p.format === nextFormat)!;
                         setProtocol(next);
                         if (preset) setManualUrl(undefined);
@@ -226,6 +307,24 @@ export function ProviderForm({ api, t, presets, providers, fixed, draft, onClose
                     value={url}
                     onChange={(e) => setManualUrl(e.target.value)}
                   />
+                  {matches && selectedModel && (
+                    <div>
+                      <span className="bs-onb-label">{t("aiLocalDetected")}</span>
+                      <Select
+                        aria-label={t("aiLocalDetected")}
+                        className="bs-onb-select"
+                        value={selectedModel}
+                        searchable
+                        searchPlaceholder={t("aiSearch")}
+                        emptyText={t("aiNoMatches")}
+                        options={matches.modelIds.map((id) => ({ value: id, label: id }))}
+                        onValueChange={(id) => {
+                          edited.current = true;
+                          setModelId(id);
+                        }}
+                      />
+                    </div>
+                  )}
                 </>
               )}
             </>
@@ -246,7 +345,10 @@ export function ProviderForm({ api, t, presets, providers, fixed, draft, onClose
               url={preset?.keyUrl ?? keyLinks[templateId]}
               optional={optional}
               value={key}
-              onChange={setKey}
+              onChange={(value) => {
+                if (value && preset?.group === "local") setManualUrl(url);
+                setKey(value);
+              }}
             />
           )}
           {error && (
