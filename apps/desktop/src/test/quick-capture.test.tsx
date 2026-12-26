@@ -3,9 +3,9 @@ import { describe, expect, it, vi } from "vitest";
 import { QuickCapture, captureDraft } from "../features/outcomes/QuickCapture";
 import { OutcomesView } from "../features/outcomes/OutcomesView";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
-import { HttpWorkspaceApi } from "../lib/api-client";
+import { HttpWorkspaceApi, type WorkspaceApi } from "../lib/api-client";
 
-async function fixture() {
+async function fixture(anchor: HTMLElement | null = null) {
   const api = new DemoWorkspaceApi("personal");
   const bots = (await api.getClientBootstrap()).bots;
   const props = {
@@ -15,9 +15,8 @@ async function fixture() {
     onNavigate: vi.fn(),
     api,
     bots,
-    pending: 2,
     paused: false,
-    anchor: null,
+    anchor,
     locale: "en-US" as const,
   };
   render(<QuickCapture {...props} />);
@@ -49,7 +48,6 @@ describe("Quick capture", () => {
   it("keeps a failed draft and reuses its request id", async () => {
     const { input, api, onCreated } = await fixture();
     const submit = vi.spyOn(api, "createOutcomeIntake").mockRejectedValueOnce(new Error("offline"));
-    fireEvent.click(screen.getByRole("button", { name: "New to-do" }));
     fireEvent.change(input, { target: { value: "Review budget" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(await screen.findByRole("alert")).toHaveTextContent("offline");
@@ -61,7 +59,7 @@ describe("Quick capture", () => {
       "Review budget",
       expect.any(String),
       [],
-      expect.objectContaining({ kind: "todo" }),
+      expect.objectContaining({ kind: "auto" }),
     );
   });
   it("selects the first mentioned bot and keeps unknown mentions and long text", async () => {
@@ -71,15 +69,66 @@ describe("Quick capture", () => {
     expect(draft.bot.id).toBe(bots[1].id);
     expect(draft.body).toEqual(body);
   });
-  it.each([
-    ["Calendar", "calendar"],
-    ["Routines", "routines"],
-    ["Decision Inbox 2", "inbox"],
-    ["Library", "library"],
-  ])("opens %s from the plus menu", async (label, destination) => {
-    const { onNavigate } = await fixture();
-    fireEvent.click(screen.getByRole("button", { name: label }));
-    expect(onNavigate).toHaveBeenCalledWith(destination);
+  it("keeps only New Bot and New group chat in the plus menu", async () => {
+    const demo = new DemoWorkspaceApi("personal");
+    const api: WorkspaceApi = Object.assign(demo, {
+      createGroup: vi.fn().mockResolvedValue("ch-group-1"),
+    });
+    const bots = (await api.getClientBootstrap()).bots;
+    const onClose = vi.fn();
+    const onNavigate = vi.fn();
+    render(
+      <QuickCapture
+        open
+        onClose={onClose}
+        onCreated={vi.fn()}
+        onNavigate={onNavigate}
+        api={api}
+        bots={bots}
+        paused={false}
+        anchor={null}
+        locale="en-US"
+      />,
+    );
+    expect(screen.getByRole("button", { name: "New Bot" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "New group chat" })).toBeVisible();
+    for (const removed of [
+      "New goal",
+      "New to-do",
+      "Calendar",
+      "Routines",
+      "Decision Inbox",
+      "Library",
+      "Plugin Center",
+    ]) {
+      expect(screen.queryByRole("button", { name: removed })).toBeNull();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "New group chat" }));
+    expect(screen.getByRole("textbox", { name: "Group name" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "New group chat" }));
+    fireEvent.click(screen.getByRole("button", { name: "New Bot" }));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onNavigate).toHaveBeenCalledWith("bot");
+  });
+  it("aligns the pop-up top-left corner under the + button at full width", async () => {
+    const anchor = document.createElement("button");
+    vi.spyOn(anchor, "getBoundingClientRect").mockReturnValue({
+      x: 212,
+      y: 18,
+      left: 212,
+      right: 240,
+      top: 18,
+      bottom: 46,
+      width: 28,
+      height: 28,
+      toJSON: () => ({}),
+    });
+    await fixture(anchor);
+    const dialog = screen.getByRole("dialog");
+    expect(Number.parseFloat(dialog.style.left)).toBe(212);
+    expect(Number.parseFloat(dialog.style.width)).toBe(316);
+    expect(Number.parseFloat(dialog.style.top)).toBe(52);
+    expect(dialog.style.transformOrigin).toBe("top left");
   });
   it("routes explicit creation separately from triage", async () => {
     const fetchImpl = vi.fn(

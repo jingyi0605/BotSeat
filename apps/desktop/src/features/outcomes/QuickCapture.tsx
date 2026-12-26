@@ -1,26 +1,43 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import {
-  ArrowUp,
-  Blocks,
-  Bot,
-  CalendarClock,
-  CalendarDays,
-  CheckSquare,
-  FolderOpen,
-  Inbox,
-  Paperclip,
-  Target,
-  Users,
-  X,
-} from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { ArrowUp, Bot, Paperclip, Users, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import type { BotSummary } from "../../lib/types";
 
-type Mode = "auto" | "standard" | "todo" | "group";
-type Destination = "bot" | "calendar" | "routines" | "inbox" | "library" | "plugins";
+type Mode = "auto" | "group";
+type Destination = "bot";
+
+const VIEWPORT_MARGIN = 8;
+const DEFAULT_WIDTH = 316;
+
+interface PopupLayout {
+  left: number;
+  top: number;
+  width: number;
+}
+
+function computePopupLayout(anchor: HTMLElement | null): PopupLayout {
+  const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1024;
+  const maxViewportWidth = Math.max(0, viewportWidth - VIEWPORT_MARGIN * 2);
+  const width = Math.min(DEFAULT_WIDTH, maxViewportWidth);
+  const rect = anchor?.getBoundingClientRect();
+  if (rect && rect.width > 0 && rect.height > 0) {
+    const maxLeft = Math.max(VIEWPORT_MARGIN, viewportWidth - VIEWPORT_MARGIN - width);
+    const left = Math.min(maxLeft, Math.max(VIEWPORT_MARGIN, Math.round(rect.left)));
+    return {
+      left,
+      top: Math.round(rect.bottom + 6),
+      width,
+    };
+  }
+  return {
+    left: VIEWPORT_MARGIN,
+    top: 52,
+    width,
+  };
+}
 
 interface Props {
   open: boolean;
@@ -31,7 +48,6 @@ interface Props {
   locale: Locale;
   paused: boolean;
   bots: BotSummary[];
-  pending: number;
   anchor: HTMLElement | null;
 }
 
@@ -59,7 +75,6 @@ export function QuickCapture({
   locale,
   paused,
   bots,
-  pending,
   anchor,
 }: Props) {
   const t = (key: AppMessageKey) => translate(locale, key);
@@ -69,7 +84,7 @@ export function QuickCapture({
   const [files, setFiles] = useState<File[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [position, setPosition] = useState({ left: 10, top: 52 });
+  const [layout, setLayout] = useState<PopupLayout>(() => computePopupLayout(anchor));
   const input = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const requestId = useRef("");
@@ -80,11 +95,10 @@ export function QuickCapture({
       mounted.current = false;
     };
   }, []);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
     const update = () => {
-      const rect = anchor?.getBoundingClientRect();
-      setPosition({ left: Math.max(8, (rect?.right || 0) - 316), top: (rect?.bottom || 46) + 6 });
+      setLayout(computePopupLayout(anchor));
     };
     update();
     window.addEventListener("resize", update);
@@ -97,8 +111,6 @@ export function QuickCapture({
   const menu = mode === "auto" && empty;
   const labels = {
     auto: "captureAuto",
-    standard: "addMenuNewOutcome",
-    todo: "captureTodo",
     group: "captureGroup",
   } as const;
   function changed() {
@@ -123,15 +135,9 @@ export function QuickCapture({
     busy ||
     !api ||
     paused ||
-    (group
-      ? !text.trim() || members.length === 0
-      : !draft.body && (mode !== "auto" || !files.length));
+    (group ? !text.trim() || members.length === 0 : !draft.body && !files.length);
   async function submit() {
     if (disabled || !api) return;
-    if (mode === "standard" && !draft.bot) {
-      setError(t("captureNeedsBot"));
-      return;
-    }
     setBusy(true);
     setError("");
     try {
@@ -154,11 +160,11 @@ export function QuickCapture({
           });
         }
         if (!mounted.current) return;
-        const bot = mode === "todo" ? draft.mentioned : draft.bot;
+        const bot = draft.bot;
         const result = await api.createOutcomeIntake(draft.body, bot?.name ?? "", attachments, {
           clientRequestId: requestId.current,
           botId: bot?.id,
-          kind: mode,
+          kind: "auto",
         });
         outcomeId = result.id;
       }
@@ -179,13 +185,6 @@ export function QuickCapture({
   const actions = [
     ["bot", "addMenuNewBot", Bot],
     ["group", "captureGroup", Users],
-    ["standard", "addMenuNewOutcome", Target],
-    ["todo", "captureTodo", CheckSquare],
-    ["calendar", "goalCalendar", CalendarDays],
-    ["routines", "navRoutines", CalendarClock],
-    ["inbox", "navInbox", Inbox],
-    ["library", "navLibrary", FolderOpen],
-    ["plugins", "navPlugins", Blocks],
   ] as const;
   return (
     <Dialog.Root
@@ -198,8 +197,16 @@ export function QuickCapture({
         <Dialog.Overlay className="fixed inset-0 z-[var(--z-popover)]" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="bs-glass-overlay bs-menu fixed overflow-y-auto w-[min(316px,calc(100vw-16px))]"
-          style={{ ...position, maxHeight: "calc(100dvh - 72px)" }}
+          data-side="bottom"
+          className="bs-glass-overlay bs-menu fixed overflow-y-auto min-w-0"
+          style={{
+            left: layout.left,
+            top: layout.top,
+            width: layout.width,
+            minWidth: 0,
+            transformOrigin: "top left",
+            maxHeight: `calc(100dvh - ${layout.top + 16}px)`,
+          }}
           onOpenAutoFocus={(e) => {
             e.preventDefault();
             input.current?.focus();
@@ -330,12 +337,12 @@ export function QuickCapture({
             actions.map(([id, label, Icon]) =>
               id === "group" && !api?.createGroup ? null : (
                 <div key={id}>
-                  {(id === "bot" || id === "calendar") && <div className="bs-menu-separator" />}
+                  {id === "bot" && <div className="bs-menu-separator" />}
                   <button
                     className="bs-menu-item w-full hover:bg-[var(--bg-surface-active)] focus-visible:bg-[var(--bg-surface-active)] max-md:min-h-11"
                     disabled={busy}
                     onClick={() => {
-                      if (id === "standard" || id === "todo" || id === "group") switchMode(id);
+                      if (id === "group") switchMode("group");
                       else {
                         onClose();
                         onNavigate(id);
@@ -346,7 +353,6 @@ export function QuickCapture({
                       <Icon strokeWidth={1.75} />
                     </span>
                     {t(label)}
-                    {id === "inbox" && pending > 0 && <span className="ml-auto">{pending}</span>}
                   </button>
                 </div>
               ),

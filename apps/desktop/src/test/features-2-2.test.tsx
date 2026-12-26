@@ -264,11 +264,9 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
         onClose={() => {}}
         onNavigate={() => {}}
         paused={false}
-        pending={0}
         anchor={null}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "新建目标" }));
     const intentInput = screen.getByRole("textbox");
     fireEvent.change(intentInput, { target: { value: "自动整理 Q1 客户续约风险清单" } });
     fireEvent.keyDown(intentInput, { key: "Enter" });

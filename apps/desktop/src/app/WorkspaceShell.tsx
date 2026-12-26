@@ -664,7 +664,6 @@ export function WorkspaceShell({
   } = useAuth();
   const {
     snapshot,
-    activity,
     loading,
     loadError,
     cursor,
@@ -1501,8 +1500,16 @@ export function WorkspaceShell({
                   </IconButton>
                 </Tooltip>
                 <Tooltip content={t("captureTitle")} shortcut={formatBindingForDisplay(shortcuts.bindings.quickCapture)}>
-                  <IconButton ref={addButton} label={t("addMenuLabel")} size="sm" nativeTitle={false}
-                    aria-haspopup="dialog" aria-expanded={captureOpen} onClick={() => setCaptureOpen(true)}>
+                  <IconButton
+                    ref={addButton}
+                    label={t("addMenuLabel")}
+                    size="sm"
+                    nativeTitle={false}
+                    aria-haspopup="dialog"
+                    aria-expanded={captureOpen}
+                    className={captureOpen ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]" : undefined}
+                    onClick={() => setCaptureOpen(true)}
+                  >
                     <Plus strokeWidth={1.75} />
                   </IconButton>
                 </Tooltip>
@@ -1923,16 +1930,12 @@ export function WorkspaceShell({
 
       <QuickCapture key={session?.authScope} open={captureOpen} onClose={() => setCaptureOpen(false)}
         api={api} locale={locale} paused={enterprisePaused} bots={snapshot?.bots ?? []}
-        pending={activity?.needsMeCount ?? 0} anchor={addButton.current}
+        anchor={addButton.current}
         onNavigate={(destination) => {
           if (destination === "bot") {
             setCreateBotError(null);
             setCreateBotOpen(true);
-          } else if (destination === "plugins") setPluginsOpen(true);
-          else if (destination === "calendar") {
-            setGoalTarget({calendar:true});
-            setActiveSection("outcomes");
-          } else setActiveSection(destination);
+          }
           closeSidebarOnMobile();
         }}
         onCreated={({channelId, outcomeId}) => {
