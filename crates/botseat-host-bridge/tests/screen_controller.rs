@@ -215,6 +215,51 @@ async fn stability_wait_detects_quiet_and_times_out_on_continuous_animation() {
 }
 
 #[tokio::test]
+async fn idle_startup_and_disconnect_leave_local_input_alone() {
+    let plat = Arc::new(FakeHostScreenPlatform::new());
+    let ctrl = ScreenController::new(
+        ScreenControllerConfig::new("machine-1", "Mac"),
+        plat.clone(),
+    );
+
+    ctrl.set_screen_enabled(false).await;
+    ctrl.set_screen_enabled(false).await;
+    ctrl.on_relay_disconnected().await;
+
+    assert_eq!(ctrl.session_state().await, ScreenSessionState::Idle);
+    assert_eq!(plat.release_all_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn disabling_screen_control_releases_input_during_a_drag() {
+    let plat = Arc::new(FakeHostScreenPlatform::new());
+    let ctrl = ScreenController::new(
+        ScreenControllerConfig::new("machine-1", "Mac"),
+        plat.clone(),
+    );
+    ctrl.execute_host_screen(
+        "bot",
+        "capture",
+        &input_for(empty_step(HostScreenActionKind::Screenshot)),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    plat.with_mut(|p| p.step_delay_ms = 10);
+    let mut drag = empty_step(HostScreenActionKind::Drag);
+    drag.path = Some(vec![(640.0, 360.0), (700.0, 400.0)]);
+    let input = input_for(drag);
+    let action = ctrl.execute_host_screen("bot", "drag", &input, CancellationToken::new());
+    tokio::pin!(action);
+    // Interrupt the pending drag before its normal completion can release the button.
+    assert!(futures_util::poll!(&mut action).is_pending());
+    ctrl.set_screen_enabled(false).await;
+    assert_eq!(plat.release_all_count.load(Ordering::SeqCst), 1);
+    assert_eq!(action.await.unwrap_err().code(), "screen_off");
+}
+
+#[tokio::test]
 async fn screen_controller_full_safety_state_machine_and_voice_epoch_fencing() {
     let plat = Arc::new(FakeHostScreenPlatform::new());
     let stream = Arc::new(HostScreenFrameStream::new(false));

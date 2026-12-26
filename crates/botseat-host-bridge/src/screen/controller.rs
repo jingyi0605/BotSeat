@@ -366,21 +366,23 @@ impl ScreenController {
     }
 
     async fn abort_session_to_idle(&self, reason: &str) {
-        let (cancel_tok, had_monitor) = {
+        let (cancel_tok, had_monitor, was_driving) = {
             let mut st = self.state.lock().await;
             st.session_state = ScreenSessionState::Idle;
             st.voice_session = None;
             st.bot_frames.clear();
-            st.drive_in_progress = false;
+            let was_driving = std::mem::take(&mut st.drive_in_progress);
             st.takeover_triggered = false;
-            let had = st.input_monitor_installed;
-            st.input_monitor_installed = false;
-            (st.active_run_cancel.take(), had)
+            let had_monitor = std::mem::take(&mut st.input_monitor_installed);
+            (st.active_run_cancel.take(), had_monitor, was_driving)
         };
         if let Some(tok) = cancel_tok {
             tok.cancel();
         }
-        self.platform.release_all_inputs().await;
+        // Applying disabled preferences at startup must leave the user's input alone.
+        if was_driving {
+            self.platform.release_all_inputs().await;
+        }
         if had_monitor {
             self.platform.uninstall_input_monitor().await;
         }

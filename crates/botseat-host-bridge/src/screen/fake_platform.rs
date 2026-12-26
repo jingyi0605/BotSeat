@@ -97,6 +97,13 @@ impl FakeHostScreenPlatform {
             .recorded_events
             .clone()
     }
+
+    async fn wait_for_step_delay(&self) {
+        let delay = self.with_mut(|p| p.step_delay_ms);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    }
 }
 
 pub fn solid_rgba_frame(width: u32, height: u32, rgba: [u8; 4]) -> RawRgbaFrame {
@@ -213,14 +220,7 @@ impl HostScreenPlatform for FakeHostScreenPlatform {
         count: u32,
         _modifiers: &[String],
     ) -> Result<(), CoreError> {
-        let delay = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .step_delay_ms;
-        if delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-        }
+        self.wait_for_step_delay().await;
         self.drive_call_count.fetch_add(1, Ordering::SeqCst);
         self.inner
             .lock()
@@ -247,6 +247,7 @@ impl HostScreenPlatform for FakeHostScreenPlatform {
         points: &[(f64, f64)],
         hold_duration_ms: u64,
     ) -> Result<(), CoreError> {
+        self.wait_for_step_delay().await;
         self.drive_call_count.fetch_add(1, Ordering::SeqCst);
         self.inner
             .lock()
