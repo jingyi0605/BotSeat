@@ -6,8 +6,10 @@ import '../design_system/design_system.dart';
 import '../dev/stage1_harness.dart';
 import '../features/account/account_screen.dart';
 import '../features/auth/sign_in_screen.dart';
+import '../features/bot_details/bot_computer_viewer_screen.dart';
 import '../features/bot_details/bot_details_screen.dart';
 import '../features/bot_details/bot_memory_and_library_screens.dart';
+import '../features/bot_details/bot_run_detail_screen.dart';
 import '../features/bot_details/bot_settings_screen.dart';
 import '../features/chat/chat_screen.dart';
 import '../features/conversation/conversation_profile_screen.dart';
@@ -177,7 +179,10 @@ abstract final class AppRouter {
         }
         return SpatialDepthPageRoute<void>(
           settings: settings,
-          builder: (_) => BotDetailsScreen(botId: match.id ?? 'bot-researcher'),
+          builder: (_) => BotDetailsScreen(
+            botId: match.id ?? 'bot-researcher',
+            initialTab: match.query['tab'],
+          ),
         );
 
       case AppRoutes.botSettings:
@@ -201,7 +206,17 @@ abstract final class AppRouter {
       case AppRoutes.botComputer:
         return SpatialDepthPageRoute<void>(
           settings: settings,
-          builder: (_) => BotDetailsScreen(botId: match.id ?? 'bot-researcher'),
+          builder: (_) => BotComputerViewerScreen(botId: match.id ?? 'bot-researcher'),
+        );
+
+      case AppRoutes.botRunDetail:
+        return SpatialDepthPageRoute<void>(
+          settings: settings,
+          builder: (_) => BotRunDetailScreen(
+            botId: match.id ?? 'bot-researcher',
+            runId: match.params['runId'] ?? '',
+            initialTask: args is ActivityRunRecord ? args : null,
+          ),
         );
 
       case AppRoutes.routines:

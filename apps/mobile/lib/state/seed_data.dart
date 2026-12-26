@@ -25,6 +25,9 @@ class AppSeed {
     required this.routines,
     required this.memories,
     required this.tasks,
+    this.runLogs = const <String, List<ActivityRunRecord>>{},
+    this.runDetails = const <String, ActivityRunDetail>{},
+    this.computers = const <CloudComputerInfo>[],
     required this.providers,
     required this.tokenUsage,
     required this.settings,
@@ -48,6 +51,9 @@ class AppSeed {
   final List<RoutineItem> routines;
   final List<BotMemory> memories;
   final List<ActiveTask> tasks;
+  final Map<String, List<ActivityRunRecord>> runLogs;
+  final Map<String, ActivityRunDetail> runDetails;
+  final List<CloudComputerInfo> computers;
   final List<ModelProviderSummary> providers;
   final TokenUsageSummary tokenUsage;
   final AppSettingsValues settings;
@@ -94,6 +100,12 @@ class AppSeed {
         roleTag: LocalizedText('调研', 'Research'),
         pinned: true,
         working: true,
+        model: 'Claude Opus 5.5',
+        modelProviderId: 'anthropic',
+        modelId: 'claude-opus-5.5',
+        modelReasoning: 'high',
+        effectiveModelLabel: 'Claude Opus 5.5',
+        instructions: '你是团队的研究员。先给结论，再列依据和来源链接；数字统一换算成人民币和美元两种口径；不确定时明确说明，不要编造。',
         memoryCount: 128,
         libraryCount: 36,
       ),
@@ -101,8 +113,8 @@ class AppSeed {
         id: 'bot-engineer',
         name: LocalizedText('工程师', 'Engineer'),
         avatar: BotAvatarSpec(BotAvatarColor.cyan, BotAvatarShape.visor),
-        description: LocalizedText('负责构建、测试与发布流水线，改动前先说明影响范围。',
-            'Builds, tests and ships — explains the blast radius before every change.'),
+        description: LocalizedText(
+            '负责构建、测试与发布流水线，改动前先说明影响范围。', 'Builds, tests and ships — explains the blast radius before every change.'),
         roleTag: LocalizedText('研发', 'Dev'),
         pinned: true,
         working: true,
@@ -115,6 +127,7 @@ class AppSeed {
         avatar: BotAvatarSpec(BotAvatarColor.purple, BotAvatarShape.round),
         description: LocalizedText('整理周报、跟进合同续约与团队日程。', 'Weekly reports, contract renewals and team schedules.'),
         pinned: true,
+        isPrimary: true,
         memoryCount: 54,
         libraryCount: 18,
       ),
@@ -122,8 +135,8 @@ class AppSeed {
         id: 'bot-home',
         name: LocalizedText('家居管家', 'Home Keeper'),
         avatar: BotAvatarSpec(BotAvatarColor.green, BotAvatarShape.capsule),
-        description: LocalizedText('通过 Home Assistant 照看家里的温度、窗帘与安防。',
-            'Looks after temperature, blinds and security through Home Assistant.'),
+        description: LocalizedText(
+            '通过 Home Assistant 照看家里的温度、窗帘与安防。', 'Looks after temperature, blinds and security through Home Assistant.'),
         section: ConversationSection.life,
         pinned: true,
         memoryCount: 40,
@@ -190,8 +203,8 @@ class AppSeed {
         title: LocalizedText('工程师', 'Engineer'),
         botIds: <String>['bot-engineer'],
         tag: LocalizedText('研发', 'Dev'),
-        lastMessage: LocalizedText('构建已通过，已推送到 staging 分支，等你确认上线。',
-            'Build passed and pushed to staging — waiting for your go-live call.'),
+        lastMessage: LocalizedText(
+            '构建已通过，已推送到 staging 分支，等你确认上线。', 'Build passed and pushed to staging — waiting for your go-live call.'),
         timeLabel: LocalizedText.same('09:20'),
         unread: 2,
       ),
@@ -208,8 +221,8 @@ class AppSeed {
         id: 'conv-sales',
         title: LocalizedText('销售', 'Sales'),
         botIds: <String>['bot-sales'],
-        lastMessage: LocalizedText('已把 12 位潜在客户的跟进邮件放进草稿，等你审阅。',
-            'Follow-up emails for 12 leads are drafted and waiting for review.'),
+        lastMessage: LocalizedText(
+            '已把 12 位潜在客户的跟进邮件放进草稿，等你审阅。', 'Follow-up emails for 12 leads are drafted and waiting for review.'),
         timeLabel: LocalizedText('周二', 'Tue'),
       ),
       ConversationSummary(
@@ -217,16 +230,16 @@ class AppSeed {
         title: LocalizedText('财务', 'Finance'),
         botIds: <String>['bot-finance'],
         tag: LocalizedText('预算', 'Budget'),
-        lastMessage: LocalizedText('2027 预算表已更新 Q1 采购口径，请核对差旅项。',
-            'The 2027 budget now uses the Q1 procurement basis — please check travel.'),
+        lastMessage: LocalizedText(
+            '2027 预算表已更新 Q1 采购口径，请核对差旅项。', 'The 2027 budget now uses the Q1 procurement basis — please check travel.'),
         timeLabel: LocalizedText('周一', 'Mon'),
       ),
       ConversationSummary(
         id: 'conv-legal',
         title: LocalizedText('法务审阅', 'Legal Review'),
         botIds: <String>['bot-legal'],
-        lastMessage: LocalizedText('Acme 年度合同有 2 处数据驻留条款建议修订。',
-            'Two data-residency clauses in the Acme annual contract need revision.'),
+        lastMessage: LocalizedText(
+            'Acme 年度合同有 2 处数据驻留条款建议修订。', 'Two data-residency clauses in the Acme annual contract need revision.'),
         timeLabel: LocalizedText.same('12/21'),
         unread: 1,
       ),
@@ -235,8 +248,8 @@ class AppSeed {
         title: LocalizedText('家居管家', 'Home Keeper'),
         botIds: <String>['bot-home'],
         section: ConversationSection.life,
-        lastMessage: LocalizedText('客厅 22°C，已按你的习惯在 23:00 关好窗帘。',
-            'Living room at 22°C; blinds closed at 23:00 as usual.'),
+        lastMessage:
+            LocalizedText('客厅 22°C，已按你的习惯在 23:00 关好窗帘。', 'Living room at 22°C; blinds closed at 23:00 as usual.'),
         timeLabel: LocalizedText('周一', 'Mon'),
       ),
       ConversationSummary(
@@ -244,8 +257,8 @@ class AppSeed {
         title: LocalizedText('写作', 'Writer'),
         botIds: <String>['bot-writer'],
         section: ConversationSection.life,
-        lastMessage: LocalizedText('第二章修改稿完成，标注了 6 处需要你确认的地方。',
-            'Chapter 2 revision is done, with 6 spots marked for you.'),
+        lastMessage:
+            LocalizedText('第二章修改稿完成，标注了 6 处需要你确认的地方。', 'Chapter 2 revision is done, with 6 spots marked for you.'),
         timeLabel: LocalizedText.same('12/20'),
       ),
       ConversationSummary(
@@ -253,16 +266,26 @@ class AppSeed {
         title: LocalizedText('旅行规划', 'Trip Planner'),
         botIds: <String>['bot-travel'],
         section: ConversationSection.life,
-        lastMessage: LocalizedText('春节京都行程与酒店比价已存入资料库。',
-            'The Kyoto New Year itinerary and hotel comparison are in the library.'),
+        lastMessage: LocalizedText(
+            '春节京都行程与酒店比价已存入资料库。', 'The Kyoto New Year itinerary and hotel comparison are in the library.'),
         timeLabel: LocalizedText.same('12/18'),
       ),
     ];
 
     const c = 'conv-researcher';
     const messages = <ChatMessage>[
-      ChatMessage(id: 'm1', conversationId: c, role: ChatRole.system, kind: ChatBlockKind.timeDivider, text: LocalizedText('今天 09:08', 'Today 09:08')),
-      ChatMessage(id: 'm2', conversationId: c, role: ChatRole.user, kind: ChatBlockKind.text, text: LocalizedText('先筛一下支持 SAML/OIDC 的供应商。', 'First, shortlist vendors that support SAML/OIDC.')),
+      ChatMessage(
+          id: 'm1',
+          conversationId: c,
+          role: ChatRole.system,
+          kind: ChatBlockKind.timeDivider,
+          text: LocalizedText('今天 09:08', 'Today 09:08')),
+      ChatMessage(
+          id: 'm2',
+          conversationId: c,
+          role: ChatRole.user,
+          kind: ChatBlockKind.text,
+          text: LocalizedText('先筛一下支持 SAML/OIDC 的供应商。', 'First, shortlist vendors that support SAML/OIDC.')),
       ChatMessage(
         id: 'm3',
         conversationId: c,
@@ -271,7 +294,12 @@ class AppSeed {
         text: LocalizedText('已筛出 3 家合规候选：**Northstar**、**Acme**、**Orbit**，需要核对含 SSO 年费吗？',
             'Found 3 compliant candidates: **Northstar**, **Acme**, **Orbit**. Should I check annual pricing with SSO?'),
       ),
-      ChatMessage(id: 'm4', conversationId: c, role: ChatRole.system, kind: ChatBlockKind.timeDivider, text: LocalizedText.same('09:12')),
+      ChatMessage(
+          id: 'm4',
+          conversationId: c,
+          role: ChatRole.system,
+          kind: ChatBlockKind.timeDivider,
+          text: LocalizedText.same('09:12')),
       ChatMessage(
         id: 'm5',
         conversationId: c,
@@ -295,7 +323,8 @@ class AppSeed {
         text: LocalizedText('Northstar 最合适（含 SSO 低于预算 \$56）', 'Northstar fits best (SSO included, \$56 under budget)'),
         data: <String, Object?>{
           'body_zh': '三家中仅 Northstar 在标准版内含 SAML/OIDC，Acme 需附加安全包，Orbit 仅企业版开放。',
-          'body_en': 'Only Northstar includes SAML/OIDC in its standard plan; Acme needs a security add-on and Orbit reserves it for Enterprise.',
+          'body_en':
+              'Only Northstar includes SAML/OIDC in its standard plan; Acme needs a security add-on and Orbit reserves it for Enterprise.',
         },
       ),
       ChatMessage(
@@ -333,7 +362,11 @@ class AppSeed {
         role: ChatRole.assistant,
         kind: ChatBlockKind.attachment,
         text: LocalizedText('供应商对比报告.pdf', 'Vendor comparison report.pdf'),
-        data: <String, Object?>{'kind': 'pdf', 'zh': '4 页 · 218 KB · 已存入资料库', 'en': '4 pages · 218 KB · saved to library'},
+        data: <String, Object?>{
+          'kind': 'pdf',
+          'zh': '4 页 · 218 KB · 已存入资料库',
+          'en': '4 pages · 218 KB · saved to library'
+        },
       ),
       ChatMessage(
         id: 'm11',
@@ -728,7 +761,8 @@ class AppSeed {
         id: 'mem-3',
         botId: 'bot-researcher',
         kind: MemoryKind.rule,
-        text: LocalizedText('引用外部定价必须附官方链接与币种换算', 'External pricing must cite the official link and currency conversion'),
+        text:
+            LocalizedText('引用外部定价必须附官方链接与币种换算', 'External pricing must cite the official link and currency conversion'),
       ),
       BotMemory(
         id: 'mem-4',
@@ -764,18 +798,276 @@ class AppSeed {
       ),
     ];
 
+    final now = DateTime.now();
+    DateTime todayAt(int hour, int minute) => DateTime(now.year, now.month, now.day, hour, minute);
+    final prevDay = DateTime(now.year, now.month, now.day - 1, 17, 42);
+    final prevDayEarly = DateTime(now.year, now.month, now.day - 1, 3, 0);
+    final twoDaysAgo = DateTime(now.year, now.month, now.day - 2, 15, 20);
+    final twoDaysAgoMorning = DateTime(now.year, now.month, now.day - 2, 9, 12);
+    final threeDaysAgo = DateTime(now.year, now.month, now.day - 3, 9, 0);
+
+    final runExportPdf = ActivityRunRecord(
+      id: 'run-export-pdf',
+      botId: 'bot-researcher',
+      status: 'failed',
+      origin: 'user',
+      title: '导出竞品报告 PDF',
+      detail: '无法写入 /workspace/竞品报告.pdf：磁盘空间不足。',
+      startedAt: prevDay,
+      updatedAt: prevDay.add(const Duration(minutes: 1, seconds: 5)),
+    );
+
+    final runVendorCompare = ActivityRunRecord(
+      id: 'task-vendor',
+      botId: 'bot-researcher',
+      status: 'running',
+      origin: 'user',
+      title: '整理三家供应商价格对比',
+      detail: '阅读定价页',
+      startedAt: now.subtract(const Duration(minutes: 1, seconds: 12)),
+      updatedAt: now,
+    );
+
+    final runReplyMsg = ActivityRunRecord(
+      id: 'run-reply-msg',
+      botId: 'bot-researcher',
+      status: 'completed',
+      origin: 'user',
+      title: '',
+      startedAt: todayAt(10, 5),
+      updatedAt: todayAt(10, 5).add(const Duration(seconds: 8)),
+    );
+
+    final researcherRuns = <ActivityRunRecord>[
+      runVendorCompare,
+      ActivityRunRecord(
+        id: 'task-brief',
+        botId: 'bot-researcher',
+        status: 'queued',
+        origin: 'routine',
+        title: '行业周报',
+        startedAt: todayAt(10, 30),
+        updatedAt: todayAt(10, 30),
+      ),
+      runReplyMsg,
+      ActivityRunRecord(
+        id: 'run-daily-brief',
+        botId: 'bot-researcher',
+        status: 'completed',
+        origin: 'routine',
+        title: '每日行业简报',
+        startedAt: todayAt(8, 0),
+        updatedAt: todayAt(8, 2).add(const Duration(seconds: 14)),
+      ),
+      runExportPdf,
+      ActivityRunRecord(
+        id: 'run-dream',
+        botId: 'bot-researcher',
+        status: 'completed',
+        origin: 'curation',
+        title: '',
+        startedAt: prevDayEarly,
+        updatedAt: prevDayEarly.add(const Duration(minutes: 3, seconds: 40)),
+      ),
+      ActivityRunRecord(
+        id: 'run-subtask',
+        botId: 'bot-researcher',
+        status: 'cancelled',
+        origin: 'subagent',
+        title: '',
+        startedAt: twoDaysAgo,
+        updatedAt: twoDaysAgo.add(const Duration(seconds: 21)),
+      ),
+      ActivityRunRecord(
+        id: 'run-voice-digest',
+        botId: 'bot-researcher',
+        status: 'interrupted',
+        origin: 'voice_digest_silent',
+        title: '',
+        startedAt: twoDaysAgoMorning,
+        updatedAt: twoDaysAgoMorning.add(const Duration(seconds: 5)),
+      ),
+      ActivityRunRecord(
+        id: 'run-greeting',
+        botId: 'bot-researcher',
+        status: 'completed',
+        origin: 'greeting',
+        title: '',
+        startedAt: threeDaysAgo,
+        updatedAt: threeDaysAgo.add(const Duration(seconds: 6)),
+      ),
+    ];
+
+    final runDetails = <String, ActivityRunDetail>{
+      'run-export-pdf': ActivityRunDetail(
+        task: runExportPdf,
+        ops: <ActivityRunOp>[
+          ActivityRunOp(
+            id: 'op-search',
+            sequence: 1,
+            kind: 'tool',
+            status: 'completed',
+            title: 'WebSearch',
+            toolName: 'WebSearch',
+            repeatCount: 3,
+            createdAt: prevDay.subtract(const Duration(minutes: 2)),
+            endedAt: prevDay.subtract(const Duration(minutes: 1, seconds: 54)),
+            input: '{"query": "Northstar Acme Orbit SSO pricing 2026"}',
+            output: 'Found 6 pricing pages.',
+          ),
+          ActivityRunOp(
+            id: 'op-fetch',
+            sequence: 2,
+            kind: 'tool',
+            status: 'completed',
+            title: 'WebFetch',
+            toolName: 'WebFetch',
+            createdAt: prevDay.subtract(const Duration(minutes: 1)),
+            endedAt: prevDay.subtract(const Duration(seconds: 56)),
+            input: '{"url": "https://northstar.example/pricing"}',
+            output: 'Standard plan: \$144/year with SAML/OIDC included.',
+          ),
+          ActivityRunOp(
+            id: 'op-think',
+            sequence: 3,
+            kind: 'reasoning',
+            status: 'completed',
+            title: 'reasoning',
+            repeatCount: 2,
+            createdAt: prevDay.subtract(const Duration(seconds: 50)),
+            endedAt: prevDay.subtract(const Duration(seconds: 38)),
+          ),
+          ActivityRunOp(
+            id: 'op-write',
+            sequence: 4,
+            kind: 'tool',
+            status: 'failed',
+            title: 'write',
+            toolName: 'write',
+            detail: '无法写入 /workspace/竞品报告.pdf：磁盘空间不足。',
+            createdAt: prevDay,
+            endedAt: prevDay.add(const Duration(seconds: 3)),
+            input: '{"path": "/workspace/竞品报告.pdf",\n "content": "# 竞品价格对比\\n..."}',
+            output: 'ENOSPC: no space left on device, write',
+          ),
+          ActivityRunOp(
+            id: 'op-reply',
+            sequence: 5,
+            kind: 'agent_message',
+            status: 'completed',
+            title: 'agent_message',
+            createdAt: prevDay.add(const Duration(seconds: 4)),
+            endedAt: prevDay.add(const Duration(seconds: 5)),
+          ),
+        ],
+      ),
+      'task-vendor': ActivityRunDetail(
+        task: runVendorCompare,
+        ops: <ActivityRunOp>[
+          ActivityRunOp(
+            id: 'op-v-search',
+            sequence: 1,
+            kind: 'tool',
+            status: 'completed',
+            title: 'WebSearch',
+            toolName: 'WebSearch',
+            createdAt: now.subtract(const Duration(minutes: 1, seconds: 10)),
+            endedAt: now.subtract(const Duration(minutes: 1, seconds: 4)),
+            input: '{"query": "vendor pricing comparison"}',
+            output: 'Fetched 3 vendor sources.',
+          ),
+          ActivityRunOp(
+            id: 'op-v-fetch',
+            sequence: 2,
+            kind: 'tool',
+            status: 'running',
+            title: 'WebFetch',
+            toolName: 'WebFetch',
+            createdAt: now.subtract(const Duration(seconds: 28)),
+            input: '{"url": "https://acme.example/enterprise-sso"}',
+          ),
+        ],
+      ),
+      'run-reply-msg': ActivityRunDetail(
+        task: runReplyMsg,
+        ops: <ActivityRunOp>[
+          ActivityRunOp(
+            id: 'op-direct-reply',
+            sequence: 1,
+            kind: 'agent_message',
+            status: 'completed',
+            title: 'agent_message',
+            createdAt: todayAt(10, 5),
+            endedAt: todayAt(10, 5).add(const Duration(seconds: 8)),
+          ),
+        ],
+      ),
+    };
+
+    const computers = <CloudComputerInfo>[
+      CloudComputerInfo(
+        id: 'comp-default',
+        name: '办公室 Mac mini',
+        isDefault: true,
+        lifecycleState: 'ready',
+        status: 'ready',
+      ),
+      CloudComputerInfo(
+        id: 'comp-linux-01',
+        name: '云端沙箱 #1',
+        isDefault: false,
+        lifecycleState: 'ready',
+        status: 'ready',
+      ),
+      CloudComputerInfo(
+        id: 'comp-lab',
+        name: '实验室主机',
+        isDefault: false,
+        lifecycleState: 'degraded',
+        status: 'unavailable',
+      ),
+    ];
+
     const providers = <ModelProviderSummary>[
-      ModelProviderSummary(id: 'anthropic', name: 'Anthropic', detail: LocalizedText('Claude Sonnet 5.5 · 已连接', 'Claude Sonnet 5.5 · connected')),
+      ModelProviderSummary(
+          id: 'anthropic',
+          name: 'Anthropic',
+          detail: LocalizedText('Claude Sonnet 5.5 · 已连接', 'Claude Sonnet 5.5 · connected')),
       ModelProviderSummary(id: 'openai', name: 'OpenAI', detail: LocalizedText('3 个模型 · 已连接', '3 models · connected')),
-      ModelProviderSummary(id: 'deepseek', name: 'DeepSeek', detail: LocalizedText('余额不足，请充值', 'Low balance — top up'), warning: true),
-      ModelProviderSummary(id: 'ollama', name: 'Ollama', detail: LocalizedText('本地 · 2 个模型', 'Local · 2 models'), local: true),
+      ModelProviderSummary(
+          id: 'deepseek', name: 'DeepSeek', detail: LocalizedText('余额不足，请充值', 'Low balance — top up'), warning: true),
+      ModelProviderSummary(
+          id: 'ollama', name: 'Ollama', detail: LocalizedText('本地 · 2 个模型', 'Local · 2 models'), local: true),
     ];
 
     const tokenUsage = TokenUsageSummary(
       monthTotal: 4200000,
       dailyTotals: <int>[
-        120000, 98000, 143000, 210000, 88000, 40000, 35000, 160000, 175000, 190000, 132000, 150000, 60000,
-        52000, 181000, 205000, 198000, 220000, 170000, 75000, 66000, 240000, 230000, 260000, 180000,
+        120000,
+        98000,
+        143000,
+        210000,
+        88000,
+        40000,
+        35000,
+        160000,
+        175000,
+        190000,
+        132000,
+        150000,
+        60000,
+        52000,
+        181000,
+        205000,
+        198000,
+        220000,
+        170000,
+        75000,
+        66000,
+        240000,
+        230000,
+        260000,
+        180000,
       ],
       today: 180000,
       thisWeek: 936000,
@@ -812,6 +1104,9 @@ class AppSeed {
       routines: routines,
       memories: memories,
       tasks: tasks,
+      runLogs: <String, List<ActivityRunRecord>>{'bot-researcher': researcherRuns},
+      runDetails: runDetails,
+      computers: computers,
       providers: providers,
       tokenUsage: tokenUsage,
       settings: const AppSettingsValues(),

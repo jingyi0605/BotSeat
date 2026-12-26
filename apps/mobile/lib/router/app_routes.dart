@@ -24,6 +24,7 @@ abstract final class AppRoutes {
   static const String botMemory = '/bot/:id/memory';
   static const String botLibrary = '/bot/:id/library';
   static const String botComputer = '/bot/:id/computer';
+  static const String botRunDetail = '/bot/:id/runs/:runId';
   static const String outcomes = '/outcomes';
   static const String routines = '/routines';
   static const String routineEditor = '/routines/editor';
@@ -57,6 +58,7 @@ abstract final class AppRoutes {
     botMemory,
     botLibrary,
     botComputer,
+    botRunDetail,
     outcomes,
     routines,
     routineEditor,
@@ -78,6 +80,8 @@ abstract final class AppRoutes {
   static String botMemoryPath(String id) => '/bot/${Uri.encodeComponent(id)}/memory';
   static String botLibraryPath(String id) => '/bot/${Uri.encodeComponent(id)}/library';
   static String botComputerPath(String id) => '/bot/${Uri.encodeComponent(id)}/computer';
+  static String botRunDetailPath(String botId, String runId) =>
+      '/bot/${Uri.encodeComponent(botId)}/runs/${Uri.encodeComponent(runId)}';
   static String outcomesPath({String? tab}) =>
       tab == null ? outcomes : '$outcomes?tab=${Uri.encodeQueryComponent(tab)}';
   static String routineEditorPath({String? routineId, String? botId}) {

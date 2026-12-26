@@ -292,27 +292,402 @@ class LiveBackendService extends ChangeNotifier {
   Future<String> fetchBotActivity(String botId) =>
       ffi.apiRequest(method: 'GET', apiPath: '/api/v0/activity/panel/bots/${Uri.encodeComponent(botId)}');
 
+  Future<String> fetchActivityTaskDetailRaw(String taskId) =>
+      ffi.apiRequest(method: 'GET', apiPath: '/api/v0/activity/panel/tasks/${Uri.encodeComponent(taskId)}');
+
+  Future<ActivityRunDetail?> fetchActivityTaskDetail(String taskId) async {
+    if (!controller.isLive) return controller.runDetailFor(taskId);
+    final raw = jsonDecode(await fetchActivityTaskDetailRaw(taskId));
+    if (raw is! Map) return null;
+    final detail = parseActivityTaskDetail(raw);
+    controller.applyRunDetail(taskId, detail);
+    return detail;
+  }
+
   Future<void> refreshBotActivity(String botId) async {
     if (!controller.isLive || !controller.isSignedIn || controller.botById(botId) == null) return;
     final space = controller.activeSpace?.id;
     final request = Object();
     _activityRequests[botId] = request;
-    bool current() => _activityRequests[botId] == request &&
-        controller.isLive && controller.isSignedIn && controller.activeSpace?.id == space &&
+    bool current() =>
+        _activityRequests[botId] == request &&
+        controller.isLive &&
+        controller.isSignedIn &&
+        controller.activeSpace?.id == space &&
         controller.botById(botId) != null;
     try {
       final panel = jsonDecode(await fetchBotActivity(botId));
       if (!current() || panel is! Map || panel['today'] is! List) return;
       // The server keeps unresolved runs in today even across midnight.
       controller.applyBotTasks(botId, activeTasksFromRuns(panel['today'] as List, botId: botId));
+      controller.applyBotRunLogs(botId, activityRunsFromPanel(panel, botId: botId));
     } catch (error) {
       // Retain the bootstrap snapshot on a transient network failure.
       if (current() && error is ffi_err.MobileError && const {401, 403, 404}.contains(error.httpStatus)) {
         controller.applyBotTasks(botId, const []);
+        controller.applyBotRunLogs(botId, const []);
       }
     } finally {
       if (_activityRequests[botId] == request) _activityRequests.remove(botId);
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Bot Settings, Identity Revisions, Computers & Screen Takeover
+  // ---------------------------------------------------------------------------
+
+  /// Fetches authoritative bot detail (`GET /api/v0/bots/{id}`).
+  Future<BotProfile?> fetchBotDetail(String botId) async {
+    if (!controller.isLive) return controller.botById(botId);
+    final raw = jsonDecode(await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}'));
+    final botMap = raw is Map && raw['bot'] is Map ? raw['bot'] as Map : (raw is Map ? raw : null);
+    if (botMap == null) return null;
+    final parsed = parseBotProfileFromJson(
+      botMap,
+      existing: controller.botById(botId),
+      working: controller.botById(botId)?.working ?? false,
+    );
+    if (parsed != null) {
+      controller.updateBot(parsed);
+      unawaited(_prefetchAvatars());
+    }
+    return parsed;
+  }
+
+  /// Auto-saves partial bot settings via `PATCH /api/v0/bots/{id}`.
+  Future<BotProfile?> patchBot(String botId, Map<String, Object?> patch) async {
+    if (!controller.isLive) return controller.botById(botId);
+    final raw = jsonDecode(
+      await ffi.apiRequest(
+        method: 'PATCH',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}',
+        bodyJson: jsonEncode(patch),
+      ),
+    );
+    final botMap = raw is Map && raw['bot'] is Map ? raw['bot'] as Map : (raw is Map ? raw : null);
+    if (botMap == null) return null;
+    final parsed = parseBotProfileFromJson(
+      botMap,
+      existing: controller.botById(botId),
+      working: controller.botById(botId)?.working ?? false,
+    );
+    if (parsed != null) {
+      controller.updateBot(parsed);
+      unawaited(_prefetchAvatars());
+    }
+    return parsed;
+  }
+
+  /// Deletes a bot via `DELETE /api/v0/bots/{id}`.
+  Future<void> deleteBot(String botId) async {
+    if (controller.isLive) {
+      await ffi.apiRequest(method: 'DELETE', apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}');
+    }
+    controller.removeBot(botId);
+  }
+
+  /// Uploads a bot photo via `PUT /api/v0/bots/{id}/avatar` (raw image bytes, 1 B..5 MiB) through
+  /// the Rust core's authenticated binary upload channel, then refreshes the cached avatar.
+  Future<BotProfile?> uploadBotAvatar(String botId, Uint8List bytes, String mimeType) async {
+    if (!controller.isLive) return controller.botById(botId);
+    final raw = jsonDecode(
+      await ffi.apiUploadBytes(
+        method: 'PUT',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/avatar',
+        contentType: mimeType,
+        body: bytes,
+      ),
+    );
+    final botMap = raw is Map && raw['bot'] is Map ? raw['bot'] as Map : (raw is Map ? raw : null);
+    if (botMap == null) return null;
+    final parsed = parseBotProfileFromJson(
+      botMap,
+      existing: controller.botById(botId),
+      working: controller.botById(botId)?.working ?? false,
+    );
+    if (parsed != null) {
+      controller.updateBot(parsed);
+      unawaited(_prefetchAvatars());
+    }
+    return parsed;
+  }
+
+  /// Removes a bot's custom uploaded photo via `DELETE /api/v0/bots/{id}/avatar`.
+  Future<BotProfile?> deleteBotAvatar(String botId) async {
+    if (!controller.isLive) return controller.botById(botId);
+    final raw = jsonDecode(
+      await ffi.apiRequest(method: 'DELETE', apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/avatar'),
+    );
+    final botMap = raw is Map && raw['bot'] is Map ? raw['bot'] as Map : null;
+    if (botMap == null) return null;
+    final parsed = parseBotProfileFromJson(
+      botMap,
+      existing: controller.botById(botId),
+      working: controller.botById(botId)?.working ?? false,
+    );
+    if (parsed != null) controller.updateBot(parsed);
+    return parsed;
+  }
+
+  /// Lists identity revision history (`GET /api/v0/bots/{id}/identity/revisions`).
+  Future<List<BotIdentityRevisionItem>> listBotIdentityRevisions(String botId) async {
+    if (!controller.isLive) return const <BotIdentityRevisionItem>[];
+    final raw = jsonDecode(
+      await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/identity/revisions'),
+    );
+    final list =
+        raw is Map && raw['revisions'] is List ? raw['revisions'] as List : (raw is List ? raw : const <dynamic>[]);
+    final out = <BotIdentityRevisionItem>[];
+    for (final item in list.whereType<Map>()) {
+      final id = (item['id'] ?? '').toString();
+      if (id.isEmpty) continue;
+      final content = (item['content'] ?? '').toString();
+      out.add(
+        BotIdentityRevisionItem(
+          id: id,
+          botId: (item['botId'] ?? botId).toString(),
+          source: (item['source'] ?? 'owner').toString(),
+          content: content,
+          charCount: (item['charCount'] as num?)?.toInt() ?? content.length,
+          createdAt: DateTime.tryParse((item['createdAt'] ?? '').toString()) ?? DateTime.now(),
+          restoredFromId: item['restoredFromId']?.toString(),
+        ),
+      );
+    }
+    return out;
+  }
+
+  /// Restores an identity revision (`POST /api/v0/bots/{id}/identity/revisions/{rid}/restore`).
+  Future<BotProfile?> restoreBotIdentityRevision(String botId, String revisionId) async {
+    if (!controller.isLive) return controller.botById(botId);
+    final raw = jsonDecode(
+      await ffi.apiRequest(
+        method: 'POST',
+        apiPath:
+            '/api/v0/bots/${Uri.encodeComponent(botId)}/identity/revisions/${Uri.encodeComponent(revisionId)}/restore',
+        bodyJson: '{}',
+      ),
+    );
+    if (raw is Map && raw['bot'] is Map) {
+      final parsed = parseBotProfileFromJson(
+        raw['bot'] as Map,
+        existing: controller.botById(botId),
+        working: controller.botById(botId)?.working ?? false,
+      );
+      if (parsed != null) {
+        controller.updateBot(parsed);
+        return parsed;
+      }
+    }
+    return fetchBotDetail(botId);
+  }
+
+  /// Lists available execution environments (`GET /api/v0/execution-environments` or enterprise computers).
+  Future<List<CloudComputerInfo>> listExecutionEnvironments() async {
+    if (!controller.isLive) return controller.computers;
+    try {
+      final path = controller.isEnterprise ? '/api/v0/enterprise/me/computers' : '/api/v0/execution-environments';
+      final raw = jsonDecode(await ffi.apiRequest(method: 'GET', apiPath: path));
+      final list = raw is Map
+          ? (raw['computers'] as List? ?? raw['environments'] as List? ?? raw['items'] as List? ?? const <dynamic>[])
+          : (raw is List ? raw : const <dynamic>[]);
+      final out = <CloudComputerInfo>[];
+      for (final item in list.whereType<Map>()) {
+        final id = (item['id'] ?? '').toString();
+        if (id.isEmpty) continue;
+        final lifecycle = (item['lifecycleState'] ?? item['lifecycle_state'] ?? 'ready').toString();
+        final status = (item['status'] ?? lifecycle).toString();
+        out.add(
+          CloudComputerInfo(
+            id: id,
+            name: (item['name'] ?? id).toString(),
+            isDefault: item['isDefault'] == true || item['role'] == 'default',
+            lifecycleState: lifecycle,
+            status: status,
+            notes: item['notes']?.toString(),
+          ),
+        );
+      }
+      controller.applyComputers(out);
+      return out;
+    } catch (_) {
+      return controller.computers;
+    }
+  }
+
+  /// Fetches connected model catalog from `GET /api/v0/server-settings` (personal space only).
+  Future<List<BotModelCatalogEntry>> fetchInferenceCatalog({String? providerId}) async {
+    if (!controller.isLive || controller.isEnterprise) return const <BotModelCatalogEntry>[];
+    try {
+      final query =
+          providerId != null && providerId.isNotEmpty ? '?providerId=${Uri.encodeQueryComponent(providerId)}' : '';
+      final raw = jsonDecode(await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings$query'));
+      if (raw is! Map) return const <BotModelCatalogEntry>[];
+      final providersRaw = (raw['providers'] as List? ?? const <dynamic>[]).whereType<Map>();
+      final providerNames = <String, String>{};
+      final out = <BotModelCatalogEntry>[];
+      for (final p in providersRaw) {
+        final pid = (p['id'] ?? '').toString();
+        if (pid.isEmpty) continue;
+        final pname = (p['displayName'] ?? pid).toString();
+        providerNames[pid] = pname;
+        if (p['connected'] != true && p['enabled'] != true) continue;
+        final rec = (p['recommendedModels'] as List? ?? const <dynamic>[]).map((e) => e.toString());
+        for (final mid in rec) {
+          if (mid.isEmpty) continue;
+          out.add(BotModelCatalogEntry(providerId: pid, providerName: pname, modelId: mid, modelName: mid));
+        }
+      }
+      final modelsRaw = (raw['models'] as List? ?? const <dynamic>[]).whereType<Map>();
+      final existing = out.map((e) => '${e.providerId}:${e.modelId}').toSet();
+      for (final m in modelsRaw) {
+        final mid = (m['id'] ?? '').toString();
+        final pid = (m['providerId'] ?? providerId ?? '').toString();
+        if (mid.isEmpty || pid.isEmpty) continue;
+        final key = '$pid:$mid';
+        if (existing.contains(key)) continue;
+        existing.add(key);
+        final levels = (m['reasoningLevels'] as List? ?? const <dynamic>[]).map((e) => e.toString()).toList();
+        out.add(
+          BotModelCatalogEntry(
+            providerId: pid,
+            providerName: providerNames[pid] ?? pid,
+            modelId: mid,
+            modelName: (m['name'] ?? mid).toString(),
+            reasoningLevels: levels,
+          ),
+        );
+      }
+      return out;
+    } catch (_) {
+      return const <BotModelCatalogEntry>[];
+    }
+  }
+
+  /// Checks whether the bot's cloud computer has a live VNC ticket available (`POST /api/v0/bots/{id}/screen/vnc-ticket`).
+  Future<Map<String, dynamic>?> issueVncTicket(String botId, {String? controlId, int? generation}) async {
+    if (!controller.isLive) return null;
+    final body = <String, Object?>{
+      if (controlId != null) 'controlId': controlId,
+      if (generation != null) 'generation': generation,
+    };
+    final raw = jsonDecode(
+      await ffi.apiRequest(
+        method: 'POST',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/screen/vnc-ticket',
+        bodyJson: jsonEncode(body),
+      ),
+    );
+    return raw is Map ? Map<String, dynamic>.from(raw) : null;
+  }
+
+  /// Fetches mobile screen status (`GET /api/v0/bots/{id}/screen`).
+  Future<Map<String, dynamic>?> fetchBotScreenStatus(String botId) async {
+    if (!controller.isLive) return null;
+    final raw = jsonDecode(
+      await ffi.apiRequest(
+        method: 'GET',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/screen',
+      ),
+    );
+    return raw is Map ? Map<String, dynamic>.from(raw) : null;
+  }
+
+  /// Fetches one live screen frame as raw PNG/JPEG bytes (`GET /api/v0/bots/{id}/screen/frame`).
+  Future<Uint8List?> fetchBotScreenFrame(String botId) async {
+    if (!controller.isLive) return null;
+    final bytes = await ffi.apiGetBytes(
+      apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/screen/frame',
+    );
+    if (bytes.isEmpty) return null;
+    return Uint8List.fromList(bytes);
+  }
+
+  /// Acquires or releases the human control lease (`POST /api/v0/bots/{id}/screen/takeover`).
+  Future<int?> setScreenTakeover(
+    String botId, {
+    required bool active,
+    required String controlId,
+    int? generation,
+    bool force = false,
+  }) async {
+    if (!controller.isLive) return active ? (generation ?? 1) : null;
+    final body = <String, Object?>{
+      'active': active,
+      'controlId': controlId,
+      if (generation != null) 'generation': generation,
+      if (force) 'force': true,
+    };
+    final raw = jsonDecode(
+      await ffi.apiRequest(
+        method: 'POST',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/screen/takeover',
+        bodyJson: jsonEncode(body),
+      ),
+    );
+    if (raw is Map && raw['controlSession'] is Map) {
+      return ((raw['controlSession'] as Map)['generation'] as num?)?.toInt();
+    }
+    if (raw is Map && raw['controlGeneration'] is num) {
+      return (raw['controlGeneration'] as num).toInt();
+    }
+    return generation;
+  }
+
+  /// Sends a human graphical input action while holding takeover lease (`POST /api/v0/bots/{id}/screen/actions`).
+  Future<void> sendBotScreenAction(
+    String botId, {
+    required String action,
+    required String controlId,
+    required int generation,
+    int? x,
+    int? y,
+    String? text,
+    String? key,
+  }) async {
+    if (!controller.isLive) return;
+    final body = <String, Object?>{
+      'action': action,
+      'controlId': controlId,
+      'generation': generation,
+      if (x != null) 'x': x,
+      if (y != null) 'y': y,
+      if (text != null) 'text': text,
+      if (key != null) 'key': key,
+    };
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/screen/actions',
+      bodyJson: jsonEncode(body),
+    );
+  }
+
+  /// Copies from or pastes to the cloud computer clipboard (`POST /api/v0/bots/{id}/screen/clipboard`).
+  Future<String?> botScreenClipboard(
+    String botId, {
+    required String operation,
+    required String controlId,
+    required int generation,
+    String? text,
+  }) async {
+    if (!controller.isLive) return text;
+    final body = <String, Object?>{
+      'operation': operation,
+      'controlId': controlId,
+      'generation': generation,
+      if (text != null) 'text': text,
+    };
+    final raw = jsonDecode(
+      await ffi.apiRequest(
+        method: 'POST',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/screen/clipboard',
+        bodyJson: jsonEncode(body),
+      ),
+    );
+    if (raw is Map && raw['text'] is String) {
+      return raw['text'] as String;
+    }
+    return null;
   }
 
   /// Loads live message history (`GET /api/v0/channels/{id}/history`) into [AppController].
@@ -484,9 +859,8 @@ class LiveBackendService extends ChangeNotifier {
         'system' => ChatRole.system,
         _ => ChatRole.assistant,
       };
-      final metadata = item['metadata'] is Map
-          ? Map<String, dynamic>.from(item['metadata'] as Map)
-          : const <String, dynamic>{};
+      final metadata =
+          item['metadata'] is Map ? Map<String, dynamic>.from(item['metadata'] as Map) : const <String, dynamic>{};
       final presentation = item['presentation'] ?? metadata['presentation'];
       final attachments = _normalizeAttachments(item['attachments'] ?? metadata['attachments']);
       final replyTo = _normalizeReplyTo(item['replyTo'] ?? item['reply_to'], metadata);
@@ -923,37 +1297,12 @@ class LiveBackendService extends ChangeNotifier {
       if (id.isEmpty) continue;
       final dmId = b['dmChannelId']?.toString();
       if (dmId != null && dmId.isNotEmpty) dmToBot[dmId] = id;
-      final name = (b['name'] ?? 'Bot').toString();
-      final desc = (b['description'] ?? b['title'] ?? '').toString();
-      final status = (b['status'] ?? '').toString().toLowerCase();
-      final colorRaw = b['color']?.toString();
-      final iconRaw = b['icon']?.toString();
-      final rawAvatarUrl = b['avatarUrl']?.toString().trim();
-      final avatarUrl = (rawAvatarUrl != null && rawAvatarUrl.isNotEmpty && b['hasAvatar'] != false)
-          ? rawAvatarUrl
-          : null;
-      final avatarSpec = BotAvatarSpec.fromServer(
-        icon: iconRaw,
-        color: colorRaw,
-        fallbackName: name,
-        avatarUrl: avatarUrl,
+      final parsed = parseBotProfileFromJson(
+        b,
+        existing: controller.botById(id),
+        working: runningBotIds.contains(id),
       );
-      bots.add(
-        BotProfile(
-          id: id,
-          name: LocalizedText.same(name),
-          avatar: avatarSpec,
-          description: LocalizedText.same(desc.isEmpty ? name : desc),
-          roleTag: b['title'] is String && (b['title'] as String).isNotEmpty
-              ? LocalizedText.same(b['title'] as String)
-              : null,
-          pinned: false,
-          working: runningBotIds.contains(id) || status == 'working' || status == 'running',
-          model: b['model']?.toString() ?? '',
-          avatarUrl: avatarSpec.avatarUrl,
-          dmChannelId: dmId,
-        ),
-      );
+      if (parsed != null) bots.add(parsed);
     }
     controller.applyBots(bots);
 
@@ -1241,12 +1590,11 @@ class LiveBackendService extends ChangeNotifier {
     // These endpoints return the whole file. Match desktop's image limit and
     // only load small text files when the library has no excerpt.
     ({String cacheKey, String apiPath})? asset;
-    final canPreview = kind == LibraryKind.image
-        ? size <= 10 * 1024 * 1024
-        : text && snippet.isEmpty && size <= 256 * 1024;
+    final canPreview =
+        kind == LibraryKind.image ? size <= 10 * 1024 * 1024 : text && snippet.isEmpty && size <= 256 * 1024;
     if (!note) {
-      final sha = entry['assetSha256']?.toString() ??
-          _assetRefRe.firstMatch(entry['assetRef']?.toString() ?? '')?.group(1);
+      final sha =
+          entry['assetSha256']?.toString() ?? _assetRefRe.firstMatch(entry['assetRef']?.toString() ?? '')?.group(1);
       final output = entry['outputFileUrl']?.toString() ?? '';
       if (sha != null && RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(sha)) {
         asset = (cacheKey: sha, apiPath: '/api/v0/assets/$sha');
@@ -1254,6 +1602,15 @@ class LiveBackendService extends ChangeNotifier {
         asset = (cacheKey: output, apiPath: output);
       }
     }
+    final sourceOrigin = (entry['origin'] ?? entry['source'] ?? entry['senderKind'] ?? '').toString().toLowerCase();
+    final sourceKind = note
+        ? LibrarySourceKind.note
+        : (sourceOrigin.contains('user') || sourceOrigin == 'me' || sourceOrigin == 'upload')
+            ? LibrarySourceKind.me
+            : LibrarySourceKind.bot;
+    final archived = entry['archived'] == true || entry['archivedAt'] != null;
+    final trashed = entry['trashed'] == true || entry['trashedAt'] != null;
+    final updatedAt = DateTime.tryParse((entry['updatedAt'] ?? entry['createdAt'] ?? '').toString());
     return LibraryEntry(
       id: (entry['id'] ?? '').toString(),
       title: LocalizedText.same((entry['title'] ?? (name.isEmpty ? '文件' : name)).toString()),
@@ -1265,6 +1622,96 @@ class LiveBackendService extends ChangeNotifier {
       previewAsset: canPreview ? asset : null,
       documentAsset: kind == LibraryKind.image || kind == LibraryKind.video ? null : asset,
       fileExtension: extension,
+      sourceKind: sourceKind,
+      archived: archived,
+      trashed: trashed,
+      updatedAt: updatedAt,
+    );
+  }
+
+  /// Parses a server `bots/{id}` or bootstrap bot map into [BotProfile].
+  static BotProfile? parseBotProfileFromJson(
+    Map b, {
+    BotProfile? existing,
+    bool working = false,
+  }) {
+    final id = (b['id'] ?? '').toString();
+    if (id.isEmpty) return null;
+    final name = (b['name'] ?? existing?.name.zh ?? 'Bot').toString();
+    final desc = (b['description'] ?? existing?.description.zh ?? '').toString();
+    final status = (b['status'] ?? '').toString().toLowerCase();
+    final colorRaw = b['color']?.toString();
+    final iconRaw = b['icon']?.toString();
+    final rawAvatarUrl = b['avatarUrl']?.toString().trim();
+    final avatarUrl =
+        (rawAvatarUrl != null && rawAvatarUrl.isNotEmpty && b['hasAvatar'] != false) ? rawAvatarUrl : null;
+    final avatarSpec = BotAvatarSpec.fromServer(
+      icon: iconRaw,
+      color: colorRaw,
+      fallbackName: name,
+      avatarUrl: avatarUrl,
+    );
+    final rawModel = b['model'];
+    String? modelProviderId;
+    String? modelId;
+    String? modelReasoning;
+    var modelLabel = '';
+    if (rawModel is Map) {
+      modelProviderId = rawModel['providerId']?.toString();
+      modelId = rawModel['modelId']?.toString();
+      modelReasoning = rawModel['reasoning']?.toString();
+      modelLabel = modelId ?? '';
+    } else if (rawModel is String) {
+      modelLabel = rawModel;
+    }
+    final rawEffective = b['effectiveModel'];
+    String? effectiveLabel;
+    if (rawEffective is Map) {
+      final mid = rawEffective['modelId']?.toString() ?? '';
+      final reasoning = rawEffective['reasoning']?.toString();
+      if (mid.isNotEmpty) {
+        effectiveLabel = (reasoning != null && reasoning.isNotEmpty) ? '$mid · $reasoning' : mid;
+        modelReasoning ??= reasoning;
+      }
+    } else if (rawEffective is String && rawEffective.isNotEmpty) {
+      effectiveLabel = rawEffective;
+    }
+    final notifyEnabled = b['notificationsEnabled'] is bool
+        ? b['notificationsEnabled'] as bool
+        : (b['notifyLevel'] != null ? b['notifyLevel'].toString() != 'off' : (existing?.notificationsEnabled ?? true));
+    final imageGenEnabled = b['imageGenerationEnabled'] is bool
+        ? b['imageGenerationEnabled'] as bool
+        : (existing?.imageGenerationEnabled ?? true);
+    final instructions = b['instructions'] is String
+        ? b['instructions'] as String
+        : (b['identityRecognition'] is String ? b['identityRecognition'] as String : (existing?.instructions ?? ''));
+    final dmId = b['dmChannelId']?.toString() ?? existing?.dmChannelId;
+    final titleRaw = b['title'] is String ? (b['title'] as String).trim() : null;
+    return BotProfile(
+      id: id,
+      name: LocalizedText.same(name),
+      avatar: avatarSpec,
+      description: LocalizedText.same(desc),
+      roleTag: titleRaw != null && titleRaw.isNotEmpty ? LocalizedText.same(titleRaw) : null,
+      pinned: existing?.pinned ?? false,
+      working: working || status == 'working' || status == 'running',
+      model: modelLabel,
+      memoryCount: existing?.memoryCount ?? 0,
+      libraryCount: existing?.libraryCount ?? 0,
+      avatarUrl: avatarSpec.avatarUrl,
+      dmChannelId: dmId,
+      instructions: instructions,
+      voice: b['voice']?.toString(),
+      notificationsEnabled: notifyEnabled,
+      imageGenerationEnabled: imageGenEnabled,
+      isPrimary: b['isPrimary'] == true || (existing?.isPrimary ?? false),
+      targetComputerId: (b['targetComputerId'] ?? b['assignedComputerId'])?.toString(),
+      modelProviderId: modelProviderId,
+      modelId: modelId,
+      modelReasoning: modelReasoning,
+      effectiveModelLabel: effectiveLabel,
+      inferenceFallback: b['inferenceFallback'] != null && b['inferenceFallback'] != false,
+      updatedAt: b['updatedAt']?.toString() ?? existing?.updatedAt,
     );
   }
 
@@ -1439,10 +1886,8 @@ class LiveBackendService extends ChangeNotifier {
       final today = (decoded['todayTokens'] as num?)?.toInt();
       final week = (decoded['weekTokens'] as num?)?.toInt();
       final prev = (decoded['lastMonthTokens'] as num?)?.toInt();
-      final dailyRaw = (decoded['dailyTotals'] as List? ?? const <dynamic>[])
-          .whereType<num>()
-          .map((n) => n.toInt())
-          .toList();
+      final dailyRaw =
+          (decoded['dailyTotals'] as List? ?? const <dynamic>[]).whereType<num>().map((n) => n.toInt()).toList();
       controller.applyTokenUsage(
         TokenUsageSummary(
           monthTotal: monthly,

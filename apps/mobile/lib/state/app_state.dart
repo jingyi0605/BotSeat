@@ -52,6 +52,11 @@ class AppController extends ChangeNotifier {
     _routines = List<RoutineItem>.of(s.routines);
     _memories = List<BotMemory>.of(s.memories);
     _tasks = List<ActiveTask>.of(s.tasks);
+    _runLogs = <String, List<ActivityRunRecord>>{
+      for (final entry in s.runLogs.entries) entry.key: List<ActivityRunRecord>.of(entry.value),
+    };
+    _runDetails = Map<String, ActivityRunDetail>.of(s.runDetails);
+    _computers = List<CloudComputerInfo>.of(s.computers);
     _providers = List<ModelProviderSummary>.of(s.providers);
     _tokenUsage = s.tokenUsage;
     _settings = s.settings;
@@ -202,6 +207,9 @@ class AppController extends ChangeNotifier {
   late List<RoutineItem> _routines;
   late List<BotMemory> _memories;
   late List<ActiveTask> _tasks;
+  late Map<String, List<ActivityRunRecord>> _runLogs;
+  late Map<String, ActivityRunDetail> _runDetails;
+  late List<CloudComputerInfo> _computers;
   late List<ModelProviderSummary> _providers;
   late TokenUsageSummary _tokenUsage;
   late AppSettingsValues _settings;
@@ -216,7 +224,8 @@ class AppController extends ChangeNotifier {
   List<BotProfile> get bots => List<BotProfile>.unmodifiable(_bots);
   List<SidebarSectionSpec> get sidebarSections => List<SidebarSectionSpec>.unmodifiable(_sidebarSections);
   Map<String, String> get sectionByChannel => Map<String, String>.unmodifiable(_sectionByChannel);
-  bool get hasServerSidebarLayout => _serverPinnedIds != null || _sidebarSections.isNotEmpty || _sectionByChannel.isNotEmpty;
+  bool get hasServerSidebarLayout =>
+      _serverPinnedIds != null || _sidebarSections.isNotEmpty || _sectionByChannel.isNotEmpty;
 
   int get avatarCacheVersion => _avatarCacheVersion;
 
@@ -256,6 +265,7 @@ class AppController extends ChangeNotifier {
     }
     return _bots.where((b) => b.pinned).toList(growable: false);
   }
+
   List<ConversationSummary> get conversations => List<ConversationSummary>.unmodifiable(_conversations);
   List<ConversationSummary> conversationsIn(ConversationSection section) =>
       _conversations.where((c) => c.section == section).toList(growable: false);
@@ -272,6 +282,7 @@ class AppController extends ChangeNotifier {
   List<RoutineItem> get routines => List<RoutineItem>.unmodifiable(_routines);
   List<BotMemory> get memories => List<BotMemory>.unmodifiable(_memories);
   List<ActiveTask> get tasks => List<ActiveTask>.unmodifiable(_tasks);
+  List<CloudComputerInfo> get computers => List<CloudComputerInfo>.unmodifiable(_computers);
   List<ModelProviderSummary> get providers => List<ModelProviderSummary>.unmodifiable(_providers);
   TokenUsageSummary get tokenUsage => _tokenUsage;
   AppSettingsValues get settings => _settings;
@@ -293,6 +304,9 @@ class AppController extends ChangeNotifier {
   List<RoutineItem> routinesFor(String botId) => _routines.where((r) => r.botId == botId).toList(growable: false);
   List<BotMemory> memoriesFor(String botId) => _memories.where((m) => m.botId == botId).toList(growable: false);
   List<ActiveTask> tasksFor(String botId) => _tasks.where((t) => t.botId == botId).toList(growable: false);
+  List<ActivityRunRecord> runLogsFor(String botId) =>
+      List<ActivityRunRecord>.unmodifiable(_runLogs[botId] ?? const <ActivityRunRecord>[]);
+  ActivityRunDetail? runDetailFor(String taskId) => _runDetails[taskId];
   List<LibraryEntry> libraryFor(String botId) => _library.where((e) => e.botId == botId).toList(growable: false);
   List<CalendarEvent> eventsOn(DateTime day) => _events
       .where((e) => e.date.year == day.year && e.date.month == day.month && e.date.day == day.day)
@@ -313,6 +327,13 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void removeBot(String botId) {
+    _bots = _bots.where((b) => b.id != botId).toList();
+    _conversations = _conversations.where((c) => c.isGroup || !c.botIds.contains(botId)).toList();
+    _runLogs.remove(botId);
+    notifyListeners();
+  }
+
   void sendMessage(
     String conversationId,
     String text, {
@@ -326,9 +347,8 @@ class AppController extends ChangeNotifier {
       if (replyTo != null) 'replyTo': replyTo,
       'createdAt': DateTime.now().toUtc().toIso8601String(),
     };
-    final preview = trimmed.isNotEmpty
-        ? trimmed
-        : attachments.map((a) => (a['name'] ?? 'Attachment').toString()).join(', ');
+    final preview =
+        trimmed.isNotEmpty ? trimmed : attachments.map((a) => (a['name'] ?? 'Attachment').toString()).join(', ');
     _messages = <ChatMessage>[
       ..._messages,
       ChatMessage(
@@ -455,7 +475,21 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void applyProviders(List<ModelProviderSummary> value) => _set(() => _providers = List<ModelProviderSummary>.of(value), true);
+  void applyBotRunLogs(String botId, List<ActivityRunRecord> runs) {
+    _runLogs[botId] = List<ActivityRunRecord>.of(runs);
+    notifyListeners();
+  }
+
+  void applyRunDetail(String taskId, ActivityRunDetail detail) {
+    _runDetails[taskId] = detail;
+    notifyListeners();
+  }
+
+  void applyComputers(List<CloudComputerInfo> value) =>
+      _set(() => _computers = List<CloudComputerInfo>.of(value), true);
+
+  void applyProviders(List<ModelProviderSummary> value) =>
+      _set(() => _providers = List<ModelProviderSummary>.of(value), true);
   void applyTokenUsage(TokenUsageSummary value) => _set(() => _tokenUsage = value, true);
 
   void applySidebarLayout({
@@ -468,13 +502,14 @@ class AppController extends ChangeNotifier {
     _sectionByChannel = Map<String, String>.of(sectionByChannel);
     final pinSet = pinnedIds.toSet();
     _bots = <BotProfile>[
-      for (final b in _bots) b.copyWith(pinned: pinSet.contains(b.id) || (b.dmChannelId != null && pinSet.contains(b.dmChannelId))),
+      for (final b in _bots)
+        b.copyWith(pinned: pinSet.contains(b.id) || (b.dmChannelId != null && pinSet.contains(b.dmChannelId))),
     ];
     _conversations = <ConversationSummary>[
       for (final c in _conversations)
         c.copyWith(
-          sectionId: sectionByChannel[c.id] ??
-              (!c.isGroup && c.botIds.isNotEmpty ? sectionByChannel[c.botIds.first] : null),
+          sectionId:
+              sectionByChannel[c.id] ?? (!c.isGroup && c.botIds.isNotEmpty ? sectionByChannel[c.botIds.first] : null),
         ),
     ];
     notifyListeners();

@@ -79,6 +79,18 @@ class BotProfile {
     this.privateToOwner = true,
     this.avatarUrl,
     this.dmChannelId,
+    this.instructions = '',
+    this.voice,
+    this.notificationsEnabled = true,
+    this.imageGenerationEnabled = true,
+    this.isPrimary = false,
+    this.targetComputerId,
+    this.modelProviderId,
+    this.modelId,
+    this.modelReasoning,
+    this.effectiveModelLabel,
+    this.inferenceFallback = false,
+    this.updatedAt,
   });
 
   final String id;
@@ -86,7 +98,7 @@ class BotProfile {
   final BotAvatarSpec avatar;
   final LocalizedText description;
 
-  /// Small tag next to the name in the directory ("调研", "研发").
+  /// Small tag next to the name in the directory ("调研", "研发") and bot title.
   final LocalizedText? roleTag;
   final ConversationSection section;
   final bool pinned;
@@ -97,6 +109,21 @@ class BotProfile {
   final bool privateToOwner;
   final String? avatarUrl;
   final String? dmChannelId;
+  final String instructions;
+  final String? voice;
+  final bool notificationsEnabled;
+  final bool imageGenerationEnabled;
+  final bool isPrimary;
+  final String? targetComputerId;
+  final String? modelProviderId;
+  final String? modelId;
+  final String? modelReasoning;
+  final String? effectiveModelLabel;
+  final bool inferenceFallback;
+  final String? updatedAt;
+
+  bool get hasDedicatedModel =>
+      (modelProviderId != null && modelProviderId!.isNotEmpty) || (modelId != null && modelId!.isNotEmpty);
 
   BotProfile copyWith({
     bool? pinned,
@@ -104,16 +131,34 @@ class BotProfile {
     LocalizedText? name,
     BotAvatarSpec? avatar,
     LocalizedText? description,
+    LocalizedText? roleTag,
+    bool clearRoleTag = false,
     String? model,
     String? avatarUrl,
+    bool clearAvatarUrl = false,
     String? dmChannelId,
+    String? instructions,
+    String? voice,
+    bool clearVoice = false,
+    bool? notificationsEnabled,
+    bool? imageGenerationEnabled,
+    bool? isPrimary,
+    String? targetComputerId,
+    bool clearTargetComputerId = false,
+    String? modelProviderId,
+    String? modelId,
+    String? modelReasoning,
+    bool clearDedicatedModel = false,
+    String? effectiveModelLabel,
+    bool? inferenceFallback,
+    String? updatedAt,
   }) {
     return BotProfile(
       id: id,
       name: name ?? this.name,
       avatar: avatar ?? this.avatar,
       description: description ?? this.description,
-      roleTag: roleTag,
+      roleTag: clearRoleTag ? null : (roleTag ?? this.roleTag),
       section: section,
       pinned: pinned ?? this.pinned,
       working: working ?? this.working,
@@ -121,8 +166,20 @@ class BotProfile {
       memoryCount: memoryCount,
       libraryCount: libraryCount,
       privateToOwner: privateToOwner,
-      avatarUrl: avatarUrl ?? this.avatarUrl,
+      avatarUrl: clearAvatarUrl ? null : (avatarUrl ?? this.avatarUrl),
       dmChannelId: dmChannelId ?? this.dmChannelId,
+      instructions: instructions ?? this.instructions,
+      voice: clearVoice ? null : (voice ?? this.voice),
+      notificationsEnabled: notificationsEnabled ?? this.notificationsEnabled,
+      imageGenerationEnabled: imageGenerationEnabled ?? this.imageGenerationEnabled,
+      isPrimary: isPrimary ?? this.isPrimary,
+      targetComputerId: clearTargetComputerId ? null : (targetComputerId ?? this.targetComputerId),
+      modelProviderId: clearDedicatedModel ? null : (modelProviderId ?? this.modelProviderId),
+      modelId: clearDedicatedModel ? null : (modelId ?? this.modelId),
+      modelReasoning: modelReasoning ?? this.modelReasoning,
+      effectiveModelLabel: effectiveModelLabel ?? this.effectiveModelLabel,
+      inferenceFallback: inferenceFallback ?? this.inferenceFallback,
+      updatedAt: updatedAt ?? this.updatedAt,
     );
   }
 }
@@ -296,7 +353,8 @@ class OutcomeSummary {
 
 @immutable
 class OutcomeStats {
-  const OutcomeStats({required this.needsMe, required this.inProgress, required this.dueThisWeek, required this.doneThisWeek});
+  const OutcomeStats(
+      {required this.needsMe, required this.inProgress, required this.dueThisWeek, required this.doneThisWeek});
 
   final int needsMe;
   final int inProgress;
@@ -356,6 +414,8 @@ extension LibraryKindX on LibraryKind {
   }
 }
 
+enum LibrarySourceKind { me, bot, note, other }
+
 @immutable
 class LibraryEntry {
   const LibraryEntry({
@@ -371,6 +431,10 @@ class LibraryEntry {
     this.documentAsset,
     this.fileExtension,
     this.sizeLabel,
+    this.sourceKind = LibrarySourceKind.bot,
+    this.archived = false,
+    this.trashed = false,
+    this.updatedAt,
   });
 
   final String id;
@@ -391,8 +455,19 @@ class LibraryEntry {
   final ({String cacheKey, String apiPath})? documentAsset;
   final String? fileExtension;
   final String? sizeLabel;
+  final LibrarySourceKind sourceKind;
+  final bool archived;
+  final bool trashed;
+  final DateTime? updatedAt;
 
-  LibraryEntry copyWith({bool? pinned}) => LibraryEntry(
+  LibraryEntry copyWith({
+    bool? pinned,
+    bool? archived,
+    bool? trashed,
+    LibrarySourceKind? sourceKind,
+    DateTime? updatedAt,
+  }) =>
+      LibraryEntry(
         id: id,
         title: title,
         kind: kind,
@@ -405,6 +480,10 @@ class LibraryEntry {
         documentAsset: documentAsset,
         fileExtension: fileExtension,
         sizeLabel: sizeLabel,
+        sourceKind: sourceKind ?? this.sourceKind,
+        archived: archived ?? this.archived,
+        trashed: trashed ?? this.trashed,
+        updatedAt: updatedAt ?? this.updatedAt,
       );
 }
 
@@ -492,8 +571,8 @@ class RoutineItem {
   final LocalizedText? nextRun;
   final bool enabled;
 
-  RoutineItem copyWith({bool? enabled}) =>
-      RoutineItem(id: id, botId: botId, title: title, schedule: schedule, nextRun: nextRun, enabled: enabled ?? this.enabled);
+  RoutineItem copyWith({bool? enabled}) => RoutineItem(
+      id: id, botId: botId, title: title, schedule: schedule, nextRun: nextRun, enabled: enabled ?? this.enabled);
 }
 
 enum MemoryKind { preference, fact, rule }
@@ -538,9 +617,163 @@ class ActiveTask {
   }
 }
 
+/// One run entry from `GET /api/v0/activity/panel/bots/{botId}` (`today` + `earlier`).
+@immutable
+class ActivityRunRecord {
+  const ActivityRunRecord({
+    required this.id,
+    required this.botId,
+    required this.status,
+    required this.origin,
+    required this.title,
+    this.detail = '',
+    required this.startedAt,
+    required this.updatedAt,
+    this.channelId,
+    this.unresolved = false,
+  });
+
+  final String id;
+  final String botId;
+
+  /// `running`, `queued`, `completed`, `failed`, `cancelled`, `interrupted`.
+  final String status;
+
+  /// `user`, `group`, `greeting`, `a2a`, `routine`, `automation`, `curation`, `voice_digest_silent`, `subagent`, ...
+  final String origin;
+  final String title;
+  final String detail;
+  final DateTime startedAt;
+  final DateTime updatedAt;
+  final String? channelId;
+  final bool unresolved;
+
+  bool get isLive => status == 'running' || status == 'queued';
+}
+
+/// One step / operation inside `GET /api/v0/activity/panel/tasks/{taskId}`.
+@immutable
+class ActivityRunOp {
+  const ActivityRunOp({
+    required this.id,
+    required this.sequence,
+    required this.kind,
+    required this.status,
+    required this.title,
+    this.detail = '',
+    required this.createdAt,
+    this.endedAt,
+    this.toolName,
+    this.input,
+    this.inputTruncated = false,
+    this.command,
+    this.commandTruncated = false,
+    this.output,
+    this.outputTruncated = false,
+    this.repeatCount,
+  });
+
+  final String id;
+  final int sequence;
+  final String kind;
+  final String status;
+  final String title;
+  final String detail;
+  final DateTime createdAt;
+  final DateTime? endedAt;
+  final String? toolName;
+  final String? input;
+  final bool inputTruncated;
+  final String? command;
+  final bool commandTruncated;
+  final String? output;
+  final bool outputTruncated;
+  final int? repeatCount;
+
+  bool get isFailed => status == 'failed' || kind == 'error';
+  bool get isLive => status == 'running' || status == 'queued';
+}
+
+/// Full run detail returned by `GET /api/v0/activity/panel/tasks/{taskId}`.
+@immutable
+class ActivityRunDetail {
+  const ActivityRunDetail({
+    this.task,
+    required this.ops,
+    this.truncated = false,
+  });
+
+  final ActivityRunRecord? task;
+  final List<ActivityRunOp> ops;
+  final bool truncated;
+}
+
+/// Identity revision record from `GET /api/v0/bots/{id}/identity/revisions`.
+@immutable
+class BotIdentityRevisionItem {
+  const BotIdentityRevisionItem({
+    required this.id,
+    required this.botId,
+    required this.source,
+    required this.content,
+    required this.charCount,
+    required this.createdAt,
+    this.restoredFromId,
+  });
+
+  final String id;
+  final String botId;
+  final String source;
+  final String content;
+  final int charCount;
+  final DateTime createdAt;
+  final String? restoredFromId;
+}
+
+/// Cloud computer / execution environment summary for bot computer binding.
+@immutable
+class CloudComputerInfo {
+  const CloudComputerInfo({
+    required this.id,
+    required this.name,
+    this.isDefault = false,
+    this.lifecycleState = 'ready',
+    this.status = 'ready',
+    this.notes,
+  });
+
+  final String id;
+  final String name;
+  final bool isDefault;
+  final String lifecycleState;
+  final String status;
+  final String? notes;
+
+  bool get isOnline => lifecycleState == 'ready' && status == 'ready';
+}
+
+/// Connected provider & model catalog item for dedicated bot model picker.
+@immutable
+class BotModelCatalogEntry {
+  const BotModelCatalogEntry({
+    required this.providerId,
+    required this.providerName,
+    required this.modelId,
+    required this.modelName,
+    this.reasoningLevels = const <String>[],
+  });
+
+  final String providerId;
+  final String providerName;
+  final String modelId;
+  final String modelName;
+  final List<String> reasoningLevels;
+}
+
 @immutable
 class ModelProviderSummary {
-  const ModelProviderSummary({required this.id, required this.name, required this.detail, this.warning = false, this.local = false});
+  const ModelProviderSummary(
+      {required this.id, required this.name, required this.detail, this.warning = false, this.local = false});
 
   final String id;
   final String name;

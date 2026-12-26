@@ -131,7 +131,8 @@ class GlassIconCapsuleButton extends StatelessWidget {
       onPressed: onPressed,
       semanticLabel: semanticLabel,
       haptic: haptic,
-      minSize: embedded ? Size(dimension, BotSeatMetrics.minTouchTarget) : const Size.square(BotSeatMetrics.minTouchTarget),
+      minSize:
+          embedded ? Size(dimension, BotSeatMetrics.minTouchTarget) : const Size.square(BotSeatMetrics.minTouchTarget),
       builder: (context, boost) {
         Widget inner = SizedBox.square(dimension: dimension, child: Center(child: glyph));
         if (!embedded) {
@@ -184,7 +185,7 @@ class NotificationBadge extends StatelessWidget {
       ),
       child: Text(
         count > 99 ? '99+' : '$count',
-        style: theme.typography.badge.copyWith(fontSize: 10, fontWeight: FontWeight.w700),
+        style: theme.typography.badge.copyWith(fontSize: 10, fontWeight: uiWeight(FontWeight.w700)),
       ),
     );
   }
@@ -193,7 +194,11 @@ class NotificationBadge extends StatelessWidget {
 /// One glass capsule hosting several embedded buttons that share a single
 /// backdrop sample (counts as ONE live blur surface).
 class GlassCapsuleGroup extends StatelessWidget {
-  const GlassCapsuleGroup({super.key, required this.children, this.height = BotSeatMetrics.topBarHeight, this.debugLabel = 'capsule-group'});
+  const GlassCapsuleGroup(
+      {super.key,
+      required this.children,
+      this.height = BotSeatMetrics.topBarHeight,
+      this.debugLabel = 'capsule-group'});
 
   final List<Widget> children;
   final double height;
@@ -232,6 +237,7 @@ class GlassTitlePill extends StatelessWidget {
     this.leading,
     this.onPressed,
     this.strong = false,
+    this.centerSubtitle = false,
   });
 
   final String title;
@@ -239,6 +245,7 @@ class GlassTitlePill extends StatelessWidget {
   final Widget? leading;
   final VoidCallback? onPressed;
   final bool strong;
+  final bool centerSubtitle;
 
   @override
   Widget build(BuildContext context) {
@@ -247,7 +254,7 @@ class GlassTitlePill extends StatelessWidget {
     if (subtitle != null) {
       text = Column(
         mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: centerSubtitle ? CrossAxisAlignment.center : CrossAxisAlignment.start,
         children: <Widget>[
           text,
           const SizedBox(height: 1),
@@ -284,7 +291,8 @@ class GlassTitlePill extends StatelessWidget {
 /// Text capsule button ("取消" / "保存"); `prominent` renders the solid
 /// black / white primary capsule instead of glass.
 class GlassTextCapsuleButton extends StatelessWidget {
-  const GlassTextCapsuleButton({super.key, required this.label, this.onPressed, this.prominent = false, this.leadingIcon});
+  const GlassTextCapsuleButton(
+      {super.key, required this.label, this.onPressed, this.prominent = false, this.leadingIcon});
 
   final String label;
   final VoidCallback? onPressed;
@@ -752,7 +760,8 @@ class ScrollEdgeFeather extends StatelessWidget {
   });
 
   /// Feathers sized to sit under the floating top / bottom bars (matching `glass.css` `.edge-top` / `.edge-bottom`).
-  factory ScrollEdgeFeather.underBars(BuildContext context, {Key? key, required Widget child, bool hasBottomBar = true}) {
+  factory ScrollEdgeFeather.underBars(BuildContext context,
+      {Key? key, required Widget child, bool hasBottomBar = true}) {
     final safe = MediaQuery.paddingOf(context);
     return ScrollEdgeFeather(
       key: key,

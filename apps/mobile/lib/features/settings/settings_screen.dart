@@ -121,7 +121,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         icon: BotSeatIcons.chart,
         title: s.tokenUsage,
         subtitle: enterprise ? s.tr('仅本人在当前企业的用量', 'Only your usage in this enterprise') : null,
-        value: enterprise ? s.readOnly : s.tr('本月 ${settings.tokenThisMonthLabel}', '${settings.tokenThisMonthLabel} this month'),
+        value: enterprise
+            ? s.readOnly
+            : s.tr('本月 ${settings.tokenThisMonthLabel}', '${settings.tokenThisMonthLabel} this month'),
         trailing: enterprise ? Icon(BotSeatIcons.lock, size: 14, color: p.muted) : null,
         showChevron: true,
         onTap: () => _push(AppRoutes.settingsTokenUsage),
@@ -354,7 +356,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           server,
           key: const ValueKey<String>('settings-server-group'),
           footer: enterprise
-              ? s.tr('企业空间只使用 Hub 统一提供的模型，模型设置已隐藏。', 'Enterprise spaces only use Hub-provided models; model settings are hidden.')
+              ? s.tr('企业空间只使用 Hub 统一提供的模型，模型设置已隐藏。',
+                  'Enterprise spaces only use Hub-provided models; model settings are hidden.')
               : null,
         ),
         _group(s.directory, bots),
@@ -446,14 +449,16 @@ class AccountSpaceCard extends StatelessWidget {
                   height: 44,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(color: p.primary, shape: BoxShape.circle),
-                  child: Text(user?.initial ?? '?', style: theme.typography.pageTitle.copyWith(color: p.onPrimary, fontSize: 18)),
+                  child: Text(user?.initial ?? '?',
+                      style: theme.typography.pageTitle.copyWith(color: p.onPrimary, fontSize: 18)),
                 ),
                 const SizedBox(width: 11),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
-                      Text(user?.displayName ?? s.tr('未登录', 'Signed out'), style: theme.typography.rowTitle.copyWith(fontSize: 16)),
+                      Text(user?.displayName ?? s.tr('未登录', 'Signed out'),
+                          style: theme.typography.rowTitle.copyWith(fontSize: 16)),
                       const SizedBox(height: 2),
                       Row(
                         children: <Widget>[
@@ -525,7 +530,8 @@ class AccountSpaceCard extends StatelessWidget {
                           children: <Widget>[
                             Icon(BotSeatIcons.plus, size: 14, color: p.text2),
                             const SizedBox(width: 3),
-                            Text(s.tr('切换/添加', 'Switch / add'), style: theme.typography.secondary.copyWith(color: p.text2)),
+                            Text(s.tr('切换/添加', 'Switch / add'),
+                                style: theme.typography.secondary.copyWith(color: p.text2)),
                           ],
                         ),
                       ),
@@ -554,7 +560,9 @@ class SpaceSwitchCapsule extends StatelessWidget {
     final s = S.of(context);
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
-    final label = space.isEnterprise ? s.tr('${s.text(space.name)} · 企业', '${s.text(space.name)} · Enterprise') : s.text(space.name);
+    final label = space.isEnterprise
+        ? s.tr('${s.text(space.name)} · 企业', '${s.text(space.name)} · Enterprise')
+        : s.text(space.name);
     final fg = selected ? p.onPrimary : p.text2;
     return Semantics(
       button: true,
@@ -576,7 +584,8 @@ class SpaceSwitchCapsule extends StatelessWidget {
               duration: GlassQualityScope.reduceMotionOf(context) ? Duration.zero : const Duration(milliseconds: 180),
               height: 30,
               padding: const EdgeInsets.symmetric(horizontal: 11),
-              decoration: BoxDecoration(color: selected ? p.primary : p.surface, borderRadius: BorderRadius.circular(999)),
+              decoration:
+                  BoxDecoration(color: selected ? p.primary : p.surface, borderRadius: BorderRadius.circular(999)),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
@@ -589,7 +598,8 @@ class SpaceSwitchCapsule extends StatelessWidget {
                       decoration: BoxDecoration(color: p.okBright, shape: BoxShape.circle),
                     ),
                   const SizedBox(width: 5),
-                  Text(label, style: theme.typography.secondary.copyWith(color: fg, fontWeight: FontWeight.w600)),
+                  Text(label,
+                      style: theme.typography.secondary.copyWith(color: fg, fontWeight: uiWeight(FontWeight.w600))),
                 ],
               ),
             ),
@@ -733,9 +743,7 @@ class AccentDots extends StatelessWidget {
                       border: a == selected
                           ? Border.all(color: p.settingsSurface, width: 2.5)
                           : Border.all(color: p.hairline, width: 0.5),
-                      boxShadow: a == selected
-                          ? <BoxShadow>[BoxShadow(color: swatches[a]!, spreadRadius: 2)]
-                          : null,
+                      boxShadow: a == selected ? <BoxShadow>[BoxShadow(color: swatches[a]!, spreadRadius: 2)] : null,
                     ),
                   ),
                 ),
@@ -789,7 +797,9 @@ class _ServerFeatureSheetState extends State<_ServerFeatureSheet> {
                 for (final p in providers)
                   GroupedRow(
                     title: p,
-                    trailing: p == _provider ? Icon(BotSeatIcons.check, size: 18, color: BotSeatTheme.of(context).palette.link) : null,
+                    trailing: p == _provider
+                        ? Icon(BotSeatIcons.check, size: 18, color: BotSeatTheme.of(context).palette.link)
+                        : null,
                     onTap: () => setState(() => _provider = p),
                   ),
               ],
@@ -807,7 +817,9 @@ class _ServerFeatureSheetState extends State<_ServerFeatureSheet> {
               for (final v in voices)
                 GroupedRow(
                   title: v,
-                  trailing: v == _provider ? Icon(BotSeatIcons.check, size: 18, color: BotSeatTheme.of(context).palette.link) : null,
+                  trailing: v == _provider
+                      ? Icon(BotSeatIcons.check, size: 18, color: BotSeatTheme.of(context).palette.link)
+                      : null,
                   onTap: () => setState(() => _provider = v),
                 ),
             ]),
@@ -816,7 +828,8 @@ class _ServerFeatureSheetState extends State<_ServerFeatureSheet> {
       case _ServerFeature.webSearch:
         return ShellSheetBody(
           title: s.tr('网页搜索与抓取', 'Web search & fetch'),
-          subtitle: s.tr('${settings.webSearchProviders} 个服务商按顺序回退', '${settings.webSearchProviders} providers with fallback'),
+          subtitle: s.tr(
+              '${settings.webSearchProviders} 个服务商按顺序回退', '${settings.webSearchProviders} providers with fallback'),
           children: <Widget>[
             GroupedSection(children: <Widget>[
               GroupedRow(title: 'Brave Search', value: s.tr('首选', 'Primary')),

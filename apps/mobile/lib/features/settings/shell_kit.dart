@@ -41,6 +41,7 @@ class ShellPage extends StatefulWidget {
     super.key,
     required this.children,
     this.title,
+    this.titleWidget,
     this.trailing = const <Widget>[],
     this.leading,
     this.showBack = true,
@@ -55,6 +56,7 @@ class ShellPage extends StatefulWidget {
 
   final List<Widget> children;
   final String? title;
+  final Widget? titleWidget;
   final List<Widget> trailing;
   final Widget? leading;
   final bool showBack;
@@ -89,7 +91,8 @@ class _ShellPageState extends State<ShellPage> {
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
     final safe = MediaQuery.paddingOf(context);
-    final bg = widget.background == ShellBackground.grouped ? theme.palette.settingsBackground : theme.palette.background;
+    final bg =
+        widget.background == ShellBackground.grouped ? theme.palette.settingsBackground : theme.palette.background;
     final hasBottom = widget.bottomBar != null;
     final bottomPad =
         hasBottom ? BotSeatMetrics.contentBottom(safe, barHeight: widget.bottomBarHeight) : safe.bottom + 28;
@@ -123,7 +126,7 @@ class _ShellPageState extends State<ShellPage> {
                 leading: leading,
                 centerTitle: widget.centerTitle,
                 scrollController: _controller,
-                title: widget.title == null ? null : GlassTitlePill(title: widget.title!),
+                title: widget.titleWidget ?? (widget.title == null ? null : GlassTitlePill(title: widget.title!)),
                 trailing: widget.trailing,
               ),
             ),
@@ -199,7 +202,8 @@ class ShellNotice extends StatelessWidget {
         children: <Widget>[
           Padding(
             padding: const EdgeInsets.only(top: 1),
-            child: Icon(icon ?? (tone == NoticeTone.info ? BotSeatIcons.info : BotSeatIcons.shield), size: 16, color: fg),
+            child:
+                Icon(icon ?? (tone == NoticeTone.info ? BotSeatIcons.info : BotSeatIcons.shield), size: 16, color: fg),
           ),
           const SizedBox(width: 8),
           Expanded(
@@ -363,7 +367,8 @@ class _ShellTextFieldState extends State<ShellTextField> {
 /// Common sheet layout: title row (with close) + scrollable body + optional
 /// pinned bottom actions.
 class ShellSheetBody extends StatelessWidget {
-  const ShellSheetBody({super.key, required this.title, required this.children, this.subtitle, this.actions, this.leading});
+  const ShellSheetBody(
+      {super.key, required this.title, required this.children, this.subtitle, this.actions, this.leading});
 
   final String title;
   final String? subtitle;
@@ -450,7 +455,8 @@ Future<bool> showShellConfirmSheet(
           children: <Widget>[
             Text(title, style: theme.typography.pageTitle.copyWith(fontSize: 17), textAlign: TextAlign.center),
             const SizedBox(height: 8),
-            Text(message, style: theme.typography.secondary.copyWith(color: theme.palette.text2), textAlign: TextAlign.center),
+            Text(message,
+                style: theme.typography.secondary.copyWith(color: theme.palette.text2), textAlign: TextAlign.center),
             const Spacer(),
             _DestructivePill(
               key: const ValueKey<String>('confirm-sheet-confirm'),
@@ -508,7 +514,8 @@ class _DestructivePill extends StatelessWidget {
 
 /// Small solid capsule used inline in rows ("安装", "扫码", "更换").
 class InlineCapsuleButton extends StatelessWidget {
-  const InlineCapsuleButton({super.key, required this.label, this.onPressed, this.outlined = false, this.onDark = false});
+  const InlineCapsuleButton(
+      {super.key, required this.label, this.onPressed, this.outlined = false, this.onDark = false});
 
   final String label;
   final VoidCallback? onPressed;
@@ -557,7 +564,8 @@ class InlineCapsuleButton extends StatelessWidget {
                 borderRadius: BorderRadius.circular(999),
                 border: outlined ? Border.all(color: p.separator) : null,
               ),
-              child: Text(label, style: theme.typography.secondary.copyWith(color: fg, fontWeight: FontWeight.w600)),
+              child: Text(label,
+                  style: theme.typography.secondary.copyWith(color: fg, fontWeight: uiWeight(FontWeight.w600))),
             ),
           ),
         ),

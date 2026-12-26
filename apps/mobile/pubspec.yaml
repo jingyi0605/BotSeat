@@ -15,7 +15,8 @@ dependencies:
   pdfx: ^2.11.1
   xml: ^6.6.1
   flutter_rust_bridge: 2.13.0
-
+  image_picker: ^1.2.4
+  share_plus: ^13.3.1
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -27,3 +28,8 @@ flutter:
   uses-material-design: true
   shaders:
     - shaders/liquid_glass.frag
+
+dependency_overrides:
+  # path_provider_android >=2.3 depends on `jni`, whose Gradle project demands NDK 28; this app pins
+  # NDK 27 (android/app/build.gradle.kts), so stay on the pre-`jni` line until the app moves to NDK 28.
+  path_provider_android: ">=2.2.0 <2.3.0"

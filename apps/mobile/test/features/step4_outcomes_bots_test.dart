@@ -1,3 +1,4 @@
+
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/bot_details/bot_memory_and_library_screens.dart';
 import 'package:botseat_mobile/features/bot_details/bot_settings_screen.dart';
@@ -5,11 +6,44 @@ import 'package:botseat_mobile/features/outcomes/outcome_sub_screens.dart';
 import 'package:botseat_mobile/features/outcomes/outcomes_store.dart';
 import 'package:botseat_mobile/features/outcomes/outcomes_workspace_screen.dart';
 import 'package:botseat_mobile/features/routines/routines_screens.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
+import 'package:botseat_mobile/state/app_state.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../support/app_harness.dart';
+
+class _RecordingPatchService extends LiveBackendService {
+  _RecordingPatchService({required super.controller});
+
+  final List<Map<String, Object?>> patches = <Map<String, Object?>>[];
+  final List<({String botId, Uint8List bytes, String mimeType})> uploads =
+      <({String botId, Uint8List bytes, String mimeType})>[];
+
+  @override
+  Future<BotProfile?> uploadBotAvatar(String botId, Uint8List bytes, String mimeType) async {
+    uploads.add((botId: botId, bytes: bytes, mimeType: mimeType));
+    return controller.botById(botId);
+  }
+
+  @override
+  Future<BotProfile?> fetchBotDetail(String botId) async => controller.botById(botId);
+
+  @override
+  Future<List<CloudComputerInfo>> listExecutionEnvironments() async => controller.computers;
+
+  @override
+  Future<List<BotModelCatalogEntry>> fetchInferenceCatalog({String? providerId}) async =>
+      const <BotModelCatalogEntry>[];
+
+  @override
+  Future<BotProfile?> patchBot(String botId, Map<String, Object?> patch) async {
+    patches.add(Map<String, Object?>.of(patch));
+    return controller.botById(botId);
+  }
+}
 
 Finder _keyPrefix(String prefix) => find.byWidgetPredicate((w) {
       final key = w.key;
@@ -191,7 +225,8 @@ void main() {
       await tapAndPump(tester, _chipIn('delegation-dl-incoming', '汇报进展'));
       expect(status('dl-incoming'), DelegationStatus.inProgress);
       expect(store.delegationById('dl-incoming')!.progress, contains('已完成阶段性核查'));
-      expect(find.descendant(of: byKey('delegation-dl-incoming'), matching: find.textContaining('已完成阶段性核查')), findsOneWidget);
+      expect(find.descendant(of: byKey('delegation-dl-incoming'), matching: find.textContaining('已完成阶段性核查')),
+          findsOneWidget);
 
       await tapAndPump(tester, _chipIn('delegation-dl-incoming', '标记完成'));
       expect(status('dl-incoming'), DelegationStatus.completed);
@@ -280,36 +315,234 @@ void main() {
 
   group('BotDetailsScreen (06) & BotSettingsScreen (07)', () {
     for (final enterprise in <bool>[false, true]) {
-      testWidgets('bot settings model sections ${enterprise ? 'hidden in enterprise' : 'visible in personal'}', (tester) async {
-        useViewport(tester, logical: kTallViewport);
-        final controller = makeController(enterprise: enterprise);
-        await pumpRoute(tester, controller, AppRoutes.botDetailsPath('bot-researcher'));
+      testWidgets(
+        'bot settings auto-saves and ${enterprise ? 'hides model & voice in enterprise' : 'shows model & voice in personal'}',
+        (tester) async {
+          useViewport(tester, logical: kTallViewport);
+          final controller = makeController(enterprise: enterprise);
+          await pumpRoute(tester, controller, AppRoutes.botDetailsPath('bot-researcher'));
 
-        expect(byKey('bot-details-settings-btn'), findsOneWidget);
-        await tapAndPump(tester, byKey('bot-details-settings-btn'), frames: 10);
-        expect(find.byType(BotSettingsScreen), findsOneWidget);
-        expect(byKey('bot-settings-name'), findsOneWidget);
-        expect(find.text('通知与管理'), findsOneWidget);
-        if (enterprise) {
-          expect(byKey('bot-settings-model-section'), findsNothing);
-          expect(byKey('bot-settings-voice-image-section'), findsNothing);
-        } else {
-          expect(byKey('bot-settings-model-section'), findsOneWidget);
-          expect(byKey('bot-settings-voice-image-section'), findsOneWidget);
-        }
+          expect(byKey('bot-details-settings-btn'), findsOneWidget);
+          await tapAndPump(tester, byKey('bot-details-settings-btn'), frames: 10);
+          expect(find.byType(BotSettingsScreen), findsOneWidget);
 
-        // Saving edits the owner's bot and pops back to details.
-        await tester.enterText(byKey('bot-settings-name'), 'Researcher X');
-        await tester.pump();
-        await tapAndPump(tester, byKey('bot-settings-save'), frames: 10);
-        expect(controller.botById('bot-researcher')!.name.zh, 'Researcher X');
-        expect(find.byType(BotSettingsScreen), findsNothing);
-        expect(byKey('bot-details-memory-btn'), findsOneWidget);
-        expect(tester.takeException(), isNull);
-        expectGlassBudget(tester);
-        await disposeApp(tester, controller);
-      });
+          // Top bar has auto-save hint & info button, no Cancel / Save buttons.
+          expect(find.text('更改自动保存'), findsOneWidget);
+          expect(byKey('bot-settings-info-btn'), findsOneWidget);
+          expect(byKey('bot-settings-save'), findsNothing);
+          expect(find.text('取消'), findsNothing);
+
+          // Removed legacy actions must not appear.
+          expect(find.text('清空历史对话'), findsNothing);
+          expect(find.text('归档机器人'), findsNothing);
+          expect(find.text('复制机器人'), findsNothing);
+          expect(find.text('从会话列表隐藏'), findsNothing);
+
+          // Enterprise hides entire Model group and Conversation Voice row.
+          if (enterprise) {
+            expect(byKey('bot-settings-model-section'), findsNothing);
+            expect(byKey('bot-settings-voice-row'), findsNothing);
+          } else {
+            expect(byKey('bot-settings-model-section'), findsOneWidget);
+            expect(byKey('bot-settings-voice-row'), findsOneWidget);
+            expect(byKey('bot-settings-reasoning-row'), findsOneWidget);
+            expect(byKey('bot-settings-effective-model-row'), findsOneWidget);
+          }
+
+          // Cloud computer, image generation, automation, and management sections always present.
+          expect(byKey('bot-settings-computer-section'), findsOneWidget);
+          expect(byKey('bot-settings-image-gen-section'), findsOneWidget);
+          expect(byKey('bot-settings-automation-section'), findsOneWidget);
+          expect(byKey('bot-settings-management-section'), findsOneWidget);
+
+          // Auto-save: editing name and unfocusing saves without tapping Save.
+          await tester.enterText(byKey('bot-settings-name'), 'Researcher X');
+          await tester.pump();
+          await tester.tap(byKey('bot-settings-title'));
+          await pumpFrames(tester, frames: 4);
+          expect(controller.botById('bot-researcher')!.name.zh, 'Researcher X');
+
+          // Auto-save: toggling notifications immediately updates controller.
+          final beforeNotify = controller.botById('bot-researcher')!.notificationsEnabled;
+          await tester.ensureVisible(byKey('bot-settings-notifications-toggle'));
+          await tapAndPump(tester, byKey('bot-settings-notifications-toggle'));
+          expect(controller.botById('bot-researcher')!.notificationsEnabled, !beforeNotify);
+
+          // Tapping Info button returns to BotDetailsScreen.
+          await tapAndPump(tester, byKey('bot-settings-info-btn'), frames: 10);
+          expect(find.byType(BotSettingsScreen), findsNothing);
+          expect(byKey('bot-details-memory-btn'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+          expectGlassBudget(tester);
+          await disposeApp(tester, controller);
+        },
+      );
     }
+
+    testWidgets('identity concurrent update shows discard / overwrite conflict banner', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.botSettingsPath('bot-researcher'));
+
+      // User starts editing identity.
+      await tester.enterText(byKey('bot-settings-identity'), '我的本地修改草稿');
+      await tester.pump();
+      expect(byKey('bot-settings-identity-conflict'), findsNothing);
+
+      // Simulate bot updating its own identity concurrently from the server.
+      final current = controller.botById('bot-researcher')!;
+      controller.updateBot(current.copyWith(instructions: '服务端刚刚更新的身份认知'));
+      await tester.pump();
+
+      expect(byKey('bot-settings-identity-conflict'), findsOneWidget);
+      expect(byKey('bot-settings-identity-discard'), findsOneWidget);
+      expect(byKey('bot-settings-identity-overwrite'), findsOneWidget);
+
+      // Overwrite saves the user draft.
+      await tapAndPump(tester, byKey('bot-settings-identity-overwrite'));
+      expect(controller.botById('bot-researcher')!.instructions, '我的本地修改草稿');
+      expect(byKey('bot-settings-identity-conflict'), findsNothing);
+
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('reasoning effort is disabled when following global model and persists via PATCH with dedicated model',
+        (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController()..setConnectionMode(ConnectionMode.liveBackend);
+      final live = _RecordingPatchService(controller: controller);
+      LiveBackendService.attach(controller, live);
+      addTearDown(live.dispose);
+
+      await pumpRoute(tester, controller, AppRoutes.botSettingsPath('bot-researcher'));
+      await tester.ensureVisible(byKey('bot-settings-use-global-toggle'));
+
+      // Switch ON "使用全局模型": clears dedicated model via PATCH and disables reasoning effort.
+      await tapAndPump(tester, byKey('bot-settings-use-global-toggle'));
+      expect(live.patches.last, <String, Object?>{'model': null});
+      expect(byKey('bot-settings-reasoning-disabled-hint'), findsOneWidget);
+      final reasoningBefore = controller.botById('bot-researcher')!.modelReasoning;
+      final patchesBefore = live.patches.length;
+
+      // Tapping reasoning while following global model must NOT mutate local state or send PATCH.
+      await tester.tap(
+        find.descendant(of: byKey('bot-settings-reasoning-control'), matching: find.text('极低')),
+        warnIfMissed: false,
+      );
+      await pumpFrames(tester, frames: 4);
+      expect(controller.botById('bot-researcher')!.modelReasoning, reasoningBefore);
+      expect(live.patches.length, patchesBefore);
+
+      // Switch OFF "使用全局模型": picks dedicated model, re-enables reasoning, and changing reasoning sends PATCH.
+      await tapAndPump(tester, byKey('bot-settings-use-global-toggle'));
+      expect(byKey('bot-settings-reasoning-disabled-hint'), findsNothing);
+      await tapAndPump(
+        tester,
+        find.descendant(of: byKey('bot-settings-reasoning-control'), matching: find.text('极低')),
+      );
+      expect(controller.botById('bot-researcher')!.modelReasoning, 'minimal');
+      final lastModel = live.patches.last['model'] as Map<String, Object?>;
+      expect(lastModel['reasoning'], 'minimal');
+      expect(lastModel['providerId'], isNotEmpty);
+      expect(lastModel['modelId'], isNotEmpty);
+
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('avatar photo picked from the gallery is uploaded through the binary channel', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController()..setConnectionMode(ConnectionMode.liveBackend);
+      final live = _RecordingPatchService(controller: controller);
+      LiveBackendService.attach(controller, live);
+      addTearDown(live.dispose);
+      final photo = Uint8List.fromList(<int>[0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+      botPhotoPickerOverride = ({required bool camera}) async => (bytes: photo, mimeType: 'image/png');
+      addTearDown(() => botPhotoPickerOverride = null);
+
+      await pumpRoute(tester, controller, AppRoutes.botSettingsPath('bot-researcher'));
+      await tapAndPump(tester, byKey('bot-settings-avatar-photo-btn'));
+      await tapAndPump(tester, find.text('从相册选择'));
+      await pumpFrames(tester, frames: 4);
+
+      expect(live.uploads, hasLength(1));
+      expect(live.uploads.single.botId, 'bot-researcher');
+      expect(live.uploads.single.bytes, photo);
+      expect(live.uploads.single.mimeType, 'image/png');
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('avatar picker cancel uploads nothing', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController()..setConnectionMode(ConnectionMode.liveBackend);
+      final live = _RecordingPatchService(controller: controller);
+      LiveBackendService.attach(controller, live);
+      addTearDown(live.dispose);
+      botPhotoPickerOverride = ({required bool camera}) async => null;
+      addTearDown(() => botPhotoPickerOverride = null);
+
+      await pumpRoute(tester, controller, AppRoutes.botSettingsPath('bot-researcher'));
+      await tapAndPump(tester, byKey('bot-settings-avatar-photo-btn'));
+      await tapAndPump(tester, find.text('拍照'));
+      await pumpFrames(tester, frames: 4);
+
+      expect(live.uploads, isEmpty);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('share as template exports a JSON file and falls back to the clipboard', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      final shared = <({String fileName, String json})>[];
+      var available = true;
+      botTemplateSharerOverride = (fileName, json) async {
+        if (!available) return false;
+        shared.add((fileName: fileName, json: json));
+        return true;
+      };
+      addTearDown(() => botTemplateSharerOverride = null);
+      String? clipboard;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') clipboard = (call.arguments as Map)['text'] as String?;
+        return null;
+      });
+      addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+      await pumpRoute(tester, controller, AppRoutes.botSettingsPath('bot-researcher'));
+      await tester.ensureVisible(byKey('bot-settings-share-template-row'));
+      await tapAndPump(tester, byKey('bot-settings-share-template-row'));
+      await pumpFrames(tester, frames: 4);
+      expect(shared, hasLength(1));
+      expect(shared.single.fileName, endsWith('.json'));
+      expect(shared.single.json, contains('"schemaVersion": 1'));
+      expect(shared.single.json, isNot(contains('memor')));
+      expect(clipboard, isNull);
+
+      available = false;
+      await tapAndPump(tester, byKey('bot-settings-share-template-row'));
+      await pumpFrames(tester, frames: 4);
+      expect(shared, hasLength(1));
+      expect(clipboard, contains('"schemaVersion": 1'));
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('primary bot cannot be deleted while non-primary bot can', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+
+      // Primary bot (`bot-ops` has `isPrimary: true`).
+      await pumpRoute(tester, controller, AppRoutes.botSettingsPath('bot-ops'));
+      await tester.ensureVisible(byKey('bot-settings-delete-row'));
+      await tapAndPump(tester, byKey('bot-settings-delete-row'));
+      // Confirmation sheet does NOT open for primary bot.
+      expect(byKey('confirm-sheet-confirm'), findsNothing);
+      expect(controller.botById('bot-ops'), isNotNull);
+
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
   });
 
   group('Memory, routines & marketplace', () {

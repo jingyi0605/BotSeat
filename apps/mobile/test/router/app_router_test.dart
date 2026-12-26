@@ -38,6 +38,7 @@ const List<String> kSmokePaths = <String>[
   '/bot/bot-researcher/memory',
   '/bot/bot-researcher/library',
   '/bot/bot-researcher/computer',
+  '/bot/bot-researcher/runs/run-export-pdf',
   AppRoutes.outcomes,
   '/outcomes?tab=calendar',
   '/outcomes?tab=library',
