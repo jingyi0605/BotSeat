@@ -103,6 +103,14 @@ export interface A2AActivityEntry {
   direction: "incoming" | "outgoing";
 }
 
+export interface VoiceConversationEntry {
+  type: "voice";
+  id: string;
+  createdAt: string;
+  messages: ChatMessage[];
+  sessionId: string;
+}
+
 export interface MessageEntry {
   type: "message";
   id: string;
@@ -113,11 +121,51 @@ export interface MessageEntry {
 export type TimelineEntry =
   | MessageEntry
   | A2AActivityEntry
+  | VoiceConversationEntry
   | {
       type: "stopped";
       id: string;
       createdAt: string;
     };
+
+/** Spoken turns carry `metadata.voice`; returns the sessionId (or `""` if omitted) or `null` for non-voice messages. */
+export function voiceSessionIdFor(message: ChatMessage): string | null {
+  const voice = toRecord(toRecord(message.metadata)?.voice);
+  if (!voice) return null;
+  return typeof voice.sessionId === "string" ? voice.sessionId : "";
+}
+
+/** Folds each consecutive run of voice messages from one session into a single collapsed entry. */
+export function collapseVoiceTimeline(entries: readonly TimelineEntry[]): TimelineEntry[] {
+  const collapsed: TimelineEntry[] = [];
+  let active: VoiceConversationEntry | null = null;
+  for (const entry of entries) {
+    if (entry.type !== "message") {
+      active = null;
+      collapsed.push(entry);
+      continue;
+    }
+    const sessionId = voiceSessionIdFor(entry.message);
+    if (sessionId === null) {
+      active = null;
+      collapsed.push(entry);
+      continue;
+    }
+    if (active && active.sessionId === sessionId) {
+      active.messages.push(entry.message);
+      continue;
+    }
+    active = {
+      type: "voice",
+      id: `voice:${entry.message.id}`,
+      createdAt: entry.createdAt,
+      messages: [entry.message],
+      sessionId,
+    };
+    collapsed.push(active);
+  }
+  return collapsed;
+}
 
 /** Groups adjacent A2A messages with the same peer into a single summary entry. */
 export function collapseA2ATimeline(

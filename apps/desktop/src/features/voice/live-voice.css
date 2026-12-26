@@ -257,22 +257,22 @@
   display: flex;
   width: 100%;
   min-height: 0;
-  max-height: min(9.5rem, 24dvh);
+  max-height: min(12rem, 28dvh);
   flex: 0 1 auto;
   flex-direction: column;
-  gap: 0.3rem;
+  gap: 0.55rem;
   overflow-y: auto;
-  padding: 0.35rem 0.25rem;
-  text-align: center;
-}
-
-.bs-lv-captions:has(.bs-lv-caption-row) {
+  padding: 0.45rem 0.35rem;
   text-align: left;
 }
 
 .bs-lv-caption {
-  font-size: 0.78rem;
-  line-height: 1.4;
+  display: flex;
+  max-width: 88%;
+  align-items: flex-end;
+  gap: 0.45rem;
+  font-size: 0.79rem;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
 
@@ -283,27 +283,72 @@
 
 .bs-lv-caption-label {
   display: block;
+  margin-bottom: 0.18rem;
+  padding-inline: 0.25rem;
   color: var(--text-tertiary);
   font-size: 0.65rem;
   font-weight: 600;
 }
 
-.bs-lv-caption-user {
-  color: var(--text-secondary);
+.bs-lv-caption-body {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+}
+
+.bs-lv-caption-bubble {
+  padding: 0.45rem 0.75rem;
+  border-radius: 0.9rem;
 }
 
 .bs-lv-caption-assistant {
+  align-self: flex-start;
   color: var(--text-primary);
 }
 
-.bs-lv-caption-partial {
+.bs-lv-caption-assistant .bs-lv-caption-body {
+  align-items: flex-start;
+}
+
+.bs-lv-caption-assistant .bs-lv-caption-bubble {
+  border: 1px solid var(--border-hairline);
+  border-bottom-left-radius: 0.25rem;
+  background: var(--bg-surface-subtle);
+  color: var(--text-primary);
+}
+
+.bs-lv-caption-user {
+  align-self: flex-end;
+  flex-direction: row-reverse;
+  color: var(--text-primary);
+}
+
+.bs-lv-caption-user .bs-lv-caption-body {
+  align-items: flex-end;
+}
+
+.bs-lv-caption-user .bs-lv-caption-label {
+  text-align: right;
+}
+
+.bs-lv-caption-user .bs-lv-caption-bubble {
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  border-bottom-right-radius: 0.25rem;
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg-surface-subtle));
+  color: var(--text-primary);
+}
+
+.bs-lv-caption-partial .bs-lv-caption-label {
   color: var(--accent);
 }
 
+.bs-lv-caption-partial .bs-lv-caption-bubble {
+  border-style: dashed;
+  opacity: 0.88;
+}
+
 .bs-lv-caption-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 0.45rem;
+  align-items: flex-end;
 }
 
 .bs-lv-caption-chip {
@@ -317,11 +362,6 @@
   color: var(--text-secondary);
   font-size: 0.65rem;
   font-weight: 600;
-}
-
-.bs-lv-caption-body {
-  min-width: 0;
-  flex: 1;
 }
 
 .bs-lv-empty {

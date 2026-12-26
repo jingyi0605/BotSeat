@@ -2,13 +2,16 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui";
 import { VoiceSection, buildVoiceSettingsPayload, draftFromVoiceSettingsView } from "../features/settings/VoiceSection";
+import { VoiceConversationCard } from "../features/chat/ChatTranscript";
+import { collapseA2ATimeline, collapseVoiceTimeline } from "../features/chat/transcript";
 import { LiveVoiceLayer } from "../features/voice/LiveVoiceLayer";
+import { upsertAssistantCaption, upsertUserCaption } from "../features/voice/useLiveVoice";
 import { VoiceMemoLayer } from "../features/voice/VoiceMemoLayer";
 import { BotProviderVoiceSelect } from "../features/voice/VoicePickers";
 import { BotSettingsPanel } from "../features/workspace/BotSettingsPanel";
 import { VOICE_EN_US, VOICE_ZH_CN } from "../i18n/voice";
 import type { WorkspaceApi } from "../lib/api-client";
-import { PlaybackOutputScheduler } from "../lib/live-voice-audio";
+import { formatVoiceMicrophoneError, PlaybackOutputScheduler } from "../lib/live-voice-audio";
 import {
   decodeVoiceFrame,
   encodeVoiceFrame,
@@ -220,18 +223,45 @@ describe("Spec 009 Stage 5 — Frontend voice parity & minimalist UI", () => {
       checkVoiceStage: vi.fn(async (stage: "stt" | "tts") => ({ stage, ok: true, latencyMs: 42 })),
     } as unknown as WorkspaceApi;
 
+    const openExternalUrl = vi.fn(async () => undefined);
     const { unmount } = render(
       <TooltipProvider>
-        <VoiceSection api={api} locale="zh-CN" isEnterprise={false} />
+        <VoiceSection
+          api={api}
+          bridge={{ openExternalUrl }}
+          locale="zh-CN"
+          isEnterprise={false}
+        />
       </TooltipProvider>,
     );
 
     await screen.findByText("启用实时语音");
     expect(screen.getByText("实时语音模式")).toBeInTheDocument();
+    expect(screen.getByText("Gemini Live · 自动启用")).toBeInTheDocument();
     expect(screen.getByText("语音服务商")).toBeInTheDocument();
+    expect(screen.getByLabelText("Gemini Live Voice API 密钥")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "获取密钥" }));
+    expect(openExternalUrl).toHaveBeenLastCalledWith("https://aistudio.google.com/apikey");
     expect(screen.getByText("启用语音转写")).toBeInTheDocument();
     expect(screen.getByText("默认音色")).toBeInTheDocument();
     expect(screen.getByText("试听音色")).toBeInTheDocument();
+
+    // Switching to Volcengine hides the Gemini API key completely and shows mode selector
+    fireEvent.click(screen.getByRole("combobox", { name: "语音服务商" }));
+    fireEvent.click(screen.getByRole("option", { name: "Volcengine" }));
+    expect(screen.queryByLabelText("Gemini Live Voice API 密钥")).toBeNull();
+    expect(screen.getByLabelText("Volcengine API 密钥")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "获取密钥" }));
+    expect(openExternalUrl).toHaveBeenLastCalledWith(
+      "https://console.volcengine.com/speech/new/setting/apikeys?projectName=default",
+    );
+    expect(screen.queryByText("Gemini Live · 自动启用")).toBeNull();
+
+    // Switching back to Gemini Live Voice reveals the Gemini key and auto-enables Gemini Live
+    fireEvent.click(screen.getByRole("combobox", { name: "语音服务商" }));
+    fireEvent.click(screen.getByRole("option", { name: "Gemini Live Voice" }));
+    expect(screen.getByLabelText("Gemini Live Voice API 密钥")).toBeInTheDocument();
+    expect(screen.getByText("Gemini Live · 自动启用")).toBeInTheDocument();
 
     // Test payload builder with key deletion & transcribeNotes
     const draft = draftFromVoiceSettingsView(initial);
@@ -309,11 +339,50 @@ describe("Spec 009 Stage 5 — Frontend voice parity & minimalist UI", () => {
     );
 
     const launcher = await screen.findByTestId("live-voice-launcher");
+    expect(launcher.className).toContain("bs-chat-voice-pill");
     fireEvent.click(launcher);
     expect(await screen.findByText("群语音通话")).toBeInTheDocument();
     expect(screen.getByText("默认主讲人")).toBeInTheDocument();
     expect(screen.getByText("开始群语音通话")).toBeInTheDocument();
     unmount();
+
+    // LiveVoiceLayer stays hidden when disabled and appears immediately on refreshSeq update
+    let enabledFlag = false;
+    const reactiveApi = {
+      getVoiceSettings: vi.fn(async () => makeVoiceSettings({ enabled: enabledFlag })),
+    } as unknown as WorkspaceApi;
+    const { rerender, unmount: unmountReactive } = render(
+      <TooltipProvider>
+        <LiveVoiceLayer
+          api={reactiveApi}
+          bot={bots[0]!}
+          bots={[bots[0]!]}
+          channelId="chan-dm-1"
+          locale="zh-CN"
+          isEnterprise={false}
+          refreshSeq={0}
+        />
+      </TooltipProvider>,
+    );
+    await waitFor(() => expect(reactiveApi.getVoiceSettings).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("live-voice-launcher")).toBeNull();
+
+    enabledFlag = true;
+    rerender(
+      <TooltipProvider>
+        <LiveVoiceLayer
+          api={reactiveApi}
+          bot={bots[0]!}
+          bots={[bots[0]!]}
+          channelId="chan-dm-1"
+          locale="zh-CN"
+          isEnterprise={false}
+          refreshSeq={1}
+        />
+      </TooltipProvider>,
+    );
+    expect(await screen.findByTestId("live-voice-launcher")).toBeInTheDocument();
+    unmountReactive();
 
     // VoiceMemoLayer recording & Esc discard
     const onDiscard = vi.fn();
@@ -444,5 +513,102 @@ describe("Spec 009 Stage 5 — Frontend voice parity & minimalist UI", () => {
     fireEvent.click(option);
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("maps WebKit Invalid constraint / OverconstrainedError to a clear missing-microphone error", () => {
+    const assessment = {
+      status: "available" as const,
+      canCapture: true,
+      isSecureContext: true,
+      hasGetUserMedia: true,
+    };
+    const webkitErr = Object.assign(new Error("Invalid constraint"), {
+      name: "OverconstrainedError",
+    });
+    expect(formatVoiceMicrophoneError(webkitErr, "zh-CN", assessment)).toContain("没有找到可用的麦克风");
+    expect(formatVoiceMicrophoneError(webkitErr, "en-US", assessment)).toContain("No available microphone");
+    expect(formatVoiceMicrophoneError(new Error("Invalid constraint"), "zh-CN", assessment)).toContain(
+      "没有找到可用的麦克风",
+    );
+  });
+
+  it("keeps user captions ordered before assistant replies for the same turn", () => {
+    let list = upsertAssistantCaption([], {
+      id: "live-reply:t1",
+      role: "assistant",
+      text: "您是有什么需要我帮忙的吗？",
+      turnId: "t1",
+    });
+    // Even if assistant reply for t2 arrives before a late user final for t2, user entry lands before it
+    list = upsertAssistantCaption(list, {
+      id: "live-reply:t2",
+      role: "assistant",
+      text: "可以听到的，声音很清晰。",
+      turnId: "t2",
+    });
+    list = upsertUserCaption(list, "t2", "可以听到我说话吗？");
+    expect(list.map((row) => `${row.role}:${row.text}`)).toEqual([
+      "assistant:您是有什么需要我帮忙的吗？",
+      "user:可以听到我说话吗？",
+      "assistant:可以听到的，声音很清晰。",
+    ]);
+
+    // Updating the same user turn replaces in place without changing order
+    list = upsertUserCaption(list, "t2", "可以听到我说话吗？测试一下");
+    expect(list.map((row) => `${row.role}:${row.text}`)).toEqual([
+      "assistant:您是有什么需要我帮忙的吗？",
+      "user:可以听到我说话吗？测试一下",
+      "assistant:可以听到的，声音很清晰。",
+    ]);
+  });
+
+  it("collapses consecutive voice session messages into a VoiceConversationCard with expand/collapse", () => {
+    const mkMsg = (
+      id: string,
+      senderKind: "user" | "bot",
+      content: string,
+      createdAt: string,
+      sessionId?: string,
+    ) => ({
+      id,
+      channelId: "chan-1",
+      senderKind,
+      senderBotId: senderKind === "bot" ? "bot-1" : null,
+      senderName: senderKind === "bot" ? "雪兔" : "你",
+      content,
+      createdAt,
+      metadata: sessionId ? { voice: { sessionId, turnId: `t-${id}`, engine: "gemini_live" } } : null,
+    });
+
+    const raw = [
+      mkMsg("m1", "user", "普通文字消息", "2026-12-26T15:20:00Z"),
+      mkMsg("m2", "user", "可以听到我说话吗？", "2026-12-26T15:23:00Z", "vs-1"),
+      mkMsg("m3", "bot", "可以听到的，声音很清晰。", "2026-12-26T15:23:10Z", "vs-1"),
+      mkMsg("m4", "bot", "另一场通话", "2026-12-26T15:25:00Z", "vs-2"),
+    ];
+
+    const timeline = collapseVoiceTimeline(collapseA2ATimeline(raw));
+    expect(timeline.map((e) => e.type)).toEqual(["message", "voice", "voice"]);
+    const firstVoice = timeline[1]!;
+    expect(firstVoice.type).toBe("voice");
+    if (firstVoice.type === "voice") {
+      expect(firstVoice.sessionId).toBe("vs-1");
+      expect(firstVoice.messages).toHaveLength(2);
+      render(
+        <VoiceConversationCard
+          botName="雪兔"
+          messages={firstVoice.messages}
+          locale="zh-CN"
+        />,
+      );
+      expect(screen.getByText("语音通话 · 2 条消息 · 1 分钟")).toBeInTheDocument();
+      expect(screen.getByText("可以听到我说话吗？")).toBeInTheDocument();
+      expect(screen.queryByText("可以听到的，声音很清晰。")).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { expanded: false }));
+      expect(screen.getByText("可以听到的，声音很清晰。")).toBeInTheDocument();
+      expect(screen.getByText("你")).toBeInTheDocument();
+      expect(screen.getByText("雪兔")).toBeInTheDocument();
+    }
   });
 });

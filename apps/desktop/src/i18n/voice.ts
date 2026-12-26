@@ -95,6 +95,10 @@ export const VOICE_ZH_CN = {
   lvStatusError: "连接异常",
   lvStatusReady: "就绪",
 
+  // VoiceConversationCard (collapsed chat history)
+  voiceCardSummaryOne: "语音通话 · {count} 条消息 · {minutes} 分钟",
+  voiceCardSummaryMany: "语音通话 · {count} 条消息 · {minutes} 分钟",
+
   // VoiceSection
   secLoadModelsFailed: "无法加载本地语音模型。",
   secLoadFailed: "加载语音设置失败。",
@@ -317,6 +321,9 @@ export const VOICE_EN_US: Record<VoiceMessageKey, string> = {
   lvStatusSpeaking: "Speaking",
   lvStatusError: "Connection issue",
   lvStatusReady: "Ready",
+
+  voiceCardSummaryOne: "Voice conversation · {count} message · {minutes} min",
+  voiceCardSummaryMany: "Voice conversation · {count} messages · {minutes} min",
 
   secLoadModelsFailed: "Could not load local voice models.",
   secLoadFailed: "Could not load voice settings.",

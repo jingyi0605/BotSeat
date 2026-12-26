@@ -39,6 +39,7 @@ export interface LiveVoiceTranscriptEntry {
   id: string;
   text: string;
   speakerBotId?: string;
+  turnId?: string;
 }
 
 export interface LiveVoiceModelStatus {
@@ -93,7 +94,32 @@ function resolveClientPlatform(): VoiceClientPlatform {
   return "macos";
 }
 
-function upsertAssistantCaption(
+export function upsertUserCaption(
+  existing: LiveVoiceTranscriptEntry[],
+  turnId: string,
+  text: string,
+): LiveVoiceTranscriptEntry[] {
+  const userId = `${turnId}:user`;
+  const nextEntry: LiveVoiceTranscriptEntry = { id: userId, role: "user", text, turnId };
+  const existingIdx = existing.findIndex((row) => row.id === userId);
+  if (existingIdx !== -1) {
+    const updated = existing.slice();
+    updated[existingIdx] = nextEntry;
+    return updated;
+  }
+  // Keep user captions chronologically ahead of any assistant reply for the same turn.
+  const firstAssistantForTurn = existing.findIndex(
+    (row) => row.role === "assistant" && row.turnId === turnId,
+  );
+  if (firstAssistantForTurn !== -1) {
+    const updated = existing.slice();
+    updated.splice(firstAssistantForTurn, 0, nextEntry);
+    return updated;
+  }
+  return [...existing, nextEntry];
+}
+
+export function upsertAssistantCaption(
   existing: LiveVoiceTranscriptEntry[],
   nextEntry: LiveVoiceTranscriptEntry,
   replacesId?: string,
@@ -113,6 +139,7 @@ export function useLiveVoice({
   participantBotIds,
   locale,
   isEnterprise,
+  refreshSeq,
 }: {
   api: WorkspaceApi | null;
   botId: string;
@@ -120,6 +147,7 @@ export function useLiveVoice({
   participantBotIds?: readonly string[];
   locale: Locale;
   isEnterprise: boolean;
+  refreshSeq?: number;
 }) {
   const [phase, setPhase] = useState<LiveVoiceUiState>("idle");
   const [available, setAvailable] = useState(false);
@@ -158,6 +186,14 @@ export function useLiveVoice({
   const micMutedRef = useRef(false);
   const haltedGenRef = useRef(-1);
   const holdCtrlRef = useRef(new PttController());
+  const draftCaptionRef = useRef("");
+  const draftTurnIdRef = useRef<string | null>(null);
+
+  const updateDraftCaption = useCallback((text: string, turnId: string | null) => {
+    draftCaptionRef.current = text;
+    draftTurnIdRef.current = turnId;
+    setDraftCaption(text);
+  }, []);
 
   const setVoicePhase = useCallback((nextPhase: LiveVoiceUiState) => {
     phaseRef.current = nextPhase;
@@ -181,6 +217,17 @@ export function useLiveVoice({
 
   useEffect(() => {
     void checkAvailability();
+  }, [checkAvailability, refreshSeq]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const handleVoiceSettingsUpdated = () => {
+      void checkAvailability();
+    };
+    window.addEventListener("botseat:voice-settings-updated", handleVoiceSettingsUpdated);
+    return () => {
+      window.removeEventListener("botseat:voice-settings-updated", handleVoiceSettingsUpdated);
+    };
   }, [checkAvailability]);
 
   useEffect(() => {
@@ -198,8 +245,8 @@ export function useLiveVoice({
     transportRef.current?.pttCancel(pressId);
     setPttHolding(false);
     setUserTalking(false);
-    setDraftCaption("");
-  }, []);
+    updateDraftCaption("", null);
+  }, [updateDraftCaption]);
 
   const startPtt = useCallback(() => {
     const pressId = holdCtrlRef.current.startPress();
@@ -279,7 +326,7 @@ export function useLiveVoice({
 
     setPhase("idle");
     setNoticeMsg(null);
-    setDraftCaption("");
+    updateDraftCaption("", null);
     setSessionStartMs(null);
     setMicMuted(false);
     setSpkMuted(false);
@@ -307,7 +354,7 @@ export function useLiveVoice({
     setErrorMsg(null);
     setNoticeMsg(null);
     setCaptions([]);
-    setDraftCaption("");
+    updateDraftCaption("", null);
     setLocalModelState(null);
     setPlaybackPaused(false);
     setActiveVad(null);
@@ -468,47 +515,58 @@ export function useLiveVoice({
             break;
 
           case "turn.started":
-            setDraftCaption("");
+            updateDraftCaption("", msg.turnId);
             setUserTalking(true);
             setVoicePhase("listening");
             break;
 
           case "transcript.partial":
             setUserTalking(msg.text.length > 0);
-            setDraftCaption(msg.text);
+            updateDraftCaption(msg.text, msg.turnId);
             setVoicePhase("listening");
             break;
 
           case "transcript.final": {
             const trimmed = msg.text.trim();
             if (trimmed.length > 0) {
-              setCaptions((prev) => [
-                ...prev,
-                { id: `${msg.turnId}:user`, role: "user", text: msg.text },
-              ]);
+              setCaptions((prev) => upsertUserCaption(prev, msg.turnId, trimmed));
             }
-            setDraftCaption("");
+            updateDraftCaption("", null);
             setUserTalking(false);
             setVoicePhase("processing");
             break;
           }
 
-          case "reply.message":
+          case "reply.message": {
             if (isStaleVoiceGeneration(msg.generation, maxStoppedGen())) break;
-            setCaptions((prev) =>
-              upsertAssistantCaption(
-                prev,
+            const pendingDraft = draftCaptionRef.current.trim();
+            const pendingTurnId = draftTurnIdRef.current;
+            const shouldPromoteDraft =
+              pendingDraft.length > 0 &&
+              (!pendingTurnId || pendingTurnId === msg.turnId);
+            if (shouldPromoteDraft) {
+              updateDraftCaption("", null);
+              setUserTalking(false);
+            }
+            setCaptions((prev) => {
+              const withUser = shouldPromoteDraft
+                ? upsertUserCaption(prev, msg.turnId, pendingDraft)
+                : prev;
+              return upsertAssistantCaption(
+                withUser,
                 {
                   id: msg.messageId,
                   role: "assistant",
                   text: msg.text,
                   speakerBotId: msg.speakerBotId,
+                  turnId: msg.turnId,
                 },
                 msg.replaces,
-              ),
-            );
+              );
+            });
             setVoicePhase("speaking");
             break;
+          }
 
           case "audio.started":
             if (isStaleVoiceGeneration(msg.generation, maxStoppedGen())) break;

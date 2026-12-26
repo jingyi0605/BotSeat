@@ -122,6 +122,7 @@ import {
   BotThinkingSlot,
   IdleGapTimestamp,
   MessageBubbleRow,
+  VoiceConversationCard,
   useThinkingPresence,
   type A2AExchangePhase,
   ChatEmptyState,
@@ -130,6 +131,7 @@ import {
 import {
   appendThinkingIndicatorToGroup,
   collapseA2ATimeline,
+  collapseVoiceTimeline,
   continuesMessageGroup,
   formatIdleGapTimestamp,
   groupChatActivity,
@@ -139,6 +141,7 @@ import {
   selectA2AExchangeMessages,
   shouldShowIdleGapTimestamp,
   thinkingActivityKey,
+  voiceSessionIdFor,
 } from "./transcript";
 
 interface ComposerMentionOption {
@@ -873,7 +876,10 @@ export function ChatView({
   );
   const transcriptMessages = activeDetail?.messages ?? EMPTY_MESSAGES;
   const mainMessages = useMemo(
-    () => transcriptMessages.filter((m) => !a2aProjectionFor(m)),
+    () =>
+      transcriptMessages.filter(
+        (m) => !a2aProjectionFor(m) && voiceSessionIdFor(m) === null,
+      ),
     [transcriptMessages],
   );
   const mainIndexById = useMemo(
@@ -881,7 +887,7 @@ export function ChatView({
     [mainMessages],
   );
   const timeline = useMemo(
-    () => collapseA2ATimeline(transcriptMessages, activeDetail?.stoppedAt),
+    () => collapseVoiceTimeline(collapseA2ATimeline(transcriptMessages, activeDetail?.stoppedAt)),
     [transcriptMessages, activeDetail?.stoppedAt],
   );
   const groupActivity = useMemo(
@@ -2142,6 +2148,7 @@ export function ChatView({
             group={isGroupChat}
             locale={locale}
             isEnterprise={isEnterprise}
+            refreshSeq={refreshSeq}
           />
         </div>
       )}
@@ -2297,6 +2304,16 @@ export function ChatView({
                     <div className="py-2 text-center text-body-sm text-[var(--text-tertiary)]">
                       {t("chatStoppedByYou")}
                     </div>
+                  ) : entry.type === "voice" ? (
+                    <VoiceConversationCard
+                      botName={
+                        (defaultBotId ? botsById.get(defaultBotId)?.name : undefined) ??
+                        channelTitle
+                      }
+                      botsById={botsById}
+                      messages={entry.messages}
+                      locale={locale}
+                    />
                   ) : entry.type === "a2a" ? (
                     <A2AActivityRow
                       count={entry.messages.length}

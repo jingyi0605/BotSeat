@@ -135,7 +135,9 @@ function CaptionStream({
             )}
             <div className="bs-lv-caption-body">
               <span className="bs-lv-caption-label">{authorName}</span>
-              <p>{item.text}</p>
+              <div className="bs-lv-caption-bubble">
+                <p>{item.text}</p>
+              </div>
             </div>
           </article>
         );
@@ -146,7 +148,9 @@ function CaptionStream({
           {group && <span className="bs-lv-caption-chip">{youInitial}</span>}
           <div className="bs-lv-caption-body">
             <span className="bs-lv-caption-label">{tv("lvYouListening")}</span>
-            <p>{partialText}</p>
+            <div className="bs-lv-caption-bubble">
+              <p>{partialText}</p>
+            </div>
           </div>
         </article>
       )}
@@ -174,6 +178,7 @@ export function LiveVoiceLayer({
   isEnterprise,
   userLabel,
   group = false,
+  refreshSeq,
 }: {
   api: WorkspaceApi | null;
   bot: VoiceParticipant;
@@ -183,6 +188,7 @@ export function LiveVoiceLayer({
   isEnterprise: boolean;
   userLabel?: string;
   group?: boolean;
+  refreshSeq?: number;
 }) {
   const tv = (key: Parameters<typeof tVoice>[1]) => tVoice(locale, key);
 
@@ -214,6 +220,7 @@ export function LiveVoiceLayer({
     participantBotIds: group ? selectedParticipantIds : undefined,
     locale,
     isEnterprise,
+    refreshSeq,
   });
 
   const callActive = voice.state !== "idle";
@@ -429,15 +436,16 @@ export function LiveVoiceLayer({
   return (
     <div className="bs-lv-root" data-live-voice-state={voice.state}>
       {!callActive && !isDialogOpen ? (
-        <IconButton
-          size="sm"
-          label={tv("lvStartCall")}
+        <button
+          type="button"
+          aria-label={group ? tv("lvGroupTitle") : tv("lvStartCall")}
+          title={group ? tv("lvGroupTitle") : tv("lvStartCall")}
           data-testid="live-voice-launcher"
-          className="bs-glass-capsule"
+          className="bs-chat-voice-pill bs-glass-capsule bs-touch-target"
           onClick={openLauncher}
         >
-          <PhoneCall size={15} strokeWidth={1.75} />
-        </IconButton>
+          <PhoneCall size={16} strokeWidth={1.75} />
+        </button>
       ) : null}
 
       {isDialogOpen && isMinimized && callActive ? (

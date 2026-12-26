@@ -9,12 +9,14 @@ import {
   useLayoutEffect,
   useState,
 } from "react";
-import { ArrowLeftRight, ChevronRight, LockKeyhole, Users } from "lucide-react";
+import { ArrowLeftRight, ChevronDown, ChevronRight, LockKeyhole, Mic, Users } from "lucide-react";
 import { BotAvatar, PrimaryBotCrownBadge, botToneVar } from "../../components/brand/BotAvatar";
 import { robotPalette } from "../../components/brand/robotLooks";
 import { Spinner } from "../../components/ui";
+import { tVoice, tVoiceVars } from "../../i18n/voice";
 import { cn } from "../../lib/cn";
-import type { BotSummary } from "../../lib/types";
+import type { Locale } from "../../lib/theme";
+import type { BotSummary, ChatMessage } from "../../lib/types";
 import {
   activityElapsedLabel,
   groupSenderColors,
@@ -674,6 +676,106 @@ export function A2AActivityRow({
         <span className="bs-a2a-peer-pill" data-a2a-peer-pill="">
           {peerContent}
         </span>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Collapsed realtime voice conversation card (OutcomeGo parity)
+// ---------------------------------------------------------------------------
+
+export function VoiceConversationCard({
+  botName,
+  botsById,
+  messages,
+  locale,
+}: {
+  botName: string;
+  botsById?: ReadonlyMap<string, BotSummary>;
+  messages: ChatMessage[];
+  locale: Locale;
+}) {
+  const [open, setOpen] = useState(false);
+  const first = messages[0];
+  const last = messages[messages.length - 1];
+  const preview =
+    messages.find((message) => message.senderKind === "user")?.content.trim() ??
+    first?.content.trim() ??
+    "";
+  const minutes =
+    first && last
+      ? Math.max(
+          1,
+          Math.round(
+            (new Date(last.createdAt).getTime() - new Date(first.createdAt).getTime()) / 60_000,
+          ),
+        )
+      : 1;
+  const summaryLabel = tVoiceVars(
+    locale,
+    messages.length === 1 ? "voiceCardSummaryOne" : "voiceCardSummaryMany",
+    { count: messages.length, minutes },
+  );
+
+  return (
+    <div
+      className="mx-auto my-1.5 w-full max-w-[var(--chat-measure,680px)]"
+      data-voice-conversation=""
+      data-testid="voice-conversation-card"
+    >
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="flex w-full items-center gap-2 rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] px-3 py-2 text-left text-[13px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
+      >
+        <Mic aria-hidden="true" className="size-4 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.75} />
+        <span className="shrink-0 font-medium text-[var(--text-secondary)]">{summaryLabel}</span>
+        <span
+          className="min-w-0 flex-1 truncate text-right text-[12px] italic text-[var(--text-tertiary)]"
+          data-voice-preview=""
+          title={open ? undefined : preview}
+        >
+          {open ? "" : preview}
+        </span>
+        <ChevronDown
+          aria-hidden="true"
+          className={cn(
+            "size-4 shrink-0 text-[var(--text-tertiary)] transition-transform",
+            open && "rotate-180",
+          )}
+          strokeWidth={1.75}
+        />
+      </button>
+      {open && (
+        <ol
+          className="mt-1.5 space-y-2 rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)]/60 px-3.5 py-2.5 text-[13px]"
+          data-voice-transcript=""
+        >
+          {messages.map((message) => {
+            const isUser = message.senderKind === "user";
+            const speaker = isUser
+              ? tVoice(locale, "lvYou")
+              : (message.senderBotId ? botsById?.get(message.senderBotId)?.name : undefined) ??
+                botName;
+            return (
+              <li key={message.id} className="flex items-baseline gap-2 leading-5">
+                <span
+                  className={cn(
+                    "shrink-0 text-[11.5px] font-medium",
+                    isUser ? "text-[var(--accent)]" : "text-[var(--text-tertiary)]",
+                  )}
+                >
+                  {speaker}
+                </span>
+                <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[var(--text-primary)]">
+                  {message.content}
+                </span>
+              </li>
+            );
+          })}
+        </ol>
       )}
     </div>
   );

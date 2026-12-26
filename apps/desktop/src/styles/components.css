@@ -1491,6 +1491,35 @@
     outline-offset: 2px;
   }
 
+  /* Floating Liquid Glass realtime voice call capsule, top-right of the chat canvas */
+  .bs-chat-voice-pill {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    color: var(--text-primary);
+    cursor: pointer;
+    transition:
+      transform var(--duration-normal) var(--ease-spring),
+      background-color var(--duration-fast) var(--ease-standard),
+      box-shadow var(--duration-normal) var(--ease-standard);
+  }
+  .bs-chat-voice-pill:hover {
+    transform: translateY(-1px);
+    background-color: color-mix(in srgb, var(--bg-glass-floating), var(--text-primary) 5%);
+  }
+  .bs-chat-voice-pill:active {
+    transform: scale(0.96);
+    transition-duration: var(--duration-fast);
+  }
+  .bs-chat-voice-pill:focus-visible {
+    outline: 2px solid var(--accent-ring);
+    outline-offset: 2px;
+  }
+
   /* Top workspace banners (disconnect / outage / tray notice): match & clear floating chat controls */
   .bs-workspace-banner-slot {
     position: relative;

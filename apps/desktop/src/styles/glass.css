@@ -156,7 +156,8 @@
   }
 
   /* A short blur lets the colors of passing messages show through the 36px pill. */
-  [data-glass-disabled="false"] .bs-chat-bot-pill {
+  [data-glass-disabled="false"] .bs-chat-bot-pill,
+  [data-glass-disabled="false"] .bs-chat-voice-pill {
     --blur-capsule: 4px;
     background-color: transparent;
     background-image:
@@ -171,7 +172,8 @@
   }
 
   /* The inset follows the rounded ends even on a plain canvas. */
-  [data-glass-disabled="false"] .bs-chat-bot-pill::before {
+  [data-glass-disabled="false"] .bs-chat-bot-pill::before,
+  [data-glass-disabled="false"] .bs-chat-voice-pill::before {
     content: "";
     position: absolute;
     inset: 1px;
@@ -183,11 +185,13 @@
       inset 0 2px 4px var(--bg-surface-hover);
   }
 
-  [data-glass-disabled="false"] .bs-chat-bot-pill:hover {
+  [data-glass-disabled="false"] .bs-chat-bot-pill:hover,
+  [data-glass-disabled="false"] .bs-chat-voice-pill:hover {
     background-color: color-mix(in srgb, var(--text-primary) 8%, transparent);
   }
 
-  [data-theme="light"] .bs-chat-bot-pill {
+  [data-theme="light"] .bs-chat-bot-pill,
+  [data-theme="light"] .bs-chat-voice-pill {
     box-shadow: var(--shadow-chat-bot-pill);
   }
 

@@ -80,14 +80,32 @@ export function formatVoiceMicrophoneError(
       : "Microphone recording is unavailable in this environment. You can still send text messages.";
   }
 
-  const errName = cause && typeof cause === "object" && "name" in cause ? cause.name : "";
+  const errName = cause && typeof cause === "object" && "name" in cause ? String(cause.name) : "";
+  const errMessage =
+    cause && typeof cause === "object" && "message" in cause
+      ? String(cause.message)
+      : cause instanceof Error
+        ? cause.message
+        : "";
   if (errName === "NotAllowedError" || errName === "SecurityError") {
     return isZh
       ? "未获得麦克风访问授权，请在浏览器和系统隐私设置中开启后重试。"
       : "Microphone permission was denied. Enable access in browser and OS privacy settings, then retry.";
   }
-  if (errName === "NotFoundError") {
-    return isZh ? "没有找到可用的麦克风输入设备。" : "No active microphone input device detected.";
+  if (
+    errName === "NotFoundError" ||
+    errName === "DevicesNotFoundError" ||
+    errName === "OverconstrainedError" ||
+    /invalid constraint|no.*microphone|requested device not found/i.test(errMessage)
+  ) {
+    return isZh
+      ? "没有找到可用的麦克风输入设备，请检查是否已连接麦克风。"
+      : "No available microphone input device found. Please check that a microphone is connected.";
+  }
+  if (errName === "NotReadableError" || errName === "TrackStartError") {
+    return isZh
+      ? "麦克风正被其他应用占用或无法读取，请检查设备状态后重试。"
+      : "Microphone is busy or could not be read. Check your audio device and try again.";
   }
   if (cause instanceof Error && cause.message) {
     return cause.message;
@@ -95,6 +113,18 @@ export function formatVoiceMicrophoneError(
   return isZh
     ? "打开麦克风失败，请确认设备连接和权限配置。"
     : "Failed to initialize the microphone. Verify your hardware and permission settings.";
+}
+
+async function hasAudioInputDevice(): Promise<boolean | null> {
+  if (typeof navigator === "undefined" || typeof navigator.mediaDevices?.enumerateDevices !== "function") {
+    return null;
+  }
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices.some((device) => device.kind === "audioinput");
+  } catch {
+    return null;
+  }
 }
 
 export async function openMicrophone(options?: {
@@ -115,13 +145,21 @@ export async function openMicrophone(options?: {
   try {
     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: voiceConstraints });
   } catch (err) {
-    const code = err && typeof err === "object" && "name" in err ? err.name : "";
+    const code = err && typeof err === "object" && "name" in err ? String(err.name) : "";
     if (code === "NotAllowedError" || code === "SecurityError" || (code === "NotFoundError" && !deviceId)) {
       throw err;
     }
     options?.signal?.throwIfAborted();
     usedFallback = true;
-    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (fallbackErr) {
+      const hasMic = await hasAudioInputDevice();
+      if (hasMic === false) {
+        throw new DOMException("No microphone input device found", "NotFoundError");
+      }
+      throw fallbackErr;
+    }
   }
 
   if (options?.signal?.aborted) {
