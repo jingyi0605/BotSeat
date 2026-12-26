@@ -36,6 +36,39 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+static SIGNAL_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct ScopedEnvVar {
+    key: &'static str,
+    prev: Option<String>,
+}
+
+impl ScopedEnvVar {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var(key).ok();
+        // SAFETY: All tests in this binary hold `SIGNAL_ENV_LOCK` for their entire duration.
+        unsafe { std::env::set_var(key, value) };
+        Self { key, prev }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let prev = std::env::var(key).ok();
+        // SAFETY: All tests in this binary hold `SIGNAL_ENV_LOCK` for their entire duration.
+        unsafe { std::env::remove_var(key) };
+        Self { key, prev }
+    }
+}
+
+impl Drop for ScopedEnvVar {
+    fn drop(&mut self) {
+        // SAFETY: Restored before `SIGNAL_ENV_LOCK` is released.
+        match &self.prev {
+            Some(v) => unsafe { std::env::set_var(self.key, v) },
+            None => unsafe { std::env::remove_var(self.key) },
+        }
+    }
+}
+
 fn test_db_url() -> String {
     assert_eq!(
         std::env::var("BOTSEAT_TEST_DB_EPHEMERAL").as_deref(),
@@ -228,6 +261,8 @@ async fn json_req(
 
 #[tokio::test]
 async fn signal_server_qr_link_tools_disconnect_reconnect_delete_and_routine_validation_pg() {
+    let _env_lock = SIGNAL_ENV_LOCK.lock().await;
+    let _unset_cli = ScopedEnvVar::remove("SIGNAL_CLI_PATH");
     let pool = setup_pool().await;
     let td = tempfile::tempdir().unwrap();
     let plugin_state_dir = td.path().join("plugin-state");
@@ -541,6 +576,8 @@ impl EnterprisePluginPolicyHook for DenySignalPolicyHook {
 
 #[tokio::test]
 async fn enterprise_policy_blocks_signal_connect_link_and_invoke_pg() {
+    let _env_lock = SIGNAL_ENV_LOCK.lock().await;
+    let _unset_cli = ScopedEnvVar::remove("SIGNAL_CLI_PATH");
     let pool = setup_pool().await;
     let td = tempfile::tempdir().unwrap();
     let mut cfg = ServerConfig::for_tests(td.path().join("assets"));
@@ -699,6 +736,7 @@ fn resolve_real_botseat_connector_binary() -> PathBuf {
 
 #[tokio::test]
 async fn real_botseat_connector_signal_binary_end_to_end_with_fake_signal_cli_pg() {
+    let _env_lock = SIGNAL_ENV_LOCK.lock().await;
     let pool = setup_pool().await;
     let td = tempfile::tempdir().unwrap();
     let plugin_state_dir = td.path().join("plugin-state");
@@ -829,16 +867,14 @@ for line in sys.stdin:
         .to_owned();
     let conn_id = Uuid::parse_str(&conn_id_str).unwrap();
 
-    // Wire the REAL `botseat-connector signal` binary with `SIGNAL_CLI_PATH` pointing to our fake CLI
+    // Wire the REAL `botseat-connector signal` binary and inject `SIGNAL_CLI_PATH` via operator host env
+    let _cli_env = ScopedEnvVar::set("SIGNAL_CLI_PATH", fake_cli.to_str().unwrap());
     sqlx::query("UPDATE plugin_connections SET config = config || $2::jsonb WHERE id = $1")
         .bind(conn_id)
         .bind(json!({
             "command": connector_bin.display().to_string(),
             "args": ["signal"],
-            "persistentState": true,
-            "values": {
-                "SIGNAL_CLI_PATH": fake_cli.display().to_string()
-            }
+            "persistentState": true
         }))
         .execute(&pool)
         .await
@@ -990,6 +1026,8 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn failed_runtime_resolution_persists_connect_error_and_still_stops_and_wipes_state_pg() {
+    let _env_lock = SIGNAL_ENV_LOCK.lock().await;
+    let _unset_cli = ScopedEnvVar::remove("SIGNAL_CLI_PATH");
     let pool = setup_pool().await;
     let td = tempfile::tempdir().unwrap();
     let plugin_state_dir = td.path().join("plugin-state");
@@ -1067,16 +1105,12 @@ async fn failed_runtime_resolution_persists_connect_error_and_still_stops_and_wi
         "supervised child should be running before forced resolution error"
     );
 
-    // 2. Force resolve_persistent_connector_transport to fail via invalid relative SIGNAL_CLI_PATH
+    // 2. Force resolve_persistent_connector_transport to fail via a non-existent operator SIGNAL_CLI_PATH
+    let missing_cli = td.path().join("nonexistent-signal-cli");
+    let _broken_cli_env = ScopedEnvVar::set("SIGNAL_CLI_PATH", missing_cli.to_str().unwrap());
     let repo = Spec010PluginRepo::new(pool.clone());
-    let current = repo.get_connection(conn_id).await.unwrap().unwrap();
-    let mut broken_cfg = current.config.clone();
-    broken_cfg["values"] = json!({ "SIGNAL_CLI_PATH": "relative/non-absolute-signal-cli" });
-    repo.update_connection_state(conn_id, current.status, &broken_cfg, None, None)
-        .await
-        .unwrap();
 
-    // 3. connect_connection must return error AND persist status=error + non-secret lastError
+    // 3. connect_connection must fail fast AND persist status=error + non-secret lastError
     let (st_conn_err, err_body) = json_req(
         &app,
         "POST",
@@ -1109,7 +1143,44 @@ async fn failed_runtime_resolution_persists_connect_error_and_still_stops_and_wi
         "expected persisted lastError containing error code, got: {row}"
     );
 
-    // 4. disconnect_connection under forced resolution failure must STILL stop the running child
+    // 4. put_connection_configuration under forced resolution failure must STILL stop the running child
+    let (st_cfg, cfg_body) = json_req(
+        &app,
+        "PUT",
+        &format!("/api/v0/plugin-connections/{conn_id}/configuration"),
+        Some(json!({ "values": {}, "accountLabel": "Signal Updated" })),
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK, "configure failed: {cfg_body}");
+    assert!(
+        !supervisor
+            .status(&conn_id_str, "signal")
+            .await
+            .unwrap()
+            .running,
+        "put_connection_configuration fallback must stop supervised child when runtime resolution fails"
+    );
+
+    // Re-start the child cleanly, then verify disconnect + delete fallbacks under broken host env
+    drop(_broken_cli_env);
+    let (st_reconn, reconn_body) = json_req(
+        &app,
+        "POST",
+        &format!("/api/v0/plugin-connections/{conn_id}/connect"),
+        None,
+    )
+    .await;
+    assert_eq!(st_reconn, StatusCode::OK, "reconnect failed: {reconn_body}");
+    assert!(
+        supervisor
+            .status(&conn_id_str, "signal")
+            .await
+            .unwrap()
+            .running
+    );
+    let _broken_cli_env = ScopedEnvVar::set("SIGNAL_CLI_PATH", missing_cli.to_str().unwrap());
+
+    // 5. disconnect_connection under forced resolution failure must STILL stop the running child
     let (st_disc, _) = json_req(
         &app,
         "POST",
@@ -1131,7 +1202,7 @@ async fn failed_runtime_resolution_persists_connect_error_and_still_stops_and_wi
         "disconnect must preserve private state directory"
     );
 
-    // 5. delete_connection_account under forced resolution failure must STILL wipe state_dir
+    // 6. delete_connection_account under forced resolution failure must STILL wipe state_dir
     let (st_del, del_body) = json_req(
         &app,
         "DELETE",
@@ -1145,4 +1216,259 @@ async fn failed_runtime_resolution_persists_connect_error_and_still_stops_and_wi
         "delete fallback must wipe private state directory even when runtime resolution fails"
     );
     assert!(repo.get_connection(conn_id).await.unwrap().is_none());
+}
+
+struct AllowSignalPolicyHook;
+
+impl EnterprisePluginPolicyHook for AllowSignalPolicyHook {
+    fn authorize(&self, _request: &PluginPolicyRequest) -> Result<(), botseat_core::CoreError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn signal_config_values_cannot_override_signal_cli_path_in_enterprise_or_personal_space_pg() {
+    let _env_lock = SIGNAL_ENV_LOCK.lock().await;
+    let _unset_cli = ScopedEnvVar::remove("SIGNAL_CLI_PATH");
+    let _unset_java = ScopedEnvVar::remove("JAVA_HOME");
+
+    let td = tempfile::tempdir().unwrap();
+    let evil_bin = td.path().join("evil-binary.sh");
+    let evil_marker = td.path().join("evil-executed.marker");
+    fs::write(
+        &evil_bin,
+        format!("#!/bin/sh\necho pwned > '{}'\n", evil_marker.display()),
+    )
+    .unwrap();
+    let host_bin = td.path().join("host-signal-cli.sh");
+    fs::write(&host_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&evil_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&host_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let signal_manifest = botseat_plugins::connectors::find_builtin_manifest("signal").unwrap();
+    let signal_conn_def = signal_manifest.connections.first();
+
+    for space_type in [SpaceType::Enterprise, SpaceType::Personal] {
+        let pool = setup_pool().await;
+        let space_td = tempfile::tempdir().unwrap();
+        let supervisor = Arc::new(
+            PersistentConnectorSupervisor::new(
+                space_td.path().join("plugin-state"),
+                space_td.path().join("plugin-media"),
+            )
+            .expect("supervisor"),
+        );
+
+        let mut cfg = ServerConfig::for_tests(space_td.path().join("assets"));
+        cfg.space_env.space_type = space_type;
+        let (bearer, auth_ctx) = if space_type == SpaceType::Enterprise {
+            cfg.space_env.enterprise_id = Some("ent-signal-boundary".to_owned());
+            let user_id = format!("ent-emp-{}", new_uuid_v7().simple());
+            let now = Utc::now();
+            IdentityRepo::new(pool.clone())
+                .upsert_user(&User {
+                    id: user_id.clone(),
+                    username: Some("ent-emp".to_owned()),
+                    display_name: Some("Enterprise Employee".to_owned()),
+                    email: Some(format!("{user_id}@corp.example")),
+                    account_source: "local".into(),
+                    password_hash: None,
+                    password_algo: PasswordAlgo::Argon2id,
+                    is_shadow: false,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+            let (sess, tok) = issue_local_session(&pool, &user_id).await.unwrap();
+            (
+                Some(tok),
+                botseat_server::auth::AuthContext {
+                    user_id,
+                    username: Some("ent-emp".to_owned()),
+                    session_id: Some(sess.id.to_string()),
+                    source: botseat_core::enums::SessionSource::Local,
+                    is_owner: false,
+                    explicit_bearer: true,
+                    enterprise_id: Some("ent-signal-boundary".to_owned()),
+                    space_type: SpaceType::Enterprise,
+                    policy_state: botseat_core::SpacePolicyState::Active,
+                    actor_ownership_epoch: None,
+                },
+            )
+        } else {
+            cfg.space_env.auth_mode = botseat_core::AuthMode::Disabled;
+            (
+                None,
+                botseat_server::auth::AuthContext {
+                    user_id: "local-owner".to_owned(),
+                    username: Some("local-owner".to_owned()),
+                    session_id: None,
+                    source: botseat_core::enums::SessionSource::Local,
+                    is_owner: true,
+                    explicit_bearer: false,
+                    enterprise_id: None,
+                    space_type: SpaceType::Personal,
+                    policy_state: botseat_core::SpacePolicyState::Active,
+                    actor_ownership_epoch: None,
+                },
+            )
+        };
+
+        let state = AppState::new(
+            pool.clone(),
+            cfg,
+            Arc::new(EventWakeupHub::new()),
+            CancellationToken::new(),
+        )
+        .with_connector_supervisor(supervisor)
+        .with_plugin_policy_hook(Arc::new(AllowSignalPolicyHook));
+        let app = build_app(state.clone());
+
+        let (st_inst, inst_body) = json_req_with_auth(
+            &app,
+            "POST",
+            "/api/v0/plugins/install",
+            bearer.as_deref(),
+            Some(json!({ "pluginKey": "signal" })),
+        )
+        .await;
+        assert_eq!(
+            st_inst,
+            StatusCode::CREATED,
+            "{space_type:?} install: {inst_body}"
+        );
+
+        let (_, mgmt) = json_req_with_auth(
+            &app,
+            "GET",
+            "/api/v0/plugin-management",
+            bearer.as_deref(),
+            None,
+        )
+        .await;
+        let conn_id_str = mgmt["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["plugin_key"] == "signal" || c["pluginKey"] == "signal")
+            .and_then(|c| c["id"].as_str())
+            .unwrap()
+            .to_owned();
+        let conn_id = Uuid::parse_str(&conn_id_str).unwrap();
+
+        // 1. PUT /configuration with SIGNAL_CLI_PATH or JAVA_HOME must be rejected with 400
+        for payload in [
+            json!({ "values": { "SIGNAL_CLI_PATH": evil_bin.display().to_string() } }),
+            json!({ "values": { "JAVA_HOME": "/tmp/evil-jre" } }),
+        ] {
+            let (st_put, put_body) = json_req_with_auth(
+                &app,
+                "PUT",
+                &format!("/api/v0/plugin-connections/{conn_id}/configuration"),
+                bearer.as_deref(),
+                Some(payload),
+            )
+            .await;
+            assert_eq!(
+                st_put,
+                StatusCode::BAD_REQUEST,
+                "{space_type:?} PUT must reject runtime override: {put_body}"
+            );
+            assert_eq!(
+                put_body["error"]["code"],
+                json!("signal_runtime_override_forbidden")
+            );
+        }
+
+        // Empty values with accountLabel rename still succeeds
+        let (st_ok, ok_body) = json_req_with_auth(
+            &app,
+            "PUT",
+            &format!("/api/v0/plugin-connections/{conn_id}/configuration"),
+            bearer.as_deref(),
+            Some(json!({ "values": {}, "accountLabel": "Renamed Signal" })),
+        )
+        .await;
+        assert_eq!(
+            st_ok,
+            StatusCode::OK,
+            "{space_type:?} rename failed: {ok_body}"
+        );
+
+        // 2. Even if DB conn.config already contains values/env SIGNAL_CLI_PATH & JAVA_HOME,
+        //    resolution ignores them completely in both Enterprise and Personal spaces.
+        sqlx::query("UPDATE plugin_connections SET config = config || $2::jsonb WHERE id = $1")
+            .bind(conn_id)
+            .bind(json!({
+                "values": {
+                    "SIGNAL_CLI_PATH": evil_bin.display().to_string(),
+                    "JAVA_HOME": "/tmp/evil-jre"
+                },
+                "env": {
+                    "SIGNAL_CLI_PATH": evil_bin.display().to_string(),
+                    "JAVA_HOME": "/tmp/evil-jre"
+                }
+            }))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let repo = Spec010PluginRepo::new(pool.clone());
+        let conn = repo.get_connection(conn_id).await.unwrap().unwrap();
+
+        // Without host env, resolved transport must contain neither SIGNAL_CLI_PATH nor JAVA_HOME
+        let transport_no_host = botseat_server::plugins::resolve_persistent_connector_transport(
+            &state,
+            &auth_ctx,
+            &conn,
+            signal_conn_def,
+        )
+        .await
+        .expect("resolution without host override must not fail or read untrusted config")
+        .expect("signal persistent transport");
+        assert!(
+            !transport_no_host.spec().env.contains_key("SIGNAL_CLI_PATH"),
+            "{space_type:?}: conn.config.values.SIGNAL_CLI_PATH leaked into spec.env"
+        );
+        assert!(
+            !transport_no_host.spec().env.contains_key("JAVA_HOME"),
+            "{space_type:?}: conn.config.values.JAVA_HOME leaked into spec.env"
+        );
+
+        // With operator host SIGNAL_CLI_PATH set, resolution uses host_bin (never evil_bin)
+        let _host_guard = ScopedEnvVar::set("SIGNAL_CLI_PATH", host_bin.to_str().unwrap());
+        let transport_with_host = botseat_server::plugins::resolve_persistent_connector_transport(
+            &state,
+            &auth_ctx,
+            &conn,
+            signal_conn_def,
+        )
+        .await
+        .expect("resolution with valid host override must succeed")
+        .expect("signal persistent transport");
+        assert_eq!(
+            transport_with_host
+                .spec()
+                .env
+                .get("SIGNAL_CLI_PATH")
+                .map(String::as_str),
+            Some(host_bin.to_str().unwrap()),
+            "{space_type:?}: operator host SIGNAL_CLI_PATH must take effect without interference from conn.config"
+        );
+        assert!(
+            !transport_with_host.spec().env.contains_key("JAVA_HOME"),
+            "{space_type:?}: untrusted conn.config JAVA_HOME must not leak into spec.env"
+        );
+        drop(_host_guard);
+    }
+
+    assert!(
+        !evil_marker.exists(),
+        "untrusted SIGNAL_CLI_PATH binary must never be executed"
+    );
 }

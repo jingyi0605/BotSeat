@@ -1289,10 +1289,8 @@ pub fn build_persistent_connector_spec(
         .unwrap_or_default();
 
     let mut env = BTreeMap::new();
-    let allowed_setup_keys: Option<std::collections::HashSet<&str>> = conn_def
-        .and_then(|d| d.setup.as_ref())
-        .filter(|s| !s.fields.is_empty())
-        .map(|s| {
+    let allowed_setup_keys: Option<std::collections::HashSet<&str>> =
+        conn_def.and_then(|d| d.setup.as_ref()).map(|s| {
             s.fields
                 .iter()
                 .flat_map(|f| {
@@ -1304,6 +1302,9 @@ pub fn build_persistent_connector_spec(
         });
     if let Some(vals) = conn_config.get("values").and_then(Value::as_object) {
         for (k, v) in vals {
+            if plugin_key == "signal" && matches!(k.as_str(), "SIGNAL_CLI_PATH" | "JAVA_HOME") {
+                continue;
+            }
             if let Some(ref allowed) = allowed_setup_keys
                 && !allowed.contains(k.as_str())
             {

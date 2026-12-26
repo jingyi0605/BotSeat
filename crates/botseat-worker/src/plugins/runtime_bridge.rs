@@ -100,7 +100,6 @@ async fn resolve_worker_plugin_runtime_env(
     supervisor: &PersistentConnectorSupervisor,
     manifest: Option<&PluginManifest>,
     spec_env: Option<&BTreeMap<String, String>>,
-    conn_config: Option<&Value>,
 ) -> Result<BTreeMap<String, String>, CoreError> {
     let Some(m) = manifest else {
         return Ok(BTreeMap::new());
@@ -118,7 +117,6 @@ async fn resolve_worker_plugin_runtime_env(
             supervisor.plugin_state_root(),
             &m.runtime_assets,
             spec_env,
-            conn_config,
             skip_ephemeral_https,
         )
         .await;
@@ -167,8 +165,7 @@ async fn build_worker_stdio_client(
     let plugin_root =
         resolve_worker_installed_package_root(supervisor, repo, &conn.plugin_key).await;
     let runtime_env =
-        resolve_worker_plugin_runtime_env(supervisor, manifest.as_ref(), None, Some(&conn.config))
-            .await?;
+        resolve_worker_plugin_runtime_env(supervisor, manifest.as_ref(), None).await?;
     let Some(launch) = resolve_stdio_connector_launch_with_manifest(
         &conn.config,
         conn_def,
@@ -354,10 +351,7 @@ async fn resolve_supervised_connector_transport(
         spec.env
             .insert("BOTSEAT_PLUGIN_ROOT".to_owned(), root.display().to_string());
     }
-    for (k, v) in
-        resolve_worker_plugin_runtime_env(supervisor, manifest, Some(&spec.env), Some(&conn.config))
-            .await?
-    {
+    for (k, v) in resolve_worker_plugin_runtime_env(supervisor, manifest, Some(&spec.env)).await? {
         spec.env.insert(k, v);
     }
     Ok(Some(SupervisedConnectorTransport::new(

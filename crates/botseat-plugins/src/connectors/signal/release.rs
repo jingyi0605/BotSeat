@@ -79,7 +79,6 @@ fn signal_glibc_required_error() -> CoreError {
 fn lookup_signal_env_value(
     key: &str,
     spec_env: Option<&BTreeMap<String, String>>,
-    conn_config: Option<&serde_json::Value>,
     host_env: &BTreeMap<String, String>,
 ) -> Option<String> {
     spec_env
@@ -87,17 +86,6 @@ fn lookup_signal_env_value(
         .map(String::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            conn_config
-                .and_then(|cfg| {
-                    cfg.get("values")
-                        .and_then(|v| v.get(key))
-                        .or_else(|| cfg.get("env").and_then(|v| v.get(key)))
-                        .and_then(serde_json::Value::as_str)
-                })
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
         .or_else(|| {
             host_env
                 .get(key)
@@ -108,31 +96,65 @@ fn lookup_signal_env_value(
         .map(str::to_owned)
 }
 
+fn validate_signal_cli_executable_path(path: &Path) -> Result<(), CoreError> {
+    if !path.is_absolute() {
+        return Err(CoreError::validation(
+            "signal_cli_path_invalid",
+            "SIGNAL_CLI_PATH must be an absolute path to an executable.",
+        ));
+    }
+    let meta = std::fs::metadata(path).map_err(|err| {
+        CoreError::validation(
+            "signal_cli_path_invalid",
+            format!(
+                "SIGNAL_CLI_PATH '{}' does not exist or is inaccessible: {err}",
+                path.display()
+            ),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(CoreError::validation(
+            "signal_cli_path_invalid",
+            format!(
+                "SIGNAL_CLI_PATH '{}' must point to a regular executable file, not a directory.",
+                path.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(CoreError::validation(
+                "signal_cli_path_invalid",
+                format!(
+                    "SIGNAL_CLI_PATH '{}' is not executable (missing execute permission).",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Extract a non-empty `SIGNAL_CLI_PATH` escape-hatch override (plus optional `JAVA_HOME`) from
-/// `spec_env`, `conn_config.values` / `conn_config.env`, or `host_env`.
+/// trusted server-injected `spec_env` or operator `host_env` (NEVER from user-writable
+/// `conn.config`).
 ///
 /// Returning `Ok(Some(overrides))` tells callers to skip both the musl/glibc host gate and the
 /// ~198 MB managed runtime download, and inject those entries into child `spec.env` so they
 /// survive `PersistentConnectorSupervisor`'s `env_clear()`.
 pub fn resolve_signal_cli_override_env(
     spec_env: Option<&BTreeMap<String, String>>,
-    conn_config: Option<&serde_json::Value>,
     host_env: &BTreeMap<String, String>,
 ) -> Result<Option<BTreeMap<String, String>>, CoreError> {
-    let Some(cli_path) =
-        lookup_signal_env_value("SIGNAL_CLI_PATH", spec_env, conn_config, host_env)
-    else {
+    let Some(cli_path) = lookup_signal_env_value("SIGNAL_CLI_PATH", spec_env, host_env) else {
         return Ok(None);
     };
-    if !Path::new(&cli_path).is_absolute() {
-        return Err(CoreError::validation(
-            "signal_cli_path_invalid",
-            "SIGNAL_CLI_PATH must be an absolute path to an executable.",
-        ));
-    }
+    validate_signal_cli_executable_path(Path::new(&cli_path))?;
     let mut out = BTreeMap::new();
     out.insert("SIGNAL_CLI_PATH".to_owned(), cli_path);
-    if let Some(java_home) = lookup_signal_env_value("JAVA_HOME", spec_env, conn_config, host_env) {
+    if let Some(java_home) = lookup_signal_env_value("JAVA_HOME", spec_env, host_env) {
         out.insert("JAVA_HOME".to_owned(), java_home);
     }
     Ok(Some(out))
@@ -155,9 +177,10 @@ pub fn ensure_signal_host_compatible(env_map: &BTreeMap<String, String>) -> Resu
 }
 
 /// Shared Server/Worker resolver for Signal's runtime environment:
-/// 1. When `SIGNAL_CLI_PATH` is set (in `spec_env`, `conn_config`, or `host_env`), validates it,
-///    skips the musl/glibc check AND skips `ManagedRuntimeCache::resolve`, returning
-///    `SIGNAL_CLI_PATH` (+ optional `JAVA_HOME`) so it survives `env_clear()`.
+/// 1. When `SIGNAL_CLI_PATH` is set (in trusted `spec_env` or operator `host_env`), validates
+///    that it points to an existing executable file, skips the musl/glibc check AND skips
+///    `ManagedRuntimeCache::resolve`, returning `SIGNAL_CLI_PATH` (+ optional `JAVA_HOME`) so it
+///    survives `env_clear()`.
 /// 2. Otherwise checks `host_is_musl_without_glibc` and fails fast with `signal_glibc_required`.
 /// 3. Unless `skip_ephemeral_https_download` is set (PG17 test harness), resolves pinned assets
 ///    via `ManagedRuntimeCache`.
@@ -165,12 +188,11 @@ pub async fn resolve_signal_managed_runtime_env_with_host_check(
     plugin_state_root: &Path,
     runtime_assets: &[RuntimeAssetPin],
     spec_env: Option<&BTreeMap<String, String>>,
-    conn_config: Option<&serde_json::Value>,
     host_env: &BTreeMap<String, String>,
     host_is_musl_without_glibc: bool,
     skip_ephemeral_https_download: bool,
 ) -> Result<BTreeMap<String, String>, CoreError> {
-    if let Some(overrides) = resolve_signal_cli_override_env(spec_env, conn_config, host_env)? {
+    if let Some(overrides) = resolve_signal_cli_override_env(spec_env, host_env)? {
         return Ok(overrides);
     }
     if host_is_musl_without_glibc {
@@ -188,7 +210,6 @@ pub async fn resolve_signal_managed_runtime_env(
     plugin_state_root: &Path,
     runtime_assets: &[RuntimeAssetPin],
     spec_env: Option<&BTreeMap<String, String>>,
-    conn_config: Option<&serde_json::Value>,
     skip_ephemeral_https_download: bool,
 ) -> Result<BTreeMap<String, String>, CoreError> {
     let host_env: BTreeMap<String, String> = std::env::vars().collect();
@@ -196,7 +217,6 @@ pub async fn resolve_signal_managed_runtime_env(
         plugin_state_root,
         runtime_assets,
         spec_env,
-        conn_config,
         &host_env,
         is_musl_without_glibc(),
         skip_ephemeral_https_download,
@@ -229,12 +249,7 @@ pub async fn resolve_signal_launch_spec(
         .filter(|s| !s.is_empty())
     {
         let path = PathBuf::from(custom);
-        if !path.is_absolute() {
-            return Err(CoreError::validation(
-                "signal_cli_path_invalid",
-                "SIGNAL_CLI_PATH must be an absolute path to an executable.",
-            ));
-        }
+        validate_signal_cli_executable_path(&path)?;
         let mut child_env = BTreeMap::new();
         if let Some(jh) = env_map
             .get("JAVA_HOME")
@@ -410,21 +425,93 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_signal_cli_path_requires_absolute_path() {
+    async fn custom_signal_cli_path_requires_existing_executable_file() {
         let td = tempfile::tempdir().unwrap();
         let mut env = BTreeMap::new();
+
+        // 1. Relative path -> rejected
         env.insert(
             "SIGNAL_CLI_PATH".to_owned(),
             "relative/signal-cli".to_owned(),
         );
-        assert!(resolve_signal_launch_spec(&env, td.path()).await.is_err());
+        let err = resolve_signal_launch_spec(&env, td.path())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "signal_cli_path_invalid");
+        assert_eq!(
+            resolve_signal_cli_override_env(None, &env)
+                .unwrap_err()
+                .code(),
+            "signal_cli_path_invalid"
+        );
 
-        env.insert(
-            "SIGNAL_CLI_PATH".to_owned(),
-            "/usr/local/bin/signal-cli".to_owned(),
+        // 2. Non-existent absolute path -> rejected
+        let missing = td.path().join("does-not-exist");
+        env.insert("SIGNAL_CLI_PATH".to_owned(), missing.display().to_string());
+        let err = resolve_signal_launch_spec(&env, td.path())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "signal_cli_path_invalid");
+        assert_eq!(
+            resolve_signal_cli_override_env(None, &env)
+                .unwrap_err()
+                .code(),
+            "signal_cli_path_invalid"
+        );
+
+        // 3. Directory path -> rejected
+        let dir_path = td.path().join("a-dir");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        env.insert("SIGNAL_CLI_PATH".to_owned(), dir_path.display().to_string());
+        let err = resolve_signal_launch_spec(&env, td.path())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "signal_cli_path_invalid");
+        assert_eq!(
+            resolve_signal_cli_override_env(None, &env)
+                .unwrap_err()
+                .code(),
+            "signal_cli_path_invalid"
+        );
+
+        // 4. Existing file without execute permission (Unix) -> rejected
+        let non_exec = td.path().join("non-exec-signal-cli");
+        std::fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            env.insert("SIGNAL_CLI_PATH".to_owned(), non_exec.display().to_string());
+            let err = resolve_signal_launch_spec(&env, td.path())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "signal_cli_path_invalid");
+            assert_eq!(
+                resolve_signal_cli_override_env(None, &env)
+                    .unwrap_err()
+                    .code(),
+                "signal_cli_path_invalid"
+            );
+        }
+
+        // 5. Existing executable regular file -> accepted
+        let exec_bin = td.path().join("exec-signal-cli");
+        std::fs::write(&exec_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exec_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        env.insert("SIGNAL_CLI_PATH".to_owned(), exec_bin.display().to_string());
+        let overrides = resolve_signal_cli_override_env(None, &env)
+            .unwrap()
+            .expect("valid executable override must succeed");
+        assert_eq!(
+            overrides.get("SIGNAL_CLI_PATH").map(String::as_str),
+            Some(exec_bin.to_str().unwrap())
         );
         let spec = resolve_signal_launch_spec(&env, td.path()).await.unwrap();
-        assert_eq!(spec.program, PathBuf::from("/usr/local/bin/signal-cli"));
+        assert_eq!(spec.program, exec_bin);
         assert!(spec.prefix_args.is_empty());
     }
 
@@ -472,7 +559,6 @@ for line in sys.stdin:
             &state_root,
             &assets,
             None,
-            None,
             &BTreeMap::new(),
             true,
             false,
@@ -493,7 +579,6 @@ for line in sys.stdin:
             &state_root,
             &assets,
             None,
-            None,
             &host_env,
             true,
             false,
@@ -510,25 +595,43 @@ for line in sys.stdin:
         );
         assert!(!state_root.join("_runtime").exists());
 
-        // 3. Simulated musl WITH conn.config.values.SIGNAL_CLI_PATH -> also bypasses musl & download
-        let conn_cfg = serde_json::json!({
-            "values": { "SIGNAL_CLI_PATH": fake_cli.display().to_string() }
+        // 3. Verify conn.config.values.SIGNAL_CLI_PATH is stripped out of build_persistent_connector_spec
+        let signal_manifest = crate::connectors::find_builtin_manifest("signal").unwrap();
+        let signal_conn_def = signal_manifest.connections.first();
+        let injected_cfg = serde_json::json!({
+            "persistentState": true,
+            "values": {
+                "SIGNAL_CLI_PATH": fake_cli.display().to_string(),
+                "JAVA_HOME": "/opt/untrusted-jre"
+            }
         });
-        let resolved_cfg = resolve_signal_managed_runtime_env_with_host_check(
+        let built_spec = crate::mcp_client::build_persistent_connector_spec(
+            uuid::Uuid::new_v4(),
+            "signal",
+            &injected_cfg,
+            signal_conn_def,
+        )
+        .expect("signal persistent spec");
+        assert!(
+            !built_spec.env.contains_key("SIGNAL_CLI_PATH"),
+            "conn.config.values.SIGNAL_CLI_PATH must never enter spec.env"
+        );
+        assert!(
+            !built_spec.env.contains_key("JAVA_HOME"),
+            "conn.config.values.JAVA_HOME must never enter spec.env"
+        );
+        // Without host env, musl check still rejects rather than honouring user-supplied values
+        let err_cfg = resolve_signal_managed_runtime_env_with_host_check(
             &state_root,
             &assets,
-            None,
-            Some(&conn_cfg),
+            Some(&built_spec.env),
             &BTreeMap::new(),
             true,
             false,
         )
         .await
-        .expect("SIGNAL_CLI_PATH in conn.config.values must bypass musl check and download");
-        assert_eq!(
-            resolved_cfg.get("SIGNAL_CLI_PATH").map(String::as_str),
-            Some(fake_cli.to_str().unwrap())
-        );
+        .expect_err("untrusted conn.config.values must not bypass musl check");
+        assert_eq!(err_cfg.code(), SIGNAL_GLIBC_REQUIRED_CODE);
         assert!(!state_root.join("_runtime").exists());
 
         // 4. Verify injected SIGNAL_CLI_PATH survives supervisor env_clear() when spawning a child

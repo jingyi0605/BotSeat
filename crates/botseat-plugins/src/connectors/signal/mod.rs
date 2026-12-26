@@ -208,13 +208,18 @@ mod tests {
         let fin_json: Value =
             serde_json::from_str(fin["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(fin_json["pending"], json!(true));
-        tokio::time::sleep(Duration::from_millis(40)).await;
-
-        let status_res = dispatch_signal_tool(&svc, "signal_status", &json!({}))
-            .await
-            .unwrap();
-        let status_json: Value =
-            serde_json::from_str(status_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let mut status_json = Value::Null;
+        for _ in 0..20 {
+            let status_res = dispatch_signal_tool(&svc, "signal_status", &json!({}))
+                .await
+                .unwrap();
+            status_json =
+                serde_json::from_str(status_res["content"][0]["text"].as_str().unwrap()).unwrap();
+            if status_json["linked"] == json!(true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert_eq!(status_json["linked"], json!(true));
         assert_eq!(status_json["subscriptionAccountKey"], json!(ak));
 
@@ -595,8 +600,16 @@ for line in sys.stdin:
         // Link the account
         let sid = va["sessionId"].as_str().unwrap().to_owned();
         svc.begin_finish_link(&sid).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        let _ = svc.status().await.unwrap();
+        let mut linked = false;
+        for _ in 0..20 {
+            let st = svc.status().await.unwrap();
+            if st["linked"] == json!(true) {
+                linked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(linked, "mock account did not reach linked state");
 
         // 2. Concurrent identical-requestId send_message calls send at most ONCE
         let futs: Vec<_> = (0..5)

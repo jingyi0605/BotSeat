@@ -400,17 +400,16 @@ pub async fn resolve_plugin_runtime_env(
     state: &AppState,
     manifest: Option<&botseat_plugins::manifest::PluginManifest>,
 ) -> ApiResult<BTreeMap<String, String>> {
-    resolve_plugin_runtime_env_for_connection(state, manifest, None, None).await
+    resolve_plugin_runtime_env_for_connection(state, manifest, None).await
 }
 
-/// Connection-aware variant of `resolve_plugin_runtime_env` so connector-level overrides such as
-/// `SIGNAL_CLI_PATH` (+ optional `JAVA_HOME`) in `spec.env` / `conn.config.values` / process env
-/// bypass musl/glibc download checks and are injected into `spec.env` before `env_clear()`.
+/// Connection-aware variant of `resolve_plugin_runtime_env` so operator-configured overrides such
+/// as `SIGNAL_CLI_PATH` (+ optional `JAVA_HOME`) in trusted `spec.env` or host process env bypass
+/// musl/glibc download checks and are injected into `spec.env` before `env_clear()`.
 pub async fn resolve_plugin_runtime_env_for_connection(
     state: &AppState,
     manifest: Option<&botseat_plugins::manifest::PluginManifest>,
     spec_env: Option<&BTreeMap<String, String>>,
-    conn_config: Option<&Value>,
 ) -> ApiResult<BTreeMap<String, String>> {
     let Some(m) = manifest else {
         return Ok(BTreeMap::new());
@@ -428,7 +427,6 @@ pub async fn resolve_plugin_runtime_env_for_connection(
             state.connector_supervisor.plugin_state_root(),
             &m.runtime_assets,
             spec_env,
-            conn_config,
             skip_ephemeral_https,
         )
         .await?;
@@ -509,13 +507,9 @@ pub async fn resolve_persistent_connector_transport(
         spec.env
             .insert("BOTSEAT_PLUGIN_ROOT".to_owned(), root.display().to_string());
     }
-    let runtime_env = resolve_plugin_runtime_env_for_connection(
-        state,
-        manifest.as_ref(),
-        Some(&spec.env),
-        Some(&conn.config),
-    )
-    .await?;
+    let runtime_env =
+        resolve_plugin_runtime_env_for_connection(state, manifest.as_ref(), Some(&spec.env))
+            .await?;
     for (k, v) in runtime_env {
         spec.env.insert(k, v);
     }

@@ -700,19 +700,40 @@ pub(crate) async fn cleanup_persistent_plugin_on_uninstall(
 
     if let Ok(conns) = repo.list_connections(Some(key)).await {
         for conn in conns {
-            if let Some(spec) = botseat_plugins::mcp_client::build_persistent_connector_spec(
+            if let Some(mut spec) = botseat_plugins::mcp_client::build_persistent_connector_spec(
                 conn.id,
                 &conn.plugin_key,
                 &conn.config,
                 uninstall_def.as_ref(),
             ) {
+                let spawn_spec = match crate::plugins::resolve_plugin_runtime_env_for_connection(
+                    state,
+                    manifest.as_ref(),
+                    Some(&spec.env),
+                )
+                .await
+                {
+                    Ok(runtime_env) => {
+                        spec.env.extend(runtime_env);
+                        Some(&spec)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            connection_id = %conn.id,
+                            plugin_key = %conn.plugin_key,
+                            error = ?err,
+                            "Runtime env resolution failed during plugin uninstall; skipping transient unregister spawn and wiping local state"
+                        );
+                        None
+                    }
+                };
                 let _ = state
                     .connector_supervisor
                     .remove_state(
                         &spec.connection_id,
                         &spec.plugin_key,
                         remove_tool,
-                        Some(&spec),
+                        spawn_spec,
                     )
                     .await;
             }

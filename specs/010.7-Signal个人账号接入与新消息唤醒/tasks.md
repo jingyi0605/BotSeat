@@ -109,7 +109,7 @@
 
 - [ ] 4.2 真实上游 `signal-cli v0.14.10` 运行时下载校验实测与验收记录落盘
   - 状态：BLOCKED
-  - 阻塞原因：已在 `darwin-arm64` 完成真实上游 `signal-cli v0.14.10` + Temurin JRE `25.0.5+8` 的 SHA-256 下载校验、`signal_status`、`start_link` 本地 PNG 二维码生成、`cancel_link` 与 `remove_account` 实测并落盘验收记录；但当前环境缺少真实手机 Signal 测试账号，真机扫码审批、真机收发消息、真机小附件下载与真机新消息唤醒例程处于 `BLOCKED`，且尚未经过独立 Agent 复核，故不勾选完成。
+  - 阻塞原因：已在 `darwin-arm64` 完成真实上游 `signal-cli v0.14.10` + Temurin JRE `25.0.5+8` 的 SHA-256 下载校验、`signal_status`、`start_link` 本地 PNG 二维码生成、`cancel_link` 与 `remove_account` 实测并落盘验收记录，且已完成独立复核最终整改与全套自动化回归；但当前环境仍缺少真实手机 Signal 测试账号，真机扫码审批、真机收发消息、真机小附件下载与真机新消息唤醒例程保持 `BLOCKED`，故不勾选完成。
   - 这一步到底做什么：通过 `ManagedRuntimeCache` 下载并 SHA-256 校验真实上游 `signal-cli v0.14.10` 与 Temurin JRE `25.0.5+8`，实机拉起真实 `botseat-connector signal` + `signal-cli jsonRpc` 验证 `signal_status`、`start_link` 生成真实二维码 PNG 及 `cancel_link`；如实将依赖真实手机 Signal 账号的扫码审批/真机收发/真机唤醒项标记为 `BLOCKED`，落盘验收记录并提交本地分支（不 push/tag、不自行宣布 Spec 结束）。
   - 做完你能看到什么：`docs/20261225-Signal个人账号与新消息唤醒验收记录.md` 与清晰的本地提交历史，随时可供独立复核 Agent 启动评审。
   - 先依赖什么：4.1

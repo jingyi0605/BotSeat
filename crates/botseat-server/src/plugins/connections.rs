@@ -199,6 +199,17 @@ pub async fn put_connection_configuration(
         PluginPolicyAction::ConfigureConnection,
     )?;
 
+    if conn.plugin_key == "signal" {
+        for key in req.values.keys() {
+            if matches!(key.as_str(), "SIGNAL_CLI_PATH" | "JAVA_HOME") {
+                return Err(ApiError::bad_request(
+                    "signal_runtime_override_forbidden",
+                    "SIGNAL_CLI_PATH and JAVA_HOME are operator-only host environment settings and cannot be configured via connection values.",
+                ));
+            }
+        }
+    }
+
     // Enforce strict URL rules per connector family
     if conn.plugin_key == "bitwarden"
         && let Some(raw_url) = req.values.get("BW_SERVER_URL").and_then(Value::as_str)
@@ -270,8 +281,17 @@ pub async fn put_connection_configuration(
 
     // Stop any running supervised persistent connector so the next connect/invoke starts cleanly
     // with the updated settings (`WHATSAPP_READ_ONLY`, `WHATSAPP_MAX_MESSAGES`, etc.).
+    // If runtime resolution fails, fall back to direct supervisor `stop` so no child is orphaned.
     let conn_def_cfg = load_connector_def(&repo, &conn.plugin_key).await;
-    if let Ok(Some(transport)) = crate::plugins::resolve_persistent_connector_transport(
+    let is_persistent = botseat_plugins::mcp_client::build_persistent_connector_spec(
+        conn.id,
+        &conn.plugin_key,
+        &conn.config,
+        conn_def_cfg.as_ref(),
+    )
+    .is_some()
+        || conn.config.get("persistentState").and_then(Value::as_bool) == Some(true);
+    match crate::plugins::resolve_persistent_connector_transport(
         &state,
         &auth,
         &conn,
@@ -279,7 +299,23 @@ pub async fn put_connection_configuration(
     )
     .await
     {
-        let _ = transport.stop().await;
+        Ok(Some(transport)) => {
+            let _ = transport.stop().await;
+        }
+        Ok(None) => {}
+        Err(err) if is_persistent => {
+            tracing::warn!(
+                connection_id = %id,
+                plugin_key = %conn.plugin_key,
+                error = ?err,
+                "Persistent connector resolution failed during configuration update; falling back to direct supervisor stop"
+            );
+            let _ = state
+                .connector_supervisor
+                .stop(&id.to_string(), &conn.plugin_key)
+                .await;
+        }
+        Err(_) => {}
     }
 
     repo.set_connection_secrets(id, &state.config.auth_secret, &existing_secrets)
@@ -2683,13 +2719,9 @@ async fn build_stdio_mcp_client(
     let manifest = load_plugin_manifest(repo, &conn.plugin_key).await;
     let plugin_root =
         crate::plugins::resolve_installed_package_root(state, repo, &conn.plugin_key).await;
-    let runtime_env = crate::plugins::resolve_plugin_runtime_env_for_connection(
-        state,
-        manifest.as_ref(),
-        None,
-        Some(&conn.config),
-    )
-    .await?;
+    let runtime_env =
+        crate::plugins::resolve_plugin_runtime_env_for_connection(state, manifest.as_ref(), None)
+            .await?;
     let Some(launch) = resolve_stdio_connector_launch_with_manifest(
         &conn.config,
         conn_def,

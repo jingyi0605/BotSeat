@@ -161,8 +161,9 @@ impl SignalStore {
             .is_some()
     }
 
-    /// Bind this local store permanently to a single Signal ACI (persist-before-mutate).
-    pub fn bind(&self, account: &SignalAccount) -> Result<(), CoreError> {
+    /// Test-only synchronous bind helper (bypasses `write_gate`; production uses `bind_async`).
+    #[cfg(test)]
+    fn bind(&self, account: &SignalAccount) -> Result<(), CoreError> {
         let mut guard = self.inner.lock().expect("signal store mutex");
         let mut candidate = guard.data.clone();
         if let Some(ref existing) = candidate.identity
@@ -255,8 +256,10 @@ impl SignalStore {
         Ok(())
     }
 
-    /// Synchronous persist-before-mutate capture helper (used in unit tests).
-    pub fn capture(&self, params: &Value) -> Result<Option<IncomingSignalEvent>, CoreError> {
+    /// Test-only synchronous persist-before-mutate capture helper (bypasses `write_gate`;
+    /// production uses `stage_capture` + `commit_capture_async`).
+    #[cfg(test)]
+    fn capture(&self, params: &Value) -> Result<Option<IncomingSignalEvent>, CoreError> {
         let mut guard = self.inner.lock().expect("signal store mutex");
         let Some(account) = guard.active_account.clone() else {
             return Ok(None);
@@ -372,9 +375,10 @@ impl SignalStore {
         check_existing_send(&guard.data, request_id, payload_fingerprint)
     }
 
-    /// Synchronous persist-before-mutate `begin_send` (persists `state = "unknown"` BEFORE
-    /// returning; leaves memory unmutated if disk write fails).
-    pub fn begin_send(
+    /// Test-only synchronous persist-before-mutate `begin_send` (bypasses `write_gate`;
+    /// production uses `begin_send_async`).
+    #[cfg(test)]
+    fn begin_send(
         &self,
         request_id: &str,
         payload_fingerprint: &str,
@@ -442,8 +446,10 @@ impl SignalStore {
         })
     }
 
-    /// Synchronous persist-before-mutate `finish_send`.
-    pub fn finish_send(&self, request_id: &str, result: Value) -> Result<(), CoreError> {
+    /// Test-only synchronous persist-before-mutate `finish_send` (bypasses `write_gate`;
+    /// production uses `finish_send_async`).
+    #[cfg(test)]
+    fn finish_send(&self, request_id: &str, result: Value) -> Result<(), CoreError> {
         let mut guard = self.inner.lock().expect("signal store mutex");
         let mut candidate = guard.data.clone();
         if let Some(entry) = candidate.sends.get_mut(request_id) {
