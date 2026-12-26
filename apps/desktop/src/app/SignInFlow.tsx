@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Building2,
   CirclePlay,
+  DatabaseBackup,
   HardDrive,
   Monitor,
   Server,
@@ -28,6 +29,12 @@ const LazyLocalDeployWizard = lazyWithRetry(() =>
   })),
 );
 
+const LazyOutcomeGoMigrateWizard = lazyWithRetry(() =>
+  import("../features/settings/OutcomeGoMigrateWizard").then((m) => ({
+    default: m.OutcomeGoMigrateWizard,
+  })),
+);
+
 export interface SignInFlowProps {
   locale: Locale;
   appearance: AppearanceMode;
@@ -36,7 +43,7 @@ export interface SignInFlowProps {
   onChangeAppearance: (appearance: AppearanceMode) => void;
 }
 
-type EntryView = "choose" | "connect" | "deploy";
+type EntryView = "choose" | "connect" | "deploy" | "migrate";
 
 function displayHost(url: string): string {
   try {
@@ -335,6 +342,31 @@ export function SignInFlow(props: SignInFlowProps) {
         </div>
       </>
     );
+  } else if (view === "migrate") {
+    content = (
+      <>
+        {viewHeader(t("entryMigrateOutcomeGo"), null, () => go("choose", "back"))}
+        <div className="space-y-4">
+          {errorBanner}
+          <ChunkErrorBoundary locale={locale} compact>
+            <Suspense fallback={null}>
+              <LazyOutcomeGoMigrateWizard
+                locale={locale}
+                embedded
+                onMigratedConnect={(localUrl, migratedUsername) => {
+                  setServerUrl(localUrl);
+                  setWantEnterprise(false);
+                  if (migratedUsername) {
+                    setUsername(migratedUsername);
+                  }
+                  void probeServer(localUrl, false);
+                }}
+              />
+            </Suspense>
+          </ChunkErrorBoundary>
+        </div>
+      </>
+    );
   } else {
     content = (
       <>
@@ -379,6 +411,32 @@ export function SignInFlow(props: SignInFlowProps) {
               </span>
               <span className="block mt-0.5 text-caption text-[var(--text-secondary)]">
                 {t("entryDeployLocalDesc")}
+              </span>
+            </span>
+            <span className="bs-entry-choice-go" aria-hidden="true">
+              <ArrowRight strokeWidth={2} />
+            </span>
+          </button>
+          <button
+            type="button"
+            className="bs-entry-choice"
+            disabled={!canDeployLocally}
+            onClick={() => go("migrate")}
+          >
+            <span className="bs-entry-choice-icon" data-tone="amber">
+              <DatabaseBackup strokeWidth={1.6} />
+            </span>
+            <span className="flex-1 min-w-0">
+              <span className="flex items-center gap-2 text-h2 text-[var(--text-primary)]">
+                {t("entryMigrateOutcomeGo")}
+                {!canDeployLocally && (
+                  <Badge tone="neutral" size="sm">
+                    {t("entryDesktopOnly")}
+                  </Badge>
+                )}
+              </span>
+              <span className="block mt-0.5 text-caption text-[var(--text-secondary)]">
+                {t("entryMigrateOutcomeGoDesc")}
               </span>
             </span>
             <span className="bs-entry-choice-go" aria-hidden="true">
@@ -433,7 +491,7 @@ export function SignInFlow(props: SignInFlowProps) {
         <section className="bs-entry-panel-wrap">
           <div
             className="bs-entry-panel bs-liquid-glass"
-            data-wide={activeKey === "deploy" ? "true" : undefined}
+            data-wide={activeKey === "deploy" || activeKey === "migrate" ? "true" : undefined}
           >
             <div className="bs-entry-sheet-body">
               <div key={activeKey} className="bs-entry-view" data-direction={direction}>

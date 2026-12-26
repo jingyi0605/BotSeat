@@ -39,6 +39,14 @@ export {
   type BannerProps,
 } from "./Card";
 export { Switch, type SwitchProps } from "./Switch";
+export {
+  HelpButton,
+  HelpDisclosure,
+  HelpPanel,
+  type HelpButtonProps,
+  type HelpDisclosureProps,
+  type HelpPanelProps,
+} from "./HelpDisclosure";
 export { Modal, type ModalProps } from "./Dialog";
 export { MarkdownText, type MarkdownTextProps } from "./MarkdownText";
 export { Tooltip, TooltipProvider, splitShortcut, type TooltipProps, type TooltipProviderProps } from "./Tooltip";

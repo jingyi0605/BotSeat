@@ -461,6 +461,61 @@ export interface LocalDeployProgressEvent {
   payload?: unknown;
 }
 
+export type SshAuthRequest =
+  | { kind: "agent" }
+  | { kind: "key"; keyPath: string; passphrase?: string }
+  | { kind: "password"; password: string };
+
+export interface SshDiscoverRequest {
+  host: string;
+  port: number;
+  username: string;
+  auth: SshAuthRequest;
+  remoteDir?: string;
+}
+
+export interface DiscoveredOutcomeGoInstance {
+  id: string;
+  sourceKind: "local" | "ssh";
+  label: string;
+  installDir?: string | null;
+  composeProject: string;
+  version?: string | null;
+  running: boolean;
+  runningServices: string[];
+  volumes: string[];
+  hasPostgresVolume: boolean;
+  hasEnvSecrets: boolean;
+  sshHost?: string | null;
+}
+
+export interface MigrationPullSummary {
+  tablesImported: number;
+  totalRecords: number;
+  assetsImported: number;
+  reencryptedFields: number;
+  providersImported: number;
+  workspaceFilesCopied: number;
+  agentDataFilesCopied: number;
+  ownerUsername?: string | null;
+  warnings: string[];
+  reauthNotice: string[];
+}
+
+export interface LocalMigrateStartRequest {
+  engine: string;
+  apiPort: number;
+  sandboxProvider: string;
+  installDir?: string;
+  sourceKind: "local" | "ssh";
+  sourceInstallDir?: string;
+  sourceComposeProject?: string;
+  ssh?: SshDiscoverRequest;
+  stopSourceServices?: boolean;
+  copyWorkspace?: boolean;
+  copyAgentData?: boolean;
+}
+
 export interface DesktopAutostartStatusView {
   enabled: boolean;
   minimizedToTray: boolean;
@@ -765,6 +820,9 @@ export interface HostBridge {
     installDir?: string;
   }): Promise<CliCommandOutcome>;
   localDeployCancel?(deployId?: string): Promise<boolean>;
+  localMigrateDiscoverLocal?(sourceDir?: string): Promise<CliCommandOutcome>;
+  localMigrateDiscoverSsh?(req: SshDiscoverRequest): Promise<CliCommandOutcome>;
+  localMigrateStart?(req: LocalMigrateStartRequest): Promise<CliCommandOutcome>;
   localServerEnableWsl?(): Promise<CliCommandOutcome>;
   subscribeLocalDeployProgress?(cb: (event: LocalDeployProgressEvent) => void): () => void;
   localServerStatus?(serverUrl: string): Promise<CliCommandOutcome>;
@@ -1527,6 +1585,29 @@ export const hostBridge: HostBridge = {
   async localDeployCancel(deployId?: string): Promise<boolean> {
     if (!isTauriDesktop()) return false;
     return invoke<boolean>("local_deploy_cancel", { deployId });
+  },
+
+  async localMigrateDiscoverLocal(sourceDir?: string): Promise<CliCommandOutcome> {
+    if (!isTauriDesktop()) {
+      throw new Error("OutcomeGo migration is only available in the BotSeat desktop app");
+    }
+    return invoke<CliCommandOutcome>("local_migrate_discover_local", {
+      sourceDir: sourceDir ?? null,
+    });
+  },
+
+  async localMigrateDiscoverSsh(request: SshDiscoverRequest): Promise<CliCommandOutcome> {
+    if (!isTauriDesktop()) {
+      throw new Error("OutcomeGo migration is only available in the BotSeat desktop app");
+    }
+    return invoke<CliCommandOutcome>("local_migrate_discover_ssh", { request });
+  },
+
+  async localMigrateStart(request: LocalMigrateStartRequest): Promise<CliCommandOutcome> {
+    if (!isTauriDesktop()) {
+      throw new Error("OutcomeGo migration is only available in the BotSeat desktop app");
+    }
+    return invoke<CliCommandOutcome>("local_migrate_start", { request });
   },
 
   async localServerEnableWsl(): Promise<CliCommandOutcome> {
