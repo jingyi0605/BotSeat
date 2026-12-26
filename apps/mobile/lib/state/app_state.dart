@@ -477,6 +477,14 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void upsertLibraryEntry(LibraryEntry entry) {
+    final exists = _library.any((e) => e.id == entry.id);
+    _library = exists
+        ? <LibraryEntry>[for (final e in _library) e.id == entry.id ? entry : e]
+        : <LibraryEntry>[entry, ..._library];
+    notifyListeners();
+  }
+
   void updateSettings(AppSettingsValues Function(AppSettingsValues current) update) {
     _settings = update(_settings);
     notifyListeners();

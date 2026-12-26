@@ -2787,6 +2787,24 @@ class LiveBackendService extends ChangeNotifier {
     final botMap = entry['bot'] is Map ? entry['bot'] as Map : null;
     final rawBotId = (entry['botId'] ?? botMap?['id'])?.toString().trim();
     final rawChannelId = entry['channelId']?.toString().trim();
+    final rawOutcomeId = entry['outcomeId']?.toString().trim();
+    final rawOutcomeRev = int.tryParse(entry['outcomeRevision']?.toString() ?? '');
+    final rawNoteContent = entry['noteContent']?.toString();
+    final rawLinked = (entry['linkedOutcomes'] as List? ?? const <dynamic>[])
+        .whereType<Map>()
+        .map(
+          (l) => LibraryLinkedOutcome(
+            id: (l['id'] ?? '').toString(),
+            title: (l['title'] ?? '').toString(),
+            kind: (l['kind'] ?? 'standard').toString(),
+            status: (l['status'] ?? 'active').toString(),
+            relation: (l['relation'] ?? 'manual').toString(),
+            removable: l['removable'] == true,
+          ),
+        )
+        .where((l) => l.id.isNotEmpty)
+        .toList(growable: false);
+    final linkedGoals = rawLinked.where((l) => l.relation != 'self' && l.kind != 'todo' && l.kind != 'note').length;
     return LibraryEntry(
       id: (entry['id'] ?? '').toString(),
       title: LocalizedText.same((entry['title'] ?? (name.isEmpty ? '文件' : name)).toString()),
@@ -2795,6 +2813,7 @@ class LiveBackendService extends ChangeNotifier {
       botId: (rawBotId != null && rawBotId.isNotEmpty) ? rawBotId : null,
       channelId: (rawChannelId != null && rawChannelId.isNotEmpty) ? rawChannelId : null,
       pinned: entry['pinned'] == true,
+      linkedGoals: linkedGoals,
       preview: snippet.isEmpty ? null : LocalizedText.same(snippet),
       previewAsset: canPreview ? asset : null,
       documentAsset: kind == LibraryKind.image || kind == LibraryKind.video ? null : asset,
@@ -2803,7 +2822,164 @@ class LiveBackendService extends ChangeNotifier {
       archived: archived,
       trashed: trashed,
       updatedAt: updatedAt,
+      outcomeId: (rawOutcomeId != null && rawOutcomeId.isNotEmpty) ? rawOutcomeId : null,
+      outcomeRevision: rawOutcomeRev,
+      noteContent: rawNoteContent,
+      syncToMemory: entry['syncToMemory'] == true,
+      linkedOutcomes: rawLinked,
     );
+  }
+
+  /// Fetches Library notes linked to a given Outcome (`GET /api/v0/library/entries?outcomeId=...&scope=notes`).
+  Future<List<LibraryEntry>> fetchLinkedNotesForOutcome(String outcomeId) async {
+    final raw = await ffi.apiRequest(
+      method: 'GET',
+      apiPath: '/api/v0/library/entries?outcomeId=${Uri.encodeQueryComponent(outcomeId)}&scope=notes&limit=20',
+    );
+    final decoded = jsonDecode(raw);
+    final list = decoded is Map
+        ? (decoded['items'] as List? ?? const <dynamic>[])
+        : (decoded is List ? decoded : const <dynamic>[]);
+    return list.whereType<Map>().map(parseLibraryEntry).where((e) => e.kind == LibraryKind.note).toList();
+  }
+
+  /// Fetches a single hydrated Library entry (`GET /api/v0/library/entries/{eid}`),
+  /// including full Markdown `noteContent` and `linkedOutcomes` for notes.
+  Future<LibraryEntry?> fetchLibraryEntry(String entryId) async {
+    final raw = await ffi.apiRequest(
+      method: 'GET',
+      apiPath: '/api/v0/library/entries/${Uri.encodeComponent(entryId)}',
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return null;
+    final parsed = parseLibraryEntry(decoded);
+    controller.upsertLibraryEntry(parsed);
+    return parsed;
+  }
+
+  /// Updates a Library note (`PATCH /api/v0/outcomes/{outcomeId}`) and refreshes its entry.
+  Future<LibraryEntry?> saveLibraryNote({
+    required String entryId,
+    required String outcomeId,
+    required String title,
+    required String description,
+    required int expectedRevision,
+    bool? syncToMemory,
+  }) async {
+    await ffi.apiRequest(
+      method: 'PATCH',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}',
+      bodyJson: jsonEncode(<String, Object?>{
+        'title': title.trim(),
+        'description': description,
+        if (syncToMemory != null) 'syncToMemory': syncToMemory,
+        'expectedRevision': expectedRevision,
+        'clientRequestId': 'mob-note-save-${DateTime.now().millisecondsSinceEpoch}',
+      }),
+    );
+    return fetchLibraryEntry(entryId);
+  }
+
+  /// Sends a Library note and user prompt to an owned active bot's DM channel.
+  Future<({String channelId, String messageId, String botName})?> mentionBotFromLibraryNote({
+    required String entryId,
+    required String targetBotId,
+    String? prompt,
+  }) async {
+    final raw = await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/library/entries/${Uri.encodeComponent(entryId)}/mention-bot',
+      bodyJson: jsonEncode(<String, Object?>{
+        'targetBotId': targetBotId,
+        if (prompt != null && prompt.trim().isNotEmpty) 'prompt': prompt.trim(),
+      }),
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return null;
+    final channelId = decoded['channelId']?.toString() ?? '';
+    if (channelId.isEmpty) return null;
+    return (
+      channelId: channelId,
+      messageId: decoded['messageId']?.toString() ?? '',
+      botName: decoded['botName']?.toString() ?? '',
+    );
+  }
+
+  /// Generates child to-do outcomes from a Library note while keeping the source note intact.
+  Future<({String extractionSource, int createdCount, List<Map<String, String>> drafts, LibraryEntry? entry})?>
+      generateLibraryNoteTodos({
+    required String entryId,
+    required String mode,
+    List<Map<String, Object?>>? items,
+    String? botId,
+    bool dryRun = false,
+  }) async {
+    final raw = await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/library/entries/${Uri.encodeComponent(entryId)}/todos',
+      bodyJson: jsonEncode(<String, Object?>{
+        'mode': mode,
+        'items': items ?? const <Map<String, Object?>>[],
+        if (botId != null && botId.isNotEmpty) 'botId': botId,
+        'dryRun': dryRun,
+        if (!dryRun) 'clientRequestId': 'mob-note-todos-${DateTime.now().millisecondsSinceEpoch}',
+      }),
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return null;
+    LibraryEntry? updated;
+    if (decoded['entry'] is Map) {
+      updated = parseLibraryEntry(decoded['entry'] as Map);
+      controller.upsertLibraryEntry(updated);
+    }
+    final created = decoded['created'] is List ? (decoded['created'] as List).length : 0;
+    final drafts = (decoded['drafts'] as List? ?? const <dynamic>[])
+        .whereType<Map>()
+        .map(
+          (d) => <String, String>{
+            'title': (d['title'] ?? '').toString(),
+            'description': (d['description'] ?? '').toString(),
+            'urgency': (d['urgency'] ?? 'normal').toString(),
+          },
+        )
+        .where((d) => d['title']!.isNotEmpty)
+        .toList(growable: false);
+    if (!dryRun && created > 0) {
+      unawaited(_syncOutcomesAndPluginWork());
+    }
+    return (
+      extractionSource: (decoded['extractionSource'] ?? mode).toString(),
+      createdCount: created,
+      drafts: drafts,
+      entry: updated,
+    );
+  }
+
+  /// Adds a manual Goal link on a Library entry.
+  Future<LibraryEntry?> addLibraryEntryLink(String entryId, String outcomeId) async {
+    final raw = await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/library/entries/${Uri.encodeComponent(entryId)}/links',
+      bodyJson: jsonEncode(<String, Object?>{'outcomeId': outcomeId}),
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return null;
+    final parsed = parseLibraryEntry(decoded);
+    controller.upsertLibraryEntry(parsed);
+    return parsed;
+  }
+
+  /// Removes a manual Goal link on a Library entry.
+  Future<LibraryEntry?> removeLibraryEntryLink(String entryId, String outcomeId) async {
+    final raw = await ffi.apiRequest(
+      method: 'DELETE',
+      apiPath: '/api/v0/library/entries/${Uri.encodeComponent(entryId)}/links/${Uri.encodeComponent(outcomeId)}',
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map || decoded['entry'] is! Map) return null;
+    final parsed = parseLibraryEntry(decoded['entry'] as Map);
+    controller.upsertLibraryEntry(parsed);
+    return parsed;
   }
 
   /// Parses a server `bots/{id}` or bootstrap bot map into [BotProfile].

@@ -5,10 +5,11 @@ import 'package:flutter/widgets.dart';
 import 'calendar_tab.dart';
 import 'goals_tab.dart';
 import 'library_tab.dart';
+import 'notes_tab.dart';
 import 'outcome_sub_screens.dart';
 
-/// The three bottom tabs of the Outcome workspace.
-enum OutcomesTab { goals, calendar, library }
+/// The four bottom tabs of the Outcome workspace.
+enum OutcomesTab { goals, calendar, notes, library }
 
 extension OutcomesTabX on OutcomesTab {
   /// Query value used by `AppRoutes.outcomesPath(tab: ...)`.
@@ -18,6 +19,8 @@ extension OutcomesTabX on OutcomesTab {
     switch (raw) {
       case 'calendar':
         return OutcomesTab.calendar;
+      case 'notes':
+        return OutcomesTab.notes;
       case 'library':
         return OutcomesTab.library;
       default:
@@ -105,6 +108,7 @@ class OutcomesWorkspaceScreenState extends State<OutcomesWorkspaceScreen> {
             items: <GlassTabItem>[
               GlassTabItem(icon: BotSeatIcons.target, label: s.outcomes),
               GlassTabItem(icon: BotSeatIcons.calendar, label: s.calendar),
+              GlassTabItem(icon: BotSeatIcons.doc, label: s.tr('笔记', 'Notes')),
               GlassTabItem(icon: BotSeatIcons.book, label: s.library),
             ],
             selectedIndex: _tab.index,
@@ -129,6 +133,13 @@ class OutcomesWorkspaceScreenState extends State<OutcomesWorkspaceScreen> {
           key: const ValueKey<String>('calendar-tab'),
           bottomBar: bottomBar,
           enabled: widget.calendarEnabled,
+          onOpenTab: selectTab,
+          onAdd: _openIntake,
+        );
+      case OutcomesTab.notes:
+        page = NotesTab(
+          key: const ValueKey<String>('notes-tab'),
+          bottomBar: bottomBar,
           onOpenTab: selectTab,
           onAdd: _openIntake,
         );

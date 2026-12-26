@@ -608,12 +608,20 @@ class _LabeledFieldState extends State<LabeledField> {
 
 /// Bordered multi-line text area (composer-style).
 class TextAreaBox extends StatefulWidget {
-  const TextAreaBox({super.key, required this.controller, this.placeholder, this.minLines = 3, this.fieldKey});
+  const TextAreaBox({
+    super.key,
+    required this.controller,
+    this.placeholder,
+    this.minLines = 3,
+    this.fieldKey,
+    this.readOnly = false,
+  });
 
   final TextEditingController controller;
   final String? placeholder;
   final int minLines;
   final Key? fieldKey;
+  final bool readOnly;
 
   @override
   State<TextAreaBox> createState() => _TextAreaBoxState();
@@ -635,7 +643,7 @@ class _TextAreaBoxState extends State<TextAreaBox> {
     final style = theme.typography.body;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () => _focus.requestFocus(),
+      onTap: widget.readOnly ? null : () => _focus.requestFocus(),
       child: Container(
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(14)),
@@ -653,6 +661,7 @@ class _TextAreaBoxState extends State<TextAreaBox> {
               controller: widget.controller,
               focusNode: _focus,
               style: style,
+              readOnly: widget.readOnly,
               maxLines: null,
               minLines: widget.minLines,
               keyboardType: TextInputType.multiline,

@@ -9,6 +9,7 @@ import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
 
 import '../rich_media/media_models.dart';
+import 'note_editor_screen.dart';
 import 'outcomes_store.dart';
 import 'outcomes_workspace_screen.dart';
 import 'widgets/workspace_kit.dart';
@@ -109,6 +110,12 @@ Future<void> openLibraryEntry(
   final app = AppScope.read(context);
   final locale = S.of(context).locale;
   final navigator = Navigator.of(context);
+  if (entry.kind == LibraryKind.note) {
+    await navigator.push<void>(
+      SpatialDepthPageRoute<void>(builder: (_) => NoteEditorScreen(entry: entry)),
+    );
+    return;
+  }
   final media = entry.kind == LibraryKind.image || entry.kind == LibraryKind.video;
 
   final Object? result;

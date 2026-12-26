@@ -452,6 +452,25 @@ extension LibraryKindX on LibraryKind {
 enum LibrarySourceKind { me, bot, note, other }
 
 @immutable
+class LibraryLinkedOutcome {
+  const LibraryLinkedOutcome({
+    required this.id,
+    required this.title,
+    required this.kind,
+    required this.status,
+    required this.relation,
+    required this.removable,
+  });
+
+  final String id;
+  final String title;
+  final String kind;
+  final String status;
+  final String relation;
+  final bool removable;
+}
+
+@immutable
 class LibraryEntry {
   const LibraryEntry({
     required this.id,
@@ -471,6 +490,11 @@ class LibraryEntry {
     this.archived = false,
     this.trashed = false,
     this.updatedAt,
+    this.outcomeId,
+    this.outcomeRevision,
+    this.noteContent,
+    this.syncToMemory = false,
+    this.linkedOutcomes = const <LibraryLinkedOutcome>[],
   });
 
   final String id;
@@ -496,24 +520,37 @@ class LibraryEntry {
   final bool archived;
   final bool trashed;
   final DateTime? updatedAt;
+  final String? outcomeId;
+  final int? outcomeRevision;
+  final String? noteContent;
+  final bool syncToMemory;
+  final List<LibraryLinkedOutcome> linkedOutcomes;
 
   LibraryEntry copyWith({
+    LocalizedText? title,
+    LocalizedText? preview,
     bool? pinned,
+    int? linkedGoals,
     bool? archived,
     bool? trashed,
     LibrarySourceKind? sourceKind,
     DateTime? updatedAt,
+    String? outcomeId,
+    int? outcomeRevision,
+    String? noteContent,
+    bool? syncToMemory,
+    List<LibraryLinkedOutcome>? linkedOutcomes,
   }) =>
       LibraryEntry(
         id: id,
-        title: title,
+        title: title ?? this.title,
         kind: kind,
         meta: meta,
         botId: botId,
         channelId: channelId,
         pinned: pinned ?? this.pinned,
-        linkedGoals: linkedGoals,
-        preview: preview,
+        linkedGoals: linkedGoals ?? this.linkedGoals,
+        preview: preview ?? this.preview,
         previewAsset: previewAsset,
         documentAsset: documentAsset,
         fileExtension: fileExtension,
@@ -522,6 +559,11 @@ class LibraryEntry {
         archived: archived ?? this.archived,
         trashed: trashed ?? this.trashed,
         updatedAt: updatedAt ?? this.updatedAt,
+        outcomeId: outcomeId ?? this.outcomeId,
+        outcomeRevision: outcomeRevision ?? this.outcomeRevision,
+        noteContent: noteContent ?? this.noteContent,
+        syncToMemory: syncToMemory ?? this.syncToMemory,
+        linkedOutcomes: linkedOutcomes ?? this.linkedOutcomes,
       );
 }
 

@@ -7,7 +7,7 @@ import 'package:botseat_mobile/features/bot_details/bot_details_screen.dart';
 import 'package:botseat_mobile/features/bot_details/bot_memory_and_library_screens.dart';
 import 'package:botseat_mobile/features/bot_details/bot_run_detail_screen.dart';
 import 'package:botseat_mobile/features/bot_details/bot_settings_screen.dart';
-import 'package:botseat_mobile/features/rich_media/document_viewer_screen.dart';
+import 'package:botseat_mobile/features/outcomes/note_editor_screen.dart';
 import 'package:botseat_mobile/features/rich_media/media_viewer_screen.dart';
 import 'package:botseat_mobile/features/routines/routines_screens.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
@@ -396,10 +396,10 @@ void main() {
       expect(tester.widget<MediaViewerScreen>(find.byType(MediaViewerScreen)).args!.items.single.imageBytes, same(image));
       await _pop(tester);
 
-      // Return to "笔记" and open in DocumentViewerScreen.
+      // Return to "笔记" and open in NoteEditorScreen.
       await tapAndPump(tester, byKey('bot-details-lib-scope-notes'));
       await tapAndPump(tester, byKey('bot-details-file-note'), frames: 10);
-      expect(find.byType(DocumentViewerScreen), findsOneWidget);
+      expect(find.byType(NoteEditorScreen), findsOneWidget);
       await _pop(tester);
 
       expect(tester.takeException(), isNull);

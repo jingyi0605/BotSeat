@@ -226,7 +226,14 @@ LocalizedText outcomeStatusLabel(OutcomeRecord item, {bool recordView = false, D
     }
   }
 
-  return switch (item.rawStatus) {
+  return outcomeRawStatusLabel(item.rawStatus, recordView: recordView);
+}
+
+/// Localized label for a raw outcome wire status (`open`, `running`, …) when
+/// only the status string is known (e.g. note-linked to-dos and goals).
+/// Never surface the raw English wire value to users.
+LocalizedText outcomeRawStatusLabel(String rawStatus, {bool recordView = true}) {
+  return switch (rawStatus) {
     'planning' => const LocalizedText('规划中', 'Planning'),
     'draft' => const LocalizedText('草稿', 'Draft'),
     'pending_approval' => const LocalizedText('待批准', 'Needs approval'),
@@ -254,6 +261,18 @@ LocalizedText outcomeStatusLabel(OutcomeRecord item, {bool recordView = false, D
     'exploring' => const LocalizedText('探索中', 'Exploring'),
     _ => const LocalizedText('等待中', 'Waiting'),
   };
+}
+
+/// Semantic tone for a raw outcome wire status, mirroring [outcomeStatusTone]
+/// for rows that only carry `kind` + `status` (note-linked outcomes).
+StatusTone outcomeRawStatusTone(String rawStatus, {String kind = 'standard'}) {
+  if (rawStatus == 'failed') return StatusTone.overdue;
+  if (rawStatus == 'pending_approval' || rawStatus == 'contract_review') return StatusTone.pendingApproval;
+  if (rawStatus == 'decision_pending' || rawStatus == 'human_action_pending') return StatusTone.pendingDecision;
+  if (rawStatus == 'review_pending' || rawStatus == 'pending_acceptance') return StatusTone.pendingAcceptance;
+  if (rawStatus == 'accepted' || rawStatus == 'completed' || rawStatus == 'done') return StatusTone.success;
+  if (kind == 'todo' && !kFinishedOutcomeStatuses.contains(rawStatus)) return StatusTone.todo;
+  return StatusTone.neutral;
 }
 
 StatusTone outcomeStatusTone(OutcomeRecord item, {DateTime? now}) {

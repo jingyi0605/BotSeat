@@ -1,4 +1,3 @@
-
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/bot_details/bot_memory_and_library_screens.dart';
 import 'package:botseat_mobile/features/bot_details/bot_settings_screen.dart';
@@ -92,9 +91,18 @@ void main() {
       expect(find.byType(GlassTitlePill), findsNothing);
       expectGlassBudget(tester);
 
+      await tapAndPump(tester, _tab('笔记'));
+      expect(byKey('notes-tab'), findsOneWidget);
+      expect(byKey('calendar-tab'), findsNothing);
+      expect(
+        find.descendant(of: find.byType(FloatingTopCapsuleBar), matching: byKey('outcomes-intake-button')),
+        findsOneWidget,
+      );
+      expectGlassBudget(tester);
+
       await tapAndPump(tester, _tab('资料库'));
       expect(byKey('library-tab'), findsOneWidget);
-      expect(byKey('calendar-tab'), findsNothing);
+      expect(byKey('notes-tab'), findsNothing);
       expect(byKey('library-disabled'), findsNothing);
       expect(
         find.descendant(of: find.byType(FloatingTopCapsuleBar), matching: byKey('outcomes-intake-button')),
@@ -262,13 +270,169 @@ void main() {
       final overview = tester.getTopLeft(find.descendant(of: byKey('goals-segments'), matching: find.text('总览'))).dx;
       final all = tester.getTopLeft(find.descendant(of: byKey('goals-segments'), matching: find.text('全部记录'))).dx;
       final needs = tester.getTopLeft(find.descendant(of: byKey('goals-segments'), matching: find.textContaining('待我处理'))).dx;
-      final notes = tester.getTopLeft(find.descendant(of: byKey('goals-segments'), matching: find.text('笔记'))).dx;
-      expect(overview < all && all < needs && needs < notes, isTrue);
+      expect(overview < all && all < needs, isTrue);
+      // Spec 019.1: Notes entry is removed from Goals and consolidated in Library.
+      expect(find.descendant(of: byKey('goals-segments'), matching: find.text('笔记')), findsNothing);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
 
-      await tapAndPump(tester, find.descendant(of: byKey('goals-segments'), matching: find.text('笔记')));
-      expect(byKey('notes-list'), findsOneWidget);
-      expect(find.text('随手记下的灵感'), findsOneWidget);
-      expect(find.text('推进中的目标'), findsNothing);
+    testWidgets('library opens notes in Markdown editor with preview, todos and goal linking', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = AppController(seed: AppSeed.preview());
+      final note = LibraryEntry(
+        id: 'lib-note-test-1',
+        title: const LocalizedText.same('架构会议笔记'),
+        kind: LibraryKind.note,
+        meta: const LocalizedText.same('笔记'),
+        preview: const LocalizedText.same('## 行动项\n- [ ] 核对接口文档'),
+        noteContent: '## 行动项\n- [ ] 核对接口文档\n- [ ] 完成发布检查\n\n```dart\nfinal ok = true;\n```',
+        sourceKind: LibrarySourceKind.note,
+        linkedOutcomes: const <LibraryLinkedOutcome>[
+          LibraryLinkedOutcome(
+            id: 'goal-linked-running',
+            title: '发布 2.0 版本',
+            kind: 'standard',
+            status: 'running',
+            relation: 'manual',
+            removable: true,
+          ),
+          LibraryLinkedOutcome(
+            id: 'todo-linked-accepted',
+            title: '整理会议纪要',
+            kind: 'todo',
+            status: 'accepted',
+            relation: 'child',
+            removable: false,
+          ),
+        ],
+      );
+      controller.upsertLibraryEntry(note);
+
+      await pumpScreen(
+        tester,
+        controller,
+        const OutcomesWorkspaceScreen(initialTab: OutcomesTab.library),
+      );
+      await tapAndPump(tester, byKey('library-type-notes'));
+      await tapAndPump(tester, byKey('library-card-lib-note-test-1'));
+
+      expect(byKey('mobile-note-editor'), findsOneWidget);
+      // Default WYSIWYG Fleather editor renders formatted Markdown and checkboxes directly
+      expect(byKey('note-wysiwyg-editor'), findsOneWidget);
+      // Switching to Markdown source before editing preserves pristine Markdown (including fenced language tag)
+      await tapAndPump(tester, find.descendant(of: byKey('note-mode-toggle'), matching: find.text('Markdown 源码')));
+      expect(byKey('note-content-input'), findsOneWidget);
+      expect(find.textContaining('```dart'), findsOneWidget);
+      // Switch back to WYSIWYG mode and toggle a checkbox -> unchecked count drops from 2 to 1
+      await tapAndPump(tester, find.descendant(of: byKey('note-mode-toggle'), matching: find.text('所见即所得')));
+      expect(byKey('note-wysiwyg-editor'), findsOneWidget);
+      expect(find.textContaining('从 2 个复选框生成待办'), findsOneWidget);
+      final checkboxFinder = find.descendant(
+        of: byKey('note-wysiwyg-editor'),
+        matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'FleatherCheckbox'),
+      );
+      expect(checkboxFinder, findsNWidgets(2));
+      await tapAndPump(tester, checkboxFinder.first);
+      expect(find.textContaining('从 1 个复选框生成待办'), findsOneWidget);
+      // Generate to-dos from remaining unchecked checkbox while keeping note intact
+      await tapAndPump(tester, byKey('note-checklist-todos-btn'));
+      expect(find.textContaining('完成发布检查'), findsWidgets);
+      // Linked to-dos and goals show localized semantic status pills, never raw wire strings.
+      Finder pillIn(String rowKey, String label) =>
+          find.descendant(of: byKey(rowKey), matching: find.widgetWithText(StatusPill, label));
+      expect(pillIn('note-link-row-goal-linked-running', '进行中'), findsOneWidget);
+      expect(pillIn('note-link-row-todo-linked-accepted', '已验收'), findsOneWidget);
+      expect(
+        find.descendant(of: byKey('mobile-note-editor'), matching: find.widgetWithText(StatusPill, '未完成')),
+        findsOneWidget,
+      );
+      for (final raw in <String>['open', 'running', 'accepted']) {
+        expect(find.descendant(of: byKey('mobile-note-editor'), matching: find.text(raw)), findsNothing);
+      }
+      expect(byKey('note-unlink-goal-linked-running'), findsOneWidget);
+      // Editing the title flips the save-state indicator to "unsaved".
+      await tester.enterText(byKey('note-title-input'), '架构会议笔记（更新）');
+      await pumpFrames(tester, frames: 4);
+      expect(find.text('有未保存的更改'), findsOneWidget);
+      expectGlassBudget(tester);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('notes tab shows editorial rows with stripped snippets and status badges', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = AppController(seed: AppSeed.preview());
+      controller.upsertLibraryEntry(LibraryEntry(
+        id: 'notes-tab-pinned',
+        title: const LocalizedText.same('周会纪要'),
+        kind: LibraryKind.note,
+        meta: const LocalizedText.same('笔记'),
+        pinned: true,
+        syncToMemory: true,
+        updatedAt: DateTime.now().subtract(const Duration(hours: 2)),
+        noteContent: '## 结论\n- [ ] **确认**排期\n> 记得同步 `api` 文档',
+        sourceKind: LibrarySourceKind.note,
+        linkedOutcomes: const <LibraryLinkedOutcome>[
+          LibraryLinkedOutcome(
+              id: 't1', title: '确认排期', kind: 'todo', status: 'open', relation: 'child', removable: false),
+          LibraryLinkedOutcome(
+              id: 'g1', title: '季度目标', kind: 'standard', status: 'running', relation: 'manual', removable: true),
+        ],
+      ));
+
+      await pumpScreen(tester, controller, const OutcomesWorkspaceScreen(initialTab: OutcomesTab.notes));
+      expect(byKey('notes-tab'), findsOneWidget);
+      final row = byKey('notes-row-notes-tab-pinned');
+      expect(row, findsOneWidget);
+      expect(find.descendant(of: row, matching: find.text('结论 确认排期 记得同步 api 文档')), findsOneWidget);
+      expect(find.descendant(of: row, matching: find.text('全局记忆')), findsOneWidget);
+      expect(find.descendant(of: row, matching: find.text('1/1 待办')), findsOneWidget);
+      expect(find.descendant(of: row, matching: find.text('1 目标')), findsOneWidget);
+      expect(find.descendant(of: row, matching: find.text('2 小时前')), findsOneWidget);
+      expect(find.descendant(of: row, matching: find.textContaining('##')), findsNothing);
+      expectGlassBudget(tester);
+
+      await tapAndPump(tester, row);
+      expect(byKey('mobile-note-editor'), findsOneWidget);
+      expect(byKey('note-memory-badge'), findsOneWidget);
+      expect(find.text('未完成'), findsOneWidget);
+      expect(find.text('进行中'), findsOneWidget);
+      expect(find.descendant(of: byKey('mobile-note-editor'), matching: find.text('open')), findsNothing);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('notes tab wide split collapses and expands the list pane smoothly', (tester) async {
+      useViewport(tester, logical: const Size(1180, 1400));
+      final controller = AppController(seed: AppSeed.preview());
+      controller.upsertLibraryEntry(const LibraryEntry(
+        id: 'notes-wide-1',
+        title: LocalizedText.same('设计评审'),
+        kind: LibraryKind.note,
+        meta: LocalizedText.same('笔记'),
+        noteContent: '# 设计评审\n- [x] 完成配色\n- [ ] 调整动效',
+        sourceKind: LibrarySourceKind.note,
+      ));
+
+      await pumpScreen(tester, controller, const OutcomesWorkspaceScreen(initialTab: OutcomesTab.notes));
+      expect(byKey('notes-list-toggle-btn'), findsOneWidget);
+      expect(byKey('notes-detail-edit'), findsOneWidget);
+      final paneWidth = tester.getSize(byKey('notes-list-pane')).width;
+      expect(paneWidth, greaterThan(250));
+
+      await tester.tap(byKey('notes-list-toggle-btn'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+      final midWidth = tester.getSize(byKey('notes-list-pane')).width;
+      expect(midWidth, lessThan(paneWidth));
+      expect(midWidth, greaterThan(0));
+      await pumpFrames(tester, frames: 4);
+      expect(tester.getSize(byKey('notes-list-pane')).width, 0);
+
+      await tapAndPump(tester, byKey('notes-list-toggle-btn'));
+      expect(tester.getSize(byKey('notes-list-pane')).width, paneWidth);
+      expectGlassBudget(tester);
       expect(tester.takeException(), isNull);
       await disposeApp(tester, controller);
     });

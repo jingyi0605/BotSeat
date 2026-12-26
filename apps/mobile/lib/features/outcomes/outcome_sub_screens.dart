@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 
 import '../settings/shell_kit.dart';
 import 'goal_model.dart';
+import 'note_editor_screen.dart';
 import 'outcomes_store.dart';
 
 /// `NewOutcomeScreen` — smart capture with optional attachment, multi-item
@@ -169,6 +170,7 @@ class _OutcomeDetailScreenState extends State<OutcomeDetailScreen> {
   bool _loadingLive = false;
   bool _busy = false;
   bool _liveFetched = false;
+  List<LibraryEntry> _linkedNotes = const <LibraryEntry>[];
 
   @override
   void didChangeDependencies() {
@@ -192,6 +194,10 @@ class _OutcomeDetailScreenState extends State<OutcomeDetailScreen> {
         final firstBot = rec.workItems.where((w) => !w.isHuman).firstOrNull ?? rec.workItems.first;
         await live.outcomes.loadWorkItemTranscript(store, widget.outcomeId, firstBot.id);
       }
+      try {
+        final notes = await live.fetchLinkedNotesForOutcome(widget.outcomeId);
+        if (mounted) setState(() => _linkedNotes = notes);
+      } catch (_) {}
     } finally {
       if (mounted) setState(() => _loadingLive = false);
     }
@@ -259,6 +265,16 @@ class _OutcomeDetailScreenState extends State<OutcomeDetailScreen> {
           if (o.stepsTotal > 0) '${o.stepsDone}/${o.stepsTotal}',
           if (latest.summary.resolve(s.locale).trim().isNotEmpty) latest.summary.resolve(s.locale),
         ];
+        final linkedNotes = app.isLive
+            ? _linkedNotes
+            : app.library
+                .where(
+                  (e) =>
+                      e.kind == LibraryKind.note &&
+                      !e.trashed &&
+                      e.linkedOutcomes.any((l) => l.id == o.id),
+                )
+                .toList(growable: false);
         return ShellPage(
           title: o.title.resolve(s.locale),
           children: <Widget>[
@@ -273,6 +289,23 @@ class _OutcomeDetailScreenState extends State<OutcomeDetailScreen> {
                 for (final clause in latest.clauses) GroupedRow(title: '• ${clause.resolve(s.locale)}'),
               ],
             ),
+            if (linkedNotes.isNotEmpty)
+              GroupedSection(
+                header: s.tr('关联笔记（${linkedNotes.length}）', 'LINKED NOTES (${linkedNotes.length})'),
+                children: <Widget>[
+                  for (final note in linkedNotes)
+                    GroupedRow(
+                      key: ValueKey<String>('outcome-linked-note-${note.id}'),
+                      title: note.title.resolve(s.locale),
+                      subtitle: note.preview?.resolve(s.locale),
+                      icon: BotSeatIcons.doc,
+                      trailing: const Icon(BotSeatIcons.chevronRight, size: 16),
+                      onTap: () => Navigator.of(context).push<void>(
+                        SpatialDepthPageRoute<void>(builder: (_) => NoteEditorScreen(entry: note)),
+                      ),
+                    ),
+                ],
+              ),
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.fromLTRB(18, 8, 18, 0),
