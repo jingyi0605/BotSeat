@@ -56,7 +56,12 @@ void main() {
       await pumpRoute(tester, controller, AppRoutes.directory);
 
       expect(controller.pinnedBots, hasLength(5));
+      expect(find.text('置顶'), findsNothing);
       expect(_keyPrefix('pinned-'), findsNWidgets(5));
+      // Bottom-left account capsule shows username/avatar instead of gear icon.
+      expect(byKey('directory-settings'), findsOneWidget);
+      expect(byKey('directory-account-name'), findsOneWidget);
+      expect(find.descendant(of: byKey('directory-settings'), matching: find.byIcon(BotSeatIcons.gear)), findsNothing);
       final pinnedBotIds = controller.pinnedBots.map((b) => b.id).toSet();
       for (final bot in controller.pinnedBots) {
         expect(byKey('pinned-${bot.id}'), findsOneWidget);
@@ -209,7 +214,8 @@ void main() {
       'settings-web-search',
     ];
 
-    testWidgets('space switcher toggles personal ↔ enterprise and hides model writes', (tester) async {
+    testWidgets('account card opens next-level AccountScreen to switch personal ↔ enterprise and hide model writes',
+        (tester) async {
       useViewport(tester, logical: kTallViewport);
       final controller = makeController();
       await pumpRoute(tester, controller, AppRoutes.settings);
@@ -219,12 +225,25 @@ void main() {
         expect(byKey(key), findsOneWidget, reason: key);
       }
       expect(byKey('settings-token-usage'), findsOneWidget);
-      expect(byKey('settings-space-space-personal'), findsOneWidget);
-      expect(byKey('settings-space-$kEnterpriseSpaceId'), findsOneWidget);
+      // Inline space switcher pills & "+ 切换/添加" button are removed from SettingsScreen.
+      expect(byKey('settings-space-space-personal'), findsNothing);
+      expect(byKey('settings-space-$kEnterpriseSpaceId'), findsNothing);
+      expect(byKey('settings-space-add'), findsNothing);
 
-      await tapAndPump(tester, byKey('settings-space-$kEnterpriseSpaceId'));
+      // Tapping the user card opens AccountScreen where spaces can be switched.
+      await tapAndPump(tester, byKey('settings-account-card-tap'), frames: 12);
+      expect(byKey('account-screen'), findsOneWidget);
+      expect(byKey('space-row-$kEnterpriseSpaceId'), findsOneWidget);
+
+      await tapAndPump(tester, byKey('space-row-$kEnterpriseSpaceId'), frames: 12);
       expect(controller.isEnterprise, isTrue);
       expect(controller.modelSettingsVisible, isFalse);
+      // Switching spaces navigates directly to the bot list (/directory).
+      expect(byKey('directory-list'), findsOneWidget);
+
+      // Re-open SettingsScreen via the bottom-left account capsule and verify enterprise hides model writes.
+      await tapAndPump(tester, byKey('directory-settings'), frames: 12);
+      expect(byKey('settings-screen'), findsOneWidget);
       for (final key in writeEntries) {
         expect(byKey(key), findsNothing, reason: key);
       }
@@ -232,13 +251,47 @@ void main() {
       expect(byKey('settings-token-usage'), findsOneWidget);
       expect(find.descendant(of: byKey('settings-token-usage'), matching: find.text('只读')), findsOneWidget);
 
-      await tapAndPump(tester, byKey('settings-space-space-personal'));
+      // Switch back to personal via AccountScreen -> navigates to /directory -> open Settings.
+      await tapAndPump(tester, byKey('settings-account-card-tap'), frames: 12);
+      await tapAndPump(tester, byKey('space-row-space-personal'), frames: 12);
+      expect(byKey('directory-list'), findsOneWidget);
+      await tapAndPump(tester, byKey('directory-settings'), frames: 12);
       expect(controller.isEnterprise, isFalse);
       for (final key in writeEntries) {
         expect(byKey(key), findsOneWidget, reason: key);
       }
       expect(tester.takeException(), isNull);
       expectGlassBudget(tester);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('live mode ModelSettingsScreen hides mock 312ms latency and empty fast model', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = AppController(seed: AppSeed.empty(), connectionMode: ConnectionMode.liveBackend);
+      controller.updateSettings(
+        (c) => c.copyWith(
+          defaultProviderId: 'deepseek-api',
+          defaultModel: 'deepseek-chat',
+          defaultReasoning: 'high',
+          quickModel: '',
+        ),
+      );
+      controller.applyProviders(const <ModelProviderSummary>[
+        ModelProviderSummary(
+          id: 'deepseek-api',
+          name: 'DeepSeek',
+          detail: LocalizedText.same('https://api.deepseek.com'),
+        ),
+      ]);
+      await pumpRoute(tester, controller, AppRoutes.settingsModels);
+
+      expect(byKey('model-settings-screen'), findsOneWidget);
+      expect(find.text('deepseek-chat'), findsOneWidget);
+      expect(find.textContaining('DeepSeek · 所有机器人的默认模型'), findsOneWidget);
+      expect(byKey('model-fast'), findsNothing);
+      expect(find.textContaining('312 ms'), findsNothing);
+      expect(find.text('尚未测试当前模型连通性'), findsOneWidget);
+      expect(tester.takeException(), isNull);
       await disposeApp(tester, controller);
     });
 
@@ -346,7 +399,8 @@ void main() {
       await tapAndPump(tester, byKey('custom-mcp-submit'));
       expect(byKey('custom-mcp-error'), findsOneWidget);
 
-      await tester.enterText(byKey('custom-mcp-json'), '{"mcpServers": {"team-kb": {"url": "https://mcp.example.com/sse"}}}');
+      await tester.enterText(
+          byKey('custom-mcp-json'), '{"mcpServers": {"team-kb": {"url": "https://mcp.example.com/sse"}}}');
       await tester.pump();
       expect(byKey('custom-mcp-error'), findsNothing);
       await tapAndPump(tester, byKey('custom-mcp-submit'), frames: 10);

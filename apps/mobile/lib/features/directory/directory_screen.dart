@@ -61,15 +61,13 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
               tone: NoticeTone.danger,
               message: s.enterpriseDisconnected,
             ),
-          if (pinned.isNotEmpty) ...<Widget>[
-            _SectionTitle(title: s.pinned),
+          if (pinned.isNotEmpty)
             _PinnedRow(
               bots: pinned,
               controller: controller,
               onTap: (b) => _openBot(controller, b),
               onLongPress: (b) => _push(AppRoutes.botDetailsPath(b.id)),
             ),
-          ],
           if (controller.hasServerSidebarLayout)
             ..._buildServerSections(context, controller, store)
           else
@@ -143,7 +141,8 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
     final pinnedBotIds = pinned.map((b) => b.id).toSet();
     final pinnedChannelIds = pinned.map((b) => b.dmChannelId).whereType<String>().toSet();
     final visible = controller.conversations
-        .where((c) => !c.hiddenFromSidebar && !store.isHidden(c.id) && !_isPinnedConversation(c, pinnedBotIds, pinnedChannelIds))
+        .where((c) =>
+            !c.hiddenFromSidebar && !store.isHidden(c.id) && !_isPinnedConversation(c, pinnedBotIds, pinnedChannelIds))
         .toList(growable: false);
     if (visible.isEmpty) return const <Widget>[];
 
@@ -289,25 +288,23 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
     final working = controller.bots.where((b) => b.working).toList();
     return FloatingBottomCapsuleBar(
       children: <Widget>[
-        GlassIconCapsuleButton(
-          key: const ValueKey<String>('directory-settings'),
-          icon: BotSeatIcons.gear,
-          size: BotSeatMetrics.bottomBarHeight,
-          semanticLabel: s.settings,
-          onPressed: () => _push(AppRoutes.settings),
-        ),
         Expanded(
-          child: working.isEmpty
-              ? const SizedBox.shrink()
-              : Center(
-                  child: ActivityCapsule(
-                    key: const ValueKey<String>('directory-activity'),
-                    working: working,
-                    controller: controller,
-                    onPressed: () => _showActiveTasks(context, controller),
-                  ),
-                ),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: _DirectoryAccountCapsule(
+              key: const ValueKey<String>('directory-settings'),
+              controller: controller,
+              onPressed: () => _push(AppRoutes.settings),
+            ),
+          ),
         ),
+        if (working.isNotEmpty)
+          ActivityCapsule(
+            key: const ValueKey<String>('directory-activity'),
+            working: working,
+            controller: controller,
+            onPressed: () => _showActiveTasks(context, controller),
+          ),
         GlassIconCapsuleButton(
           key: const ValueKey<String>('directory-plugins'),
           icon: BotSeatIcons.gridPlus,
@@ -576,16 +573,102 @@ class _MiniProgress extends StatelessWidget {
   }
 }
 
-class _SectionTitle extends StatelessWidget {
-  const _SectionTitle({required this.title});
+/// Desktop-aligned bottom-left account capsule (avatar + status dot + username
+/// + space label) replacing the standalone settings gear button.
+class _DirectoryAccountCapsule extends StatelessWidget {
+  const _DirectoryAccountCapsule({super.key, required this.controller, required this.onPressed});
 
-  final String title;
+  final AppController controller;
+  final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(BotSeatMetrics.pagePaddingX, 4, BotSeatMetrics.pagePaddingX, 8),
-      child: Text(title, style: BotSeatTheme.of(context).typography.sectionHeader),
+    final theme = BotSeatTheme.of(context);
+    final p = theme.palette;
+    final s = S.of(context);
+    final user = controller.user;
+    final activeSpace = controller.activeSpace;
+    final displayName = user?.displayName.trim().isNotEmpty == true
+        ? user!.displayName
+        : (user?.username.trim().isNotEmpty == true ? user!.username : s.tr('未登录', 'Signed out'));
+    final subtitle = controller.enterpriseFailClosed
+        ? s.tr('已断开', 'Disconnected')
+        : (controller.isEnterprise
+            ? (controller.enterpriseName ?? (activeSpace == null ? s.enterpriseSpace : s.text(activeSpace.name)))
+            : (activeSpace == null ? s.personalSpace : s.text(activeSpace.name)));
+
+    return GlassPressable(
+      onPressed: onPressed,
+      semanticLabel: '${s.settings} · $displayName',
+      pressedScale: 0.97,
+      builder: (context, boost) => LiquidGlassSurface(
+        tier: GlassTier.floating,
+        height: BotSeatMetrics.bottomBarHeight,
+        pressBoost: boost,
+        debugLabel: 'directory-account',
+        padding: const EdgeInsets.only(left: 6, right: 12),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            SizedBox(
+              width: 34,
+              height: 34,
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: <Widget>[
+                  Container(
+                    width: 34,
+                    height: 34,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(color: p.primary, shape: BoxShape.circle),
+                    child: Text(
+                      user?.initial ?? '?',
+                      style: theme.typography.rowTitle.copyWith(color: p.onPrimary, fontSize: 13.5),
+                    ),
+                  ),
+                  Positioned(
+                    right: -1,
+                    bottom: -1,
+                    child: Container(
+                      width: 10,
+                      height: 10,
+                      decoration: BoxDecoration(
+                        color: controller.enterpriseFailClosed ? p.danger : p.okBright,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: p.background, width: 1.8),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    displayName,
+                    key: const ValueKey<String>('directory-account-name'),
+                    style: theme.typography.rowTitle.copyWith(fontSize: 13.5, height: 1.15),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  Text(
+                    subtitle,
+                    key: const ValueKey<String>('directory-account-space'),
+                    style: theme.typography.caption.copyWith(fontSize: 11, height: 1.15),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -646,7 +729,7 @@ class _PinnedRow extends StatelessWidget {
     final theme = BotSeatTheme.of(context);
     final s = S.of(context);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
       child: LayoutBuilder(
         builder: (context, constraints) {
           const double itemWidth = 90;
