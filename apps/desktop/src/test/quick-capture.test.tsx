@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { Tooltip, TooltipProvider } from "../components/ui/Tooltip";
 import { QuickCapture, captureDraft } from "../features/outcomes/QuickCapture";
 import { OutcomesView } from "../features/outcomes/OutcomesView";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
@@ -180,6 +181,43 @@ describe("Quick capture", () => {
       URL.createObjectURL = originalCreate;
       URL.revokeObjectURL = originalRevoke;
     }
+  });
+  it("does not refocus the + button or open its shortcut tooltip after closing", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const bots = (await api.getClientBootstrap()).bots;
+    let triggerEl: HTMLButtonElement | null = null;
+    const renderWithState = (open: boolean) => (
+      <TooltipProvider delayDuration={0}>
+        <Tooltip content="Quick capture" shortcut="Ctrl+Shift+G">
+          <button
+            type="button"
+            ref={(el) => {
+              triggerEl = el;
+            }}
+          >
+            +
+          </button>
+        </Tooltip>
+        <QuickCapture
+          open={open}
+          onClose={() => {}}
+          onCreated={() => {}}
+          onNavigate={() => {}}
+          api={api}
+          bots={bots}
+          paused={false}
+          anchor={triggerEl}
+          locale="en-US"
+        />
+      </TooltipProvider>
+    );
+    const { rerender } = render(renderWithState(false));
+    rerender(renderWithState(true));
+    expect(screen.getByRole("textbox")).toHaveFocus();
+    rerender(renderWithState(false));
+    expect(triggerEl).not.toBeNull();
+    expect(triggerEl).not.toHaveFocus();
+    expect(screen.queryByRole("tooltip")).toBeNull();
   });
   it("routes explicit creation separately from triage", async () => {
     const fetchImpl = vi.fn(

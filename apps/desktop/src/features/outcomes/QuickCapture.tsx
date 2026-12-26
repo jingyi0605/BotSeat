@@ -283,10 +283,7 @@ export function QuickCapture({
             input.current?.focus();
           }}
           onCloseAutoFocus={(e) => {
-            if (anchor?.isConnected) {
-              e.preventDefault();
-              anchor.focus();
-            }
+            e.preventDefault();
           }}
         >
           <Dialog.Title className="sr-only">{t("captureTitle")}</Dialog.Title>
