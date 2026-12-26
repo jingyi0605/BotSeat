@@ -14,6 +14,7 @@ use botseat_plugins::EnterprisePluginHubConfig;
 
 pub const DEFAULT_PI_BRIDGE_SOCKET: &str = "/run/botseat/pi-bridge.sock";
 pub const DEFAULT_PI_BRIDGE_IDLE_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_VOICE_LOCAL_IDLE_TIMEOUT_SECS: u64 = 300;
 
 /// Remote access proxy mode (`BOTSEAT_ACCESS_MODE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,9 @@ pub struct ServerConfig {
     pub asset_root: PathBuf,
     pub plugin_state_root: PathBuf,
     pub plugin_media_root: PathBuf,
+    pub voice_models_dir: PathBuf,
+    pub voice_runtime_dir: PathBuf,
+    pub voice_local_idle_timeout_secs: u64,
     pub web_root: Option<PathBuf>,
     pub location_enabled: bool,
     pub release_version: String,
@@ -106,6 +110,16 @@ impl ServerConfig {
         let plugin_media_root = env_non_empty("WHATSAPP_MEDIA_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| data_parent.join("plugin-media"));
+        let voice_models_dir = env_non_empty("BOTSEAT_VOICE_MODELS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_parent.join("voice-models"));
+        let voice_runtime_dir = env_non_empty("BOTSEAT_VOICE_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| voice_models_dir.join("_runtime"));
+        let voice_local_idle_timeout_secs = env_non_empty("BOTSEAT_VOICE_LOCAL_IDLE_TIMEOUT_SECS")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&secs| secs > 0)
+            .unwrap_or(DEFAULT_VOICE_LOCAL_IDLE_TIMEOUT_SECS);
 
         let auth_secret = match env_non_empty("BOTSEAT_AUTH_SECRET") {
             Some(s) => s.into_bytes(),
@@ -234,6 +248,9 @@ impl ServerConfig {
             asset_root,
             plugin_state_root,
             plugin_media_root,
+            voice_models_dir,
+            voice_runtime_dir,
+            voice_local_idle_timeout_secs,
             web_root,
             location_enabled,
             release_version,
@@ -258,6 +275,8 @@ impl ServerConfig {
             .unwrap_or_else(|| asset_root.clone());
         let plugin_state_root = data_parent.join("plugin-state");
         let plugin_media_root = data_parent.join("plugin-media");
+        let voice_models_dir = data_parent.join("voice-models");
+        let voice_runtime_dir = voice_models_dir.join("_runtime");
         let release_version = env!("CARGO_PKG_VERSION").to_owned();
         let (minimum_client_version, maximum_client_version_exclusive) =
             default_compatibility_window(&release_version);
@@ -299,6 +318,9 @@ impl ServerConfig {
             asset_root,
             plugin_state_root,
             plugin_media_root,
+            voice_models_dir,
+            voice_runtime_dir,
+            voice_local_idle_timeout_secs: DEFAULT_VOICE_LOCAL_IDLE_TIMEOUT_SECS,
             web_root: None,
             location_enabled: true,
             recommended_client_version: release_version.clone(),

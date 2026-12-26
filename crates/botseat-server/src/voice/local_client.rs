@@ -1,11 +1,18 @@
-//! Internal HTTP client for the optional `voice-local` container (`:8795`, `FP-068`).
+//! Internal HTTP client for `voice-local` (`FP-068`), supporting both:
+//! 1. **Dynamic managed mode** (default in Personal space when `BOTSEAT_VOICE_LOCAL_URL` is
+//!    unset): zero processes & zero downloads at startup; lazily bootstraps and starts a
+//!    loopback `voice-local` runtime on demand via [`VoiceLocalSupervisor`].
+//! 2. **Explicit external URL mode** (when `BOTSEAT_VOICE_LOCAL_URL` is configured or constructed
+//!    via [`VoiceLocalClient::new`]): connects directly to the configured URL without spawning a
+//!    managed child process.
 //!
+//! Security & compatibility invariants:
 //! - Strictly restricts model actions to the fixed catalog (`2026.12.15-v1`) and rejects any
 //!   external `url`/`downloadUrl`/`path`/`filePath`/`modelsDir`/`source` injection fields.
-//! - Internal URL (`BOTSEAT_VOICE_LOCAL_URL`) and Bearer token (`BOTSEAT_VOICE_LOCAL_TOKEN`)
-//!   are NEVER exposed to clients or logs.
-//! - Gracefully returns `available: false, health: "unavailable"` when `voice-local` is not running.
+//! - Internal URL and Bearer token are NEVER exposed to clients or logs.
+//! - Enterprise space strictly disables dynamic `voice-local` (0 processes, 0 downloads).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use botseat_core::voice::{
@@ -13,8 +20,14 @@ use botseat_core::voice::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
+use crate::config::ServerConfig;
 use crate::error::{ApiError, ApiResult};
+use crate::voice::local_runtime::{
+    VoiceLocalEndpoint, VoiceLocalRuntimeConfig, VoiceLocalSupervisor,
+};
 
 pub const DEFAULT_VOICE_LOCAL_URL: &str = "http://voice-local:8795";
 
@@ -63,13 +76,51 @@ pub struct VoiceLocalModelsResponse {
 }
 
 #[derive(Clone)]
+enum VoiceLocalBackend {
+    External(VoiceLocalEndpoint),
+    Managed(Arc<VoiceLocalSupervisor>),
+    Disabled,
+}
+
+#[derive(Clone)]
 pub struct VoiceLocalClient {
-    base_url: String,
-    token: Option<String>,
+    backend: VoiceLocalBackend,
     http: reqwest::Client,
+    action_http: reqwest::Client,
 }
 
 impl VoiceLocalClient {
+    /// Build a client from `ServerConfig`:
+    /// - If enterprise space, strictly disables local voice completely (0 processes, 0 downloads)
+    ///   even if a stale `BOTSEAT_VOICE_LOCAL_URL` env var is present.
+    /// - Else if `BOTSEAT_VOICE_LOCAL_URL` is explicitly set (non-empty), uses external URL mode.
+    /// - Else uses lazy on-demand dynamic supervisor inside `worker` / `botseat-daemon`.
+    pub fn from_config(config: &ServerConfig) -> Self {
+        if config.is_enterprise() {
+            return Self::with_backend(VoiceLocalBackend::Disabled);
+        }
+        let explicit_url = std::env::var("BOTSEAT_VOICE_LOCAL_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(base_url) = explicit_url {
+            let token = std::env::var("BOTSEAT_VOICE_LOCAL_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            return Self::new(base_url, token);
+        }
+        let sup = Arc::new(VoiceLocalSupervisor::new(
+            VoiceLocalRuntimeConfig::from_paths(
+                false,
+                config.voice_models_dir.clone(),
+                config.voice_runtime_dir.clone(),
+                config.voice_local_idle_timeout_secs,
+            ),
+        ));
+        Self::with_backend(VoiceLocalBackend::Managed(sup))
+    }
+
+    /// Build an explicit external URL client from environment variables (`BOTSEAT_VOICE_LOCAL_URL`).
     pub fn from_env() -> Self {
         let base_url = std::env::var("BOTSEAT_VOICE_LOCAL_URL")
             .ok()
@@ -82,41 +133,127 @@ impl VoiceLocalClient {
     }
 
     pub fn new(base_url: String, token: Option<String>) -> Self {
+        Self::with_backend(VoiceLocalBackend::External(VoiceLocalEndpoint {
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            token,
+        }))
+    }
+
+    pub fn with_supervisor(supervisor: Arc<VoiceLocalSupervisor>) -> Self {
+        Self::with_backend(VoiceLocalBackend::Managed(supervisor))
+    }
+
+    fn with_backend(backend: VoiceLocalBackend) -> Self {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(10))
             .build()
             .expect("build VoiceLocalClient http client");
+        let action_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .expect("build VoiceLocalClient action http client");
         Self {
-            base_url: base_url.trim_end_matches('/').to_owned(),
-            token,
+            backend,
             http,
+            action_http,
         }
     }
 
-    /// Internal OpenAI-compatible v1 base URL (`http://voice-local:8795/v1`) for `Managed` routing.
+    /// Spawn background idle reaper + shutdown hook for dynamic managed mode (no-op otherwise).
+    pub fn spawn_lifecycle_task(&self, cancel: CancellationToken) -> Option<JoinHandle<()>> {
+        match &self.backend {
+            VoiceLocalBackend::Managed(sup) => sup.spawn_lifecycle_task(cancel),
+            VoiceLocalBackend::External(_) | VoiceLocalBackend::Disabled => None,
+        }
+    }
+
+    /// Gracefully shut down the dynamic managed `voice-local` subprocess (no-op otherwise).
+    pub async fn shutdown(&self) {
+        if let VoiceLocalBackend::Managed(sup) = &self.backend {
+            sup.shutdown().await;
+        }
+    }
+
+    /// Internal OpenAI-compatible v1 base URL placeholder for synchronous route resolution.
+    /// Runtime callers MUST invoke [`Self::ensure_endpoint`] (via `prepare_managed_plan`) so
+    /// dynamic managed mode lazily boots and supplies its live loopback URL + token.
     pub fn v1_base_url(&self) -> String {
-        format!("{}/v1", self.base_url)
+        match &self.backend {
+            VoiceLocalBackend::External(ep) => ep.v1_base_url(),
+            VoiceLocalBackend::Managed(_) => format!("{DEFAULT_VOICE_LOCAL_URL}/v1"),
+            VoiceLocalBackend::Disabled => String::new(),
+        }
     }
 
     pub fn bearer_token(&self) -> Option<&str> {
-        self.token.as_deref()
+        match &self.backend {
+            VoiceLocalBackend::External(ep) => ep.token.as_deref(),
+            VoiceLocalBackend::Managed(_) | VoiceLocalBackend::Disabled => None,
+        }
     }
 
-    fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(tok) = self.token.as_deref() {
+    /// Resolve a live endpoint, lazily bootstrapping and spawning `voice-local` in managed mode.
+    pub async fn ensure_endpoint(&self) -> ApiResult<VoiceLocalEndpoint> {
+        match &self.backend {
+            VoiceLocalBackend::External(ep) => Ok(ep.clone()),
+            VoiceLocalBackend::Managed(sup) => sup.ensure_running().await,
+            VoiceLocalBackend::Disabled => Err(ApiError::forbidden(
+                "enterprise_voice_local_disabled",
+                "Local voice runtime is disabled in enterprise space",
+            )),
+        }
+    }
+
+    /// Return an active endpoint ONLY if one is configured externally or already running.
+    /// Never bootstraps or spawns a new subprocess.
+    async fn active_endpoint_without_spawn(&self) -> Option<VoiceLocalEndpoint> {
+        match &self.backend {
+            VoiceLocalBackend::External(ep) => Some(ep.clone()),
+            VoiceLocalBackend::Managed(sup) => sup.running_endpoint().await,
+            VoiceLocalBackend::Disabled => None,
+        }
+    }
+
+    fn auth(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
+        if let Some(tok) = token {
             req.bearer_auth(tok)
         } else {
             req
         }
     }
 
-    /// Query `GET /v1/models`. Gracefully returns `available: false, health: "unavailable"` when
-    /// `voice-local` is not running (never returns HTTP 500).
+    /// Query `GET /v1/models`.
+    /// - In dynamic managed mode when idle, scans `<models_dir>` against the embedded catalog in
+    ///   Rust (0 processes started, 0 downloads) and returns `available: true, health: "ready"`.
+    /// - In external URL mode when unreachable, returns `available: false, health: "unavailable"`.
     pub async fn list_models(&self, retention: VoiceRetentionPolicy) -> VoiceLocalModelsResponse {
-        let url = format!("{}/v1/models", self.base_url);
-        let resp = match self.auth(self.http.get(&url)).send().await {
+        let ep = match &self.backend {
+            VoiceLocalBackend::Disabled => {
+                return VoiceLocalModelsResponse {
+                    available: false,
+                    health: "unavailable".to_owned(),
+                    catalog_version: VOICE_LOCAL_CATALOG_VERSION.to_owned(),
+                    retention,
+                    error: Some("enterprise_voice_local_disabled".to_owned()),
+                    models: Vec::new(),
+                };
+            }
+            VoiceLocalBackend::Managed(sup) => match sup.running_endpoint().await {
+                Some(ep) => ep,
+                None => return sup.standby_models_response(retention),
+            },
+            VoiceLocalBackend::External(ep) => ep.clone(),
+        };
+
+        let url = format!("{}/v1/models", ep.base_url);
+        let resp = match Self::auth(self.http.get(&url), ep.token.as_deref())
+            .send()
+            .await
+        {
             Ok(r) => r,
             Err(_) => {
                 return VoiceLocalModelsResponse {
@@ -180,6 +317,8 @@ impl VoiceLocalClient {
     }
 
     /// Proxy `POST /models/actions` with strict catalog allowlist and forbidden-field rejection.
+    /// In dynamic managed mode, `download` and `warm` lazily bootstrap and start the runtime,
+    /// whereas `cancel` and `unload` return cleanly as a no-op if the runtime is idle.
     pub async fn run_model_action(
         &self,
         raw_body: &Value,
@@ -224,21 +363,42 @@ impl VoiceLocalClient {
             )
         })?;
 
-        let url = format!("{}/models/actions", self.base_url);
-        let resp = self
-            .auth(self.http.post(&url).json(&json!({
+        let ep = match action {
+            VoiceLocalModelAction::Cancel | VoiceLocalModelAction::Unload => {
+                match self.active_endpoint_without_spawn().await {
+                    Some(ep) => ep,
+                    None => {
+                        return Ok(json!({
+                            "ok": true,
+                            "modelId": model_id,
+                            "action": action.as_str(),
+                            "noop": true,
+                        }));
+                    }
+                }
+            }
+            VoiceLocalModelAction::Download | VoiceLocalModelAction::Warm => {
+                self.ensure_endpoint().await?
+            }
+        };
+
+        let url = format!("{}/models/actions", ep.base_url);
+        let resp = Self::auth(
+            self.action_http.post(&url).json(&json!({
                 "modelId": model_id,
                 "action": action.as_str(),
                 "retention": retention.as_str(),
-            })))
-            .send()
-            .await
-            .map_err(|_| {
-                ApiError::unavailable(
-                    "voice_local_unavailable",
-                    "Local voice service is not running or unreachable",
-                )
-            })?;
+            })),
+            ep.token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|_| {
+            ApiError::unavailable(
+                "voice_local_unavailable",
+                "Local voice service is not running or unreachable",
+            )
+        })?;
 
         let status = resp.status();
         let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
@@ -271,15 +431,18 @@ impl VoiceLocalClient {
     }
 
     pub async fn sync_retention(&self, retention: VoiceRetentionPolicy) {
-        let url = format!("{}/v1/retention", self.base_url);
-        let _ = self
-            .auth(
-                self.http
-                    .post(&url)
-                    .json(&json!({ "retention": retention.as_str() })),
-            )
-            .send()
-            .await;
+        let Some(ep) = self.active_endpoint_without_spawn().await else {
+            return;
+        };
+        let url = format!("{}/v1/retention", ep.base_url);
+        let _ = Self::auth(
+            self.http
+                .post(&url)
+                .json(&json!({ "retention": retention.as_str() })),
+            ep.token.as_deref(),
+        )
+        .send()
+        .await;
     }
 
     pub async fn acquire_lease(&self, model_id: &str) -> ApiResult<String> {
@@ -289,21 +452,22 @@ impl VoiceLocalClient {
                 format!("Unknown catalog model '{model_id}'"),
             ));
         }
-        let url = format!("{}/v1/leases", self.base_url);
-        let resp = self
-            .auth(
-                self.http
-                    .post(&url)
-                    .json(&json!({ "modelId": model_id, "action": "acquire" })),
+        let ep = self.ensure_endpoint().await?;
+        let url = format!("{}/v1/leases", ep.base_url);
+        let resp = Self::auth(
+            self.http
+                .post(&url)
+                .json(&json!({ "modelId": model_id, "action": "acquire" })),
+            ep.token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|_| {
+            ApiError::unavailable(
+                "voice_local_unavailable",
+                "Local voice service is unavailable while acquiring lease",
             )
-            .send()
-            .await
-            .map_err(|_| {
-                ApiError::unavailable(
-                    "voice_local_unavailable",
-                    "Local voice service is unavailable while acquiring lease",
-                )
-            })?;
+        })?;
         if resp.status().is_success() {
             let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             let lease_id = val
@@ -329,9 +493,14 @@ impl VoiceLocalClient {
     }
 
     pub async fn renew_lease(&self, lease_id: &str) -> ApiResult<()> {
-        let url = format!("{}/v1/leases/{lease_id}/renew", self.base_url);
-        let resp = self
-            .auth(self.http.post(&url).json(&json!({})))
+        let Some(ep) = self.active_endpoint_without_spawn().await else {
+            return Err(ApiError::unavailable(
+                "voice_local_unavailable",
+                "Local voice service is not running while renewing lease",
+            ));
+        };
+        let url = format!("{}/v1/leases/{lease_id}/renew", ep.base_url);
+        let resp = Self::auth(self.http.post(&url).json(&json!({})), ep.token.as_deref())
             .send()
             .await
             .map_err(|_| {
@@ -351,23 +520,31 @@ impl VoiceLocalClient {
     }
 
     pub async fn release_lease_by_id(&self, lease_id: &str) {
-        let url = format!("{}/v1/leases/{lease_id}", self.base_url);
-        let _ = self.auth(self.http.delete(&url)).send().await;
+        let Some(ep) = self.active_endpoint_without_spawn().await else {
+            return;
+        };
+        let url = format!("{}/v1/leases/{lease_id}", ep.base_url);
+        let _ = Self::auth(self.http.delete(&url), ep.token.as_deref())
+            .send()
+            .await;
     }
 
     pub async fn release_lease(&self, model_id: &str) {
         if !is_allowed_catalog_model(model_id) {
             return;
         }
-        let url = format!("{}/v1/leases", self.base_url);
-        let _ = self
-            .auth(
-                self.http
-                    .post(&url)
-                    .json(&json!({ "modelId": model_id, "action": "release" })),
-            )
-            .send()
-            .await;
+        let Some(ep) = self.active_endpoint_without_spawn().await else {
+            return;
+        };
+        let url = format!("{}/v1/leases", ep.base_url);
+        let _ = Self::auth(
+            self.http
+                .post(&url)
+                .json(&json!({ "modelId": model_id, "action": "release" })),
+            ep.token.as_deref(),
+        )
+        .send()
+        .await;
     }
 
     pub async fn delete_model(&self, model_id: &str) -> ApiResult<Value> {
@@ -377,9 +554,21 @@ impl VoiceLocalClient {
                 format!("Unknown catalog model '{model_id}'"),
             ));
         }
-        let url = format!("{}/v1/models/{model_id}", self.base_url);
-        let resp = self
-            .auth(self.http.delete(&url))
+        let ep = match &self.backend {
+            VoiceLocalBackend::Managed(sup) => match sup.running_endpoint().await {
+                Some(ep) => ep,
+                None => return sup.delete_model_offline(model_id),
+            },
+            VoiceLocalBackend::External(ep) => ep.clone(),
+            VoiceLocalBackend::Disabled => {
+                return Err(ApiError::forbidden(
+                    "enterprise_voice_local_disabled",
+                    "Local voice runtime is disabled in enterprise space",
+                ));
+            }
+        };
+        let url = format!("{}/v1/models/{model_id}", ep.base_url);
+        let resp = Self::auth(self.http.delete(&url), ep.token.as_deref())
             .send()
             .await
             .map_err(|_| {
@@ -421,21 +610,24 @@ impl VoiceLocalClient {
                 format!("Unknown catalog model '{model_id}'"),
             ));
         }
-        let url = format!("{}/models/actions", self.base_url);
-        let resp = self
-            .auth(self.http.post(&url).json(&json!({
+        let ep = self.ensure_endpoint().await?;
+        let url = format!("{}/models/actions", ep.base_url);
+        let resp = Self::auth(
+            self.action_http.post(&url).json(&json!({
                 "modelId": model_id,
                 "action": "warm",
                 "retention": retention.as_str(),
-            })))
-            .send()
-            .await
-            .map_err(|_| {
-                ApiError::unavailable(
-                    "voice_local_unavailable",
-                    "Local voice service is unavailable during warm",
-                )
-            })?;
+            })),
+            ep.token.as_deref(),
+        )
+        .send()
+        .await
+        .map_err(|_| {
+            ApiError::unavailable(
+                "voice_local_unavailable",
+                "Local voice service is unavailable during warm",
+            )
+        })?;
         if resp.status().is_success() {
             Ok(())
         } else {

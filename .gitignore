@@ -22,6 +22,10 @@ apps/desktop/src-tauri/gen/
 data/
 output/
 
+# Python
+__pycache__/
+*.py[cod]
+
 # OS & IDEs
 .DS_Store
 .idea/

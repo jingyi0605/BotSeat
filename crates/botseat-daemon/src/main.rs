@@ -719,6 +719,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         None
     };
 
+    let mut voice_service_for_shutdown: Option<Arc<botseat_server::voice::VoiceService>> = None;
     if matches!(role, DaemonRole::All | DaemonRole::Server) {
         let addr_str = format!("{}:{}", config.host, config.port);
         let addr: SocketAddr = addr_str
@@ -733,6 +734,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
             .with_connector_supervisor(Arc::clone(&connector_supervisor))
             .with_enterprise_policy(Arc::clone(&enterprise_policy))
             .with_enterprise_plugin_policy_service(Arc::clone(&enterprise_plugin_policy_svc));
+        voice_service_for_shutdown = Some(Arc::clone(&state.voice));
         state.outcome_briefs = outcome_briefs;
         if let Some(lease_provider) = pi_bridge_lease_provider {
             state = state.with_pi_bridge_lease_provider(lease_provider);
@@ -777,6 +779,11 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
     // Gracefully stop all supervised persistent connectors while preserving `supervisor.json`
     // so the next container startup resumes WhatsApp background sync without re-linking.
     connector_supervisor.stop_all().await;
+
+    // Synchronously shut down dynamic `voice-local` runtime (if lazily started in personal mode)
+    if let Some(voice_svc) = voice_service_for_shutdown {
+        voice_svc.shutdown().await;
+    }
 
     // Synchronously shut down `pi-model-bridge` (if lazily started in personal mode)
     pi_bridge.shutdown().await;

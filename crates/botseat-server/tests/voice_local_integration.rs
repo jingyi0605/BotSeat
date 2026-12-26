@@ -1,4 +1,4 @@
-//! Integration tests for the real `docker/voice-local/server.py` HTTP service and
+//! Integration tests for the real embedded `voice-local/server.py` HTTP service and
 //! `botseat-server` proxy endpoints, catalog enforcement, SHA-256 download verification,
 //! injection rejection, lease acquire/renew/release, retention (`release`/`balanced`/`resident`),
 //! 24kHz WAV/PCM `/v1/audio/speech`, honest `/v1/audio/transcriptions`, and `DELETE /v1/models/:id`
@@ -55,7 +55,7 @@ async fn spawn_real_voice_local(
     enable_test_tone: bool,
 ) -> (String, VoiceLocalChild) {
     let port = find_free_port();
-    let script = workspace_root().join("docker/voice-local/server.py");
+    let script = workspace_root().join("crates/botseat-server/assets/voice-local/server.py");
     assert!(
         script.is_file(),
         "real voice-local server script must exist at {}",
@@ -76,9 +76,7 @@ async fn spawn_real_voice_local(
     if enable_test_tone {
         cmd.env("VOICE_LOCAL_TEST_TONE", "1");
     }
-    let child = cmd
-        .spawn()
-        .expect("spawn real docker/voice-local/server.py");
+    let child = cmd.spawn().expect("spawn real voice-local server.py");
 
     let guard = VoiceLocalChild { child };
     let base_url = format!("http://127.0.0.1:{port}");
@@ -235,7 +233,7 @@ async fn voice_local_graceful_unavailable_injection_block_and_lease_lifecycle() 
         spawn_real_voice_local(&models_dir, &mirror_dir, &catalog_path, token, false).await;
     let http = reqwest::Client::new();
 
-    // 3. Direct contract verification against real `docker/voice-local/server.py`
+    // 3. Direct contract verification against real `voice-local/server.py`
     // 3a. /health works without auth; /v1/models requires bearer token
     let health: Value = http
         .get(format!("{local_url}/health"))

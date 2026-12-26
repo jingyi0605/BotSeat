@@ -12,6 +12,7 @@ pub mod gemini_live_session;
 pub mod host_bridge_adapter;
 pub mod live_screen;
 pub mod local_client;
+pub mod local_runtime;
 pub mod media_queue;
 pub mod opus;
 pub mod routes;

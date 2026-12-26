@@ -207,6 +207,38 @@ impl VoiceSettingsService {
         &self.local_client
     }
 
+    /// Ensure any `Managed` STT/TTS stage in `plan` has an active loopback `voice-local` endpoint
+    /// (lazily bootstrapping and starting the dynamic runtime on first use).
+    pub async fn prepare_managed_plan(
+        &self,
+        plan: &mut EffectiveVoiceRuntimePlan,
+    ) -> ApiResult<()> {
+        let needs_stt = plan
+            .stt_stage
+            .as_ref()
+            .is_some_and(|s| s.kind == VoiceProviderKind::Managed);
+        let needs_tts = plan
+            .tts_stage
+            .as_ref()
+            .is_some_and(|s| s.kind == VoiceProviderKind::Managed);
+        if !needs_stt && !needs_tts {
+            return Ok(());
+        }
+        let ep = self.local_client.ensure_endpoint().await?;
+        // Ensure a freshly spawned managed runtime honors the saved retention policy (`resident`/`release`/`balanced`).
+        self.local_client.sync_retention(plan.retention).await;
+        let v1 = ep.v1_base_url();
+        if needs_stt && let Some(stt) = plan.stt_stage.as_mut() {
+            stt.base_url = v1.clone();
+            stt.api_key = ep.token.clone();
+        }
+        if needs_tts && let Some(tts) = plan.tts_stage.as_mut() {
+            tts.base_url = v1;
+            tts.api_key = ep.token;
+        }
+        Ok(())
+    }
+
     pub async fn load_stored(&self) -> ApiResult<StoredVoiceSettings> {
         let repo = VoiceRepo::new(self.pool.clone());
         match repo.get_voice_settings_raw().await? {
