@@ -178,3 +178,10 @@
     - `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo deny check`
   - 对应需求：`requirements.md` 全部需求
   - 对应设计：`design.md` 全文
+
+---
+
+## 补充记录：2026-12-26 独立复核跟进收口
+
+- 已完成并验证（分支 `spec/010.4-followup`）：企业 Hub 指令与企业连接删除的 `SecureFillLease` 清理及凭据审批/卡片原子吊销（MAJOR 1–2）、运行/分支/群轮次/子代理停止及 `StopSubagent` 严格按 `run_id` 吊销审批与卡片（MAJOR 3 & MINOR 1）、`computerUse` 子代理 Tier 3 浏览器/桌面/凭据/插件工具白名单与 `<dynamic_tool_catalog>` 及裸名 `CallTool` 解析闭环（MAJOR 4）、过期审批卡片同步与 SSE `wakeup.notify()`（MINOR 3–4），并补齐对应 Worker 单测与 PG17 集成测试（MINOR 2 & 5）。
+- 诚实边界：真实公网 Bitwarden Cloud / 1Password.com Service Account / 1Password Connect 容器及本轮 Vaultwarden Docker 容器重放未在本跟进批次执行（详见 `docs/20261225-Bitwarden与1Password凭据闭环验收记录.md` §4）。

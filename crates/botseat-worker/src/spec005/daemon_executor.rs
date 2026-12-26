@@ -5,7 +5,7 @@
 //! (Spec 010 with unified Spec 011 `EnterprisePluginPolicyHook`), while enforcing Spec 005
 //! silent-reply / group-relay / curation-budget guardrails and Spec 009 `apply_voice_digest_isolation`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,9 +46,10 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::agent_loop::{
-    AgentTurnConfig, AgentTurnMessage, CustomToolHandler, ModelToolCall, ModelTurnInput,
-    ModelTurnProvider, NativeAgentLoop, ToolDescriptor, ToolExecutionOutput, VoiceToolNarratorHook,
-    WebSearchProvider, read_sandbox_binary_file,
+    AgentTurnConfig, AgentTurnMessage, CALL_TOOL_NAME, CustomToolHandler, DynamicToolCatalog,
+    FIND_TOOLS_NAME, ModelToolCall, ModelTurnInput, ModelTurnProvider, NativeAgentLoop,
+    ToolDescriptor, ToolExecutionOutput, VoiceToolNarratorHook, WebSearchProvider,
+    read_sandbox_binary_file,
 };
 use crate::model_provider::{
     RoutedModelRuntime, TurnModelContext, VoiceSpeechStreamContext, post_group_speech_chunk,
@@ -65,7 +66,7 @@ use crate::spec005::executor::{
     SubagentTurnRequest,
 };
 use crate::spec005::internal_tool_bridge::{
-    CatalogNamespaceSummary, InternalToolTurnContext, InternalToolsHttpClient,
+    CatalogNamespaceSummary, InternalToolPlan, InternalToolTurnContext, InternalToolsHttpClient,
     build_internal_tool_plan, build_internal_tool_plan_with_frozen,
     render_dynamic_tool_catalog_with_caps, render_platform_tool_guidance_with_caps,
     render_rich_output_guidance,
@@ -1479,6 +1480,107 @@ fn is_credential_plugin_tool_name(name: &str) -> bool {
         .map(|(prefix, _)| prefix.split_once('@').map_or(prefix, |(k, _)| k))
         .unwrap_or("");
     matches!(plugin_key, "bitwarden" | "1password")
+}
+
+/// Assemble the deterministic `allowed_tools` list and static system prompt (including
+/// `<dynamic_tool_catalog>` rendered via the same Tier 3 builder the main agent uses) for a
+/// subagent turn. Keeps top-level `tools` immutable (Tier 1 + `FindTools`/`CallTool`) while
+/// allowing `computerUse` subagents to discover and invoke Tier 3 credential, browser, desktop,
+/// and plugin tools via `FindTools` + `CallTool` and blocking credential tools for all other
+/// subagent types.
+#[allow(clippy::too_many_arguments)]
+fn assemble_subagent_tools_and_prompt(
+    stype: botseat_core::subagent::SubagentType,
+    parent_bot_name: &str,
+    catalog: &mut DynamicToolCatalog,
+    internal_plan: &InternalToolPlan,
+    has_sandbox: bool,
+    supports_browser: bool,
+    supports_screen: bool,
+    plugin_namespaces: &[CatalogNamespaceSummary],
+) -> (Option<Vec<String>>, String) {
+    let base_prompt = format!(
+        "You are an isolated '{}' subagent assisting bot '{}'. Complete the delegated task concisely.",
+        stype.as_str(),
+        parent_bot_name
+    );
+    if stype.is_zero_tool() {
+        return (Some(Vec::new()), base_prompt);
+    }
+
+    if !supports_browser {
+        catalog.remove_lazy_category("browser");
+    }
+    if !supports_screen {
+        catalog.remove_lazy_category("desktop");
+    }
+
+    let forbidden = parent_only_tools_for(stype);
+    let exclude_cred_plugins = stype != botseat_core::subagent::SubagentType::ComputerUse;
+
+    let mut allow_set: BTreeSet<String> = catalog
+        .all_eligible_tool_names(has_sandbox)
+        .into_iter()
+        .filter(|name| !forbidden.contains(&name.as_str()))
+        .collect();
+
+    for t in internal_plan.all_tools() {
+        if !forbidden.contains(&t.name.as_str()) {
+            allow_set.insert(t.name);
+        }
+    }
+
+    let mut filtered_plugin_ns = Vec::new();
+    for ns in plugin_namespaces {
+        if exclude_cred_plugins
+            && matches!(
+                ns.name.to_ascii_lowercase().as_str(),
+                "bitwarden" | "1password"
+            )
+        {
+            continue;
+        }
+        let filtered_tools: Vec<String> = ns
+            .tools
+            .iter()
+            .filter(|name| {
+                !(forbidden.contains(&name.as_str())
+                    || (exclude_cred_plugins && is_credential_plugin_tool_name(name)))
+            })
+            .cloned()
+            .collect();
+        for name in &filtered_tools {
+            allow_set.insert(name.clone());
+        }
+        if ns.status != "ready" || !filtered_tools.is_empty() {
+            filtered_plugin_ns.push(CatalogNamespaceSummary {
+                name: ns.name.clone(),
+                source: ns.source.clone(),
+                status: ns.status.clone(),
+                status_message: ns.status_message.clone(),
+                tools: filtered_tools,
+            });
+        }
+    }
+
+    if !filtered_plugin_ns.is_empty() {
+        allow_set.insert(FIND_TOOLS_NAME.to_owned());
+        allow_set.insert(CALL_TOOL_NAME.to_owned());
+    }
+
+    let dynamic_catalog = render_dynamic_tool_catalog_with_caps(
+        internal_plan,
+        has_sandbox,
+        supports_browser,
+        supports_screen,
+        &filtered_plugin_ns,
+    );
+    let system_prompt = if dynamic_catalog.is_empty() {
+        base_prompt
+    } else {
+        format!("{base_prompt}\n\n{dynamic_catalog}")
+    };
+    (Some(allow_set.into_iter().collect()), system_prompt)
 }
 
 /// Async drop-guard that purges turn-scoped `SecureFillLease`s even if the turn future is
@@ -3251,11 +3353,13 @@ impl BotRunExecutor for DaemonBotRunExecutor {
 
         let stype = normalize_subagent_type(Some(&req.subagent_type));
         let is_zero_tool = stype.is_zero_tool();
-        let forbidden = parent_only_tools_for(stype);
 
         let (sandbox, sandbox_handle_opt, computer_opt, sandbox_meta) = self
             .resolve_sandbox_for_bot(&parent_bot, !is_zero_tool)
             .await;
+        let live_has_sandbox = sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some();
+        let live_supports_browser = live_has_sandbox && sandbox.supports_browser();
+        let live_supports_screen = live_has_sandbox && sandbox.supports_screen();
 
         let internal_ctx = InternalToolTurnContext {
             bot_id: req.parent_bot_id,
@@ -3276,9 +3380,17 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let internal_plan = build_internal_tool_plan(&internal_ctx);
         let direct_internal_descriptors = internal_plan.direct_tools.clone();
         let internal_descriptors = internal_plan.all_tools();
-        let lazy_internal_categories = internal_plan.lazy_categories;
         let internal_client = self.internal_tools_client();
         let has_internal_client = internal_client.is_some();
+        let effective_internal_plan = if has_internal_client && !is_zero_tool {
+            internal_plan
+        } else {
+            InternalToolPlan {
+                direct_tools: direct_internal_descriptors.clone(),
+                tier2_preloaded: Vec::new(),
+                lazy_categories: Vec::new(),
+            }
+        };
 
         let subagent_handler = Arc::new(ChannelSendToUserHandler {
             pool: self.pool.clone(),
@@ -3294,20 +3406,22 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             internal_client,
             internal_ctx,
             direct_internal_descriptors,
-            internal_descriptors: internal_descriptors.clone(),
+            internal_descriptors,
         });
 
         let mut agent_loop = NativeAgentLoop::new(model_provider, Arc::clone(&sandbox))
             .with_pg_pool(self.pool.clone())
             .with_custom_tool_handler(subagent_handler);
         if has_internal_client && !is_zero_tool {
-            for cat in lazy_internal_categories {
-                agent_loop
-                    .catalog_mut()
-                    .register_lazy_category(cat.id, cat.description, cat.tools);
+            for cat in &effective_internal_plan.lazy_categories {
+                agent_loop.catalog_mut().register_lazy_category(
+                    cat.id,
+                    cat.description.clone(),
+                    cat.tools.clone(),
+                );
             }
         }
-        let mut plugin_tool_names = Vec::new();
+        let mut plugin_ns_summaries: Vec<CatalogNamespaceSummary> = Vec::new();
         if !is_zero_tool {
             let is_research_ro = req
                 .subagent_type
@@ -3324,20 +3438,27 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 is_research_ro,
                 exclude_cred_plugins,
             );
-            if let Ok(ptools) = crate::plugins::PluginToolBridge::visible_plugin_tools(
-                plugin_bridge.as_ref(),
-                &req.prompt,
-            )
-            .await
-            {
-                plugin_tool_names = ptools
-                    .into_iter()
-                    .map(|t| t.name)
-                    .filter(|name| {
-                        !(forbidden.contains(&name.as_str())
-                            || (exclude_cred_plugins && is_credential_plugin_tool_name(name)))
-                    })
-                    .collect();
+            match PluginToolBridge::dynamic_plugin_namespaces(plugin_bridge.as_ref(), "").await {
+                Ok(list) => {
+                    plugin_ns_summaries = list
+                        .into_iter()
+                        .map(|ns| CatalogNamespaceSummary {
+                            name: ns.name,
+                            source: "mcp".to_owned(),
+                            status: ns.status,
+                            status_message: ns.status_message,
+                            tools: ns.tools.into_iter().map(|t| t.name).collect(),
+                        })
+                        .collect();
+                }
+                Err(err) => {
+                    warn!(
+                        bot_id = %req.parent_bot_id,
+                        subagent_id = %req.subagent_id,
+                        error = %err,
+                        "failed to load plugin dynamic namespaces for subagent catalog"
+                    );
+                }
             }
             agent_loop = agent_loop.with_plugin_tool_bridge(plugin_bridge);
             if let Some(ws) = &self.web_search {
@@ -3345,38 +3466,23 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             }
         }
 
-        let allowed_tools = if is_zero_tool {
-            Some(Vec::new())
-        } else {
-            let mut allow: Vec<String> = agent_loop
-                .catalog_mut()
-                .visible_tools(sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some())
-                .into_iter()
-                .map(|t| t.name)
-                .filter(|name| !forbidden.contains(&name.as_str()))
-                .collect();
-            for t in &internal_descriptors {
-                if !allow.contains(&t.name) {
-                    allow.push(t.name.clone());
-                }
-            }
-            for name in plugin_tool_names {
-                if !allow.contains(&name) {
-                    allow.push(name);
-                }
-            }
-            Some(allow)
-        };
+        let (allowed_tools, system_prompt) = assemble_subagent_tools_and_prompt(
+            stype,
+            &parent_bot.name,
+            agent_loop.catalog_mut(),
+            &effective_internal_plan,
+            live_has_sandbox,
+            live_supports_browser,
+            live_supports_screen,
+            &plugin_ns_summaries,
+        );
 
         let cfg = AgentTurnConfig {
             run_id: req.run_id,
             bot_id: req.parent_bot_id.to_string(),
-            system_prompt: Some(format!(
-                "You are an isolated '{}' subagent assisting bot '{}'. Complete the delegated task concisely.",
-                stype.as_str(),
-                parent_bot.name
-            )),
+            system_prompt: Some(system_prompt),
             allowed_tools,
+            freeze_sandbox_tools: Some(live_has_sandbox),
             ..AgentTurnConfig::default()
         };
 
@@ -3962,5 +4068,240 @@ mod delivery_tests {
         ));
         assert!(!is_credential_plugin_tool_name("gmail:send_message"));
         assert!(!is_credential_plugin_tool_name("ListCredentials"));
+    }
+
+    #[test]
+    fn computer_use_subagent_allows_tier3_credential_browser_desktop_and_plugin_tools_while_other_subagents_exclude_credentials()
+     {
+        let bot_id = Uuid::now_v7();
+        let plugin_namespaces = vec![
+            CatalogNamespaceSummary {
+                name: "bitwarden".to_owned(),
+                source: "mcp".to_owned(),
+                status: "ready".to_owned(),
+                status_message: None,
+                tools: vec!["bitwarden:search_bitwarden_items".to_owned()],
+            },
+            CatalogNamespaceSummary {
+                name: "gmail".to_owned(),
+                source: "mcp".to_owned(),
+                status: "ready".to_owned(),
+                status_message: None,
+                tools: vec!["gmail:list_messages".to_owned()],
+            },
+        ];
+
+        // 1. `computerUse` subagent with browser + screen sandbox
+        let cu_ctx = InternalToolTurnContext {
+            bot_id,
+            is_primary_bot: false,
+            is_enterprise: false,
+            run_id: Some(Uuid::now_v7()),
+            channel_id: None,
+            channel_kind: None,
+            group_mode: None,
+            is_group_coordinator: false,
+            run_origin: "subagent".to_owned(),
+            is_subagent: true,
+            subagent_type: Some("computerUse".to_owned()),
+            is_silent_digest: false,
+            user_message_id: None,
+        };
+        let cu_plan = build_internal_tool_plan(&cu_ctx);
+        let mut cu_catalog = DynamicToolCatalog::with_defaults();
+        for cat in &cu_plan.lazy_categories {
+            cu_catalog.register_lazy_category(cat.id, cat.description.clone(), cat.tools.clone());
+        }
+        let (cu_allowed_opt, cu_prompt) = assemble_subagent_tools_and_prompt(
+            botseat_core::subagent::SubagentType::ComputerUse,
+            "VaultBot",
+            &mut cu_catalog,
+            &cu_plan,
+            true,
+            true,
+            true,
+            &plugin_namespaces,
+        );
+        let cu_allowed: BTreeSet<String> = cu_allowed_opt.unwrap().into_iter().collect();
+        for expected in [
+            "GetCredentialProviderStatus",
+            "ListCredentials",
+            "RequestCredentialReadApproval",
+            "ReadCredential",
+            "browser_navigate",
+            "browser_fill_form",
+            "browser_type",
+            "Computer",
+            "Screenshot",
+            "AwaitShell",
+            "bitwarden:search_bitwarden_items",
+            "gmail:list_messages",
+            FIND_TOOLS_NAME,
+            CALL_TOOL_NAME,
+        ] {
+            assert!(
+                cu_allowed.contains(expected),
+                "computerUse allowed_tools must include '{expected}'"
+            );
+        }
+        for forbidden in ["SendToUser", "WebSearch", "WebFetch", "CopyToBox"] {
+            assert!(
+                !cu_allowed.contains(forbidden),
+                "computerUse allowed_tools must exclude '{forbidden}'"
+            );
+        }
+        assert!(cu_prompt.contains("<dynamic_tool_catalog>"));
+        assert!(cu_prompt.contains("ReadCredential"));
+        assert!(cu_prompt.contains("browser_fill_form"));
+        assert!(cu_prompt.contains("Computer, Screenshot"));
+        assert!(cu_prompt.contains("bitwarden:search_bitwarden_items"));
+
+        // Verify top-level visible tools remain strictly Tier 1 + FindTools/CallTool (no Tier 3 leakage)
+        let top_level: BTreeSet<String> = cu_catalog
+            .visible_tools_filtered(true, Some(&cu_allowed))
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(top_level.contains(FIND_TOOLS_NAME));
+        assert!(top_level.contains(CALL_TOOL_NAME));
+        for tier3 in [
+            "ReadCredential",
+            "browser_fill_form",
+            "Computer",
+            "bitwarden:search_bitwarden_items",
+        ] {
+            assert!(
+                !top_level.contains(tier3),
+                "Tier 3 tool '{tier3}' must never leak into top-level tools"
+            );
+        }
+
+        // 2. Non-`computerUse` (`executor`) subagent still excludes all credential tools & plugins
+        let exec_ctx = InternalToolTurnContext {
+            subagent_type: Some("executor".to_owned()),
+            ..cu_ctx.clone()
+        };
+        let exec_plan = build_internal_tool_plan(&exec_ctx);
+        let mut exec_catalog = DynamicToolCatalog::with_defaults();
+        let (exec_allowed_opt, exec_prompt) = assemble_subagent_tools_and_prompt(
+            botseat_core::subagent::SubagentType::Executor,
+            "VaultBot",
+            &mut exec_catalog,
+            &exec_plan,
+            true,
+            true,
+            true,
+            &plugin_namespaces,
+        );
+        let exec_allowed: BTreeSet<String> = exec_allowed_opt.unwrap().into_iter().collect();
+        for forbidden_cred in [
+            "GetCredentialProviderStatus",
+            "ListCredentials",
+            "RequestCredentialReadApproval",
+            "ReadCredential",
+            "bitwarden:search_bitwarden_items",
+        ] {
+            assert!(
+                !exec_allowed.contains(forbidden_cred),
+                "executor subagent must NOT receive credential tool '{forbidden_cred}'"
+            );
+        }
+        assert!(exec_allowed.contains("browser_fill_form"));
+        assert!(exec_allowed.contains("gmail:list_messages"));
+        assert!(!exec_prompt.contains("ReadCredential"));
+        assert!(!exec_prompt.contains("bitwarden"));
+
+        // 3. Zero-tool subagent (`videoReview`) receives empty allowlist and no dynamic catalog
+        let vr_ctx = InternalToolTurnContext {
+            subagent_type: Some("videoReview".to_owned()),
+            ..cu_ctx
+        };
+        let vr_plan = build_internal_tool_plan(&vr_ctx);
+        let mut vr_catalog = DynamicToolCatalog::with_defaults();
+        let (vr_allowed, vr_prompt) = assemble_subagent_tools_and_prompt(
+            botseat_core::subagent::SubagentType::VideoReview,
+            "VaultBot",
+            &mut vr_catalog,
+            &vr_plan,
+            true,
+            true,
+            true,
+            &plugin_namespaces,
+        );
+        assert_eq!(vr_allowed, Some(Vec::new()));
+        assert!(!vr_prompt.contains("<dynamic_tool_catalog>"));
+    }
+
+    #[tokio::test]
+    async fn secure_fill_purge_guard_drop_and_purge_now_send_expected_purge_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = tx.send(req_str);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"purged\":1}\n")
+                    .await;
+            }
+        });
+
+        let bot_id = Uuid::now_v7();
+        let drop_run_id = Uuid::now_v7();
+        let explicit_run_id = Uuid::now_v7();
+        let base_url = format!("http://{addr}");
+
+        // 1. Unarmed drop (simulating future cancellation / panic unwind) spawns purge POST
+        {
+            let _guard = SecureFillPurgeGuard::new(
+                Some(base_url.clone()),
+                Some("tok-drop-test".to_owned()),
+                bot_id,
+                drop_run_id,
+            );
+        }
+        let first_req = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .expect("drop must fire purge POST")
+            .expect("channel open");
+        assert!(first_req.contains("POST /api/internal/secure-fill/purge"));
+        assert!(
+            first_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer tok-drop-test")
+        );
+        assert!(first_req.contains(&bot_id.to_string()));
+        assert!(first_req.contains(&drop_run_id.to_string()));
+
+        // 2. Explicit `purge_now()` fires once and disarms `Drop` so no duplicate is sent
+        let guard2 = SecureFillPurgeGuard::new(
+            Some(base_url),
+            Some("tok-now-test".to_owned()),
+            bot_id,
+            explicit_run_id,
+        );
+        guard2.purge_now().await;
+        let second_req = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .expect("purge_now must fire purge POST")
+            .expect("channel open");
+        assert!(second_req.contains(&explicit_run_id.to_string()));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(120), rx.recv())
+                .await
+                .is_err(),
+            "disarmed guard Drop must not emit a duplicate purge request"
+        );
+
+        server.abort();
     }
 }

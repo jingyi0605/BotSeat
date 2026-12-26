@@ -3,7 +3,7 @@
 
 use botseat_core::event_topics;
 use botseat_core::models::NewEvent;
-use botseat_db::EventLogRepo;
+use botseat_db::{EventLogRepo, Spec010PluginRepo};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -204,6 +204,12 @@ pub async fn stop_channel_branch(
         .await?;
 
         suppress_background_shells_in_tx(&mut tx, &run_ids, None, true).await?;
+        Spec010PluginRepo::revoke_credential_approvals_for_runs_in_tx(
+            &mut tx,
+            &run_ids,
+            "branch_stopped",
+        )
+        .await?;
 
         EventLogRepo::append_in_tx(
             &mut tx,
@@ -412,6 +418,12 @@ pub async fn stop_bot(state: &AppState, auth: &AuthContext, bot_id: Uuid) -> Api
         .await?;
 
         suppress_background_shells_in_tx(&mut tx, &active_run_ids, Some(bot_id), true).await?;
+        Spec010PluginRepo::revoke_credential_approvals_for_runs_in_tx(
+            &mut tx,
+            &all_run_ids,
+            "bot_stopped",
+        )
+        .await?;
 
         sqlx::query("DELETE FROM bot_run_leases WHERE bot_id = $1")
             .bind(bot_id)

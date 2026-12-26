@@ -636,6 +636,30 @@ impl DynamicToolCatalog {
         out
     }
 
+    /// Return all eligible tool names across Tier 1 static tools and Tier 3 lazy namespaces
+    /// (plus `FindTools` / `CallTool` when dynamic namespaces are present), respecting any
+    /// capability-pruned namespaces (e.g. `browser`/`desktop` removed when unsupported).
+    pub fn all_eligible_tool_names(&self, sandbox_enabled: bool) -> Vec<String> {
+        let mut out: BTreeSet<String> = self
+            .static_tools
+            .iter()
+            .filter(|t| sandbox_enabled || !t.requires_sandbox)
+            .map(|t| t.name.clone())
+            .collect();
+        for tools in self.lazy_namespaces.values() {
+            for t in tools {
+                if sandbox_enabled || !t.requires_sandbox {
+                    out.insert(t.name.clone());
+                }
+            }
+        }
+        if !self.available_categories(sandbox_enabled, None).is_empty() {
+            out.insert(FIND_TOOLS_NAME.to_owned());
+            out.insert(CALL_TOOL_NAME.to_owned());
+        }
+        out.into_iter().collect()
+    }
+
     pub fn is_untrusted_tool(&self, tool_name: &str) -> bool {
         if matches!(tool_name, "WebFetch" | "WebSearch") || tool_name.starts_with("browser_") {
             return true;
@@ -1664,12 +1688,29 @@ impl NativeAgentLoop {
             ));
         }
 
+        // If `CallTool` passed a bare MCP tool name (`{ namespace: "bitwarden", toolName: "search_bitwarden_items" }`),
+        // resolve the canonical `namespace:toolName` (or catalog-registered `namespace@account:toolName`)
+        // BEFORE checking `allowed_set` so allowlists containing canonical plugin tool IDs succeed (`Spec 004.2`).
+        let canonical_tool_name: std::borrow::Cow<'_, str> = if !namespace.is_empty()
+            && !tool_name.contains(':')
+            && self.catalog.is_mcp_namespace(namespace)
+        {
+            if let Some(desc) = self.catalog.find_dynamic_tool(namespace, tool_name) {
+                std::borrow::Cow::Owned(desc.name.clone())
+            } else {
+                std::borrow::Cow::Owned(format!("{namespace}:{tool_name}"))
+            }
+        } else {
+            std::borrow::Cow::Borrowed(tool_name)
+        };
+
         let allowed_set: Option<BTreeSet<String>> = cfg
             .allowed_tools
             .as_ref()
             .map(|list| list.iter().cloned().collect());
         if let Some(ref allow) = allowed_set
             && !allow.contains(tool_name)
+            && !allow.contains(canonical_tool_name.as_ref())
         {
             return Err(CoreError::forbidden(
                 "tool_not_allowed",
@@ -1749,18 +1790,8 @@ impl NativeAgentLoop {
         }
 
         if let Some(bridge) = &self.plugin_tools {
-            // If `CallTool` passed a bare MCP tool name (`{ namespace: "github", toolName: "list_issues" }`),
-            // synthesize the canonical `namespace:toolName` expected by `PluginToolBridge` (`Spec 004.2`).
-            let plugin_lookup_name: std::borrow::Cow<'_, str> = if !namespace.is_empty()
-                && !tool_name.contains(':')
-                && self.catalog.is_mcp_namespace(namespace)
-            {
-                std::borrow::Cow::Owned(format!("{namespace}:{tool_name}"))
-            } else {
-                std::borrow::Cow::Borrowed(tool_name)
-            };
             if let Some(plugin_out) = bridge
-                .execute_plugin_tool(call_id, &plugin_lookup_name, args, cfg)
+                .execute_plugin_tool(call_id, canonical_tool_name.as_ref(), args, cfg)
                 .await?
             {
                 if let Ok(mut parsed) = serde_json::from_str::<Value>(&plugin_out)
@@ -2993,5 +3024,164 @@ mod avatar_vision_tests {
             .await
             .expect_err("repeated truncated empty turn must fail");
         assert_eq!(err.code(), "model_output_truncated");
+    }
+
+    struct StubBitwardenPluginBridge {
+        called_names: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl PluginToolBridge for StubBitwardenPluginBridge {
+        async fn visible_plugin_tools(
+            &self,
+            _task_context: &str,
+        ) -> Result<Vec<ToolDescriptor>, CoreError> {
+            Ok(vec![ToolDescriptor {
+                name: "bitwarden:search_bitwarden_items".to_owned(),
+                namespace: "plugin:bitwarden".to_owned(),
+                description: "Search Bitwarden login metadata".to_owned(),
+                parameters: json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+                requires_sandbox: false,
+                untrusted_output: true,
+            }])
+        }
+
+        async fn execute_plugin_tool(
+            &self,
+            _call_id: &str,
+            tool_name: &str,
+            _args: &Value,
+            _cfg: &AgentTurnConfig,
+        ) -> Result<Option<String>, CoreError> {
+            self.called_names.lock().unwrap().push(tool_name.to_owned());
+            if tool_name == "bitwarden:search_bitwarden_items" {
+                return Ok(Some(
+                    json!({"ok": true, "items": [{"id": "bw-1"}]}).to_string(),
+                ));
+            }
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn call_tool_bare_mcp_name_checks_canonical_allowlist_for_computer_use_and_blocks_others()
+    {
+        let bridge = Arc::new(StubBitwardenPluginBridge {
+            called_names: Mutex::new(Vec::new()),
+        });
+
+        // 1. `computerUse`-style allowlist includes canonical `bitwarden:search_bitwarden_items`;
+        //    model invokes bare `CallTool("bitwarden", "search_bitwarden_items", ...)` -> succeeds!
+        let model_ok = Arc::new(SequenceModel {
+            outputs: Mutex::new(std::collections::VecDeque::from([
+                ModelTurnOutput {
+                    assistant_text: None,
+                    tool_calls: vec![ModelToolCall {
+                        call_id: "call-bw-1".to_owned(),
+                        tool_name: CALL_TOOL_NAME.to_owned(),
+                        arguments: json!({
+                            "namespace": "bitwarden",
+                            "toolName": "search_bitwarden_items",
+                            "arguments": { "query": "portal" }
+                        }),
+                    }],
+                    waiting_for_user_input: false,
+                    estimated_tokens_used: 40,
+                    finish_reason: Some("tool_calls".to_owned()),
+                },
+                ModelTurnOutput {
+                    assistant_text: Some("Found item bw-1.".to_owned()),
+                    tool_calls: Vec::new(),
+                    waiting_for_user_input: false,
+                    estimated_tokens_used: 20,
+                    finish_reason: Some("stop".to_owned()),
+                },
+            ])),
+            seen_max_output_tokens: Mutex::new(Vec::new()),
+        });
+        let mut loop_ok = NativeAgentLoop::new(model_ok, Arc::new(crate::sandbox::NoneDriver))
+            .with_plugin_tool_bridge(bridge.clone());
+        let cfg_ok = AgentTurnConfig {
+            allowed_tools: Some(vec![
+                FIND_TOOLS_NAME.to_owned(),
+                CALL_TOOL_NAME.to_owned(),
+                "bitwarden:search_bitwarden_items".to_owned(),
+            ]),
+            ..AgentTurnConfig::default()
+        };
+        let out_ok = loop_ok
+            .run_turn(
+                &cfg_ok,
+                "Search portal login",
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("bare MCP CallTool with canonical allowlist entry must succeed");
+        assert_eq!(out_ok.final_text, "Found item bw-1.");
+        assert_eq!(
+            *bridge.called_names.lock().unwrap(),
+            vec!["bitwarden:search_bitwarden_items".to_owned()]
+        );
+
+        // 2. Non-`computerUse` allowlist excludes `bitwarden:search_bitwarden_items`;
+        //    bare `CallTool("bitwarden", "search_bitwarden_items", ...)` MUST still fail `tool_not_allowed`!
+        let model_denied = Arc::new(SequenceModel {
+            outputs: Mutex::new(std::collections::VecDeque::from([
+                ModelTurnOutput {
+                    assistant_text: None,
+                    tool_calls: vec![ModelToolCall {
+                        call_id: "call-bw-2".to_owned(),
+                        tool_name: CALL_TOOL_NAME.to_owned(),
+                        arguments: json!({
+                            "namespace": "bitwarden",
+                            "toolName": "search_bitwarden_items",
+                            "arguments": { "query": "portal" }
+                        }),
+                    }],
+                    waiting_for_user_input: false,
+                    estimated_tokens_used: 40,
+                    finish_reason: Some("tool_calls".to_owned()),
+                },
+                ModelTurnOutput {
+                    assistant_text: Some("Denied as expected.".to_owned()),
+                    tool_calls: Vec::new(),
+                    waiting_for_user_input: false,
+                    estimated_tokens_used: 20,
+                    finish_reason: Some("stop".to_owned()),
+                },
+            ])),
+            seen_max_output_tokens: Mutex::new(Vec::new()),
+        });
+        let mut loop_denied =
+            NativeAgentLoop::new(model_denied, Arc::new(crate::sandbox::NoneDriver))
+                .with_plugin_tool_bridge(bridge.clone());
+        let cfg_denied = AgentTurnConfig {
+            allowed_tools: Some(vec![FIND_TOOLS_NAME.to_owned(), CALL_TOOL_NAME.to_owned()]),
+            ..AgentTurnConfig::default()
+        };
+        let out_denied = loop_denied
+            .run_turn(
+                &cfg_denied,
+                "Search portal login",
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("turn settles with tool error");
+        let tool_err = out_denied
+            .messages
+            .iter()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call-bw-2"))
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+        assert!(
+            tool_err.contains("tool_not_allowed"),
+            "non-computerUse bare MCP CallTool must be rejected with tool_not_allowed: {tool_err}"
+        );
+        // Bridge was NOT invoked a second time
+        assert_eq!(bridge.called_names.lock().unwrap().len(), 1);
     }
 }

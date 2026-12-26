@@ -374,9 +374,14 @@ pub async fn put_connection_configuration(
     repo.update_connection_state(id, PluginConnectionStatus::Disconnected, &cfg, None, None)
         .await?;
     state.plugins.purge_connection_leases(id);
-    let _ = repo
+    if repo
         .revoke_credential_approvals_for_connection(id, "connection_reconfigured")
-        .await;
+        .await
+        .unwrap_or(0)
+        > 0
+    {
+        state.wakeup.notify();
+    }
     if identity_changed {
         let _ = repo.clear_storage_bot_grants_for_connection(id).await?;
     }
@@ -1753,6 +1758,7 @@ pub async fn delete_connection_account(
         tracing::warn!(connection_id = %id, error = %err, "Failed cancelling pending notifications during connection deletion");
     }
     repo.delete_connection(id).await?;
+    state.wakeup.notify();
     Ok(Json(json!({ "deleted": true })))
 }
 

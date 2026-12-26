@@ -3799,6 +3799,14 @@ pub async fn post_internal_tool_call(
                 .update_subagent_status(sid, "stopped", None, Some("stopped by parent"))
                 .await?
                 .ok_or_else(|| ApiError::not_found("subagent_not_found", "Subagent not found"))?;
+            if let Some(child_run_id) = sub.current_run_id {
+                state
+                    .plugins
+                    .purge_run_leases(sub.parent_bot_id, Some(child_run_id));
+                let _ = Spec010PluginRepo::new(state.pool.clone())
+                    .revoke_credential_approvals_for_runs(&[child_run_id], "subagent_stopped")
+                    .await;
+            }
             state.wakeup.notify();
             Ok(Json(json!({ "ok": true, "subagent": sub })))
         }

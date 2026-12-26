@@ -11,7 +11,7 @@ use std::collections::HashSet;
 
 use botseat_core::event_topics;
 use botseat_core::models::NewEvent;
-use botseat_db::EventLogRepo;
+use botseat_db::{EventLogRepo, Spec010PluginRepo};
 use serde_json::json;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -379,6 +379,14 @@ pub async fn stop_subagents_recursive(
                     suppress_background_shells_in_tx(&mut tx, &[child_run_id], None, true)
                         .await
                         .map_err(|e| e.to_string())?;
+
+                    Spec010PluginRepo::revoke_credential_approvals_for_runs_in_tx(
+                        &mut tx,
+                        &[child_run_id],
+                        "subagent_stopped",
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
                 }
 
                 EventLogRepo::append_in_tx(

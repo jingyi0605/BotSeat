@@ -1441,15 +1441,21 @@ pub async fn apply_directives(
                 | "plugin_suspended"
         ) {
             state.enterprise.plugin_policy.invalidate_all().await;
-            if let Some(ref pkey) = dir.plugin_key {
+            let revoked_ids = if let Some(ref pkey) = dir.plugin_key {
                 let norm = botseat_core::enterprise::normalize_enterprise_plugin_key(pkey);
-                revoked_plugin_connections += plugin_repo
-                    .revoke_connections_for_plugins(&[norm], &ptype)
-                    .await?;
+                plugin_repo
+                    .revoke_connections_for_plugins_returning_ids(&[norm], &ptype)
+                    .await?
             } else if ptype == "member_revoked" {
-                revoked_plugin_connections += plugin_repo
-                    .revoke_connections_not_in_allowlist(&[], "member_revoked")
-                    .await?;
+                plugin_repo
+                    .revoke_connections_not_in_allowlist_returning_ids(&[], "member_revoked")
+                    .await?
+            } else {
+                Vec::new()
+            };
+            revoked_plugin_connections += revoked_ids.len() as u64;
+            for conn_id in revoked_ids {
+                state.plugins.purge_connection_leases(conn_id);
             }
         }
 

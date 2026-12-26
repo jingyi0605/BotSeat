@@ -1,7 +1,7 @@
 //! Spec 011 enterprise plugin center repository (`60 plugin_installations`, `62 plugin_connections`,
 //! `63 plugin_invocations`, `FP-082`).
 
-use botseat_core::enums::{PluginConnectionStatus, PluginInstallationStatus};
+use botseat_core::enums::{ApprovalKind, PluginConnectionStatus, PluginInstallationStatus};
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{PluginConnection, PluginInstallation};
 use serde_json::Value;
@@ -192,32 +192,126 @@ impl Spec011PluginRepo {
     }
 
     /// Stop and revoke active connections for revoked plugins while preserving encrypted
+    /// historical credentials (`secrets_enc` untouched), atomically revoking pending/unconsumed
+    /// credential approvals and synchronizing their DM approval cards (`cardState = "rejected"`).
+    /// Returns the revoked connection IDs so callers can purge in-memory `SecureFillLease`s.
+    pub async fn revoke_connections_for_plugins_returning_ids(
+        &self,
+        plugin_keys: &[String],
+        reason: &str,
+    ) -> Result<Vec<Uuid>, DbError> {
+        if plugin_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            WITH revoked_conns AS (
+                UPDATE plugin_connections
+                SET status = 'revoked',
+                    poll_lease_owner = NULL,
+                    poll_lease_expires_at = NULL,
+                    last_error = $2,
+                    updated_at = now()
+                WHERE plugin_key = ANY($1)
+                  AND status != 'revoked'
+                RETURNING id
+            ),
+            revoked_approvals AS (
+                UPDATE approval_requests
+                SET status = 'denied',
+                    read_lease_digest = NULL,
+                    decision_payload = jsonb_build_object('revokedReason', $2::text),
+                    decided_at = now(),
+                    updated_at = now()
+                WHERE kind = $3
+                  AND request_payload->>'connectionId' IN (SELECT id::text FROM revoked_conns)
+                  AND (
+                      status IN ('pending', 'approval_pending', 'verification_pending')
+                      OR (status = 'approved' AND consumed_at IS NULL)
+                  )
+                RETURNING message_id
+            ),
+            updated_cards AS (
+                UPDATE channel_messages
+                SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{cardState}', '"rejected"'::jsonb, true),
+                    updated_at = now()
+                WHERE id IN (SELECT message_id FROM revoked_approvals WHERE message_id IS NOT NULL)
+            )
+            SELECT id FROM revoked_conns
+            "#,
+        )
+        .bind(plugin_keys)
+        .bind(reason)
+        .bind(ApprovalKind::BitwardenRead.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
+    }
+
+    /// Stop and revoke active connections for revoked plugins while preserving encrypted
     /// historical credentials (`secrets_enc` untouched) so user can uninstall/disconnect cleanly.
     pub async fn revoke_connections_for_plugins(
         &self,
         plugin_keys: &[String],
         reason: &str,
     ) -> Result<u64, DbError> {
-        if plugin_keys.is_empty() {
-            return Ok(0);
-        }
-        let res = sqlx::query(
+        let ids = self
+            .revoke_connections_for_plugins_returning_ids(plugin_keys, reason)
+            .await?;
+        Ok(ids.len() as u64)
+    }
+
+    /// Revoke all connections whose `plugin_key` is NOT in the allowed set, atomically revoking
+    /// their pending/unconsumed credential approvals and synchronizing their DM approval cards.
+    /// Returns the revoked connection IDs so callers can purge in-memory `SecureFillLease`s.
+    pub async fn revoke_connections_not_in_allowlist_returning_ids(
+        &self,
+        allowed_keys: &[String],
+        reason: &str,
+    ) -> Result<Vec<Uuid>, DbError> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
             r#"
-            UPDATE plugin_connections
-            SET status = 'revoked',
-                poll_lease_owner = NULL,
-                poll_lease_expires_at = NULL,
-                last_error = $2,
-                updated_at = now()
-            WHERE plugin_key = ANY($1)
-              AND status != 'revoked'
+            WITH revoked_conns AS (
+                UPDATE plugin_connections
+                SET status = 'revoked',
+                    poll_lease_owner = NULL,
+                    poll_lease_expires_at = NULL,
+                    last_error = $2,
+                    updated_at = now()
+                WHERE NOT (plugin_key = ANY($1))
+                  AND status NOT IN ('revoked', 'disconnected')
+                RETURNING id
+            ),
+            revoked_approvals AS (
+                UPDATE approval_requests
+                SET status = 'denied',
+                    read_lease_digest = NULL,
+                    decision_payload = jsonb_build_object('revokedReason', $2::text),
+                    decided_at = now(),
+                    updated_at = now()
+                WHERE kind = $3
+                  AND request_payload->>'connectionId' IN (SELECT id::text FROM revoked_conns)
+                  AND (
+                      status IN ('pending', 'approval_pending', 'verification_pending')
+                      OR (status = 'approved' AND consumed_at IS NULL)
+                  )
+                RETURNING message_id
+            ),
+            updated_cards AS (
+                UPDATE channel_messages
+                SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{cardState}', '"rejected"'::jsonb, true),
+                    updated_at = now()
+                WHERE id IN (SELECT message_id FROM revoked_approvals WHERE message_id IS NOT NULL)
+            )
+            SELECT id FROM revoked_conns
             "#,
         )
-        .bind(plugin_keys)
+        .bind(allowed_keys)
         .bind(reason)
-        .execute(&self.pool)
+        .bind(ApprovalKind::BitwardenRead.as_str())
+        .fetch_all(&self.pool)
         .await?;
-        Ok(res.rows_affected())
+        Ok(ids)
     }
 
     /// Revoke all connections whose `plugin_key` is NOT in the allowed set.
@@ -226,23 +320,10 @@ impl Spec011PluginRepo {
         allowed_keys: &[String],
         reason: &str,
     ) -> Result<u64, DbError> {
-        let res = sqlx::query(
-            r#"
-            UPDATE plugin_connections
-            SET status = 'revoked',
-                poll_lease_owner = NULL,
-                poll_lease_expires_at = NULL,
-                last_error = $2,
-                updated_at = now()
-            WHERE NOT (plugin_key = ANY($1))
-              AND status NOT IN ('revoked', 'disconnected')
-            "#,
-        )
-        .bind(allowed_keys)
-        .bind(reason)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
+        let ids = self
+            .revoke_connections_not_in_allowlist_returning_ids(allowed_keys, reason)
+            .await?;
+        Ok(ids.len() as u64)
     }
 
     #[allow(clippy::too_many_arguments)]

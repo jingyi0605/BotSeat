@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use botseat_core::event_topics;
 use botseat_core::models::NewEvent;
-use botseat_db::EventLogRepo;
+use botseat_db::{EventLogRepo, Spec010PluginRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -230,6 +230,13 @@ pub async fn stop_channel_round(
                 .bind(&stopped_run_ids)
                 .execute(&mut *tx)
                 .await?;
+
+            Spec010PluginRepo::revoke_credential_approvals_for_runs_in_tx(
+                &mut tx,
+                &stopped_run_ids,
+                "round_stopped",
+            )
+            .await?;
         }
 
         suppress_background_shells_in_tx(&mut tx, &member_run_ids, None, false).await?;

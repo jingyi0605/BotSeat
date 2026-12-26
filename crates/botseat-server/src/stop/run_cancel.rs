@@ -5,7 +5,7 @@
 use botseat_core::enums::JobQueueName;
 use botseat_core::event_topics;
 use botseat_core::models::{EnqueueJob, NewEvent};
-use botseat_db::{EventLogRepo, JobQueueRepo};
+use botseat_db::{EventLogRepo, JobQueueRepo, Spec010PluginRepo};
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
@@ -94,6 +94,12 @@ pub async fn cancel_run(state: &AppState, auth: &AuthContext, run_id: Uuid) -> A
             }
             cancel_pending_jobs_for_run(&mut tx, run_id).await?;
             suppress_background_shells_in_tx(&mut tx, &[run_id], None, false).await?;
+            Spec010PluginRepo::revoke_credential_approvals_for_runs_in_tx(
+                &mut tx,
+                &[run_id],
+                "run_cancelled",
+            )
+            .await?;
             EventLogRepo::append_in_tx(
                 &mut tx,
                 &NewEvent {

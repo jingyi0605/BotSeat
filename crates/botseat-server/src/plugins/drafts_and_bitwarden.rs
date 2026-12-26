@@ -1993,5 +1993,6 @@ pub async fn deny_approval_request(
         .execute(&state.pool)
         .await;
     }
+    state.wakeup.notify();
     Ok(Json(json!({ "approval": denied })))
 }
