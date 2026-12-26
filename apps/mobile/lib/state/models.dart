@@ -353,13 +353,21 @@ class OutcomeSummary {
 
 @immutable
 class OutcomeStats {
-  const OutcomeStats(
-      {required this.needsMe, required this.inProgress, required this.dueThisWeek, required this.doneThisWeek});
+  const OutcomeStats({
+    required this.needsMe,
+    required this.inProgress,
+    required this.dueThisWeek,
+    required this.doneThisWeek,
+    this.acceptedGoals = 0,
+    this.allGoals = 0,
+  });
 
   final int needsMe;
   final int inProgress;
   final int dueThisWeek;
   final int doneThisWeek;
+  final int acceptedGoals;
+  final int allGoals;
 }
 
 @immutable

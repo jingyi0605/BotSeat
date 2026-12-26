@@ -12,7 +12,9 @@ import 'package:flutter/foundation.dart';
 /// One store per [AppController] — obtain it with [OutcomesStore.of].
 class OutcomesStore extends ChangeNotifier {
   OutcomesStore._(this.app) {
-    _seed();
+    if (!app.isLive) {
+      _seed();
+    }
   }
 
   static final Expando<OutcomesStore> _stores = Expando<OutcomesStore>('OutcomesStore');
@@ -74,10 +76,45 @@ class OutcomesStore extends ChangeNotifier {
   // ---------------------------------------------------------------------------
 
   final List<OutcomeRecord> _outcomes = <OutcomeRecord>[];
+  bool _hasLiveOutcomes = false;
   List<OutcomeRecord> get outcomes => List<OutcomeRecord>.unmodifiable(_outcomes);
+  bool get hasLiveOutcomes => _hasLiveOutcomes;
   List<OutcomeRecord> get activeOutcomes =>
       _outcomes.where((o) => o.phase == OutcomePhase.running || o.phase == OutcomePhase.waiting).toList(growable: false);
   OutcomeRecord? outcomeById(String id) => _outcomes.where((o) => o.id == id).firstOrNull;
+
+  /// Replaces the store's outcome list with authoritative server data.
+  /// Clears any local preview seed state when transitioning into live mode.
+  void applyLiveOutcomes(List<OutcomeRecord> records) {
+    _hasLiveOutcomes = true;
+    _outcomes
+      ..clear()
+      ..addAll(records);
+    _todos.clear();
+    _decisions.clear();
+    _humanActions.clear();
+    notifyListeners();
+  }
+
+  /// Inserts or replaces one live outcome record (e.g. after `GET /api/v0/outcomes/{id}`).
+  void upsertLiveOutcome(OutcomeRecord record) {
+    _hasLiveOutcomes = true;
+    final i = _outcomes.indexWhere((o) => o.id == record.id);
+    if (i >= 0) {
+      _outcomes[i] = record;
+    } else {
+      _outcomes.insert(0, record);
+    }
+    notifyListeners();
+  }
+
+  /// Replaces the store's plugin work list with authoritative `GET /api/v0/plugin-work` data.
+  void applyLivePluginWork(List<PluginWorkItem> items) {
+    _pluginWork
+      ..clear()
+      ..addAll(items);
+    notifyListeners();
+  }
 
   /// Outcome behind a NeedsMe item (approval / acceptance), if any.
   OutcomeRecord? outcomeForNeedsMe(String needsMeId) => _outcomes.where((o) => o.needsMeId == needsMeId).firstOrNull;
@@ -356,7 +393,7 @@ class OutcomesStore extends ChangeNotifier {
 
   final List<PluginWorkItem> _pluginWork = <PluginWorkItem>[];
   List<PluginWorkItem> get pluginWork => List<PluginWorkItem>.unmodifiable(_pluginWork);
-  int get unacknowledgedPluginWork => _pluginWork.where((w) => !w.acknowledged).length;
+  int get unacknowledgedPluginWork => _pluginWork.where((w) => w.needsAttention).length;
 
   void acknowledgePluginWork(String id) {
     final i = _pluginWork.indexWhere((w) => w.id == id);
@@ -684,6 +721,8 @@ class OutcomesStore extends ChangeNotifier {
         title: const LocalizedText('产品周会群：3 条新消息待确认', 'Product weekly group: 3 new messages'),
         revision: 3,
         acknowledgedRevision: 2,
+        attention: 'question',
+        state: 'working',
         history: <LocalizedText>[
           const LocalizedText('r1 · 同步会议纪要到资料库', 'r1 · synced meeting notes to Library'),
           const LocalizedText('r2 · 回复了 2 条提问', 'r2 · answered 2 questions'),
@@ -697,6 +736,8 @@ class OutcomesStore extends ChangeNotifier {
         title: const LocalizedText('PR #482 评审意见已更新', 'PR #482 review updated'),
         revision: 2,
         acknowledgedRevision: 1,
+        attention: 'question',
+        state: 'working',
         history: <LocalizedText>[
           const LocalizedText('r1 · 提交了 5 条评审意见', 'r1 · left 5 review comments'),
           const LocalizedText('r2 · 作者已修复 4 条', 'r2 · author fixed 4 of them'),
@@ -962,7 +1003,7 @@ class OutcomeRecord {
     required this.botId,
     required this.phase,
     required this.origin,
-    required this.due,
+    this.due,
     required this.stepsDone,
     required this.stepsTotal,
     required this.revisions,
@@ -976,6 +1017,25 @@ class OutcomeRecord {
     this.acceptanceNote,
     this.reworkCount = 0,
     this.attachmentName,
+    this.kind = 'standard',
+    this.rawStatus = 'running',
+    this.dueAtRaw,
+    this.scheduledAt,
+    this.scheduledAtRaw,
+    this.updatedAt,
+    this.acceptedAt,
+    this.summary,
+    this.urgency,
+    this.parentOutcomeId,
+    this.triageStatus,
+    this.currentContractRevision = 0,
+    this.pendingContractRevision,
+    this.contractRevisionStatus,
+    this.planningActive = false,
+    this.planningFailed = false,
+    this.actionableHumanCount,
+    this.serverRevision = 1,
+    this.tags = const <String>[],
   });
 
   final String id;
@@ -983,7 +1043,7 @@ class OutcomeRecord {
   final String botId;
   final OutcomePhase phase;
   final OutcomeOrigin origin;
-  final DateTime due;
+  final DateTime? due;
   final int stepsDone;
   final int stepsTotal;
   final List<ContractRevision> revisions;
@@ -997,6 +1057,25 @@ class OutcomeRecord {
   final String? acceptanceNote;
   final int reworkCount;
   final String? attachmentName;
+  final String kind;
+  final String rawStatus;
+  final String? dueAtRaw;
+  final DateTime? scheduledAt;
+  final String? scheduledAtRaw;
+  final DateTime? updatedAt;
+  final DateTime? acceptedAt;
+  final String? summary;
+  final String? urgency;
+  final String? parentOutcomeId;
+  final String? triageStatus;
+  final int currentContractRevision;
+  final int? pendingContractRevision;
+  final String? contractRevisionStatus;
+  final bool planningActive;
+  final bool planningFailed;
+  final int? actionableHumanCount;
+  final int serverRevision;
+  final List<String> tags;
 
   ContractRevision get latestRevision => revisions.last;
   ContractRevision? get previousRevision => revisions.length > 1 ? revisions[revisions.length - 2] : null;
@@ -1010,6 +1089,9 @@ class OutcomeRecord {
     List<EvidenceItem>? evidence,
     String? acceptanceNote,
     int? reworkCount,
+    String? rawStatus,
+    DateTime? due,
+    String? dueAtRaw,
   }) {
     return OutcomeRecord(
       id: id,
@@ -1017,7 +1099,7 @@ class OutcomeRecord {
       botId: botId,
       phase: phase ?? this.phase,
       origin: origin,
-      due: due,
+      due: due ?? this.due,
       stepsDone: stepsDone,
       stepsTotal: stepsTotal,
       revisions: revisions ?? this.revisions,
@@ -1031,6 +1113,25 @@ class OutcomeRecord {
       acceptanceNote: acceptanceNote ?? this.acceptanceNote,
       reworkCount: reworkCount ?? this.reworkCount,
       attachmentName: attachmentName,
+      kind: kind,
+      rawStatus: rawStatus ?? this.rawStatus,
+      dueAtRaw: dueAtRaw ?? this.dueAtRaw,
+      scheduledAt: scheduledAt,
+      scheduledAtRaw: scheduledAtRaw,
+      updatedAt: updatedAt,
+      acceptedAt: acceptedAt,
+      summary: summary,
+      urgency: urgency,
+      parentOutcomeId: parentOutcomeId,
+      triageStatus: triageStatus,
+      currentContractRevision: currentContractRevision,
+      pendingContractRevision: pendingContractRevision,
+      contractRevisionStatus: contractRevisionStatus,
+      planningActive: planningActive,
+      planningFailed: planningFailed,
+      actionableHumanCount: actionableHumanCount,
+      serverRevision: serverRevision,
+      tags: tags,
     );
   }
 }
@@ -1172,6 +1273,13 @@ class PluginWorkItem {
     required this.acknowledgedRevision,
     required this.history,
     required this.updatedAt,
+    this.state = 'working',
+    this.attention,
+    this.needsMeVisible = true,
+    this.detail,
+    this.workspace,
+    this.agentType,
+    this.outcomeId,
   });
 
   final String id;
@@ -1181,8 +1289,24 @@ class PluginWorkItem {
   final int acknowledgedRevision;
   final List<LocalizedText> history;
   final DateTime updatedAt;
+  final String state;
+  final String? attention;
+  final bool needsMeVisible;
+  final String? detail;
+  final String? workspace;
+  final String? agentType;
+  final String? outcomeId;
 
   bool get acknowledged => acknowledgedRevision >= revision;
+
+  /// Matches desktop `PluginActivity.tsx` `needsAttention(item)`.
+  bool get needsAttention =>
+      attention != null && attention!.isNotEmpty && needsMeVisible && revision != acknowledgedRevision;
+
+  bool get isRunning => !needsAttention && state == 'working';
+
+  bool get isCompleted =>
+      !needsAttention && const <String>{'completed', 'ended', 'interrupted', 'failed'}.contains(state);
 
   PluginWorkItem copyWith({int? acknowledgedRevision}) => PluginWorkItem(
         id: id,
@@ -1192,6 +1316,13 @@ class PluginWorkItem {
         acknowledgedRevision: acknowledgedRevision ?? this.acknowledgedRevision,
         history: history,
         updatedAt: updatedAt,
+        state: state,
+        attention: attention,
+        needsMeVisible: needsMeVisible,
+        detail: detail,
+        workspace: workspace,
+        agentType: agentType,
+        outcomeId: outcomeId,
       );
 }
 

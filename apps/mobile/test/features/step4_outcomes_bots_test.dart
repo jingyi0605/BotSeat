@@ -2,10 +2,13 @@
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/bot_details/bot_memory_and_library_screens.dart';
 import 'package:botseat_mobile/features/bot_details/bot_settings_screen.dart';
+import 'package:botseat_mobile/features/outcomes/goal_model.dart';
 import 'package:botseat_mobile/features/outcomes/outcome_sub_screens.dart';
 import 'package:botseat_mobile/features/outcomes/outcomes_store.dart';
 import 'package:botseat_mobile/features/outcomes/outcomes_workspace_screen.dart';
+import 'package:botseat_mobile/features/outcomes/widgets/workspace_kit.dart';
 import 'package:botseat_mobile/features/routines/routines_screens.dart';
+import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
@@ -63,22 +66,166 @@ void main() {
 
       expect(byKey('goals-tab'), findsOneWidget);
       expect(byKey('outcomes-intake-button'), findsOneWidget);
+      expect(
+        find.descendant(of: byKey('outcomes-bottom-bar'), matching: byKey('outcomes-intake-button')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: find.byType(FloatingTopCapsuleBar), matching: byKey('outcomes-intake-button')),
+        findsOneWidget,
+      );
+      expect(find.byType(PageTitlePill), findsNothing);
+      expect(find.byType(GlassTitlePill), findsNothing);
       expectGlassBudget(tester);
 
       await tapAndPump(tester, _tab('日历'));
       expect(byKey('calendar-tab'), findsOneWidget);
       expect(byKey('goals-tab'), findsNothing);
       expect(byKey('calendar-disabled'), findsNothing);
+      expect(
+        find.descendant(of: find.byType(FloatingTopCapsuleBar), matching: byKey('outcomes-intake-button')),
+        findsOneWidget,
+      );
+      expect(byKey('calendar-month-title'), findsOneWidget);
+      expect(find.byType(PageTitlePill), findsNothing);
+      expect(find.byType(GlassTitlePill), findsNothing);
       expectGlassBudget(tester);
 
       await tapAndPump(tester, _tab('资料库'));
       expect(byKey('library-tab'), findsOneWidget);
       expect(byKey('calendar-tab'), findsNothing);
       expect(byKey('library-disabled'), findsNothing);
+      expect(
+        find.descendant(of: find.byType(FloatingTopCapsuleBar), matching: byKey('outcomes-intake-button')),
+        findsOneWidget,
+      );
+      expect(find.byType(PageTitlePill), findsNothing);
+      expect(find.byType(GlassTitlePill), findsNothing);
       expectGlassBudget(tester);
 
       await tapAndPump(tester, _tab('目标'));
       expect(byKey('goals-tab'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('live goals page aligns metrics, grouping and localized labels with desktop', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = AppController(seed: AppSeed.empty(), connectionMode: ConnectionMode.liveBackend);
+      controller.applyBots(const <BotProfile>[
+        BotProfile(
+          id: 'bot-xuetu',
+          name: LocalizedText.same('雪兔'),
+          avatar: BotAvatarSpec(BotAvatarColor.blue, BotAvatarShape.round),
+          description: LocalizedText.same('主助手'),
+        ),
+      ]);
+      final now = DateTime.now();
+      final tomorrow = DateTime(now.year, now.month, now.day + 2);
+      final tomorrowIso = '${tomorrow.year}-${tomorrow.month.toString().padLeft(2, '0')}-${tomorrow.day.toString().padLeft(2, '0')}';
+
+      final records = <OutcomeRecord>[
+        parseOutcomeRecordFromWire(<String, Object?>{
+          'id': 'oc-g01',
+          'kind': 'standard',
+          'title': '【QA1224 G01】备份方案选型建议',
+          'status': 'accepted',
+          'botId': 'bot-xuetu',
+          'currentContractRevision': 1,
+          'acceptedAt': now.toUtc().toIso8601String(),
+          'updatedAt': now.toUtc().toIso8601String(),
+        }),
+        parseOutcomeRecordFromWire(<String, Object?>{
+          'id': 'oc-g02',
+          'kind': 'standard',
+          'title': '【QA1224 G02】海棠实验室现场网络验收',
+          'status': 'accepted',
+          'botId': 'bot-xuetu',
+          'currentContractRevision': 1,
+          'acceptedAt': now.toUtc().toIso8601String(),
+          'updatedAt': now.toUtc().toIso8601String(),
+        }),
+        parseOutcomeRecordFromWire(<String, Object?>{
+          'id': 'oc-t01',
+          'kind': 'todo',
+          'title': '【QA1224 T01】核对海棠实验室的服务费到期日',
+          'status': 'open',
+          'dueAt': tomorrowIso,
+          'updatedAt': now.toUtc().toIso8601String(),
+        }),
+        parseOutcomeRecordFromWire(<String, Object?>{
+          'id': 'oc-run',
+          'kind': 'standard',
+          'title': '推进中的目标',
+          'status': 'running',
+          'botId': 'bot-xuetu',
+          'updatedAt': now.toUtc().toIso8601String(),
+        }),
+        parseOutcomeRecordFromWire(<String, Object?>{
+          'id': 'oc-human-blocked',
+          'kind': 'standard',
+          'title': '依赖未就绪的人工任务目标',
+          'status': 'human_action_pending',
+          'actionableHumanCount': 0,
+          'botId': 'bot-xuetu',
+          'updatedAt': now.toUtc().toIso8601String(),
+        }),
+        parseOutcomeRecordFromWire(<String, Object?>{
+          'id': 'oc-approve',
+          'kind': 'standard',
+          'title': '待批准合同目标',
+          'status': 'pending_approval',
+          'pendingContractRevision': 2,
+          'botId': 'bot-xuetu',
+          'updatedAt': now.toUtc().toIso8601String(),
+        }),
+      ];
+
+      LiveBackendService.applyDesktopAlignedOutcomes(
+        controller: controller,
+        records: records,
+        pluginWork: const <PluginWorkItem>[],
+        now: now,
+      );
+
+      final store = OutcomesStore.of(controller);
+      // Zero preview seed leakage in live mode.
+      expect(store.outcomeById('oc-vendor'), isNull);
+      expect(store.pluginWork, isEmpty);
+      expect(controller.needsMeCount, 1);
+
+      await pumpRoute(tester, controller, AppRoutes.outcomes);
+
+      // Metric tiles match Desktop: 1 Needs Me, 2 In Progress (running + non-actionable human_action_pending),
+      // 2 Accepted, 5 All Goals (todo excluded from goals count).
+      expect(find.descendant(of: byKey('stat-needs-me'), matching: find.text('1')), findsOneWidget);
+      expect(find.descendant(of: byKey('stat-in-progress'), matching: find.text('2')), findsOneWidget);
+      expect(find.descendant(of: byKey('stat-accepted'), matching: find.text('2')), findsOneWidget);
+      expect(find.descendant(of: byKey('stat-all-goals'), matching: find.text('5')), findsOneWidget);
+
+      // Accepted goals are collapsed under Recently Completed, not shown in In Progress.
+      expect(byKey('outcome-row-oc-g01'), findsNothing);
+      expect(byKey('outcome-row-oc-run'), findsOneWidget);
+      // Future open todo appears in Upcoming, not Needs Me.
+      expect(byKey('outcome-row-oc-t01'), findsOneWidget);
+      // Raw English wire status strings must never be displayed directly.
+      expect(find.text('open'), findsNothing);
+      expect(find.text('accepted'), findsNothing);
+
+      // Expanding Recently Completed reveals accepted goals.
+      await tester.ensureVisible(byKey('goals-recent-toggle'));
+      await tapAndPump(tester, byKey('goals-recent-toggle'));
+      expect(byKey('outcome-row-oc-g01'), findsOneWidget);
+      expect(byKey('outcome-row-oc-g02'), findsOneWidget);
+
+      // Switching to All Records shows all 6 real records with localized labels.
+      await tapAndPump(tester, find.descendant(of: byKey('goals-segments'), matching: find.text('全部记录')));
+      expect(byKey('record-oc-g01'), findsOneWidget);
+      expect(byKey('record-oc-t01'), findsOneWidget);
+      expect(find.text('已验收'), findsWidgets);
+      expect(find.text('未完成'), findsWidgets);
+      expect(find.text('open'), findsNothing);
+      expect(find.text('accepted'), findsNothing);
       expect(tester.takeException(), isNull);
       await disposeApp(tester, controller);
     });

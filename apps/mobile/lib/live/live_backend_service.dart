@@ -10,6 +10,8 @@ import '../bridge/rust_loader.dart';
 import '../bridge/types.dart' as ffi_types;
 import '../design_system/design_system.dart';
 import '../features/auth/sign_in_screen.dart';
+import '../features/outcomes/goal_model.dart';
+import '../features/outcomes/outcomes_store.dart';
 import '../features/outbox/outbox_store.dart' as ui_outbox;
 import '../l10n/app_strings.dart';
 import '../state/app_state.dart';
@@ -139,8 +141,7 @@ class LiveBackendService extends ChangeNotifier {
       await Future.wait<void>(<Future<void>>[
         _syncSidebarLayout(),
         _syncGroups(),
-        _syncNeedsMe(),
-        _syncOutcomes(),
+        _syncOutcomesAndPluginWork(),
         _syncSchedule(),
         _syncLibrary(),
         _syncPlugins(),
@@ -261,7 +262,7 @@ class LiveBackendService extends ChangeNotifier {
         if (active != null) {
           await loadChannelHistory(active);
         }
-        await _syncNeedsMe();
+        await _syncOutcomesAndPluginWork();
         await syncOutboxFromCore();
       }
     });
@@ -1483,59 +1484,284 @@ class LiveBackendService extends ChangeNotifier {
     }
   }
 
-  Future<void> _syncNeedsMe() async {
+  /// Refreshes outcomes and plugin work from the server using desktop's exact
+  /// pagination, grouping, and attention rules.
+  Future<void> refreshOutcomes() => _syncOutcomesAndPluginWork();
+
+  /// Fetches full outcome detail (`GET /api/v0/outcomes/{id}`) and stores it
+  /// in [OutcomesStore].
+  Future<OutcomeRecord?> fetchOutcomeDetail(String outcomeId) async {
+    if (!controller.isLive) return OutcomesStore.of(controller).outcomeById(outcomeId);
     try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/needs-me');
+      final raw = await ffi.apiRequest(
+        method: 'GET',
+        apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}',
+      );
       final decoded = jsonDecode(raw);
-      final list = decoded is Map
-          ? (decoded['items'] as List? ?? decoded['queue'] as List? ?? const <dynamic>[])
-          : (decoded is List ? decoded : const <dynamic>[]);
-      final items = <NeedsMeItem>[
-        for (final m in list.whereType<Map>())
-          NeedsMeItem(
-            id: (m['id'] ?? '').toString(),
-            kind: _parseNeedsMeKind((m['kind'] ?? m['type'] ?? m['zone'] ?? '').toString()),
-            title: LocalizedText.same((m['title'] ?? m['summary'] ?? '待处理项').toString()),
-            meta: LocalizedText.same((m['detail'] ?? m['meta'] ?? m['botName'] ?? '').toString()),
-            botId: m['botId']?.toString(),
-          ),
-      ];
-      controller.applyNeedsMe(items);
-    } catch (_) {
-      // Never leave stale demo needs-me items when live server returns error/empty.
-      controller.applyNeedsMe(const <NeedsMeItem>[]);
+      if (decoded is! Map) return null;
+      final record = parseOutcomeRecordFromWire(decoded);
+      OutcomesStore.of(controller).upsertLiveOutcome(record);
+      return record;
+    } catch (err) {
+      debugPrint('[LiveBackendService] fetchOutcomeDetail($outcomeId) failed: $err');
+      return OutcomesStore.of(controller).outcomeById(outcomeId);
     }
   }
 
-  Future<void> _syncOutcomes() async {
-    try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/outcomes');
-      final decoded = jsonDecode(raw);
-      final list = decoded is Map
-          ? (decoded['outcomes'] as List? ?? decoded['items'] as List? ?? const <dynamic>[])
-          : (decoded is List ? decoded : const <dynamic>[]);
-      final outcomes = <OutcomeSummary>[
-        for (final o in list.whereType<Map>())
-          OutcomeSummary(
-            id: (o['id'] ?? '').toString(),
-            title: LocalizedText.same((o['title'] ?? '未命名目标').toString()),
-            status: LocalizedText.same((o['status'] ?? 'running').toString()),
-            stepsDone: (o['completedSteps'] as num?)?.toInt() ?? 0,
-            stepsTotal: ((o['totalSteps'] as num?)?.toInt() ?? 1).clamp(1, 99),
-            due: _formatIsoShort(o['dueAt']?.toString()),
-            botId: o['botId']?.toString(),
-          ),
-      ];
-      controller.applyOutcomes(
-        outcomes,
-        OutcomeStats(
-          needsMe: controller.needsMeCount,
-          inProgress: outcomes.length,
-          dueThisWeek: outcomes.length,
-          doneThisWeek: 0,
+  Future<void> completeOutcomeTodo(String outcomeId) async {
+    if (!controller.isLive) return;
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/actions',
+      bodyJson: jsonEncode(<String, Object?>{
+        'action': 'complete',
+        'clientRequestId': 'mob-complete-${DateTime.now().microsecondsSinceEpoch}',
+      }),
+    );
+    await _syncOutcomesAndPluginWork();
+  }
+
+  Future<void> updateOutcomeDueDate(String outcomeId, DateTime due) async {
+    if (!controller.isLive) return;
+    await ffi.apiRequest(
+      method: 'PUT',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/due',
+      bodyJson: jsonEncode(<String, Object?>{
+        'dueAt': due.toUtc().toIso8601String(),
+        'clientRequestId': 'mob-due-${DateTime.now().microsecondsSinceEpoch}',
+      }),
+    );
+    await _syncOutcomesAndPluginWork();
+  }
+
+  Future<void> convertOutcomeToGoal(String outcomeId, int expectedRevision) async {
+    if (!controller.isLive) return;
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/outcomes/${Uri.encodeComponent(outcomeId)}/convert',
+      bodyJson: jsonEncode(<String, Object?>{
+        'targetKind': 'standard',
+        'expectedRevision': expectedRevision,
+        'autoPlan': true,
+        'clientRequestId': 'mob-convert-${DateTime.now().microsecondsSinceEpoch}',
+      }),
+    );
+    await _syncOutcomesAndPluginWork();
+  }
+
+  Future<void> acknowledgePluginWork(String id, int revision) async {
+    if (!controller.isLive) return;
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/plugin-work/${Uri.encodeComponent(id)}/acknowledge',
+      bodyJson: jsonEncode(<String, Object?>{'revision': revision}),
+    );
+    await _syncOutcomesAndPluginWork();
+  }
+
+  Future<void> submitOutcomeIntake(String text) async {
+    if (!controller.isLive) return;
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/outcomes/intake',
+      bodyJson: jsonEncode(<String, Object?>{
+        'text': text,
+        'clientRequestId': 'mob-intake-${DateTime.now().microsecondsSinceEpoch}',
+      }),
+    );
+    await _syncOutcomesAndPluginWork();
+  }
+
+  /// Parses raw `GET /api/v0/plugin-work?includeAll=true` JSON into [PluginWorkItem]s
+  /// using desktop's `PluginActivity.tsx` semantics.
+  @visibleForTesting
+  static List<PluginWorkItem> parsePluginWorkJson(String rawJson) {
+    final decoded = jsonDecode(rawJson);
+    final list = decoded is Map
+        ? (decoded['items'] as List? ?? decoded['pluginWork'] as List? ?? const <dynamic>[])
+        : (decoded is List ? decoded : const <dynamic>[]);
+    final out = <PluginWorkItem>[];
+    for (final raw in list.whereType<Map>()) {
+      final plugin = (raw['plugin'] ?? '').toString().trim();
+      final summary = raw['summary'] is Map ? raw['summary'] as Map : null;
+      if (plugin.isEmpty || summary == null) continue;
+      final id = (raw['id'] ?? 'pw-${out.length}').toString();
+      final title = (summary['title'] ?? plugin).toString().trim();
+      final detail = summary['detail']?.toString().trim();
+      final workspace = summary['workspace']?.toString().trim();
+      final rev = (summary['revision'] as num?)?.toInt() ?? 1;
+      final ackRev = (summary['acknowledgedRevision'] as num?)?.toInt() ?? 0;
+      final needsMeVisible = summary['needsMeVisible'] != false;
+      final attention = raw['attention']?.toString().trim();
+      final state = (raw['state'] ?? 'working').toString().trim().toLowerCase();
+      final updatedAt = DateTime.tryParse((raw['updatedAt'] ?? '').toString())?.toLocal() ?? DateTime.now();
+      out.add(
+        PluginWorkItem(
+          id: id,
+          plugin: LocalizedText.same(plugin.toUpperCase()),
+          title: LocalizedText.same(title.isEmpty ? plugin : title),
+          revision: rev,
+          acknowledgedRevision: ackRev,
+          history: detail != null && detail.isNotEmpty ? <LocalizedText>[LocalizedText.same(detail)] : const <LocalizedText>[],
+          updatedAt: updatedAt,
+          state: state,
+          attention: (attention != null && attention.isNotEmpty) ? attention : null,
+          needsMeVisible: needsMeVisible,
+          detail: detail,
+          workspace: workspace,
+          agentType: raw['agentType']?.toString(),
+          outcomeId: summary['outcomeId']?.toString(),
         ),
       );
-    } catch (_) {}
+    }
+    return out;
+  }
+
+  /// Applies parsed server outcomes and plugin work to both [OutcomesStore] and
+  /// [AppController] using desktop's exact `groupOutcomesLikeDesktop` rules.
+  @visibleForTesting
+  static void applyDesktopAlignedOutcomes({
+    required AppController controller,
+    required List<OutcomeRecord> records,
+    required List<PluginWorkItem> pluginWork,
+    DateTime? now,
+  }) {
+    final clock = now ?? DateTime.now();
+    final store = OutcomesStore.of(controller);
+    store.applyLiveOutcomes(records);
+    store.applyLivePluginWork(pluginWork);
+
+    final grouped = groupOutcomesLikeDesktop(records, clock);
+    final pluginAttention = pluginWork.where((w) => w.needsAttention).toList(growable: false);
+    final pluginRunning = pluginWork.where((w) => w.isRunning).toList(growable: false);
+
+    final needsMeItems = <NeedsMeItem>[
+      for (final o in grouped.needsMe)
+        NeedsMeItem(
+          id: o.id,
+          kind: _needsMeKindForOutcome(o),
+          title: o.title,
+          meta: outcomeStatusLabel(o, now: clock),
+          botId: o.botId.isEmpty ? null : o.botId,
+        ),
+      for (final w in pluginAttention)
+        NeedsMeItem(
+          id: 'pw:${w.id}',
+          kind: NeedsMeKind.decision,
+          title: w.title,
+          meta: w.plugin,
+        ),
+    ];
+    controller.applyNeedsMe(needsMeItems);
+
+    final weekEnd = shiftGoalDays(clock, 7);
+    final dueThisWeek = records.where((o) {
+      if (isFinishedOutcome(o)) return false;
+      final ts = outcomeWhenTimestamp(o);
+      return ts != null && !ts.isBefore(clock) && ts.isBefore(weekEnd);
+    }).length;
+
+    final inProgressSummaries = <OutcomeSummary>[
+      for (final o in grouped.inProgress)
+        OutcomeSummary(
+          id: o.id,
+          title: o.title,
+          status: outcomeStatusLabel(o, now: clock),
+          stepsDone: o.stepsDone,
+          stepsTotal: o.stepsTotal,
+          due: _formatOptionalDate(outcomeWhenDate(o), outcomeWhenRaw(o)),
+          botId: o.botId.isEmpty ? null : o.botId,
+        ),
+    ];
+
+    controller.applyOutcomes(
+      inProgressSummaries,
+      OutcomeStats(
+        needsMe: needsMeItems.length,
+        inProgress: grouped.inProgress.length + pluginRunning.length,
+        dueThisWeek: dueThisWeek,
+        doneThisWeek: grouped.recentDone.length,
+        acceptedGoals: grouped.acceptedGoalsCount,
+        allGoals: grouped.goals.length,
+      ),
+    );
+  }
+
+  static NeedsMeKind _needsMeKindForOutcome(OutcomeRecord o) {
+    if (outcomeNeedsApproval(o)) return NeedsMeKind.approval;
+    if (o.rawStatus == 'decision_pending' || o.rawStatus == 'human_action_pending') return NeedsMeKind.decision;
+    if (o.rawStatus == 'review_pending' || o.rawStatus == 'pending_acceptance') return NeedsMeKind.acceptance;
+    return NeedsMeKind.todo;
+  }
+
+  static LocalizedText _formatOptionalDate(DateTime? dt, String? raw) {
+    if (dt == null) return const LocalizedText.same('');
+    final hasClock = raw != null && raw.trim().length > 10;
+    final clock = hasClock ? ' ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}' : '';
+    return LocalizedText.same('${dt.month}/${dt.day}$clock');
+  }
+
+  Future<void> _syncOutcomesAndPluginWork() async {
+    try {
+      final rawItems = <Map>[];
+      String? cursor;
+      for (var page = 0; page < 10; page++) {
+        final query = cursor == null || cursor.isEmpty
+            ? 'includeArchived=true&limit=100'
+            : 'includeArchived=true&limit=100&cursor=${Uri.encodeQueryComponent(cursor)}';
+        final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/outcomes?$query');
+        final decoded = jsonDecode(raw);
+        final list = decoded is Map
+            ? (decoded['items'] as List? ?? decoded['outcomes'] as List? ?? const <dynamic>[])
+            : (decoded is List ? decoded : const <dynamic>[]);
+        rawItems.addAll(list.whereType<Map>());
+        final next = decoded is Map ? decoded['nextCursor']?.toString() : null;
+        if (next == null || next.isEmpty) break;
+        cursor = next;
+      }
+
+      // Match desktop `api-client.ts`: reconcile ambiguous `human_action_pending` summaries.
+      final records = <OutcomeRecord>[];
+      for (final row in rawItems) {
+        var parsed = parseOutcomeRecordFromWire(row);
+        final needsReconcile = parsed.kind == 'standard' &&
+            parsed.rawStatus == 'human_action_pending' &&
+            parsed.pendingContractRevision == null &&
+            parsed.actionableHumanCount == null &&
+            (row['workItems'] is! List || (row['workItems'] as List).isEmpty);
+        if (needsReconcile && parsed.id.isNotEmpty) {
+          try {
+            final detailRaw = await ffi.apiRequest(
+              method: 'GET',
+              apiPath: '/api/v0/outcomes/${Uri.encodeComponent(parsed.id)}',
+            );
+            final detailDecoded = jsonDecode(detailRaw);
+            if (detailDecoded is Map) {
+              parsed = parseOutcomeRecordFromWire(detailDecoded);
+            }
+          } catch (_) {}
+        }
+        records.add(parsed);
+      }
+
+      List<PluginWorkItem> pluginWork = const <PluginWorkItem>[];
+      if (!controller.enterpriseFailClosed) {
+        try {
+          final pwRaw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/plugin-work?includeAll=true');
+          pluginWork = parsePluginWorkJson(pwRaw);
+        } catch (_) {
+          pluginWork = const <PluginWorkItem>[];
+        }
+      }
+
+      applyDesktopAlignedOutcomes(
+        controller: controller,
+        records: records,
+        pluginWork: pluginWork,
+      );
+    } catch (err) {
+      debugPrint('[LiveBackendService] _syncOutcomesAndPluginWork failed: $err');
+    }
   }
 
   Future<void> _syncSchedule() async {
@@ -1908,14 +2134,6 @@ class LiveBackendService extends ChangeNotifier {
     if (count >= 1000000) return '${(count / 1000000).toStringAsFixed(1)}M';
     if (count >= 1000) return '${(count / 1000).toStringAsFixed(1)}K';
     return '$count';
-  }
-
-  static NeedsMeKind _parseNeedsMeKind(String raw) {
-    final s = raw.toLowerCase();
-    if (s.contains('approv')) return NeedsMeKind.approval;
-    if (s.contains('decis')) return NeedsMeKind.decision;
-    if (s.contains('accept') || s.contains('review')) return NeedsMeKind.acceptance;
-    return NeedsMeKind.todo;
   }
 
   static LibraryKind _parseLibraryKind(String? extension, String mime) {

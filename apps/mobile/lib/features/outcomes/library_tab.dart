@@ -96,10 +96,11 @@ Future<void> openLibraryEntry(BuildContext context, LibraryEntry entry) async {
 
 /// Library tab (mockup `10-library.html`).
 class LibraryTab extends StatefulWidget {
-  const LibraryTab({super.key, required this.bottomBar, required this.onOpenTab, this.enabled = true});
+  const LibraryTab({super.key, required this.bottomBar, required this.onOpenTab, this.onAdd, this.enabled = true});
 
   final Widget bottomBar;
   final ValueChanged<OutcomesTab> onOpenTab;
+  final VoidCallback? onAdd;
 
   /// False when `library/entries` is unavailable (404 / feature off).
   final bool enabled;
@@ -275,7 +276,16 @@ class _LibraryTabState extends State<LibraryTab> with NoticeState<LibraryTab> {
         bottomBar: widget.bottomBar,
         bottomBarHeight: BotSeatMetrics.tabCapsuleHeight,
         leading: const GlassBackButton(),
-        title: PageTitlePill(s.library),
+        trailing: <Widget>[
+          if (widget.onAdd != null)
+            GlassIconCapsuleButton(
+              key: const ValueKey<String>('outcomes-intake-button'),
+              icon: BotSeatIcons.plus,
+              semanticLabel: s.tr('智能收集', 'Smart capture'),
+              haptic: HapticEffect.mediumImpact,
+              onPressed: widget.onAdd,
+            ),
+        ],
         children: <Widget>[
           EmptyStateCard(
             key: const ValueKey<String>('library-disabled'),
@@ -304,7 +314,6 @@ class _LibraryTabState extends State<LibraryTab> with NoticeState<LibraryTab> {
       bottomBar: widget.bottomBar,
       bottomBarHeight: BotSeatMetrics.tabCapsuleHeight,
       leading: const GlassBackButton(),
-      title: PageTitlePill(s.library),
       trailing: <Widget>[
         GlassIconCapsuleButton(
           key: const ValueKey<String>('library-filter-button'),
@@ -312,6 +321,14 @@ class _LibraryTabState extends State<LibraryTab> with NoticeState<LibraryTab> {
           semanticLabel: s.tr('筛选', 'Filter'),
           onPressed: () => _chooseBot(app),
         ),
+        if (widget.onAdd != null)
+          GlassIconCapsuleButton(
+            key: const ValueKey<String>('outcomes-intake-button'),
+            icon: BotSeatIcons.plus,
+            semanticLabel: s.tr('智能收集', 'Smart capture'),
+            haptic: HapticEffect.mediumImpact,
+            onPressed: widget.onAdd,
+          ),
       ],
       children: <Widget>[
         SearchPillField(

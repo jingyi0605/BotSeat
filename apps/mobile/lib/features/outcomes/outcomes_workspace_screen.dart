@@ -34,6 +34,7 @@ class OutcomesWorkspaceScreen extends StatefulWidget {
   const OutcomesWorkspaceScreen({
     super.key,
     this.initialTab = OutcomesTab.goals,
+    this.initialGoalsSegment = GoalsSegment.overview,
     this.calendarEnabled = true,
     this.libraryEnabled = true,
     this.enableSwipeBack = true,
@@ -42,6 +43,7 @@ class OutcomesWorkspaceScreen extends StatefulWidget {
   });
 
   final OutcomesTab initialTab;
+  final GoalsSegment initialGoalsSegment;
 
   /// False when the server reports the calendar feature off (404 / disabled).
   final bool calendarEnabled;
@@ -109,26 +111,35 @@ class OutcomesWorkspaceScreenState extends State<OutcomesWorkspaceScreen> {
             onChanged: (i) => selectTab(OutcomesTab.values[i]),
           ),
         ),
-        GlassIconCapsuleButton(
-          key: const ValueKey<String>('outcomes-intake-button'),
-          icon: BotSeatIcons.plus,
-          iconSize: 24,
-          size: BotSeatMetrics.tabCapsuleHeight,
-          semanticLabel: s.tr('智能收集', 'Smart capture'),
-          haptic: HapticEffect.mediumImpact,
-          onPressed: _openIntake,
-        ),
       ],
     );
 
     final Widget page;
     switch (_tab) {
       case OutcomesTab.goals:
-        page = GoalsTab(key: const ValueKey<String>('goals-tab'), bottomBar: bottomBar, onOpenTab: selectTab);
+        page = GoalsTab(
+          key: const ValueKey<String>('goals-tab'),
+          bottomBar: bottomBar,
+          onOpenTab: selectTab,
+          onAdd: _openIntake,
+          initialSegment: widget.initialGoalsSegment,
+        );
       case OutcomesTab.calendar:
-        page = CalendarTab(key: const ValueKey<String>('calendar-tab'), bottomBar: bottomBar, enabled: widget.calendarEnabled, onOpenTab: selectTab);
+        page = CalendarTab(
+          key: const ValueKey<String>('calendar-tab'),
+          bottomBar: bottomBar,
+          enabled: widget.calendarEnabled,
+          onOpenTab: selectTab,
+          onAdd: _openIntake,
+        );
       case OutcomesTab.library:
-        page = LibraryTab(key: const ValueKey<String>('library-tab'), bottomBar: bottomBar, enabled: widget.libraryEnabled, onOpenTab: selectTab);
+        page = LibraryTab(
+          key: const ValueKey<String>('library-tab'),
+          bottomBar: bottomBar,
+          enabled: widget.libraryEnabled,
+          onOpenTab: selectTab,
+          onAdd: _openIntake,
+        );
     }
 
     return GlassBudgetScope(

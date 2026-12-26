@@ -17,6 +17,7 @@ import '../features/conversation/create_conversation_screen.dart';
 import '../features/directory/directory_screen.dart';
 import '../features/marketplace/marketplace_screen.dart';
 import '../features/outbox/outbox_screen.dart';
+import '../features/outcomes/goals_tab.dart';
 import '../features/outcomes/outcomes_workspace_screen.dart';
 import '../features/plugins/plugins_screen.dart';
 import '../features/rich_media/document_viewer_screen.dart';
@@ -80,6 +81,8 @@ abstract final class AppRouter {
           side: DrawerSide.outcomes,
           builder: (_) => OutcomesWorkspaceScreen(
             initialTab: OutcomesTabX.parse(match.query['tab']),
+            initialGoalsSegment:
+                match.query['tab'] == 'needs-me' ? GoalsSegment.needsMe : GoalsSegment.overview,
             deepLinkOutcomeId: match.query['outcome'],
             deepLinkDecisionId: match.query['decision'],
           ),

@@ -1,9 +1,13 @@
+import 'dart:async';
+
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
 
 import '../settings/shell_kit.dart';
+import 'goal_model.dart';
 import 'outcomes_store.dart';
 
 /// `NewOutcomeScreen` — smart capture with optional attachment, multi-item
@@ -36,9 +40,21 @@ class _NewOutcomeScreenState extends State<NewOutcomeScreen> {
     });
   }
 
-  void _confirm(OutcomesStore store) {
+  Future<void> _confirm(AppController app, OutcomesStore store) async {
     final draft = _draft;
     if (draft == null) return;
+    if (app.isLive) {
+      final live = LiveBackendService.maybeOf(app);
+      if (live != null) {
+        try {
+          await live.submitOutcomeIntake(_input.text.trim());
+          if (mounted) Navigator.of(context).pop();
+        } catch (err) {
+          if (mounted) setState(() => _error = err.toString());
+        }
+        return;
+      }
+    }
     try {
       store.confirmIntake(draft);
       Navigator.of(context).pop();
@@ -125,7 +141,7 @@ class _NewOutcomeScreenState extends State<NewOutcomeScreen> {
             child: PrimaryActionPill(
               key: const ValueKey<String>('intake-confirm-btn'),
               label: s.tr('确认创建', 'Confirm & Create'),
-              onPressed: () => _confirm(store),
+              onPressed: () => _confirm(app, store),
             ),
           ),
         ],
@@ -149,6 +165,22 @@ class _OutcomeDetailScreenState extends State<OutcomeDetailScreen> {
   final TextEditingController _reworkInput = TextEditingController();
   int _transcriptLimit = 6;
   String? _error;
+  bool _loadedLiveDetail = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_loadedLiveDetail) {
+      _loadedLiveDetail = true;
+      final app = AppScope.read(context);
+      if (app.isLive) {
+        final live = LiveBackendService.maybeOf(app);
+        if (live != null) {
+          unawaited(live.fetchOutcomeDetail(widget.outcomeId));
+        }
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -186,6 +218,15 @@ class _OutcomeDetailScreenState extends State<OutcomeDetailScreen> {
           );
         }
         final latest = o.revisions.last;
+        final isLiveRecord = app.isLive || store.hasLiveOutcomes;
+        final statusText = isLiveRecord
+            ? outcomeStatusLabel(o, recordView: true, now: store.now).resolve(s.locale)
+            : o.phase.label.resolve(s.locale);
+        final statusTone = isLiveRecord ? outcomeStatusTone(o, now: store.now) : o.phase.tone;
+        final subtitleParts = <String>[
+          if (o.stepsTotal > 0) '${o.stepsDone}/${o.stepsTotal}',
+          if (latest.summary.resolve(s.locale).trim().isNotEmpty) latest.summary.resolve(s.locale),
+        ];
         return ShellPage(
           title: o.title.resolve(s.locale),
           children: <Widget>[
@@ -194,8 +235,8 @@ class _OutcomeDetailScreenState extends State<OutcomeDetailScreen> {
               children: <Widget>[
                 GroupedRow(
                   title: o.title.resolve(s.locale),
-                  subtitle: '${o.stepsDone}/${o.stepsTotal} · ${latest.summary.resolve(s.locale)}',
-                  trailing: StatusPill(label: o.phase.label.resolve(s.locale), tone: o.phase.tone),
+                  subtitle: subtitleParts.join(' · '),
+                  trailing: StatusPill(label: statusText, tone: statusTone),
                 ),
                 for (final clause in latest.clauses) GroupedRow(title: '• ${clause.resolve(s.locale)}'),
               ],

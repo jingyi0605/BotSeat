@@ -13,10 +13,11 @@ enum CalendarViewMode { day, week, month, agenda }
 
 /// Calendar tab (mockup `09-calendar.html`).
 class CalendarTab extends StatefulWidget {
-  const CalendarTab({super.key, required this.bottomBar, required this.onOpenTab, this.enabled = true});
+  const CalendarTab({super.key, required this.bottomBar, required this.onOpenTab, this.onAdd, this.enabled = true});
 
   final Widget bottomBar;
   final ValueChanged<OutcomesTab> onOpenTab;
+  final VoidCallback? onAdd;
 
   /// False when `GET calendar/capabilities` reports the feature off.
   final bool enabled;
@@ -150,7 +151,16 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
         bottomBar: widget.bottomBar,
         bottomBarHeight: BotSeatMetrics.tabCapsuleHeight,
         leading: const GlassBackButton(),
-        title: PageTitlePill(s.calendar),
+        trailing: <Widget>[
+          if (widget.onAdd != null)
+            GlassIconCapsuleButton(
+              key: const ValueKey<String>('outcomes-intake-button'),
+              icon: BotSeatIcons.plus,
+              semanticLabel: s.tr('智能收集', 'Smart capture'),
+              haptic: HapticEffect.mediumImpact,
+              onPressed: widget.onAdd,
+            ),
+        ],
         children: <Widget>[
           EmptyStateCard(
             key: const ValueKey<String>('calendar-disabled'),
@@ -297,17 +307,39 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
         children.addAll(_agendaList(store, today, events));
     }
 
+    final theme = BotSeatTheme.of(context);
     return FeatureScaffold(
       wrapBudget: false,
       scrollKey: const ValueKey<String>('calendar-scroll'),
       bottomBar: widget.bottomBar,
       bottomBarHeight: BotSeatMetrics.tabCapsuleHeight,
+      centerTitle: false,
       leading: const GlassBackButton(),
-      title: PageTitlePill(
-        _monthTitle(month, s),
+      title: GestureDetector(
         key: const ValueKey<String>('calendar-month-title'),
-        trailingIcon: BotSeatIcons.chevronDown,
-        onPressed: () => _pickMonth(store),
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          playHaptic(HapticEffect.lightTap);
+          _pickMonth(store);
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Flexible(
+                child: Text(
+                  _monthTitle(month, s),
+                  style: theme.typography.pageTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 3),
+              Icon(BotSeatIcons.chevronDown, size: 14, color: theme.palette.muted),
+            ],
+          ),
+        ),
       ),
       trailing: <Widget>[
         GlassTextCapsuleButton(
@@ -318,6 +350,14 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
           semanticLabel: s.tr('日历同步设置', 'Calendar sync settings'),
           onPressed: () => Navigator.of(context).pushNamed(AppRoutes.calendarSettings),
         ),
+        if (widget.onAdd != null)
+          GlassIconCapsuleButton(
+            key: const ValueKey<String>('outcomes-intake-button'),
+            icon: BotSeatIcons.plus,
+            semanticLabel: s.tr('智能收集', 'Smart capture'),
+            haptic: HapticEffect.mediumImpact,
+            onPressed: widget.onAdd,
+          ),
       ],
       children: children,
     );
