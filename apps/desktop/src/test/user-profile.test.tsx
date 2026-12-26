@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { TooltipProvider } from "../components/ui";
+import { userInitials } from "../components/brand/UserAvatar";
 import { GeneralSection } from "../features/settings/GeneralSection";
 import { DEFAULT_HOST_PREFS, type HostBridge } from "../lib/host-bridge";
 import { BotSeatApiError } from "../lib/api-client";
@@ -122,5 +123,11 @@ describe("Account card profile editing", () => {
     renderRows(true);
     expect(screen.queryByTestId("settings-profile-name-edit")).toBeNull();
     expect(screen.queryByTestId("settings-profile-avatar-change")).toBeNull();
+  });
+
+  it("shows a single initial: first Chinese character or uppercase letter", () => {
+    expect(userInitials("某某某某")).toBe("某");
+    expect(userInitials("  alice smith ")).toBe("A");
+    expect(userInitials("")).toBe("U");
   });
 });

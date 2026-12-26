@@ -1,12 +1,10 @@
 import { useResolvedAvatarSrc } from "./BotAvatar";
 import { cn } from "../../lib/cn";
 
-/** Two-letter initials used when the user has not uploaded a profile photo. */
+/** Single-character initial (first Chinese character or letter) used without a profile photo. */
 export function userInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "U";
-  if (parts.length === 1) return Array.from(parts[0]).slice(0, 2).join("").toUpperCase();
-  return `${Array.from(parts[0])[0] ?? ""}${Array.from(parts[1])[0] ?? ""}`.toUpperCase();
+  const first = Array.from(name.trim())[0];
+  return first ? first.toUpperCase() : "U";
 }
 
 export interface UserAvatarProps {
