@@ -269,6 +269,66 @@ impl SandboxExecutionDriver for LocalVmDriver {
         }
     }
 
+    async fn read_file_bytes(
+        &self,
+        handle: &SandboxInstanceHandle,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, CoreError> {
+        let base = self.config.workspace_root.join(&handle.bot_id);
+        std::fs::create_dir_all(&base)
+            .map_err(|e| CoreError::unavailable("local_vm_fs_failed", e.to_string()))?;
+        let target = safe_join(&base, path)?;
+        let meta = tokio::fs::metadata(&target).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                CoreError::not_found(
+                    "file_not_found",
+                    format!("File '{path}' does not exist in sandbox workspace"),
+                )
+            } else {
+                CoreError::unavailable("local_vm_fs_failed", e.to_string())
+            }
+        })?;
+        if !meta.is_file() {
+            return Err(CoreError::validation(
+                "invalid_sandbox_file",
+                format!("Path '{path}' is not a regular file"),
+            ));
+        }
+        if meta.len() > max_bytes {
+            return Err(CoreError::validation(
+                "file_too_large",
+                format!(
+                    "File '{path}' ({} bytes) exceeds the {max_bytes} byte limit",
+                    meta.len()
+                ),
+            ));
+        }
+        tokio::fs::read(&target)
+            .await
+            .map_err(|e| CoreError::unavailable("local_vm_fs_failed", e.to_string()))
+    }
+
+    async fn write_file_bytes(
+        &self,
+        handle: &SandboxInstanceHandle,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        let base = self.config.workspace_root.join(&handle.bot_id);
+        std::fs::create_dir_all(&base)
+            .map_err(|e| CoreError::unavailable("local_vm_fs_failed", e.to_string()))?;
+        let target = safe_join(&base, path)?;
+        if let Some(p) = target.parent() {
+            tokio::fs::create_dir_all(p)
+                .await
+                .map_err(|e| CoreError::unavailable("local_vm_fs_failed", e.to_string()))?;
+        }
+        tokio::fs::write(&target, bytes)
+            .await
+            .map_err(|e| CoreError::unavailable("local_vm_fs_failed", e.to_string()))
+    }
+
     async fn browser_call(
         &self,
         handle: &SandboxInstanceHandle,

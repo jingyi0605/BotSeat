@@ -174,6 +174,95 @@ pub trait SandboxExecutionDriver: Send + Sync {
         op: &SandboxFsOp,
     ) -> Result<SandboxFsResult, CoreError>;
 
+    /// Read raw binary bytes of a confined workspace file (up to `max_bytes`).
+    ///
+    /// Concrete local/Docker drivers override this with zero-base64 streaming I/O; the default
+    /// implementation supports text/image `fs_op(ReadFile)` plus a small-file base64 shell
+    /// fallback for remote providers without a dedicated binary endpoint.
+    async fn read_file_bytes(
+        &self,
+        handle: &SandboxInstanceHandle,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, CoreError> {
+        let res = self
+            .fs_op(
+                handle,
+                &SandboxFsOp::ReadFile {
+                    path: path.to_owned(),
+                },
+            )
+            .await?;
+        if res.ok {
+            let bytes = if let Some(b64) = res.content_base64.as_deref() {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| {
+                        CoreError::unavailable(
+                            "sandbox_file_decode_failed",
+                            format!("Invalid base64 returned for '{path}': {e}"),
+                        )
+                    })?
+            } else {
+                res.content.unwrap_or_default().into_bytes()
+            };
+            if bytes.len() as u64 > max_bytes {
+                return Err(CoreError::validation(
+                    "file_too_large",
+                    format!(
+                        "File '{path}' ({} bytes) exceeds the {max_bytes} byte limit",
+                        bytes.len()
+                    ),
+                ));
+            }
+            return Ok(bytes);
+        }
+        let err_text = res.error.unwrap_or_else(|| "ReadFile failed".to_owned());
+        if err_text.contains("valid UTF-8") {
+            return read_binary_via_shell_fallback(self, handle, path, max_bytes).await;
+        }
+        if err_text.contains("No such file") || err_text.contains("not found") {
+            return Err(CoreError::not_found(
+                "file_not_found",
+                format!("File '{path}' does not exist in sandbox"),
+            ));
+        }
+        Err(CoreError::validation(
+            "sandbox_file_read_failed",
+            format!("Could not read '{path}' from sandbox: {err_text}"),
+        ))
+    }
+
+    /// Write raw binary bytes to a confined workspace file.
+    async fn write_file_bytes(
+        &self,
+        handle: &SandboxInstanceHandle,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            let res = self
+                .fs_op(
+                    handle,
+                    &SandboxFsOp::WriteFile {
+                        path: path.to_owned(),
+                        content: text.to_owned(),
+                    },
+                )
+                .await?;
+            if res.ok {
+                return Ok(());
+            }
+            return Err(CoreError::unavailable(
+                "sandbox_file_write_failed",
+                res.error
+                    .unwrap_or_else(|| format!("Failed writing '{path}' to sandbox")),
+            ));
+        }
+        write_binary_via_shell_fallback(self, handle, path, bytes).await
+    }
+
     async fn browser_call(
         &self,
         handle: &SandboxInstanceHandle,
@@ -354,4 +443,136 @@ pub fn build_driver_from_computer(
         })),
     };
     Ok(driver)
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+/// Legacy small-file base64 fallback when talking to an older `botseat-computer` container
+/// or remote sandbox provider that does not expose `/v1/sandbox/file`.
+pub(crate) async fn read_binary_via_shell_fallback<D: SandboxExecutionDriver + ?Sized>(
+    driver: &D,
+    handle: &SandboxInstanceHandle,
+    path: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, CoreError> {
+    // Legacy `botseat-computer` PTY output is capped at 2 MiB; base64 expands bytes by 4/3.
+    const SHELL_FALLBACK_MAX_BYTES: u64 = 1_400_000;
+    let limit = max_bytes.min(SHELL_FALLBACK_MAX_BYTES);
+    let quoted = shell_single_quote(path);
+    let cmd = format!(
+        "if [ ! -f {quoted} ]; then echo 'file_not_found' >&2; exit 4; fi && \
+         size=$(wc -c < {quoted}) && \
+         if [ \"$size\" -gt {limit} ]; then echo 'exceeds_legacy_shell_limit' >&2; exit 3; fi && \
+         base64 < {quoted} | tr -d '\\r\\n'"
+    );
+    let resp = driver
+        .execute_command(
+            handle,
+            &SandboxExecRequest {
+                bot_id: handle.bot_id.clone(),
+                run_id: None,
+                command: cmd,
+                cwd: None,
+                timeout_ms: Some(20_000),
+                channel_id: None,
+                title: None,
+            },
+        )
+        .await?;
+    if resp.exit_code.unwrap_or(-1) != 0 {
+        let stderr = resp.stderr.trim();
+        if stderr.contains("file_not_found") {
+            return Err(CoreError::not_found(
+                "file_not_found",
+                format!("File '{path}' does not exist in sandbox"),
+            ));
+        }
+        if stderr.contains("exceeds_legacy_shell_limit") {
+            return Err(CoreError::validation(
+                "file_too_large",
+                format!(
+                    "File '{path}' exceeds the 1.4 MiB legacy shell transfer fallback; rebuild/update botseat-computer to transfer up to 100 MiB natively"
+                ),
+            ));
+        }
+        return Err(CoreError::unavailable(
+            "sandbox_file_read_failed",
+            if stderr.is_empty() {
+                format!("Failed reading '{path}' from sandbox")
+            } else {
+                stderr.to_owned()
+            },
+        ));
+    }
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(resp.stdout.trim())
+        .map_err(|e| {
+            CoreError::unavailable(
+                "sandbox_file_decode_failed",
+                format!("Failed decoding base64 for '{path}': {e}"),
+            )
+        })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(CoreError::validation(
+            "file_too_large",
+            format!(
+                "File '{path}' ({} bytes) exceeds the {max_bytes} byte limit",
+                bytes.len()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Legacy small-file base64 write fallback for older `botseat-computer` containers or remote
+/// sandbox providers that do not expose `PUT /v1/sandbox/file`.
+pub(crate) async fn write_binary_via_shell_fallback<D: SandboxExecutionDriver + ?Sized>(
+    driver: &D,
+    handle: &SandboxInstanceHandle,
+    path: &str,
+    bytes: &[u8],
+) -> Result<(), CoreError> {
+    const SHELL_WRITE_FALLBACK_MAX_BYTES: usize = 512 * 1024;
+    if bytes.len() > SHELL_WRITE_FALLBACK_MAX_BYTES {
+        return Err(CoreError::validation(
+            "file_too_large",
+            format!(
+                "Binary file '{path}' ({} bytes) exceeds legacy shell write fallback; rebuild/update botseat-computer to transfer up to 100 MiB natively",
+                bytes.len()
+            ),
+        ));
+    }
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let quoted = shell_single_quote(path);
+    let cmd =
+        format!("mkdir -p \"$(dirname {quoted})\" && printf '%s' '{b64}' | base64 -d > {quoted}");
+    let resp = driver
+        .execute_command(
+            handle,
+            &SandboxExecRequest {
+                bot_id: handle.bot_id.clone(),
+                run_id: None,
+                command: cmd,
+                cwd: None,
+                timeout_ms: Some(20_000),
+                channel_id: None,
+                title: None,
+            },
+        )
+        .await?;
+    if resp.exit_code.unwrap_or(-1) != 0 {
+        return Err(CoreError::unavailable(
+            "sandbox_file_write_failed",
+            if resp.stderr.trim().is_empty() {
+                format!("Failed writing '{path}' in sandbox")
+            } else {
+                resp.stderr.trim().to_owned()
+            },
+        ));
+    }
+    Ok(())
 }

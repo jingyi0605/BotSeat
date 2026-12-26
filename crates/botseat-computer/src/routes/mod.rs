@@ -24,11 +24,12 @@ use botseat_core::CoreError;
 use botseat_core::bot::{MAX_AVATAR_BYTES, sniff_avatar_image};
 use botseat_core::enums::SpaceType;
 use botseat_core::execution_env::RuntimeEngineKind;
+use botseat_core::host_bridge::MAX_HOST_FILE_TRANSFER_BYTES;
 use botseat_core::network_policy::ComputerNetworkPolicy;
 use botseat_core::sandbox::{
-    DEFAULT_AWAIT_SHELL_BLOCK_MS, MAX_AWAIT_SHELL_BLOCK_MS, SandboxAwaitShellRequest,
-    SandboxExecRequest, SandboxExecResponse, SandboxFsOp, SandboxFsResult,
-    is_excluded_workspace_path,
+    DEFAULT_AWAIT_SHELL_BLOCK_MS, MAX_AWAIT_SHELL_BLOCK_MS, MAX_SANDBOX_CHAT_FILE_BYTES,
+    SandboxAwaitShellRequest, SandboxExecRequest, SandboxExecResponse, SandboxFsOp,
+    SandboxFsResult, is_excluded_workspace_path,
 };
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -264,6 +265,12 @@ pub fn build_computer_router(state: ComputerAppState) -> Router {
             post(post_sandbox_shell_completions_ack),
         )
         .route("/v1/sandbox/fs", post(post_sandbox_fs))
+        .route(
+            "/v1/sandbox/file",
+            get(get_sandbox_file)
+                .put(put_sandbox_file)
+                .layer(DefaultBodyLimit::max(MAX_HOST_FILE_TRANSFER_BYTES as usize)),
+        )
         .route("/v1/sandbox/excel/read", post(post_excel_read))
         .route("/v1/sandbox/excel/write", post(post_excel_write))
         // Remote workspace tar.gz archive transfer for `AgentHomeStore` (`P0-4`)
@@ -883,6 +890,171 @@ async fn post_sandbox_fs(
         }
     };
     (StatusCode::OK, Json(res)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SandboxFileReadQuery {
+    path: String,
+    #[serde(default)]
+    max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SandboxFileWriteQuery {
+    path: String,
+}
+
+fn normalize_workspace_file_arg<'a>(workspace_root: &FsPath, raw: &'a str) -> &'a str {
+    let trimmed = raw.trim();
+    if workspace_root != FsPath::new("/workspace") {
+        if trimmed == "/workspace" {
+            return ".";
+        }
+        if let Some(stripped) = trimmed.strip_prefix("/workspace/") {
+            return stripped;
+        }
+    }
+    trimmed
+}
+
+async fn get_sandbox_file(
+    State(state): State<ComputerAppState>,
+    headers: HeaderMap,
+    Query(query): Query<SandboxFileReadQuery>,
+) -> Response {
+    let scope = header_directory_scope(&headers);
+    let candidate = normalize_workspace_file_arg(&state.workspace_root, &query.path);
+    let path = match resolve_confined_path(&state.workspace_root, scope, candidate) {
+        Ok(p) => p,
+        Err(e) => return core_error_response(e),
+    };
+    let meta = match tokio::fs::metadata(&path).await {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return core_error_response(CoreError::not_found(
+                "file_not_found",
+                format!("File '{}' does not exist in sandbox", query.path),
+            ));
+        }
+        Err(e) => {
+            return core_error_response(CoreError::unavailable(
+                "sandbox_file_read_failed",
+                format!("Failed reading metadata for '{}': {e}", query.path),
+            ));
+        }
+    };
+    if !meta.is_file() {
+        return core_error_response(CoreError::validation(
+            "invalid_sandbox_file",
+            format!("Path '{}' is not a regular file", query.path),
+        ));
+    }
+    let limit = query
+        .max_bytes
+        .unwrap_or(MAX_SANDBOX_CHAT_FILE_BYTES)
+        .min(MAX_HOST_FILE_TRANSFER_BYTES);
+    if meta.len() > limit {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": "file_too_large",
+                "message": format!(
+                    "File '{}' is {} bytes, exceeding the {} byte limit",
+                    query.path,
+                    meta.len(),
+                    limit
+                )
+            })),
+        )
+            .into_response();
+    }
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            if bytes.len() as u64 > limit {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(json!({
+                        "error": "file_too_large",
+                        "message": format!(
+                            "File '{}' exceeds the {} byte limit",
+                            query.path,
+                            limit
+                        )
+                    })),
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::OK,
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                )],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(e) => core_error_response(CoreError::unavailable(
+            "sandbox_file_read_failed",
+            format!("Failed reading '{}': {e}", query.path),
+        )),
+    }
+}
+
+async fn put_sandbox_file(
+    State(state): State<ComputerAppState>,
+    headers: HeaderMap,
+    Query(query): Query<SandboxFileWriteQuery>,
+    body: Bytes,
+) -> Response {
+    let scope = header_directory_scope(&headers);
+    let candidate = normalize_workspace_file_arg(&state.workspace_root, &query.path);
+    let path = match resolve_confined_path(&state.workspace_root, scope, candidate) {
+        Ok(p) => p,
+        Err(e) => return core_error_response(e),
+    };
+    if body.len() as u64 > MAX_HOST_FILE_TRANSFER_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": "file_too_large",
+                "message": format!(
+                    "Payload exceeds {} byte transfer limit",
+                    MAX_HOST_FILE_TRANSFER_BYTES
+                )
+            })),
+        )
+            .into_response();
+    }
+    if let Some(parent) = path.parent()
+        && let Err(e) = tokio::fs::create_dir_all(parent).await
+    {
+        return core_error_response(CoreError::unavailable(
+            "sandbox_file_write_failed",
+            format!("Failed creating parent directory: {e}"),
+        ));
+    }
+    let verified = match resolve_confined_path(&state.workspace_root, scope, candidate) {
+        Ok(p) => p,
+        Err(e) => return core_error_response(e),
+    };
+    match tokio::fs::write(&verified, &body).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "path": query.path,
+                "byteSize": body.len(),
+            })),
+        )
+            .into_response(),
+        Err(e) => core_error_response(CoreError::unavailable(
+            "sandbox_file_write_failed",
+            format!("Failed writing '{}': {e}", query.path),
+        )),
+    }
 }
 
 // --- Remote Workspace tar.gz Archive Endpoints (`P0-4` AgentHomeStore) ---

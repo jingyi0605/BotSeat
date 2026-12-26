@@ -688,6 +688,92 @@ impl SandboxExecutionDriver for OsSandboxDriver {
         }
     }
 
+    async fn read_file_bytes(
+        &self,
+        handle: &SandboxInstanceHandle,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, CoreError> {
+        let base = self.bot_workspace_dir(&handle.bot_id)?;
+        std::fs::create_dir_all(&base).map_err(|e| {
+            CoreError::unavailable(
+                "os_sandbox_fs_failed",
+                format!("Failed creating workspace '{}': {e}", base.display()),
+            )
+        })?;
+        let target = safe_join_workspace(&base, path)?;
+        let meta = tokio::fs::metadata(&target).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                CoreError::not_found(
+                    "file_not_found",
+                    format!("File '{path}' does not exist in sandbox workspace"),
+                )
+            } else {
+                CoreError::unavailable(
+                    "os_sandbox_fs_failed",
+                    format!("Failed reading metadata for '{path}': {e}"),
+                )
+            }
+        })?;
+        if !meta.is_file() {
+            return Err(CoreError::validation(
+                "invalid_sandbox_file",
+                format!("Path '{path}' is not a regular file"),
+            ));
+        }
+        if meta.len() > max_bytes {
+            return Err(CoreError::validation(
+                "file_too_large",
+                format!(
+                    "File '{path}' ({} bytes) exceeds the {max_bytes} byte limit",
+                    meta.len()
+                ),
+            ));
+        }
+        let bytes = tokio::fs::read(&target).await.map_err(|e| {
+            CoreError::unavailable(
+                "os_sandbox_fs_failed",
+                format!("Failed reading '{path}': {e}"),
+            )
+        })?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(CoreError::validation(
+                "file_too_large",
+                format!("File '{path}' exceeds the {max_bytes} byte limit"),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    async fn write_file_bytes(
+        &self,
+        handle: &SandboxInstanceHandle,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        let base = self.bot_workspace_dir(&handle.bot_id)?;
+        std::fs::create_dir_all(&base).map_err(|e| {
+            CoreError::unavailable(
+                "os_sandbox_fs_failed",
+                format!("Failed creating workspace '{}': {e}", base.display()),
+            )
+        })?;
+        let target = safe_join_workspace(&base, path)?;
+        if let Some(parent) = target.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| CoreError::unavailable("os_sandbox_fs_failed", e.to_string()))?;
+            ensure_within_workspace(&base, parent)?;
+        }
+        ensure_within_workspace(&base, &target)?;
+        tokio::fs::write(&target, bytes).await.map_err(|e| {
+            CoreError::unavailable(
+                "os_sandbox_fs_failed",
+                format!("Failed writing '{path}': {e}"),
+            )
+        })
+    }
+
     async fn browser_call(
         &self,
         _handle: &SandboxInstanceHandle,
@@ -1116,5 +1202,54 @@ mod tests {
         assert!(cats.iter().any(|(ns, _, _)| ns == "sandbox"));
         assert!(!cats.iter().any(|(ns, _, _)| ns == "browser"));
         assert!(!cats.iter().any(|(ns, _, _)| ns == "desktop"));
+    }
+
+    #[tokio::test]
+    async fn os_sandbox_binary_file_bytes_roundtrip_and_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let driver = OsSandboxDriver::new(OsSandboxConfig {
+            workspace_root: tmp.path().join("sandboxes"),
+            ..OsSandboxConfig::default()
+        });
+        let handle = driver.provision("bot-bin", 0).await.unwrap();
+
+        // Non-UTF-8 binary payload (PK/ZIP header as in .docx/.xlsx/.pptx)
+        let payload: Vec<u8> = vec![0x50, 0x4B, 0x03, 0x04, 0xFF, 0xFE, 0x00, 0x80, 0x42];
+        driver
+            .write_file_bytes(
+                &handle,
+                "/workspace/reports/Token用量报告_2026-12-26.docx",
+                &payload,
+            )
+            .await
+            .unwrap();
+
+        let read_back = driver
+            .read_file_bytes(
+                &handle,
+                "/workspace/reports/Token用量报告_2026-12-26.docx",
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_back, payload);
+
+        let too_big = driver
+            .read_file_bytes(&handle, "reports/Token用量报告_2026-12-26.docx", 4)
+            .await
+            .unwrap_err();
+        assert_eq!(too_big.code(), "file_too_large");
+
+        let missing = driver
+            .read_file_bytes(&handle, "/workspace/missing.docx", 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), "file_not_found");
+
+        let trav = driver
+            .write_file_bytes(&handle, "../escape.docx", &payload)
+            .await
+            .unwrap_err();
+        assert_eq!(trav.code(), "path_traversal_denied");
     }
 }

@@ -296,6 +296,149 @@ impl SandboxExecutionDriver for DockerComputerDriver {
             .map_err(|e| CoreError::unavailable("docker_fs_decode", e.to_string()))
     }
 
+    async fn read_file_bytes(
+        &self,
+        handle: &SandboxInstanceHandle,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, CoreError> {
+        let url = format!(
+            "{}/v1/sandbox/file",
+            self.config.base_url.trim_end_matches('/')
+        );
+        let max_bytes_str = max_bytes.to_string();
+        let resp = self
+            .apply_headers(
+                self.http
+                    .get(&url)
+                    .query(&[("path", path), ("maxBytes", max_bytes_str.as_str())]),
+            )
+            .send()
+            .await
+            .map_err(|e| CoreError::unavailable("docker_file_read_failed", e.to_string()))?;
+        let status = resp.status();
+        if status.is_success() {
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| CoreError::unavailable("docker_file_read_decode", e.to_string()))?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(CoreError::validation(
+                    "file_too_large",
+                    format!(
+                        "File '{path}' ({} bytes) exceeds the {max_bytes} byte limit",
+                        bytes.len()
+                    ),
+                ));
+            }
+            return Ok(bytes.to_vec());
+        }
+        let body_text = resp.text().await.unwrap_or_default();
+        // Legacy `botseat-computer` container without `/v1/sandbox/file` returns an empty 404.
+        if status.as_u16() == 404 && !body_text.contains("\"error\"") {
+            return super::read_binary_via_shell_fallback(self, handle, path, max_bytes).await;
+        }
+        let err_msg = serde_json::from_str::<Value>(&body_text)
+            .ok()
+            .and_then(|v| {
+                v.get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        v.get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| {
+                if body_text.trim().is_empty() {
+                    format!("GET /v1/sandbox/file returned HTTP {status}")
+                } else {
+                    body_text
+                }
+            });
+        match status.as_u16() {
+            404 => Err(CoreError::not_found("file_not_found", err_msg)),
+            413 => Err(CoreError::validation("file_too_large", err_msg)),
+            400 => Err(CoreError::validation("invalid_sandbox_file", err_msg)),
+            _ => Err(CoreError::unavailable("docker_file_read_failed", err_msg)),
+        }
+    }
+
+    async fn write_file_bytes(
+        &self,
+        handle: &SandboxInstanceHandle,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        let url = format!(
+            "{}/v1/sandbox/file",
+            self.config.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .apply_headers(
+                self.http
+                    .put(&url)
+                    .query(&[("path", path)])
+                    .header("content-type", "application/octet-stream")
+                    .body(bytes.to_vec()),
+            )
+            .send()
+            .await
+            .map_err(|e| CoreError::unavailable("docker_file_write_failed", e.to_string()))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body_text = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 404 && !body_text.contains("\"error\"") {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                let res = self
+                    .fs_op(
+                        handle,
+                        &SandboxFsOp::WriteFile {
+                            path: path.to_owned(),
+                            content: text.to_owned(),
+                        },
+                    )
+                    .await?;
+                if res.ok {
+                    return Ok(());
+                }
+                return Err(CoreError::unavailable(
+                    "docker_file_write_failed",
+                    res.error
+                        .unwrap_or_else(|| format!("Failed writing '{path}'")),
+                ));
+            }
+            return super::write_binary_via_shell_fallback(self, handle, path, bytes).await;
+        }
+        let err_msg = serde_json::from_str::<Value>(&body_text)
+            .ok()
+            .and_then(|v| {
+                v.get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        v.get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| {
+                if body_text.trim().is_empty() {
+                    format!("PUT /v1/sandbox/file returned HTTP {status}")
+                } else {
+                    body_text
+                }
+            });
+        match status.as_u16() {
+            413 => Err(CoreError::validation("file_too_large", err_msg)),
+            400 => Err(CoreError::validation("invalid_sandbox_file", err_msg)),
+            _ => Err(CoreError::unavailable("docker_file_write_failed", err_msg)),
+        }
+    }
+
     /// Forward `browser_*` tools directly to `:8790` `POST /v1/browser/call` (`P0-2`).
     async fn browser_call(
         &self,

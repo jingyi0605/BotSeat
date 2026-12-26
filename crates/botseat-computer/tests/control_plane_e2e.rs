@@ -1014,3 +1014,78 @@ async fn voice_narrator_speech_stream_probes_and_package_replay_e2e() {
     assert!(st2.languages.python_minor_changed);
     assert!(st2.languages.node_major_changed);
 }
+
+#[tokio::test]
+async fn sandbox_binary_file_transfer_roundtrip_and_bounds() {
+    let token = "binary-file-transfer-token";
+    let (base, _state, _tmp) = spawn_computer_server(token).await;
+    let client = reqwest::Client::new();
+
+    // Non-UTF-8 binary payload (PK/ZIP header as in .docx/.xlsx/.pptx)
+    let payload: Vec<u8> = vec![
+        0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0xFF, 0xFE, 0x00, 0x80, 0x77, 0x88,
+    ];
+
+    let put_resp = client
+        .put(format!("{base}/v1/sandbox/file"))
+        .bearer_auth(token)
+        .query(&[("path", "/workspace/reports/Token用量报告_2026-12-26.docx")])
+        .header("content-type", "application/octet-stream")
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), 200);
+    let put_json: Value = put_resp.json().await.unwrap();
+    assert_eq!(put_json["ok"], true);
+    assert_eq!(put_json["byteSize"], payload.len());
+
+    let get_resp = client
+        .get(format!("{base}/v1/sandbox/file"))
+        .bearer_auth(token)
+        .query(&[
+            ("path", "/workspace/reports/Token用量报告_2026-12-26.docx"),
+            ("maxBytes", "1024"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), 200);
+    let read_back = get_resp.bytes().await.unwrap();
+    assert_eq!(read_back.as_ref(), payload.as_slice());
+
+    // Size bound enforcement -> 413
+    let too_large = client
+        .get(format!("{base}/v1/sandbox/file"))
+        .bearer_auth(token)
+        .query(&[
+            ("path", "reports/Token用量报告_2026-12-26.docx"),
+            ("maxBytes", "4"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_large.status(), 413);
+
+    // Missing file -> 404 with JSON error
+    let missing = client
+        .get(format!("{base}/v1/sandbox/file"))
+        .bearer_auth(token)
+        .query(&[("path", "reports/does-not-exist.docx")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    let missing_json: Value = missing.json().await.unwrap();
+    assert_eq!(missing_json["error"], "file_not_found");
+
+    // Path traversal denied -> 400
+    let trav = client
+        .get(format!("{base}/v1/sandbox/file"))
+        .bearer_auth(token)
+        .query(&[("path", "../etc/passwd")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trav.status(), 400);
+}
