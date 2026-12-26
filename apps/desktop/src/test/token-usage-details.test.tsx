@@ -6,6 +6,7 @@ import {
   formatUsageBucketAxisLabel,
   formatUsageBucketDetailLabel,
   formatUsageBucketLabel,
+  formatUsagePercent,
   formatUsageTokens,
   getLocalTzOffsetMinutes,
   selectAxisTickIndices,
@@ -33,6 +34,17 @@ describe("token usage formatting helpers", () => {
     expect(formatUsageTokens(undefined, 0, "未知")).toBe("0");
     expect(formatUsageTokens(null, 3, "未知", 0)).toBe("未知");
     expect(formatUsageTokens(15_400, 5, "未知", 5)).toBe("15.4K");
+  });
+
+  it("formats cache hit rate and reasoning share safely", () => {
+    expect(formatUsagePercent(16_257_920, 21_608_485, 424, 424)).toBe("75.2%");
+    expect(formatUsagePercent(206_691, 389_751, 424, 424)).toBe("53.0%");
+    expect(formatUsagePercent(0, 10_000, 3, 3)).toBe("0%");
+    expect(formatUsagePercent(10_000, 10_000, 3, 3)).toBe("100%");
+    expect(formatUsagePercent(null, 10_000, 3, 3)).toBeNull();
+    expect(formatUsagePercent(1_000, 0, 3, 3)).toBeNull();
+    expect(formatUsagePercent(1_000, 10_000, 0, 0)).toBeNull();
+    expect(formatUsagePercent(1_000, 10_000, 3, 0)).toBeNull();
   });
 
   it("formats hourly, daily, and monthly buckets cleanly", () => {
@@ -341,8 +353,8 @@ describe("ModelSection usage request & summary card", () => {
   it("passes east-positive tzOffsetMinutes and renders 0 when summary has zero invocations", async () => {
     const getPersonalTokenUsageDetails = vi.fn().mockResolvedValue({
       spaceMode: "personal",
-      period: "30d",
-      granularity: "day",
+      period: "today",
+      granularity: "hour",
       tzOffsetMinutes: getLocalTzOffsetMinutes(),
       summary: {
         status: "empty",
@@ -380,11 +392,84 @@ describe("ModelSection usage request & summary card", () => {
     );
 
     await waitFor(() => {
-      expect(getPersonalTokenUsageDetails).toHaveBeenCalledWith("30d", getLocalTzOffsetMinutes());
+      expect(getPersonalTokenUsageDetails).toHaveBeenCalledWith("today", getLocalTzOffsetMinutes());
     });
 
     const editor = screen.getByTestId("personal-model-editor");
     expect(within(editor).queryByText("未知")).toBeNull();
     expect(within(editor).getAllByText("0").length).toBeGreaterThanOrEqual(4);
+    expect(within(editor).queryByTestId("usage-summary-cache-hit-rate")).toBeNull();
+    expect(within(editor).queryByTestId("usage-summary-reasoning-rate")).toBeNull();
+  });
+
+  it("renders cache hit rate on input card and reasoning ratio on output card in both overview and details modal", async () => {
+    const details: PersonalTokenUsageDetailsView = {
+      spaceMode: "personal",
+      period: "today",
+      granularity: "hour",
+      tzOffsetMinutes: getLocalTzOffsetMinutes(),
+      summary: {
+        status: "ready",
+        invocationCount: 424,
+        knownInvocationCount: 424,
+        unknownInvocationCount: 0,
+        totalTokens: 21_998_236,
+        inputTokens: 21_608_485,
+        cacheReadTokens: 16_257_920,
+        outputTokens: 389_751,
+        reasoningTokens: 206_691,
+      },
+      byPeriod: [
+        {
+          bucket: "2026-12-26",
+          invocationCount: 94,
+          knownInvocationCount: 94,
+          unknownInvocationCount: 0,
+          totalTokens: 13_222_107,
+          inputTokens: 13_169_052,
+          outputTokens: 53_055,
+        },
+      ],
+      byModel: [],
+      byBot: [],
+      byTaskType: [],
+    };
+
+    const getPersonalTokenUsageDetails = vi.fn().mockResolvedValue(details);
+    const mockApi = {
+      getPersonalTokenUsageDetails,
+      getInferenceSettings: vi.fn().mockResolvedValue({
+        providers: [],
+        models: [],
+        inference: null,
+      }),
+      getFeatureSettings: vi.fn().mockResolvedValue(null),
+      getImageGenerationSettings: vi.fn().mockResolvedValue(null),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <ModelSection
+        api={mockApi}
+        locale="zh-CN"
+        settings={null}
+        onSettingsChange={vi.fn()}
+      />,
+    );
+
+    const cacheSummary = await screen.findByTestId("usage-summary-cache-hit-rate");
+    expect(cacheSummary).toHaveTextContent("75.2%");
+    expect(cacheSummary).toHaveAttribute("title", "缓存命中 16.26M / 21.61M");
+    const reasoningSummary = screen.getByTestId("usage-summary-reasoning-rate");
+    expect(reasoningSummary).toHaveTextContent("53.0%");
+    expect(reasoningSummary).toHaveAttribute("title", "推理 206.7K / 389.8K");
+
+    fireEvent.click(screen.getByRole("button", { name: "查看详情" }));
+
+    const cacheModal = await screen.findByTestId("usage-modal-cache-hit-rate");
+    expect(cacheModal).toHaveTextContent("75.2%");
+    expect(cacheModal).toHaveAttribute("title", "缓存命中 16.26M / 21.61M");
+    const reasoningModal = screen.getByTestId("usage-modal-reasoning-rate");
+    expect(reasoningModal).toHaveTextContent("53.0%");
+    expect(reasoningModal).toHaveAttribute("title", "推理 206.7K / 389.8K");
   });
 });

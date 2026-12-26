@@ -26,8 +26,10 @@ import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow } from "./Setti
 import {
   TokenUsageDetailsModal,
   formatCompactTokens,
+  formatUsagePercent,
   formatUsageTokens,
   getLocalTzOffsetMinutes,
+  resolveSummaryCacheReadTokens,
   type UsageBreakdownTab,
 } from "./TokenUsageDetailsModal";
 
@@ -186,7 +188,7 @@ export function ModelSection({
   const t = (key: AppMessageKey) => translate(locale, key);
 
   // Personal Token Usage
-  const [usagePeriod, setUsagePeriod] = useState<PersonalUsagePeriod>("30d");
+  const [usagePeriod, setUsagePeriod] = useState<PersonalUsagePeriod>("today");
   const [usageDetails, setUsageDetails] = useState<PersonalTokenUsageDetailsView | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageModalOpen, setUsageModalOpen] = useState(false);
@@ -516,9 +518,37 @@ export function ModelSection({
               </div>
             </div>
             <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas-elevated)] px-3 py-2">
-              <div className="text-[11px] text-[var(--text-tertiary)]">
-                {t("settingsUsageInputTokens")}
-              </div>
+              {(() => {
+                const cacheReadTokens = resolveSummaryCacheReadTokens(usageDetails?.summary);
+                const cacheHitRate = usageDetails
+                  ? formatUsagePercent(
+                      cacheReadTokens,
+                      usageDetails.summary.inputTokens,
+                      usageDetails.summary.invocationCount,
+                      usageDetails.summary.knownInvocationCount,
+                    )
+                  : null;
+                return (
+                  <div className="flex items-baseline justify-between gap-1.5">
+                    <span className="text-[11px] text-[var(--text-tertiary)] truncate">
+                      {t("settingsUsageInputTokens")}
+                    </span>
+                    {cacheHitRate ? (
+                      <span
+                        data-testid="usage-summary-cache-hit-rate"
+                        title={`${t("settingsUsageCachedPrefix")} ${formatCompactTokens(cacheReadTokens, t("usageUnknown"))} / ${formatCompactTokens(usageDetails?.summary.inputTokens, t("usageUnknown"))}`}
+                        className={`shrink-0 font-mono text-[10px] font-medium whitespace-nowrap ${
+                          (cacheReadTokens ?? 0) > 0
+                            ? "text-[var(--status-success-fg)]"
+                            : "text-[var(--text-tertiary)]"
+                        }`}
+                      >
+                        {cacheHitRate}
+                      </span>
+                    ) : null}
+                  </div>
+                );
+              })()}
               <div className="mt-0.5 font-mono text-[15px] font-semibold text-[var(--text-primary)]">
                 {usageDetails
                   ? formatUsageTokens(
@@ -531,9 +561,33 @@ export function ModelSection({
               </div>
             </div>
             <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas-elevated)] px-3 py-2">
-              <div className="text-[11px] text-[var(--text-tertiary)]">
-                {t("settingsUsageOutputTokens")}
-              </div>
+              {(() => {
+                const reasoningTokens = usageDetails?.summary.reasoningTokens ?? null;
+                const reasoningRate = usageDetails
+                  ? formatUsagePercent(
+                      reasoningTokens,
+                      usageDetails.summary.outputTokens,
+                      usageDetails.summary.invocationCount,
+                      usageDetails.summary.knownInvocationCount,
+                    )
+                  : null;
+                return (
+                  <div className="flex items-baseline justify-between gap-1.5">
+                    <span className="text-[11px] text-[var(--text-tertiary)] truncate">
+                      {t("settingsUsageOutputTokens")}
+                    </span>
+                    {reasoningRate ? (
+                      <span
+                        data-testid="usage-summary-reasoning-rate"
+                        title={`${t("settingsUsageReasoningPrefix")} ${formatCompactTokens(reasoningTokens, t("usageUnknown"))} / ${formatCompactTokens(usageDetails?.summary.outputTokens, t("usageUnknown"))}`}
+                        className="shrink-0 font-mono text-[10px] font-medium whitespace-nowrap text-[var(--text-secondary)]"
+                      >
+                        {reasoningRate}
+                      </span>
+                    ) : null}
+                  </div>
+                );
+              })()}
               <div className="mt-0.5 font-mono text-[15px] font-semibold text-[var(--text-primary)]">
                 {usageDetails
                   ? formatUsageTokens(

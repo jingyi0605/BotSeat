@@ -52,6 +52,49 @@ export function formatUsageTokens(
   return formatCompactTokens(value, unknownLabel);
 }
 
+export function resolveSummaryCacheReadTokens(
+  summary: PersonalTokenUsageDetailsView["summary"] | null | undefined,
+): number | null {
+  if (!summary) return null;
+  if (summary.cacheReadTokens !== undefined && summary.cacheReadTokens !== null) {
+    return summary.cacheReadTokens;
+  }
+  if (summary.cachedInputTokens !== undefined && summary.cachedInputTokens !== null) {
+    return summary.cachedInputTokens;
+  }
+  return null;
+}
+
+/**
+ * Format a bounded share percentage (e.g. cache hit rate or reasoning ratio) for summary cards.
+ * Returns `null` when no known denominator exists or the metric is absent.
+ */
+export function formatUsagePercent(
+  part: number | null | undefined,
+  total: number | null | undefined,
+  invocationCount: number,
+  knownInvocationCount?: number,
+): string | null {
+  if (invocationCount <= 0) return null;
+  if (knownInvocationCount !== undefined && knownInvocationCount <= 0) return null;
+  if (
+    part === null ||
+    part === undefined ||
+    total === null ||
+    total === undefined ||
+    !Number.isFinite(part) ||
+    !Number.isFinite(total) ||
+    total <= 0 ||
+    part < 0
+  ) {
+    return null;
+  }
+  if (part === 0) return "0%";
+  if (part >= total) return "100%";
+  const pct = (part / total) * 100;
+  return `${pct.toFixed(1)}%`;
+}
+
 export function resolveUsageSummaryStatus(
   details: PersonalTokenUsageDetailsView | null,
 ): PersonalUsageSummaryStatus | null {
@@ -422,9 +465,35 @@ export function TokenUsageDetailsModal({
                 </div>
               </div>
               <div className="rounded-[9px] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)]/60 px-2.5 py-2">
-                <div className="text-[10.5px] text-[var(--text-tertiary)]">
-                  {t("settingsUsageInputTokens")}
-                </div>
+                {(() => {
+                  const cacheReadTokens = resolveSummaryCacheReadTokens(usageDetails.summary);
+                  const cacheHitRate = formatUsagePercent(
+                    cacheReadTokens,
+                    usageDetails.summary.inputTokens,
+                    usageDetails.summary.invocationCount,
+                    usageDetails.summary.knownInvocationCount,
+                  );
+                  return (
+                    <div className="flex items-baseline justify-between gap-1.5">
+                      <span className="text-[10.5px] text-[var(--text-tertiary)] truncate">
+                        {t("settingsUsageInputTokens")}
+                      </span>
+                      {cacheHitRate ? (
+                        <span
+                          data-testid="usage-modal-cache-hit-rate"
+                          title={`${t("settingsUsageCachedPrefix")} ${formatCompactTokens(cacheReadTokens, t("usageUnknown"))} / ${formatCompactTokens(usageDetails.summary.inputTokens, t("usageUnknown"))}`}
+                          className={`shrink-0 font-mono text-[10px] font-medium whitespace-nowrap ${
+                            (cacheReadTokens ?? 0) > 0
+                              ? "text-[var(--status-success-fg)]"
+                              : "text-[var(--text-tertiary)]"
+                          }`}
+                        >
+                          {cacheHitRate}
+                        </span>
+                      ) : null}
+                    </div>
+                  );
+                })()}
                 <div className="mt-0.5 font-mono text-[14px] font-semibold text-[var(--text-primary)]">
                   {formatUsageTokens(
                     usageDetails.summary.inputTokens,
@@ -435,9 +504,31 @@ export function TokenUsageDetailsModal({
                 </div>
               </div>
               <div className="rounded-[9px] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)]/60 px-2.5 py-2">
-                <div className="text-[10.5px] text-[var(--text-tertiary)]">
-                  {t("settingsUsageOutputTokens")}
-                </div>
+                {(() => {
+                  const reasoningTokens = usageDetails.summary.reasoningTokens ?? null;
+                  const reasoningRate = formatUsagePercent(
+                    reasoningTokens,
+                    usageDetails.summary.outputTokens,
+                    usageDetails.summary.invocationCount,
+                    usageDetails.summary.knownInvocationCount,
+                  );
+                  return (
+                    <div className="flex items-baseline justify-between gap-1.5">
+                      <span className="text-[10.5px] text-[var(--text-tertiary)] truncate">
+                        {t("settingsUsageOutputTokens")}
+                      </span>
+                      {reasoningRate ? (
+                        <span
+                          data-testid="usage-modal-reasoning-rate"
+                          title={`${t("settingsUsageReasoningPrefix")} ${formatCompactTokens(reasoningTokens, t("usageUnknown"))} / ${formatCompactTokens(usageDetails.summary.outputTokens, t("usageUnknown"))}`}
+                          className="shrink-0 font-mono text-[10px] font-medium whitespace-nowrap text-[var(--text-secondary)]"
+                        >
+                          {reasoningRate}
+                        </span>
+                      ) : null}
+                    </div>
+                  );
+                })()}
                 <div className="mt-0.5 font-mono text-[14px] font-semibold text-[var(--text-primary)]">
                   {formatUsageTokens(
                     usageDetails.summary.outputTokens,
