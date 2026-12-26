@@ -14,7 +14,7 @@ import 'outcomes_store.dart';
 import 'outcomes_workspace_screen.dart';
 import 'widgets/workspace_kit.dart';
 
-enum GoalsSegment { overview, all, needsMe }
+enum GoalsSegment { overview, all, needsMe, notes }
 
 enum _RecordsScope { all, goals, accepted, inProgress }
 
@@ -271,6 +271,7 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
             GlassSegment<GoalsSegment>(value: GoalsSegment.overview, label: s.tr('总览', 'Overview')),
             GlassSegment<GoalsSegment>(value: GoalsSegment.all, label: s.tr('全部记录', 'All records')),
             GlassSegment<GoalsSegment>(value: GoalsSegment.needsMe, label: s.tr('待我处理', 'Needs me'), count: needsCount),
+            GlassSegment<GoalsSegment>(value: GoalsSegment.notes, label: s.tr('笔记', 'Notes')),
           ],
           selected: _segment,
           onChanged: (v) => setState(() => _segment = v),
@@ -288,6 +289,8 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
           children.addAll(_desktopAllRecords(app, store, grouped!));
         case GoalsSegment.needsMe:
           children.addAll(_desktopNeedsMeSection(app, store, grouped!.needsMe, pluginAttention, header: false));
+        case GoalsSegment.notes:
+          children.addAll(_notesSection(app, store, desktopMode: true));
       }
     } else {
       switch (_segment) {
@@ -297,6 +300,8 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
           children.addAll(_previewAllRecords(app, store));
         case GoalsSegment.needsMe:
           children.addAll(_previewNeedsMeSection(app, store, header: false));
+        case GoalsSegment.notes:
+          children.addAll(_notesSection(app, store, desktopMode: false));
       }
     }
 
@@ -672,6 +677,74 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                   now: store.now,
                   onTap: () => _push(OutcomeDetailScreen(outcomeId: o.id)),
                 ),
+            ],
+          ),
+        ),
+    ];
+  }
+
+  /// Records of kind `note` (quick captures), with the same bot filter and
+  /// search as All records but without the category / scope chips.
+  List<Widget> _notesSection(AppController app, OutcomesStore store, {required bool desktopMode}) {
+    final s = S.of(context);
+    final records = store.outcomes.where((o) {
+      if (o.kind != 'note') return false;
+      if (_botFilter != null && o.botId != _botFilter) return false;
+      return desktopMode ? _matchesOutcome(o, s) : _matches(s.text(o.title));
+    }).toList(growable: false);
+    final botName = _botFilter == null
+        ? s.tr('全部机器人', 'All bots')
+        : s.text(app.botById(_botFilter!)?.name ?? const LocalizedText.same('?'));
+    return <Widget>[
+      ChipRow(
+        children: <Widget>[
+          ChipPill(
+            key: const ValueKey<String>('notes-bot-filter'),
+            label: botName,
+            icon: BotSeatIcons.chevronDown,
+            outlined: true,
+            selected: _botFilter != null,
+            onTap: () async {
+              final choice = await showOptionSheet<String>(
+                context,
+                title: s.tr('按机器人筛选', 'Filter by bot'),
+                options: <SheetOption<String>>[
+                  SheetOption<String>(value: '', label: s.tr('全部机器人', 'All bots'), selected: _botFilter == null),
+                  for (final b in app.bots)
+                    SheetOption<String>(value: b.id, label: s.text(b.name), selected: _botFilter == b.id),
+                ],
+              );
+              if (choice != null && mounted) setState(() => _botFilter = choice.isEmpty ? null : choice);
+            },
+          ),
+        ],
+      ),
+      const SizedBox(height: 4),
+      if (records.isEmpty)
+        EmptyStateCard(
+          key: const ValueKey<String>('notes-empty'),
+          icon: BotSeatIcons.filter,
+          title: s.tr('暂无笔记', 'No notes yet'),
+        )
+      else
+        FeatureCard(
+          key: const ValueKey<String>('notes-list'),
+          child: DividedColumn(
+            children: <Widget>[
+              for (final o in records)
+                if (desktopMode)
+                  _DesktopRecordRow(
+                    record: o,
+                    bot: o.botId.isEmpty ? null : app.botById(o.botId),
+                    now: store.now,
+                    onTap: () => _push(OutcomeDetailScreen(outcomeId: o.id)),
+                  )
+                else
+                  _RecordRow(
+                    record: o,
+                    bot: app.botById(o.botId),
+                    onTap: () => _push(OutcomeDetailScreen(outcomeId: o.id)),
+                  ),
             ],
           ),
         ),

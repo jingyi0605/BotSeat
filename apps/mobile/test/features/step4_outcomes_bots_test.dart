@@ -231,6 +231,48 @@ void main() {
       await disposeApp(tester, controller);
     });
 
+    testWidgets('goals page orders segments Overview / All records / Needs me / Notes and lists only notes', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = AppController(seed: AppSeed.empty(), connectionMode: ConnectionMode.liveBackend);
+      final now = DateTime.now();
+      LiveBackendService.applyDesktopAlignedOutcomes(
+        controller: controller,
+        records: <OutcomeRecord>[
+          parseOutcomeRecordFromWire(<String, Object?>{
+            'id': 'oc-n01',
+            'kind': 'note',
+            'title': '随手记下的灵感',
+            'status': 'active',
+            'updatedAt': now.toUtc().toIso8601String(),
+          }),
+          parseOutcomeRecordFromWire(<String, Object?>{
+            'id': 'oc-run',
+            'kind': 'standard',
+            'title': '推进中的目标',
+            'status': 'running',
+            'updatedAt': now.toUtc().toIso8601String(),
+          }),
+        ],
+        pluginWork: const <PluginWorkItem>[],
+        now: now,
+      );
+
+      await pumpRoute(tester, controller, AppRoutes.outcomes);
+
+      final overview = tester.getTopLeft(find.descendant(of: byKey('goals-segments'), matching: find.text('总览'))).dx;
+      final all = tester.getTopLeft(find.descendant(of: byKey('goals-segments'), matching: find.text('全部记录'))).dx;
+      final needs = tester.getTopLeft(find.descendant(of: byKey('goals-segments'), matching: find.textContaining('待我处理'))).dx;
+      final notes = tester.getTopLeft(find.descendant(of: byKey('goals-segments'), matching: find.text('笔记'))).dx;
+      expect(overview < all && all < needs && needs < notes, isTrue);
+
+      await tapAndPump(tester, find.descendant(of: byKey('goals-segments'), matching: find.text('笔记')));
+      expect(byKey('notes-list'), findsOneWidget);
+      expect(find.text('随手记下的灵感'), findsOneWidget);
+      expect(find.text('推进中的目标'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
     testWidgets('calendar hides recurring bot routines by default and shows them when filtered', (tester) async {
       useViewport(tester, logical: kTallViewport);
       final now = DateTime.now();
