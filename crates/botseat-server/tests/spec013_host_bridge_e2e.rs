@@ -1466,6 +1466,26 @@ async fn fp091_all_revocation_triggers_cascade_immediately_pg17() {
     // Issue fresh session for triggers 2..4
     let (_s2, bearer2) = issue_local_session(&pool, &owner_id).await.unwrap();
 
+    // Sign-out is not a manual disable: the same machine re-enrolls with the new session,
+    // while the credential minted under the revoked session stays dead.
+    let cli_re = MachineEnrollmentClient::new(&base_url).unwrap();
+    cli_re
+        .enroll(
+            &bearer2,
+            &EnrollRequestPayload {
+                machine_id: m_sess,
+                label: "Session Mac".into(),
+                device_kind: HostDeviceKind::Desktop,
+                hardware_fingerprint: None,
+            },
+        )
+        .await
+        .expect("re-enroll after sign-out must succeed");
+    cli_re.connect().await.unwrap();
+    assert!(state.host_bridge.relay.is_online(m_sess).await);
+    assert!(cli_sess.connect().await.is_err());
+    cli_re.disconnect().await.unwrap();
+
     // Trigger 2: Employee freeze revokes all host machines & grants for that owner!
     let (m_emp, cli_emp) = enroll_and_connect(bearer2.clone(), "Employee Mac").await;
     assert!(state.host_bridge.relay.is_online(m_emp).await);

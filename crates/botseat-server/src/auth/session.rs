@@ -212,7 +212,8 @@ pub async fn verify_and_slide_session(
 /// 3. Clear user's stored location and rotate `sharingRevision`
 /// 4. Disable `push_devices` linked to `auth_session_id`
 /// 5. Expire `notification_presences` rows for the user
-/// 6. Disable `host_machines` bound to `auth_session_id`
+/// 6. Unlink `host_machines` bound to `auth_session_id` and revoke their relay credentials
+///    (the machine stays enabled so the owner's next sign-in can re-enroll it)
 pub async fn revoke_session_cascade(
     pool: &PgPool,
     live_registry: &LiveSessionRegistry,
@@ -244,9 +245,10 @@ pub async fn revoke_session_cascade(
     .execute(&mut *tx)
     .await?;
 
-    // 4. Disable host_machines bound to this session
+    // 4. Revoke relay credentials of host_machines bound to this session. Sign-out is not a
+    //    manual disable: keep `enabled` so the next sign-in re-enrolls the same machine.
     sqlx::query(
-        "UPDATE host_machines SET enabled = false, auth_session_id = NULL, updated_at = now() WHERE auth_session_id = $1",
+        "UPDATE host_machines SET credential_hash = 'revoked:' || id::text, auth_session_id = NULL, updated_at = now() WHERE auth_session_id = $1",
     )
     .bind(session_id)
     .execute(&mut *tx)

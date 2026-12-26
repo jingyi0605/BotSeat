@@ -217,7 +217,7 @@ pub async fn execute_owner_credentials(
     .await?;
 
     sqlx::query(
-        "UPDATE host_machines SET enabled = false, auth_session_id = NULL, updated_at = now() WHERE auth_session_id IS NOT NULL",
+        "UPDATE host_machines SET credential_hash = 'revoked:' || id::text, auth_session_id = NULL, updated_at = now() WHERE auth_session_id IS NOT NULL",
     )
     .execute(&mut *tx)
     .await?;
