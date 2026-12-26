@@ -18,6 +18,7 @@ import '../features/outbox/outbox_store.dart' as ui_outbox;
 import '../l10n/app_strings.dart';
 import '../state/app_state.dart';
 import 'bot_activity.dart';
+import 'device_appearance.dart';
 import 'live_computer_service.dart';
 import 'live_outcomes_service.dart';
 import 'live_plugins_service.dart';
@@ -77,6 +78,65 @@ class LiveBackendService extends ChangeNotifier {
     return hs;
   }
 
+  late final DeviceAppearance appearance = DeviceAppearance(controller);
+  int _preferencesGeneration = 0;
+  int _notificationGeneration = 0;
+  int _zoneGeneration = 0;
+  Future<void> _preferenceWrites = Future<void>.value();
+
+  void _resetPreferences() {
+    _preferencesGeneration++;
+    _notificationGeneration++;
+    _zoneGeneration++;
+    controller.resetAccountPreferences();
+    appearance.reset();
+  }
+
+  Future<void> refreshPreferences() async {
+    if (!controller.isLive || !controller.isSignedIn) return;
+    await Future.wait([_syncPreferences(), _syncNotificationPreferences(), _syncTimeZone()]);
+  }
+
+  Future<void> _syncPreferences() async {
+    final generation = ++_preferencesGeneration;
+    final scope = controller.activeSpace?.id;
+    await _preferenceWrites;
+    if (generation != _preferencesGeneration || scope != controller.activeSpace?.id) return;
+    try {
+      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/user-preferences');
+      if (generation == _preferencesGeneration && scope == controller.activeSpace?.id) {
+        controller.applyAccountPreferences(jsonDecode(raw) as Map<String, dynamic>);
+      }
+    } catch (_) {
+      // Keep the last confirmed values when temporarily disconnected.
+    }
+  }
+
+  Future<void> savePreferences(Map<String, Object> patch) {
+    final scope = controller.activeSpace?.id;
+    final generation = ++_preferencesGeneration;
+    final task = _preferenceWrites.then((_) async {
+      if (scope == null || scope != controller.activeSpace?.id || !controller.isSignedIn) return;
+      final raw =
+          await ffi.apiRequest(method: 'PATCH', apiPath: '/api/v0/user-preferences', bodyJson: jsonEncode(patch));
+      if (generation == _preferencesGeneration && scope == controller.activeSpace?.id) {
+        controller.applyAccountPreferences(jsonDecode(raw) as Map<String, dynamic>);
+      }
+    });
+    _preferenceWrites = task.catchError((Object _) {});
+    return task;
+  }
+
+  Future<void> saveSetting(Future<void> Function() action) async {
+    final scope = controller.activeSpace?.id;
+    controller.setPreferenceSaveFailed(false);
+    try {
+      await action();
+    } catch (_) {
+      if (scope == controller.activeSpace?.id) controller.setPreferenceSaveFailed(true);
+    }
+  }
+
   String get installationId => _installationId;
 
   /// Cold-start boot: initializes Rust Core and restores any saved real-server
@@ -105,6 +165,8 @@ class LiveBackendService extends ChangeNotifier {
         serverUrl: active.serverUrl,
         mode: ConnectionMode.liveBackend,
       );
+      controller.switchSpace(active.spacePartitionKey);
+      await appearance.restore();
       unawaited(_hydrateAndStream());
       return true;
     } catch (err) {
@@ -122,6 +184,7 @@ class LiveBackendService extends ChangeNotifier {
 
   /// Called immediately after `POST /api/v0/auth/login` succeeds via Rust Core.
   Future<void> onSignedIn(ffi_types.MobileSpaceSession session) async {
+    _resetPreferences();
     final saved = await ffi.listSavedSpaces();
     _syncSavedSpacesToController(saved, activePartitionKey: session.spacePartitionKey);
     controller.signIn(
@@ -133,6 +196,7 @@ class LiveBackendService extends ChangeNotifier {
       serverUrl: session.serverUrl,
       mode: ConnectionMode.liveBackend,
     );
+    await appearance.restore();
     await syncActiveSpace();
     await startLiveStreams();
   }
@@ -145,7 +209,9 @@ class LiveBackendService extends ChangeNotifier {
       _lastError = null;
       notifyListeners();
 
+      final scope = controller.activeSpace?.id;
       final snap = await ffi.bootstrapActiveSpace();
+      if (scope != controller.activeSpace?.id || !controller.isSignedIn) return;
       _applyBootstrapJson(snap);
       _refreshWatchedActivity();
 
@@ -167,6 +233,7 @@ class LiveBackendService extends ChangeNotifier {
         _syncImageGenSettings(),
         _syncVoiceSettings(),
         _syncWebProviders(),
+        _syncPreferences(),
         _syncNotificationPreferences(),
         _syncBrowserNetwork(),
         _syncTimeZone(),
@@ -221,7 +288,13 @@ class LiveBackendService extends ChangeNotifier {
               delta.topic == 'runtime.recovered' ||
               delta.topic == 'channel.cleared' ||
               delta.topic.startsWith('routine.execution.');
-          if (delta.topic == 'snapshot.required') {
+          if (delta.topic == 'settings.preferences.updated') {
+            unawaited(_syncPreferences());
+          } else if (delta.topic == 'notification.presence.changed') {
+            unawaited(_syncNotificationPreferences());
+          } else if (delta.topic == 'settings.time_zone.updated') {
+            unawaited(_syncTimeZone());
+          } else if (delta.topic == 'snapshot.required') {
             _scheduleRefresh(full: true);
           } else if (delta.topic.startsWith('message.') ||
               delta.topic.startsWith('channel.') ||
@@ -1764,7 +1837,9 @@ class LiveBackendService extends ChangeNotifier {
     try {
       await stopLiveStreams();
       final session = await ffi.switchSavedSpace(partitionKey: partitionKey);
+      _resetPreferences();
       controller.switchSpace(session.spacePartitionKey);
+      await appearance.restore();
       if (session.hasToken) {
         controller.setConnectionMode(ConnectionMode.liveBackend);
         await syncActiveSpace();
@@ -1789,6 +1864,7 @@ class LiveBackendService extends ChangeNotifier {
         debugPrint('[LiveBackendService] signOut error: $err');
       }
     }
+    _resetPreferences();
     controller.signOut();
   }
 
@@ -1806,6 +1882,7 @@ class LiveBackendService extends ChangeNotifier {
       }
     }
     controller.removeSpace(partitionKey);
+    if (isActive) _resetPreferences();
     if (isActive && controller.activeSpace != null && controller.isLive) {
       await switchSpace(controller.activeSpace!.id);
     }
@@ -1826,7 +1903,7 @@ class LiveBackendService extends ChangeNotifier {
           kind: s.spaceKind == ffi_types.MobileSpaceKind.enterprise ? SpaceKind.enterprise : SpaceKind.personal,
           name: s.spaceKind == ffi_types.MobileSpaceKind.enterprise
               ? LocalizedText.same(s.enterpriseName ?? '企业空间')
-              : const LocalizedText('个人空间', 'Personal'),
+              : AppController.defaultPersonalName,
           serverUrl: s.serverUrl,
           enterpriseName: s.enterpriseName,
         ),
@@ -3283,8 +3360,11 @@ class LiveBackendService extends ChangeNotifier {
   }
 
   Future<Map<String, dynamic>?> fetchNotificationPreferences() async {
+    final generation = ++_notificationGeneration;
+    final scope = controller.activeSpace?.id;
     if (!controller.isLive) return null;
     final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/notification-preferences');
+    if (generation != _notificationGeneration || scope != controller.activeSpace?.id) return null;
     final decoded = jsonDecode(raw);
     if (decoded is! Map<String, dynamic>) return null;
     final smart = decoded['smartEnabled'] != false;
@@ -3299,6 +3379,8 @@ class LiveBackendService extends ChangeNotifier {
     bool? smartEnabled,
     String? botMessageLevel,
   }) async {
+    final generation = ++_notificationGeneration;
+    final scope = controller.activeSpace?.id;
     if (!controller.isLive) return null;
     final body = <String, Object?>{
       if (smartEnabled != null) 'smartEnabled': smartEnabled,
@@ -3309,6 +3391,7 @@ class LiveBackendService extends ChangeNotifier {
       apiPath: '/api/v0/notification-preferences',
       bodyJson: jsonEncode(body),
     );
+    if (generation != _notificationGeneration || scope != controller.activeSpace?.id) return null;
     final decoded = jsonDecode(raw);
     if (decoded is Map<String, dynamic>) {
       controller.updateSettings(
@@ -3377,10 +3460,14 @@ class LiveBackendService extends ChangeNotifier {
   }
 
   Future<void> _syncTimeZone() async {
+    final generation = ++_zoneGeneration;
+    final scope = controller.activeSpace?.id;
     try {
       final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/time-zone');
+      if (generation != _zoneGeneration || scope != controller.activeSpace?.id) return;
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) return;
+      controller.automaticTimeZone = decoded['overrideTimeZone'] == null;
       final tz = (decoded['timeZone'] ??
               decoded['effectiveTimeZone'] ??
               decoded['overrideTimeZone'] ??
@@ -3399,19 +3486,24 @@ class LiveBackendService extends ChangeNotifier {
 
   /// Persists the selected IANA timezone via `PATCH /api/v0/time-zone`.
   Future<void> patchTimeZone(String overrideTimeZone, LocalizedText displayLabel) async {
-    controller.updateSettings((cur) => cur.copyWith(timeZoneId: overrideTimeZone, timeZoneLabel: displayLabel));
+    final generation = ++_zoneGeneration;
+    final scope = controller.activeSpace?.id;
     if (!controller.isLive) return;
     final raw = await ffi.apiRequest(
       method: 'PATCH',
       apiPath: '/api/v0/time-zone',
-      bodyJson: jsonEncode(<String, Object?>{'overrideTimeZone': overrideTimeZone}),
+      bodyJson: jsonEncode(<String, Object?>{'overrideTimeZone': overrideTimeZone.isEmpty ? null : overrideTimeZone}),
     );
+    if (generation != _zoneGeneration || scope != controller.activeSpace?.id) return;
     final decoded = jsonDecode(raw);
     if (decoded is Map<String, dynamic>) {
+      controller.automaticTimeZone = decoded['overrideTimeZone'] == null;
       final confirmed = (decoded['timeZone'] ?? overrideTimeZone).toString().trim();
       if (confirmed.isNotEmpty) {
         controller.updateSettings(
-          (cur) => cur.copyWith(timeZoneId: confirmed, timeZoneLabel: displayLabel),
+          (cur) => cur.copyWith(
+              timeZoneId: confirmed,
+              timeZoneLabel: overrideTimeZone.isEmpty ? LocalizedText.same(confirmed) : displayLabel),
         );
       }
     }

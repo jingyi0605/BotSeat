@@ -136,7 +136,7 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
                 title: s.tr('智能通知', 'Smart notifications'),
                 subtitle: _loading
                     ? s.tr('正在同步服务端设置…', 'Syncing with server…')
-                    : s.tr('机器人完成任务或回复时推送通知', 'Notify when bots finish tasks or reply'),
+                    : s.tr('使用桌面端时暂停手机后台通知', 'Pause background mobile alerts while active on desktop'),
                 trailing: CapsuleToggle(
                   key: const ValueKey<String>('notifications-master'),
                   value: master,
@@ -380,7 +380,9 @@ class _TimezoneSettingsScreenState extends State<TimezoneSettingsScreen> {
     final p = BotSeatTheme.of(context).palette;
     final q = _query.text.trim().toLowerCase();
     final activeId = controller.settings.timeZoneId;
+    final auto = controller.isLive && controller.automaticTimeZone;
     final allZones = <TimeZoneOption>[
+      if (controller.isLive) TimeZoneOption('', LocalizedText('自动', 'Automatic'), activeId),
       if (activeId.isNotEmpty && !TimezoneSettingsScreen.zones.any((z) => z.id == activeId))
         TimeZoneOption(activeId, controller.settings.timeZoneLabel, s.tr('当前服务端时区', 'Server zone')),
       ...TimezoneSettingsScreen.zones,
@@ -409,8 +411,8 @@ class _TimezoneSettingsScreenState extends State<TimezoneSettingsScreen> {
               GroupedRow(
                 key: ValueKey<String>('tz-${z.id}'),
                 title: s.text(z.label),
-                subtitle: '${z.id} · ${z.offset}',
-                trailing: z.id == activeId ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
+                subtitle: z.id.isEmpty ? z.offset : '${z.id} · ${z.offset}',
+                trailing: z.id == (auto ? '' : activeId) ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
                 onTap: _saving ? null : () => unawaited(_selectZone(controller, live, z)),
               ),
           ],

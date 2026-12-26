@@ -45,7 +45,7 @@ class _TokenUsageScreenState extends State<TokenUsageScreen> {
     final enterprise = controller.isEnterprise;
     final orgName =
         controller.enterpriseName ?? (controller.activeSpace == null ? '' : s.text(controller.activeSpace!.name));
-    final headerName = enterprise ? orgName : s.personalSpace;
+    final headerName = enterprise ? orgName : (controller.activeSpace?.name.resolve(s.locale) ?? s.personalSpace);
     final days = usage.dailyTotals;
     final today = DateTime.now();
     final firstDay = today.subtract(Duration(days: math.max(0, days.length - 1)));

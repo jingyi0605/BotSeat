@@ -75,6 +75,45 @@ class AppController extends ChangeNotifier {
   // Preferences
   // ---------------------------------------------------------------------------
 
+  static const defaultPersonalName = LocalizedText('个人空间', 'Personal');
+
+  String get personalSpaceName {
+    final space = activeSpace;
+    if (space == null || space.isEnterprise || space.name == defaultPersonalName) return '';
+    return space.name.en;
+  }
+
+  bool automaticTimeZone = true;
+  bool preferenceSaveFailed = false;
+
+  void setPreferenceSaveFailed(bool failed) =>
+      _set(() => preferenceSaveFailed = failed, preferenceSaveFailed != failed);
+
+  void resetAccountPreferences() {
+    automaticTimeZone = true;
+    preferenceSaveFailed = false;
+    _accent = AccentColor.black;
+    _settings = const AppSettingsValues.empty();
+    notifyListeners();
+  }
+
+  void applyAccountPreferences(Map<String, dynamic> value) {
+    _accent = AccentColor.values.where((c) => c.name == value['accent']).firstOrNull ?? AccentColor.black;
+    _settings = _settings.copyWith(streamReplies: value['streamBotReplies'] != false);
+    final space = activeSpace;
+    if (space != null && !space.isEnterprise) {
+      final personalSpaceName = (value['spaceName'] as String? ?? '').trim();
+      final index = _spaces.indexWhere((s) => s.id == space.id);
+      _spaces[index] = SavedSpace(
+        id: space.id,
+        kind: space.kind,
+        serverUrl: space.serverUrl,
+        name: personalSpaceName.isEmpty ? defaultPersonalName : LocalizedText.same(personalSpaceName),
+      );
+    }
+    notifyListeners();
+  }
+
   ThemePreference _themePreference;
   AccentColor _accent;
   bool _hapticsEnabled;

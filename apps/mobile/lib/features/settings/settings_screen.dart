@@ -32,6 +32,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   void _push(String route) => Navigator.of(context).pushNamed(route);
 
+  Future<void> _renameSpace(AppController controller, LiveBackendService live) async {
+    final scope = controller.activeSpace?.id;
+    final s = S.of(context);
+    final input = TextEditingController(text: controller.personalSpaceName);
+    final name = await showLiquidGlassSheet<String>(
+      context: context,
+      detents: const [0.46],
+      builder: (sheetContext) => Padding(
+        padding: const EdgeInsets.all(20),
+        child: ListView(children: [
+          ShellTextField(
+            controller: input,
+            label: s.tr('空间名称（最多 24 个字符）', 'Space name (up to 24 characters)'),
+            placeholder: s.tr('留空恢复默认名称', 'Leave blank to reset'),
+          ),
+          const SizedBox(height: 12),
+          PrimaryActionPill(
+              label: s.save, expand: true, onPressed: () => Navigator.of(sheetContext).pop(input.text.trim())),
+          PrimaryActionPill(
+              label: s.cancel, secondary: true, expand: true, onPressed: () => Navigator.of(sheetContext).pop()),
+        ]),
+      ),
+    );
+    input.dispose();
+    if (!mounted || name == null || scope != controller.activeSpace?.id) return;
+    await live.saveSetting(() => live.savePreferences({'spaceName': name}));
+  }
+
   bool _matches(String title) {
     final q = _query.text.trim().toLowerCase();
     return q.isEmpty || title.toLowerCase().contains(q);
@@ -56,16 +84,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final settings = controller.settings;
     final enterprise = controller.isEnterprise;
 
+    final live = LiveBackendService.maybeOf(controller);
     final appearanceRows = AppearanceRows.build(context, controller);
 
     final preferences = <(String, Widget)>[
+      if (!enterprise && controller.isLive && live != null)
+        (
+          s.tr('空间名称', 'Space name'),
+          GroupedRow(
+            title: s.tr('空间名称', 'Space name'),
+            value: controller.personalSpaceName.isEmpty ? s.personalSpace : controller.personalSpaceName,
+            showChevron: true,
+            onTap: () => unawaited(_renameSpace(controller, live)),
+          ),
+        ),
       (
         s.tr('通知', 'Notifications'),
         GroupedRow(
           key: const ValueKey<String>('settings-notifications'),
           icon: BotSeatIcons.bell,
           title: s.tr('通知', 'Notifications'),
-          value: settings.botNotifications ? s.tr('已开启', 'On') : s.tr('已关闭', 'Off'),
+          value: settings.botNotifications ? s.tr('智能通知', 'Smart notifications') : s.tr('始终推送', 'Always send'),
           showChevron: true,
           onTap: () => _push(AppRoutes.settingsNotifications),
         ),
@@ -209,20 +248,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       ),
       (
-        s.tr('机器人通知', 'Bot notifications'),
+        s.tr('智能通知', 'Smart notifications'),
         GroupedRow(
           icon: BotSeatIcons.bell,
-          title: s.tr('机器人通知', 'Bot notifications'),
-          subtitle: s.tr('完成任务或需要你处理时通知', 'When a task finishes or needs you'),
+          title: s.tr('智能通知', 'Smart notifications'),
+          subtitle: s.tr('使用桌面端时暂停手机后台通知', 'Pause background mobile alerts while active on desktop'),
           trailing: CapsuleToggle(
             key: const ValueKey<String>('settings-bot-notifications-toggle'),
             value: settings.botNotifications,
-            semanticLabel: s.tr('机器人通知', 'Bot notifications'),
+            semanticLabel: s.tr('智能通知', 'Smart notifications'),
             onChanged: (v) {
-              controller.updateSettings((c) => c.copyWith(botNotifications: v));
-              final live = LiveBackendService.maybeOf(controller);
               if (controller.isLive && live != null) {
-                unawaited(live.patchNotificationPreferences(smartEnabled: v));
+                unawaited(live.saveSetting(() async {
+                  await live.patchNotificationPreferences(smartEnabled: v);
+                }));
+              } else {
+                controller.updateSettings((c) => c.copyWith(botNotifications: v));
               }
             },
           ),
@@ -236,7 +277,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
           trailing: CapsuleToggle(
             value: settings.streamReplies,
             semanticLabel: s.tr('流式显示回复', 'Stream replies'),
-            onChanged: (v) => controller.updateSettings((c) => c.copyWith(streamReplies: v)),
+            onChanged: (v) {
+              if (controller.isLive && live != null) {
+                unawaited(live.saveSetting(() => live.savePreferences({'streamBotReplies': v})));
+              } else {
+                controller.updateSettings((c) => c.copyWith(streamReplies: v));
+              }
+            },
           ),
         ),
       ),
@@ -517,7 +564,17 @@ class AccountSpaceCard extends StatelessWidget {
 abstract final class AppearanceRows {
   static List<(String, Widget)> build(BuildContext context, AppController controller) {
     final s = S.of(context);
+    final live = controller.isLive ? LiveBackendService.maybeOf(controller) : null;
+    void saveLocal() {
+      if (live != null) unawaited(live.saveSetting(live.appearance.save));
+    }
+
     return <(String, Widget)>[
+      if (controller.preferenceSaveFailed)
+        (
+          s.settings,
+          ShellNotice(tone: NoticeTone.danger, message: s.tr('保存失败，请重试。', 'Could not save this setting. Try again.'))
+        ),
       (
         s.theme,
         GroupedRow(
@@ -533,7 +590,10 @@ abstract final class AppearanceRows {
                 GlassSegment<ThemePreference>(value: ThemePreference.light, label: s.themeLight),
                 GlassSegment<ThemePreference>(value: ThemePreference.dark, label: s.themeDark),
               ],
-              onChanged: (v) => controller.themePreference = v,
+              onChanged: (v) {
+                controller.themePreference = v;
+                saveLocal();
+              },
             ),
           ),
         ),
@@ -545,7 +605,13 @@ abstract final class AppearanceRows {
           title: s.accentColor,
           trailing: AccentDots(
             selected: controller.accent,
-            onChanged: (a) => controller.accent = a,
+            onChanged: (a) {
+              if (live != null) {
+                unawaited(live.saveSetting(() => live.savePreferences({'accent': a.name})));
+              } else {
+                controller.accent = a;
+              }
+            },
           ),
         ),
       ),
@@ -563,7 +629,10 @@ abstract final class AppearanceRows {
                 GlassSegment<AppLocale>(value: AppLocale.zh, label: AppLocale.zh.displayName),
                 GlassSegment<AppLocale>(value: AppLocale.en, label: AppLocale.en.displayName),
               ],
-              onChanged: (v) => controller.locale = v,
+              onChanged: (v) {
+                controller.locale = v;
+                saveLocal();
+              },
             ),
           ),
         ),
@@ -578,7 +647,10 @@ abstract final class AppearanceRows {
             key: const ValueKey<String>('settings-haptics-toggle'),
             value: controller.hapticsEnabled,
             semanticLabel: s.hapticFeedback,
-            onChanged: (v) => controller.hapticsEnabled = v,
+            onChanged: (v) {
+              controller.hapticsEnabled = v;
+              saveLocal();
+            },
           ),
         ),
       ),
@@ -592,7 +664,10 @@ abstract final class AppearanceRows {
             key: const ValueKey<String>('settings-reduce-glass-toggle'),
             value: controller.reduceGlass,
             semanticLabel: s.reduceGlass,
-            onChanged: (v) => controller.reduceGlass = v,
+            onChanged: (v) {
+              controller.reduceGlass = v;
+              saveLocal();
+            },
           ),
         ),
       ),

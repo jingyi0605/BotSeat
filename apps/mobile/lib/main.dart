@@ -194,6 +194,7 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
     if (live == null || !_controller.isLive) return;
     final isForeground = state == AppLifecycleState.resumed;
     if (isForeground) {
+      unawaited(live.refreshPreferences());
       unawaited(_notifyEgressSafe(true));
       final clientId = live.installationId;
       if (clientId.isNotEmpty) {
