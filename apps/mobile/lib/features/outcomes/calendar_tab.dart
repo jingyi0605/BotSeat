@@ -42,6 +42,8 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
 
   List<CalendarEvent> _filtered(AppController app) {
     return app.events.where((e) {
+      // Hide recurring bot routines by default unless explicitly chosen via type filter.
+      if (_kindFilter == null && e.kind == CalendarEventKind.routine) return false;
       if (_botFilter != null && e.botId != _botFilter) return false;
       if (_kindFilter != null && e.kind != _kindFilter) return false;
       if (_mineOnly && e.botId != null) return false;
@@ -178,7 +180,9 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
     }
 
     final events = _filtered(app);
-    final overdue = app.events.where((e) => e.overdue).length;
+    final overdue = app.events
+        .where((e) => e.overdue && (_kindFilter == CalendarEventKind.routine || e.kind != CalendarEventKind.routine))
+        .length;
     final children = <Widget>[
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: BotSeatMetrics.pagePaddingX),

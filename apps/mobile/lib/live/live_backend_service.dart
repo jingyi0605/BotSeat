@@ -1764,6 +1764,53 @@ class LiveBackendService extends ChangeNotifier {
     }
   }
 
+  @visibleForTesting
+  static CalendarEvent parseScheduleItem(
+    Map e, {
+    required int index,
+    String? botName,
+    DateTime? now,
+  }) {
+    final clock = now ?? DateTime.now();
+    final rawStart = (e['startAt'] ?? e['start_at'] ?? e['dueAt'] ?? e['date'] ?? '').toString();
+    final dt = DateTime.tryParse(rawStart)?.toLocal() ?? clock;
+    final rawKind = (e['kind'] ?? '').toString().trim().toLowerCase();
+    final kind = switch (rawKind) {
+      'routine_run' => CalendarEventKind.routine,
+      'human_task' => CalendarEventKind.humanTask,
+      'todo' => CalendarEventKind.todo,
+      'external_event' => CalendarEventKind.external,
+      _ => CalendarEventKind.goalDue,
+    };
+    final allDay = e['allDay'] == true || e['all_day'] == true;
+    final timeLabel = allDay
+        ? null
+        : '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+    final title = (e['title'] ?? '日程').toString().trim();
+    final desc = (e['description'] ?? '').toString().trim();
+    final metaParts = <String>[
+      if (botName != null && botName.trim().isNotEmpty) botName.trim(),
+      if (desc.isNotEmpty && desc != title) desc,
+    ];
+    final status = (e['status'] ?? '').toString().trim().toLowerCase();
+    final isDone = const <String>{'accepted', 'completed', 'done', 'cancelled', 'archived'}.contains(status);
+    final todayStart = DateTime(clock.year, clock.month, clock.day);
+    final overdue = !isDone &&
+        kind != CalendarEventKind.routine &&
+        (allDay ? DateTime(dt.year, dt.month, dt.day).isBefore(todayStart) : dt.isBefore(clock));
+
+    return CalendarEvent(
+      id: (e['id'] ?? 'ev-$index').toString(),
+      date: dt,
+      timeLabel: timeLabel,
+      title: LocalizedText.same(title.isEmpty ? '日程' : title),
+      kind: kind,
+      meta: LocalizedText.same(metaParts.join(' · ')),
+      botId: (e['botId'] ?? e['bot_id'])?.toString(),
+      overdue: overdue,
+    );
+  }
+
   Future<void> _syncSchedule() async {
     try {
       final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/schedule');
@@ -1773,15 +1820,13 @@ class LiveBackendService extends ChangeNotifier {
           : (decoded is List ? decoded : const <dynamic>[]);
       final events = <CalendarEvent>[];
       for (final e in list.whereType<Map>()) {
-        final dt = DateTime.tryParse((e['startAt'] ?? e['dueAt'] ?? e['date'] ?? '').toString()) ?? DateTime.now();
+        final botId = (e['botId'] ?? e['bot_id'])?.toString();
+        final bot = botId == null || botId.isEmpty ? null : controller.botById(botId);
         events.add(
-          CalendarEvent(
-            id: (e['id'] ?? 'ev-${events.length}').toString(),
-            date: dt,
-            title: LocalizedText.same((e['title'] ?? '日程').toString()),
-            kind: CalendarEventKind.goalDue,
-            meta: LocalizedText.same((e['kind'] ?? e['source'] ?? '').toString()),
-            botId: e['botId']?.toString(),
+          parseScheduleItem(
+            e,
+            index: events.length,
+            botName: bot?.name.zh,
           ),
         );
       }

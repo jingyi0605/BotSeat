@@ -230,6 +230,64 @@ void main() {
       await disposeApp(tester, controller);
     });
 
+    testWidgets('calendar hides recurring bot routines by default and shows them when filtered', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final now = DateTime.now();
+      final controller = AppController(seed: AppSeed.empty(), connectionMode: ConnectionMode.liveBackend);
+      final routineEvent = LiveBackendService.parseScheduleItem(
+        <String, Object?>{
+          'id': 'routine_run:rt-news:1',
+          'kind': 'routine_run',
+          'title': '每日新闻早报',
+          'startAt': DateTime(now.year, now.month, now.day, 8, 30).toUtc().toIso8601String(),
+          'allDay': false,
+          'status': 'scheduled',
+          'botId': 'bot-xunfeng',
+        },
+        index: 0,
+        botName: '寻风',
+        now: now,
+      );
+      final todoEvent = LiveBackendService.parseScheduleItem(
+        <String, Object?>{
+          'id': 'todo:t1',
+          'kind': 'todo',
+          'title': '核对海棠实验室的服务费到期日',
+          'startAt': DateTime(now.year, now.month, now.day, 14, 0).toUtc().toIso8601String(),
+          'allDay': false,
+          'status': 'open',
+        },
+        index: 1,
+        now: now,
+      );
+      expect(routineEvent.kind, CalendarEventKind.routine);
+      expect(routineEvent.timeLabel, '08:30');
+      expect(routineEvent.meta.zh, '寻风');
+      expect(todoEvent.kind, CalendarEventKind.todo);
+
+      controller.applyEvents(<CalendarEvent>[routineEvent, todoEvent]);
+      await pumpScreen(
+        tester,
+        controller,
+        const OutcomesWorkspaceScreen(initialTab: OutcomesTab.calendar),
+      );
+
+      // By default, recurring routine_run events are hidden while todos remain visible.
+      expect(byKey('event-routine_run:rt-news:1'), findsNothing);
+      expect(find.text('每日新闻早报'), findsNothing);
+      expect(byKey('event-todo:t1'), findsOneWidget);
+
+      // Explicitly choosing 定时任务 in the type filter reveals recurring bot routines.
+      await tapAndPump(tester, byKey('calendar-kind-filter'));
+      await tapAndPump(tester, byKey('sheet-option-定时任务'));
+      expect(byKey('event-routine_run:rt-news:1'), findsOneWidget);
+      expect(find.text('每日新闻早报'), findsOneWidget);
+      expect(find.text('routine_run'), findsNothing);
+      expect(byKey('event-todo:t1'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
     testWidgets('falls back gracefully when calendar / library are disabled', (tester) async {
       useViewport(tester);
       final controller = makeController();
