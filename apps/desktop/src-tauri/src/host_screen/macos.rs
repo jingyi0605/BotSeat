@@ -122,6 +122,7 @@ unsafe extern "C" {
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
     fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect) -> bool;
 
+    fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
         mouse_type: u32,
@@ -1110,18 +1111,35 @@ pub fn drive_scroll(
     Ok(())
 }
 
-pub fn release_all_inputs() {
-    // Release left/right/center mouse buttons and all modifier keys cleanly
-    let zero = CGPoint { x: 0.0, y: 0.0 };
+fn current_pointer_position() -> Option<CGPoint> {
+    unsafe {
+        let snapshot = CGEventCreate(ptr::null_mut());
+        if snapshot.is_null() {
+            return None;
+        }
+        let position = CGEventGetLocation(snapshot);
+        CFRelease(snapshot);
+        Some(position)
+    }
+}
+
+fn release_mouse_buttons_at(position: CGPoint, mut post: impl FnMut(CGEventRef)) {
     for (ev_type, btn) in [
         (K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
         (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
         (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER),
     ] {
         unsafe {
-            let ev = CGEventCreateMouseEvent(ptr::null_mut(), ev_type, zero, btn);
-            post_tagged_event(ev);
+            let ev = CGEventCreateMouseEvent(ptr::null_mut(), ev_type, position, btn);
+            post(ev);
         }
+    }
+}
+
+pub fn release_all_inputs() {
+    // Quartz mouse-up events reposition the pointer. Never guess a fallback location.
+    if let Some(position) = current_pointer_position() {
+        release_mouse_buttons_at(position, post_tagged_event);
     }
     for kc in [55u16, 54, 56, 60, 58, 61, 59, 62] {
         unsafe {
@@ -1635,6 +1653,32 @@ pub fn list_running_apps() -> Result<Vec<(String, Option<String>, u32)>, CoreErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_releases_preserve_global_pointer_coordinates() {
+        let current = current_pointer_position().expect("CoreGraphics pointer snapshot");
+        for position in [
+            current,
+            CGPoint {
+                x: -320.0,
+                y: 480.0,
+            },
+        ] {
+            let mut count = 0;
+            release_mouse_buttons_at(position, |event| {
+                assert!(!event.is_null());
+                // Inspect real Quartz events without injecting them into the user's session.
+                let location = unsafe {
+                    let location = CGEventGetLocation(event);
+                    CFRelease(event);
+                    location
+                };
+                assert_eq!((location.x, location.y), (position.x, position.y));
+                count += 1;
+            });
+            assert_eq!(count, 3);
+        }
+    }
 
     #[test]
     fn macos_native_displays_windows_permissions_and_optional_capture() {
