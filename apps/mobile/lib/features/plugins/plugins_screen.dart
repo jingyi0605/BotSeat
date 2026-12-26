@@ -2168,9 +2168,9 @@ class _PluginSourceSettingsSheetState extends State<PluginSourceSettingsSheet> {
   /// Saved Pipedream / Composio status (`GET /plugins/managed-catalog/config`); null until loaded.
   Map<String, dynamic>? _catalogConfig;
 
-  Future<void> _loadCatalogConfig(AppController controller) async {
+  Future<void> _loadCatalogConfig(AppController controller, {bool force = false}) async {
     final live = _connectedLive(controller);
-    if (live == null || _catalogConfig != null) return;
+    if (live == null || (_catalogConfig != null && !force)) return;
     try {
       final cfg = await live.fetchManagedCatalogConfig();
       if (mounted) setState(() => _catalogConfig = cfg);
@@ -2350,6 +2350,8 @@ class _PluginSourceSettingsSheetState extends State<PluginSourceSettingsSheet> {
       } catch (err) {
         if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
         playHaptic(HapticEffect.error);
+        // Credentials may have been saved even though connecting failed.
+        if (mounted) unawaited(_loadCatalogConfig(controller, force: true));
       } finally {
         if (mounted) setState(() => _busy = false);
       }
@@ -2383,8 +2385,20 @@ class _PluginSourceSettingsSheetState extends State<PluginSourceSettingsSheet> {
     } catch (err) {
       if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
       playHaptic(HapticEffect.error);
+      // Credentials may have been saved even though connecting failed.
+      if (mounted) unawaited(_loadCatalogConfig(controller, force: true));
     } finally {
       if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (_tab == PluginSourceSettingsTab.pipedream || _tab == PluginSourceSettingsTab.composio) {
+      Future<void>.microtask(() {
+        if (mounted) unawaited(_loadCatalogConfig(AppScope.read(context)));
+      });
     }
   }
 

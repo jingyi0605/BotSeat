@@ -2616,7 +2616,7 @@ class LiveBackendService extends ChangeNotifier {
 
   /// Maps one `GET /api/v0/plugins` card to a [PluginItem] (shared with [LivePluginsGateway]).
   static PluginItem parsePluginCard(Map<dynamic, dynamic> p) {
-    final key = (p['key'] ?? p['id'] ?? '').toString().trim();
+    final key = (p['key'] ?? p['pluginKey'] ?? p['id'] ?? '').toString().trim();
     final name = _parseLocalizedField(p['name'], key.isEmpty ? 'Plugin' : key);
     final desc = _parseLocalizedField(p['description'], '');
     final rawCat = p['category'] is Map
