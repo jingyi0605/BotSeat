@@ -410,6 +410,121 @@ void main() {
       expect(tester.takeException(), isNull);
       await disposeApp(tester, controller);
     });
+    testWidgets('Catalog lists third-party plugins with badges and the online market tab', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.plugins);
+
+      expect(find.descendant(of: byKey('plugins-tab-seg'), matching: find.text('在线市场')), findsOneWidget);
+      const communityId = 'github:botseat-community/weather-helper';
+      await tester.scrollUntilVisible(
+        byKey('community-plugin-row-$communityId'),
+        220,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pump();
+      expect(byKey('plugins-third-party-section'), findsOneWidget);
+      expect(byKey('third-party-logo-badge-$communityId'), findsOneWidget);
+      expect(
+        find.descendant(of: byKey('community-plugin-row-$communityId'), matching: find.textContaining('第三方插件')),
+        findsOneWidget,
+      );
+
+      await tester.scrollUntilVisible(byKey('plugins-chip-third-party'), -220,
+          scrollable: find.byType(Scrollable).first);
+      await tapAndPump(tester, byKey('plugins-chip-third-party'));
+      expect(_keyPrefix('featured-'), findsNothing);
+      expect(byKey('community-plugin-row-$communityId'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      expectGlassBudget(tester);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('Online market installs a community plugin after local-package confirmation', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.plugins);
+
+      await tapAndPump(
+        tester,
+        find.descendant(of: byKey('plugins-tab-seg'), matching: find.text('在线市场')),
+        frames: 6,
+      );
+      const communityId = 'github:botseat-community/weather-helper';
+      expect(byKey('online-app-row-$communityId'), findsOneWidget);
+      expect(byKey('online-app-row-mcp-registry:com.notion/mcp'), findsOneWidget);
+
+      await tapAndPump(tester, byKey('online-app-row-$communityId'), frames: 10);
+      expect(byKey('online-detail-install'), findsOneWidget);
+      expect(byKey('online-field-DEFAULT_CITY'), findsOneWidget);
+      expect(find.text('Shanghai'), findsOneWidget);
+      expect(byKey('online-local-confirm'), findsOneWidget);
+
+      // Install stays disabled until local package execution is confirmed.
+      await tapAndPump(tester, byKey('online-detail-install'));
+      expect(controller.plugins.any((p) => p.id == 'weather-helper'), isFalse);
+
+      await tapAndPump(tester, byKey('online-local-confirm'));
+      await tapAndPump(tester, byKey('online-detail-install'), frames: 10);
+
+      expect(controller.plugins.any((p) => p.id == 'weather-helper' && p.isThirdParty), isTrue);
+      expect(byKey('plugin-row-weather-helper'), findsOneWidget);
+      expect(byKey('third-party-logo-badge-weather-helper'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      expectGlassBudget(tester);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('Plugin source settings manages sources, MCP, OpenAPI, Pipedream and Composio', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.plugins);
+
+      await tapAndPump(tester, byKey('plugins-source-settings'), frames: 10);
+      for (final tab in <String>['sources', 'mcp', 'openapi', 'pipedream', 'composio']) {
+        expect(byKey('source-settings-tab-$tab'), findsOneWidget, reason: tab);
+      }
+      expectGlassBudget(tester);
+
+      final initialCount = controller.pluginSources.length;
+      await tester.enterText(byKey('plugin-source-name'), '团队插件源');
+      await tester.enterText(byKey('plugin-source-url'), 'https://plugins.team.example/index.json');
+      await tester.pump();
+      await tapAndPump(tester, byKey('plugin-source-submit'), frames: 6);
+      expect(controller.pluginSources, hasLength(initialCount + 1));
+      final added = controller.pluginSources.last;
+      expect(byKey('plugin-source-row-${added.id}'), findsOneWidget);
+      await tapAndPump(tester, byKey('plugin-source-toggle-${added.id}'));
+      expect(controller.pluginSources.last.enabled, isFalse);
+      await tapAndPump(tester, byKey('plugin-source-delete-${added.id}'));
+      expect(controller.pluginSources, hasLength(initialCount));
+
+      await tapAndPump(tester, byKey('source-settings-tab-openapi'));
+      expect(byKey('openapi-name'), findsOneWidget);
+      expect(byKey('openapi-spec'), findsOneWidget);
+      await tapAndPump(tester, byKey('source-settings-tab-pipedream'));
+      expect(byKey('pipedream-slug'), findsOneWidget);
+      await tapAndPump(tester, byKey('source-settings-tab-composio'));
+      expect(byKey('composio-api-key'), findsOneWidget);
+      expectGlassBudget(tester);
+
+      await tapAndPump(tester, byKey('source-settings-tab-mcp'));
+      await tester.enterText(byKey('plugin-source-mcp-json'), '{ not json');
+      await tester.pump();
+      await tapAndPump(tester, byKey('plugin-source-submit'));
+      expect(byKey('plugin-source-error'), findsOneWidget);
+      await tester.enterText(
+          byKey('plugin-source-mcp-json'), '{"mcpServers": {"ops-kb": {"url": "https://mcp.example.com/sse"}}}');
+      await tester.pump();
+      await tapAndPump(tester, byKey('plugin-source-submit'), frames: 10);
+
+      expect(byKey('plugin-source-mcp-json'), findsNothing);
+      expect(controller.plugins.any((p) => p.id == 'custom-mcp-ops-kb' && p.isThirdParty), isTrue);
+      expect(byKey('plugin-row-custom-mcp-ops-kb'), findsOneWidget);
+      expect(byKey('third-party-logo-badge-custom-mcp-ops-kb'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
   });
 
   group('Sidebar, search & account', () {

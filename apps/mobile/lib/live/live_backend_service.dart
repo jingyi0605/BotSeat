@@ -2653,6 +2653,11 @@ class LiveBackendService extends ChangeNotifier {
             final connCount = (p['connectionCount'] as num?)?.toInt() ?? (connected ? 1 : 0);
             final toolCount = (p['toolCount'] as num?)?.toInt();
             final hasStorage = p['hasStorage'] == true;
+            final source = (p['source'] ?? 'marketplace').toString();
+            final author = _parseAuthor(authorRaw);
+            final thirdParty = p['thirdParty'] is bool
+                ? p['thirdParty'] == true
+                : (source != 'marketplace' || (author != null && author.toLowerCase() != 'botseat'));
             return PluginItem(
               id: key,
               name: name,
@@ -2664,6 +2669,12 @@ class LiveBackendService extends ChangeNotifier {
               featured: p['featured'] == true,
               publisher: publisher,
               iconKey: _pluginIconKey(key, rawCat.en, hasStorage) ?? 'puzzle',
+              thirdParty: thirdParty,
+              author: author,
+              source: source,
+              logoUrl: p['logoUrl']?.toString(),
+              version: p['version']?.toString(),
+              authKind: p['authKind']?.toString(),
             );
           }(),
       ];
@@ -2676,6 +2687,294 @@ class LiveBackendService extends ChangeNotifier {
     } catch (err) {
       debugPrint('[LiveBackendService] _syncPlugins failed: $err');
     }
+
+    // Best-effort sync of GitHub `botseat-plugin` community plugins and remote plugin sources.
+    try {
+      final rawGh = await ffi.apiRequest(
+        method: 'GET',
+        apiPath: '/api/v0/plugins/online-directory?source=github_community&limit=30',
+      );
+      final decoded = jsonDecode(rawGh);
+      if (decoded is Map && decoded['items'] is List) {
+        controller.applyCommunityPlugins(<OnlineMarketplaceApp>[
+          for (final item in (decoded['items'] as List).whereType<Map>()) parseOnlineApp(item),
+        ]);
+      }
+    } catch (err) {
+      debugPrint('[LiveBackendService] community plugin sync failed: $err');
+    }
+    try {
+      await fetchPluginSources();
+    } catch (err) {
+      debugPrint('[LiveBackendService] plugin source sync failed: $err');
+    }
+  }
+
+  static String? _parseAuthor(Object? raw) {
+    if (raw is String && raw.trim().isNotEmpty) return raw.trim();
+    if (raw is Map && raw['name'] is String && (raw['name'] as String).trim().isNotEmpty) {
+      return (raw['name'] as String).trim();
+    }
+    return null;
+  }
+
+  /// Parses one `OnlineDirectoryApp` JSON object from `/api/v0/plugins/online-directory*`.
+  static OnlineMarketplaceApp parseOnlineApp(Map<dynamic, dynamic> raw) {
+    final map = Map<String, dynamic>.from(raw);
+    final fields = <OnlineMarketplaceField>[
+      for (final f in (map['fields'] as List? ?? const <dynamic>[]).whereType<Map>())
+        OnlineMarketplaceField(
+          key: (f['key'] ?? '').toString(),
+          label: (f['label'] ?? f['key'] ?? '').toString(),
+          description: f['description']?.toString(),
+          target: (f['target'] ?? 'env').toString(),
+          headerName: f['headerName']?.toString(),
+          valueTemplate: f['valueTemplate']?.toString(),
+          requiredField: f['required'] == true,
+          secret: f['secret'] == true,
+          defaultValue: f['defaultValue']?.toString(),
+        ),
+    ];
+    return OnlineMarketplaceApp(
+      id: (map['id'] ?? '').toString(),
+      source: (map['source'] ?? 'mcp_registry').toString(),
+      title: (map['title'] ?? map['id'] ?? 'App').toString(),
+      titleZh: map['titleZh']?.toString(),
+      description: (map['description'] ?? '').toString(),
+      descriptionZh: map['descriptionZh']?.toString(),
+      version: (map['version'] ?? '').toString(),
+      iconUrl: map['iconUrl']?.toString(),
+      websiteUrl: map['websiteUrl']?.toString(),
+      repositoryUrl: map['repositoryUrl']?.toString(),
+      installKind: (map['installKind'] ?? 'remote_free').toString(),
+      endpointUrl: map['endpointUrl']?.toString(),
+      packageCommand: map['packageCommand']?.toString(),
+      packageArgs: <String>[for (final a in (map['packageArgs'] as List? ?? const <dynamic>[])) a.toString()],
+      packageUrl: map['packageUrl']?.toString(),
+      requiresLocalConfirm: map['requiresLocalConfirm'] == true,
+      appSlug: map['appSlug']?.toString(),
+      fields: fields,
+      installed: map['installed'] == true,
+      needsDetail: map['needsDetail'] == true,
+      rawJson: map,
+    );
+  }
+
+  /// Searches the online plugin directory (`GET /api/v0/plugins/online-directory`).
+  Future<({List<OnlineMarketplaceApp> items, String? nextCursor, bool hasMore})> searchOnlineDirectory({
+    String? query,
+    String? cursor,
+    int limit = 24,
+    String? source,
+  }) async {
+    final params = <String, String>{'limit': '$limit'};
+    if (query != null && query.trim().isNotEmpty) params['q'] = query.trim();
+    if (cursor != null && cursor.trim().isNotEmpty) params['cursor'] = cursor.trim();
+    if (source != null && source.trim().isNotEmpty) params['source'] = source.trim();
+    final qs = Uri(queryParameters: params).query;
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/plugins/online-directory?$qs');
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return (items: const <OnlineMarketplaceApp>[], nextCursor: null, hasMore: false);
+    final items = <OnlineMarketplaceApp>[
+      for (final item in (decoded['items'] as List? ?? const <dynamic>[]).whereType<Map>()) parseOnlineApp(item),
+    ];
+    final nextCursor = decoded['nextCursor']?.toString();
+    final hasMore = decoded['hasMore'] == true && nextCursor != null && nextCursor.isNotEmpty;
+    if (source == null && cursor == null && (query == null || query.trim().isEmpty)) {
+      controller.applyOnlineMarketApps(items);
+    }
+    return (items: items, nextCursor: nextCursor, hasMore: hasMore);
+  }
+
+  /// Resolves full install details (`GET /api/v0/plugins/online-directory/app?id=`).
+  Future<OnlineMarketplaceApp> fetchOnlineDirectoryApp(String id) async {
+    final raw = await ffi.apiRequest(
+      method: 'GET',
+      apiPath: '/api/v0/plugins/online-directory/app?id=${Uri.encodeComponent(id)}',
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is Map && decoded['app'] is Map) return parseOnlineApp(decoded['app'] as Map);
+    if (decoded is Map && decoded['id'] != null) return parseOnlineApp(decoded);
+    throw Exception('Online app detail unavailable');
+  }
+
+  /// Installs an online directory app (`POST /api/v0/plugins/online-directory/install`).
+  Future<void> installOnlineDirectoryApp({
+    required OnlineMarketplaceApp app,
+    required Map<String, String> values,
+    bool confirmLocalPackage = false,
+  }) async {
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/plugins/online-directory/install',
+      bodyJson: jsonEncode(<String, Object?>{
+        'app': app.toInstallPayload(),
+        'values': values,
+        'confirmLocalPackage': confirmLocalPackage,
+      }),
+    );
+    controller.markCommunityPluginInstalled(app.id);
+    await _syncPlugins();
+  }
+
+  /// Lists remote plugin sources from `GET /api/v0/plugin-management`.
+  Future<List<PluginSourceSummary>> fetchPluginSources() async {
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/plugin-management');
+    final decoded = jsonDecode(raw);
+    final rawSources = decoded is Map ? (decoded['sources'] as List? ?? const <dynamic>[]) : const <dynamic>[];
+    final parsed = <PluginSourceSummary>[
+      for (final s in rawSources.whereType<Map>())
+        () {
+          final cache = s['catalogCache'] ?? s['catalog_cache'];
+          var count = 0;
+          if (cache is List) {
+            count = cache.length;
+          } else if (cache is Map && cache['plugins'] is List) {
+            count = (cache['plugins'] as List).length;
+          }
+          return PluginSourceSummary(
+            id: (s['id'] ?? '').toString(),
+            name: (s['name'] ?? '').toString(),
+            url: (s['url'] ?? '').toString(),
+            enabled: s['enabled'] != false,
+            lastSyncedAt: (s['lastSyncedAt'] ?? s['last_synced_at'])?.toString(),
+            pluginCount: count,
+          );
+        }(),
+    ];
+    controller.applyPluginSources(parsed);
+    return parsed;
+  }
+
+  Future<void> createPluginSource({required String name, required String url}) async {
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/plugin-sources',
+      bodyJson: jsonEncode(<String, Object?>{'name': name.trim(), 'url': url.trim()}),
+    );
+    await fetchPluginSources();
+  }
+
+  Future<void> refreshPluginSource(String id) async {
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/plugin-sources/${Uri.encodeComponent(id)}/refresh',
+      bodyJson: jsonEncode(<String, Object?>{}),
+    );
+    await fetchPluginSources();
+  }
+
+  Future<void> togglePluginSource(PluginSourceSummary source, bool enabled) async {
+    await ffi.apiRequest(
+      method: 'PUT',
+      apiPath: '/api/v0/plugin-sources/${Uri.encodeComponent(source.id)}',
+      bodyJson: jsonEncode(<String, Object?>{'name': source.name, 'url': source.url, 'enabled': enabled}),
+    );
+    await fetchPluginSources();
+  }
+
+  Future<void> deletePluginSource(String id) async {
+    await ffi.apiRequest(method: 'DELETE', apiPath: '/api/v0/plugin-sources/${Uri.encodeComponent(id)}');
+    await fetchPluginSources();
+  }
+
+  /// Imports a custom MCP JSON config (`POST /api/v0/plugins/custom-mcp` with `rawJson`).
+  Future<void> importCustomMcp(String rawJson) async {
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/plugins/custom-mcp',
+      bodyJson: jsonEncode(<String, Object?>{'rawJson': rawJson, 'confirmStdioExecution': true}),
+    );
+    await _syncPlugins();
+  }
+
+  /// Imports an OpenAPI document as a connector (`POST /api/v0/plugins/openapi/import`).
+  Future<void> importOpenApi({
+    required String name,
+    required String spec,
+    String? baseUrlOverride,
+    required String authType,
+    String? headerName,
+    String? secret,
+    bool allowPrivate = false,
+  }) async {
+    final value = secret ?? '';
+    final Map<String, Object?> auth = switch (authType) {
+      'bearer' => <String, Object?>{'type': 'bearer', 'token': value},
+      'api_key_header' => <String, Object?>{
+          'type': 'api_key_header',
+          'header_name': (headerName == null || headerName.trim().isEmpty) ? 'X-API-Key' : headerName.trim(),
+          'value': value,
+        },
+      'api_key_query' => <String, Object?>{
+          'type': 'api_key_query',
+          'param_name': (headerName == null || headerName.trim().isEmpty) ? 'api_key' : headerName.trim(),
+          'value': value,
+        },
+      'oauth2' => <String, Object?>{'type': 'oauth2', 'access_token': value},
+      _ => <String, Object?>{'type': 'none'},
+    };
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/plugins/openapi/import',
+      bodyJson: jsonEncode(<String, Object?>{
+        'name': name.trim().isEmpty ? 'OpenAPI' : name.trim(),
+        'specText': spec,
+        if (baseUrlOverride != null && baseUrlOverride.trim().isNotEmpty) 'baseUrlOverride': baseUrlOverride.trim(),
+        'auth': auth,
+        'allowPrivateEndpoint': allowPrivate,
+      }),
+    );
+    await _syncPlugins();
+  }
+
+  Future<Map<String, dynamic>> fetchManagedCatalogConfig() async {
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/plugins/managed-catalog/config');
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic> ? decoded : <String, dynamic>{};
+  }
+
+  Future<void> saveManagedCatalogConfig(Map<String, Object?> patch) async {
+    await ffi.apiRequest(
+      method: 'PUT',
+      apiPath: '/api/v0/plugins/managed-catalog/config',
+      bodyJson: jsonEncode(patch),
+    );
+  }
+
+  /// Connects a Pipedream app (`POST /api/v0/plugins/managed-catalog/pipedream/connect`).
+  Future<void> connectPipedream({
+    required String appSlug,
+    String? projectId,
+    String? clientId,
+    String? clientSecret,
+  }) async {
+    String? opt(String? v) => (v == null || v.trim().isEmpty) ? null : v.trim();
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/plugins/managed-catalog/pipedream/connect',
+      bodyJson: jsonEncode(<String, Object?>{
+        'appSlug': appSlug.trim(),
+        if (opt(clientId) != null) 'clientId': opt(clientId),
+        if (opt(clientSecret) != null) 'clientSecret': opt(clientSecret),
+        if (opt(projectId) != null) 'projectId': opt(projectId),
+      }),
+    );
+    await _syncPlugins();
+  }
+
+  /// Connects Composio (`POST /api/v0/plugins/managed-catalog/composio/connect`).
+  Future<void> connectComposio({required String mode, String? apiKey, String? mcpUrl}) async {
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/plugins/managed-catalog/composio/connect',
+      bodyJson: jsonEncode(<String, Object?>{
+        'mode': mode,
+        if (apiKey != null && apiKey.trim().isNotEmpty) 'apiKey': apiKey.trim(),
+        if (mcpUrl != null && mcpUrl.trim().isNotEmpty) 'mcpUrl': mcpUrl.trim(),
+      }),
+    );
+    await _syncPlugins();
   }
 
   /// Installs a built-in plugin by key via `POST /api/v0/plugins/install`.

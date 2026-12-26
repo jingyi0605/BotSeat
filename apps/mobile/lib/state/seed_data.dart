@@ -707,6 +707,97 @@ class AppSeed {
       ),
     ];
 
+    const communityPlugins = <OnlineMarketplaceApp>[
+      OnlineMarketplaceApp(
+        id: 'github:botseat-community/weather-helper',
+        source: 'github_community',
+        title: 'weather-helper',
+        titleZh: '社区天气助手',
+        description: 'Query city weather and save favorite cities for your Bot',
+        descriptionZh: '通过 GitHub topic `botseat-plugin` 收录的城市天气查询与常用城市插件',
+        version: '1.2.0',
+        websiteUrl: 'https://github.com/botseat-community/weather-helper',
+        repositoryUrl: 'https://github.com/botseat-community/weather-helper',
+        installKind: 'github_package',
+        packageUrl: 'https://codeload.github.com/botseat-community/weather-helper/zip/refs/heads/main',
+        requiresLocalConfirm: true,
+        appSlug: 'weather-helper',
+        fields: <OnlineMarketplaceField>[
+          OnlineMarketplaceField(
+            key: 'DEFAULT_CITY',
+            label: '默认城市',
+            description: '未指定城市时默认查询的城市名',
+            defaultValue: 'Shanghai',
+          ),
+          OnlineMarketplaceField(
+            key: 'WEATHER_API_KEY',
+            label: 'API Key',
+            description: '可选：外部天气服务密钥（加密保存）',
+            secret: true,
+          ),
+        ],
+      ),
+    ];
+
+    const onlineMarketApps = <OnlineMarketplaceApp>[
+      ...communityPlugins,
+      OnlineMarketplaceApp(
+        id: 'mcp-registry:com.notion/mcp',
+        source: 'mcp_registry',
+        title: 'Notion MCP',
+        titleZh: 'Notion 官方 MCP',
+        description: 'Search, read and organize Notion pages and databases',
+        descriptionZh: '通过官方远程 MCP 检索与整理 Notion 知识库页面',
+        version: '1.0.0',
+        websiteUrl: 'https://www.notion.so',
+        installKind: 'remote_key',
+        endpointUrl: 'https://mcp.notion.com/mcp',
+        fields: <OnlineMarketplaceField>[
+          OnlineMarketplaceField(
+            key: 'header:Authorization',
+            label: 'Notion Token',
+            target: 'header',
+            headerName: 'Authorization',
+            valueTemplate: 'Bearer {value}',
+            requiredField: true,
+            secret: true,
+          ),
+        ],
+      ),
+      OnlineMarketplaceApp(
+        id: 'modelscope:@amap/amap-maps',
+        source: 'modelscope',
+        title: 'Amap Maps',
+        titleZh: '高德地图 MCP',
+        description: 'Maps, geocoding and route planning via ModelScope',
+        descriptionZh: '魔搭社区官方高德地图 MCP，支持路线规划与周边检索',
+        version: '1.0.0',
+        websiteUrl: 'https://www.modelscope.cn/mcp/servers/@amap/amap-maps',
+        installKind: 'local_package',
+        packageCommand: 'npx',
+        packageArgs: <String>['-y', '@amap/amap-maps-mcp-server'],
+        requiresLocalConfirm: true,
+        fields: <OnlineMarketplaceField>[
+          OnlineMarketplaceField(
+            key: 'env:AMAP_MAPS_API_KEY',
+            label: 'AMAP API Key',
+            requiredField: true,
+            secret: true,
+          ),
+        ],
+      ),
+    ];
+
+    const pluginSources = <PluginSourceSummary>[
+      PluginSourceSummary(
+        id: 'src-community',
+        name: 'BotSeat 社区精选源',
+        url: 'https://plugins.botseat.dev/index.json',
+        enabled: true,
+        pluginCount: 12,
+      ),
+    ];
+
     const routines = <RoutineItem>[
       RoutineItem(
         id: 'rt-price',
@@ -1101,6 +1192,9 @@ class AppSeed {
       events: events,
       library: library,
       plugins: plugins,
+      communityPlugins: communityPlugins,
+      onlineMarketApps: onlineMarketApps,
+      pluginSources: pluginSources,
       routines: routines,
       memories: memories,
       tasks: tasks,

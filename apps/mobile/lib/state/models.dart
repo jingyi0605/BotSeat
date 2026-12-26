@@ -525,28 +525,6 @@ class LibraryEntry {
       );
 }
 
-@immutable
-class OnlineMarketplaceApp {
-  const OnlineMarketplaceApp({required this.id, required this.name, this.installed = false});
-
-  final String id;
-  final LocalizedText name;
-  final bool installed;
-
-  OnlineMarketplaceApp copyWith({bool? installed}) =>
-      OnlineMarketplaceApp(id: id, name: name, installed: installed ?? this.installed);
-}
-
-@immutable
-class PluginSourceSummary {
-  const PluginSourceSummary({required this.id, required this.name, required this.url, required this.enabled});
-
-  final String id;
-  final String name;
-  final String url;
-  final bool enabled;
-}
-
 enum PluginConnectionState { notInstalled, installed, connected, needsScan, expired }
 
 @immutable
@@ -562,6 +540,12 @@ class PluginItem {
     this.featured = false,
     this.toolsCount,
     this.publisher,
+    this.thirdParty = false,
+    this.author,
+    this.source = 'marketplace',
+    this.logoUrl,
+    this.version,
+    this.authKind,
   });
 
   final String id;
@@ -577,7 +561,30 @@ class PluginItem {
   final int? toolsCount;
   final LocalizedText? publisher;
 
-  PluginItem copyWith({PluginConnectionState? state, int? accounts}) => PluginItem(
+  /// True when the plugin is a third-party / community / custom plugin rather than built-in BotSeat official.
+  final bool thirdParty;
+  final String? author;
+  final String source;
+  final String? logoUrl;
+  final String? version;
+  final String? authKind;
+
+  bool get isThirdParty =>
+      thirdParty ||
+      source != 'marketplace' ||
+      (author != null && author!.trim().isNotEmpty && author!.trim().toLowerCase() != 'botseat');
+
+  PluginItem copyWith({
+    PluginConnectionState? state,
+    int? accounts,
+    bool? thirdParty,
+    String? author,
+    String? source,
+    String? logoUrl,
+    String? version,
+    String? authKind,
+  }) =>
+      PluginItem(
         id: id,
         name: name,
         description: description,
@@ -588,6 +595,200 @@ class PluginItem {
         featured: featured,
         toolsCount: toolsCount,
         publisher: publisher,
+        thirdParty: thirdParty ?? this.thirdParty,
+        author: author ?? this.author,
+        source: source ?? this.source,
+        logoUrl: logoUrl ?? this.logoUrl,
+        version: version ?? this.version,
+        authKind: authKind ?? this.authKind,
+      );
+}
+
+@immutable
+class OnlineMarketplaceField {
+  const OnlineMarketplaceField({
+    required this.key,
+    required this.label,
+    this.description,
+    this.target = 'env',
+    this.headerName,
+    this.valueTemplate,
+    this.requiredField = false,
+    this.secret = false,
+    this.defaultValue,
+  });
+
+  final String key;
+  final String label;
+  final String? description;
+  final String target;
+  final String? headerName;
+  final String? valueTemplate;
+  final bool requiredField;
+  final bool secret;
+  final String? defaultValue;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'key': key,
+        'label': label,
+        if (description != null) 'description': description,
+        'target': target,
+        if (headerName != null) 'headerName': headerName,
+        if (valueTemplate != null) 'valueTemplate': valueTemplate,
+        'required': requiredField,
+        'secret': secret,
+        if (defaultValue != null) 'defaultValue': defaultValue,
+      };
+}
+
+@immutable
+class OnlineMarketplaceApp {
+  const OnlineMarketplaceApp({
+    required this.id,
+    required this.source,
+    required this.title,
+    this.titleZh,
+    required this.description,
+    this.descriptionZh,
+    this.version = '',
+    this.iconUrl,
+    this.websiteUrl,
+    this.repositoryUrl,
+    required this.installKind,
+    this.endpointUrl,
+    this.packageCommand,
+    this.packageArgs = const <String>[],
+    this.packageUrl,
+    this.requiresLocalConfirm = false,
+    this.appSlug,
+    this.fields = const <OnlineMarketplaceField>[],
+    this.installed = false,
+    this.needsDetail = false,
+    this.rawJson,
+  });
+
+  final String id;
+
+  /// `mcp_registry` | `modelscope` | `github_community` | `pipedream` | `composio`
+  final String source;
+  final String title;
+  final String? titleZh;
+  final String description;
+  final String? descriptionZh;
+  final String version;
+  final String? iconUrl;
+  final String? websiteUrl;
+  final String? repositoryUrl;
+
+  /// `remote_free` | `remote_key` | `local_package` | `github_package` | `pipedream_oauth` | `composio_oauth` | `unsupported`
+  final String installKind;
+  final String? endpointUrl;
+  final String? packageCommand;
+  final List<String> packageArgs;
+  final String? packageUrl;
+  final bool requiresLocalConfirm;
+  final String? appSlug;
+  final List<OnlineMarketplaceField> fields;
+  final bool installed;
+  final bool needsDetail;
+  final Map<String, dynamic>? rawJson;
+
+  bool get isThirdParty => source == 'github_community';
+
+  bool get needsLocalConfirmation =>
+      installKind == 'local_package' || (installKind == 'github_package' && requiresLocalConfirm);
+
+  OnlineMarketplaceApp copyWith({
+    bool? installed,
+    bool? needsDetail,
+    String? installKind,
+    List<OnlineMarketplaceField>? fields,
+    String? packageUrl,
+    bool? requiresLocalConfirm,
+  }) =>
+      OnlineMarketplaceApp(
+        id: id,
+        source: source,
+        title: title,
+        titleZh: titleZh,
+        description: description,
+        descriptionZh: descriptionZh,
+        version: version,
+        iconUrl: iconUrl,
+        websiteUrl: websiteUrl,
+        repositoryUrl: repositoryUrl,
+        installKind: installKind ?? this.installKind,
+        endpointUrl: endpointUrl,
+        packageCommand: packageCommand,
+        packageArgs: packageArgs,
+        packageUrl: packageUrl ?? this.packageUrl,
+        requiresLocalConfirm: requiresLocalConfirm ?? this.requiresLocalConfirm,
+        appSlug: appSlug,
+        fields: fields ?? this.fields,
+        installed: installed ?? this.installed,
+        needsDetail: needsDetail ?? this.needsDetail,
+        rawJson: rawJson,
+      );
+
+  Map<String, dynamic> toInstallPayload() {
+    if (rawJson != null) return Map<String, dynamic>.of(rawJson!);
+    return <String, dynamic>{
+      'id': id,
+      'source': source,
+      'title': title,
+      if (titleZh != null) 'titleZh': titleZh,
+      'description': description,
+      if (descriptionZh != null) 'descriptionZh': descriptionZh,
+      'version': version,
+      if (iconUrl != null) 'iconUrl': iconUrl,
+      if (websiteUrl != null) 'websiteUrl': websiteUrl,
+      if (repositoryUrl != null) 'repositoryUrl': repositoryUrl,
+      'installKind': installKind,
+      if (endpointUrl != null) 'endpointUrl': endpointUrl,
+      if (packageCommand != null) 'packageCommand': packageCommand,
+      'packageArgs': packageArgs,
+      if (packageUrl != null) 'packageUrl': packageUrl,
+      'requiresLocalConfirm': requiresLocalConfirm,
+      if (appSlug != null) 'appSlug': appSlug,
+      'fields': <Map<String, dynamic>>[for (final f in fields) f.toJson()],
+      'installed': installed,
+      'needsDetail': needsDetail,
+    };
+  }
+}
+
+@immutable
+class PluginSourceSummary {
+  const PluginSourceSummary({
+    required this.id,
+    required this.name,
+    required this.url,
+    this.enabled = true,
+    this.lastSyncedAt,
+    this.pluginCount = 0,
+  });
+
+  final String id;
+  final String name;
+  final String url;
+  final bool enabled;
+  final String? lastSyncedAt;
+  final int pluginCount;
+
+  PluginSourceSummary copyWith({
+    String? name,
+    String? url,
+    bool? enabled,
+    String? lastSyncedAt,
+    int? pluginCount,
+  }) =>
+      PluginSourceSummary(
+        id: id,
+        name: name ?? this.name,
+        url: url ?? this.url,
+        enabled: enabled ?? this.enabled,
+        lastSyncedAt: lastSyncedAt ?? this.lastSyncedAt,
+        pluginCount: pluginCount ?? this.pluginCount,
       );
 }
 
