@@ -2114,6 +2114,8 @@ export interface UserTimeZoneView {
 export type BotMessageNotifyLevel = "every_message" | "final_only";
 
 export interface NotificationPreferencesView {
+  desktopEnabled?: boolean;
+  onlyWhenUnfocused?: boolean;
   smartEnabled: boolean;
   botMessageLevel: BotMessageNotifyLevel;
   serverTime?: number;

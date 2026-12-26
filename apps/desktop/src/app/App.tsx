@@ -1,111 +1,154 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { hostBridge } from "../lib/host-bridge";
-import {
-  applyThemeToDocument,
-  DEFAULT_THEME_STATE,
-  type AccentColor,
-  type AppearanceMode,
-  type Locale,
-  type ThemeState,
-} from "../lib/theme";
-import { AuthProvider } from "../stores/auth";
-import { WorkspaceProvider } from "../stores/workspace";
+import { AccountPreferenceContext, readAppearance, saveAppearance } from "../lib/account-preferences";
+import type { AccountPreferences } from "../lib/api-client";
+import { writePersonalSpaceName } from "../lib/space-names";
+import { applyThemeToDocument } from "../lib/theme";
+import type { GlassCapabilities } from "../lib/glass";
+import { AuthProvider, useAuth } from "../stores/auth";
+import { WorkspaceProvider, useWorkspace } from "../stores/workspace";
 import { AuthGate } from "./AuthGate";
 
 export function App() {
-  const [theme, setTheme] = useState<ThemeState>(DEFAULT_THEME_STATE);
-  const desktopHost = hostBridge.isDesktop;
-
-  // Hydrate saved preferences and native OS glass capabilities on mount
-  useEffect(() => {
-    let cancelled = false;
-    void Promise.all([hostBridge.readPrefs(), hostBridge.getGlassCapabilities()]).then(
-      ([prefs, caps]) => {
-        if (cancelled) return;
-        hostBridge.applyGlassCapabilities(caps);
-        setTheme({
-          appearance: prefs.theme,
-          accent: prefs.accent,
-          locale: prefs.locale,
-          glassDisabled: prefs.disableNativeGlass || caps.reduceTransparency,
-          glassBackend: caps.backend,
-        });
-        if (desktopHost) {
-          void hostBridge.setNativeTheme(prefs.theme);
-        }
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [desktopHost]);
-
-  useLayoutEffect(() => {
-    applyThemeToDocument(theme);
-    if (typeof document !== "undefined") {
-      document.documentElement.dataset.hostMode = desktopHost ? "desktop" : "web";
-    }
-    if (theme.appearance !== "system" || typeof window.matchMedia !== "function") return;
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const syncTheme = () => {
-      applyThemeToDocument(theme);
-      // Refresh the native tint while keeping the window free to follow the OS.
-      if (desktopHost) void hostBridge.setNativeTheme("system");
-    };
-    media.addEventListener?.("change", syncTheme);
-    return () => media.removeEventListener?.("change", syncTheme);
-  }, [theme, desktopHost]);
-
-  const handleLocale = (locale: Locale) => {
-    setTheme((prev) => ({ ...prev, locale }));
-    void hostBridge.writePrefs({ locale });
-  };
-
-  const handleAppearance = (appearance: AppearanceMode) => {
-    setTheme((prev) => ({ ...prev, appearance }));
-    void hostBridge.writePrefs({ theme: appearance });
-    if (desktopHost) {
-      void hostBridge.setNativeTheme(appearance);
-    }
-  };
-
-  const handleAccent = (accent: AccentColor) => {
-    setTheme((prev) => ({ ...prev, accent }));
-    void hostBridge.writePrefs({ accent });
-  };
-
-  const handleToggleGlass = (disabled: boolean) => {
-    setTheme((prev) => ({
-      ...prev,
-      glassDisabled: disabled,
-      glassBackend: disabled ? "css-fallback" : prev.glassBackend,
-    }));
-    void hostBridge.setNativeGlassEnabled(!disabled).then((caps) => {
-      hostBridge.applyGlassCapabilities(caps);
-      setTheme((prev) => ({
-        ...prev,
-        glassDisabled: caps.nativeGlassDisabled || caps.reduceTransparency,
-        glassBackend: caps.backend,
-      }));
-    });
-  };
-
   return (
     <AuthProvider>
       <WorkspaceProvider>
-        <AuthGate
-          locale={theme.locale}
-          appearance={theme.appearance}
-          accent={theme.accent}
-          glassDisabled={theme.glassDisabled}
-          glassBackend={theme.glassBackend}
-          desktopHost={desktopHost}
-          onChangeLocale={handleLocale}
-          onChangeAppearance={handleAppearance}
-          onChangeAccent={handleAccent}
-          onToggleGlassDisabled={handleToggleGlass}
-        />
+        <AccountApp />
       </WorkspaceProvider>
     </AuthProvider>
+  );
+}
+
+// AuthProvider remounts this subtree when the authenticated scope changes.
+function AccountApp() {
+  const { session, api } = useAuth();
+  const { preferencesEventSeq, reconnectSeq, transport } = useWorkspace();
+  const scope = session ? session.mode + ":" + session.authScope : "guest";
+  const [device, setDevice] = useState(() => readAppearance(scope));
+  const [initialized, setInitialized] = useState(!!session);
+  const [remote, setRemote] = useState<AccountPreferences>();
+  const [failed, setFailed] = useState(false);
+  const [caps, setCaps] = useState<GlassCapabilities>();
+  const desktopHost = hostBridge.isDesktop;
+  const revision = useRef(0);
+  const writes = useRef(Promise.resolve());
+
+  const accept = useCallback((prefs: AccountPreferences) => {
+    setRemote(prefs);
+    if (session?.spaceKind === "personal") {
+      writePersonalSpaceName(session.serverUrl, prefs.spaceName, session.user?.id);
+    }
+  }, [session]);
+
+  useEffect(() => {
+    if (session?.mode !== "live" || !api?.getAccountPreferences) return;
+    let active = true;
+    const refresh = async () => {
+      const generation = revision.current;
+      await writes.current;
+      if (!active || generation !== revision.current) return;
+      const prefs = await api.getAccountPreferences?.().catch(() => null);
+      if (active && generation === revision.current && prefs) accept(prefs);
+    };
+    void refresh();
+    window.addEventListener("focus", refresh);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", refresh);
+    };
+  }, [accept, api, preferencesEventSeq, reconnectSeq, session?.mode, transport]);
+
+  useEffect(() => () => { revision.current++; }, []);
+
+  const save = useCallback((patch: Partial<AccountPreferences>) => {
+    if (session?.mode !== "live") {
+      setRemote((old) => ({ accent: "black", spaceName: "", streamBotReplies: true, ...old, ...patch }));
+      return;
+    }
+    const generation = ++revision.current;
+    setFailed(false);
+    writes.current = writes.current.then(async () => {
+      try {
+        const result = await api?.patchAccountPreferences?.(patch);
+        if (generation !== revision.current) return;
+        if (result) accept(result);
+        else setFailed(true);
+      } catch {
+        if (generation === revision.current) setFailed(true);
+      }
+    });
+  }, [accept, api, session?.mode]);
+
+  const { locale, theme: appearance, disableNativeGlass } = device;
+  const accent = remote?.accent ?? "black";
+  const glassDisabled = disableNativeGlass || !!caps?.reduceTransparency || !!caps?.nativeGlassDisabled;
+  const glassBackend = caps?.backend ?? "css-fallback";
+
+  useEffect(() => {
+    if (session) return;
+    let active = true;
+    void hostBridge.readPrefs().then((prefs) => {
+      if (!active) return;
+      // The entry screen retains its own preferences across sign-outs.
+      setDevice(readAppearance("guest", prefs));
+      setInitialized(true);
+    });
+    return () => { active = false; };
+  }, [session]);
+
+  useEffect(() => {
+    if (initialized) saveAppearance(scope, device);
+  }, [device, scope, initialized]);
+
+  useEffect(() => {
+    if (initialized && desktopHost) void hostBridge.writePrefs({ locale });
+  }, [desktopHost, initialized, locale]);
+
+  useEffect(() => {
+    if (initialized && desktopHost) void hostBridge.writePrefs({ theme: appearance });
+  }, [appearance, desktopHost, initialized]);
+
+  useEffect(() => {
+    let active = true;
+    if (!initialized) return;
+    const request = desktopHost
+      ? hostBridge.setNativeGlassEnabled(!disableNativeGlass)
+      : hostBridge.getGlassCapabilities();
+    void request.then((next) => {
+      if (!active) return;
+      hostBridge.applyGlassCapabilities(next);
+      setCaps(next);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [desktopHost, disableNativeGlass, initialized]);
+
+  useLayoutEffect(() => {
+    const apply = () => {
+      applyThemeToDocument({ appearance, locale, accent, glassDisabled, glassBackend });
+      document.documentElement.dataset.hostMode = desktopHost ? "desktop" : "web";
+      if (desktopHost) void hostBridge.setNativeTheme(appearance);
+    };
+    apply();
+    if (appearance !== "system" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    media.addEventListener?.("change", apply);
+    return () => media.removeEventListener?.("change", apply);
+  }, [appearance, locale, accent, glassDisabled, glassBackend, desktopHost]);
+
+  return (
+    <AccountPreferenceContext.Provider value={{ save, failed, streamBotReplies: remote?.streamBotReplies, spaceName: remote?.spaceName }}>
+      <AuthGate
+        locale={locale}
+        appearance={appearance}
+        accent={accent}
+        glassDisabled={glassDisabled}
+        glassBackend={glassBackend}
+        desktopHost={desktopHost}
+        onChangeLocale={(locale) => setDevice((old) => ({ ...old, locale }))}
+        onChangeAppearance={(theme) => setDevice((old) => ({ ...old, theme }))}
+        onChangeAccent={(accent) => save({ accent })}
+        onToggleGlassDisabled={(disableNativeGlass) => setDevice((old) => ({ ...old, disableNativeGlass }))}
+      />
+    </AccountPreferenceContext.Provider>
   );
 }

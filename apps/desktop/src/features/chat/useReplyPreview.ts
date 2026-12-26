@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { AccountPreferenceContext } from "../../lib/account-preferences";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { ChatMessage, ReplyPreviewItem, ReplyPreviewSnapshot } from "../../lib/types";
 
@@ -200,7 +201,9 @@ export function useReplyPreview({
   refreshSeq,
   onRefreshHistory,
 }: UseReplyPreviewOptions): ActiveReplyPreview[] {
-  const [enabled, setEnabled] = useState(true);
+  const accountStream = useContext(AccountPreferenceContext)?.streamBotReplies;
+  const [fallbackEnabled, setEnabled] = useState(true);
+  const enabled = accountStream ?? fallbackEnabled;
   const [state, setState] = useState<ReplyPreviewState>(createInitialReplyPreviewState);
   const stateRef = useRef<ReplyPreviewState>(state);
   stateRef.current = state;
@@ -216,7 +219,7 @@ export function useReplyPreview({
 
   // Re-read `streamBotReplies` when opening a channel or receiving settings/event refresh.
   useEffect(() => {
-    if (!api?.getFeatureSettings || !channelId) return;
+    if (accountStream !== undefined || !api?.getFeatureSettings || !channelId) return;
     let cancelled = false;
     void api
       .getFeatureSettings()
@@ -231,7 +234,7 @@ export function useReplyPreview({
     return () => {
       cancelled = true;
     };
-  }, [api, channelId, refreshSeq]);
+  }, [api, channelId, refreshSeq, accountStream]);
 
   // Reconcile persisted messages whenever history updates.
   useEffect(() => {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bell,
   Camera,
@@ -37,6 +37,8 @@ import { UserAvatar } from "../../components/brand/UserAvatar";
 import { useOptionalAuth } from "../../stores/auth";
 import { LocationSharingRow } from "./LocationSharingRow";
 import { useOptionalWorkspace } from "../../stores/workspace";
+
+import { AccountPreferenceContext } from "../../lib/account-preferences";
 
 const MIC_STORAGE_KEY = "botseat:preferred-microphone";
 
@@ -112,7 +114,6 @@ export function GeneralSection({
   enterpriseName,
   policyState,
   settings,
-  onSettingsChange,
   onChangeLocale,
   onChangeAppearance,
   onChangeAccent,
@@ -131,6 +132,7 @@ export function GeneralSection({
 
   // Timezone
   const workspace = useOptionalWorkspace();
+  const account = useContext(AccountPreferenceContext);
   const accountUsername = useOptionalAuth()?.session?.user?.username ?? "";
   const profile = useUserProfile({ api, locale, isEnterprise, fallbackName: accountName });
   const avatarFileRef = useRef<HTMLInputElement>(null);
@@ -166,6 +168,7 @@ export function GeneralSection({
 
   // Notifications
   const [notifPrefs, setNotifPrefs] = useState<NotificationPreferencesView | null>(null);
+  const [saveFailed, setSaveFailed] = useState(false);
   const [notifSaving, setNotifSaving] = useState(false);
   const [notifyFeedback, setNotifyFeedback] = useState<string | null>(null);
   const [webPermission, setWebPermission] = useState<string>(() => {
@@ -225,15 +228,7 @@ export function GeneralSection({
         bridge.readPrefs().catch(() => null),
       ]);
       if (!active) return;
-      if (tzRes) {
-        setTz(tzRes);
-        if (localDetectedTz && tzRes.detectedTimeZone !== localDetectedTz && api?.patchTimeZone) {
-          const synced = await api
-            .patchTimeZone({ detectedTimeZone: localDetectedTz })
-            .catch(() => null);
-          if (active && synced) setTz(synced);
-        }
-      }
+      if (tzRes) setTz(tzRes);
       if (notifRes) setNotifPrefs(notifRes);
       if (featRes) setFeatures(featRes);
       if (prefsRes && typeof prefsRes.botdockEnabled === "boolean") {
@@ -244,7 +239,7 @@ export function GeneralSection({
     return () => {
       active = false;
     };
-  }, [api, bridge, localDetectedTz]);
+  }, [api, bridge, workspace?.preferencesEventSeq, workspace?.reconnectSeq, workspace?.transport]);
 
   useEffect(() => {
     if (!micSupported) return;
@@ -296,27 +291,35 @@ export function GeneralSection({
 
   const handleTimeZoneChange = async (value: string) => {
     if (!api?.patchTimeZone) return;
+    setSaveFailed(false);
     setTzSaving(true);
     try {
       const updated = await api.patchTimeZone({
-        ...(localDetectedTz ? { detectedTimeZone: localDetectedTz } : {}),
+        ...(!tz?.detectedTimeZone && localDetectedTz ? { detectedTimeZone: localDetectedTz } : {}),
         overrideTimeZone: value === "auto" ? null : value,
       });
       setTz(updated);
+    } catch {
+      setSaveFailed(true);
     } finally {
       setTzSaving(false);
     }
   };
 
   const handleNotifPrefUpdate = async (patch: {
+    desktopEnabled?: boolean;
+    onlyWhenUnfocused?: boolean;
     smartEnabled?: boolean;
     botMessageLevel?: BotMessageNotifyLevel;
   }) => {
     if (!api?.patchNotificationPreferences) return;
+    setSaveFailed(false);
     setNotifSaving(true);
     try {
       const next = await api.patchNotificationPreferences(patch);
       setNotifPrefs(next);
+    } catch {
+      setSaveFailed(true);
     } finally {
       setNotifSaving(false);
     }
@@ -343,11 +346,18 @@ export function GeneralSection({
   };
 
   const handleToggleStreamReplies = async (checked: boolean) => {
+    if (account?.streamBotReplies !== undefined) {
+      account.save({ streamBotReplies: checked });
+      return;
+    }
     if (!api?.patchFeatureSettings) return;
+    setSaveFailed(false);
     setFeatureSaving(true);
     try {
       const next = await api.patchFeatureSettings({ streamBotReplies: checked });
       setFeatures(next);
+    } catch {
+      setSaveFailed(true);
     } finally {
       setFeatureSaving(false);
     }
@@ -385,6 +395,7 @@ export function GeneralSection({
 
   return (
     <div data-testid="settings-general-panel">
+      {(account?.failed || saveFailed) && <div role="alert">{t("settingsSaveFailed")}</div>}
       {/* Account */}
       <SectionLabel>{t("settingsSectionAccount")}</SectionLabel>
       <SettingsGroup>
@@ -622,9 +633,8 @@ export function GeneralSection({
                     data-testid="settings-space-name-input"
                     aria-label={t("settingsSpaceRename")}
                     value={renameDraft}
-                    maxLength={SPACE_NAME_MAX_LENGTH}
                     placeholder={t("settingsSpaceRenamePlaceholder")}
-                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onChange={(e) => setRenameDraft(Array.from(e.target.value).slice(0, SPACE_NAME_MAX_LENGTH).join(""))}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") commitRename();
                       else if (e.key === "Escape") setRenaming(false);
@@ -829,12 +839,10 @@ export function GeneralSection({
               description={t("settingsNotificationsEnableDesc")}
               control={
                 <Switch
-                  checked={Boolean(settings.notifications.enabled)}
+                  checked={notifPrefs?.desktopEnabled ?? settings.notifications.enabled}
+                  disabled={notifSaving || !notifPrefs}
                   ariaLabel={t("settingsNotificationsEnableTitle")}
-                  onCheckedChange={(enabled) => {
-                    if (!api) return;
-                    void api.updateNotificationPrefs({ enabled }).then(onSettingsChange);
-                  }}
+                  onCheckedChange={(checked) => void handleNotifPrefUpdate({ desktopEnabled: checked })}
                 />
               }
             />
@@ -842,12 +850,10 @@ export function GeneralSection({
               title={t("settingsNotificationsUnfocusedOnly")}
               control={
                 <Switch
-                  checked={Boolean(settings.notifications.onlyWhenUnfocused)}
+                  checked={notifPrefs?.onlyWhenUnfocused ?? settings.notifications.onlyWhenUnfocused}
+                  disabled={notifSaving || !notifPrefs}
                   ariaLabel={t("settingsNotificationsUnfocusedOnly")}
-                  onCheckedChange={(onlyWhenUnfocused) => {
-                    if (!api) return;
-                    void api.updateNotificationPrefs({ onlyWhenUnfocused }).then(onSettingsChange);
-                  }}
+                  onCheckedChange={(checked) => void handleNotifPrefUpdate({ onlyWhenUnfocused: checked })}
                 />
               }
             />
@@ -892,8 +898,8 @@ export function GeneralSection({
           description={t("settingsFeatureStreamDesc")}
           control={
             <Switch
-              checked={features?.streamBotReplies ?? true}
-              disabled={featureSaving || !features}
+              checked={account?.streamBotReplies ?? features?.streamBotReplies ?? true}
+              disabled={featureSaving || (!features && account?.streamBotReplies === undefined)}
               ariaLabel={t("settingsFeatureStreamTitle")}
               onCheckedChange={(checked) => void handleToggleStreamReplies(checked)}
             />

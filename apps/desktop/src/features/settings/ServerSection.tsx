@@ -23,7 +23,6 @@ import { RemoteAccessSection } from "./RemoteAccessSection";
 import type { SettingsTabId } from "./settingsNavigation";
 import { SectionLabel, SettingsGroup, SettingsRow } from "./SettingsUi";
 
-const SPACE_NAME_STORAGE_KEY = "botseat:custom-space-name";
 
 const SANDBOX_MODES: SandboxMode[] = [
   "none",
@@ -67,16 +66,6 @@ export function ServerSection({
   const [deployOpen, setDeployOpen] = useState(initialPanel === "deploy");
   const [sysVersion, setSysVersion] = useState<SystemVersionView | null>(null);
   const [activity, setActivity] = useState<SystemActivityView | null>(null);
-
-  // Space name (local preference)
-  const [spaceName, setSpaceName] = useState(() => {
-    try {
-      return localStorage.getItem(SPACE_NAME_STORAGE_KEY) ?? "";
-    } catch {
-      return "";
-    }
-  });
-  const [spaceNameSaved, setSpaceNameSaved] = useState(false);
 
   // Automation webhook public URL
   const [autoWebhook, setAutoWebhook] = useState<AutomationWebhookPublicUrlView | null>(null);
@@ -203,7 +192,7 @@ export function ServerSection({
         </div>
       ) : null}
 
-      {/* 2. Connected Server & Space Name */}
+      {/* 2. Connected Server */}
       <div>
         <SectionLabel>{t("settingsServerConnectedSection")}</SectionLabel>
         <SettingsGroup>
@@ -218,46 +207,6 @@ export function ServerSection({
               </Button>
             }
           />
-          {!isEnterprise ? (
-            <SettingsRow
-              stackControl
-              title={t("settingsServerSpaceNameTitle")}
-              description={
-                spaceNameSaved
-                  ? `${t("settingsSavedFeedback")} · ${t("settingsServerSpaceNameDesc")}`
-                  : t("settingsServerSpaceNameDesc")
-              }
-              control={
-                <div className="flex items-center gap-2">
-                  <input
-                    aria-label={t("settingsServerSpaceNameTitle")}
-                    value={spaceName}
-                    maxLength={80}
-                    onChange={(e) => {
-                      setSpaceName(e.target.value);
-                      setSpaceNameSaved(false);
-                    }}
-                    placeholder={t("personalSpace")}
-                    className="bs-settings-input w-[180px]"
-                  />
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    onClick={() => {
-                      try {
-                        localStorage.setItem(SPACE_NAME_STORAGE_KEY, spaceName.trim());
-                      } catch {
-                        // ignore
-                      }
-                      setSpaceNameSaved(true);
-                    }}
-                  >
-                    {t("settingsSaveBtn")}
-                  </Button>
-                </div>
-              }
-            />
-          ) : null}
           {!isEnterprise && settings?.serverRuntime ? (
             <SettingsRow
               stackControl

@@ -651,7 +651,15 @@ type DesktopJobResult = {
 };
 type DesktopRunner = { key: string; name?: string; after?: number };
 
+export interface AccountPreferences {
+  accent: import("./theme").AccentColor;
+  spaceName: string;
+  streamBotReplies: boolean;
+}
+
 export interface WorkspaceApi {
+  getAccountPreferences?(): Promise<AccountPreferences>;
+  patchAccountPreferences?(patch: Partial<AccountPreferences>): Promise<AccountPreferences>;
   pendingDesktopJobs?(after?: number): Promise<{ cursor?: number; ids: string[] }>;
   desktopRunner?(runner: DesktopRunner): Promise<{ ids: string[]; assigned: string[] }>;
   desktopJob?(id: string, action: DesktopJobAction, receipt?: DesktopJobProof, bytes?: ArrayBuffer): Promise<DesktopJobResult>;
@@ -1097,6 +1105,8 @@ export interface WorkspaceApi {
   }): Promise<UserTimeZoneView>;
   getNotificationPreferences?(): Promise<NotificationPreferencesView>;
   patchNotificationPreferences?(patch: {
+    desktopEnabled?: boolean;
+    onlyWhenUnfocused?: boolean;
     smartEnabled?: boolean;
     botMessageLevel?: "every_message" | "final_only";
   }): Promise<NotificationPreferencesView>;
@@ -3827,10 +3837,11 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async updateNotificationPrefs(
     patch: Partial<SettingsWorkspaceSnapshot["notifications"]>,
   ): Promise<SettingsWorkspaceSnapshot> {
-    return this.request<SettingsWorkspaceSnapshot>("/api/v0/settings/notifications", {
-      method: "PATCH",
-      body: JSON.stringify(patch),
+    await this.patchNotificationPreferences({
+      desktopEnabled: patch.enabled,
+      onlyWhenUnfocused: patch.onlyWhenUnfocused,
     });
+    return this.getSettingsWorkspace();
   }
 
   async issueVncTicket(
@@ -4005,10 +4016,23 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   }
 
   async patchNotificationPreferences(patch: {
+    desktopEnabled?: boolean;
+    onlyWhenUnfocused?: boolean;
     smartEnabled?: boolean;
     botMessageLevel?: "every_message" | "final_only";
   }): Promise<NotificationPreferencesView> {
     return this.request<NotificationPreferencesView>("/api/v0/notification-preferences", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async getAccountPreferences(): Promise<AccountPreferences> {
+    return this.request<AccountPreferences>("/api/v0/user-preferences", { method: "GET" });
+  }
+
+  async patchAccountPreferences(patch: Partial<AccountPreferences>): Promise<AccountPreferences> {
+    return this.request<AccountPreferences>("/api/v0/user-preferences", {
       method: "PATCH",
       body: JSON.stringify(patch),
     });

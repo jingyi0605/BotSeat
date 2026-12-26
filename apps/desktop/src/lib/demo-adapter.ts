@@ -4187,6 +4187,8 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async patchNotificationPreferences(patch: {
+    desktopEnabled?: boolean;
+    onlyWhenUnfocused?: boolean;
     smartEnabled?: boolean;
     botMessageLevel?: "every_message" | "final_only";
   }): Promise<NotificationPreferencesView> {

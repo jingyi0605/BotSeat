@@ -307,7 +307,7 @@ function DesktopOverlayBridge({
   const latestRef = useRef({ api, session, snapshot, durableSend, selectBot, setActiveSection });
   latestRef.current = { api, session, snapshot, durableSend, selectBot, setActiveSection };
 
-  // Auto-detect OS/browser IANA timezone and sync `detectedTimeZone` to server (`user_time_zone`)
+  // Seed an unconfigured account once. A different device must respect the server zone.
   const lastSyncedTimeZoneRef = useRef<string | null>(null);
   useEffect(() => {
     if (!api?.patchTimeZone || !session) return;
@@ -324,8 +324,8 @@ function DesktopOverlayBridge({
       if (lastSyncedTimeZoneRef.current === syncKey) return;
       try {
         const current = api.getTimeZone ? await api.getTimeZone().catch(() => null) : null;
-        if (!active) return;
-        if (current?.detectedTimeZone === localTz) {
+        if (!active || !current) return;
+        if (current.detectedTimeZone || current.overrideTimeZone) {
           lastSyncedTimeZoneRef.current = syncKey;
           return;
         }
@@ -669,10 +669,10 @@ function AccountSpaceList({ locale }: { locale: Locale }) {
       }))
     : savedSpaces.map((space) => ({
         spaceKind: space.spaceKind,
-        current: space.serverUrl === session.serverUrl,
+        current: space.serverUrl === session.serverUrl && (!space.userId || space.userId === session.user?.id),
         name: space.spaceKind === "enterprise"
           ? space.enterpriseName || t("enterpriseSpace")
-          : readPersonalSpaceName(space.serverUrl) || t("personalSpace"),
+          : readPersonalSpaceName(space.serverUrl, space.userId) || t("personalSpace"),
         address: space.serverUrl,
         select: () => switchSpace(space),
       }));

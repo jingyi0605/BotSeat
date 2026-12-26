@@ -64,6 +64,7 @@ export interface WorkspaceContextValue {
   routineEventSeq: number;
   goalEventSeq: number;
   enterpriseEventSeq: number;
+  preferencesEventSeq: number;
   timeZoneEventSeq: number;
   latestTimeZone: UserTimeZoneView | null;
   setActiveSection: (section: WorkspaceNavSection) => void;
@@ -576,6 +577,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [goalEventSeq, setGoalEventSeq] = useState(0);
   const [enterpriseEventSeq, setEnterpriseEventSeq] = useState(0);
   const [routineEventSeq, setRoutineEventSeq] = useState(0);
+  const [preferencesEventSeq, setPreferencesEventSeq] = useState(0);
   const [timeZoneEventSeq, setTimeZoneEventSeq] = useState(0);
   const [latestTimeZone, setLatestTimeZone] = useState<UserTimeZoneView | null>(null);
 
@@ -937,6 +939,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             ) {
               routineChanged = true;
             }
+            if (ev.topic === "notification.presence.changed") {
+              if (typeof ev.payload.desktopEnabled === "boolean") {
+                notifyConfigRef.current.enabled = ev.payload.desktopEnabled;
+              }
+              if (typeof ev.payload.onlyWhenUnfocused === "boolean") {
+                notifyConfigRef.current.onlyWhenUnfocused = ev.payload.onlyWhenUnfocused;
+              }
+            }
             if (ev.topic === "settings.time_zone.updated") {
               timeZoneChanged = true;
               const effectiveTz =
@@ -1056,6 +1066,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           }
           if (events.some(({ topic }) => topic.startsWith("enterprise."))) {
             setEnterpriseEventSeq((n) => n + 1);
+          }
+          if (events.some(({ topic }) =>
+            topic === "settings.preferences.updated" || topic === "notification.presence.changed"
+          )) {
+            setPreferencesEventSeq((n) => n + 1);
           }
           if (routineChanged) {
             setRoutineEventSeq((n) => n + 1);
@@ -1229,6 +1244,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       routineEventSeq,
       goalEventSeq,
       enterpriseEventSeq,
+      preferencesEventSeq,
       timeZoneEventSeq,
       latestTimeZone,
       setActiveSection,
@@ -1266,6 +1282,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       routineEventSeq,
       goalEventSeq,
       enterpriseEventSeq,
+      preferencesEventSeq,
       timeZoneEventSeq,
       latestTimeZone,
       selectBot,

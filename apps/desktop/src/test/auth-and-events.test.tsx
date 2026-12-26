@@ -810,7 +810,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     });
     stubWorkspaceStorageAndStream();
     rememberSpace({ ...hubSpace, connectToEnterprise: true, mode: "live" });
-    writePersonalSpaceName(home, "书房");
+    writePersonalSpaceName(home, "书房", (await personal.getClientBootstrap()).workspace.userId);
     await bridge.writeAuthToken(buildAuthScope(homeSpace), "home-token");
     await bridge.writeAuthToken(buildAuthScope(hubSpace), "hub-token");
     const homeConfig = await personal.getAuthConfig();

@@ -1,11 +1,10 @@
-import { useCallback, useSyncExternalStore } from "react";
-import { normalizeServerOrigin } from "./host-bridge";
+import { useCallback, useContext, useSyncExternalStore } from "react";
+import { buildAuthScope } from "./host-bridge";
+import { useOptionalAuth } from "../stores/auth";
+import { AccountPreferenceContext } from "./account-preferences";
 
-/**
- * Device-local custom names for personal spaces. A personal space is one
- * BotSeat Server, so the name is keyed by the normalized server origin.
- */
-const STORAGE_KEY = "botseat:personal-space-names";
+// A read-through cache for the space switcher, keyed by account and server.
+const STORAGE_KEY = "botseat:space-name-cache";
 export const SPACE_NAME_MAX_LENGTH = 24;
 
 const listeners = new Set<() => void>();
@@ -40,26 +39,26 @@ function readMap(): Record<string, string> {
   return cachedMap;
 }
 
-export function personalSpaceNameKey(serverUrl: string | null | undefined): string {
+export function personalSpaceNameKey(serverUrl: string | null | undefined, userId?: string): string {
   if (!serverUrl) return "";
   try {
-    return normalizeServerOrigin(serverUrl);
+    return buildAuthScope({ spaceKind: "personal", serverUrl, userId });
   } catch {
-    return serverUrl;
+    return "";
   }
 }
 
-export function readPersonalSpaceName(serverUrl: string | null | undefined): string {
-  const key = personalSpaceNameKey(serverUrl);
+export function readPersonalSpaceName(serverUrl: string | null | undefined, userId?: string): string {
+  const key = personalSpaceNameKey(serverUrl, userId);
   return key ? (readMap()[key] ?? "") : "";
 }
 
 /** Saves a custom name; an empty name restores the default label. */
-export function writePersonalSpaceName(serverUrl: string | null | undefined, name: string): void {
-  const key = personalSpaceNameKey(serverUrl);
+export function writePersonalSpaceName(serverUrl: string | null | undefined, name: string, userId?: string): void {
+  const key = personalSpaceNameKey(serverUrl, userId);
   if (!key) return;
   const next = { ...readMap() };
-  const trimmed = name.trim().slice(0, SPACE_NAME_MAX_LENGTH);
+  const trimmed = Array.from(name.trim()).slice(0, SPACE_NAME_MAX_LENGTH).join("");
   if (trimmed) next[key] = trimmed;
   else delete next[key];
   try {
@@ -86,14 +85,21 @@ function subscribe(listener: () => void): () => void {
 export function usePersonalSpaceName(
   serverUrl: string | null | undefined,
 ): [string, (name: string) => void] {
+  const auth = useOptionalAuth();
+  const prefs = useContext(AccountPreferenceContext);
+  const userId = auth?.session?.user?.id;
   const name = useSyncExternalStore(
     subscribe,
-    () => readPersonalSpaceName(serverUrl),
+    () => readPersonalSpaceName(serverUrl, userId),
     () => "",
   );
-  const setName = useCallback(
-    (next: string) => writePersonalSpaceName(serverUrl, next),
-    [serverUrl],
-  );
-  return [name, setName];
+  const setName = useCallback((next: string) => {
+    const spaceName = Array.from(next.trim()).slice(0, SPACE_NAME_MAX_LENGTH).join("");
+    if (prefs && auth?.session?.mode === "live") {
+      prefs.save({ spaceName });
+    } else {
+      writePersonalSpaceName(serverUrl, spaceName, userId);
+    }
+  }, [auth?.session?.mode, prefs, serverUrl, userId]);
+  return [auth?.session?.mode === "live" ? prefs?.spaceName ?? name : name, setName];
 }

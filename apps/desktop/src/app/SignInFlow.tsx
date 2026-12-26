@@ -1,5 +1,4 @@
 import { Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { usePersonalSpaceName } from "../lib/space-names";
 import {
   ArrowLeft,
   ArrowRight,
@@ -71,7 +70,6 @@ export function SignInFlow(props: SignInFlowProps) {
         ? window.location.origin
         : "http://127.0.0.1:8787"),
   );
-  const [savedSpaceName] = usePersonalSpaceName(probedServerUrl);
   const [wantEnterprise, setWantEnterprise] = useState(initialEnterprise);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -213,7 +211,7 @@ export function SignInFlow(props: SignInFlowProps) {
           <Badge tone={isEnterpriseProbed ? "enterprise" : "neutral"} dot>
             {isEnterpriseProbed
               ? `${t("enterpriseSpace")}${probedConfig?.space.enterpriseName ? ` · ${probedConfig.space.enterpriseName}` : ""}`
-              : savedSpaceName || t("personalSpace")}
+              : t("personalSpace")}
           </Badge>
           {!isHostedWeb && probedServerUrl && (
             <span className="text-caption text-[var(--text-tertiary)] truncate">
