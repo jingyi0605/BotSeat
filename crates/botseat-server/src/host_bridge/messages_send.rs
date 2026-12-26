@@ -519,7 +519,7 @@ pub async fn create_imessage_send(
               AND metadata->>'type' = 'imessage-send'
               AND metadata->>'sendDigest' = $2
               AND metadata->>'sourceRunId' = $3
-              AND COALESCE(metadata->>'cardState', 'pending') IN ('pending', 'sending', 'sent')
+              AND COALESCE(metadata->>'cardState', 'pending') IN ('pending', 'sending', 'sent', 'unknown')
             ORDER BY created_at DESC
             LIMIT 1
             "#,
@@ -554,6 +554,14 @@ pub async fn create_imessage_send(
             });
             if in_dm {
                 ack["in_dm"] = json!(true);
+            }
+            if card_state == "unknown" {
+                ack["warning"] = json!(UNCONFIRMED_OUTCOME);
+                ack["outcomeText"] = json!(
+                    meta.get("outcomeText")
+                        .and_then(Value::as_str)
+                        .unwrap_or(UNCONFIRMED_OUTCOME)
+                );
             }
             return Ok(ack);
         }
@@ -725,6 +733,14 @@ pub async fn create_imessage_send(
     if let Some(err) = meta.get("sendError") {
         out["error"] = err.clone();
     }
+    if final_state == "unknown" {
+        out["warning"] = json!(UNCONFIRMED_OUTCOME);
+        out["outcomeText"] = json!(
+            meta.get("outcomeText")
+                .and_then(Value::as_str)
+                .unwrap_or(UNCONFIRMED_OUTCOME)
+        );
+    }
     Ok(out)
 }
 
@@ -873,7 +889,7 @@ pub async fn mutate_imessage_send_core(
         if !settings.is_some_and(|s| s.messages_enabled) {
             return Err(ApiError::conflict(
                 "messages_off",
-                "Messages is turned off on this Mac",
+                "Messages integration is currently turned off on that Mac.",
             ));
         }
         grants_repo

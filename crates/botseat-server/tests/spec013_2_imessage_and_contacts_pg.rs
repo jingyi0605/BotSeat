@@ -823,7 +823,8 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
         "settled imessage card must enqueue exactly 1 Spec 005 wake job"
     );
 
-    // 7b. M1 PG17 regression: ambiguous errors (e.g. native_command_timeout) settle as "unknown"
+    // 7b. M1 PG17 regression: ambiguous errors that chat_db.rs passes through unchanged
+    // (e.g. native_command_failed) settle as "unknown" via classify_imessage_send_error
     // with UNCONFIRMED_OUTCOME and wake the bot; deterministic pre-send rejections (chat_not_found)
     // settle as "failed".
     let ambig_card = response_json(
@@ -836,7 +837,7 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
             json!({
                 "machineId": machine_id,
                 "to": "+14155550134",
-                "text": "Ambiguous timeout test",
+                "text": "Ambiguous native failure test",
             }),
         ))
         .await,
@@ -847,8 +848,8 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
         .unwrap()
         .to_owned();
     runner.push_send_outcome(Err(NativeCmdError::new(
-        "native_command_timeout",
-        "Native helper 'osascript' timed out after 60s.",
+        "native_command_failed",
+        "Native helper 'osascript' exited with status 1.",
     )));
     let ambig_resp = response_json(
         app.send(json_req(
@@ -910,6 +911,98 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
     )
     .await;
     assert_eq!(det_resp["message"]["metadata"]["cardState"], "failed");
+
+    // 7c. Allowlisted send settling as "unknown" returns explicit UNCONFIRMED_OUTCOME guidance in
+    // the tool result JSON, and a same-run retry returns duplicate:true without calling the host bridge again.
+    grants_repo
+        .allow_messages_recipient(machine_id, "+14155550134", Some("Maya Chen"))
+        .await
+        .unwrap();
+    let allow_run_uuid = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO runs (id, bot_id, channel_id, origin, status) VALUES ($1, $2, $3, 'user', 'running')",
+    )
+    .bind(allow_run_uuid)
+    .bind(bot_uuid)
+    .bind(Uuid::parse_str(&dm_id).unwrap())
+    .execute(&app.state.pool)
+    .await
+    .unwrap();
+    let allow_run_id = allow_run_uuid.to_string();
+    let calls_before_allow_unk = runner.send_calls.load(Ordering::SeqCst);
+    runner.push_send_outcome(Err(NativeCmdError::new(
+        "native_command_failed",
+        "Native helper 'osascript' exited with status 1.",
+    )));
+    let allow_unk = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            Some(&allow_run_id),
+            "SendIMessage",
+            json!({
+                "machineId": machine_id,
+                "to": "+14155550134",
+                "recipientName": "Maya Chen",
+                "text": "Allowlisted ambiguous send test",
+            }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(allow_unk["result"]["delivery"], "unknown");
+    let allow_unk_warning = allow_unk["result"]["warning"].as_str().unwrap_or("");
+    let allow_unk_outcome = allow_unk["result"]["outcomeText"].as_str().unwrap_or("");
+    assert!(
+        allow_unk_warning.contains("ChatItems")
+            && allow_unk_warning.contains("never resend automatically"),
+        "allowlisted unknown result must carry explicit warning guidance: {allow_unk_warning}"
+    );
+    assert!(
+        allow_unk_outcome.contains("ChatItems"),
+        "allowlisted unknown result must carry outcomeText guidance: {allow_unk_outcome}"
+    );
+    assert_eq!(
+        runner.send_calls.load(Ordering::SeqCst),
+        calls_before_allow_unk + 1
+    );
+
+    // Same-run retry MUST hit the duplicate check (including 'unknown') and NEVER invoke the host bridge again.
+    let allow_dup = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            Some(&allow_run_id),
+            "SendIMessage",
+            json!({
+                "machineId": machine_id,
+                "to": "+14155550134",
+                "recipientName": "Maya Chen",
+                "text": "Allowlisted ambiguous send test",
+            }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(allow_dup["result"]["duplicate"], true);
+    assert_eq!(allow_dup["result"]["delivery"], "unknown");
+    assert_eq!(
+        allow_dup["result"]["messageId"],
+        allow_unk["result"]["messageId"]
+    );
+    assert!(
+        allow_dup["result"]["warning"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ChatItems")
+    );
+    assert_eq!(
+        runner.send_calls.load(Ordering::SeqCst),
+        calls_before_allow_unk + 1,
+        "same-run retry after unknown must not invoke the host bridge a second time"
+    );
 
     // 8. M7 + m12: Origin allowlist & subagent blocking & ReadIMessages redirect
     let read_im_resp = app

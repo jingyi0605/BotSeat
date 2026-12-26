@@ -2597,7 +2597,7 @@ pub async fn patch_machine_messages_settings(
     if req.send_without_asking == Some(true) && !msg_enabled {
         return Err(ApiError::conflict(
             "messages_off",
-            "Turn on Messages on this Mac first",
+            "Enable Messages on this Mac before changing auto-send rules.",
         ));
     }
     let updated = repo
