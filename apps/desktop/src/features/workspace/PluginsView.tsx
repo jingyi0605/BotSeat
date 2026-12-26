@@ -128,6 +128,25 @@ const skillScopeOf = (skill: PluginSkillSummary): Exclude<SkillScope, "all"> =>
   skill.sourcePluginId ? "plugin" : skill.botId ? "bot" : "shared";
 
 const ATTENTION_STATES = new Set(["needs_auth", "error", "revoked"]);
+const FEATURED_RECOMMENDATION_COUNT = 6;
+
+/** Sample up to `count` unique plugin IDs uniformly at random (Fisher-Yates partial shuffle). */
+export function pickRandomPluginIds(
+  items: readonly PluginItem[],
+  count = FEATURED_RECOMMENDATION_COUNT,
+  random: () => number = Math.random,
+): string[] {
+  const ids = items.map((p) => p.id);
+  const limit = Math.min(count, ids.length);
+  for (let i = 0; i < limit; i += 1) {
+    const offset = Math.min(ids.length - 1 - i, Math.floor(random() * (ids.length - i)));
+    const j = i + Math.max(0, offset);
+    const tmp = ids[i];
+    ids[i] = ids[j];
+    ids[j] = tmp;
+  }
+  return ids.slice(0, limit);
+}
 
 function isThirdPartyPlugin(plugin: PluginItem): boolean {
   if (typeof plugin.thirdParty === "boolean") return plugin.thirdParty;
@@ -184,6 +203,7 @@ export function PluginsView({
   }, [initialView]);
   const [query, setQuery] = useState("");
   const [plugins, setPlugins] = useState<PluginItem[] | null>(null);
+  const [featuredIds, setFeaturedIds] = useState<string[]>([]);
   const [allowCustomSources, setAllowCustomSources] = useState<boolean | undefined>(undefined);
   const [skills, setSkills] = useState<PluginSkillSummary[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -313,6 +333,17 @@ export function PluginsView({
       const cachedDt = getCachedDingTalkStatus(api);
       const nextPlugins = applyDingTalkStatus(center.plugins, cachedDt);
       setPlugins(nextPlugins);
+      setFeaturedIds((prev) => {
+        const validIds = new Set(nextPlugins.map((p) => p.id));
+        const kept = prev.filter((id) => validIds.has(id));
+        const targetCount = Math.min(FEATURED_RECOMMENDATION_COUNT, nextPlugins.length);
+        if (kept.length >= targetCount) {
+          return kept.slice(0, targetCount);
+        }
+        const keptSet = new Set(kept);
+        const remaining = nextPlugins.filter((p) => !keptSet.has(p.id));
+        return [...kept, ...pickRandomPluginIds(remaining, targetCount - kept.length)];
+      });
       setAllowCustomSources(center.allowCustomPluginSources);
       setSkills(skillList);
       setLoadError(null);
@@ -463,6 +494,9 @@ export function PluginsView({
     setQuery("");
     setDetailId(null);
     setFocusSetup(false);
+    if (next === "featured" && plugins) {
+      setFeaturedIds(pickRandomPluginIds(plugins));
+    }
     if (next === "installed") {
       void reload();
     }
@@ -655,7 +689,11 @@ export function PluginsView({
     }
 
     if (view === "featured") {
-      const featured = list.filter((p) => p.featured);
+      const byId = new Map(list.map((p) => [p.id, p]));
+      const featured = featuredIds
+        .map((id) => byId.get(id))
+        .filter((p): p is PluginItem => Boolean(p));
+      const featuredIdSet = new Set(featured.map((p) => p.id));
       return (
         <>
           {featured.length > 0 && (
@@ -676,7 +714,7 @@ export function PluginsView({
             </div>
           )}
           {PLUGIN_CATEGORIES.map((c) => {
-            const items = list.filter((p) => (p.category ?? "custom") === c.id && !p.featured);
+            const items = list.filter((p) => (p.category ?? "custom") === c.id && !featuredIdSet.has(p.id));
             return renderSection(
               t(c.label),
               items.slice(0, 4),
