@@ -373,10 +373,10 @@
   - 对应设计：`design.md` §3.4、§5.3
 
 - [ ] 3.5 实现例行任务、日程同步设置及 Bot 详情/独立记忆/资料库/模板市场（`FP-096.5`）
-  - 状态：IN_PROGRESS（`features/routines/*`、`features/bot_details/*`（含真实记忆增删查与梦境复盘）、`features/marketplace/*` 及 `bot_details_screen_test.dart` 已落地；待补齐日历 CalDAV 真后端联调与单测验收）
-  - 这一步到底做什么：实现 `/routines`、`/routines/editor`（Cron/Interval/Event 配置、暂停、恢复、试跑、执行历史）、`/calendar-settings`（iCal 订阅流与 CalDAV 同步）、`/bot/:id/details`（概览：快捷操作、记忆/资料库/定时任务/相关目标入口；`?tab=settings`：名称、描述、身份认知、图标/颜色/头像、专属模型与推理强度、音色、生图、通知、隐藏/归档/删除；企业空间隐藏全部模型选择、推理强度、语音模型与生图模型配置入口）、`/bot/:id/memory`（作用域/层级/可见性筛选与快照，服务端支持时含记忆整理与梦境复盘 `Spec 005.2`：自动/审阅两种模式、逐项采纳、放弃整场梦、入梦前快照）、`/bot/:id/library` 与 `/marketplace`（角色模板浏览与安装）。
-  - 服务端缺口：复制机器人（`POST /api/bots/{id}/duplicate`）补齐或改用 `/api/channel-messages/{mid}/bot-template` 链路，结论登记到契约文档 §4.2；同时接入已有的 `POST /api/channels/{id}/routines`、`PATCH /api/time-zone`。
-  - 对应原型：`docs/mockups/06-bot-details.html`、`docs/mockups/07-bot-settings.html`
+  - 状态：IN_PROGRESS（2026-12-26：信息页/运行日志/运行详情/设置页已按新原型与桌面逻辑重写；头像照片上传（FFI `api_upload_bytes` + `image_picker`）与模板 JSON 文件导出（`share_plus`）已实现；`flutter test` 478 项通过；已在 adb `10.255.0.204`（Android 14）连一次性 PG17 测试服务端验收信息页、运行日志展开、记录详情、设置页自动保存、相册头像上传、分享为模板，服务端已确认标签落库、头像为 256×256 JPEG；待完成：云电脑真实画面联调（测试服务端未接云电脑，预览为纯色占位）、日历 CalDAV 真后端联调、独立 Agent 复核）
+  - 这一步到底做什么：实现 `/routines`、`/routines/editor`（Cron/Interval/Event 配置、暂停、恢复、试跑、执行历史）、`/calendar-settings`（iCal 订阅流与 CalDAV 同步）、`/bot/:id/details`（**机器人信息页，对齐桌面 `BotInspector`**：极简身份行；云电脑只显示实时预览窗，点击放大并可接管控制；“活动 / 资料库”分段；活动页签含定时任务列表与默认折叠的运行日志，点击运行日志标题在信息页框架内展开精简记录（定时任务收起），点击某条记录进入独立运行详情页 `/bot/:id/runs/:runId`（步骤列表、默认选中 失败>进行中>最后一步、工具名与可折叠可复制的输入/输出）；资料库页签含搜索、范围筛选、排序与文件网格；记忆与设置通过顶栏胶囊进入，信息页不再放快捷操作、记忆摘要与缩略图）、`/bot/:id/details?tab=settings`（**机器人设置页，对齐桌面 `BotSettingsPanel`，即改即存、无取消/保存按钮**：头像（照片上传 + 5 造型 × 8 色）、基本资料（名称、标签、描述、身份认知与变更历史、对话音色、消息通知）、模型（专属模型、使用全局模型、推理强度、当前生效模型）、云电脑绑定、图片生成、自动化定时任务、分享为模板、删除机器人；已去除从会话列表隐藏/复制机器人/清空对话记录/归档机器人；企业空间隐藏全部模型选择、推理强度与对话音色）、`/bot/:id/memory`（作用域/层级/可见性筛选与快照，服务端支持时含记忆整理与梦境复盘 `Spec 005.2`：自动/审阅两种模式、逐项采纳、放弃整场梦、入梦前快照）、`/bot/:id/library` 与 `/marketplace`（角色模板浏览与安装）。
+  - 服务端缺口：设置页已去除“复制机器人”，不再依赖 `POST /api/bots/{id}/duplicate`；“分享为模板”沿用 `/api/channel-messages/{mid}/bot-template` 链路或本地导出模板 JSON，结论登记到契约文档 §4.2；同时接入已有的 `POST /api/channels/{id}/routines`、`PATCH /api/time-zone`；云电脑画面使用已有 `GET /api/bots/{id}/screen/frame`、`POST /api/bots/{id}/screen/{takeover,actions,clipboard}`，运行详情使用 `GET /api/activity/panel/tasks/{id}`；头像照片上传 `PUT /api/bots/{id}/avatar` 需要 FFI 二进制上传通道。
+  - 对应原型：`docs/mockups/06-bot-details.html`（信息页·活动，运行日志折叠）、`06b-bot-library.html`（资料库页签）、`06c-bot-run-log.html`（运行日志在信息页内展开）、`06d-bot-run-detail.html`（独立运行详情页）、`07-bot-settings.html`（设置页）；文字说明见 `docs/20261225-主要界面原型说明.md` 的 06、07 两节
   - 做完你能看到什么：可在手机上随时启停或试跑自动化例行任务、配置日历同步、维护每个 Bot 的指令与独立记忆、浏览资料库并从模板市场安装新 Bot。
   - 先依赖什么：3.2
   - 开始前先看：
@@ -385,7 +385,7 @@
     - `docs/screen-and-ffi-contract.md` §1（路由 4、5、6、10、12、13、23）
   - 主要改哪里：
     - `apps/mobile/lib/features/routines/`
-    - `apps/mobile/lib/features/bot_details/`
+    - `apps/mobile/lib/features/bot_details/`（`bot_details_screen.dart`、`bot_run_detail_screen.dart`、`bot_computer_viewer_screen.dart`、`bot_settings_screen.dart`）
     - `apps/mobile/lib/features/marketplace/`
     - `crates/botseat-mobile-ffi/src/api/routines_and_bots.rs`
   - 这一步先不做什么：先不做插件中心（阶段 4 做）。
@@ -394,6 +394,7 @@
     2. Bot 详情、分层记忆读写与模板安装遵循单所有者独占规则
   - 怎么验证：
     - `flutter test test/features/routines/ test/features/bot_details/`
+    - 真机（adb `10.255.0.204`）连真实服务端跑完：信息页 → 云电脑预览 → 运行日志展开 → 记录详情 → 设置页自动保存 → 头像照片上传 → 分享为模板，并留存截图（2026-12-26 已跑通除“云电脑真实画面”外的全部步骤，截图在本地 `/tmp/shots/`，未入库）
   - 对应需求：`requirements.md` 需求 5 / 验收 5.3、5.4，需求 10 / 验收 10.2、10.3（新增或修改服务端端点时补 `scripts/test-db.sh` PG17 测试）
   - 对应设计：`design.md` §3.4
 
