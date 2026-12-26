@@ -106,7 +106,7 @@ async fn migrate_export_and_import_with_secret_rotation_on_real_pg17() {
         String::from_utf8_lossy(&export_out.stderr)
     );
     let export_json: serde_json::Value = serde_json::from_slice(&export_out.stdout).unwrap();
-    assert_eq!(export_json["tablesExported"], 83);
+    assert_eq!(export_json["tablesExported"], 84);
     assert!(archive_path.is_file());
 
     // 2. Run REAL `botseat migrate import --source-secret-stdin` into fresh DB under DIFFERENT target secret.
@@ -161,4 +161,20 @@ async fn migrate_export_and_import_with_secret_rotation_on_real_pg17() {
     let reenc_bytes: Vec<u8> = prov_row.get("credentials_enc");
     let plain = decrypt_secret(dst_secret.as_bytes(), &reenc_bytes).unwrap();
     assert_eq!(plain, b"{\"apiKey\":\"sk-test-migrate\"}");
+
+    // 4. Verify `botseat migrate discover` emits valid schemaVersion=1 JSON.
+    let disc_out = Command::new(botseat_bin())
+        .arg("--dir")
+        .arg(tmp.path())
+        .args(["migrate", "discover"])
+        .output()
+        .unwrap();
+    assert!(
+        disc_out.status.success(),
+        "discover failed: {}",
+        String::from_utf8_lossy(&disc_out.stderr)
+    );
+    let disc_json: serde_json::Value = serde_json::from_slice(&disc_out.stdout).unwrap();
+    assert_eq!(disc_json["schemaVersion"], 1);
+    assert!(disc_json["instances"].is_array());
 }

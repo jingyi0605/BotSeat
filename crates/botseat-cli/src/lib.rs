@@ -10,6 +10,7 @@ pub mod errors;
 pub mod guards;
 pub mod i18n;
 pub mod maintenance;
+pub mod migrate_source;
 pub mod network;
 pub mod process;
 pub mod redaction;
@@ -219,6 +220,9 @@ pub async fn run_cli_async(
 
 /// Production entrypoint invoked by `src/main.rs`.
 pub fn run_main() -> i32 {
+    if let Some(code) = crate::migrate_source::ssh::maybe_handle_internal_ssh_askpass() {
+        return code;
+    }
     let argv: Vec<String> = std::env::args().collect();
     let env = config::env::current_process_env();
     let res = run_cli_sync(

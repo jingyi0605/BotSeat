@@ -318,6 +318,28 @@ pub struct MigrateCommand {
 
 #[derive(Debug, Subcommand, Clone)]
 pub enum MigrateSubcommand {
+    /// Discover existing OutcomeGo (Docker) instances locally or on a remote SSH host.
+    Discover {
+        /// Optional local directory to probe in addition to default OutcomeGo/BotSeat paths.
+        #[arg(long = "source-dir")]
+        source_dir: Option<PathBuf>,
+        /// Read remote SSH connection JSON from non-TTY stdin (`host`, `port`, `username`, `auth`).
+        #[arg(long = "ssh-stdin")]
+        ssh_stdin: bool,
+    },
+    /// Pull and import an OutcomeGo instance (local Docker or remote SSH) directly into BotSeat.
+    Pull {
+        #[arg(long = "database-url")]
+        database_url: Option<String>,
+        #[arg(long = "asset-root")]
+        asset_root: Option<PathBuf>,
+        #[arg(long = "workspace-root")]
+        workspace_root: Option<PathBuf>,
+        #[arg(long = "agent-data-root")]
+        agent_data_root: Option<PathBuf>,
+        #[arg(long = "json-progress")]
+        json_progress: bool,
+    },
     Export {
         #[arg(long)]
         output: PathBuf,

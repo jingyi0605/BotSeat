@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::args::BootstrapArgs;
 use crate::commands::CommandContext;
+use crate::commands::migrate::start_embedded_pg_maintenance_bridge;
 use crate::compose::ComposeProject;
 use crate::compose::ports::{
     DEFAULT_VIEWER_PORT_END, DEFAULT_VIEWER_PORT_START, ensure_api_port_available,
@@ -44,6 +45,9 @@ use crate::engine::{
 };
 use crate::errors::{ActionRequired, CliError, CliResult, DeployErrorCode};
 use crate::guards::lock::{OperationLockGuard, ensure_no_pending_engine_recovery};
+use crate::migrate_source::local::push_dir_to_docker_volume_via_provider;
+use crate::migrate_source::pull::{TargetMigrationDestinations, pull_and_import_outcomego};
+use crate::migrate_source::{MigrationPullSummary, MigrationSourceRequest};
 use crate::redaction::SensitiveRedactor;
 use crate::release::assets::EngineAssetConfig;
 use crate::release::image_pull::{
@@ -56,7 +60,7 @@ use crate::release::{
 };
 use crate::update::durable::emit_stdout_line_flushed;
 
-pub const BOOTSTRAP_STDIN_MAX_BYTES: usize = 4096;
+pub const BOOTSTRAP_STDIN_MAX_BYTES: usize = 16 * 1024;
 pub const BOOTSTRAP_STDIN_TIMEOUT_MS: u64 = 1500;
 const MIN_BOOTSTRAP_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MIN_BOOTSTRAP_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -66,7 +70,10 @@ const PULL_MAX_ATTEMPTS: u32 = 3;
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapStdinPayload {
     pub schema_version: u32,
-    pub owner: BootstrapOwnerInput,
+    #[serde(default)]
+    pub owner: Option<BootstrapOwnerInput>,
+    #[serde(default)]
+    pub migration: Option<MigrationSourceRequest>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -278,18 +285,26 @@ pub fn parse_bootstrap_stdin(raw: &[u8], is_tty: bool) -> CliResult<BootstrapStd
         ))
         .with_field("stdin"));
     }
-    let uname = payload.owner.username.trim();
-    if uname.len() < 3 || uname.len() > 30 {
-        return Err(
-            CliError::invalid_input("Owner username must be between 3 and 30 characters.")
-                .with_field("username"),
-        );
-    }
-    if payload.owner.password.len() < 8 {
-        return Err(
-            CliError::invalid_input("Owner password must be at least 8 characters.")
-                .with_field("password"),
-        );
+    if let Some(mig) = &payload.migration {
+        mig.validate()?;
+    } else {
+        let owner = payload.owner.as_ref().ok_or_else(|| {
+            CliError::invalid_input("Bootstrap stdin JSON requires `owner` or `migration`.")
+                .with_field("owner")
+        })?;
+        let uname = owner.username.trim();
+        if uname.len() < 3 || uname.len() > 30 {
+            return Err(CliError::invalid_input(
+                "Owner username must be between 3 and 30 characters.",
+            )
+            .with_field("username"));
+        }
+        if owner.password.len() < 8 {
+            return Err(
+                CliError::invalid_input("Owner password must be at least 8 characters.")
+                    .with_field("password"),
+            );
+        }
     }
     Ok(payload)
 }
@@ -386,7 +401,12 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
             return Err(err.with_stage("detect"));
         }
     };
-    emitter.redactor.register_secret(&payload.owner.password);
+    if let Some(owner) = &payload.owner {
+        emitter.redactor.register_secret(&owner.password);
+    }
+    if let Some(mig) = &payload.migration {
+        mig.register_secrets(&mut emitter.redactor);
+    }
 
     let cancel_file = ctx
         .env
@@ -398,6 +418,7 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
     let mut stack_started = false;
     let mut created_files: Vec<std::path::PathBuf> = Vec::new();
     let mut chosen_provider: Option<std::sync::Arc<dyn crate::engine::EngineProvider>> = None;
+    let mut active_project_name = DEFAULT_PROJECT_NAME.to_owned();
 
     let sandbox_provider: SandboxProviderKind = args
         .sandbox
@@ -413,16 +434,44 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 "started",
                 "Detecting host resources, port, and container engine",
             );
+            // Guard: never overwrite a local OutcomeGo source directory in-place!
+            if let Some(mig) = &payload.migration
+                && mig.source_kind == crate::migrate_source::SourceTransportKind::Local
+                && let Some(src_dir_raw) = mig
+                    .install_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let src_canon = std::fs::canonicalize(src_dir_raw)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(src_dir_raw));
+                let dst_canon = std::fs::canonicalize(&ctx.paths.root)
+                    .unwrap_or_else(|_| ctx.paths.root.clone());
+                if src_canon == dst_canon {
+                    return Err(CliError::invalid_input(format!(
+                        "Target BotSeat directory `{}` cannot be the same as the source OutcomeGo directory. Choose a separate directory (e.g. `{}-v2`) so the original OutcomeGo installation stays intact.",
+                        ctx.paths.root.display(),
+                        ctx.paths.root.display()
+                    ))
+                    .with_field("installDir"));
+                }
+            }
             let api_port = args.api_port.unwrap_or(8787);
-            if sandbox_provider.requires_local_computer_container() {
-                ensure_api_port_available(
-                    "127.0.0.1",
-                    api_port,
-                    DEFAULT_VIEWER_PORT_START,
-                    DEFAULT_VIEWER_PORT_END,
-                )?;
-            } else {
-                ensure_worker_only_port_available("127.0.0.1", api_port)?;
+            let defer_port_check = payload.migration.as_ref().is_some_and(|m| {
+                m.source_kind == crate::migrate_source::SourceTransportKind::Local
+                    && m.stop_source_services
+            });
+            if !defer_port_check {
+                if sandbox_provider.requires_local_computer_container() {
+                    ensure_api_port_available(
+                        "127.0.0.1",
+                        api_port,
+                        DEFAULT_VIEWER_PORT_START,
+                        DEFAULT_VIEWER_PORT_END,
+                    )?;
+                } else {
+                    ensure_worker_only_port_available("127.0.0.1", api_port)?;
+                }
             }
 
             let existing_manifest =
@@ -615,7 +664,7 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 current_stage = "database";
                 check_cancel(cancel_file.as_deref())?;
                 emitter.emit_stage("database", "started", "Preparing PostgreSQL 17 database");
-                let _db_url = ensure_native_postgres_ready(
+                let native_db_url = ensure_native_postgres_ready(
                     &ctx.paths,
                     &mut file_env,
                     &ctx.env,
@@ -623,6 +672,9 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 )?;
                 emitter.redactor.register_env_map(&file_env);
                 ensure_dir_0700(&ctx.paths.root)?;
+                if payload.migration.is_some() {
+                    file_env.insert("BOTSEAT_LEGACY_MIGRATED".to_owned(), "1".to_owned());
+                }
                 write_env_file(&ctx.paths.env_file(), &file_env)?;
                 if fresh_install {
                     created_files.push(ctx.paths.env_file());
@@ -646,6 +698,41 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                     created_files.push(ctx.paths.manifest_file());
                 }
                 emitter.emit_stage("database", "completed", "PostgreSQL 17 ready");
+
+                // Optional OutcomeGo migration stage before daemon startup.
+                let mut migration_summary: Option<MigrationPullSummary> = None;
+                if let Some(mig_req) = &payload.migration {
+                    current_stage = "import_db";
+                    check_cancel(cancel_file.as_deref())?;
+                    let target_secret = file_env
+                        .get("BOTSEAT_AUTH_SECRET")
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_bytes();
+                    let destinations = TargetMigrationDestinations {
+                        target_database_url: native_db_url.clone(),
+                        target_auth_secret: target_secret,
+                        target_asset_root: ctx.paths.native_assets_dir(),
+                        target_workspace_root: Some(ctx.paths.native_os_sandbox_root()),
+                        target_agent_data_root: Some(
+                            ctx.paths.native_data_dir().join("agent-data"),
+                        ),
+                    };
+                    let mut mig_redactor = emitter.redactor.clone();
+                    let pull_res = pull_and_import_outcomego(
+                        mig_req,
+                        &ctx.env,
+                        &destinations,
+                        &mut mig_redactor,
+                        |stage, status, msg| {
+                            emitter.emit_stage(stage, status, msg);
+                        },
+                    )
+                    .await;
+                    emitter.redactor = mig_redactor;
+                    let summary = pull_res?;
+                    migration_summary = Some(summary);
+                }
 
                 // Stage start: ensure verified botseat-daemon is installed and launch it
                 current_stage = "start";
@@ -702,37 +789,52 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 }
                 emitter.emit_stage("health", "completed", "Service health ready");
 
-                // Stage owner: configure initial owner credentials directly via native daemon stdin
+                // Stage owner: preserve migrated owner account when migrating, otherwise create new owner.
                 current_stage = "owner";
                 check_cancel(cancel_file.as_deref())?;
-                emitter.emit_stage(
-                    "owner",
-                    "started",
-                    "Configuring initial owner credentials via native daemon stdin",
-                );
-                let owner_stdin = serde_json::json!({
-                    "operation": "setup",
-                    "username": payload.owner.username.trim(),
-                    "password": payload.owner.password,
-                });
-                let owner_out = run_native_owner_credentials(
-                    &ctx.paths,
-                    &file_env,
-                    &ctx.env,
-                    serde_json::to_vec(&owner_stdin)?,
-                    ctx.runner.as_ref(),
-                )?;
-                if !owner_out.success() {
-                    return Err(CliError::new(
-                        DeployErrorCode::OwnerCreateFailed,
-                        format!(
-                            "Failed to create owner account: {}",
-                            emitter.redactor.redact(owner_out.stderr.trim())
-                        ),
-                    ));
-                }
+                let resolved_username = if let Some(summary) = &migration_summary {
+                    emitter.emit_stage(
+                        "owner",
+                        "completed",
+                        "Preserved migrated OutcomeGo owner account",
+                    );
+                    summary
+                        .owner_username
+                        .clone()
+                        .unwrap_or_else(|| "owner".to_owned())
+                } else {
+                    let owner_in = payload.owner.as_ref().expect("validated");
+                    emitter.emit_stage(
+                        "owner",
+                        "started",
+                        "Configuring initial owner credentials via native daemon stdin",
+                    );
+                    let owner_stdin = serde_json::json!({
+                        "operation": "setup",
+                        "username": owner_in.username.trim(),
+                        "password": owner_in.password,
+                    });
+                    let owner_out = run_native_owner_credentials(
+                        &ctx.paths,
+                        &file_env,
+                        &ctx.env,
+                        serde_json::to_vec(&owner_stdin)?,
+                        ctx.runner.as_ref(),
+                    )?;
+                    if !owner_out.success() {
+                        return Err(CliError::new(
+                            DeployErrorCode::OwnerCreateFailed,
+                            format!(
+                                "Failed to create owner account: {}",
+                                emitter.redactor.redact(owner_out.stderr.trim())
+                            ),
+                        ));
+                    }
+                    emitter.emit_stage("owner", "completed", "Owner account configured");
+                    owner_in.username.trim().to_owned()
+                };
 
-                manifest.owner_username = Some(payload.owner.username.trim().to_owned());
+                manifest.owner_username = Some(resolved_username.clone());
                 manifest.updated_at = Utc::now().to_rfc3339();
                 manifest.write(&ctx.paths.manifest_file())?;
                 let _ = crate::commands::autostart::apply_native_autostart(ctx, true);
@@ -743,15 +845,16 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                     ctx.manage_os_services,
                 );
                 DeployState::remove_if_exists(&ctx.paths.deploy_state_file());
-                emitter.emit_stage("owner", "completed", "Owner account configured");
 
                 return Ok(serde_json::json!({
                     "url": format!("http://127.0.0.1:{api_port}"),
-                    "username": payload.owner.username.trim(),
+                    "username": resolved_username,
                     "directory": ctx.paths.root.display().to_string(),
                     "engine": provider.kind().as_str(),
                     "sandboxProvider": sandbox_provider.as_str(),
                     "version": version,
+                    "migrated": migration_summary.is_some(),
+                    "migrationSummary": migration_summary,
                 }));
             }
 
@@ -929,17 +1032,36 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
             if fresh_install {
                 created_files.push(ctx.paths.compose_file());
             }
+            if payload.migration.is_some() {
+                file_env.insert("BOTSEAT_LEGACY_MIGRATED".to_owned(), "1".to_owned());
+            }
             write_env_file(&ctx.paths.env_file(), &file_env)?;
             if fresh_install {
                 created_files.push(ctx.paths.env_file());
             }
+
+            // Avoid Docker volume collisions with a local OutcomeGo source sharing the same Compose project name.
+            let target_project_name = match (&existing_manifest, &payload.migration) {
+                (None, Some(mig))
+                    if mig.source_kind == crate::migrate_source::SourceTransportKind::Local
+                        && mig
+                            .compose_project
+                            .as_deref()
+                            .is_some_and(|p| p == DEFAULT_PROJECT_NAME) =>
+                {
+                    format!("{DEFAULT_PROJECT_NAME}-v2")
+                }
+                (Some(m), _) => m.effective_project_name().to_owned(),
+                _ => DEFAULT_PROJECT_NAME.to_owned(),
+            };
+            active_project_name = target_project_name.clone();
 
             let mut manifest = existing_manifest.unwrap_or_else(|| {
                 InstallationManifest::new(
                     &version,
                     repo,
                     compose_urls[0].clone(),
-                    DEFAULT_PROJECT_NAME,
+                    &target_project_name,
                     provider.kind(),
                 )
             });
@@ -1028,6 +1150,72 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
             }
             emitter.emit_stage("pull", "completed", "Images ready");
 
+            // Optional OutcomeGo migration stage (Docker target): bridge fresh `botseat_worker_pg`,
+            // import DB, and push restored assets/workspace/agent-data into target Docker volumes.
+            let mut migration_summary: Option<MigrationPullSummary> = None;
+            if let Some(mig_req) = &payload.migration {
+                current_stage = "import_db";
+                check_cancel(cancel_file.as_deref())?;
+                let pg_guard = start_embedded_pg_maintenance_bridge(ctx).await?;
+                let stage_restore = tempfile::tempdir()?;
+                let stage_assets_dst = stage_restore.path().join("assets");
+                let stage_ws_dst = stage_restore.path().join("workspace");
+                let stage_ad_dst = stage_restore.path().join("agent-data");
+                let target_secret = file_env
+                    .get("BOTSEAT_AUTH_SECRET")
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_bytes();
+                let destinations = TargetMigrationDestinations {
+                    target_database_url: pg_guard.database_url.clone(),
+                    target_auth_secret: target_secret,
+                    target_asset_root: stage_assets_dst.clone(),
+                    target_workspace_root: Some(stage_ws_dst.clone()),
+                    target_agent_data_root: Some(stage_ad_dst.clone()),
+                };
+                let mut mig_redactor = emitter.redactor.clone();
+                let pull_res = pull_and_import_outcomego(
+                    mig_req,
+                    &ctx.env,
+                    &destinations,
+                    &mut mig_redactor,
+                    |stage, status, msg| {
+                        emitter.emit_stage(stage, status, msg);
+                    },
+                )
+                .await;
+                emitter.redactor = mig_redactor;
+                let summary = pull_res?;
+                drop(pg_guard);
+
+                let proj_name = manifest.effective_project_name();
+                if stage_assets_dst.is_dir() {
+                    push_dir_to_docker_volume_via_provider(
+                        provider.as_ref(),
+                        ctx.runner.as_ref(),
+                        &stage_assets_dst,
+                        &format!("{proj_name}_botseat_assets"),
+                    )?;
+                }
+                if stage_ws_dst.is_dir() {
+                    push_dir_to_docker_volume_via_provider(
+                        provider.as_ref(),
+                        ctx.runner.as_ref(),
+                        &stage_ws_dst,
+                        &format!("{proj_name}_botseat_workspace"),
+                    )?;
+                }
+                if stage_ad_dst.is_dir() {
+                    push_dir_to_docker_volume_via_provider(
+                        provider.as_ref(),
+                        ctx.runner.as_ref(),
+                        &stage_ad_dst,
+                        &format!("{proj_name}_botseat_agent_data"),
+                    )?;
+                }
+                migration_summary = Some(summary);
+            }
+
             // Stage 6: start
             current_stage = "start";
             check_cancel(cancel_file.as_deref())?;
@@ -1092,46 +1280,61 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
             }
             emitter.emit_stage("health", "completed", "Service health ready");
 
-            // Stage 8: owner (credentials injected strictly via worker stdin, NEVER argv!)
+            // Stage 8: owner (preserve migrated owner account or inject new credentials via worker stdin)
             current_stage = "owner";
             check_cancel(cancel_file.as_deref())?;
-            emitter.emit_stage(
-                "owner",
-                "started",
-                "Configuring initial owner credentials via worker stdin",
-            );
-            let owner_stdin = serde_json::json!({
-                "operation": "setup",
-                "username": payload.owner.username.trim(),
-                "password": payload.owner.password,
-            });
-            let mut exec_spec = provider
-                .compose_command(
-                    &ctx.paths,
-                    manifest.effective_project_name(),
-                    &project.compose_files(),
-                    &[
-                        "exec".to_owned(),
-                        "--no-TTY".to_owned(),
-                        "worker".to_owned(),
-                        "botseat-daemon".to_owned(),
-                        "owner-credentials".to_owned(),
-                    ],
-                )
-                .timeout(Some(Duration::from_secs(30)));
-            exec_spec.stdin = Some(serde_json::to_vec(&owner_stdin)?);
-            let owner_out = ctx.runner.run(&exec_spec)?;
-            if !owner_out.success() {
-                return Err(CliError::new(
-                    DeployErrorCode::OwnerCreateFailed,
-                    format!(
-                        "Failed to create owner account: {}",
-                        emitter.redactor.redact(owner_out.stderr.trim())
-                    ),
-                ));
-            }
+            let resolved_username = if let Some(summary) = &migration_summary {
+                emitter.emit_stage(
+                    "owner",
+                    "completed",
+                    "Preserved migrated OutcomeGo owner account",
+                );
+                summary
+                    .owner_username
+                    .clone()
+                    .unwrap_or_else(|| "owner".to_owned())
+            } else {
+                let owner_in = payload.owner.as_ref().expect("validated");
+                emitter.emit_stage(
+                    "owner",
+                    "started",
+                    "Configuring initial owner credentials via worker stdin",
+                );
+                let owner_stdin = serde_json::json!({
+                    "operation": "setup",
+                    "username": owner_in.username.trim(),
+                    "password": owner_in.password,
+                });
+                let mut exec_spec = provider
+                    .compose_command(
+                        &ctx.paths,
+                        manifest.effective_project_name(),
+                        &project.compose_files(),
+                        &[
+                            "exec".to_owned(),
+                            "--no-TTY".to_owned(),
+                            "worker".to_owned(),
+                            "botseat-daemon".to_owned(),
+                            "owner-credentials".to_owned(),
+                        ],
+                    )
+                    .timeout(Some(Duration::from_secs(30)));
+                exec_spec.stdin = Some(serde_json::to_vec(&owner_stdin)?);
+                let owner_out = ctx.runner.run(&exec_spec)?;
+                if !owner_out.success() {
+                    return Err(CliError::new(
+                        DeployErrorCode::OwnerCreateFailed,
+                        format!(
+                            "Failed to create owner account: {}",
+                            emitter.redactor.redact(owner_out.stderr.trim())
+                        ),
+                    ));
+                }
+                emitter.emit_stage("owner", "completed", "Owner account configured");
+                owner_in.username.trim().to_owned()
+            };
 
-            manifest.owner_username = Some(payload.owner.username.trim().to_owned());
+            manifest.owner_username = Some(resolved_username.clone());
             manifest.updated_at = Utc::now().to_rfc3339();
             manifest.write(&ctx.paths.manifest_file())?;
             crate::update::agent::install_update_agent_service(
@@ -1141,15 +1344,16 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 ctx.manage_os_services,
             );
             DeployState::remove_if_exists(&ctx.paths.deploy_state_file());
-            emitter.emit_stage("owner", "completed", "Owner account configured");
 
             Ok(serde_json::json!({
                 "url": format!("http://127.0.0.1:{api_port}"),
-                "username": payload.owner.username.trim(),
+                "username": resolved_username,
                 "directory": ctx.paths.root.display().to_string(),
                 "engine": provider.kind().as_str(),
                 "sandboxProvider": sandbox_provider.as_str(),
                 "version": version,
+                "migrated": migration_summary.is_some(),
+                "migrationSummary": migration_summary,
             }))
         };
 
@@ -1163,6 +1367,11 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
 
     match run_res {
         Ok(result) => {
+            let uname = result
+                .get("username")
+                .and_then(|v| v.as_str())
+                .unwrap_or("owner")
+                .to_owned();
             emitter.emit_result(result);
             if args.json_progress {
                 if ctx.stream_stdout {
@@ -1171,10 +1380,7 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                     Ok(emitter.output_lines.join("\n"))
                 }
             } else {
-                Ok(format!(
-                    "BotSeat bootstrap complete for user `{}`.",
-                    payload.owner.username.trim()
-                ))
+                Ok(format!("BotSeat bootstrap complete for user `{uname}`."))
             }
         }
         Err(err) => {
@@ -1188,7 +1394,7 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                         ctx.runner.as_ref(),
                     );
                 } else {
-                    let proj = ComposeProject::new(ctx.paths.clone(), DEFAULT_PROJECT_NAME);
+                    let proj = ComposeProject::new(ctx.paths.clone(), active_project_name);
                     let _ = proj.down(prov.as_ref(), ctx.runner.as_ref(), false);
                 }
             }

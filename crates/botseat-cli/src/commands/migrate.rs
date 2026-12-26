@@ -25,10 +25,154 @@ use crate::config::env::{read_env_file, write_env_file};
 use crate::config::manifest::InstallationManifest;
 use crate::engine::{EngineProvider, provider_for_kind};
 use crate::errors::{CliError, CliResult};
+use crate::migrate_source::local::discover_local_instances;
+use crate::migrate_source::pull::{TargetMigrationDestinations, pull_and_import_outcomego};
+use crate::migrate_source::ssh::discover_remote_instances;
+use crate::migrate_source::{MigrationSourceRequest, SshConnectionSpec};
 use crate::process::CommandRunner;
+use crate::redaction::SensitiveRedactor;
+use crate::update::durable::emit_stdout_line_flushed;
 
 pub async fn run(ctx: &CommandContext, cmd: &MigrateCommand) -> CliResult<String> {
     match &cmd.action {
+        MigrateSubcommand::Discover {
+            source_dir,
+            ssh_stdin,
+        } => {
+            let resp = if *ssh_stdin {
+                let raw = ctx.read_stdin_bounded(16 * 1024, Duration::from_secs(5))?;
+                let spec: SshConnectionSpec = serde_json::from_slice(&raw).map_err(|e| {
+                    CliError::invalid_input(format!("Invalid SSH discover JSON on stdin: {e}"))
+                })?;
+                let mut redactor = SensitiveRedactor::new();
+                redactor.register_env_map(&ctx.env);
+                spec.register_secrets(&mut redactor);
+                spec.validate()?;
+                let spec_c = spec.clone();
+                let res = tokio::task::spawn_blocking(move || discover_remote_instances(&spec_c))
+                    .await
+                    .map_err(|e| CliError::unknown(format!("SSH discover task panicked: {e}")))?;
+                res.map_err(|mut err| {
+                    err.message = redactor.redact(&err.message);
+                    err
+                })?
+            } else {
+                let dir_c = source_dir.clone();
+                let env_c = ctx.env.clone();
+                tokio::task::spawn_blocking(move || {
+                    discover_local_instances(dir_c.as_deref(), &env_c)
+                })
+                .await
+                .map_err(|e| CliError::unknown(format!("Local discover task panicked: {e}")))??
+            };
+            Ok(serde_json::to_string_pretty(&resp)?)
+        }
+        MigrateSubcommand::Pull {
+            database_url,
+            asset_root,
+            workspace_root,
+            agent_data_root,
+            json_progress,
+        } => {
+            let raw = ctx.read_stdin_bounded(16 * 1024, Duration::from_secs(5))?;
+            let req: MigrationSourceRequest = serde_json::from_slice(&raw).map_err(|e| {
+                CliError::invalid_input(format!("Invalid migrate pull JSON on stdin: {e}"))
+            })?;
+            req.validate()?;
+
+            let mut file_env = read_env_file(&ctx.paths.env_file()).unwrap_or_default();
+            let target_auth_secret = resolve_auth_secret(&ctx.env, &file_env)?;
+            let explicit_url = database_url
+                .clone()
+                .or_else(|| ctx.env.get("DATABASE_URL").cloned())
+                .or_else(|| file_env.get("DATABASE_URL").cloned())
+                .filter(|s| !s.trim().is_empty());
+            let (db_url, _pg_guard) = match explicit_url {
+                Some(u) => (u, None),
+                None => {
+                    let guard = start_embedded_pg_maintenance_bridge(ctx).await?;
+                    let u = guard.database_url.clone();
+                    (u, Some(guard))
+                }
+            };
+
+            let target_asset_root = asset_root
+                .clone()
+                .unwrap_or_else(|| ctx.paths.native_assets_dir());
+            let target_workspace_root = workspace_root
+                .clone()
+                .or_else(|| Some(ctx.paths.native_os_sandbox_root()));
+            let target_agent_data_root = agent_data_root
+                .clone()
+                .or_else(|| Some(ctx.paths.native_data_dir().join("agent-data")));
+
+            let mut redactor = SensitiveRedactor::new();
+            redactor.register_env_map(&ctx.env);
+            redactor.register_env_map(&file_env);
+            req.register_secrets(&mut redactor);
+
+            let mut progress_lines = Vec::new();
+            let stream_stdout = ctx.stream_stdout && *json_progress;
+            let emit_progress = *json_progress;
+            let pull_res = pull_and_import_outcomego(
+                &req,
+                &ctx.env,
+                &TargetMigrationDestinations {
+                    target_database_url: db_url,
+                    target_auth_secret,
+                    target_asset_root,
+                    target_workspace_root,
+                    target_agent_data_root,
+                },
+                &mut redactor,
+                |stage, status, msg| {
+                    if emit_progress {
+                        let line = serde_json::json!({
+                            "schemaVersion": 1,
+                            "ts": chrono::Utc::now().to_rfc3339(),
+                            "type": "stage",
+                            "stage": stage,
+                            "status": status,
+                            "message": msg,
+                        })
+                        .to_string();
+                        if stream_stdout {
+                            emit_stdout_line_flushed(&line);
+                        }
+                        progress_lines.push(line);
+                    }
+                },
+            )
+            .await;
+            let summary = pull_res.map_err(|mut err| {
+                err.message = redactor.redact(&err.message);
+                err
+            })?;
+
+            if ctx.paths.env_file().is_file() {
+                file_env.insert("BOTSEAT_LEGACY_MIGRATED".to_owned(), "1".to_owned());
+                let _ = write_env_file(&ctx.paths.env_file(), &file_env);
+            }
+
+            if *json_progress {
+                let res_line = serde_json::json!({
+                    "schemaVersion": 1,
+                    "ts": chrono::Utc::now().to_rfc3339(),
+                    "type": "result",
+                    "result": summary,
+                })
+                .to_string();
+                if stream_stdout {
+                    emit_stdout_line_flushed(&res_line);
+                    Ok(String::new())
+                } else {
+                    progress_lines.push(res_line);
+                    Ok(progress_lines.join("\n"))
+                }
+            } else {
+                Ok(serde_json::to_string_pretty(&summary)?)
+            }
+        }
         MigrateSubcommand::Export {
             output,
             database_url,
@@ -68,9 +212,18 @@ pub async fn run(ctx: &CommandContext, cmd: &MigrateCommand) -> CliResult<String
                 }
             };
 
+            let control_token = ctx
+                .env
+                .get("BOTSEAT_CONTROL_TOKEN")
+                .or_else(|| file_env.get("BOTSEAT_CONTROL_TOKEN"))
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().as_bytes().to_vec());
             let opts = ExportOptions {
                 auth_secret,
+                control_token,
                 asset_root: asset_root.clone(),
+                agent_data_root: None,
+                pi_agent_dir: None,
                 workspace_root: workspace_root.clone(),
                 companion_volumes: Vec::new(),
             };
@@ -165,7 +318,7 @@ pub async fn run(ctx: &CommandContext, cmd: &MigrateCommand) -> CliResult<String
 
             let target_assets = asset_root
                 .clone()
-                .unwrap_or_else(|| ctx.paths.root.join("imported-assets"));
+                .unwrap_or_else(|| ctx.paths.native_assets_dir());
             let opts = ImportOptions {
                 target_auth_secret,
                 source_auth_secret: source_secret,
@@ -194,9 +347,9 @@ pub async fn run(ctx: &CommandContext, cmd: &MigrateCommand) -> CliResult<String
 
 /// RAII handle for a temporary Spec 004 `botseat-worker-init --pg-only-maintenance` container
 /// exposing embedded PG17 exclusively on `127.0.0.1:<ephemeral_port>` during CLI migration.
-struct EmbeddedPgBridgeGuard {
+pub(crate) struct EmbeddedPgBridgeGuard {
     container_name: String,
-    database_url: String,
+    pub(crate) database_url: String,
     provider: std::sync::Arc<dyn EngineProvider>,
     runner: std::sync::Arc<dyn CommandRunner>,
 }
@@ -214,7 +367,7 @@ impl Drop for EmbeddedPgBridgeGuard {
     }
 }
 
-async fn start_embedded_pg_maintenance_bridge(
+pub(crate) async fn start_embedded_pg_maintenance_bridge(
     ctx: &CommandContext,
 ) -> CliResult<EmbeddedPgBridgeGuard> {
     let manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
@@ -259,12 +412,42 @@ async fn start_embedded_pg_maintenance_bridge(
         )));
     }
 
-    Ok(EmbeddedPgBridgeGuard {
-        container_name,
+    let guard = EmbeddedPgBridgeGuard {
+        container_name: container_name.clone(),
         database_url: format!("postgres://botseat@127.0.0.1:{free_port}/botseat"),
-        provider,
+        provider: provider.clone(),
         runner: ctx.runner.clone(),
-    })
+    };
+
+    // Wait up to 30s for embedded PG17 (including first-time `initdb`) to accept connections.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let ready = provider
+            .run_docker(
+                ctx.runner.as_ref(),
+                &[
+                    "exec".to_owned(),
+                    container_name.clone(),
+                    "pg_isready".to_owned(),
+                    "-U".to_owned(),
+                    "botseat".to_owned(),
+                    "-d".to_owned(),
+                    "botseat".to_owned(),
+                ],
+            )
+            .is_ok_and(|o| o.success());
+        if ready {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CliError::unknown(
+                "Timed out waiting for temporary embedded PG17 maintenance bridge to become ready.",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    Ok(guard)
 }
 
 fn resolve_auth_secret(

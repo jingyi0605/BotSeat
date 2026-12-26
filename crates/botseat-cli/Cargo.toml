@@ -20,6 +20,7 @@ clap = { workspace = true }
 flate2 = { workspace = true }
 hex = { workspace = true }
 libc = { workspace = true }
+percent-encoding = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
