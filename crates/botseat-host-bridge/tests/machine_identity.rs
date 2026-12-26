@@ -6,10 +6,12 @@ use std::thread;
 
 use botseat_core::CoreError;
 use botseat_core::host_bridge::{HostPlatform, derive_hardware_fingerprint, derive_machine_id_v5};
+#[cfg(target_os = "macos")]
+use botseat_host_bridge::SystemHardwareIdProvider;
 use botseat_host_bridge::action_receipts::{ActionReceiptState, ReceiptBeginOutcome};
 use botseat_host_bridge::bridge::{CapabilityDispatchRequest, HostBridgeDispatcher};
 use botseat_host_bridge::{
-    HardwareIdProvider, IdentityResolveOptions, NativeActionReceipts, SystemHardwareIdProvider,
+    HardwareIdProvider, IdentityResolveOptions, NativeActionReceipts,
     resolve_or_persist_machine_identity,
 };
 use serde_json::json;
