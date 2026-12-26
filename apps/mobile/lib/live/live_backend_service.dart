@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -166,6 +167,7 @@ class LiveBackendService extends ChangeNotifier {
         mode: ConnectionMode.liveBackend,
       );
       controller.switchSpace(active.spacePartitionKey);
+      await _activateDraftScope(active.spacePartitionKey);
       await appearance.restore();
       unawaited(_hydrateAndStream());
       return true;
@@ -196,6 +198,7 @@ class LiveBackendService extends ChangeNotifier {
       serverUrl: session.serverUrl,
       mode: ConnectionMode.liveBackend,
     );
+    await _activateDraftScope(session.spacePartitionKey);
     await appearance.restore();
     await syncActiveSpace();
     await startLiveStreams();
@@ -214,6 +217,9 @@ class LiveBackendService extends ChangeNotifier {
       if (scope != controller.activeSpace?.id || !controller.isSignedIn) return;
       _applyBootstrapJson(snap);
       _refreshWatchedActivity();
+      unawaited(
+        ChatDraftStore.instance.hydrateAll(controller.conversations.map((c) => c.id)),
+      );
 
       // Start fetching real uploaded bot & channel avatars immediately so the
       // directory and chat headers show custom photos without waiting for
@@ -242,8 +248,11 @@ class LiveBackendService extends ChangeNotifier {
         syncOutboxFromCore(),
       ]);
 
-      // Catch any newly discovered group avatars after `_syncGroups`.
+      // Catch any newly discovered group avatars and drafts after `_syncGroups`.
       unawaited(_prefetchAvatars());
+      unawaited(
+        ChatDraftStore.instance.hydrateAll(controller.conversations.map((c) => c.id)),
+      );
 
       // Report active foreground presence and register native push token if available.
       final activeSpaceId = controller.activeSpace?.id;
@@ -1802,30 +1811,221 @@ class LiveBackendService extends ChangeNotifier {
     }
   }
 
-  Future<void> saveDraftToCore(String channelId, String text) async {
-    if (!controller.isLive || !_coreReady) return;
+  late final ChatDraftPersistence _coreDraftPersistence = ChatDraftPersistence(
+    load: loadChatDraftFromCore,
+    save: saveChatDraftToCore,
+  );
+  final Map<String, Set<String>> _stagedDraftAttachmentIds = <String, Set<String>>{};
+
+  Future<void> _activateDraftScope(String partitionKey) async {
+    ChatDraftStore.instance.bindPersistence(_coreDraftPersistence);
+    await ChatDraftStore.instance.setActiveScope(partitionKey);
+  }
+
+  static String _sanitizeDraftAttachmentId(String raw) {
+    final clean = raw.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+    return clean.isEmpty ? 'att_${DateTime.now().microsecondsSinceEpoch}' : clean;
+  }
+
+  Directory? _draftAttachmentsDir(String partitionKey) {
+    final base = BotSeatRustLoader.dataDir;
+    if (base == null || base.isEmpty || partitionKey.isEmpty) return null;
+    return Directory('$base/spaces/$partitionKey/draft-attachments');
+  }
+
+  Future<void> _wipeDraftAttachmentsForPartition(String partitionKey) async {
+    _stagedDraftAttachmentIds.removeWhere((k, _) => k.startsWith('$partitionKey\u0000'));
+    final dir = _draftAttachmentsDir(partitionKey);
+    if (dir == null) return;
     try {
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> saveChatDraftToCore(String channelId, ChatDraft draft) async {
+    if (!controller.isLive || !_coreReady) return;
+    final partitionKey = controller.activeSpace?.id ?? '';
+    final stagedKey = '$partitionKey\u0000$channelId';
+    final prevStagedIds = _stagedDraftAttachmentIds[stagedKey] ?? const <String>{};
+    final nextStagedIds = <String>{};
+    final attDir = _draftAttachmentsDir(partitionKey);
+
+    try {
+      final attachmentRefs = <ffi_types.LocalAttachmentRef>[];
+      final attachmentMeta = <Map<String, Object?>>[];
+
+      for (final att in draft.attachments) {
+        String? stagedId;
+        final bytes = att.bytes;
+        if (bytes != null && bytes.isNotEmpty && attDir != null) {
+          stagedId = _sanitizeDraftAttachmentId(att.id);
+          nextStagedIds.add(stagedId);
+          if (!await attDir.exists()) {
+            await attDir.create(recursive: true);
+          }
+          final targetFile = File('${attDir.path}/$stagedId.bin');
+          final needsWrite = !await targetFile.exists() || await targetFile.length() != bytes.length;
+          if (needsWrite) {
+            final tmpFile = File('${attDir.path}/$stagedId.bin.tmp');
+            await tmpFile.writeAsBytes(bytes, flush: true);
+            await tmpFile.rename(targetFile.path);
+          }
+        }
+        final resolvedSize = att.byteSize > 0 ? att.byteSize : (bytes?.length ?? 0);
+        attachmentRefs.add(
+          ffi_types.LocalAttachmentRef(
+            stagedId: stagedId,
+            sha256: att.sha256,
+            fileName: att.name,
+            mimeType: att.mimeType,
+            byteSize: resolvedSize,
+          ),
+        );
+        attachmentMeta.add(<String, Object?>{
+          'id': att.id,
+          'kind': att.kind.name,
+          if (att.sizeLabel != null) 'sizeLabel': att.sizeLabel,
+          if (att.source != null) 'source': att.source,
+          if (stagedId != null) 'stagedId': stagedId,
+        });
+      }
+
+      if (attDir != null) {
+        for (final staleId in prevStagedIds) {
+          if (!nextStagedIds.contains(staleId)) {
+            final staleFile = File('${attDir.path}/$staleId.bin');
+            try {
+              if (await staleFile.exists()) {
+                await staleFile.delete();
+              }
+            } catch (_) {}
+          }
+        }
+      }
+      if (nextStagedIds.isEmpty) {
+        _stagedDraftAttachmentIds.remove(stagedKey);
+      } else {
+        _stagedDraftAttachmentIds[stagedKey] = nextStagedIds;
+      }
+
+      final quote = draft.quote;
+      final extraMap = <String, Object?>{
+        if (quote != null) 'quote': quote.toJson(),
+        if (attachmentMeta.isNotEmpty) 'attachments': attachmentMeta,
+      };
+
       await ffi.saveDraft(
         channelId: channelId,
         draft: ffi_types.DraftPayload(
-          text: text,
-          attachments: const <ffi_types.LocalAttachmentRef>[],
+          text: draft.text,
+          attachments: attachmentRefs,
+          replyToMessageId: quote?.messageId,
           isFork: false,
           updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+          extraJson: extraMap.isEmpty ? null : jsonEncode(extraMap),
         ),
       );
     } catch (_) {}
   }
 
-  Future<String?> loadDraftFromCore(String channelId) async {
+  Future<ChatDraft?> loadChatDraftFromCore(String channelId) async {
     if (!controller.isLive || !_coreReady) return null;
+    final partitionKey = controller.activeSpace?.id ?? '';
+    final stagedKey = '$partitionKey\u0000$channelId';
+    final attDir = _draftAttachmentsDir(partitionKey);
+
     try {
-      final d = await ffi.loadDraft(channelId: channelId);
-      return d?.text;
+      final payload = await ffi.loadDraft(channelId: channelId);
+      if (payload == null) return null;
+      QuotedReply? quote;
+      List<Map<String, dynamic>> metaList = const <Map<String, dynamic>>[];
+      final extra = payload.extraJson;
+      if (extra != null && extra.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(extra);
+          if (decoded is Map) {
+            if (decoded['quote'] is Map) {
+              quote = QuotedReply.fromJson(Map<String, dynamic>.from(decoded['quote'] as Map));
+            }
+            if (decoded['attachments'] is List) {
+              metaList = (decoded['attachments'] as List)
+                  .whereType<Map>()
+                  .map((m) => Map<String, dynamic>.from(m))
+                  .toList(growable: false);
+            }
+          }
+        } catch (_) {}
+      }
+
+      final restoredAttachments = <ComposerAttachment>[];
+      final loadedStagedIds = <String>{};
+
+      for (var i = 0; i < payload.attachments.length; i++) {
+        final ref = payload.attachments[i];
+        final meta = i < metaList.length ? metaList[i] : const <String, dynamic>{};
+        Uint8List? bytes;
+        final stagedId = ref.stagedId ?? meta['stagedId']?.toString();
+        if (stagedId != null && stagedId.isNotEmpty && attDir != null) {
+          final file = File('${attDir.path}/${_sanitizeDraftAttachmentId(stagedId)}.bin');
+          if (await file.exists()) {
+            try {
+              final raw = await file.readAsBytes();
+              if (raw.isNotEmpty) {
+                bytes = raw;
+                loadedStagedIds.add(_sanitizeDraftAttachmentId(stagedId));
+              }
+            } catch (_) {}
+          }
+        }
+        final hasRemoteSha = ref.sha256 != null && ref.sha256!.isNotEmpty;
+        if (bytes == null && !hasRemoteSha) {
+          continue;
+        }
+        final kindName = meta['kind']?.toString();
+        final kind = ComposerAttachmentKind.values.firstWhere(
+          (k) => k.name == kindName,
+          orElse: () => ref.mimeType.toLowerCase().startsWith('image/')
+              ? ComposerAttachmentKind.photo
+              : (hasRemoteSha ? ComposerAttachmentKind.cloud : ComposerAttachmentKind.file),
+        );
+        final byteSize = bytes?.length ?? ref.byteSize;
+        restoredAttachments.add(
+          ComposerAttachment(
+            id: meta['id']?.toString() ?? stagedId ?? 'draft-att-$i',
+            name: ref.fileName,
+            kind: kind,
+            mimeType: ref.mimeType,
+            byteSize: byteSize,
+            bytes: bytes,
+            sha256: ref.sha256,
+            sizeLabel: meta['sizeLabel']?.toString() ?? formatAttachmentSize(byteSize),
+            source: meta['source']?.toString(),
+          ),
+        );
+      }
+
+      if (loadedStagedIds.isNotEmpty) {
+        _stagedDraftAttachmentIds[stagedKey] = loadedStagedIds;
+      }
+
+      final draft = ChatDraft(
+        text: payload.text,
+        quote: quote,
+        attachments: List<ComposerAttachment>.unmodifiable(restoredAttachments),
+      );
+      return draft.isEmpty ? null : draft;
     } catch (_) {
       return null;
     }
   }
+
+  Future<void> saveDraftToCore(String channelId, String text) =>
+      saveChatDraftToCore(channelId, ChatDraft(text: text));
+
+  Future<String?> loadDraftFromCore(String channelId) async =>
+      (await loadChatDraftFromCore(channelId))?.text;
 
   Future<void> syncOutboxFromCore() async {
     if (!_coreReady || !controller.isLive) return;
@@ -1853,14 +2053,17 @@ class LiveBackendService extends ChangeNotifier {
 
   Future<bool> switchSpace(String partitionKey) async {
     if (!_coreReady) {
+      await ChatDraftStore.instance.setActiveScope(partitionKey);
       controller.switchSpace(partitionKey);
       return true;
     }
     try {
+      await ChatDraftStore.instance.flush();
       await stopLiveStreams();
       final session = await ffi.switchSavedSpace(partitionKey: partitionKey);
       _resetPreferences();
       controller.switchSpace(session.spacePartitionKey);
+      await _activateDraftScope(session.spacePartitionKey);
       await appearance.restore();
       if (session.hasToken) {
         controller.setConnectionMode(ConnectionMode.liveBackend);
@@ -1878,6 +2081,9 @@ class LiveBackendService extends ChangeNotifier {
 
   Future<void> signOutActive({bool wipeLocal = false}) async {
     final activeId = controller.activeSpace?.id;
+    if (!wipeLocal) {
+      await ChatDraftStore.instance.flush();
+    }
     await stopLiveStreams();
     if (_coreReady && activeId != null && controller.isLive) {
       try {
@@ -1886,6 +2092,10 @@ class LiveBackendService extends ChangeNotifier {
         debugPrint('[LiveBackendService] signOut error: $err');
       }
     }
+    if (wipeLocal && activeId != null) {
+      ChatDraftStore.instance.clearScope(activeId);
+      await _wipeDraftAttachmentsForPartition(activeId);
+    }
     _resetPreferences();
     controller.signOut();
   }
@@ -1893,6 +2103,9 @@ class LiveBackendService extends ChangeNotifier {
   /// Signs out and optionally wipes a specific saved space partition (e.g. leaving an enterprise space).
   Future<void> signOutSpace(String partitionKey, {bool wipeLocal = true}) async {
     final isActive = controller.activeSpace?.id == partitionKey;
+    if (isActive && !wipeLocal) {
+      await ChatDraftStore.instance.flush();
+    }
     if (isActive) {
       await stopLiveStreams();
     }
@@ -1902,6 +2115,10 @@ class LiveBackendService extends ChangeNotifier {
       } catch (err) {
         debugPrint('[LiveBackendService] signOutSpace($partitionKey) error: $err');
       }
+    }
+    if (wipeLocal) {
+      ChatDraftStore.instance.clearScope(partitionKey);
+      await _wipeDraftAttachmentsForPartition(partitionKey);
     }
     controller.removeSpace(partitionKey);
     if (isActive) _resetPreferences();
@@ -3783,6 +4000,7 @@ class LiveBackendService extends ChangeNotifier {
 
   @override
   void dispose() {
+    unawaited(ChatDraftStore.instance.flush());
     unawaited(stopLiveStreams());
     super.dispose();
   }

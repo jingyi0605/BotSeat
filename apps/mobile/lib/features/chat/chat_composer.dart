@@ -68,6 +68,8 @@ class _ChatComposerState extends State<ChatComposer> {
   final GlobalKey _attachBtnKey = GlobalKey();
   final List<ComposerAttachment> _attachments = <ComposerAttachment>[];
   bool _focused = false;
+  bool _suppressDraftWrite = false;
+  late String _lastDraftScope;
   String? _composerError;
 
   // Real connected cloud drives from `GET /api/v0/plugins/composer`.
@@ -97,19 +99,47 @@ class _ChatComposerState extends State<ChatComposer> {
   @override
   void initState() {
     super.initState();
+    _lastDraftScope = _drafts.activeScope;
     final saved = _drafts.read(widget.channelId);
+    _attachments.addAll(_drafts.readAttachments(widget.channelId));
     _textController = TextEditingController(text: saved.text);
     _textController.addListener(_handleTextChanged);
+    _drafts.addListener(_handleDraftStoreChanged);
     _focusNode.addListener(_handleFocusChanged);
+    unawaited(_drafts.hydrate(widget.channelId));
     unawaited(_refreshStorageConnections());
   }
 
   @override
   void didUpdateWidget(ChatComposer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.channelId != widget.channelId) {
-      final saved = _drafts.read(widget.channelId);
-      _textController.text = saved.text;
+    final oldStore = oldWidget.draftStore ?? ChatDraftStore.instance;
+    final newStore = _drafts;
+    final storeChanged = !identical(oldStore, newStore);
+    if (storeChanged) {
+      oldStore.removeListener(_handleDraftStoreChanged);
+      newStore.addListener(_handleDraftStoreChanged);
+    }
+    if (oldWidget.channelId != widget.channelId || storeChanged) {
+      unawaited(oldStore.flushChannel(oldWidget.channelId));
+      _lastDraftScope = newStore.activeScope;
+      final saved = newStore.read(widget.channelId);
+      _setControllerTextSilently(saved.text);
+      _attachments
+        ..clear()
+        ..addAll(newStore.readAttachments(widget.channelId));
+      _composerError = null;
+      unawaited(newStore.hydrate(widget.channelId));
+    } else if (oldWidget.quote != widget.quote) {
+      newStore.save(
+        widget.channelId,
+        ChatDraft(
+          text: _textController.text,
+          quote: widget.quote,
+          attachments: List<ComposerAttachment>.unmodifiable(_attachments),
+        ),
+        immediate: true,
+      );
     }
     if (oldWidget.mediaHooks != widget.mediaHooks) {
       unawaited(_refreshStorageConnections());
@@ -121,16 +151,57 @@ class _ChatComposerState extends State<ChatComposer> {
 
   @override
   void dispose() {
+    unawaited(_drafts.flushChannel(widget.channelId));
     _voiceSession++;
     _voiceTimer?.cancel();
     if (_voicePhase == _VoicePhase.recording || _voicePhase == _VoicePhase.starting) {
       unawaited(widget.mediaHooks.abortVoiceRecording());
     }
+    _drafts.removeListener(_handleDraftStoreChanged);
     _textController.removeListener(_handleTextChanged);
     _textController.dispose();
     _focusNode.removeListener(_handleFocusChanged);
     _focusNode.dispose();
     super.dispose();
+  }
+
+  void _setControllerTextSilently(String nextText) {
+    if (_textController.text == nextText) return;
+    _suppressDraftWrite = true;
+    try {
+      _textController.value = TextEditingValue(
+        text: nextText,
+        selection: TextSelection.collapsed(offset: nextText.length),
+      );
+    } finally {
+      _suppressDraftWrite = false;
+    }
+  }
+
+  void _handleDraftStoreChanged() {
+    if (!mounted) return;
+    final saved = _drafts.read(widget.channelId);
+    if (_drafts.activeScope != _lastDraftScope) {
+      _lastDraftScope = _drafts.activeScope;
+      _setControllerTextSilently(saved.text);
+      _attachments
+        ..clear()
+        ..addAll(saved.attachments);
+      setState(() {});
+      return;
+    }
+    var changed = false;
+    if (_textController.text.isEmpty && saved.text.isNotEmpty) {
+      _setControllerTextSilently(saved.text);
+      changed = true;
+    }
+    if (_attachments.isEmpty && saved.attachments.isNotEmpty) {
+      _attachments.addAll(saved.attachments);
+      changed = true;
+    }
+    if (changed) {
+      setState(() {});
+    }
   }
 
   void _handleFocusChanged() {
@@ -140,7 +211,15 @@ class _ChatComposerState extends State<ChatComposer> {
   }
 
   void _handleTextChanged() {
-    _drafts.save(widget.channelId, ChatDraft(text: _textController.text, quote: widget.quote));
+    if (_suppressDraftWrite) return;
+    _drafts.save(
+      widget.channelId,
+      ChatDraft(
+        text: _textController.text,
+        quote: widget.quote,
+        attachments: List<ComposerAttachment>.unmodifiable(_attachments),
+      ),
+    );
     setState(() {});
   }
 
@@ -179,6 +258,7 @@ class _ChatComposerState extends State<ChatComposer> {
           : null;
       _attachments.addAll(accepted);
     });
+    _drafts.saveAttachments(widget.channelId, _attachments);
   }
 
   void _submit() {
@@ -193,13 +273,14 @@ class _ChatComposerState extends State<ChatComposer> {
         attachments: List<ComposerAttachment>.of(_attachments),
       ),
     );
-    _textController.clear();
+    _setControllerTextSilently('');
     _attachments.clear();
     _composerError = null;
     _voiceError = null;
     _pendingVoiceAudio = null;
     _drafts.clear(widget.channelId);
     widget.onClearQuote?.call();
+    setState(() {});
   }
 
   void _insertTranscriptIntoTextBox(String transcript) {
@@ -684,7 +765,10 @@ class _ChatComposerState extends State<ChatComposer> {
                           ],
                           const SizedBox(width: 4),
                           GestureDetector(
-                            onTap: () => setState(() => _attachments.removeAt(i)),
+                            onTap: () {
+                              setState(() => _attachments.removeAt(i));
+                              _drafts.saveAttachments(widget.channelId, _attachments);
+                            },
                             child: Icon(BotSeatIcons.close, size: 13, color: p.muted),
                           ),
                         ],

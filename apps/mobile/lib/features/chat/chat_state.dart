@@ -6,48 +6,317 @@ import 'package:flutter/widgets.dart';
 import '../../l10n/app_strings.dart';
 import '../../state/models.dart';
 
-/// Per-channel composer draft (text + quoted reply). Secret values from the
-/// `process-secrets` card are NEVER written here.
+/// Per-channel composer draft (text + quoted reply + pending attachments).
+/// Secret values from the `process-secrets` card are NEVER written here.
 @immutable
 class ChatDraft {
-  const ChatDraft({this.text = '', this.quote});
+  const ChatDraft({
+    this.text = '',
+    this.quote,
+    this.attachments = const <ComposerAttachment>[],
+  });
 
   final String text;
   final QuotedReply? quote;
+  final List<ComposerAttachment> attachments;
 
-  bool get isEmpty => text.isEmpty && quote == null;
+  bool get isEmpty => text.isEmpty && quote == null && attachments.isEmpty;
+
+  static bool _sameAttachments(List<ComposerAttachment> a, List<ComposerAttachment> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final x = a[i];
+      final y = b[i];
+      if (x.id != y.id ||
+          x.name != y.name ||
+          x.kind != y.kind ||
+          x.mimeType != y.mimeType ||
+          x.byteSize != y.byteSize ||
+          x.sha256 != y.sha256 ||
+          x.source != y.source ||
+          x.bytes?.length != y.bytes?.length) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ChatDraft &&
+          text == other.text &&
+          quote == other.quote &&
+          _sameAttachments(attachments, other.attachments);
+
+  @override
+  int get hashCode => Object.hash(text, quote, attachments.length);
 }
 
-/// In-memory draft store keyed by channel id. Step 5 mirrors it into the
-/// Rust Core encrypted `drafts` table through the FFI.
+/// Pluggable persistence backend for [ChatDraftStore] (wired to Rust Core
+/// encrypted SQLite `drafts` table in live mode).
+class ChatDraftPersistence {
+  const ChatDraftPersistence({
+    required this.load,
+    required this.save,
+  });
+
+  final Future<ChatDraft?> Function(String channelId) load;
+  final Future<void> Function(String channelId, ChatDraft draft) save;
+}
+
+class _PendingDraftWrite {
+  const _PendingDraftWrite({
+    required this.scope,
+    required this.channelId,
+    required this.draft,
+    required this.persistence,
+  });
+
+  final String scope;
+  final String channelId;
+  final ChatDraft draft;
+  final ChatDraftPersistence persistence;
+}
+
+/// Space- and channel-isolated composer draft store backed by an optional
+/// persistent adapter (Rust Core encrypted `drafts` table via FFI).
 class ChatDraftStore extends ChangeNotifier {
-  ChatDraftStore();
+  ChatDraftStore({
+    this.saveDebounce = defaultSaveDebounce,
+    ChatDraftPersistence? persistence,
+  }) : _persistence = persistence;
+
+  static const Duration defaultSaveDebounce = Duration(milliseconds: 200);
 
   /// Process-wide default store used when a screen is not given one.
   static final ChatDraftStore instance = ChatDraftStore();
 
-  final Map<String, ChatDraft> _drafts = <String, ChatDraft>{};
+  final Duration saveDebounce;
+  ChatDraftPersistence? _persistence;
+  String _activeScope = '';
 
-  ChatDraft read(String channelId) => _drafts[channelId] ?? const ChatDraft();
+  final Map<String, Map<String, ChatDraft>> _draftsByScope = <String, Map<String, ChatDraft>>{};
+  final Map<String, int> _revisions = <String, int>{};
+  final Set<String> _hydratedKeys = <String>{};
+  final Map<String, Timer> _saveTimers = <String, Timer>{};
+  final Map<String, _PendingDraftWrite> _pendingWrites = <String, _PendingDraftWrite>{};
+  final Set<Future<void>> _inFlightWrites = <Future<void>>{};
 
-  void save(String channelId, ChatDraft draft) {
-    if (draft.isEmpty) {
-      if (_drafts.remove(channelId) != null) notifyListeners();
-      return;
+  String get activeScope => _activeScope;
+
+  String _scopedKey(String scope, String channelId) => '$scope\u0000$channelId';
+
+  Map<String, ChatDraft> _scopeMap(String scope) =>
+      _draftsByScope.putIfAbsent(scope, () => <String, ChatDraft>{});
+
+  void bindPersistence(ChatDraftPersistence? persistence) {
+    _persistence = persistence;
+  }
+
+  /// Switches the active space scope, flushing pending writes for the previous
+  /// scope first so no draft ever lands in the wrong space partition.
+  Future<void> setActiveScope(String scope, {bool flushPrevious = true}) async {
+    if (scope == _activeScope) return;
+    if (flushPrevious) {
+      await flush();
     }
-    _drafts[channelId] = draft;
+    _activeScope = scope;
+    _hydratedKeys.removeWhere((k) => k.startsWith('$scope\u0000'));
     notifyListeners();
   }
 
-  void clear(String channelId) => save(channelId, const ChatDraft());
-
-  /// Every persisted text (tests assert secrets never land here).
-  Iterable<String> get debugAllTexts sync* {
-    for (final d in _drafts.values) {
-      yield d.text;
-      final q = d.quote;
-      if (q != null) yield q.excerpt;
+  /// Drops cached drafts and cancels pending writes for a wiped space scope.
+  void clearScope(String scope) {
+    final prefix = '$scope\u0000';
+    final timerKeys = _saveTimers.keys.where((k) => k.startsWith(prefix)).toList();
+    for (final k in timerKeys) {
+      _saveTimers.remove(k)?.cancel();
+      _pendingWrites.remove(k);
     }
+    _draftsByScope.remove(scope);
+    _revisions.removeWhere((k, _) => k.startsWith(prefix));
+    _hydratedKeys.removeWhere((k) => k.startsWith(prefix));
+    if (scope == _activeScope) {
+      notifyListeners();
+    }
+  }
+
+  ChatDraft read(String channelId) =>
+      _draftsByScope[_activeScope]?[channelId] ?? const ChatDraft();
+
+  List<ComposerAttachment> readAttachments(String channelId) =>
+      List<ComposerAttachment>.of(read(channelId).attachments);
+
+  void saveAttachments(String channelId, List<ComposerAttachment> attachments) {
+    final current = read(channelId);
+    save(
+      channelId,
+      ChatDraft(
+        text: current.text,
+        quote: current.quote,
+        attachments: List<ComposerAttachment>.unmodifiable(attachments),
+      ),
+      immediate: true,
+    );
+  }
+
+  void save(String channelId, ChatDraft draft, {bool immediate = false}) {
+    final scope = _activeScope;
+    final key = _scopedKey(scope, channelId);
+    final map = _scopeMap(scope);
+    final prev = map[channelId] ?? const ChatDraft();
+
+    _revisions[key] = (_revisions[key] ?? 0) + 1;
+    _hydratedKeys.add(key);
+
+    var changed = false;
+    if (draft.isEmpty) {
+      changed = map.remove(channelId) != null;
+    } else if (prev != draft) {
+      map[channelId] = draft;
+      changed = true;
+    }
+
+    if (changed) {
+      notifyListeners();
+    }
+
+    final persistence = _persistence;
+    if (persistence == null) return;
+    if (!changed && prev.isEmpty && draft.isEmpty) return;
+
+    _schedulePersist(
+      key: key,
+      write: _PendingDraftWrite(
+        scope: scope,
+        channelId: channelId,
+        draft: draft,
+        persistence: persistence,
+      ),
+      immediate: immediate || draft.isEmpty,
+    );
+  }
+
+  void clear(String channelId) {
+    save(channelId, const ChatDraft(), immediate: true);
+  }
+
+  void _schedulePersist({
+    required String key,
+    required _PendingDraftWrite write,
+    required bool immediate,
+  }) {
+    _saveTimers.remove(key)?.cancel();
+    _pendingWrites[key] = write;
+    if (immediate || saveDebounce == Duration.zero) {
+      unawaited(_executePendingKey(key));
+      return;
+    }
+    _saveTimers[key] = Timer(saveDebounce, () {
+      _saveTimers.remove(key);
+      unawaited(_executePendingKey(key));
+    });
+  }
+
+  Future<void> _executePendingKey(String key) {
+    _saveTimers.remove(key)?.cancel();
+    final pending = _pendingWrites.remove(key);
+    if (pending == null) return Future<void>.value();
+    final future = () async {
+      try {
+        await pending.persistence.save(pending.channelId, pending.draft);
+      } catch (_) {
+        // Keep in-memory copy intact if persistence transiently fails.
+      }
+    }();
+    _inFlightWrites.add(future);
+    future.whenComplete(() => _inFlightWrites.remove(future));
+    return future;
+  }
+
+  /// Flushes any pending debounced write for [channelId] in the active scope.
+  Future<void> flushChannel(String channelId) async {
+    final key = _scopedKey(_activeScope, channelId);
+    await _executePendingKey(key);
+  }
+
+  /// Flushes all pending debounced writes and waits for in-flight writes to settle.
+  Future<void> flush() async {
+    final keys = _pendingWrites.keys.toList();
+    final tasks = <Future<void>>[
+      for (final key in keys) _executePendingKey(key),
+      ..._inFlightWrites,
+    ];
+    if (tasks.isEmpty) return;
+    await Future.wait<void>(tasks);
+  }
+
+  /// Hydrates [channelId]'s draft from the bound persistence layer if it has not
+  /// been edited locally in the current session.
+  Future<ChatDraft> hydrate(String channelId, {bool force = false}) async {
+    final persistence = _persistence;
+    if (persistence == null) return read(channelId);
+    final scope = _activeScope;
+    final key = _scopedKey(scope, channelId);
+    if (!force && _hydratedKeys.contains(key)) {
+      return read(channelId);
+    }
+    final revBefore = _revisions[key] ?? 0;
+    try {
+      final loaded = await persistence.load(channelId);
+      if (scope != _activeScope || (_revisions[key] ?? 0) != revBefore) {
+        return read(channelId);
+      }
+      _hydratedKeys.add(key);
+      if (loaded != null && !loaded.isEmpty) {
+        final map = _scopeMap(scope);
+        if (map[channelId] != loaded) {
+          map[channelId] = loaded;
+          notifyListeners();
+        }
+      }
+    } catch (_) {
+      // Best-effort hydration; leave in-memory state untouched.
+    }
+    return read(channelId);
+  }
+
+  /// Pre-hydrates drafts for all conversations in the active space.
+  Future<void> hydrateAll(Iterable<String> channelIds) async {
+    if (_persistence == null) return;
+    final unique = channelIds.where((id) => id.isNotEmpty).toSet();
+    if (unique.isEmpty) return;
+    await Future.wait<void>(<Future<void>>[
+      for (final id in unique) hydrate(id),
+    ]);
+  }
+
+  /// Every persisted text across all spaces (tests assert secrets never land here).
+  Iterable<String> get debugAllTexts sync* {
+    for (final scopeMap in _draftsByScope.values) {
+      for (final d in scopeMap.values) {
+        yield d.text;
+        final q = d.quote;
+        if (q != null) yield q.excerpt;
+      }
+    }
+  }
+
+  @visibleForTesting
+  void resetForTest() {
+    for (final timer in _saveTimers.values) {
+      timer.cancel();
+    }
+    _saveTimers.clear();
+    _pendingWrites.clear();
+    _inFlightWrites.clear();
+    _draftsByScope.clear();
+    _revisions.clear();
+    _hydratedKeys.clear();
+    _activeScope = '';
+    _persistence = null;
   }
 }
 
@@ -79,6 +348,31 @@ class QuotedReply {
   final String messageId;
   final String author;
   final String excerpt;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'messageId': messageId,
+        'author': author,
+        'excerpt': excerpt,
+      };
+
+  static QuotedReply? fromJson(Map<String, dynamic> json) {
+    final messageId = json['messageId']?.toString() ?? '';
+    final author = json['author']?.toString() ?? '';
+    final excerpt = json['excerpt']?.toString() ?? '';
+    if (messageId.isEmpty && author.isEmpty && excerpt.isEmpty) return null;
+    return QuotedReply(messageId: messageId, author: author, excerpt: excerpt);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is QuotedReply &&
+          messageId == other.messageId &&
+          author == other.author &&
+          excerpt == other.excerpt;
+
+  @override
+  int get hashCode => Object.hash(messageId, author, excerpt);
 }
 
 enum ComposerAttachmentKind { photo, file, camera, cloud, voice }

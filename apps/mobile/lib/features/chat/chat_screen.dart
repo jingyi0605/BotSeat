@@ -97,6 +97,8 @@ class _ChatScreenState extends State<ChatScreen> {
     return _cachedLiveHooks!;
   }
 
+  ChatDraftStore get _drafts => widget.draftStore ?? ChatDraftStore.instance;
+
   @override
   void initState() {
     super.initState();
@@ -107,7 +109,23 @@ class _ChatScreenState extends State<ChatScreen> {
         author: initialReply.title,
         excerpt: initialReply.excerpt,
       );
+      unawaited(_drafts.hydrate(widget.conversationId).then((loaded) {
+        if (!mounted) return;
+        final current = _drafts.read(widget.conversationId);
+        final mergedText = current.text.isNotEmpty ? current.text : loaded.text;
+        final mergedAttachments =
+            current.attachments.isNotEmpty ? current.attachments : loaded.attachments;
+        _drafts.save(
+          widget.conversationId,
+          ChatDraft(text: mergedText, quote: _quote, attachments: mergedAttachments),
+          immediate: true,
+        );
+      }));
+    } else {
+      _quote = _drafts.read(widget.conversationId).quote;
+      unawaited(_drafts.hydrate(widget.conversationId));
     }
+    _drafts.addListener(_handleDraftStoreChanged);
     _scrollController.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
@@ -127,6 +145,18 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void didUpdateWidget(ChatScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final oldStore = oldWidget.draftStore ?? ChatDraftStore.instance;
+    final newStore = _drafts;
+    final storeChanged = !identical(oldStore, newStore);
+    if (storeChanged) {
+      oldStore.removeListener(_handleDraftStoreChanged);
+      newStore.addListener(_handleDraftStoreChanged);
+    }
+    if (oldWidget.conversationId != widget.conversationId || storeChanged) {
+      unawaited(oldStore.flushChannel(oldWidget.conversationId));
+      _quote = newStore.read(widget.conversationId).quote;
+      unawaited(newStore.hydrate(widget.conversationId));
+    }
     if (oldWidget.conversationId != widget.conversationId || oldWidget.activityLoader != widget.activityLoader) {
       _followStream = true;
       _showScrollToBottom = false;
@@ -146,12 +176,22 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   void dispose() {
+    unawaited(_drafts.flushChannel(widget.conversationId));
+    _drafts.removeListener(_handleDraftStoreChanged);
     _stopActivityPolling();
     _liveRef?.clearActiveChannel(widget.conversationId);
     _simStream?.stop();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _handleDraftStoreChanged() {
+    if (!mounted) return;
+    final saved = _drafts.read(widget.conversationId);
+    if (_quote == null && saved.quote != null) {
+      setState(() => _quote = saved.quote);
+    }
   }
 
   void _stopActivityPolling() {

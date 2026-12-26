@@ -16,6 +16,9 @@ const _platformSecurityChannel = MethodChannel('com.botseat.mobile/platform_secu
 /// and macOS/Linux host environments (used by `flutter test` and desktop Stage 1 harness).
 class BotSeatRustLoader {
   static bool _initialized = false;
+  static String? _dataDir;
+
+  static String? get dataDir => _dataDir;
 
   static ExternalLibrary resolveExternalLibrary({String? overridePath}) {
     if (overridePath != null && overridePath.isNotEmpty) {
@@ -180,6 +183,7 @@ class BotSeatRustLoader {
   }) async {
     await ensureInitialized(overridePath: overrideLibPath);
     final dirPath = customDataDir ?? await getAppSupportDir();
+    _dataDir = dirPath;
     final masterKey = customMasterKey ?? await getOrCreateMasterKey();
     final rawHw = customRawHardwareId ?? await getRawHardwareId();
     final platform = Platform.isIOS

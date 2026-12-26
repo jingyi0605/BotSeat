@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 
 import 'bridge/api.dart' as ffi;
 import 'design_system/design_system.dart';
+import 'features/chat/chat_state.dart';
 import 'live/live_backend_service.dart';
 import 'router/app_router.dart';
 import 'router/app_routes.dart';
@@ -190,6 +191,13 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      // Persist any pending debounced composer drafts before suspension or exit.
+      unawaited(ChatDraftStore.instance.flush());
+    }
     final live = _liveService ?? LiveBackendService.maybeOf(_controller);
     if (live == null || !_controller.isLive) return;
     final isForeground = state == AppLifecycleState.resumed;
