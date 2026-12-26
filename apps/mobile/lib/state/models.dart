@@ -403,6 +403,28 @@ class LibraryEntry {
       );
 }
 
+@immutable
+class OnlineMarketplaceApp {
+  const OnlineMarketplaceApp({required this.id, required this.name, this.installed = false});
+
+  final String id;
+  final LocalizedText name;
+  final bool installed;
+
+  OnlineMarketplaceApp copyWith({bool? installed}) =>
+      OnlineMarketplaceApp(id: id, name: name, installed: installed ?? this.installed);
+}
+
+@immutable
+class PluginSourceSummary {
+  const PluginSourceSummary({required this.id, required this.name, required this.url, required this.enabled});
+
+  final String id;
+  final String name;
+  final String url;
+  final bool enabled;
+}
+
 enum PluginConnectionState { notInstalled, installed, connected, needsScan, expired }
 
 @immutable

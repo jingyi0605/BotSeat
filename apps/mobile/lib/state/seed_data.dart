@@ -19,6 +19,9 @@ class AppSeed {
     required this.events,
     required this.library,
     required this.plugins,
+    this.communityPlugins = const [],
+    this.onlineMarketApps = const [],
+    this.pluginSources = const [],
     required this.routines,
     required this.memories,
     required this.tasks,
@@ -39,6 +42,9 @@ class AppSeed {
   final List<CalendarEvent> events;
   final List<LibraryEntry> library;
   final List<PluginItem> plugins;
+  final List<OnlineMarketplaceApp> communityPlugins;
+  final List<OnlineMarketplaceApp> onlineMarketApps;
+  final List<PluginSourceSummary> pluginSources;
   final List<RoutineItem> routines;
   final List<BotMemory> memories;
   final List<ActiveTask> tasks;
