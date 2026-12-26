@@ -255,6 +255,7 @@ pub fn run() {
             botdock::botdock_dropped_files,
             botdock::botdock_stage_inline_file,
             botdock::botdock_composer_close,
+            botdock::botdock_discard_dropped,
             botdock::botdock_send,
             botdock::botdock_reply_delivery,
             botdock::botdock_drag_start,

@@ -60,6 +60,14 @@ pub struct BotDockBot {
     pub running: bool,
     #[serde(default)]
     pub channel_id: Option<String>,
+    /// Persisted robot look (`robot-v1-*`) or symbol, drawn exactly like the main window does.
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Small data URL of an uploaded avatar, resolved by the main window (the dock has no session).
+    #[serde(default)]
+    pub avatar_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +81,14 @@ pub struct BotDockRosterBot {
     pub is_primary: bool,
     #[serde(default)]
     pub channel_id: Option<String>,
+    /// Persisted robot look (`robot-v1-*`) or symbol, drawn exactly like the main window does.
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Small data URL of an uploaded avatar, resolved by the main window (the dock has no session).
+    #[serde(default)]
+    pub avatar_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

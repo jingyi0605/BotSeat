@@ -177,8 +177,15 @@ pub fn configure_overlay_panel_window(window: &WebviewWindow, focusable: bool) {
                 let ns_win = raw as *mut AnyObject;
                 if !ns_win.is_null() {
                     unsafe {
-                        // Promote to genuine NSPanel so NSWindowStyleMaskNonactivatingPanel takes effect
-                        if let Some(panel_cls) = AnyClass::get(c"NSPanel") {
+                        // Promote to genuine NSPanel so NSWindowStyleMaskNonactivatingPanel takes effect.
+                        // A borderless NSPanel refuses to become the key window, so a focusable one
+                        // (text input, selection, buttons) uses a subclass that accepts key status.
+                        let panel_cls = if focusable {
+                            keyable_panel_class()
+                        } else {
+                            AnyClass::get(c"NSPanel")
+                        };
+                        if let Some(panel_cls) = panel_cls {
                             let _ = object_setClass(ns_win, panel_cls as *const AnyClass);
                         }
                         // NSWindowCollectionBehaviorCanJoinAllSpaces (1<<0) |
@@ -199,6 +206,29 @@ pub fn configure_overlay_panel_window(window: &WebviewWindow, focusable: bool) {
             }
         });
     }
+}
+
+/// `NSPanel` subclass whose windows can become key even when borderless, so a floating panel can
+/// take keyboard focus without activating the app.
+#[cfg(target_os = "macos")]
+fn keyable_panel_class() -> Option<&'static objc2::runtime::AnyClass> {
+    use std::sync::OnceLock;
+
+    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+    use objc2::sel;
+
+    static CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
+    *CLASS.get_or_init(|| {
+        extern "C" fn yes(_this: &AnyObject, _cmd: Sel) -> Bool {
+            Bool::YES
+        }
+        let superclass = AnyClass::get(c"NSPanel")?;
+        let mut builder = ClassBuilder::new(c"BotSeatKeyablePanel", superclass)?;
+        unsafe {
+            builder.add_method(sel!(canBecomeKeyWindow), yes as extern "C" fn(_, _) -> Bool);
+        }
+        Some(builder.register())
+    })
 }
 
 /// Marks an overlay or confirmation window as capture-proof so screenshots sent to models

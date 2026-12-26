@@ -20,7 +20,6 @@ use uuid::Uuid;
 
 use crate::durable_send::DurableSendStore;
 use crate::error::{DesktopError, DesktopResult};
-use crate::glass;
 use crate::prefs::PrefsStore;
 use crate::screenbot::capture::DisplayRect;
 use crate::window::{
@@ -67,6 +66,10 @@ pub struct BotDockSendRequest {
     pub content: String,
     #[serde(default)]
     pub dropped_ids: Vec<String>,
+    /// True when the sender named the Bot (an `@mention` or an explicit pick) rather than
+    /// relying on the default one.
+    #[serde(default)]
+    pub bot_specified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +90,8 @@ pub struct BotDockDeliverEvent {
     pub bot_id: String,
     pub mode: BotDockSendMode,
     pub content: String,
+    #[serde(default)]
+    pub bot_specified: bool,
     pub staged_attachments: Vec<BotDockStagedAttachmentMeta>,
 }
 
@@ -150,7 +155,17 @@ struct BotDockInner {
 pub struct BotDockController {
     settings_path: PathBuf,
     inner: Mutex<BotDockInner>,
+    /// When the composer last closed because it lost focus. A click on the capsule that caused
+    /// that focus loss must close the composer, not reopen it.
+    composer_blur_closed_at: Mutex<Option<Instant>>,
+    composer_opened_at: Mutex<Option<Instant>>,
 }
+
+/// Focus losses this soon after the composer opened are ignored.
+const COMPOSER_OPEN_GRACE: Duration = Duration::from_millis(800);
+
+/// A capsule click this soon after the composer closed itself on blur is the click that closed it.
+const COMPOSER_BLUR_TOGGLE_WINDOW: Duration = Duration::from_millis(600);
 
 impl BotDockController {
     pub fn from_app(app: &AppHandle) -> Self {
@@ -166,6 +181,8 @@ impl BotDockController {
         let initial_surface = resolve_resting_surface(&settings, false, now_unix_ms());
         Self {
             settings_path,
+            composer_blur_closed_at: Mutex::new(None),
+            composer_opened_at: Mutex::new(None),
             inner: Mutex::new(BotDockInner {
                 account_epoch: 1,
                 state: None,
@@ -386,16 +403,87 @@ impl BotDockController {
         Ok((prev, guard.surface))
     }
 
+    /// Records that the composer closed itself because its window lost focus.
+    pub fn note_composer_blur_close(&self) {
+        if let Ok(mut at) = self.composer_blur_closed_at.lock() {
+            *at = Some(Instant::now());
+        }
+    }
+
+    /// Capsule click: opens the composer, or closes it when it is already open (or was just closed
+    /// by the focus loss this very click caused).
+    pub fn toggle_composer(&self) -> DesktopResult<(BotDockSurface, BotDockSurface)> {
+        let just_blurred = self
+            .composer_blur_closed_at
+            .lock()
+            .ok()
+            .and_then(|mut at| at.take())
+            .is_some_and(|at| at.elapsed() < COMPOSER_BLUR_TOGGLE_WINDOW);
+        if self.current_surface() == BotDockSurface::Composer {
+            return self.close_composer();
+        }
+        if just_blurred {
+            let surface = self.current_surface();
+            return Ok((surface, surface));
+        }
+        self.open_composer()
+    }
+
     pub fn close_composer(&self) -> DesktopResult<(BotDockSurface, BotDockSurface)> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| DesktopError::internal("BotDock mutex poisoned"))?;
         let prev = guard.surface;
-        guard.dropped_files.clear();
+        // Staged files stay: the composer keeps its draft while closed, so its attachments must
+        // still exist when it is reopened and sent. They clear on a successful send or sign-out.
         let has_state = guard.state.is_some();
         guard.surface = resolve_resting_surface(&guard.settings, has_state, now_unix_ms());
         Ok((prev, guard.surface))
+    }
+
+    /// Whether files are staged for the next send.
+    pub fn has_staged_files(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| !g.dropped_files.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Drops one staged file (its chip was removed in the composer).
+    pub fn discard_dropped(&self, id: &str) -> DesktopResult<Vec<BotDockDroppedFilePublic>> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| DesktopError::internal("BotDock mutex poisoned"))?;
+        guard.dropped_files.retain(|f| f.id != id);
+        Ok(guard
+            .dropped_files
+            .iter()
+            .map(|f| BotDockDroppedFilePublic {
+                id: f.id.clone(),
+                file_name: f.file_name.clone(),
+                mime_type: f.mime_type.clone(),
+                byte_size: f.byte_size,
+            })
+            .collect())
+    }
+
+    /// Records that the composer window was just shown.
+    pub fn note_composer_opened(&self) {
+        if let Ok(mut at) = self.composer_opened_at.lock() {
+            *at = Some(Instant::now());
+        }
+    }
+
+    /// Whether the composer opened so recently that a focus loss is activation churn (the app
+    /// switching in after a drop from another app), not the person clicking away.
+    pub fn composer_just_opened(&self) -> bool {
+        self.composer_opened_at
+            .lock()
+            .ok()
+            .and_then(|at| *at)
+            .is_some_and(|at| at.elapsed() < COMPOSER_OPEN_GRACE)
     }
 
     pub fn accept_dropped_paths(
@@ -524,16 +612,12 @@ impl BotDockController {
                 ));
             }
 
-            let dropped: Vec<DroppedFileSummary> = if req.dropped_ids.is_empty() {
-                guard.dropped_files.clone()
-            } else {
-                guard
-                    .dropped_files
-                    .iter()
-                    .filter(|f| req.dropped_ids.contains(&f.id))
-                    .cloned()
-                    .collect()
-            };
+            let dropped: Vec<DroppedFileSummary> = guard
+                .dropped_files
+                .iter()
+                .filter(|f| req.dropped_ids.contains(&f.id))
+                .cloned()
+                .collect();
             (state.account_scope.clone(), guard.account_epoch, dropped)
         };
 
@@ -601,6 +685,7 @@ impl BotDockController {
             bot_id: req.bot_id,
             mode: req.mode,
             content: req.content,
+            bot_specified: req.bot_specified,
             staged_attachments: staged_metas,
         })
     }
@@ -683,7 +768,7 @@ fn decode_percent_utf8(raw: &str) -> DesktopResult<String> {
 
 fn ensure_botdock_surface_window(
     app: &AppHandle,
-    prefs: &PrefsStore,
+    _prefs: &PrefsStore,
     label: &str,
     surface_param: &str,
     focusable: bool,
@@ -699,6 +784,8 @@ fn ensure_botdock_surface_window(
         .inner_size(width, height)
         .decorations(false)
         .transparent(true)
+        // The page draws its own shadow; the system one traces the window's alpha as a black outline.
+        .shadow(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
@@ -708,7 +795,8 @@ fn ensure_botdock_surface_window(
         .build()
         .map_err(|e| DesktopError::internal(format!("Failed to create BotDock {label}: {e}")))?;
 
-    let _ = glass::apply_window_glass(&win, prefs);
+    // No native glass backing: the windows are transparent and the page draws its own capsule/panel.
+    // A window-sized backing would show as a stray translucent rectangle around the capsule.
     #[cfg(target_os = "macos")]
     let _ = macos_drag::configure_macos_botdock_window(&win, focusable);
     #[cfg(not(target_os = "macos"))]
@@ -725,7 +813,12 @@ fn ensure_botdock_surface_window(
                         handle.try_state::<BotDockController>(),
                         handle.try_state::<PrefsStore>(),
                     ) {
-                        if ctrl.current_surface() == BotDockSurface::Composer {
+                        // Switching to another app to fetch a file must not throw the draft away.
+                        if ctrl.current_surface() == BotDockSurface::Composer
+                            && !ctrl.composer_just_opened()
+                            && !ctrl.has_staged_files()
+                        {
+                            ctrl.note_composer_blur_close();
                             if let Ok((prev, next)) = ctrl.close_composer() {
                                 sync_botdock_surface_windows(&handle, &prefs_state, next, prev);
                             }
@@ -737,6 +830,35 @@ fn ensure_botdock_surface_window(
     }
 
     Ok(win)
+}
+
+/// Vertical gap between the capsule window and the composer window. Negative because both windows
+/// carry transparent padding for their shadows, so the drawn surfaces still sit close together.
+const COMPOSER_GAP: i32 = -12;
+
+/// Places the composer window against the capsule: right edges aligned, above or below it.
+fn composer_window_bounds(
+    capsule: &ComputedDockBounds,
+    width: i32,
+    height: i32,
+    displays: &[DisplayRect],
+    primary: DisplayRect,
+) -> ComputedDockBounds {
+    let y = match capsule.composer_anchor {
+        ComposerAnchor::Above => capsule.y - height - COMPOSER_GAP,
+        ComposerAnchor::Below => capsule.y + capsule.height + COMPOSER_GAP,
+    };
+    compute_anchored_bounds(
+        Some(SavedDockPosition {
+            x: capsule.x + capsule.width - width,
+            y,
+            width,
+        }),
+        width,
+        height,
+        displays,
+        primary,
+    )
 }
 
 /// Synchronizes visibility AND real multi-monitor anchored positions for all three BotDock surfaces.
@@ -831,21 +953,17 @@ pub fn sync_botdock_surface_windows(
             COMPOSER_WIDTH as f64,
             COMPOSER_HEIGHT as f64,
         ) {
-            let comp_y = match capsule_bounds.composer_anchor {
-                ComposerAnchor::Above => capsule_bounds.y - COMPOSER_HEIGHT - 10,
-                ComposerAnchor::Below => capsule_bounds.y + capsule_bounds.height + 10,
+            // A composer that already sized itself to its panel keeps that size.
+            let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+            let (comp_w, comp_h) = match (win.is_visible(), win.outer_size()) {
+                (Ok(true), Ok(size)) => (
+                    (size.width as f64 / scale).round() as i32,
+                    (size.height as f64 / scale).round() as i32,
+                ),
+                _ => (COMPOSER_WIDTH, COMPOSER_HEIGHT),
             };
-            let comp_bounds = compute_anchored_bounds(
-                Some(SavedDockPosition {
-                    x: capsule_bounds.x + capsule_bounds.width - COMPOSER_WIDTH,
-                    y: comp_y,
-                    width: COMPOSER_WIDTH,
-                }),
-                COMPOSER_WIDTH,
-                COMPOSER_HEIGHT,
-                &displays,
-                primary,
-            );
+            let comp_bounds =
+                composer_window_bounds(&capsule_bounds, comp_w, comp_h, &displays, primary);
             let _ = win.set_position(Position::Logical(LogicalPosition::new(
                 comp_bounds.x as f64,
                 comp_bounds.y as f64,
@@ -853,6 +971,9 @@ pub fn sync_botdock_surface_windows(
             let _ = win.show();
             // Focus ONLY when entering Composer — never repeatedly on snapshot refresh ticks!
             if prev_surface != BotDockSurface::Composer {
+                if let Some(ctrl) = app.try_state::<BotDockController>() {
+                    ctrl.note_composer_opened();
+                }
                 let _ = win.set_focus();
             }
         }
@@ -1020,6 +1141,21 @@ pub fn botdock_resize(
 ) -> DesktopResult<ComputedDockBounds> {
     ensure_window_in(&window, ALL_BOTDOCK_LABELS, "botdock_resize")?;
     let (displays, primary) = query_monitor_work_areas(&app);
+    if window.label() == BOTDOCK_COMPOSER_LABEL {
+        // The composer window follows its panel, kept against the capsule on the same side.
+        let (cap_w, cap_h, saved_pos) = controller.capsule_dimensions();
+        let capsule = compute_anchored_bounds(saved_pos, cap_w, cap_h, &displays, primary);
+        let bounds = composer_window_bounds(&capsule, width, height, &displays, primary);
+        let _ = window.set_size(Size::Logical(LogicalSize::new(
+            bounds.width as f64,
+            bounds.height as f64,
+        )));
+        let _ = window.set_position(Position::Logical(LogicalPosition::new(
+            bounds.x as f64,
+            bounds.y as f64,
+        )));
+        return Ok(bounds);
+    }
     let snap = controller.snapshot()?;
     let bounds = compute_anchored_bounds(snap.settings.position, width, height, &displays, primary);
     if window.label() == BOTDOCK_CAPSULE_LABEL {
@@ -1075,7 +1211,7 @@ pub async fn botdock_open(
             );
         }
     } else {
-        let (prev, surface) = controller.open_composer()?;
+        let (prev, surface) = controller.toggle_composer()?;
         sync_botdock_surface_windows(&app, &prefs, surface, prev);
     }
     Ok(())
@@ -1153,6 +1289,20 @@ pub async fn botdock_stage_inline_file(
         ));
     };
     controller.accept_inline_raw_file(&file_name, bytes.clone())
+}
+
+#[tauri::command]
+pub fn botdock_discard_dropped(
+    window: WebviewWindow,
+    controller: State<'_, BotDockController>,
+    id: String,
+) -> DesktopResult<Vec<BotDockDroppedFilePublic>> {
+    ensure_window_in(
+        &window,
+        &[BOTDOCK_COMPOSER_LABEL],
+        "botdock_discard_dropped",
+    )?;
+    controller.discard_dropped(&id)
 }
 
 #[tauri::command]
@@ -1420,6 +1570,9 @@ mod tests {
                 goals: 1,
                 running: true,
                 channel_id: Some("chan-atlas".to_string()),
+                icon: None,
+                color: None,
+                avatar_data_url: None,
             }],
             roster: vec![BotDockRosterBot {
                 id: "bot-atlas".to_string(),
@@ -1427,6 +1580,9 @@ mod tests {
                 title: Some("PM".to_string()),
                 is_primary: true,
                 channel_id: Some("chan-atlas".to_string()),
+                icon: None,
+                color: None,
+                avatar_data_url: None,
             }],
             outcomes: Some(BotDockOutcomeCounts {
                 action: 2,
@@ -1482,6 +1638,88 @@ mod tests {
             compute_anchored_bounds(Some(saved_secondary), 200, 44, &[primary], primary);
         assert!(recovered.x >= primary.x && recovered.x + recovered.width <= primary.width);
         assert!(recovered.y >= primary.y && recovered.y + recovered.height <= primary.height);
+    }
+
+    #[test]
+    fn staged_files_survive_closing_the_composer_and_a_send_carries_only_named_ids() {
+        let dir = tempdir().unwrap();
+        let durable = DurableSendStore::new(dir.path().to_path_buf());
+        let ctrl = BotDockController::new(dir.path().join("botdock-settings.json"));
+        let t0 = 1_766_400_000_000i64;
+        ctrl.publish_state(Some(sample_state("scope-a")), t0)
+            .unwrap();
+        ctrl.set_enabled(true, t0).unwrap();
+
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2];
+        let kept = ctrl
+            .accept_inline_raw_file("kept.png", png.clone())
+            .unwrap();
+        let removed = ctrl.accept_inline_raw_file("gone.png", png).unwrap();
+        assert!(ctrl.has_staged_files());
+
+        // Closing (Esc, or focus loss) keeps the staged files: the draft is still on screen.
+        ctrl.open_composer().unwrap();
+        ctrl.close_composer().unwrap();
+        assert!(ctrl.has_staged_files());
+
+        // A removed chip is gone for good.
+        let left = ctrl.discard_dropped(&removed.id).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, kept.id);
+
+        // A send carries exactly the ids it names: none named means none attached.
+        let text_only = ctrl
+            .prepare_send(
+                BotDockSendRequest {
+                    bot_id: "bot-atlas".to_string(),
+                    mode: BotDockSendMode::Chat,
+                    content: "just text".to_string(),
+                    dropped_ids: vec![],
+                    bot_specified: false,
+                },
+                &durable,
+            )
+            .unwrap();
+        assert!(text_only.staged_attachments.is_empty());
+        let with_file = ctrl
+            .prepare_send(
+                BotDockSendRequest {
+                    bot_id: "bot-atlas".to_string(),
+                    mode: BotDockSendMode::Chat,
+                    content: "with file".to_string(),
+                    dropped_ids: vec![kept.id, removed.id],
+                    bot_specified: false,
+                },
+                &durable,
+            )
+            .unwrap();
+        assert_eq!(with_file.staged_attachments.len(), 1);
+        assert_eq!(with_file.staged_attachments[0].file_name, "kept.png");
+    }
+
+    #[test]
+    fn capsule_click_toggles_the_composer_and_a_blur_close_is_not_reopened() {
+        let dir = tempdir().unwrap();
+        let ctrl = BotDockController::new(dir.path().join("botdock-settings.json"));
+        let t0 = 1_766_400_000_000i64;
+        ctrl.publish_state(Some(sample_state("scope-a")), t0)
+            .unwrap();
+        ctrl.set_enabled(true, t0).unwrap();
+
+        assert_eq!(ctrl.toggle_composer().unwrap().1, BotDockSurface::Composer);
+        assert_eq!(ctrl.toggle_composer().unwrap().1, BotDockSurface::Compact);
+
+        // The click that made the composer lose focus closes it; it must not reopen it.
+        ctrl.toggle_composer().unwrap();
+        ctrl.note_composer_blur_close();
+        ctrl.close_composer().unwrap();
+        assert_eq!(ctrl.toggle_composer().unwrap().1, BotDockSurface::Compact);
+        // The next click opens it again.
+        assert_eq!(ctrl.toggle_composer().unwrap().1, BotDockSurface::Composer);
+
+        // Focus churn right after opening is ignored.
+        ctrl.note_composer_opened();
+        assert!(ctrl.composer_just_opened());
     }
 
     #[test]
@@ -1578,6 +1816,7 @@ mod tests {
                     mode: BotDockSendMode::Outcome,
                     content: "Deliver Q4 packet".to_string(),
                     dropped_ids: vec![pasted.id],
+                    bot_specified: false,
                 },
                 &durable,
             )

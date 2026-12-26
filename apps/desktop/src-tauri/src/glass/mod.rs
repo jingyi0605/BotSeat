@@ -293,6 +293,10 @@ pub fn glass_set_enabled(
 
     let caps = detect_capabilities(&prefs);
     for (label, win) in app.webview_windows() {
+        // BotDock windows are transparent and draw their own glass; a native backing would show as a stray rectangle.
+        if label.starts_with("botdock-") {
+            continue;
+        }
         if is_registered_window_label(&label) {
             let is_overlay = is_overlay_window_label(&label);
             let _ = platform::apply_window_backing(&win, caps.backend, is_overlay);
