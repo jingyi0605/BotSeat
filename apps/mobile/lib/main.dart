@@ -268,13 +268,7 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
           textDirection: TextDirection.ltr,
           child: AppDesignHost(
             controller: _controller,
-            child: const Center(
-              child: BotAvatar(
-                spec: BotAvatarSpec(BotAvatarColor.slate, BotAvatarShape.round),
-                size: 56,
-                active: true,
-              ),
-            ),
+            child: const BotSeatLaunchSplash(),
           ),
         ),
       );

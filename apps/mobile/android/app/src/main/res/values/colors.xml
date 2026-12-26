@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Launch screen palette; mirrors the Flutter palette background / text (Ceramic light, Obsidian dark). -->
+    <color name="botseat_canvas">#FFFCFCFC</color>
+    <color name="botseat_ink">#FF000000</color>
+</resources>
