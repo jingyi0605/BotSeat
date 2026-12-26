@@ -2,7 +2,6 @@ import { BotAvatar } from "../../components/brand/BotAvatar";
 import {
   Fragment,
   Suspense,
-  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -50,6 +49,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   IconButton,
+  lazyWithRetry,
   MarkdownText,
   Spinner,
   StatusDot,
@@ -113,7 +113,7 @@ import {
 } from "./ChatAttachments";
 import type { SecretSubmissionPayload } from "./ChatCards";
 
-const LazyChatCardRenderer = lazy(() =>
+const LazyChatCardRenderer = lazyWithRetry(() =>
   import("./ChatCards").then((m) => ({ default: m.ChatCardRenderer })),
 );
 import {

@@ -1,12 +1,19 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { Suspense } from "react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { ChunkErrorBoundary, lazyWithRetry } from "../components/ui/ChunkErrorBoundary";
 import {
   applyReplyPreviewSnapshot,
   createInitialReplyPreviewState,
   pruneExpiredDeliveredPreviews,
   reconcilePreviewsWithMessages,
 } from "../features/chat/useReplyPreview";
-import { RichMarkdown, splitRichSegments } from "../features/preview/RichMarkdown";
+import {
+  highlightCodeWithShiki,
+  RichMarkdown,
+  SHIKI_LANG_LOADERS,
+  splitRichSegments,
+} from "../features/preview/RichMarkdown";
 import type { ChatMessage, ReplyPreviewSnapshot } from "../lib/types";
 
 vi.mock("../features/rich/echartsRuntime", () => ({
@@ -233,5 +240,46 @@ describe("Spec 016 Task 3.3 — RichMarkdown fence scanner, richBlocks gate, ske
       expect(screen.getByText("通过")).toBeInTheDocument();
     });
     expect(fetchFavicon).not.toHaveBeenCalled();
+  });
+
+  it("highlights all 52 SHIKI_LANG_LOADERS keys (including terraform/hcl and shell aliases) without throwing", async () => {
+    const keys = Object.keys(SHIKI_LANG_LOADERS);
+    expect(keys.length).toBe(52);
+    for (const key of keys) {
+      const html = await highlightCodeWithShiki("x = 1", key, "github-light");
+      expect(html, `Shiki highlight failed for key "${key}"`).toContain('class="shiki');
+    }
+  }, 30_000);
+
+  it("recovers cleanly via ChunkErrorBoundary when a React.lazy dynamic import rejects", async () => {
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let shouldFail = true;
+      const FlakyLazy = lazyWithRetry(() => {
+        if (shouldFail) {
+          return Promise.reject(new Error("Simulated chunk fetch failure"));
+        }
+        return Promise.resolve({
+          default: () => <div data-testid="recovered-lazy-view">Recovered</div>,
+        });
+      });
+
+      render(
+        <ChunkErrorBoundary locale="en-US">
+          <Suspense fallback={<div>Loading...</div>}>
+            <FlakyLazy />
+          </Suspense>
+        </ChunkErrorBoundary>,
+      );
+
+      expect(await screen.findByTestId("chunk-error-boundary")).toBeInTheDocument();
+      expect(screen.getByText("View failed to load")).toBeInTheDocument();
+
+      shouldFail = false;
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(await screen.findByTestId("recovered-lazy-view")).toHaveTextContent("Recovered");
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });

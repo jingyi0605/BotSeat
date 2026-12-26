@@ -467,6 +467,7 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         &sums,
         sig.as_deref(),
         repo,
+        &version,
         args.allow_unsigned,
     )?;
     let compose_yaml = String::from_utf8_lossy(&compose_bytes).into_owned();

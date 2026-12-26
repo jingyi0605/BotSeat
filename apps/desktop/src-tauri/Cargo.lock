@@ -365,6 +365,7 @@ dependencies = [
  "base64 0.22.1",
  "botseat-core",
  "botseat-host-bridge",
+ "botseat-sigstore",
  "bytes",
  "chrono",
  "ed25519-dalek",
@@ -451,6 +452,19 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "botseat-sigstore"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "ring",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

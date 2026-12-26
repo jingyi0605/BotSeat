@@ -392,6 +392,7 @@ pub async fn run_update_worker(
             &sums_text,
             sig_bytes.as_deref(),
             &repo_eff,
+            &target_version,
             args.allow_unsigned,
         )
         .inspect_err(|e| {
@@ -490,6 +491,7 @@ pub async fn run_update_worker(
         &sums_text,
         sig_bytes.as_deref(),
         &repo_eff,
+        &target_version,
         args.allow_unsigned,
     )
     .inspect_err(|e| {

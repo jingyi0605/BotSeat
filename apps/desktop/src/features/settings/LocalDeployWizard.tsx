@@ -39,16 +39,55 @@ const SANDBOX_OPTIONS: SandboxMode[] = [
   "wuying",
 ];
 
-const DEPLOY_STAGES: Array<{ id: string; labelKey: AppMessageKey }> = [
-  { id: "preflight", labelKey: "localDeployStagePreflight" },
-  { id: "engine", labelKey: "localDeployStageEngine" },
-  { id: "images", labelKey: "localDeployStageImages" },
-  { id: "config", labelKey: "localDeployStageConfig" },
-  { id: "database", labelKey: "localDeployStageDatabase" },
-  { id: "stack", labelKey: "localDeployStageStack" },
-  { id: "health", labelKey: "localDeployStageHealth" },
-  { id: "owner", labelKey: "localDeployStageOwner" },
+const DEPLOY_STAGES: Array<{ id: string; aliases: string[]; labelKey: AppMessageKey }> = [
+  { id: "detect", aliases: ["preflight"], labelKey: "localDeployStagePreflight" },
+  { id: "engine", aliases: [], labelKey: "localDeployStageEngine" },
+  { id: "release", aliases: ["cli-download"], labelKey: "localDeployStageRelease" },
+  { id: "configure", aliases: ["config"], labelKey: "localDeployStageConfig" },
+  { id: "database", aliases: [], labelKey: "localDeployStageDatabase" },
+  { id: "pull", aliases: ["images"], labelKey: "localDeployStageImages" },
+  { id: "start", aliases: ["stack"], labelKey: "localDeployStageStack" },
+  { id: "health", aliases: [], labelKey: "localDeployStageHealth" },
+  { id: "owner", aliases: [], labelKey: "localDeployStageOwner" },
 ];
+
+export function resolveDeployStageIndex(stage: string | null): number {
+  if (!stage) return -1;
+  const normalized = stage.trim().toLowerCase();
+  return DEPLOY_STAGES.findIndex(
+    (s) =>
+      normalized === s.id ||
+      s.aliases.includes(normalized) ||
+      normalized.includes(s.id) ||
+      s.aliases.some((a) => normalized.includes(a)),
+  );
+}
+
+function formatGiB(bytes?: number): string | null {
+  if (!bytes || bytes <= 0) return null;
+  const gib = bytes / (1024 * 1024 * 1024);
+  return `${gib >= 10 ? Math.round(gib) : gib.toFixed(1)} GB`;
+}
+
+function summarizeEngineState(
+  externalEngine?: Record<string, unknown> | null,
+  managedEngine?: Record<string, unknown> | null,
+): { ready: boolean; label: string } | null {
+  if (!externalEngine && !managedEngine) return null;
+  const extReady =
+    externalEngine?.ready === true ||
+    externalEngine?.running === true ||
+    externalEngine?.state === "ready" ||
+    externalEngine?.state === "running";
+  const mngReady =
+    managedEngine?.ready === true ||
+    managedEngine?.running === true ||
+    managedEngine?.state === "ready" ||
+    managedEngine?.state === "running";
+  if (extReady) return { ready: true, label: "Docker" };
+  if (mngReady) return { ready: true, label: "Managed VM" };
+  return { ready: false, label: "Docker / VM" };
+}
 
 export interface LocalDeployWizardProps {
   locale: Locale;
@@ -89,9 +128,12 @@ export function LocalDeployWizard({
     username: string;
   } | null>(null);
 
-  const loadPreflight = async () => {
+  const loadPreflight = async (targetEngine: "native" | "auto" | "external" | "managed" = engine) => {
     const portNum = Number(apiPort) || 8787;
-    const snap = await bridge.localDeployEngines?.(portNum).catch(() => null);
+    const includeContainerEngines = targetEngine !== "native";
+    const snap = await bridge
+      .localDeployEngines?.(portNum, includeContainerEngines)
+      .catch(() => null);
     if (snap) {
       setPreflight(snap);
       if (!installDir && snap.defaultInstallDir) {
@@ -101,7 +143,11 @@ export function LocalDeployWizard({
   };
 
   useEffect(() => {
-    void loadPreflight();
+    void loadPreflight(engine);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bridge, engine]);
+
+  useEffect(() => {
     const unsub = bridge.subscribeLocalDeployProgress?.((ev) => {
       if (ev.deployId) setActiveDeployId(ev.deployId);
       if (ev.stage) setActiveStage(ev.stage);
@@ -162,7 +208,7 @@ export function LocalDeployWizard({
     setActionRequired(null);
     setDeployedInfo(null);
     setProgress([]);
-    setActiveStage("preflight");
+    setActiveStage("detect");
     setRunning(true);
     const submittedUser = ownerUsername.trim();
     const submittedPass = ownerPassword;
@@ -198,9 +244,13 @@ export function LocalDeployWizard({
     await bridge.localDeployCancel?.(activeDeployId ?? undefined).catch(() => {});
   };
 
-  const currentStageIndex = activeStage
-    ? DEPLOY_STAGES.findIndex((s) => activeStage.toLowerCase().includes(s.id))
-    : -1;
+  const currentStageIndex = resolveDeployStageIndex(activeStage);
+  const ramLabel = formatGiB(preflight?.totalMemoryBytes);
+  const freeDiskLabel = formatGiB(preflight?.freeDiskBytes);
+  const engineSummary = summarizeEngineState(
+    preflight?.externalEngine,
+    preflight?.managedEngine,
+  );
 
   const Frame = embedded ? "div" : Card;
 
@@ -244,6 +294,29 @@ export function LocalDeployWizard({
               <Badge tone="neutral" size="sm">
                 {preflight.cpuCores} CPU
               </Badge>
+              {ramLabel && (
+                <Badge tone="neutral" size="sm" data-testid="preflight-ram-badge">
+                  {ramLabel} RAM
+                </Badge>
+              )}
+              {freeDiskLabel && (
+                <Badge tone="neutral" size="sm" data-testid="preflight-disk-badge">
+                  {t("localDeployFreeDiskLabel")}: {freeDiskLabel}
+                </Badge>
+              )}
+              {engineSummary && (
+                <Badge
+                  tone={engineSummary.ready ? "success" : "warning"}
+                  size="sm"
+                  dot
+                  data-testid="preflight-engine-badge"
+                >
+                  {engineSummary.label} ·{" "}
+                  {engineSummary.ready
+                    ? t("localDeployEngineReady")
+                    : t("localDeployEngineMissing")}
+                </Badge>
+              )}
               <Badge tone={preflight.defaultPortAvailable ? "success" : "warning"} size="sm" dot>
                 {preflight.defaultPortAvailable
                   ? t("localDeployPortFree")
@@ -318,11 +391,11 @@ export function LocalDeployWizard({
         </Banner>
       )}
 
-      {/* 8-Stage Progress Stepper */}
+      {/* 9-Stage CLI NDJSON Progress Stepper */}
       {(running || currentStageIndex >= 0) && (
         <div
           data-testid="local-deploy-stages"
-          className="grid grid-cols-4 sm:grid-cols-8 gap-1.5"
+          className="grid grid-cols-3 sm:grid-cols-9 gap-1.5"
         >
           {DEPLOY_STAGES.map((st, idx) => {
             const done = currentStageIndex > idx || Boolean(deployedInfo);
@@ -330,6 +403,8 @@ export function LocalDeployWizard({
             return (
               <div
                 key={st.id}
+                data-stage-id={st.id}
+                data-stage-state={done ? "done" : current ? "current" : "pending"}
                 className={`rounded-[var(--radius-sm)] px-2 py-1.5 text-center text-micro border ${
                   done
                     ? "border-[var(--status-success-fg)] bg-[var(--status-success-bg)] text-[var(--status-success-fg)]"

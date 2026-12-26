@@ -20,8 +20,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
 use crate::downloader::{
-    DEFAULT_OFFICIAL_RELEASE_BASE_URL, DownloadProgress, VerifiedDownloader,
-    canonical_cli_asset_name,
+    DownloadProgress, VerifiedDownloader, canonical_cli_asset_name, normalize_release_tag,
+    resolve_official_release_base_url,
 };
 use crate::error::{DesktopError, DesktopResult};
 use crate::prefs::{DesktopPrefsPatch, PrefsStore};
@@ -87,12 +87,23 @@ pub struct EnginePreflightSnapshot {
     pub cli_available: bool,
     pub cli_path: String,
     pub cpu_cores: usize,
+    pub total_memory_bytes: u64,
+    pub free_disk_bytes: u64,
     pub default_port_available: bool,
     pub default_install_dir: String,
     pub drives: Vec<DriveCandidate>,
     pub has_pending_resume: bool,
     pub external_engine: Option<serde_json::Value>,
     pub managed_engine: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliVersionReconcileStatus {
+    pub cli_available: bool,
+    pub installed_version: Option<String>,
+    pub expected_version: String,
+    pub needs_reconcile: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -577,8 +588,9 @@ impl LocalDeployManager {
             Ok(Err(e)) => Err(e),
             Err(_) => {
                 if let Some(pid) = child.id() {
-                    terminate_process_tree(pid);
+                    terminate_process_tree(pid).await;
                 }
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 Err(DesktopError::new(
                     "CLI_TIMEOUT",
                     format!("BotSeat CLI command timed out after {}s", timeout.as_secs()),
@@ -625,7 +637,7 @@ impl LocalDeployManager {
                 .and_then(|g| g.pid)
                 .is_some_and(|p| p == child_pid);
             if still_same {
-                terminate_process_tree(child_pid);
+                terminate_process_tree(child_pid).await;
             }
         }
         Ok(true)
@@ -888,24 +900,247 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn terminate_process_tree(pid: u32) {
+async fn terminate_process_tree(pid: u32) {
     #[cfg(unix)]
     {
         // Because `cmd.process_group(0)` places child in its own PGID == pid,
-        // signaling `-pid` cleanly terminates the entire child process tree.
+        // signaling `-pid` cleanly terminates the entire child process tree
+        // without blocking a Tokio worker thread.
         unsafe {
             let pgid = -(pid as libc::pid_t);
             libc::kill(pgid, libc::SIGTERM);
-            std::thread::sleep(Duration::from_millis(250));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        unsafe {
+            let pgid = -(pid as libc::pid_t);
             libc::kill(pgid, libc::SIGKILL);
         }
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .status();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+        )
+        .await;
     }
+}
+
+/// Detects host physical memory and free disk space on the target install volume (Req 6.1).
+pub fn detect_host_memory_and_disk(target_dir: &Path) -> (u64, u64) {
+    (
+        detect_total_memory_bytes(),
+        detect_free_disk_bytes(target_dir),
+    )
+}
+
+fn detect_total_memory_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+        let mut mem_bytes: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                (&mut mem_bytes as *mut u64).cast::<libc::c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            return mem_bytes;
+        }
+        0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = fs::read_to_string("/proc/meminfo") {
+            for line in raw.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = kb_str.parse::<u64>() {
+                            return kb.saturating_mul(1024);
+                        }
+                    }
+                }
+            }
+        }
+        0
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
+            return status.ullTotalPhys;
+        }
+        0
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        0
+    }
+}
+
+fn detect_free_disk_bytes(target_dir: &Path) -> u64 {
+    let mut probe = target_dir.to_path_buf();
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        probe = parent.to_path_buf();
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_path) = CString::new(probe.as_os_str().as_bytes()) {
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0 {
+                return u64::from(stat.f_bavail).saturating_mul(stat.f_frsize);
+            }
+        }
+        0
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        use windows::core::PCWSTR;
+        let path_w: Vec<u16> = OsStr::new(&probe)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_avail: u64 = 0;
+        if unsafe {
+            GetDiskFreeSpaceExW(PCWSTR(path_w.as_ptr()), Some(&mut free_avail), None, None)
+        }
+        .is_ok()
+        {
+            return free_avail;
+        }
+        0
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = probe;
+        0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SimpleSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<String>,
+}
+
+impl SimpleSemver {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+        let without_build = trimmed.split('+').next()?.trim();
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) => {
+                if p.is_empty() {
+                    return None;
+                }
+                (c, Some(p.to_string()))
+            }
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+            prerelease: pre,
+        })
+    }
+}
+
+impl Ord for SimpleSemver {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)) {
+            Ordering::Equal => match (&self.prerelease, &other.prerelease) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => {
+                    let a_ids: Vec<&str> = a.split('.').collect();
+                    let b_ids: Vec<&str> = b.split('.').collect();
+                    for (ai, bi) in a_ids.iter().zip(b_ids.iter()) {
+                        let ord = match (ai.parse::<u64>(), bi.parse::<u64>()) {
+                            (Ok(an), Ok(bn)) => an.cmp(&bn),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => ai.cmp(bi),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    a_ids.len().cmp(&b_ids.len())
+                }
+            },
+            ord => ord,
+        }
+    }
+}
+
+impl PartialOrd for SimpleSemver {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Parses `botseat --version` stdout (e.g. `"botseat 0.1.0"`, `"botseat version 0.1.0"`,
+/// or `"v0.1.0"`) into a validated semver string. Requires the character after an optional
+/// leading `v`/`V` to be an ASCII digit so words like `"version"` are skipped cleanly.
+pub fn parse_cli_version_output(raw: &str) -> Option<String> {
+    let first_line = raw.lines().next()?.trim();
+    for part in first_line.split_whitespace() {
+        let candidate = part.strip_prefix(['v', 'V']).unwrap_or(part);
+        if !candidate.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if SimpleSemver::parse(candidate).is_some() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// Returns `true` ONLY when the installed standalone `botseat` CLI semver is strictly older
+/// than the running desktop version (`installed < expected`). Never silently downgrades a newer
+/// CLI that the user already upgraded via `botseat update` (Req 6.5).
+pub fn cli_version_needs_reconcile(installed: Option<&str>, desktop_version: &str) -> bool {
+    let Some(expected) = SimpleSemver::parse(desktop_version) else {
+        return false;
+    };
+    let Some(actual) = installed.and_then(SimpleSemver::parse) else {
+        return false;
+    };
+    actual < expected
 }
 
 fn emit_progress(app: &AppHandle, event: LocalDeployProgressEvent) {
@@ -1096,12 +1331,16 @@ pub async fn local_deploy_engines(
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let drives = tokio::task::spawn_blocking({
+    let (drives, (total_memory_bytes, free_disk_bytes)) = tokio::task::spawn_blocking({
         let d = default_dir.clone();
-        move || list_storage_drives(&d)
+        move || {
+            let drives = list_storage_drives(&d);
+            let mem_disk = detect_host_memory_and_disk(&d);
+            (drives, mem_disk)
+        }
     })
     .await
-    .unwrap_or_default();
+    .unwrap_or_else(|_| (Vec::new(), (0, 0)));
 
     // Spec 007.2 Property 1: Do NOT invoke `docker` / `limactl` / `wsl.exe` when opening the
     // wizard in default container-free native mode; only probe container engines when requested.
@@ -1154,6 +1393,8 @@ pub async fn local_deploy_engines(
         cli_available,
         cli_path: cli_path.to_string_lossy().into_owned(),
         cpu_cores,
+        total_memory_bytes,
+        free_disk_bytes,
         default_port_available,
         default_install_dir: default_dir.to_string_lossy().into_owned(),
         drives,
@@ -1186,10 +1427,12 @@ pub async fn local_deploy_set_location(
         .map_err(|e| DesktopError::internal(format!("Pointer write task failed: {e}")))?
 }
 
-/// Host-controlled verified download of the standalone `botseat` CLI binary (P0-3 & P1-5).
+/// Host-controlled verified download of the standalone `botseat` CLI binary (Spec 012 Task 5.1,
+/// aligned with Spec 003.1 `.github/workflows/cli-release.yml`).
 /// The renderer can ONLY pass the desired release `version` (defaults to desktop app version);
-/// the host fetches official `SHA256SUMS` + `SHA256SUMS.sig` and verifies against the compile-time
-/// Ed25519 verifying key (`BOTSEAT_RELEASE_PUBKEY_HEX`) — never accepting untrusted keys or URLs!
+/// the host fetches official `SHA256SUMS` + `SHA256SUMS.sigstore.json` (or `.sig` if
+/// `BOTSEAT_RELEASE_PUBKEY_HEX` is explicitly configured) and verifies cryptographically before
+/// atomic replacement — never accepting untrusted keys or URLs.
 #[tauri::command]
 pub async fn local_deploy_ensure_cli(
     window: WebviewWindow,
@@ -1200,9 +1443,10 @@ pub async fn local_deploy_ensure_cli(
     ensure_main_window(&window, "local_deploy_ensure_cli")?;
     let _guard = manager.try_acquire_mutation_lock()?;
 
-    let release_version = version
+    let raw_version = version
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| format!("v{}", app.package_info().version));
+        .unwrap_or_else(|| app.package_info().version.to_string());
+    let release_version = normalize_release_tag(&raw_version)?;
     let asset_name = canonical_cli_asset_name();
     let dest = manager.managed_cli_path();
     let cache_dir = app
@@ -1210,14 +1454,15 @@ pub async fn local_deploy_ensure_cli(
         .app_cache_dir()
         .unwrap_or_else(|_| manager.app_data_dir().join("cache"));
 
-    let downloader = VerifiedDownloader::from_compile_time_key(cache_dir)?;
+    let release_base_url = resolve_official_release_base_url()?;
+    let downloader = VerifiedDownloader::for_official_releases(cache_dir)?;
     let deploy_id = uuid::Uuid::new_v4().to_string();
     let app_clone = app.clone();
     let deploy_id_clone = deploy_id.clone();
 
     let result = downloader
         .download_signed_release_asset(
-            DEFAULT_OFFICIAL_RELEASE_BASE_URL,
+            &release_base_url,
             &release_version,
             asset_name,
             dest,
@@ -1246,6 +1491,64 @@ pub async fn local_deploy_ensure_cli(
         .await?;
 
     Ok(result.destination.to_string_lossy().into_owned())
+}
+
+/// Checks whether the installed standalone `botseat` CLI version matches the running desktop version
+/// so post-self-update CLI reconciliation can be offered/triggered (Spec 012 Req 6.5).
+#[tauri::command]
+pub async fn local_deploy_cli_reconcile_status(
+    window: WebviewWindow,
+    app: AppHandle,
+    manager: State<'_, LocalDeployManager>,
+) -> DesktopResult<CliVersionReconcileStatus> {
+    ensure_main_window(&window, "local_deploy_cli_reconcile_status")?;
+    let expected_version = app.package_info().version.to_string();
+    let (cli_path, cli_available) = manager.resolve_cli_path();
+    if !cli_available {
+        return Ok(CliVersionReconcileStatus {
+            cli_available: false,
+            installed_version: None,
+            expected_version,
+            needs_reconcile: false,
+        });
+    }
+
+    let out = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new(&cli_path)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+
+    let installed_version = out
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_cli_version_output(&String::from_utf8_lossy(&o.stdout)));
+    let needs_reconcile =
+        cli_version_needs_reconcile(installed_version.as_deref(), &expected_version);
+
+    Ok(CliVersionReconcileStatus {
+        cli_available: true,
+        installed_version,
+        expected_version,
+        needs_reconcile,
+    })
+}
+
+/// Reconciles (upgrades/syncs) the standalone `botseat` CLI binary to match the current desktop
+/// version through `VerifiedDownloader` (Spec 012 Req 6.5).
+#[tauri::command]
+pub async fn local_deploy_reconcile_cli(
+    window: WebviewWindow,
+    app: AppHandle,
+    manager: State<'_, LocalDeployManager>,
+) -> DesktopResult<String> {
+    ensure_main_window(&window, "local_deploy_reconcile_cli")?;
+    let expected = format!("v{}", app.package_info().version);
+    local_deploy_ensure_cli(window, app, manager, Some(expected)).await
 }
 
 #[tauri::command]
@@ -1782,6 +2085,7 @@ pub async fn background_prefs_get(
 #[tauri::command]
 pub async fn background_prefs_set(
     window: WebviewWindow,
+    app: AppHandle,
     prefs: State<'_, PrefsStore>,
     stop_service_on_quit: bool,
 ) -> DesktopResult<BackgroundPrefsView> {
@@ -1790,6 +2094,7 @@ pub async fn background_prefs_set(
         stop_service_on_quit: Some(stop_service_on_quit),
         ..Default::default()
     })?;
+    crate::tray::schedule_tray_refresh(app);
     Ok(BackgroundPrefsView {
         stop_service_on_quit: updated.stop_service_on_quit,
     })
@@ -2067,5 +2372,39 @@ mod tests {
         let collected = events.lock().unwrap();
         assert_eq!(collected[0].deploy_id, "dep-1");
         assert!(!collected[0].message.contains(secret));
+    }
+
+    #[test]
+    fn detects_host_ram_and_free_disk_and_cli_version_reconcile() {
+        let (mem, disk) = detect_host_memory_and_disk(&std::env::temp_dir());
+        assert!(mem > 0, "expected positive host RAM bytes");
+        assert!(disk > 0, "expected positive free disk bytes");
+
+        assert_eq!(
+            parse_cli_version_output("botseat 0.1.0\n").as_deref(),
+            Some("0.1.0")
+        );
+        assert_eq!(
+            parse_cli_version_output("botseat version 0.1.0\n").as_deref(),
+            Some("0.1.0")
+        );
+        assert_eq!(parse_cli_version_output("v0.2.3").as_deref(), Some("0.2.3"));
+        assert_eq!(parse_cli_version_output("botseat version unknown"), None);
+        assert_eq!(parse_cli_version_output("vxyz"), None);
+        assert_eq!(parse_cli_version_output("1.2"), None);
+        assert_eq!(parse_cli_version_output(""), None);
+
+        // Older installed CLI needs upgrade
+        assert!(cli_version_needs_reconcile(Some("0.1.0"), "0.2.0"));
+        assert!(cli_version_needs_reconcile(Some("0.2.0-beta.1"), "0.2.0"));
+        // Equal versions do not need reconcile
+        assert!(!cli_version_needs_reconcile(Some("v0.2.0"), "0.2.0"));
+        // Newer installed CLI (e.g. user ran `botseat update`) must NEVER be downgraded
+        assert!(!cli_version_needs_reconcile(Some("0.3.0"), "0.2.0"));
+        assert!(!cli_version_needs_reconcile(Some("v0.2.1"), "0.2.0"));
+        assert!(!cli_version_needs_reconcile(Some("0.2.0"), "0.2.0-beta.1"));
+        // Missing or garbage fails safe (no silent overwrite)
+        assert!(!cli_version_needs_reconcile(None, "0.2.0"));
+        assert!(!cli_version_needs_reconcile(Some("garbage"), "0.2.0"));
     }
 }

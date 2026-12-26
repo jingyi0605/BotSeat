@@ -266,6 +266,8 @@ pub fn run() {
             local_deploy::local_deploy_drives,
             local_deploy::local_deploy_set_location,
             local_deploy::local_deploy_ensure_cli,
+            local_deploy::local_deploy_cli_reconcile_status,
+            local_deploy::local_deploy_reconcile_cli,
             local_deploy::local_deploy_start,
             local_deploy::local_deploy_cancel,
             local_deploy::local_server_enable_wsl,
