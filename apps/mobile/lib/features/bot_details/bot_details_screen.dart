@@ -32,6 +32,30 @@ class BotDetailsScreen extends StatefulWidget {
 
 class _BotDetailsScreenState extends State<BotDetailsScreen> {
   String? _toast;
+  VoidCallback? _stopActivity;
+
+  @override
+  void initState() {
+    super.initState();
+    _watchActivity();
+  }
+
+  @override
+  void didUpdateWidget(BotDetailsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.botId != widget.botId) _watchActivity();
+  }
+
+  void _watchActivity() {
+    _stopActivity?.call();
+    _stopActivity = LiveBackendService.maybeOf(AppScope.read(context))?.watchBotActivity(widget.botId);
+  }
+
+  @override
+  void dispose() {
+    _stopActivity?.call();
+    super.dispose();
+  }
 
   void _showToast(String msg) {
     setState(() => _toast = msg);
@@ -662,9 +686,7 @@ class _TaskRow extends StatelessWidget {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
     final locale = S.of(context).locale;
-    final step = task.step;
-    final total = task.totalSteps;
-    final progress = (step != null && total != null && total > 0) ? (step / total).clamp(0.0, 1.0) : null;
+    final progress = task.progress;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: onTap,
