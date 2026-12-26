@@ -26,6 +26,21 @@ export interface UserSummary {
   id: string;
   username: string;
   displayName?: string | null;
+  /** Authenticated server path of the uploaded profile photo (cache-busted with `?v=`). */
+  avatarUrl?: string | null;
+}
+
+/** `GET /api/v0/profile` — the signed-in user's editable profile. */
+export interface UserProfileView {
+  id: string;
+  username: string | null;
+  displayName: string;
+  /** How bots address the user; null falls back to the display name. */
+  addressName: string | null;
+  hasAvatar: boolean;
+  avatarUrl: string | null;
+  /** False in enterprise spaces, where the Hub owns the identity. */
+  editable: boolean;
 }
 
 export interface LoginResponse {

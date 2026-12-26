@@ -1,5 +1,6 @@
 import { DocumentJobProvider } from "../features/chat/DesktopJobCard";
 import { BotAvatar, PrimaryBotCrownBadge } from "../components/brand/BotAvatar";
+import { UserAvatar } from "../components/brand/UserAvatar";
 import { robotLook } from "../components/brand/robotLooks";
 import {
   lazy,
@@ -177,16 +178,6 @@ function formatMessagePreview(raw: string | null | undefined): string {
     .replace(/\|/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function accountInitials(name: string): string {
-  const cleaned = name.trim();
-  if (!cleaned) return "U";
-  const parts = cleaned.split(/\s+/);
-  if (parts.length >= 2) {
-    return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
-  }
-  return cleaned.slice(0, 2).toUpperCase();
 }
 
 interface SidebarRosterItem {
@@ -660,7 +651,7 @@ export function WorkspaceShell({
 }: WorkspaceShellProps) {
   const {
     api, bridge, session, enterprisePaused, setEnterprisePaused, signOut, switchServer, isHostedWeb,
-    enterDemoMode, busy,
+    enterDemoMode, busy, updateSessionUser,
   } = useAuth();
   const {
     snapshot,
@@ -1339,6 +1330,23 @@ export function WorkspaceShell({
     settings: t("navSettings"),
   };
 
+  // Pull the latest profile (name/avatar may have been changed from another client).
+  const profileUserId = session?.user?.id;
+  useEffect(() => {
+    if (isEnterprise || !profileUserId || session?.mode !== "live" || !api?.getProfile) return;
+    let active = true;
+    void api
+      .getProfile()
+      .then((p) => {
+        if (active) updateSessionUser({ displayName: p.displayName, avatarUrl: p.avatarUrl });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, isEnterprise, profileUserId, session?.mode]);
+
   const accountDisplayName = isEnterprise
     ? snapshot?.spaceContext.enterpriseName || session?.enterpriseName || t("enterpriseSpace")
     : session?.user?.displayName || session?.user?.username || t("personalSpace");
@@ -1745,7 +1753,11 @@ export function WorkspaceShell({
                     className="bs-sidebar-account-btn bs-touch-target"
                   >
                     <span className="bs-sidebar-account-avatar">
-                      <span>{accountInitials(accountDisplayName)}</span>
+                      <UserAvatar
+                        name={accountDisplayName}
+                        avatarUrl={isEnterprise ? null : session?.user?.avatarUrl}
+                        className="size-full"
+                      />
                       <span className="absolute -bottom-0.5 -right-0.5">
                         <StatusDot tone={enterprisePaused ? "danger" : "success"} />
                       </span>

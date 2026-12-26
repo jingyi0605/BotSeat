@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bell,
+  Camera,
   Check,
   ChevronRight,
   Copy,
@@ -31,6 +32,9 @@ import type {
 } from "../../lib/types";
 import type { SettingsTabId } from "./settingsNavigation";
 import { SectionLabel, SettingsGroup, SettingsRow } from "./SettingsUi";
+import { ACCEPTED_AVATAR_TYPES, MAX_DISPLAY_NAME_CHARS, useUserProfile } from "./useUserProfile";
+import { UserAvatar } from "../../components/brand/UserAvatar";
+import { useOptionalAuth } from "../../stores/auth";
 import { LocationSharingRow } from "./LocationSharingRow";
 import { useOptionalWorkspace } from "../../stores/workspace";
 
@@ -65,13 +69,6 @@ function getSupportedTimeZones(): string[] {
     // Fallback below
   }
   return COMMON_TIMEZONES;
-}
-
-function getInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "BS";
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
 }
 
 export interface GeneralSectionProps {
@@ -134,6 +131,9 @@ export function GeneralSection({
 
   // Timezone
   const workspace = useOptionalWorkspace();
+  const accountUsername = useOptionalAuth()?.session?.user?.username ?? "";
+  const profile = useUserProfile({ api, locale, isEnterprise, fallbackName: accountName });
+  const avatarFileRef = useRef<HTMLInputElement>(null);
   const [tz, setTz] = useState<UserTimeZoneView | null>(null);
   const [tzSaving, setTzSaving] = useState(false);
   const allZones = useMemo(getSupportedTimeZones, []);
@@ -276,7 +276,7 @@ export function GeneralSection({
 
   const handleCopyAccount = async () => {
     try {
-      await navigator.clipboard?.writeText(accountName);
+      await navigator.clipboard?.writeText(accountUsername || accountName);
       setAccountCopied(true);
       window.setTimeout(() => setAccountCopied(false), 1500);
     } catch {
@@ -389,19 +389,232 @@ export function GeneralSection({
       <SectionLabel>{t("settingsSectionAccount")}</SectionLabel>
       <SettingsGroup>
         <div className="flex flex-wrap items-center gap-3.5 py-3.5">
-          <span className="grid size-11 shrink-0 place-items-center rounded-full bg-[var(--bg-surface-active)] text-[13px] font-semibold text-[var(--text-primary)] ring-1 ring-[var(--border-hairline)]">
-            {getInitials(accountName)}
-          </span>
+          <div className="group relative shrink-0">
+            <UserAvatar
+              testId="settings-profile-avatar"
+              name={profile.displayName}
+              avatarUrl={profile.avatarUrl}
+              className="size-11 bg-[var(--bg-surface-active)] text-[13px] font-semibold text-[var(--text-primary)] ring-1 ring-[var(--border-hairline)]"
+            />
+            {profile.editable ? (
+              <>
+                <input
+                  ref={avatarFileRef}
+                  type="file"
+                  hidden
+                  data-testid="settings-profile-avatar-input"
+                  accept={ACCEPTED_AVATAR_TYPES}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = "";
+                    void profile.pickFile(file);
+                  }}
+                />
+                <button
+                  type="button"
+                  data-testid="settings-profile-avatar-change"
+                  aria-label={t("settingsProfileAvatarChange")}
+                  title={t("settingsProfileAvatarChange")}
+                  disabled={profile.busy}
+                  onClick={() => avatarFileRef.current?.click()}
+                  className="absolute inset-0 grid place-items-center rounded-full bg-black/45 text-white opacity-0 transition-opacity focus-visible:opacity-100 group-hover:opacity-100 cursor-pointer"
+                >
+                  <Camera className="size-4" strokeWidth={1.75} />
+                </button>
+                {profile.hasAvatar ? (
+                  <button
+                    type="button"
+                    data-testid="settings-profile-avatar-remove"
+                    aria-label={t("settingsProfileAvatarRemove")}
+                    title={t("settingsProfileAvatarRemove")}
+                    disabled={profile.busy}
+                    onClick={() => void profile.removeAvatar()}
+                    className="absolute -right-1 -top-1 hidden size-4 place-items-center rounded-full bg-[var(--bg-surface)] text-[var(--text-secondary)] ring-1 ring-[var(--border-hairline)] hover:text-[var(--text-primary)] group-hover:grid cursor-pointer"
+                  >
+                    <X className="size-3" strokeWidth={2} />
+                  </button>
+                ) : null}
+              </>
+            ) : null}
+          </div>
           <div className="min-w-[140px] flex-1 space-y-0.5">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="truncate text-[13.5px] font-semibold text-[var(--text-primary)]">
-                {accountName}
-              </span>
-              <Badge tone={isEnterprise ? "enterprise" : "neutral"} size="sm">
-                {isEnterprise ? enterpriseName || t("enterpriseSpace") : t("personalSpace")}
-              </Badge>
+              {profile.editing === "displayName" ? (
+                <span className="flex items-center gap-1.5">
+                  <input
+                    autoFocus
+                    data-testid="settings-profile-name-input"
+                    aria-label={t("settingsProfileNameTitle")}
+                    value={profile.draft}
+                    maxLength={MAX_DISPLAY_NAME_CHARS}
+                    disabled={profile.busy}
+                    onChange={(e) => profile.setDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void profile.commit();
+                      else if (e.key === "Escape") profile.cancelEdit();
+                    }}
+                    className="h-6 w-[160px] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    data-testid="settings-profile-name-save"
+                    aria-label={t("settingsProfileSave")}
+                    title={t("settingsProfileSave")}
+                    disabled={profile.busy}
+                    onClick={() => void profile.commit()}
+                    className="inline-flex size-5 items-center justify-center rounded text-[var(--text-tertiary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <Check className="size-3.5" strokeWidth={2} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t("settingsProfileCancel")}
+                    title={t("settingsProfileCancel")}
+                    onClick={profile.cancelEdit}
+                    className="inline-flex size-5 items-center justify-center rounded text-[var(--text-tertiary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <X className="size-3.5" strokeWidth={2} />
+                  </button>
+                </span>
+              ) : (
+                <span className="flex min-w-0 items-center gap-1">
+                  <span
+                    data-testid="settings-profile-name"
+                    className="truncate text-[13.5px] font-semibold text-[var(--text-primary)]"
+                  >
+                    {profile.displayName}
+                  </span>
+                  {profile.editable ? (
+                    <button
+                      type="button"
+                      data-testid="settings-profile-name-edit"
+                      aria-label={t("settingsProfileNameTitle")}
+                      title={t("settingsProfileNameTitle")}
+                      onClick={() => profile.startEdit("displayName")}
+                      className="inline-flex size-5 items-center justify-center rounded text-[var(--text-tertiary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <Pencil className="size-3.5" strokeWidth={1.75} />
+                    </button>
+                  ) : null}
+                </span>
+              )}
+              {accountUsername ? (
+                <span className="flex items-center gap-0.5">
+                  <span
+                    data-testid="settings-account-username"
+                    className="text-[12px] text-[var(--text-tertiary)]"
+                  >
+                    @{accountUsername}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyAccount()}
+                    title={accountCopied ? t("settingsCopiedBtn") : t("settingsAccountCopyName")}
+                    aria-label={t("settingsAccountCopyName")}
+                    className="inline-flex size-5 items-center justify-center rounded text-[var(--text-tertiary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    {accountCopied ? (
+                      <Check className="size-3.5" strokeWidth={2} />
+                    ) : (
+                      <Copy className="size-3.5" strokeWidth={1.75} />
+                    )}
+                  </button>
+                </span>
+              ) : null}
             </div>
-            <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+            {profile.editable ? (
+              <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                <span>{t("settingsProfileAddressLabel")}:</span>
+                {profile.editing === "addressName" ? (
+                  <>
+                    <input
+                      autoFocus
+                      data-testid="settings-profile-address-input"
+                      aria-label={t("settingsProfileAddressLabel")}
+                      value={profile.draft}
+                      maxLength={MAX_DISPLAY_NAME_CHARS}
+                      placeholder={t("settingsProfileAddressPlaceholder")}
+                      disabled={profile.busy}
+                      onChange={(e) => profile.setDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void profile.commit();
+                        else if (e.key === "Escape") profile.cancelEdit();
+                      }}
+                      className="h-6 w-[160px] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    />
+                    <button
+                      type="button"
+                      data-testid="settings-profile-address-save"
+                      aria-label={t("settingsProfileSave")}
+                      title={t("settingsProfileSave")}
+                      disabled={profile.busy}
+                      onClick={() => void profile.commit()}
+                      className="inline-flex size-5 items-center justify-center rounded text-[var(--text-tertiary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <Check className="size-3.5" strokeWidth={2} />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={t("settingsProfileCancel")}
+                      title={t("settingsProfileCancel")}
+                      onClick={profile.cancelEdit}
+                      className="inline-flex size-5 items-center justify-center rounded text-[var(--text-tertiary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <X className="size-3.5" strokeWidth={2} />
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <span
+                      data-testid="settings-profile-address"
+                      className={profile.addressName ? "text-[var(--text-primary)]" : "text-[var(--text-tertiary)]"}
+                    >
+                      {profile.addressName || t("settingsProfileAddressUnset")}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="settings-profile-address-edit"
+                      aria-label={t("settingsProfileAddressLabel")}
+                      title={t("settingsProfileAddressLabel")}
+                      onClick={() => profile.startEdit("addressName")}
+                      className="inline-flex size-5 items-center justify-center rounded text-[var(--text-tertiary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <Pencil className="size-3.5" strokeWidth={1.75} />
+                    </button>
+                  </>
+                )}
+              </div>
+            ) : null}
+            {profile.error ? (
+              <div role="alert" className="text-[11.5px] text-[var(--status-danger-fg)]">
+                {profile.error}
+              </div>
+            ) : null}
+          </div>
+          {onSignOut ? (
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={signingOut}
+              leftIcon={<LogOut strokeWidth={1.75} />}
+              onClick={() => {
+                setSigningOut(true);
+                onSignOut();
+              }}
+            >
+              {signingOut ? t("settingsAccountSigningOut") : t("settingsAccountSignOut")}
+            </Button>
+          ) : null}
+        </div>
+      </SettingsGroup>
+
+      {/* Space (separate from the user identity above) */}
+      <SectionLabel>{t("settingsSectionSpace")}</SectionLabel>
+      <SettingsGroup testId="settings-space-group">
+        <SettingsRow
+          title={t("settingsSpaceNameTitle")}
+          control={
+            <div className="flex items-center gap-1.5 text-[12.5px] text-[var(--text-primary)]">
               {renaming ? (
                 <>
                   <input
@@ -416,7 +629,7 @@ export function GeneralSection({
                       if (e.key === "Enter") commitRename();
                       else if (e.key === "Escape") setRenaming(false);
                     }}
-                    className="h-6 w-[200px] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    className="h-6 w-[200px] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                   />
                   <button
                     type="button"
@@ -457,21 +670,16 @@ export function GeneralSection({
                   ) : null}
                 </>
               )}
-              <button
-                type="button"
-                onClick={() => void handleCopyAccount()}
-                title={accountCopied ? t("settingsCopiedBtn") : t("settingsAccountCopyName")}
-                className="inline-flex size-5 items-center justify-center rounded text-[var(--text-tertiary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                {accountCopied ? (
-                  <Check className="size-3.5" strokeWidth={2} />
-                ) : (
-                  <Copy className="size-3.5" strokeWidth={1.75} />
-                )}
-              </button>
+              <Badge tone={isEnterprise ? "enterprise" : "neutral"} size="sm">
+                {isEnterprise ? enterpriseName || t("enterpriseSpace") : t("personalSpace")}
+              </Badge>
             </div>
-            <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--text-tertiary)]">
-              <span>{t("settingsAccountEndpointLabel")}:</span>
+          }
+        />
+        <SettingsRow
+          title={t("settingsAccountEndpointLabel")}
+          control={
+            <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
               <span className="font-mono truncate max-w-[260px]">
                 {endpointVisible ? serverUrl || "Same-Origin" : maskedUrl}
               </span>
@@ -488,22 +696,8 @@ export function GeneralSection({
                 )}
               </button>
             </div>
-          </div>
-          {onSignOut ? (
-            <Button
-              variant="secondary"
-              size="xs"
-              disabled={signingOut}
-              leftIcon={<LogOut strokeWidth={1.75} />}
-              onClick={() => {
-                setSigningOut(true);
-                onSignOut();
-              }}
-            >
-              {signingOut ? t("settingsAccountSigningOut") : t("settingsAccountSignOut")}
-            </Button>
-          ) : null}
-        </div>
+          }
+        />
       </SettingsGroup>
 
       {/* Enterprise Read-Only Usage Quick Summary (preserves Spec 012 test contract) */}
