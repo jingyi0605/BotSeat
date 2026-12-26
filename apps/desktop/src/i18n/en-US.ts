@@ -2098,7 +2098,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   pcComposioSearchPlaceholder: "Search apps...",
   pcComposioAuthBtn: "Sign in",
   pcComposioAuthOpened: "Browser opened. Finish signing in, then click Connect now below.",
-  pcExploreDesc: "Browse and install thousands of public apps with guided setup",
+  pcExploreDesc: "Browse and install more than 100,000 public apps with guided setup",
   pcExploreSearchPlaceholder: "Search apps like Notion, Figma, Slack, Stripe, Linear...",
   pcExploreSearchBtn: "Search",
   pcExploreSearching: "Searching online apps…",

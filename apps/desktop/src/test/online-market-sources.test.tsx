@@ -269,7 +269,7 @@ describe("Online market — cached app count", () => {
     await waitFor(() => expect(within(nav).getByText("22,294")).toBeInTheDocument());
     expect(within(nav).getByRole("button", { name: /在线市场/ })).toHaveTextContent("22,294");
 
-    expect(screen.getByText(/直接搜索并接入全网数千个公开应用，点击应用按指引完成安装，当前应用数量：/)).toBeInTheDocument();
+    expect(screen.getByText(/直接搜索并接入全网超过 10 万个公开应用，点击应用按指引完成安装，当前应用数量：/)).toBeInTheDocument();
     const link = screen.getByRole("button", { name: /查看各数据源提供的应用数量/ });
     expect(link).toHaveTextContent("22,294 个");
     expect(screen.queryByTestId("online-stats-popover")).toBeNull();

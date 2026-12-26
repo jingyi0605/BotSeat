@@ -2085,7 +2085,7 @@ export const ZH_CN = {
   pcComposioSearchPlaceholder: "搜索应用...",
   pcComposioAuthBtn: "去授权",
   pcComposioAuthOpened: "已打开浏览器，完成授权后点下方「一键连接」。",
-  pcExploreDesc: "直接搜索并接入全网数千个公开应用，点击应用按指引完成安装",
+  pcExploreDesc: "直接搜索并接入全网超过 10 万个公开应用，点击应用按指引完成安装",
   pcExploreSearchPlaceholder: "搜索想用的应用，如 Notion、Figma、Slack、Stripe、Linear...",
   pcExploreSearchBtn: "搜索",
   pcExploreSearching: "正在搜索在线应用…",
