@@ -318,7 +318,7 @@ jobs:
             daemon_bin: botseat-daemon
             cli_artifact: botseat-linux-x86_64
             daemon_artifact: botseat-daemon-linux-x86_64
-            cross: false
+            dual_darwin: false
           - platform: linux-aarch64
             os: ubuntu-24.04-arm
             cli_target: aarch64-unknown-linux-musl
@@ -328,27 +328,17 @@ jobs:
             daemon_bin: botseat-daemon
             cli_artifact: botseat-linux-aarch64
             daemon_artifact: botseat-daemon-linux-aarch64
-            cross: false
-          - platform: darwin-arm64
-            os: macos-15
+            dual_darwin: false
+          - platform: darwin
+            os: macos-26
             cli_target: aarch64-apple-darwin
             daemon_target: aarch64-apple-darwin
-            rust_targets: aarch64-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             cli_bin: botseat
             daemon_bin: botseat-daemon
             cli_artifact: botseat-darwin-arm64
             daemon_artifact: botseat-daemon-darwin-arm64
-            cross: false
-          - platform: darwin-x86_64
-            os: macos-15
-            cli_target: x86_64-apple-darwin
-            daemon_target: x86_64-apple-darwin
-            rust_targets: x86_64-apple-darwin
-            cli_bin: botseat
-            daemon_bin: botseat-daemon
-            cli_artifact: botseat-darwin-x86_64
-            daemon_artifact: botseat-daemon-darwin-x86_64
-            cross: true
+            dual_darwin: true
           - platform: windows-x86_64
             os: windows-latest
             cli_target: x86_64-pc-windows-msvc
@@ -358,7 +348,7 @@ jobs:
             daemon_bin: botseat-daemon.exe
             cli_artifact: botseat-windows-x86_64.exe
             daemon_artifact: botseat-daemon-windows-x86_64.exe
-            cross: false
+            dual_darwin: false
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -380,15 +370,12 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools libopus-dev pkg-config
 
-      - name: Install native libopus & pkg-config (macOS arm64)
-        if: matrix.platform == 'darwin-arm64'
-        run: brew install opus pkg-config
-
-      - name: Cross-build static x86_64 libopus (macOS x86_64 on Apple Silicon)
-        if: matrix.platform == 'darwin-x86_64'
+      - name: Install native libopus & pkg-config (macOS arm64) and cross-build x86_64 libopus
+        if: matrix.dual_darwin
         shell: bash
         run: |
           set -euo pipefail
+          brew install opus pkg-config
           command -v cmake >/dev/null 2>&1 || brew install cmake
           brew fetch --build-from-source opus
           OPUS_TARBALL=$(brew --cache --build-from-source opus)
@@ -407,7 +394,6 @@ jobs:
           cmake --install /tmp/opus-x86_64-build
           lipo -info /tmp/opus-x86_64-install/lib/libopus.a
           lipo -archs /tmp/opus-x86_64-install/lib/libopus.a | grep -qw x86_64
-          echo "BOTSEAT_OPUS_LIB_DIR=/tmp/opus-x86_64-install/lib" >> "$GITHUB_ENV"
 
       - name: Install native libopus (Windows)
         if: runner.os == 'Windows'
@@ -420,7 +406,13 @@ jobs:
 
       - name: Build single static botseat CLI (POSIX)
         if: runner.os != 'Windows'
-        run: cargo build --release -p botseat-cli --target ${{ matrix.cli_target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p botseat-cli --target ${{ matrix.cli_target }}
+          if [ "${{ matrix.dual_darwin }}" = "true" ]; then
+            cargo build --release -p botseat-cli --target x86_64-apple-darwin
+          fi
 
       - name: Build single static botseat CLI (Windows static CRT)
         if: runner.os == 'Windows'
@@ -435,16 +427,13 @@ jobs:
           set -euo pipefail
           BIN="target/${{ matrix.cli_target }}/release/${{ matrix.cli_bin }}"
           SIZE=$(wc -c < "$BIN" | tr -d ' ')
-          echo "CLI binary size: ${SIZE} bytes"
+          echo "CLI binary size (${{ matrix.cli_target }}): ${SIZE} bytes"
           if [ "$SIZE" -gt 15728640 ]; then
             echo "CLI binary exceeds 15 MiB limit!" >&2
             exit 1
           fi
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            lipo -archs "$BIN" | grep -qw x86_64
-          else
-            "$BIN" --version
-            python3 - "$BIN" <<'PY'
+          "$BIN" --version
+          python3 - "$BIN" <<'PY'
           import subprocess, time, sys
           bin_path = sys.argv[1]
           times = []
@@ -456,6 +445,15 @@ jobs:
           print(f"Cold start timings (ms): {times}, median={median:.2f}ms")
           assert median < 20.0, f"Cold start too slow: {median:.2f}ms"
           PY
+          if [ "${{ matrix.dual_darwin }}" = "true" ]; then
+            X64_BIN="target/x86_64-apple-darwin/release/botseat"
+            X64_SIZE=$(wc -c < "$X64_BIN" | tr -d ' ')
+            echo "CLI binary size (x86_64-apple-darwin): ${X64_SIZE} bytes"
+            if [ "$X64_SIZE" -gt 15728640 ]; then
+              echo "x86_64 CLI binary exceeds 15 MiB limit!" >&2
+              exit 1
+            fi
+            lipo -archs "$X64_BIN" | grep -qw x86_64
           fi
 
       - name: Verify CLI size <= 15 MiB and cold start < 20 ms (Windows)
@@ -483,7 +481,14 @@ jobs:
       - name: Build native botseat-daemon binary (static libopus)
         env:
           BOTSEAT_OPUS_STATIC: "1"
-        run: cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.daemon_target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.daemon_target }}
+          if [ "${{ matrix.dual_darwin }}" = "true" ]; then
+            BOTSEAT_OPUS_LIB_DIR=/tmp/opus-x86_64-install/lib \
+              cargo build --release -p botseat-daemon --bin botseat-daemon --target x86_64-apple-darwin
+          fi
 
       - name: Verify daemon and package CLI + daemon artifacts
         shell: bash
@@ -491,14 +496,16 @@ jobs:
           set -euo pipefail
           CLI_BIN="target/${{ matrix.cli_target }}/release/${{ matrix.cli_bin }}"
           DAEMON_BIN="target/${{ matrix.daemon_target }}/release/${{ matrix.daemon_bin }}"
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            lipo -archs "$DAEMON_BIN" | grep -qw x86_64
-          else
-            "$DAEMON_BIN" --version
-          fi
+          "$DAEMON_BIN" --version
           mkdir -p dist
           cp "$CLI_BIN" "dist/${{ matrix.cli_artifact }}"
           cp "$DAEMON_BIN" "dist/${{ matrix.daemon_artifact }}"
+          if [ "${{ matrix.dual_darwin }}" = "true" ]; then
+            X64_DAEMON="target/x86_64-apple-darwin/release/botseat-daemon"
+            lipo -archs "$X64_DAEMON" | grep -qw x86_64
+            cp "target/x86_64-apple-darwin/release/botseat" "dist/botseat-darwin-x86_64"
+            cp "$X64_DAEMON" "dist/botseat-daemon-darwin-x86_64"
+          fi
           ls -lh dist
 
       - uses: actions/upload-artifact@v4
@@ -657,22 +664,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-aarch64
+          - platform: macos
             os: macos-15
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             target: aarch64-apple-darwin
             arch: arm64
-          - platform: macos-x86_64
-            os: macos-15
-            target: x86_64-apple-darwin
-            arch: x86_64
+            dual_macos: true
           - platform: windows-x86_64
             os: windows-latest
+            rust_targets: x86_64-pc-windows-msvc
             target: x86_64-pc-windows-msvc
             arch: x86_64
+            dual_macos: false
           - platform: linux-x86_64
             os: ubuntu-22.04
+            rust_targets: x86_64-unknown-linux-gnu
             target: x86_64-unknown-linux-gnu
             arch: x86_64
+            dual_macos: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -691,7 +700,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.93.0"
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -790,16 +799,27 @@ jobs:
             fi
           done
           OVERRIDE="$(pwd)/apps/desktop/src-tauri/tauri.release.override.json"
-          for attempt in 1 2; do
-            if pnpm --dir apps/desktop exec tauri build --target "${{ matrix.target }}" --config "$OVERRIDE"; then
-              exit 0
+          if [ "${{ matrix.dual_macos }}" = "true" ]; then
+            TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
+          else
+            TARGETS=("${{ matrix.target }}")
+          fi
+          for target in "${TARGETS[@]}"; do
+            built=false
+            for attempt in 1 2; do
+              if pnpm --dir apps/desktop exec tauri build --target "$target" --config "$OVERRIDE"; then
+                built=true
+                break
+              fi
+              echo "Desktop build ($target) attempt $attempt failed; retrying in 15s..." >&2
+              sleep 15
+            done
+            if [ "$built" != "true" ]; then
+              exit 1
             fi
-            echo "Desktop build attempt $attempt failed; retrying in 15s..." >&2
-            sleep 15
           done
-          exit 1
 
-      - name: Stage Desktop release artifacts (1 installer per platform)
+      - name: Stage Desktop release artifacts (1 installer per platform/arch)
         shell: bash
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -807,17 +827,23 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          BUNDLE_DIR="apps/desktop/src-tauri/target/${TARGET}/release/bundle"
           mkdir -p dist/desktop
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            DMG=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n 1 || true)
-            test -n "$DMG" || { echo "Missing macOS DMG in $BUNDLE_DIR/dmg" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
-            cp "$DMG" "dist/desktop/BotSeat-${VERSION}-mac-${ARCH}.dmg"
+          if [ "${{ matrix.dual_macos }}" = "true" ]; then
+            for pair in "aarch64-apple-darwin:arm64" "x86_64-apple-darwin:x86_64"; do
+              t="${pair%%:*}"
+              a="${pair##*:}"
+              BUNDLE_DIR="apps/desktop/src-tauri/target/${t}/release/bundle"
+              DMG=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n 1 || true)
+              test -n "$DMG" || { echo "Missing macOS DMG in $BUNDLE_DIR/dmg" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
+              cp "$DMG" "dist/desktop/BotSeat-${VERSION}-mac-${a}.dmg"
+            done
           elif [ "${{ runner.os }}" = "Windows" ]; then
+            BUNDLE_DIR="apps/desktop/src-tauri/target/${TARGET}/release/bundle"
             EXE=$(find "$BUNDLE_DIR/nsis" -maxdepth 1 -name "*-setup.exe" | head -n 1 || true)
             test -n "$EXE" || { echo "Missing Windows NSIS installer in $BUNDLE_DIR/nsis" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
             cp "$EXE" "dist/desktop/BotSeat-${VERSION}-win-${ARCH}-setup.exe"
           else
+            BUNDLE_DIR="apps/desktop/src-tauri/target/${TARGET}/release/bundle"
             APPIMAGE=$(find "$BUNDLE_DIR/appimage" -maxdepth 1 -name "*.AppImage" | head -n 1 || true)
             test -n "$APPIMAGE" || { echo "Missing Linux AppImage in $BUNDLE_DIR/appimage" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
             cp "$APPIMAGE" "dist/desktop/BotSeat-${VERSION}-linux-${ARCH}.AppImage"
