@@ -30,12 +30,18 @@ class BotSeatMobileApp extends StatefulWidget {
     this.initialRoute,
     this.initialDeepLink,
     this.enableBackgroundCoreBoot = true,
+    this.bootInitializerForTest,
   });
 
   final AppController? controller;
   final String? initialRoute;
   final String? initialDeepLink;
   final bool enableBackgroundCoreBoot;
+
+  /// Optional test hook overriding `live.initializeAndRestore()` during `_boot()`
+  /// so widget tests can deterministically inject deep links while boot is in flight.
+  @visibleForTesting
+  final Future<bool> Function(LiveBackendService live)? bootInitializerForTest;
 
   @override
   State<BotSeatMobileApp> createState() => _BotSeatMobileAppState();
@@ -113,12 +119,17 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
 
   Future<void> _boot() async {
     final live = _liveService!;
-    final restored = await live.initializeAndRestore();
+    final restored = widget.bootInitializerForTest != null
+        ? await widget.bootInitializerForTest!(live)
+        : await live.initializeAndRestore();
     final rawLink = widget.initialDeepLink ?? await live.pushAndShare.consumePendingDeepLink();
     var resolution = rawLink != null ? DeepLinkRouter.parse(rawLink) : null;
+    // Preserve any deep link (including enterprise/join, /share, oauth/callback) that
+    // arrived via `onDeepLink` while `_boot()` was awaiting `initializeAndRestore()`.
+    resolution ??= _pendingInitialResolution;
     if (resolution == null && restored) {
       final pendingShare = await live.pushAndShare.fetchPendingSharePayload();
-      if (pendingShare != null && !pendingShare.isEmpty) {
+      if (pendingShare != null && live.pushAndShare.shouldAutoOpenPendingShare(pendingShare)) {
         resolution = const DeepLinkResolution(routeName: AppRoutes.share);
       }
     }
@@ -139,6 +150,16 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
   void _handleWarmDeepLink(String rawUrl) {
     final resolution = DeepLinkRouter.parse(rawUrl);
     if (resolution == null || !mounted) return;
+    if (resolution.routeName == AppRoutes.share) {
+      (_liveService ?? LiveBackendService.maybeOf(_controller))?.pushAndShare.clearDismissedShare();
+    }
+    // Cold-start race guard: if `_boot()` has not finished or the Navigator is not mounted
+    // yet (e.g. iOS SceneDelegate willConnectTo dispatching onDeepLink once the implicit
+    // engine attaches), stash the link (including enterprise/join) for `_boot()` to route.
+    if (!_bootReady || _navigatorKey.currentState == null) {
+      _pendingInitialResolution = resolution;
+      return;
+    }
     if (resolution.routeName != AppRoutes.login && _controller.user == null) {
       _pendingInitialResolution = resolution;
       return;
@@ -202,7 +223,10 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
     }
     if (_controller.user != null && _routeObserver.currentRouteName != AppRoutes.share) {
       final share = await live.pushAndShare.fetchPendingSharePayload();
-      if (share != null && !share.isEmpty && mounted && _routeObserver.currentRouteName != AppRoutes.share) {
+      if (share != null &&
+          live.pushAndShare.shouldAutoOpenPendingShare(share) &&
+          mounted &&
+          _routeObserver.currentRouteName != AppRoutes.share) {
         _navigatorKey.currentState?.pushNamed(AppRoutes.share);
       }
     }

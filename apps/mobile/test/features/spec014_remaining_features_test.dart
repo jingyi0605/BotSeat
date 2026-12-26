@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:botseat_mobile/bridge/types.dart' as ffi_types;
@@ -136,16 +137,130 @@ void main() {
       await disposeApp(tester, warmController);
     });
 
-    testWidgets('cold-start and warm-start oauth/callback deep links trigger plugin OAuth callback exchange', (tester) async {
+    testWidgets('cold-start deep links arriving on attached channel during boot are preserved (enterprise/join and /share)', (tester) async {
+      useViewport(tester);
+      final codec = const StandardMethodCodec();
+
+      // (a) enterprise/join arrives while _boot() is still awaiting initializeAndRestore()
+      final bootCompleter1 = Completer<bool>();
+      final entController = AppController(
+        seed: AppSeed.empty(),
+        signedIn: false,
+        connectionMode: ConnectionMode.liveBackend,
+      );
+      await tester.pumpWidget(
+        BotSeatMobileApp(
+          controller: entController,
+          enableBackgroundCoreBoot: true,
+          bootInitializerForTest: (_) => bootCompleter1.future,
+        ),
+      );
+      await pumpFrames(tester, frames: 3);
+      // Boot is not ready yet; Navigator is not mounted, but MethodChannel handler is already attached.
+      expect(find.byType(SignInScreen), findsNothing);
+
+      final entMsg = codec.encodeMethodCall(
+        const MethodCall(
+          'onDeepLink',
+          'botseat://app/v1/enterprise/join?hub=https://hub.boot-race.io&invite=RACE-77',
+        ),
+      );
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'com.botseat.mobile/push_and_share',
+        entMsg,
+        (_) {},
+      );
+      bootCompleter1.complete(false);
+      await pumpFrames(tester, frames: 8);
+
+      expect(find.byType(SignInScreen), findsOneWidget);
+      expect(byKey('sign-in-invite-banner'), findsOneWidget);
+      expect(find.textContaining('hub.boot-race.io'), findsWidgets);
+      expect(find.textContaining('RACE-77'), findsOneWidget);
+      await disposeApp(tester, entController);
+
+      // (b) /share arrives while _boot() is awaiting initializeAndRestore() for a signed-in user
+      final bootCompleter2 = Completer<bool>();
+      final shareController = AppController(signedIn: false);
+      await tester.pumpWidget(
+        BotSeatMobileApp(
+          controller: shareController,
+          enableBackgroundCoreBoot: true,
+          bootInitializerForTest: (_) async {
+            final ok = await bootCompleter2.future;
+            if (ok) {
+              shareController.signIn(
+                user: const AppUser(id: 'u-1', displayName: 'Boot User', username: 'bootuser'),
+                serverUrl: 'https://botseat.example.com',
+              );
+            }
+            return ok;
+          },
+        ),
+      );
+      await pumpFrames(tester, frames: 3);
+      expect(find.byType(ShareTargetScreen), findsNothing);
+
+      final shareMsg = codec.encodeMethodCall(
+        const MethodCall('onDeepLink', 'botseat://app/v1/share'),
+      );
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'com.botseat.mobile/push_and_share',
+        shareMsg,
+        (_) {},
+      );
+      bootCompleter2.complete(true);
+      await pumpFrames(tester, frames: 8);
+
+      expect(find.byType(ShareTargetScreen), findsOneWidget);
+      await disposeApp(tester, shareController);
+    });
+
+    testWidgets('enterprise/join without inviteCode never renders empty "(code )" on credentials step', (tester) async {
+      useViewport(tester);
+      final controller = AppController(signedIn: false);
+      await tester.pumpWidget(
+        BotSeatMobileApp(
+          controller: controller,
+          initialDeepLink: 'botseat://app/v1/enterprise/join?hub=https://hub.nocode.io',
+          enableBackgroundCoreBoot: false,
+        ),
+      );
+      await pumpFrames(tester, frames: 6);
+      expect(find.byType(SignInScreen), findsOneWidget);
+      // Advance from server step to credentials step via PreviewSignInDelegate.
+      await tapAndPump(tester, byKey('sign-in-probe'), frames: 12);
+      expect(byKey('sign-in-password'), findsOneWidget);
+      expect(find.textContaining('(code )'), findsNothing);
+      expect(find.textContaining('邀请码 ）'), findsNothing);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('cold-start restores OAuth state strictly from persisted encrypted KV (empty in-memory map) and warm-start surfaces errors', (tester) async {
       useViewport(tester);
       String? capturedConn;
       String? capturedState;
       String? capturedCode;
 
-      // 1. Cold start -> success notice
+      // Simulate persisted Rust encrypted KV written BEFORE the OS killed the app.
+      final persistedKv = <String, String>{};
+      final preKillController = makeController();
+      final preKillGateway = LivePluginsGateway(
+        controller: preKillController,
+        secureKvGetOverride: (key) async => persistedKv[key],
+        secureKvPutOverride: (key, value) async => persistedKv[key] = value,
+      );
+      await preKillGateway.registerPendingOAuthState('st-cold-1', 'conn-cold-42');
+      preKillController.dispose();
+      expect(persistedKv[LivePluginsGateway.oauthStatesKvKey], isNotNull);
+
+      // 1. Cold start: brand-new LiveBackendService whose in-memory OAuth state map starts EMPTY.
+      // Do NOT call coldLive.plugins.registerPendingOAuthState!
       final coldController = makeController();
       final coldLive = LiveBackendService(controller: coldController);
-      coldLive.plugins.registerPendingOAuthState('st-cold-1', 'conn-cold-42');
+      coldLive.plugins.secureKvGetOverride = (key) async => persistedKv[key];
+      coldLive.plugins.secureKvPutOverride = (key, value) async => persistedKv[key] = value;
+      expect(coldLive.plugins.inMemoryPendingOAuthStateCount, 0);
       coldLive.plugins.completeOAuthCallbackOverride = ({
         required connectionId,
         required state,
@@ -170,13 +285,18 @@ void main() {
       expect(capturedState, 'st-cold-1');
       expect(capturedCode, 'code-xyz');
       expect(byKey('plugins-oauth-success'), findsOneWidget);
+      // Consumed state must be removed from persisted KV.
+      expect(persistedKv[LivePluginsGateway.oauthStatesKvKey], '{}');
       coldLive.dispose();
       await disposeApp(tester, coldController);
 
       // 2. Warm start -> failure surfaces error notice (never fake success)
       final warmController = makeController();
       final warmLive = LiveBackendService(controller: warmController);
-      warmLive.plugins.registerPendingOAuthState('st-warm-err', 'conn-warm-9');
+      final warmKv = <String, String>{};
+      warmLive.plugins.secureKvGetOverride = (key) async => warmKv[key];
+      warmLive.plugins.secureKvPutOverride = (key, value) async => warmKv[key] = value;
+      await warmLive.plugins.registerPendingOAuthState('st-warm-err', 'conn-warm-9');
       warmLive.plugins.completeOAuthCallbackOverride = ({
         required connectionId,
         required state,
@@ -438,6 +558,163 @@ void main() {
     });
   });
 
+  group('LivePluginsGateway OAuth state fail-closed, TTL persistence, and redirect URI modes', () {
+    test('fails closed client-side on unknown or expired OAuth state without issuing any request', () async {
+      final controller = makeController();
+      addTearDown(controller.dispose);
+      final kv = <String, String>{};
+      var nowMs = 1_700_000_000_000;
+      var requestCount = 0;
+
+      final gateway = LivePluginsGateway(
+        controller: controller,
+        secureKvGetOverride: (key) async => kv[key],
+        secureKvPutOverride: (key, value) async => kv[key] = value,
+        nowMsOverride: () => nowMs,
+        completeOAuthCallbackOverride: ({required connectionId, required state, required code}) async {
+          requestCount += 1;
+        },
+      );
+
+      // Register state A for conn-A; an unknown state B must fail closed (never fall back to conn-A!).
+      await gateway.registerPendingOAuthState('state-A', 'conn-A');
+      await expectLater(
+        gateway.completeOAuthCallback(state: 'state-UNKNOWN', code: 'code-1'),
+        throwsA(isA<StateError>().having((e) => e.message, 'message', contains('Unknown or expired OAuth state'))),
+      );
+      expect(requestCount, 0);
+
+      // Advance clock past 10-minute TTL: cold-start gateway reading from persisted KV must reject expired state.
+      nowMs += const Duration(minutes: 11).inMilliseconds;
+      final coldGateway = LivePluginsGateway(
+        controller: controller,
+        secureKvGetOverride: (key) async => kv[key],
+        secureKvPutOverride: (key, value) async => kv[key] = value,
+        nowMsOverride: () => nowMs,
+        completeOAuthCallbackOverride: ({required connectionId, required state, required code}) async {
+          requestCount += 1;
+        },
+      );
+      expect(coldGateway.inMemoryPendingOAuthStateCount, 0);
+      await expectLater(
+        coldGateway.completeOAuthCallback(state: 'state-A', code: 'code-2'),
+        throwsA(isA<StateError>().having((e) => e.message, 'message', contains('expired'))),
+      );
+      expect(requestCount, 0);
+      // Expired state pruned from KV.
+      expect(kv[LivePluginsGateway.oauthStatesKvKey], '{}');
+    });
+
+    test('startOAuth -> botseat:// callback parse -> cold-start completeOAuthCallback end-to-end', () async {
+      final controller = makeController();
+      addTearDown(controller.dispose);
+      final kv = <String, String>{};
+      String? initiatedRedirect;
+      bool? initiatedMobileHandoff;
+
+      final initGateway = LivePluginsGateway(
+        controller: controller,
+        secureKvGetOverride: (key) async => kv[key],
+        secureKvPutOverride: (key, value) async => kv[key] = value,
+        startOAuthOverride: ({
+          required connectionId,
+          required authorizationEndpoint,
+          tokenEndpoint,
+          required clientId,
+          required redirectUri,
+          scope,
+          required mobileHandoff,
+        }) async {
+          initiatedRedirect = redirectUri;
+          initiatedMobileHandoff = mobileHandoff;
+          return const PluginOAuthStartResult(
+            authorizationUrl: 'https://accounts.google.com/o/oauth2/v2/auth?state=st-e2e-99',
+            state: 'st-e2e-99',
+            codeChallengeMethod: 'S256',
+          );
+        },
+      );
+
+      final started = await initGateway.startOAuth(
+        'conn-e2e-7',
+        authorizationEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
+        clientId: 'client-123',
+        redirectUri: LivePluginsGateway.mobileDirectRedirectUri,
+      );
+      expect(initiatedRedirect, 'botseat://app/v1/oauth/callback');
+      expect(initiatedMobileHandoff, isTrue);
+
+      // Parse incoming botseat:// callback deep link
+      final parsed = DeepLinkRouter.parse('botseat://app/v1/oauth/callback?state=${started.state}&code=code-e2e-7');
+      expect(parsed, isNotNull);
+      expect(parsed!.routeName, AppRoutes.plugins);
+      expect(parsed.oauthState, 'st-e2e-99');
+      expect(parsed.oauthCode, 'code-e2e-7');
+
+      // Complete from a fresh cold-start gateway (empty in-memory map)
+      String? completedConn;
+      final coldGateway = LivePluginsGateway(
+        controller: controller,
+        secureKvGetOverride: (key) async => kv[key],
+        secureKvPutOverride: (key, value) async => kv[key] = value,
+        completeOAuthCallbackOverride: ({required connectionId, required state, required code}) async {
+          completedConn = connectionId;
+        },
+      );
+      expect(coldGateway.inMemoryPendingOAuthStateCount, 0);
+      await coldGateway.completeOAuthCallback(state: parsed.oauthState!, code: parsed.oauthCode!);
+      expect(completedConn, 'conn-e2e-7');
+    });
+
+    testWidgets('PluginDetailSheet defaults to botseat:// redirectUri and lets user switch to HTTPS relay', (tester) async {
+      useViewport(tester);
+      final controller = AppController(
+        seed: AppSeed.empty(),
+        signedIn: false,
+        connectionMode: ConnectionMode.liveBackend,
+      );
+      controller.signIn(
+        user: const AppUser(id: 'u-1', displayName: 'Tester', username: 'tester'),
+        serverUrl: 'https://botseat.example.com',
+        mode: ConnectionMode.liveBackend,
+      );
+      controller.applyPlugins(<PluginItem>[
+        const PluginItem(
+          id: 'notion',
+          name: LocalizedText.same('Notion'),
+          description: LocalizedText.same('Docs'),
+          category: LocalizedText.same('Tools'),
+          state: PluginConnectionState.installed,
+          accounts: 0,
+        ),
+      ]);
+      final live = LiveBackendService(controller: controller);
+      LiveBackendService.attach(controller, live);
+
+      await pumpScreen(tester, controller, const PluginDetailSheet(pluginId: 'notion'));
+      await tapAndPump(tester, byKey('plugin-add-account'), frames: 6);
+
+      expect(byKey('plugin-oauth-redirect-app'), findsOneWidget);
+      expect(byKey('plugin-oauth-redirect-https'), findsOneWidget);
+      expect(byKey('plugin-oauth-redirect-hint'), findsOneWidget);
+
+      EditableText redirectField() => tester.widget<EditableText>(
+            find.descendant(of: byKey('plugin-oauth-redirect'), matching: find.byType(EditableText)),
+          );
+      expect(redirectField().controller.text, 'botseat://app/v1/oauth/callback');
+
+      await tester.ensureVisible(byKey('plugin-oauth-redirect-https'));
+      await tapAndPump(tester, byKey('plugin-oauth-redirect-https'), frames: 4);
+      expect(redirectField().controller.text, 'https://botseat.example.com/api/v0/plugin-oauth/callback');
+
+      await tapAndPump(tester, byKey('plugin-oauth-redirect-app'), frames: 4);
+      expect(redirectField().controller.text, 'botseat://app/v1/oauth/callback');
+
+      live.dispose();
+      await disposeApp(tester, controller);
+    });
+  });
+
   group('LivePluginsGateway QR PNG decoding', () {
     test('decodes valid data:image/png;base64 payloads and rejects non-PNG', () {
       final pngBytes = LivePluginsGateway.decodeDataUrlPng('data:image/png;base64,iVBORw0KGgo=');
@@ -489,6 +766,54 @@ void main() {
       await tapAndPump(tester, byKey('share-send-btn'), frames: 6);
       expect(controller.messagesFor(targetConv).length, greaterThan(beforeCount));
       await disposeApp(tester, controller);
+    });
+
+    testWidgets('Discard button clears PendingShare and backing out suppresses resume re-push without deleting staged files', (tester) async {
+      useViewport(tester);
+      const payload = SharedPayload(
+        text: 'Draft shared note',
+        files: <SharedFileItem>[
+          SharedFileItem(path: '/tmp/staged.pdf', name: 'staged.pdf', mimeType: 'application/pdf', byteSize: 512),
+        ],
+      );
+
+      // 1. Backing out without sending marks payload dismissed for current session & keeps staged files.
+      final backController = makeController();
+      final backLive = LiveBackendService(controller: backController);
+      var backClearCalls = 0;
+      backLive.pushAndShare.clearPendingOverride = () async {
+        backClearCalls += 1;
+      };
+      LiveBackendService.attach(backController, backLive);
+      expect(backLive.pushAndShare.shouldAutoOpenPendingShare(payload), isTrue);
+
+      await pumpScreen(tester, backController, const ShareTargetScreen(initialPayload: payload));
+      // Unmount (simulate user navigating back without sending or discarding)
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(backClearCalls, 0);
+      expect(backLive.pushAndShare.shouldAutoOpenPendingShare(payload), isFalse);
+      // A brand-new shared payload must still auto-open.
+      const newerPayload = SharedPayload(text: 'Different share');
+      expect(backLive.pushAndShare.shouldAutoOpenPendingShare(newerPayload), isTrue);
+      backLive.dispose();
+      backController.dispose();
+
+      // 2. Explicit Discard clears PendingShare and exits ShareTargetScreen.
+      final discController = makeController();
+      final discLive = LiveBackendService(controller: discController);
+      var discClearCalls = 0;
+      discLive.pushAndShare.clearPendingOverride = () async {
+        discClearCalls += 1;
+      };
+      LiveBackendService.attach(discController, discLive);
+
+      await pumpScreen(tester, discController, const ShareTargetScreen(initialPayload: payload));
+      expect(byKey('share-discard-btn'), findsOneWidget);
+      await tapAndPump(tester, byKey('share-discard-btn'), frames: 6);
+      expect(discClearCalls, 1);
+      discLive.dispose();
+      await disposeApp(tester, discController);
     });
   });
 

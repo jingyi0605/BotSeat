@@ -594,7 +594,7 @@ class _SignInScreenState extends State<SignInScreen> {
                 onTap: () => setState(() => _showPassword = !_showPassword),
               ),
             ),
-            if (invite != null && _enterprise) ...<Widget>[
+            if (invite != null && invite.inviteCode.isNotEmpty && _enterprise) ...<Widget>[
               const SizedBox(height: 12),
               _RouteHint(
                 enterprise: true,

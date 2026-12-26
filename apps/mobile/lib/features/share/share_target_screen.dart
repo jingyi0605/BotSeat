@@ -28,8 +28,11 @@ class _ShareTargetScreenState extends State<ShareTargetScreen> {
   SharedPayload? _payload;
   String? _selectedChannelId;
   bool _sending = false;
+  bool _sent = false;
+  bool _discarded = false;
   String? _error;
   bool _loadedNative = false;
+  LiveBackendService? _liveRef;
 
   @override
   void initState() {
@@ -41,12 +44,13 @@ class _ShareTargetScreenState extends State<ShareTargetScreen> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final controller = AppScope.of(context);
+    _liveRef = LiveBackendService.maybeOf(controller);
     if (_selectedChannelId == null && controller.conversations.isNotEmpty) {
       _selectedChannelId = controller.conversations.first.id;
     }
     if (!_loadedNative && _payload == null) {
       _loadedNative = true;
-      final live = LiveBackendService.maybeOf(controller);
+      final live = _liveRef;
       if (live != null) {
         unawaited(live.pushAndShare.fetchPendingSharePayload().then((pending) {
           if (mounted && pending != null) {
@@ -59,8 +63,33 @@ class _ShareTargetScreenState extends State<ShareTargetScreen> {
 
   @override
   void dispose() {
+    // If the user backed out without sending or discarding, remember the dismissal
+    // for this session so app resume does not endlessly re-push `/share` while
+    // still preserving any staged files on disk (including after a failed send).
+    if (!_sent && !_discarded && _payload != null && !_payload!.isEmpty) {
+      _liveRef?.pushAndShare.markShareDismissed(_payload);
+    }
     _noteCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _discard(AppController controller) async {
+    if (_sending) return;
+    _discarded = true;
+    final live = _liveRef ?? LiveBackendService.maybeOf(controller);
+    await live?.pushAndShare.discardPendingShare();
+    if (!mounted) return;
+    setState(() {
+      _payload = null;
+      _error = null;
+    });
+    playHaptic(HapticEffect.selection);
+    final nav = Navigator.of(context);
+    if (nav.canPop()) {
+      nav.pop();
+    } else {
+      nav.pushReplacementNamed(AppRoutes.directory);
+    }
   }
 
   Future<void> _send(AppController controller) async {
@@ -100,6 +129,7 @@ class _ShareTargetScreenState extends State<ShareTargetScreen> {
         controller.sendMessage(targetId, fallbackText);
       }
       if (!mounted) return;
+      _sent = true;
       playHaptic(HapticEffect.success);
       Navigator.of(context).pushReplacementNamed(AppRoutes.chatPath(targetId));
     } catch (err) {
@@ -126,6 +156,13 @@ class _ShareTargetScreenState extends State<ShareTargetScreen> {
       bottomBar: FloatingBottomCapsuleBar(
         height: 54,
         children: <Widget>[
+          PrimaryActionPill(
+            key: const ValueKey<String>('share-discard-btn'),
+            label: s.tr('放弃', 'Discard'),
+            secondary: true,
+            onPressed: _sending ? null : () => _discard(controller),
+          ),
+          const SizedBox(width: 8),
           Expanded(
             child: PrimaryActionPill(
               key: const ValueKey<String>('share-send-btn'),

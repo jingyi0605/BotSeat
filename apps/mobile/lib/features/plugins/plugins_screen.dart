@@ -588,10 +588,10 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
   PluginOAuthStartResult? _oauthSession;
   final TextEditingController _oauthEndpointCtrl = TextEditingController(text: 'https://accounts.google.com/o/oauth2/v2/auth');
   final TextEditingController _oauthClientIdCtrl = TextEditingController();
-  final TextEditingController _oauthRedirectCtrl = TextEditingController(text: 'botseat://app/v1/oauth/callback');
+  final TextEditingController _oauthRedirectCtrl = TextEditingController(text: LivePluginsGateway.mobileDirectRedirectUri);
   final TextEditingController _oauthScopeCtrl = TextEditingController();
   final TextEditingController _manualCallbackCtrl = TextEditingController();
-  bool _redirectInitialized = false;
+  bool _useHttpsRedirect = false;
   final Map<String, bool> _botAccess = <String, bool>{};
   Timer? _timer;
   Timer? _pollTimer;
@@ -602,19 +602,12 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
     WidgetsBinding.instance.addObserver(this);
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (!_redirectInitialized) {
-      _redirectInitialized = true;
-      final serverUrl = AppScope.of(context).serverUrl.trim();
-      final uri = Uri.tryParse(serverUrl);
-      if (uri != null && uri.scheme == 'https' && uri.host.isNotEmpty) {
-        _oauthRedirectCtrl.text = '${uri.origin}/api/v0/plugin-oauth/callback';
-      } else {
-        _oauthRedirectCtrl.text = 'botseat://app/v1/oauth/callback';
-      }
-    }
+  void _selectOAuthRedirectMode(bool useHttps, String serverUrl) {
+    final httpsUri = LivePluginsGateway.httpsRelayRedirectUriForServer(serverUrl);
+    setState(() {
+      _useHttpsRedirect = useHttps && httpsUri != null;
+      _oauthRedirectCtrl.text = _useHttpsRedirect ? httpsUri! : LivePluginsGateway.mobileDirectRedirectUri;
+    });
   }
 
   @override
@@ -1047,6 +1040,48 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
                         fieldKey: const ValueKey<String>('plugin-oauth-client-id'),
                         controller: _oauthClientIdCtrl,
                         placeholder: s.tr('Client ID', 'Client ID'),
+                      ),
+                      const SizedBox(height: 6),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: BotSeatMetrics.cardInset),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: <Widget>[
+                                ChipPill(
+                                  key: const ValueKey<String>('plugin-oauth-redirect-app'),
+                                  label: s.tr('App 回调 (botseat://)', 'App callback (botseat://)'),
+                                  selected: !_useHttpsRedirect,
+                                  onTap: () => _selectOAuthRedirectMode(false, controller.serverUrl),
+                                ),
+                                if (LivePluginsGateway.httpsRelayRedirectUriForServer(controller.serverUrl) != null)
+                                  ChipPill(
+                                    key: const ValueKey<String>('plugin-oauth-redirect-https'),
+                                    label: s.tr('HTTPS 中转回调', 'HTTPS relay'),
+                                    selected: _useHttpsRedirect,
+                                    onTap: () => _selectOAuthRedirectMode(true, controller.serverUrl),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              key: const ValueKey<String>('plugin-oauth-redirect-hint'),
+                              _useHttpsRedirect
+                                  ? s.tr(
+                                      'HTTPS 中转：适用于仅接受 https 回调的服务商，服务端落地页将自动跳回 App。',
+                                      'HTTPS relay: for providers that only accept https redirect URIs; the server landing page redirects back to the app.',
+                                    )
+                                  : s.tr(
+                                      '推荐默认：使用 botseat:// 直接返回 App，兼容系统授权浏览器。若服务商仅允许 https，请切换 HTTPS 中转。',
+                                      'Recommended default: uses botseat:// to return directly to the app. Switch to HTTPS relay if the provider requires an https URI.',
+                                    ),
+                              style: theme.typography.caption.copyWith(color: p.text2),
+                            ),
+                          ],
+                        ),
                       ),
                       const SizedBox(height: 6),
                       ShellTextField(

@@ -37,6 +37,11 @@ class SharedPayload {
 
   bool get isEmpty => text.trim().isEmpty && (url == null || url!.trim().isEmpty) && files.isEmpty;
 
+  /// Stable content fingerprint used to avoid re-pushing `/share` on app resume
+  /// after the user has already dismissed the same staged payload in this session.
+  String get signature =>
+      '${text.trim()}|${url?.trim() ?? ''}|${files.map((f) => '${f.path}:${f.byteSize}').join(',')}';
+
   /// Composes only textual note/body/URL content. Attached files are uploaded
   /// separately via `POST /api/v0/assets` and passed as `LocalAttachmentRef`s
   /// rather than faked as plain text.
@@ -93,14 +98,45 @@ class LivePushAndShareGateway {
   final AppController controller;
   final ShareFileUploader? uploadFileOverride;
   final ShareMessageSender? sendMessageOverride;
-  final PendingShareClearer? clearPendingOverride;
+  PendingShareClearer? clearPendingOverride;
   final PresenceSeqProvider? nextPresenceSeqOverride;
 
   PushRegistrationSnapshot? _lastRegistration;
   void Function(String rawUrl)? _onDeepLink;
   void Function(String pushToken)? _onPushToken;
+  String? _dismissedShareSignature;
 
   PushRegistrationSnapshot? get lastRegistration => _lastRegistration;
+
+  /// Returns `true` when [payload] is non-empty and was not already dismissed
+  /// by the user during the current app session.
+  bool shouldAutoOpenPendingShare(SharedPayload payload) =>
+      !payload.isEmpty && _dismissedShareSignature != payload.signature;
+
+  /// Marks [payload] as dismissed for the current session so backing out of
+  /// `ShareTargetScreen` without sending does not re-push `/share` on every resume.
+  void markShareDismissed(SharedPayload? payload) {
+    if (payload == null || payload.isEmpty) {
+      _dismissedShareSignature = null;
+      return;
+    }
+    _dismissedShareSignature = payload.signature;
+  }
+
+  /// Clears any session-level share dismissal (e.g. when a new `/share` deep link arrives).
+  void clearDismissedShare() {
+    _dismissedShareSignature = null;
+  }
+
+  /// Explicitly discards the staged native `PendingShare` payload and clears temporary files.
+  Future<void> discardPendingShare() async {
+    _dismissedShareSignature = null;
+    if (clearPendingOverride != null) {
+      await clearPendingOverride!();
+    } else {
+      await clearPendingSharePayload();
+    }
+  }
 
   void _syncNativeMethodHandler() {
     if (_onDeepLink == null && _onPushToken == null) {
@@ -348,6 +384,7 @@ class LivePushAndShareGateway {
       attachmentRefs: uploaded,
     );
 
+    _dismissedShareSignature = null;
     if (clearPendingOverride != null) {
       await clearPendingOverride!();
     } else {
