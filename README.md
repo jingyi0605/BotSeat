@@ -13,7 +13,7 @@ Give every AI teammate its own seat and its own computer — on your hardware, u
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange.svg?logo=rust)](https://www.rust-lang.org)
 
-[Quick Start](#quick-start) · [Features](#what-you-get) · [For teams](#for-teams-and-it) · [Works with](#works-with) · [简体中文](README.zh-CN.md)
+[Quick Start](#quick-start) · [Features](#what-you-get) · [Plugin Marketplace](#plugin-marketplace--open-ecosystem) · [For teams](#for-teams-and-it) · [简体中文](README.zh-CN.md)
 
 </div>
 
@@ -101,7 +101,7 @@ Use it in your browser, on desktop (macOS, Windows, Linux), or on mobile (iOS, A
 - **You stay in the loop** — watch it work, take over anytime, approve only what matters.
 - **Your data stays home** — fully self-hosted and private by default; you choose where model calls go.
 - **One person or a whole company** — the same app works solo or under central IT control.
-- **Open and flexible** — MIT licensed, 50+ model providers, 42 built-in apps, plus MCP.
+- **Open ecosystem** — MIT licensed, 50+ model providers, 45 built-in plugins, and 119,000+ open MCP apps.
 
 ## Quick Start
 
@@ -165,15 +165,37 @@ Then open **http://127.0.0.1:8787**.
 
 </details>
 
-## Works with
+## Plugin Marketplace & Open Ecosystem
 
-**50+ model providers · 42 built-in apps · MCP · OpenAPI · Composio · Pipedream**
+**50+ model providers · 45 built-in plugins · 119,000+ open MCP apps · Standard plugin protocol**
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### 45 built-in plugins, ready to use
+
+Connect messaging, cloud drives, NAS, calendars, and password managers right from Plugin Center.
+
+<img src="docs/assets/readme/plugins-featured.jpg" alt="BotSeat Plugin Center showing 45 built-in plugins across messaging, collaboration, notifications, storage, and security" width="100%" />
+
+</td>
+<td width="50%" valign="top">
+
+### 119,000+ open apps via MCP
+
+Search and one-click install from MCP Registry (100,000+), ModelScope (13,600+), Pipedream (3,200+), Composio (2,300+), and GitHub.
+
+<img src="docs/assets/readme/plugins-marketplace.jpg" alt="BotSeat Online Marketplace aggregating 119,182+ open apps from MCP Registry, ModelScope, Pipedream, Composio, and GitHub" width="100%" />
+
+</td>
+</tr>
+</table>
 
 - **Models:** OpenAI, Anthropic, Google Gemini, xAI, Mistral, OpenRouter, DeepSeek, Qwen, Kimi, Zhipu GLM, MiniMax — or local with Ollama, vLLM, LM Studio.
-- **Chat & alerts:** Slack, Discord, Telegram, WhatsApp, Signal, Email, Feishu / Lark, DingTalk, WeCom.
-- **Files & storage:** Google Drive, OneDrive, Dropbox, Box, S3, Synology, Nextcloud, WebDAV, Aliyun Drive, fnOS NAS.
-- **Work tools:** GitHub, Notion, Google Calendar, Home Assistant, 1Password, Bitwarden.
-- **Bring your own:** any MCP server, any OpenAPI spec, or thousands of SaaS apps via Composio and Pipedream.
+- **Built-in plugins (45):** WeChat iLink, WhatsApp, Signal, Slack, Discord, Telegram, Email, Feishu / Lark, DingTalk, WeCom, Google Drive, OneDrive, Dropbox, S3, Synology, fnOS NAS, Nextcloud, Aliyun Drive, GitHub, Notion, Home Assistant, 1Password, Bitwarden, and more.
+- **119,000+ open apps via MCP:** Search and install directly inside Plugin Center from MCP Registry, ModelScope, Pipedream, Composio, or any OpenAPI spec and custom MCP server.
+- **Build & register custom plugins (no PR required):** Write a standard-protocol plugin using MCP (remote HTTP or local package), OpenAPI, or Markdown skills — or scaffold one inside **Plugin Center → Develop Plugin** (also compatible with `.cursor-plugin`). Put a `plugin.json` in your public GitHub repo and add the **`botseat-plugin`** topic, and BotSeat Plugin Center automatically discovers and lists it within minutes under your GitHub name (private/team plugin source URLs are also supported). See the [Plugin Developer Handbook](docs/插件开发手册/README.md) and [Auto-Listing Guide](docs/插件开发手册/04-发布与插件市场自动收录指南.md).
 
 ## For teams and IT
 

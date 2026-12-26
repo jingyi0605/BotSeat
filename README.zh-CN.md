@@ -13,7 +13,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange.svg?logo=rust)](https://www.rust-lang.org)
 
-[快速开始](#快速开始) · [能做什么](#能做什么) · [企业管控](#给团队和-it) · [生态支持](#生态支持) · [English](README.md)
+[快速开始](#快速开始) · [能做什么](#能做什么) · [插件市场与开放生态](#插件市场与开放生态) · [企业管控](#给团队和-it) · [English](README.md)
 
 </div>
 
@@ -101,7 +101,7 @@
 - **你始终说了算** —— 看着它干，随时接管，只审批真正要紧的事。
 - **数据留在自己家** —— 完全自托管，默认只在本机访问；每次模型调用发往哪里由你决定。
 - **一个人能用，一家公司也能用** —— 同一个 App，个人自用或交给 IT 统一管控都行。
-- **开源、好接** —— MIT 协议，50+ 模型服务商、42 个内置应用，还支持 MCP。
+- **开源、生态大** —— MIT 协议，50+ 模型服务商、45 个内置插件，一键直连全网 11.9 万+ 开放 MCP 应用。
 
 ## 快速开始
 
@@ -165,15 +165,37 @@ docker compose up -d --build
 
 </details>
 
-## 生态支持
+## 插件市场与开放生态
 
-**50+ 模型服务商 · 42 个内置应用 · MCP · OpenAPI · Composio · Pipedream**
+**50+ 模型服务商 · 45 个内置插件 · 119,000+ 全网开放 MCP 应用 · 标准插件开放协议**
 
-- **模型**：DeepSeek、通义千问、Kimi、智谱 GLM、MiniMax、阶跃星辰、火山方舟、硅基流动，以及 OpenAI、Anthropic、Gemini、xAI；本地可接 Ollama、vLLM、LM Studio。
-- **消息与通知**：飞书、钉钉、企业微信、Server 酱、PushPlus，以及 Slack、Telegram、WhatsApp、邮件。
-- **网盘与 NAS**：阿里云盘、百度网盘、飞牛 NAS、群晖、AList，以及 Google Drive、OneDrive、S3、WebDAV。
-- **效率工具**：思源笔记、高德地图、GitHub、Notion、Home Assistant、1Password、Bitwarden。
-- **自己接**：任意 MCP 服务、任意 OpenAPI 接口，或通过 Composio、Pipedream 接入上千款 SaaS。
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### 45 个内置插件，开箱即用
+
+在插件中心一键安装并配对即时通讯、网盘 NAS、办公协作、消息推送与账号安全工具。
+
+<img src="docs/assets/readme/plugins-featured.jpg" alt="BotSeat 插件中心精选推荐：内置 45 个开箱即用插件，覆盖即时通讯、办公协作、文件存储与账号安全" width="100%" />
+
+</td>
+<td width="50%" valign="top">
+
+### 通过 MCP 接入全网 11.9 万+ 开放应用
+
+在线市场聚合 MCP Registry（10 万+）、魔搭社区（1.3 万+）、Pipedream（3,200+）、Composio（2,300+）与 GitHub 社区，搜到即装。
+
+<img src="docs/assets/readme/plugins-marketplace.jpg" alt="BotSeat 在线市场：聚合 MCP Registry、魔搭社区、Pipedream、Composio 与 GitHub 社区共 119,182+ 开放应用" width="100%" />
+
+</td>
+</tr>
+</table>
+
+- **模型支持**：DeepSeek、通义千问、Kimi、智谱 GLM、MiniMax、阶跃星辰、火山方舟、硅基流动，以及 OpenAI、Anthropic、Gemini、xAI；本地可接 Ollama、vLLM、LM Studio。
+- **内置插件（45 个）**：微信 iLink、飞书、钉钉、企业微信、WhatsApp、Signal、Slack、Telegram、邮件、阿里云盘、百度网盘、飞牛 NAS、群晖、Nextcloud、S3、AList、思源笔记、高德地图、GitHub、Notion、Home Assistant、1Password、Bitwarden 等。
+- **全网十万+ 开放 MCP 应用**：在插件中心直接搜索并按指引安装全网 119,000+ 开放应用，也支持任意自定义 MCP 服务与 OpenAPI 接口文档。
+- **标准协议自定义插件，免 PR 注册到 BotSeat 插件中心**：支持用标准 MCP（远程 HTTP 或本地打包）、OpenAPI 或纯 Markdown 技能编写自定义插件，也可在桌面端 **插件中心 → 开发插件** 一键生成模板并测试（兼容 `.cursor-plugin`）。将带标准 `plugin.json` 的插件放到公开 GitHub 仓库并打上 **`botseat-plugin`** Topic 标签，几分钟内即可自动收录到 BotSeat 插件中心，署你自己的 GitHub 名称并支持用户一键安装（也支持添加团队私有插件源）。详见 [插件开发手册](docs/插件开发手册/README.md) 与 [插件市场自动收录指南](docs/插件开发手册/04-发布与插件市场自动收录指南.md)。
 
 ## 给团队和 IT
 
