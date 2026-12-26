@@ -88,6 +88,11 @@ pub const MAX_AWAIT_SHELL_BLOCK_MS: u64 = 780_000;
 /// Default `block_until_ms` for `AwaitShell` when omitted (30 seconds).
 pub const DEFAULT_AWAIT_SHELL_BLOCK_MS: u64 = 30_000;
 
+/// Maximum raw file size (100 MiB) for direct bidirectional transfer between a sandbox or
+/// cloud computer and chat attachments (`SendToUser(type='file', sourcePath=...)` and
+/// `ReadChannelAttachment(saveToPath=...)`).
+pub const MAX_SANDBOX_CHAT_FILE_BYTES: u64 = 100 * 1024 * 1024;
+
 /// Request to execute a command inside a sandbox via `SandboxDriver`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

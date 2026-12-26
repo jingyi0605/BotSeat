@@ -193,6 +193,14 @@ pub fn is_strictly_read_only_tool(tool_name: &str, args: &Value) -> bool {
     if tool_name == "UpdateAvatar" {
         return matches!(args.get("action").and_then(Value::as_str), Some("inspect"));
     }
+    if tool_name == "ReadChannelAttachment" {
+        let writes_file = args
+            .get("saveToPath")
+            .or_else(|| args.get("save_to_path"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        return !writes_file;
+    }
     READ_ONLY_SAFE_TOOLS.contains(&tool_name)
 }
 

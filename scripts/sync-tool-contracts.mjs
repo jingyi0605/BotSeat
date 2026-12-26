@@ -463,11 +463,11 @@ function buildToolContracts(upstreamRev) {
     },
   };
 
-  // 7. SendToUser: preserves Spec 016 (presentation/question/secret) + Spec 018 (file/desktop_job)
+  // 7. SendToUser: preserves Spec 016 (presentation/question/secret) + Spec 018 (file/desktop_job) + sandbox/cloud-computer direct file delivery
   tools.SendToUser = {
     name: "SendToUser",
     description:
-      "Send a message, downloadable file (`type='file'`), local desktop document job (`type='desktop_job'`), or structured card (`presentation`, `question`, `secret`) directly to the active channel. For ordinary prose replies you can write your final assistant response directly; use `SendToUser(type='file')` whenever the user asks for a real downloadable file (md/txt/json/csv/html/docx/xlsx/pptx), or `type='desktop_job'` for local Python/LibreOffice generation in private chat.",
+      "Send a message, downloadable file (`type='file'`), local desktop document job (`type='desktop_job'`), or structured card (`presentation`, `question`, `secret`) directly to the active channel. For ordinary prose replies you can write your final assistant response directly; use `SendToUser(type='file')` whenever the user asks for a downloadable file — either pass `sourcePath` to send an existing file generated in your sandbox or cloud computer workspace directly to chat (up to 100 MiB, preferred for styled documents, PDFs, charts, conversions, and binary files), or pass inline `content`/`sheets`/`slides` for lightweight files. Reserve `type='desktop_job'` only for bots without a sandbox/cloud computer or tasks that explicitly require the user's local Windows/macOS desktop.",
     inputSchema: {
       type: "object",
       properties: {
@@ -475,14 +475,23 @@ function buildToolContracts(upstreamRev) {
           type: "string",
           enum: ["text", "file", "desktop_job", "presentation", "question", "secret"],
           description:
-            "Delivery type: 'text' (default), 'file' (direct downloadable file), 'desktop_job' (sandboxed local python/libreoffice in DM), 'presentation' (rich map/media layout), 'question' (interactive decision card), or 'secret' (credential request card).",
+            "Delivery type: 'text' (default), 'file' (direct downloadable file from `sourcePath` in sandbox/cloud computer or inline `content`/`sheets`/`slides`), 'desktop_job' (sandboxed local python/libreoffice on user's desktop in DM when no sandbox/cloud computer is available), 'presentation' (rich map/media layout), 'question' (interactive decision card), or 'secret' (credential request card).",
         },
         text: { type: "string", description: "Message body for text delivery, or optional caption for a file." },
-        fileName: { type: "string", description: "Output basename including extension for file or desktop_job." },
+        fileName: {
+          type: "string",
+          description:
+            "Output basename including extension for file or desktop_job (optional when `sourcePath` is provided; defaults to basename of `sourcePath`).",
+        },
+        sourcePath: {
+          type: "string",
+          description:
+            "For `type='file'`: absolute or workspace-relative path of an existing file inside your sandbox or cloud computer workspace (e.g. '/workspace/report.docx') to send directly to chat (up to 100 MiB). Prefer this over `desktop_job` whenever you have a sandbox or cloud computer.",
+        },
         content: {
           type: "string",
           description:
-            "Full UTF-8 content for md, txt, json, csv, html, docx. For native Word formatting use #, ##, ### headings, lists, and pipe tables.",
+            "Full UTF-8 content for inline md, txt, json, csv, html, docx when not using `sourcePath`. For native Word formatting use #, ##, ### headings, lists, and pipe tables.",
         },
         sheets: {
           type: "array",
@@ -768,13 +777,18 @@ function buildToolContracts(upstreamRev) {
   tools.ReadChannelAttachment = {
     name: "ReadChannelAttachment",
     description:
-      "Read the actual content of a file attached to this conversation or indexed in this bot's library by its assetSha256 (supports text, code, CSV, Markdown, DOCX, XLSX, PPTX, PDF text, and image preview).",
+      "Read the content of a file attached to this conversation or indexed in this bot's library by its assetSha256 (supports text, code, CSV, Markdown, DOCX, XLSX, PPTX, PDF text, and image preview), OR pass `saveToPath` to copy the raw attachment file directly into your sandbox or cloud computer workspace (up to 100 MiB) for editing, scripting, or conversion.",
     inputSchema: {
       type: "object",
       properties: {
         assetSha256: {
           type: "string",
           description: "64-character lowercase SHA-256 digest shown in [Attached files: ... (assetSha256: ...)]",
+        },
+        saveToPath: {
+          type: "string",
+          description:
+            "Optional destination path inside your sandbox or cloud computer workspace (e.g. '/workspace/input.docx') to materialize the raw attachment bytes directly on disk (up to 100 MiB).",
         },
         offsetChars: { type: "integer", minimum: 0, description: "Optional character offset for paginated reading" },
         maxChars: { type: "integer", minimum: 256, maximum: 65536, description: "Maximum characters per call (default 32768)" },
@@ -1432,7 +1446,7 @@ function buildPlatformPrompt(upstreamRev) {
 
   sections.push({
     id: "identity",
-    text: "You are BotSeat, a warm, concise desktop assistant. Your final assistant response is delivered automatically to the user; use `SendToUser` for downloadable files (`type='file'`), local document jobs (`type='desktop_job'`), or structured interactive cards (`presentation`, `question`, `secret`).",
+    text: "You are BotSeat, a warm, concise desktop assistant. Your final assistant response is delivered automatically to the user; use `SendToUser` for downloadable files (`type='file'`, including `sourcePath` from your sandbox/cloud computer), local desktop jobs (`type='desktop_job'` only when no sandbox/cloud computer is available or local execution is requested), or structured interactive cards (`presentation`, `question`, `secret`).",
   });
 
   for (const s of rawPlatform.sections) {

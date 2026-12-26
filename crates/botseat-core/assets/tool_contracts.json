@@ -1713,7 +1713,7 @@
       "name": "ReadAgentActivity"
     },
     "ReadChannelAttachment": {
-      "description": "Read the actual content of a file attached to this conversation or indexed in this bot's library by its assetSha256 (supports text, code, CSV, Markdown, DOCX, XLSX, PPTX, PDF text, and image preview).",
+      "description": "Read the content of a file attached to this conversation or indexed in this bot's library by its assetSha256 (supports text, code, CSV, Markdown, DOCX, XLSX, PPTX, PDF text, and image preview), OR pass `saveToPath` to copy the raw attachment file directly into your sandbox or cloud computer workspace (up to 100 MiB) for editing, scripting, or conversion.",
       "inputSchema": {
         "properties": {
           "assetSha256": {
@@ -1730,6 +1730,10 @@
             "description": "Optional character offset for paginated reading",
             "minimum": 0,
             "type": "integer"
+          },
+          "saveToPath": {
+            "description": "Optional destination path inside your sandbox or cloud computer workspace (e.g. '/workspace/input.docx') to materialize the raw attachment bytes directly on disk (up to 100 MiB).",
+            "type": "string"
           }
         },
         "required": [
@@ -2448,11 +2452,11 @@
       "name": "SendToAgent"
     },
     "SendToUser": {
-      "description": "Send a message, downloadable file (`type='file'`), local desktop document job (`type='desktop_job'`), or structured card (`presentation`, `question`, `secret`) directly to the active channel. For ordinary prose replies you can write your final assistant response directly; use `SendToUser(type='file')` whenever the user asks for a real downloadable file (md/txt/json/csv/html/docx/xlsx/pptx), or `type='desktop_job'` for local Python/LibreOffice generation in private chat.",
+      "description": "Send a message, downloadable file (`type='file'`), local desktop document job (`type='desktop_job'`), or structured card (`presentation`, `question`, `secret`) directly to the active channel. For ordinary prose replies you can write your final assistant response directly; use `SendToUser(type='file')` whenever the user asks for a downloadable file — either pass `sourcePath` to send an existing file generated in your sandbox or cloud computer workspace directly to chat (up to 100 MiB, preferred for styled documents, PDFs, charts, conversions, and binary files), or pass inline `content`/`sheets`/`slides` for lightweight files. Reserve `type='desktop_job'` only for bots without a sandbox/cloud computer or tasks that explicitly require the user's local Windows/macOS desktop.",
       "inputSchema": {
         "properties": {
           "content": {
-            "description": "Full UTF-8 content for md, txt, json, csv, html, docx. For native Word formatting use #, ##, ### headings, lists, and pipe tables.",
+            "description": "Full UTF-8 content for inline md, txt, json, csv, html, docx when not using `sourcePath`. For native Word formatting use #, ##, ### headings, lists, and pipe tables.",
             "type": "string"
           },
           "engine": {
@@ -2464,7 +2468,7 @@
             "type": "string"
           },
           "fileName": {
-            "description": "Output basename including extension for file or desktop_job.",
+            "description": "Output basename including extension for file or desktop_job (optional when `sourcePath` is provided; defaults to basename of `sourcePath`).",
             "type": "string"
           },
           "inputs": {
@@ -2555,12 +2559,16 @@
             },
             "type": "array"
           },
+          "sourcePath": {
+            "description": "For `type='file'`: absolute or workspace-relative path of an existing file inside your sandbox or cloud computer workspace (e.g. '/workspace/report.docx') to send directly to chat (up to 100 MiB). Prefer this over `desktop_job` whenever you have a sandbox or cloud computer.",
+            "type": "string"
+          },
           "text": {
             "description": "Message body for text delivery, or optional caption for a file.",
             "type": "string"
           },
           "type": {
-            "description": "Delivery type: 'text' (default), 'file' (direct downloadable file), 'desktop_job' (sandboxed local python/libreoffice in DM), 'presentation' (rich map/media layout), 'question' (interactive decision card), or 'secret' (credential request card).",
+            "description": "Delivery type: 'text' (default), 'file' (direct downloadable file from `sourcePath` in sandbox/cloud computer or inline `content`/`sheets`/`slides`), 'desktop_job' (sandboxed local python/libreoffice on user's desktop in DM when no sandbox/cloud computer is available), 'presentation' (rich map/media layout), 'question' (interactive decision card), or 'secret' (credential request card).",
             "enum": [
               "text",
               "file",
