@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { App } from "../app/App";
 import { AuthGate } from "../app/AuthGate";
 import { TooltipProvider } from "../components/ui";
@@ -112,6 +112,20 @@ function createFakeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
     },
     ...overrides,
   };
+}
+
+function stubWorkspaceStorageAndStream() {
+  const stream = vi.spyOn(EventStreamClient.prototype, "start").mockImplementation(() => {});
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  });
+  onTestFinished(() => {
+    stream.mockRestore();
+    vi.unstubAllGlobals();
+  });
 }
 
 async function openAccountMenu() {
@@ -740,7 +754,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     expect(writeLastProfile).not.toHaveBeenCalled();
   });
 
-  it("verifies saved desktop spaces before switching and isolates credentials in both directions", async ({ onTestFinished }) => {
+  it("verifies saved desktop spaces before switching and isolates credentials in both directions", async () => {
     const home = "https://home.test";
     const hub = "https://hub.test";
     const personal = new DemoWorkspaceApi("personal");
@@ -753,17 +767,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       readLastProfile: () => ({ ...homeSpace, connectToEnterprise: false, mode: "live" }),
       writeLastProfile: vi.fn(),
     });
-    const stream = vi.spyOn(EventStreamClient.prototype, "start").mockImplementation(() => {});
-    const storage = new Map<string, string>();
-    vi.stubGlobal("localStorage", {
-      getItem: (key: string) => storage.get(key) ?? null,
-      setItem: (key: string, value: string) => storage.set(key, value),
-      removeItem: (key: string) => storage.delete(key),
-    });
-    onTestFinished(() => {
-      stream.mockRestore();
-      vi.unstubAllGlobals();
-    });
+    stubWorkspaceStorageAndStream();
     rememberSpace({ ...hubSpace, connectToEnterprise: true, mode: "live" });
     writePersonalSpaceName(home, "书房");
     await bridge.writeAuthToken(buildAuthScope(homeSpace), "home-token");
@@ -830,6 +834,71 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     expect(screen.queryByTestId("account-menu-enterprise")).toBeNull();
     expect(bridge.writeLastProfile).toHaveBeenLastCalledWith(expect.objectContaining(homeSpace));
     expect(localStorage.getItem("botseat:saved-spaces")).not.toContain("token");
+  });
+
+  it.each(["desktop", "hosted"])("ignores workspace 401s during account-menu logout on %s", async (host) => {
+    stubWorkspaceStorageAndStream();
+    const bridge = createFakeBridge({ isHostedWeb: host === "hosted", isDesktop: host === "desktop" });
+    const api = new DemoWorkspaceApi("personal");
+    await api.selectInferenceModel({ providerId: "demo", modelId: "demo-chat" });
+    const config = await api.getAuthConfig();
+    vi.spyOn(api, "getAuthConfig").mockResolvedValue({ ...config, mode: "required" });
+    const clearToken = vi.spyOn(bridge, "clearAuthToken");
+    let workspace401: () => void;
+    let revoke: () => void;
+    const revoked = new Promise<void>((resolve) => { revoke = resolve; });
+    vi.spyOn(api, "getProfile").mockImplementation(async () => {
+      await revoked;
+      workspace401();
+      throw new BotSeatApiError({ code: "unauthorized", status: 401, message: "Expired" });
+    });
+    const logout = vi.spyOn(api, "signOut").mockImplementation(async () => {
+      // Revoking the token can reject a pending request before sign-out returns.
+      revoke();
+    });
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={(_, getToken, onUnauthorized) => {
+          if (getToken()) workspace401 = onUnauthorized;
+          return api;
+        }}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN" appearance="light" accent="black" glassDisabled={false}
+              glassBackend="css-fallback" desktopHost={bridge.isDesktop}
+              onChangeLocale={vi.fn()} onChangeAppearance={vi.fn()}
+              onChangeAccent={vi.fn()} onToggleGlassDisabled={vi.fn()}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+    if (bridge.isDesktop) {
+      fireEvent.click(await screen.findByRole("button", { name: /连接现有服务/ }));
+      fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    }
+    const submit = async (password: string) => {
+      fireEvent.change(await screen.findByLabelText("用户名"), { target: { value: "alice" } });
+      fireEvent.change(screen.getByLabelText("密码"), { target: { value: password } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "登录" }));
+      });
+    };
+    await submit("pass1234");
+    await openAccountMenu();
+    expect(api.getProfile).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("menuitem", { name: "退出登录" }));
+    expect(await screen.findByLabelText("用户名")).toHaveValue("");
+    expect(logout).toHaveBeenCalledTimes(1);
+    expect(clearToken).toHaveBeenCalledTimes(2);
+    act(() => workspace401());
+    expect(screen.queryByText(APP_MESSAGES["zh-CN"].invalidCredentials)).toBeNull();
+
+    vi.spyOn(api, "login").mockRejectedValueOnce(
+      new BotSeatApiError({ code: "unauthorized", status: 401, message: "Rejected" }),
+    );
+    await submit("wrong-password");
+    expect(await screen.findByText(APP_MESSAGES["zh-CN"].invalidCredentials)).toBeVisible();
   });
 
   it("rechecks a hosted server before setup and handles a concurrent owner creation", async () => {

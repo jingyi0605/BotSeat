@@ -137,12 +137,10 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
 
   const [savedSpaces, setSavedSpaces] = useState<SavedSpace[]>([]);
   const sessionRef = useRef<ActiveSession | null>(null);
-  const probedConfigRef = useRef<AuthConfigResponse | null>(null);
   const authGenRef = useRef(0);
   const restoreInFlightRef = useRef<Promise<void> | null>(null);
 
   sessionRef.current = session;
-  probedConfigRef.current = probedConfig;
 
   const demoModeAvailable = isDemoModeAvailable();
 
@@ -213,11 +211,14 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     [bridge],
   );
 
-  const clearSessionInMemory = useCallback(
-    async (clearStoredToken: boolean, options?: { preferCredentials?: boolean }) => {
+  const endSession = useCallback(
+    async (reason: "signOut" | "unauthorized" | "crossTab", signOutApi?: WorkspaceApi | null) => {
       authGenRef.current += 1;
       const active = sessionRef.current;
+      // Detach before revocation can trigger 401s from pending workspace requests.
       sessionRef.current = null;
+      setErrorCode(reason === "unauthorized" ? "unauthorized" : null);
+      setErrorMessage(null);
       setBusy(false);
       setEnterprisePaused(false);
       setSession(null);
@@ -225,7 +226,15 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       if (bridge.isDesktop) {
         void bridge.stopHostBridge?.().catch(() => {});
       }
-      if (clearStoredToken && active && active.mode === "live") {
+      if (reason !== "crossTab" && active?.mode === "live") {
+        setPhase("checking");
+        if (signOutApi) {
+          try {
+            await signOutApi.signOut();
+          } catch {
+            // Local sign-out must still complete when the server is offline.
+          }
+        }
         // Clear BOTH the user-partitioned scope and the server-level `"session"` scope
         // so desktop Keyring never resurrects an expired/signed-out credential on next probe.
         const sessionScope = buildAuthScope({
@@ -240,24 +249,17 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           clearWorkspaceCacheForScope(sessionScope);
         }
       }
-      if (bridge.isHostedWeb) {
-        setPhase("credentials");
-      } else if (options?.preferCredentials && (probedConfigRef.current || active)) {
-        setPhase("credentials");
-      } else {
-        setPhase("welcome");
-      }
+      const needsLogin = active?.mode === "live" && active.authMode === "required";
+      setPhase(bridge.isHostedWeb || needsLogin || reason === "unauthorized" ? "credentials" : "welcome");
     },
     [bridge, clearStoredScopes],
   );
 
   const scope = session?.authScope;
   const handleUnauthorized = useCallback(() => {
-    if (sessionRef.current?.authScope !== scope) return;
-    setErrorCode("unauthorized");
-    setErrorMessage(null);
-    void clearSessionInMemory(true, { preferCredentials: true });
-  }, [clearSessionInMemory, scope]);
+    if (!scope || sessionRef.current?.authScope !== scope) return;
+    void endSession("unauthorized");
+  }, [endSession, scope]);
 
   // Profile edits must not recreate the client and restart the profile fetch.
   const demoSpace = session?.mode === "demo" ? session.spaceKind : null;
@@ -850,14 +852,8 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
 
   const signOut = useCallback(async () => {
     const active = sessionRef.current;
-    if (active && active.mode === "live" && api) {
-      try {
-        await api.signOut();
-      } catch {
-        // Proceed with local cleanup even if server is offline
-      }
-    }
-    if (active && active.mode === "live") {
+    if (!active) return;
+    if (active.mode === "live") {
       // Keep the server address for "Last used", but clear cached user/authMode so next launch stays signed out.
       const saved = bridge.readLastProfile();
       if (saved && saved.mode === "live") {
@@ -871,8 +867,8 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         });
       }
     }
-    await clearSessionInMemory(true);
-  }, [api, bridge, clearSessionInMemory]);
+    await endSession("signOut", api);
+  }, [api, bridge, endSession]);
 
   const updateSessionUser = useCallback(
     (patch: Partial<UserSummary>) => {
@@ -991,7 +987,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     void init();
 
     const unsubCrossTab = bridge.subscribeCrossTabSignOut(() => {
-      void clearSessionInMemory(false);
+      void endSession("crossTab");
     });
 
     return () => {
