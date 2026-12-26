@@ -32,6 +32,10 @@ pub struct CapturedFrame {
     /// Scale factor (e.g. 2.0 on Retina)
     pub scale_factor: f64,
     pub rgba: Vec<u8>,
+    /// Optional OS-encoded preview JPEG bytes (avoids pure-Rust decode + re-encode).
+    pub preview_jpeg: Option<Vec<u8>>,
+    /// Optional OS-encoded delivery image bytes ready to stage directly.
+    pub preencoded_delivery: Option<EncodedDeliveryImage>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +166,55 @@ pub fn open_screen_recording_settings() -> DesktopResult<()> {
     Ok(())
 }
 
+/// Parses `(width, height)` from a JPEG byte stream's SOF header without decoding pixels.
+pub fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 4 <= bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xFF {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        // Standalone markers without length
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 {
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+        i += seg_len;
+    }
+    None
+}
+
 /// Captures the exact monitor where the OS pointer resides (primary or secondary).
 /// Never fabricates placeholder frames: returns `SCREEN_CAPTURE_FAILED` on capture errors.
 pub fn capture_monitor(monitor: ResolvedMonitor) -> DesktopResult<CapturedFrame> {
@@ -174,15 +227,15 @@ pub fn capture_monitor(monitor: ResolvedMonitor) -> DesktopResult<CapturedFrame>
 
     #[cfg(target_os = "macos")]
     {
-        use std::io::Cursor;
-
         let rect_arg = format!(
             "{},{},{},{}",
             monitor.bounds.x, monitor.bounds.y, monitor.bounds.width, monitor.bounds.height
         );
-        let tmp = std::env::temp_dir().join(format!("botseat-shot-{}.png", uuid::Uuid::new_v4()));
+        // Capture directly to hardware-accelerated native JPEG via macOS `screencapture` so we
+        // avoid decoding a ~50 MB Retina PNG and re-encoding it in pure Rust (~100× faster).
+        let tmp = std::env::temp_dir().join(format!("botseat-shot-{}.jpg", uuid::Uuid::new_v4()));
         let status = std::process::Command::new("screencapture")
-            .args(["-x", "-R", &rect_arg, "-t", "png"])
+            .args(["-x", "-R", &rect_arg, "-t", "jpg"])
             .arg(&tmp)
             .status()
             .map_err(|e| {
@@ -208,15 +261,24 @@ pub fn capture_monitor(monitor: ResolvedMonitor) -> DesktopResult<CapturedFrame>
         })?;
         let _ = std::fs::remove_file(&tmp);
 
-        let decoded = image::load(Cursor::new(&bytes), image::ImageFormat::Png)
-            .map_err(|e| {
-                DesktopError::new(
-                    "SCREEN_CAPTURE_FAILED",
-                    format!("Failed to decode capture PNG: {e}"),
-                )
-            })?
-            .to_rgba8();
-        let (pixel_width, pixel_height) = decoded.dimensions();
+        if bytes.is_empty() {
+            return Err(DesktopError::new(
+                "SCREEN_CAPTURE_FAILED",
+                "macOS screencapture produced an empty image",
+            ));
+        }
+
+        let (pixel_width, pixel_height) = jpeg_dimensions(&bytes).unwrap_or_else(|| {
+            (
+                ((monitor.bounds.width as f64) * monitor.scale_factor)
+                    .round()
+                    .max(1.0) as u32,
+                ((monitor.bounds.height as f64) * monitor.scale_factor)
+                    .round()
+                    .max(1.0) as u32,
+            )
+        });
+
         Ok(CapturedFrame {
             pixel_width,
             pixel_height,
@@ -226,7 +288,14 @@ pub fn capture_monitor(monitor: ResolvedMonitor) -> DesktopResult<CapturedFrame>
             offset_y: monitor.bounds.y,
             work_area: monitor.work_area,
             scale_factor: monitor.scale_factor,
-            rgba: decoded.into_raw(),
+            rgba: Vec::new(),
+            preview_jpeg: Some(bytes.clone()),
+            preencoded_delivery: Some(EncodedDeliveryImage {
+                bytes,
+                mime_type: "image/jpeg",
+                extension: "jpg",
+                downgraded_to_jpeg: false,
+            }),
         })
     }
 
@@ -350,6 +419,8 @@ fn capture_monitor_windows(monitor: ResolvedMonitor) -> DesktopResult<CapturedFr
             work_area: monitor.work_area,
             scale_factor: monitor.scale_factor,
             rgba: bgra,
+            preview_jpeg: None,
+            preencoded_delivery: None,
         })
     }
 }
@@ -416,5 +487,7 @@ fn capture_monitor_linux(monitor: ResolvedMonitor) -> DesktopResult<CapturedFram
         work_area: monitor.work_area,
         scale_factor: monitor.scale_factor,
         rgba: decoded.into_raw(),
+        preview_jpeg: None,
+        preencoded_delivery: None,
     })
 }

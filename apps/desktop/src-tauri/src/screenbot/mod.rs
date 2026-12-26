@@ -448,7 +448,10 @@ impl ScreenBotController {
             guard.draft.clear();
         }
 
-        let preview_bytes = encode_preview_jpeg(&frame)?;
+        let preview_bytes = match frame.preview_jpeg.as_ref() {
+            Some(preencoded) => preencoded.clone(),
+            None => encode_preview_jpeg(&frame)?,
+        };
         let preview_data_url = format!(
             "data:image/jpeg;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(&preview_bytes)
@@ -456,19 +459,24 @@ impl ScreenBotController {
 
         let shot_id = Uuid::new_v4().to_string();
         let cancel_encode = Arc::new(AtomicBool::new(false));
-        let encoded_slot: EncodeSlot = Arc::new((Mutex::new(None), Condvar::new()));
-
-        let frame_for_bg = frame.clone();
-        let cancel_bg = Arc::clone(&cancel_encode);
-        let slot_bg = Arc::clone(&encoded_slot);
-        std::thread::spawn(move || {
-            let res = encode_delivery_image(&frame_for_bg, &cancel_bg);
-            let (lock, cvar) = &*slot_bg;
-            if let Ok(mut s) = lock.lock() {
-                *s = Some(res);
+        let encoded_slot: EncodeSlot = match frame.preencoded_delivery {
+            Some(ready) => Arc::new((Mutex::new(Some(Ok(ready))), Condvar::new())),
+            None => {
+                let slot: EncodeSlot = Arc::new((Mutex::new(None), Condvar::new()));
+                let frame_for_bg = frame.clone();
+                let cancel_bg = Arc::clone(&cancel_encode);
+                let slot_bg = Arc::clone(&slot);
+                std::thread::spawn(move || {
+                    let res = encode_delivery_image(&frame_for_bg, &cancel_bg);
+                    let (lock, cvar) = &*slot_bg;
+                    if let Ok(mut s) = lock.lock() {
+                        *s = Some(res);
+                    }
+                    cvar.notify_all();
+                });
+                slot
             }
-            cvar.notify_all();
-        });
+        };
 
         let selected_bot_id = guard.selected_bot_id.clone().or_else(|| {
             roster
@@ -552,8 +560,7 @@ impl ScreenBotController {
             guard.last_display_offset
         } else {
             return None;
-        }
-        let active = guard.active_shot.as_ref()?;
+        };
         let Some(rect) = guard.interactive_rect else {
             // Until frontend reports its capsule bounding box, keep window interactive so clicks work
             return Some(true);
@@ -1015,11 +1022,38 @@ fn start_hit_test_loop_if_needed(app: AppHandle) {
     });
 }
 
+/// Ensures the hidden `screenbot` overlay WebView exists early so WebKit loads `screenbot.html`
+/// in parallel with the OS screen capture on cold start (remains invisible during capture).
+fn prewarm_hidden_screenbot_window(app: &AppHandle) {
+    if app.get_webview_window(SCREENBOT_WINDOW_LABEL).is_some() {
+        return;
+    }
+    if let Ok(built) = WebviewWindowBuilder::new(
+        app,
+        SCREENBOT_WINDOW_LABEL,
+        WebviewUrl::App("screenbot.html".into()),
+    )
+    .title("ScreenBot")
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .resizable(false)
+    .focused(false)
+    .accept_first_mouse(true)
+    .build()
+    {
+        configure_overlay_panel_window(&built, true);
+    }
+}
+
 /// Host-internal async capture trigger used by macOS CGEventTap/poll, Windows/Linux global
 /// shortcut, Settings test button, and overlay Recapture button. Never blocks the UI event loop.
 pub async fn trigger_capture_internal(
     app: &AppHandle,
 ) -> DesktopResult<Option<ScreenBotShotPayload>> {
+    let started_at = Instant::now();
     if !has_screen_recording_permission() {
         let _ = open_screen_recording_settings();
         return Err(DesktopError::new(
@@ -1048,12 +1082,15 @@ pub async fn trigger_capture_internal(
             let _ = overlay.hide();
             tokio::time::sleep(Duration::from_millis(RECAPTURE_HIDE_DELAY_MS)).await;
         }
+    } else {
+        prewarm_hidden_screenbot_window(app);
     }
 
     let monitor = resolve_cursor_monitor(app)?;
     let frame = tokio::task::spawn_blocking(move || capture_monitor(monitor))
         .await
         .map_err(|e| DesktopError::internal(format!("Screen capture join failed: {e}")))??;
+    let capture_ms = started_at.elapsed().as_millis();
 
     let maybe_payload = {
         let ctrl = app
@@ -1066,6 +1103,11 @@ pub async fn trigger_capture_internal(
         let overlay = ensure_screenbot_window(app, payload)?;
         let _ = overlay.emit("screenbot:shot", payload);
         start_hit_test_loop_if_needed(app.clone());
+        tracing::info!(
+            capture_ms,
+            total_ms = started_at.elapsed().as_millis(),
+            "ScreenBot capture dispatched to overlay"
+        );
     }
     Ok(maybe_payload)
 }
@@ -1414,6 +1456,8 @@ mod tests {
             },
             scale_factor: 1.0,
             rgba,
+            preview_jpeg: None,
+            preencoded_delivery: None,
         }
     }
 
