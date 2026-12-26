@@ -433,12 +433,28 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
         .probe(&state.pool, &state.config, &state.computer, &channel)
         .await;
 
+    let profile = sqlx::query_as::<_, (Option<String>, Option<String>)>(
+        "SELECT display_name, avatar_sha256 FROM users WHERE id = $1",
+    )
+    .bind(&auth.user_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let (profile_display_name, profile_avatar_sha) = profile.unwrap_or((None, None));
+    let profile_avatar_url = profile_avatar_sha.map(|sha| {
+        format!(
+            "/api/v0/profile/avatar?v={}",
+            sha.chars().take(12).collect::<String>()
+        )
+    });
+
     Ok(json!({
         "cursor": cursor.to_string(),
         "notificationRouting": notification_routing,
         "workspace": {
             "userId": auth.user_id,
             "username": auth.username,
+            "displayName": profile_display_name.filter(|n| !n.trim().is_empty()),
+            "avatarUrl": profile_avatar_url,
             "locationEnabled": state.config.location_enabled,
         },
         "bots": bots,
