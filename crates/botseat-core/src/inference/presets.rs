@@ -16,6 +16,7 @@ pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 
 /// Returns `true` when `provider_id` or `base_url` targets OpenCode Console / Zen / Go.
 pub fn is_opencode_provider(provider_id: &str, base_url: &str) -> bool {
+    let provider_id = provider_template_id(provider_id);
     if provider_id == "opencode" || provider_id.starts_with("opencode-") {
         return true;
     }
@@ -880,6 +881,26 @@ pub fn find_preset(id: &str) -> Option<&'static ProviderPresetSpec> {
     INFERENCE_PROVIDER_PRESETS.iter().find(|p| p.id == id)
 }
 
+/// Profiles persist their template key and independent UUID in the existing provider ID.
+/// Only use the template key for vendor behavior. Credentials and selections use the full ID.
+pub fn provider_template_id(id: &str) -> &str {
+    if let Some((key, suffix)) = id.rsplit_once('.')
+        && suffix.len() == 32
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        && (find_preset(key).is_some() || find_builtin_provider(key).is_some())
+    {
+        return key;
+    }
+    // Older profiles used the preset ID with an optional wire protocol suffix.
+    if let Some((key, suffix)) = id.rsplit_once('-')
+        && matches!(suffix, "chat" | "responses" | "anthropic")
+        && find_preset(key).is_some()
+    {
+        return key;
+    }
+    id
+}
+
 pub const fn generic_icon_for_api(api: InferenceApiFormat) -> &'static str {
     match api {
         InferenceApiFormat::OpenaiCompletions => "generic-openai-chat",
@@ -1116,6 +1137,28 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("preset {} invalid url {}: {}", p.id, url, e));
         }
+    }
+
+    #[test]
+    fn profiles_use_template_behavior_without_changing_custom_ids() {
+        for key in BUILTIN_CHAT_PROVIDERS
+            .iter()
+            .map(|b| b.id)
+            .chain(INFERENCE_PROVIDER_PRESETS.iter().map(|p| p.id))
+        {
+            let id = format!("{key}.{}", uuid::Uuid::new_v4().simple());
+            validate_provider_id(&id).unwrap();
+            assert_eq!(provider_template_id(&id), key);
+        }
+        assert_eq!(
+            provider_template_id("magpie-local-responses"),
+            "magpie-local"
+        );
+        assert_eq!(
+            provider_template_id("custom-office-responses"),
+            "custom-office-responses"
+        );
+        assert_eq!(provider_template_id("openai.proxy"), "openai.proxy");
     }
 
     #[test]

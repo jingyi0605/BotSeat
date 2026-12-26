@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use botseat_core::inference::{
     InferenceApiFormat, InferenceFallbackRecord, ModelErrorCategory, ModelErrorClassification,
-    ReasoningLevel,
+    ReasoningLevel, provider_template_id,
 };
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
@@ -346,7 +346,7 @@ impl RoutedLlmGateway {
             return false;
         }
         let is_subscription_provider = matches!(
-            req.provider_id.as_str(),
+            provider_template_id(&req.provider_id),
             "openai-codex" | "claude-code" | "google-ai-ultra"
         );
         let is_subscription_protocol = matches!(
@@ -372,7 +372,7 @@ impl RoutedLlmGateway {
         // multi-vendor protocols through `pi-model-bridge` (wrapping MIT `@mariozechner/pi-ai`)
         let has_cross_provider_thinking = Self::has_cross_provider_thinking(req);
         let is_subscription_or_builtin = matches!(
-            req.provider_id.as_str(),
+            provider_template_id(&req.provider_id),
             "openai-codex" | "claude-code" | "anthropic" | "openai" | "openrouter"
         );
         if has_cross_provider_thinking
@@ -429,7 +429,7 @@ impl ModelStreamGateway for RoutedLlmGateway {
     ) -> Result<Vec<DiscoveredModel>, GatewayError> {
         if !self.is_enterprise
             && let Some(bridge) = &self.pi_bridge
-            && matches!(provider_id, "google-ai-ultra")
+            && provider_template_id(provider_id) == "google-ai-ultra"
             && let Ok(models) = bridge
                 .list_models(provider_id, api_format, base_url, auth)
                 .await

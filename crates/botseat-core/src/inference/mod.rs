@@ -15,7 +15,7 @@ pub use presets::{
     ProviderAuthKind, ProviderEndpointSet, ProviderGroup, ProviderKeyPolicy, ProviderPresetSpec,
     derive_custom_provider_id, derive_preset_provider_id, find_builtin_provider, find_preset,
     generic_icon_for_api, is_opencode_provider, normalize_and_validate_base_url,
-    resolve_opencode_models_url, validate_provider_id,
+    provider_template_id, resolve_opencode_models_url, validate_provider_id,
 };
 pub use reasoning::{
     DEFAULT_COMPACTION_THRESHOLD_PERCENT, DEFAULT_REASONING_LEVEL,

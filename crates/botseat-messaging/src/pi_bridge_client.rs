@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use botseat_core::inference::{
-    InferenceApiFormat, ModelErrorCategory, classify_model_error, sanitize_error_message,
+    InferenceApiFormat, ModelErrorCategory, classify_model_error, provider_template_id,
+    sanitize_error_message,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -155,7 +156,7 @@ impl PiBridgeGateway {
     ) -> Result<Value, GatewayError> {
         let (sock, _lease) = self.resolve_socket_and_lease().await?;
         let payload = serde_json::to_vec(&json!({
-            "providerId": provider_id,
+            "providerId": provider_template_id(provider_id),
             "redirectUri": redirect_uri,
             "state": state,
         }))
@@ -186,7 +187,7 @@ impl ModelStreamGateway for PiBridgeGateway {
         let (sock, lease) = self.resolve_socket_and_lease().await?;
 
         let payload = json!({
-            "providerId": req.provider_id,
+            "providerId": provider_template_id(&req.provider_id),
             "apiFormat": req.api_format.as_str(),
             "baseUrl": req.base_url,
             "modelId": req.model_id,
@@ -350,9 +351,11 @@ impl ModelStreamGateway for PiBridgeGateway {
         _auth: &ProviderAuthMaterial,
     ) -> Result<Vec<DiscoveredModel>, GatewayError> {
         let (sock, _lease) = self.resolve_socket_and_lease().await?;
-        let payload = serde_json::to_vec(&json!({ "providerId": provider_id })).map_err(|e| {
-            GatewayError::simple(ModelErrorCategory::TransientNetwork, e.to_string())
-        })?;
+        let payload =
+            serde_json::to_vec(&json!({ "providerId": provider_template_id(provider_id) }))
+                .map_err(|e| {
+                    GatewayError::simple(ModelErrorCategory::TransientNetwork, e.to_string())
+                })?;
         let (status, body) = unix_http_request(&sock, "POST", "/v1/models", Some(&payload)).await?;
         if status >= 400 {
             return Err(GatewayError::simple(

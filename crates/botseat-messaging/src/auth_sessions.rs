@@ -9,6 +9,7 @@
 //!   `refresh_token` rotation (with RFC 9449 DPoP proof & `peruserquota` scope enforcement for
 //!   `google-ai-ultra`). ZERO fake tokens or placeholder URLs!
 
+use botseat_core::inference::provider_template_id;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -195,7 +196,10 @@ impl AuthSessionManager {
         provider_id: &str,
     ) -> Result<OAuthProviderConfig, String> {
         let overrides = self.oauth_overrides.lock().await;
-        if let Some(cfg) = overrides.get(provider_id) {
+        if let Some(cfg) = overrides
+            .get(provider_id)
+            .or_else(|| overrides.get(provider_template_id(provider_id)))
+        {
             return Ok(cfg.clone());
         }
         drop(overrides);
@@ -271,7 +275,7 @@ impl AuthSessionManager {
             .as_ref()
             .and_then(|c| c.powered_by.clone())
             .or_else(|| {
-                if provider_id == "google-ai-ultra" {
+                if provider_template_id(provider_id) == "google-ai-ultra" {
                     Some("pi".to_owned())
                 } else {
                     None
@@ -323,7 +327,7 @@ impl AuthSessionManager {
                 if cfg.use_dpop {
                     rec.dpop_key = Some(generate_dpop_jwk()?);
                 }
-                if provider_id == "google-ai-ultra" {
+                if provider_template_id(provider_id) == "google-ai-ultra" {
                     rec.push_notice(
                         "Google AI Ultra uses peruserquota scope and RFC 9449 DPoP binding",
                         Some("https://ai.google.dev/gemini-api/terms".to_owned()),

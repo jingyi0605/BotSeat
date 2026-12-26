@@ -2,6 +2,7 @@
 //! authorization-code exchange & refresh-token rotation, and local subscription credential
 //! import validation (`FP-062`).
 
+use botseat_core::inference::provider_template_id;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -198,7 +199,7 @@ pub struct OAuthProviderConfig {
 /// Resolve the real built-in OAuth configuration for supported subscription providers.
 /// Rejects unknown providers cleanly (zero fake/placeholder endpoints).
 pub fn default_oauth_provider_config(provider_id: &str) -> Result<OAuthProviderConfig, String> {
-    match provider_id {
+    match provider_template_id(provider_id) {
         "openai-codex" => Ok(OAuthProviderConfig {
             provider_id: "openai-codex".to_owned(),
             client_id: std::env::var("BOTSEAT_OPENAI_CODEX_OAUTH_CLIENT_ID")
@@ -599,7 +600,7 @@ pub fn validate_imported_subscription_credentials(
         ));
     }
 
-    if provider_id == "google-ai-ultra" {
+    if provider_template_id(provider_id) == "google-ai-ultra" {
         let refresh = creds
             .get("refresh")
             .or_else(|| creds.get("refreshToken"))

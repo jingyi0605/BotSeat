@@ -572,3 +572,148 @@ async fn sidebar_layout_persists_pins_and_sections_with_version_conflicts() {
         2
     );
 }
+
+#[tokio::test]
+async fn provider_profiles_keep_credentials_catalogs_and_selection_independent() {
+    let app = TestApp::new_personal().await;
+    let bearer = setup_bearer(&app).await;
+    let request = |method: Method, uri: &str, body: serde_json::Value| {
+        app.send(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let router = axum::Router::new()
+            .route("/v1/models", axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                let model = match headers[header::AUTHORIZATION].to_str().unwrap() {
+                    "Bearer key-a" => "model-a",
+                    "Bearer key-b" => "model-b",
+                    _ => "model-c",
+                };
+                axum::Json(json!({"data":[{"id":model}]}))
+            }))
+            .route("/v1/chat/completions",axum::routing::post(|headers: axum::http::HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer key-a");
+                assert_eq!(body["model"], "model-a");
+                ([(header::CONTENT_TYPE,"text/event-stream")],"data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n")
+            }))
+            .route("/token",axum::routing::post(|| async {
+                axum::Json(json!({"access_token":"fixture","refresh_token":"fixture","expires_in":3600}))
+            }));
+        axum::serve(listener, router).await.unwrap();
+    });
+    let path = "/api/v0/inference-providers";
+    let payload = |key: &str| json!({"name":"Studio","presetId":"magpie-local","apiKey":key,"baseUrl":format!("{base}/v1")});
+    let a = response_json(request(Method::POST, path, payload("key-a")).await).await;
+    let b = response_json(request(Method::POST, path, payload("key-b")).await).await;
+    assert_eq!(a["presetId"], "magpie-local", "{a}");
+    assert_ne!(a["id"], b["id"]);
+    assert_eq!(a["models"][0]["id"], "model-a", "{a}");
+    assert_eq!(b["models"][0]["id"], "model-b");
+    let aid = a["id"].as_str().unwrap();
+    let bid = b["id"].as_str().unwrap();
+    for (id, model) in [(bid, "model-b"), (aid, "model-a")] {
+        let selection = json!({"providerId":id,"modelId":model,"reasoning":"off"});
+        let saved = response_json(
+            request(
+                Method::PATCH,
+                "/api/v0/server-settings/inference",
+                selection,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(saved["providerId"], id, "{saved}");
+    }
+    let mut edit = payload("key-c");
+    edit["providerId"] = json!(bid);
+    let changed = response_json(request(Method::POST, path, edit).await).await;
+    assert_eq!(changed["id"], bid);
+    let view = response_json(
+        request(
+            Method::GET,
+            &format!("/api/v0/server-settings?provider={bid}"),
+            json!(null),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(view["inference"]["providerId"], aid);
+    assert_eq!(view["models"][0]["id"], "model-c");
+    assert_eq!(
+        view["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["presetId"] == "magpie-local" && p["icon"] == "magpie")
+            .count(),
+        2
+    );
+    assert!(!view.to_string().contains("key-c"));
+    let probe = response_json(
+        request(
+            Method::POST,
+            "/api/v0/server-settings/inference/test",
+            json!({}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(probe["ok"], true, "{probe}");
+    assert_eq!(
+        request(Method::DELETE, &format!("{path}/{bid}"), json!(null))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let repo = botseat_db::InferenceProviderRepo::new(app.pool.clone());
+    assert!(repo.get(bid).await.unwrap().is_none());
+    assert!(repo.get(aid).await.unwrap().unwrap().enabled);
+
+    let mut cfg = botseat_messaging::default_oauth_provider_config("openai-codex").unwrap();
+    cfg.token_url = format!("{base}/token");
+    app.state
+        .model_gateway
+        .auth_sessions
+        .set_oauth_provider_override(cfg)
+        .await;
+    for (template, method) in [("openai", "api_key"), ("openai-codex", "oauth")] {
+        let mut ids = std::collections::HashSet::new();
+        for name in ["Office", "Home"] {
+            let start = response_json(
+                request(
+                    Method::POST,
+                    &format!("{path}/{template}/auth-sessions"),
+                    json!({"method":method,"createProfile":true}),
+                )
+                .await,
+            )
+            .await;
+            let sid = start["sessionId"].as_str().unwrap();
+            let result = response_json(
+                request(
+                    Method::POST,
+                    &format!("/api/v0/inference-provider-auth-sessions/{sid}/respond"),
+                    json!({"value":"fixture","profileName":name}),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(result["status"], "connected", "{result}");
+            let id = result["providerId"].as_str().unwrap();
+            assert_ne!(id, template);
+            assert!(ids.insert(id.to_owned()));
+            assert_eq!(repo.get(id).await.unwrap().unwrap().display_name, name);
+        }
+        assert!(repo.get(template).await.unwrap().is_none());
+    }
+    server.abort();
+}

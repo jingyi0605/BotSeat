@@ -10,9 +10,9 @@ use axum::http::StatusCode;
 use botseat_core::inference::{
     BOTSEAT_NO_AUTH_KEY, BUILTIN_CHAT_PROVIDERS, INFERENCE_PROVIDER_PRESETS, InferenceApiFormat,
     ModelErrorCategory, OPENCODE_SESSION_HEADER, ProviderAuthKind, ReasoningLevel,
-    derive_custom_provider_id, derive_preset_provider_id, find_builtin_provider, find_preset,
-    generic_icon_for_api, is_opencode_provider, normalize_and_validate_base_url,
-    validate_compaction_threshold_percent, validate_context_window_limit, validate_reasoning_level,
+    find_builtin_provider, find_preset, generic_icon_for_api, is_opencode_provider,
+    normalize_and_validate_base_url, provider_template_id, validate_compaction_threshold_percent,
+    validate_context_window_limit, validate_reasoning_level,
 };
 use botseat_core::model_governance::WorkspaceModelGuard;
 use botseat_core::models::InferenceProvider;
@@ -59,7 +59,7 @@ pub async fn get_server_settings(
     let settings_repo = ModelSettingsRepo::new(state.pool.clone());
 
     let stored = provider_repo.list().await?;
-    let stored_map: HashMap<String, InferenceProvider> =
+    let stored_map: BTreeMap<String, InferenceProvider> =
         stored.into_iter().map(|p| (p.id.clone(), p)).collect();
 
     let mut providers_view = Vec::new();
@@ -68,6 +68,8 @@ pub async fn get_server_settings(
         let connected = rec.is_some_and(|r| r.credentials_enc.is_some() && r.enabled);
         providers_view.push(json!({
             "id": b.id,
+            "presetId": b.id,
+            "configured": rec.is_some(),
             "displayName": b.display_name,
             "apiFormat": b.default_api.as_str(),
             "baseUrl": rec.map(|r| r.base_url.as_str()).unwrap_or(b.base_url),
@@ -81,24 +83,29 @@ pub async fn get_server_settings(
         }));
     }
     for rec in stored_map.values() {
-        if rec.is_custom {
-            let api = InferenceApiFormat::parse(&rec.api_format)
-                .unwrap_or(InferenceApiFormat::OpenaiCompletions);
-            let icon = find_preset(&rec.id)
-                .map(|p| p.icon)
-                .unwrap_or_else(|| generic_icon_for_api(api));
-            providers_view.push(json!({
-                "id": rec.id,
-                "displayName": rec.display_name,
-                "apiFormat": rec.api_format,
-                "baseUrl": rec.base_url,
-                "icon": icon,
-                "authKind": rec.auth_kind,
-                "isCustom": true,
-                "connected": rec.enabled && (rec.credentials_enc.is_some() || rec.auth_kind == "none"),
-                "enabled": rec.enabled,
-            }));
+        if find_builtin_provider(&rec.id).is_some() {
+            continue;
         }
+        let template_id = provider_template_id(&rec.id);
+        let builtin = find_builtin_provider(template_id);
+        let preset = find_preset(template_id);
+        let api = InferenceApiFormat::parse(&rec.api_format)
+            .unwrap_or(InferenceApiFormat::OpenaiCompletions);
+        providers_view.push(json!({
+            "id": rec.id,
+            "presetId": preset.map(|p| p.id).or_else(|| builtin.map(|b| b.id)),
+            "configured": true,
+            "displayName": rec.display_name,
+            "apiFormat": rec.api_format,
+            "baseUrl": rec.base_url,
+            "icon": preset.map(|p| p.icon).or_else(|| builtin.map(|b| b.icon)).unwrap_or_else(|| generic_icon_for_api(api)),
+            "authKind": rec.auth_kind,
+            "poweredBy": builtin.and_then(|b| b.powered_by),
+            "recommendedModels": builtin.map(|b| b.recommended_models).unwrap_or_default(),
+            "isCustom": rec.is_custom,
+            "connected": rec.enabled && (rec.credentials_enc.is_some() || rec.auth_kind == "none"),
+            "enabled": rec.enabled,
+        }));
     }
 
     let inference = settings_repo.get_inference_selection().await?;
@@ -125,6 +132,7 @@ pub async fn get_server_settings(
 #[serde(rename_all = "camelCase")]
 pub struct AddInferenceProviderRequest {
     pub preset_id: Option<String>,
+    pub provider_id: Option<String>,
     pub name: Option<String>,
     pub api_format: Option<String>,
     pub base_url: Option<String>,
@@ -137,6 +145,10 @@ pub struct AddInferenceProviderRequest {
     pub skip_discovery: bool,
     #[serde(default)]
     pub account_slots: Option<Vec<AccountSlot>>,
+}
+
+fn new_profile_id(template_id: &str) -> String {
+    format!("{template_id}.{}", uuid::Uuid::new_v4().simple())
 }
 
 async fn discover_catalog(
@@ -177,58 +189,79 @@ pub async fn post_inference_provider(
         "inference_providers",
     )?;
 
-    let (provider_id, display_name, api_format, base_url, no_auth) =
-        if let Some(preset_id) = req.preset_id.as_deref() {
-            let preset = find_preset(preset_id).ok_or_else(|| {
-                ApiError::bad_request(
-                    "unknown_preset",
-                    format!("Unknown inference provider preset '{preset_id}'"),
-                )
-            })?;
-            let api = match req.api_format.as_deref() {
-                Some(raw) => InferenceApiFormat::parse(raw)?,
-                None => preset.endpoints.default_api(),
-            };
-            let id = derive_preset_provider_id(preset, api)?;
-            let raw_url = req
-                .base_url
-                .as_deref()
-                .or_else(|| preset.endpoints.url_for(api))
-                .ok_or_else(|| {
-                    ApiError::bad_request("invalid_base_url", "Preset does not declare baseUrl")
-                })?;
-            let effective_no_auth = req.no_auth || (preset.no_key() && api.is_openai_family());
-            let clean_url = normalize_and_validate_base_url(raw_url, api, effective_no_auth)?;
-            let display = req
-                .name
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(preset.name)
-                .to_owned();
-            (id, display, api, clean_url, effective_no_auth)
-        } else {
-            let name = req
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ApiError::bad_request(
-                        "invalid_provider_name",
-                        "Custom provider requires 'name' or 'presetId'",
-                    )
-                })?;
-            let api = match req.api_format.as_deref() {
-                Some(raw) => InferenceApiFormat::parse(raw)?,
-                None => InferenceApiFormat::OpenaiCompletions,
-            };
-            let raw_url = req.base_url.as_deref().ok_or_else(|| {
-                ApiError::bad_request("invalid_base_url", "Custom provider requires 'baseUrl'")
-            })?;
-            let clean_url = normalize_and_validate_base_url(raw_url, api, req.no_auth)?;
-            let id = derive_custom_provider_id(name)?;
-            (id, name.to_owned(), api, clean_url, req.no_auth)
-        };
+    let repo = InferenceProviderRepo::new(state.pool.clone());
+    let preset = req.preset_id.as_deref().and_then(find_preset);
+    let builtin = req.preset_id.as_deref().and_then(find_builtin_provider);
+    if req.preset_id.is_some() && preset.is_none() && builtin.is_none() {
+        return Err(ApiError::bad_request(
+            "unknown_preset",
+            "Unknown provider template",
+        ));
+    }
+    let api_format = req
+        .api_format
+        .as_deref()
+        .map(InferenceApiFormat::parse)
+        .transpose()?
+        .or_else(|| preset.map(|p| p.endpoints.default_api()))
+        .or_else(|| builtin.map(|b| b.default_api))
+        .unwrap_or(InferenceApiFormat::OpenaiCompletions);
+    let default_url = if let Some(p) = preset {
+        Some(p.endpoints.url_for(api_format).ok_or_else(|| {
+            ApiError::bad_request(
+                "unsupported_preset_protocol",
+                "Protocol is unavailable for this template",
+            )
+        })?)
+    } else if let Some(b) = builtin {
+        if b.auth_kind != ProviderAuthKind::ApiKey || b.default_api != api_format || req.no_auth {
+            return Err(ApiError::bad_request(
+                "invalid_auth_method",
+                "Use the built-in provider's authentication method and protocol",
+            ));
+        }
+        Some(b.base_url)
+    } else {
+        None
+    };
+    let display_name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| preset.map(|p| p.name))
+        .or_else(|| builtin.map(|b| b.display_name))
+        .ok_or_else(|| {
+            ApiError::bad_request("invalid_provider_name", "Custom provider requires a name")
+        })?
+        .to_owned();
+    let no_auth =
+        req.no_auth || preset.is_some_and(|p| p.no_key() && api_format.is_openai_family());
+    let raw_url = req.base_url.as_deref().or(default_url).ok_or_else(|| {
+        ApiError::bad_request("invalid_base_url", "Custom provider requires 'baseUrl'")
+    })?;
+    let base_url = normalize_and_validate_base_url(raw_url, api_format, no_auth)?;
+
+    // Only an explicit reconnect may replace an existing profile.
+    let provider_id = if let Some(id) = req.provider_id {
+        let existing = repo
+            .get(&id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("provider_not_found", "Provider not found"))?;
+        let key = provider_template_id(&id);
+        let stored_preset = find_preset(key)
+            .map(|p| p.id)
+            .or_else(|| find_builtin_provider(key).map(|b| b.id));
+        if stored_preset != req.preset_id.as_deref() || (!existing.is_custom && builtin.is_none()) {
+            return Err(ApiError::bad_request(
+                "provider_template_mismatch",
+                "Provider template cannot change on reconnect",
+            ));
+        }
+        id
+    } else {
+        new_profile_id(req.preset_id.as_deref().unwrap_or("custom"))
+    };
 
     let auth_kind = if no_auth {
         ProviderAuthKind::None
@@ -259,7 +292,6 @@ pub async fn post_inference_provider(
     };
 
     let now = Utc::now();
-    let repo = InferenceProviderRepo::new(state.pool.clone());
     let mut record = InferenceProvider {
         id: provider_id.clone(),
         display_name: display_name.clone(),
@@ -268,7 +300,7 @@ pub async fn post_inference_provider(
         auth_kind: auth_kind.as_str().to_owned(),
         credentials_enc: None,
         models_json: serde_json::to_value(&discovered_models).unwrap_or_else(|_| json!([])),
-        is_custom: true,
+        is_custom: builtin.is_none(),
         enabled: true,
         created_at: now,
         updated_at: now,
@@ -297,6 +329,7 @@ pub async fn post_inference_provider(
         StatusCode::CREATED,
         Json(json!({
             "id": record.id,
+            "presetId": req.preset_id,
             "displayName": record.display_name,
             "apiFormat": record.api_format,
             "baseUrl": record.base_url,
@@ -656,6 +689,8 @@ pub struct StartAuthSessionRequest {
     #[serde(default = "default_auth_method")]
     pub method: String,
     pub redirect_uri: Option<String>,
+    #[serde(default)]
+    pub create_profile: bool,
 }
 
 fn default_auth_method() -> String {
@@ -675,6 +710,7 @@ pub async fn start_auth_session(
     let req = body.map(|Json(v)| v).unwrap_or(StartAuthSessionRequest {
         method: default_auth_method(),
         redirect_uri: None,
+        create_profile: false,
     });
     let method = match req.method.trim().to_ascii_lowercase().as_str() {
         "api_key" => AuthMethod::ApiKey,
@@ -687,6 +723,19 @@ pub async fn start_auth_session(
         }
     };
 
+    let provider_id = if req.create_profile {
+        let template = find_builtin_provider(&provider_id)
+            .ok_or_else(|| ApiError::bad_request("unknown_preset", "Unknown built-in provider"))?;
+        if template.auth_kind.as_str() != req.method.trim().to_ascii_lowercase() {
+            return Err(ApiError::bad_request(
+                "invalid_auth_method",
+                "Unsupported authentication method for this template",
+            ));
+        }
+        new_profile_id(template.id)
+    } else {
+        provider_id
+    };
     let view = state
         .model_gateway
         .auth_sessions
@@ -728,6 +777,7 @@ pub struct RespondAuthSessionRequest {
     pub credentials: Option<Value>,
     #[serde(default)]
     pub discover_models: bool,
+    pub profile_name: Option<String>,
 }
 
 /// `POST /api/v0/inference-provider-auth-sessions/:sid/respond`
@@ -747,8 +797,14 @@ pub async fn respond_auth_session(
         .map_err(|e| ApiError::bad_request("auth_session_error", e))?;
     let mut view = outcome.view;
     if let Some(creds) = outcome.credentials {
-        let prepared =
-            prepare_session_provider(&state, &view.provider_id, creds, req.discover_models).await;
+        let prepared = prepare_session_provider(
+            &state,
+            &view.provider_id,
+            creds,
+            req.discover_models,
+            req.profile_name.as_deref(),
+        )
+        .await;
         let _completion = sessions.lock_completion(&sid).await.ok_or_else(|| {
             ApiError::not_found("auth_session_not_found", "Auth session not found")
         })?;
@@ -778,6 +834,7 @@ async fn prepare_session_provider(
     provider_id: &str,
     creds: Value,
     discover_models: bool,
+    profile_name: Option<&str>,
 ) -> ApiResult<InferenceProvider> {
     let repo = InferenceProviderRepo::new(state.pool.clone());
     let mut record = match repo.get(provider_id).await? {
@@ -792,12 +849,16 @@ async fn prepare_session_provider(
             record
         }
         None => {
-            let builtin = find_builtin_provider(provider_id)
+            let builtin = find_builtin_provider(provider_template_id(provider_id))
                 .ok_or_else(|| ApiError::not_found("provider_not_found", "Provider not found"))?;
             let now = Utc::now();
             InferenceProvider {
-                id: builtin.id.to_owned(),
-                display_name: builtin.display_name.to_owned(),
+                id: provider_id.to_owned(),
+                display_name: profile_name
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(builtin.display_name)
+                    .to_owned(),
                 api_format: builtin.default_api.as_str().to_owned(),
                 base_url: builtin.base_url.to_owned(),
                 auth_kind: builtin.auth_kind.as_str().to_owned(),

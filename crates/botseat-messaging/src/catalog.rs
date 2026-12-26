@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use botseat_core::inference::{
     BOTSEAT_CLIENT_USER_AGENT, BOTSEAT_NO_AUTH_KEY, InferenceApiFormat, ModelErrorCategory,
-    ReasoningLevel, classify_model_error, find_preset, is_opencode_provider,
+    ReasoningLevel, classify_model_error, find_preset, is_opencode_provider, provider_template_id,
     resolve_opencode_models_url, sanitize_error_message,
 };
 use futures_util::StreamExt;
@@ -100,6 +100,7 @@ pub async fn discover_provider_models(
     base_url: &str,
     auth: &ProviderAuthMaterial,
 ) -> Result<Vec<DiscoveredModel>, GatewayError> {
+    let provider_id = provider_template_id(provider_id);
     // Hard requirement: `google-ai-ultra` reads plan catalog directly and NEVER queries `/v1beta/models`
     if provider_id == "google-ai-ultra" || api_format == InferenceApiFormat::GoogleInteractions {
         return Ok(google_ai_ultra_plan_catalog());
