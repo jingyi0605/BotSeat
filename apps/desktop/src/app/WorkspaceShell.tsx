@@ -115,6 +115,7 @@ import {
   matchesShortcutBinding,
   type KeyboardShortcutsView,
 } from "../lib/shortcuts";
+import { dockAvatarDataUrl } from "../lib/dock-avatars";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
 import type { BotSummary, InspectorTarget, PreviewDocumentTarget } from "../lib/types";
 import { useAuth } from "../stores/auth";
@@ -352,6 +353,31 @@ function DesktopOverlayBridge({
     };
   }, [api, session]);
 
+  // Uploaded Bot avatars as small data URLs: the floating BotDock windows have no session to fetch them.
+  const [dockAvatars, setDockAvatars] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (isHostedWeb || !session || !snapshot) return;
+    let cancelled = false;
+    void (async () => {
+      const found: Record<string, string> = {};
+      for (const b of snapshot.bots) {
+        if (!b.avatarUrl) continue;
+        const dataUrl = await dockAvatarDataUrl(b.avatarUrl, session.serverUrl, session.token ?? null);
+        if (dataUrl) found[b.id] = dataUrl;
+      }
+      if (cancelled) return;
+      setDockAvatars((prev) => {
+        const same =
+          Object.keys(found).length === Object.keys(prev).length &&
+          Object.entries(found).every(([id, url]) => prev[id] === url);
+        return same ? prev : found;
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isHostedWeb, session, snapshot]);
+
   // Publish active account roster & BotDock state to Rust host
   useEffect(() => {
     if (isHostedWeb || !session || !snapshot) return;
@@ -390,6 +416,9 @@ function DesktopOverlayBridge({
           goals,
           running: b.status === "running" || activeBotIds.has(b.id),
           channelId: directChan?.id ?? null,
+          icon: b.icon ?? null,
+          color: b.color ?? null,
+          avatarDataUrl: dockAvatars[b.id] ?? null,
         };
       })
       .filter((item) => item.messages + item.goals > 0);
@@ -403,6 +432,9 @@ function DesktopOverlayBridge({
         snapshot.channels.find(
           (c) => c.kind === "direct" && (c.name === b.name || c.id.includes(b.id)),
         )?.id ?? null,
+      icon: b.icon ?? null,
+      color: b.color ?? null,
+      avatarDataUrl: dockAvatars[b.id] ?? null,
     }));
 
     const actionCount = activity?.needsMeCount ?? 0;
@@ -423,7 +455,7 @@ function DesktopOverlayBridge({
         anyRunning: visibleActiveRuns.length > 0,
       })
       .catch(() => {});
-  }, [bridge, isHostedWeb, session, snapshot, activity, unreadByChannel, locale, appearance]);
+  }, [bridge, isHostedWeb, session, snapshot, activity, unreadByChannel, locale, appearance, dockAvatars]);
 
   // Clear overlays on unmount, sign-out, or page reload to enforce instant accountEpoch revocation
   useEffect(() => {
@@ -595,10 +627,15 @@ function DesktopOverlayBridge({
                 });
               }
               await curApi.createOutcomeIntake(
-                payload.content || "BotDock Outcome",
+                payload.content,
                 botName,
                 uploaded,
-                { botId: payload.botId, clientRequestId: payload.nonce },
+                {
+                  botId: payload.botId,
+                  botSpecified: payload.botSpecified,
+                  clientRequestId: payload.nonce,
+                  kind: "auto",
+                },
               );
               for (const att of payload.stagedAttachments) {
                 await bridge.durableSendDiscardStaged(scope, att.stagingId).catch(() => {});

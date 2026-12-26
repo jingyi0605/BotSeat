@@ -192,10 +192,24 @@ describe("Spec 012 Phase 4 — ScreenBot & BotDock Native Collaboration Surfaces
 
     const capsule = screen.getByTestId("botdock-capsule-surface");
     expect(capsule).toBeInTheDocument();
-    // Yellow action & blue review badges both route to Outcomes
-    fireEvent.click(screen.getByRole("button", { name: "Pending decisions" }));
-    fireEvent.click(screen.getByRole("button", { name: "Pending review" }));
-    expect(onOpenGoals).toHaveBeenCalledTimes(2);
+    // One goals entry carries the yellow (decide / act) and blue (review) badges and routes to Outcomes
+    const goals = screen.getByRole("button", {
+      name: "Goals, Pending decisions: 2, Pending review: 1",
+    });
+    expect(goals).toHaveTextContent("2");
+    expect(goals).toHaveTextContent("1");
+    fireEvent.click(goals);
+    expect(onOpenGoals).toHaveBeenCalledTimes(1);
+    // The Bot avatar carries its unread badge; the planet button opens the composer
+    expect(
+      screen.getByRole("button", { name: "Atlas, Unread messages: 3, Goals: 1" }),
+    ).toHaveTextContent("3");
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Click to open quick composer, Bot activity in progress",
+      }),
+    );
+    expect(onOpenBot).toHaveBeenCalledWith(null);
 
     fireEvent.contextMenu(capsule);
     expect(screen.getByTestId("botdock-context-menu")).toBeInTheDocument();
@@ -232,8 +246,11 @@ describe("Spec 012 Phase 4 — ScreenBot & BotDock Native Collaboration Surfaces
     expect(screen.getByTestId("botdock-composer-surface")).toBeInTheDocument();
     expect(screen.getByText("receipt.png")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("radio", { name: "Outcome" }));
-    fireEvent.change(screen.getByPlaceholderText(/Add instructions or context/), {
+    // Tab (or the mode pill) switches chat -> goal mode; the placeholder follows
+    const input = screen.getByPlaceholderText(/Add instructions or context/);
+    fireEvent.keyDown(input, { key: "Tab" });
+    expect(screen.getByRole("button", { name: "Note mode" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.change(screen.getByPlaceholderText(/Note mode/), {
       target: { value: "Verify Q4 receipt" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
@@ -294,10 +311,10 @@ describe("Spec 012 Phase 4 — ScreenBot & BotDock Native Collaboration Surfaces
       const url = String(input);
       calls.push({ url, init });
       if (url.endsWith("/api/v0/outcomes/intake")) {
-        return new Response(
-          JSON.stringify({ id: "out-1", title: "Deliver Q4", stage: "intake" }),
-          { status: 201, headers: { "Content-Type": "application/json" } },
-        );
+        return new Response(JSON.stringify({ id: "out-1", title: "Deliver Q4", stage: "intake" }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        });
       }
       return new Response(JSON.stringify({ text: "Summarize Q4 metrics" }), {
         status: 200,
@@ -346,7 +363,8 @@ describe("Spec 012 Phase 4 — ScreenBot & BotDock Native Collaboration Surfaces
     const stripComments = (src: string) =>
       src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
     const cjkRegex = /[\u4e00-\u9fff]/;
-    const forbiddenCreds = /(auth_store|readAuthToken|writeAuthToken|keyring|localStorage.*token|stores\/auth)/i;
+    const forbiddenCreds =
+      /(auth_store|readAuthToken|writeAuthToken|keyring|localStorage.*token|stores\/auth)/i;
 
     const files = Object.entries(ALL_SURFACE_SOURCES);
     expect(files.length).toBeGreaterThanOrEqual(4);

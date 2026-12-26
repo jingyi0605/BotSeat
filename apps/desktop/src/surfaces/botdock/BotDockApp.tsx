@@ -1,73 +1,45 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
-  type ClipboardEvent,
-  type KeyboardEvent,
   type MouseEvent,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import {
-  Clock,
-  FileText,
-  MessageSquare,
-  Paperclip,
-  Send,
-  Sparkles,
-  Target,
-  Upload,
-  X,
-} from "lucide-react";
-import {
-  Badge,
-  Button,
-  CountBadge,
-  IconButton,
-  SegmentedControl,
-  StatusDot,
-} from "../../components/ui";
+import { Clock, Target, Upload } from "lucide-react";
 import { translate, type AppMessageKey } from "../../i18n";
-import { formatByteSize } from "../../lib/attachments";
 import type { Locale } from "../../lib/theme";
+import { DockBotAvatar } from "./DockBotAvatar";
+import { DockComposer, useDockComposer, type DockComposerDelivery } from "./dock-composer";
+import {
+  formatSurfaceError,
+  isTauriRuntime,
+  type BotDockBotItem,
+  type BotDockDroppedFileItem,
+  type BotDockRosterItem,
+  type BotDockSendPayload,
+  type BotDockStateView,
+  type BotDockSurfaceKind,
+} from "./types";
 
-export type BotDockSurfaceKind = "dock" | "invitation" | "composer";
+export type {
+  BotDockBotItem,
+  BotDockDroppedFileItem,
+  BotDockRosterItem,
+  BotDockStateView,
+  BotDockSurfaceKind,
+} from "./types";
 
-export interface BotDockBotItem {
-  id: string;
-  name: string;
-  messages: number;
-  goals: number;
-  running?: boolean;
-  channelId?: string | null;
-}
+/** Avatars stacked in the capsule; the rest collapse into a "+N" chip. */
+const MAX_VISIBLE_BOTS = 4;
+/** A press that moves farther than this is a drag of the capsule, not a click. */
+const DRAG_THRESHOLD = 4;
 
-export interface BotDockRosterItem {
-  id: string;
-  name: string;
-  title?: string | null;
-  isPrimary?: boolean;
-  channelId?: string | null;
-}
-
-export interface BotDockStateView {
-  accountScope: string;
-  locale: Locale;
-  appearance: string;
-  bots: BotDockBotItem[];
-  roster: BotDockRosterItem[];
-  outcomes?: { action: number; review: number } | null;
-  anyRunning?: boolean;
-}
-
-export interface BotDockDroppedFileItem {
-  id: string;
-  fileName: string;
-  mimeType: string;
-  byteSize: number;
-}
+const badgeText = (count: number) => (count > 99 ? "99+" : String(count));
 
 export interface BotDockAppProps {
   surface?: BotDockSurfaceKind;
@@ -79,28 +51,8 @@ export interface BotDockAppProps {
     action: "open_app" | "snooze" | "disable",
     snooze?: "5m" | "30m" | "1h" | "today",
   ) => void;
-  onSend?: (payload: {
-    botId: string;
-    mode: "chat" | "outcome";
-    content: string;
-    droppedIds: string[];
-  }) => Promise<void> | void;
+  onSend?: (payload: BotDockSendPayload) => Promise<void> | void;
   onCloseComposer?: () => void;
-}
-
-function isTauriRuntime(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
-
-function formatSurfaceError(err: unknown, fallback: string): string {
-  if (typeof err === "string" && err.trim()) return err;
-  if (err instanceof Error && err.message.trim()) return err.message;
-  if (err && typeof err === "object") {
-    const rec = err as Record<string, unknown>;
-    if (typeof rec.message === "string" && rec.message.trim()) return rec.message;
-    if (typeof rec.code === "string" && rec.code.trim()) return rec.code;
-  }
-  return fallback;
 }
 
 function resolveSurfaceParam(): BotDockSurfaceKind {
@@ -110,21 +62,35 @@ function resolveSurfaceParam(): BotDockSurfaceKind {
   return "dock";
 }
 
-const AVATAR_TONES = [
-  "var(--avatar-indigo)",
-  "var(--avatar-amber)",
-  "var(--avatar-orchid)",
-  "var(--avatar-teal)",
-];
+/**
+ * The dock windows follow the app's appearance: an explicit light/dark wins, anything else
+ * ("system") follows the operating system and keeps following it while it changes.
+ */
+function useDockTheme(appearance: string | undefined) {
+  useEffect(() => {
+    const root = document.documentElement;
+    if (appearance === "dark" || appearance === "light") {
+      root.dataset.theme = appearance;
+      return;
+    }
+    const query = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const apply = () => {
+      root.dataset.theme = query?.matches ? "dark" : "light";
+    };
+    apply();
+    query?.addEventListener("change", apply);
+    return () => query?.removeEventListener("change", apply);
+  }, [appearance]);
+}
 
 /**
- * Credential-free three-surface BotDock Liquid Glass application (Spec 012 Task 4.2, FP-087):
- * - `dock`: compact 44px capsule with red/yellow/blue badges, ResizeObserver inward resize,
- *   8ms host cursor-polling drag (`botdock_drag_start`/`end`), and native OS right-click menu.
- * - `invitation`: centered Liquid Glass file drop invitation wired to Tauri native `onDragDropEvent`
- *   with 80ms drag-leave debounce -> `botdock_dropped_files` (`O_NOFOLLOW` + magic-byte MIME).
- * - `composer`: focusable quick-send panel with Chat/Outcome switch and zero-JSON raw binary
- *   paste staging (`botdock_stage_inline_file`).
+ * The BotDock floating surfaces, laid out like the OutcomeGo dock:
+ * - `dock`: a glass capsule with the planet button, the Bots that have something waiting
+ *   (overlapped, red unread / yellow goal badges) and a goals entry. Drags with the host cursor
+ *   poller; a press that moved is never a click.
+ * - `invitation`: the file-drop panel wired to Tauri's native drag-and-drop events.
+ * - `composer`: the quick-send panel (`@Bot` picker, target chip, chat/goal mode, attachments).
+ *   Its window follows the panel's size.
  */
 export function BotDockApp({
   surface: surfaceProp,
@@ -138,19 +104,22 @@ export function BotDockApp({
 }: BotDockAppProps) {
   const surface = surfaceProp ?? resolveSurfaceParam();
   const [state, setState] = useState<BotDockStateView | null>(initialState);
-  const [droppedFiles, setDroppedFiles] = useState<BotDockDroppedFileItem[]>(initialDroppedFiles);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [messageShake, setMessageShake] = useState(false);
 
-  // Composer state
-  const [selectedBotId, setSelectedBotId] = useState<string>(initialState?.roster[0]?.id ?? "");
-  const [mode, setMode] = useState<"chat" | "outcome">("chat");
-  const [draft, setDraft] = useState("");
-  const [sending, setSending] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // The first Bot in the roster is the main Bot, the composer's default recipient.
+  const roster = useMemo<BotDockRosterItem[]>(() => {
+    const items = state?.roster ?? [];
+    return [...items].sort((a, b) => Number(b.isPrimary === true) - Number(a.isPrimary === true));
+  }, [state?.roster]);
+  const composer = useDockComposer(roster);
+  const { replaceAttachments, settle, fail } = composer;
 
-  const capsuleRef = useRef<HTMLDivElement | null>(null);
+  const frameRef = useRef<HTMLDivElement | null>(null);
   const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverSentRef = useRef(false);
+  const reportedRef = useRef("");
+  const suppressClickRef = useRef(false);
   const dragStateRef = useRef<{
     startX: number;
     startY: number;
@@ -159,34 +128,38 @@ export function BotDockApp({
     dragging: boolean;
   } | null>(null);
 
+  useDockTheme(state?.appearance);
+
   const locale: Locale = state?.locale === "en-US" ? "en-US" : "zh-CN";
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
 
   useEffect(() => {
     if (!initialState) return;
     setState(initialState);
-    setSelectedBotId((prev) => prev || initialState.roster[0]?.id || "");
   }, [initialState]);
 
   useEffect(() => {
-    if (initialDroppedFiles.length > 0) {
-      setDroppedFiles(initialDroppedFiles);
-    }
-  }, [initialDroppedFiles]);
+    if (initialDroppedFiles.length > 0) replaceAttachments(initialDroppedFiles);
+  }, [initialDroppedFiles, replaceAttachments]);
 
-  // Sync capsule content width dynamically via `botdock_resize` so inward anchoring works
-  useEffect(() => {
-    if (!isTauriRuntime() || surface !== "dock") return;
-    const el = capsuleRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver((entries) => {
-      const box = entries[0]?.contentRect;
-      if (!box) return;
-      const w = Math.max(120, Math.ceil(box.width));
-      const h = Math.max(44, Math.ceil(box.height));
+  // The host sizes the window to the surface's frame (capsule, or composer panel), so the window
+  // never shows more than what is drawn.
+  useLayoutEffect(() => {
+    if (!isTauriRuntime() || surface === "invitation") return;
+    const frame = frameRef.current;
+    if (!frame || typeof ResizeObserver === "undefined") return;
+    const report = () => {
+      const { width, height } = frame.getBoundingClientRect();
+      const w = Math.max(44, Math.ceil(width));
+      const h = Math.max(44, Math.ceil(height));
+      const key = `${surface}:${w}x${h}`;
+      if (key === reportedRef.current) return;
+      reportedRef.current = key;
       void invoke("botdock_resize", { width: w, height: h }).catch(() => {});
-    });
-    observer.observe(el);
+    };
+    report();
+    const observer = new ResizeObserver(report);
+    observer.observe(frame);
     return () => observer.disconnect();
   }, [surface]);
 
@@ -228,10 +201,10 @@ export function BotDockApp({
           if (paths.length > 0) {
             void invoke<BotDockDroppedFileItem[]>("botdock_dropped_files", { paths })
               .then((files) => {
-                if (!disposed) setDroppedFiles(files);
+                if (!disposed) replaceAttachments(files);
               })
               .catch((err) => {
-                if (!disposed) setErrorMsg(formatSurfaceError(err, t("botdockDeliveryFailed")));
+                if (!disposed) fail(formatSurfaceError(err, t("botdockDeliveryFailed")));
               });
           }
         }
@@ -250,7 +223,7 @@ export function BotDockApp({
       if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current);
       unlistenDrop?.();
     };
-  }, [surface, t]);
+  }, [surface, t, replaceAttachments, fail]);
 
   // State hydration + host events (with async disposal guard)
   useEffect(() => {
@@ -270,60 +243,43 @@ export function BotDockApp({
       });
     };
 
+    const applyState = (next: BotDockStateView | null) => setState(next);
+
     void invoke<{ state: BotDockStateView | null; droppedFiles: BotDockDroppedFileItem[] }>(
       "botdock_get_state",
     )
       .then((snap) => {
         if (disposed) return;
-        if (snap.state) {
-          setState(snap.state);
-          setSelectedBotId((prev) => prev || snap.state?.roster[0]?.id || "");
-          document.documentElement.dataset.theme =
-            snap.state.appearance === "dark" ? "dark" : "light";
-        }
-        if (snap.droppedFiles?.length) {
-          setDroppedFiles(snap.droppedFiles);
-        }
+        if (snap.state) applyState(snap.state);
+        if (snap.droppedFiles?.length) replaceAttachments(snap.droppedFiles);
       })
       .catch(() => {});
 
     bind<{ state: BotDockStateView | null; droppedFiles: BotDockDroppedFileItem[] }>(
       "botdock:state",
       (payload) => {
-        setState(payload.state);
-        if (payload.state) {
-          setSelectedBotId((prev) => prev || payload.state?.roster[0]?.id || "");
-          document.documentElement.dataset.theme =
-            payload.state.appearance === "dark" ? "dark" : "light";
-        }
-        if (payload.droppedFiles) {
-          setDroppedFiles(payload.droppedFiles);
-        }
+        applyState(payload.state);
+        if (payload.droppedFiles) replaceAttachments(payload.droppedFiles);
       },
     );
 
     bind<BotDockDroppedFileItem[]>("botdock:dropped-files", (payload) => {
-      setDroppedFiles(payload);
+      replaceAttachments(payload);
     });
 
     bind<{ ok: boolean; error?: string }>("botdock:delivery-result", (payload) => {
-      setSending(false);
-      if (payload.ok) {
-        setDraft("");
-        setDroppedFiles([]);
-        setErrorMsg(null);
-      } else {
-        setErrorMsg(payload.error || t("botdockDeliveryFailed"));
-      }
+      settle(payload.ok, payload.error);
     });
+
+    bind<{ botId: string }>("botdock:message-arrival", () => setMessageShake(true));
 
     return () => {
       disposed = true;
       for (const u of unlisteners) u();
     };
-  }, [t]);
+  }, [replaceAttachments, settle]);
 
-  // 8ms host cursor-polling drag handlers on capsule
+  // 8ms host cursor-polling drag handlers on the capsule
   useEffect(() => {
     if (!isTauriRuntime() || surface !== "dock") return;
 
@@ -331,8 +287,9 @@ export function BotDockApp({
       const ds = dragStateRef.current;
       if (!ds || ds.dragging) return;
       const dist = Math.hypot(ev.screenX - ds.startX, ev.screenY - ds.startY);
-      if (dist >= 4) {
+      if (dist >= DRAG_THRESHOLD) {
         ds.dragging = true;
+        suppressClickRef.current = true;
         void invoke("botdock_drag_start", {
           offsetX: ds.offsetX,
           offsetY: ds.offsetY,
@@ -358,6 +315,7 @@ export function BotDockApp({
 
   const handleCapsuleMouseDown = (e: MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0 || !isTauriRuntime()) return;
+    suppressClickRef.current = false;
     dragStateRef.current = {
       startX: e.screenX,
       startY: e.screenY,
@@ -365,6 +323,14 @@ export function BotDockApp({
       offsetY: e.clientY,
       dragging: false,
     };
+  };
+
+  // A press that dragged the capsule must not also activate the button it started on.
+  const swallowClickAfterDrag = (e: MouseEvent<HTMLDivElement>) => {
+    if (!suppressClickRef.current) return;
+    suppressClickRef.current = false;
+    e.preventDefault();
+    e.stopPropagation();
   };
 
   const triggerContextAction = (
@@ -403,96 +369,46 @@ export function BotDockApp({
     }
   };
 
-  const handleComposerClose = () => {
+  const handleFocusApp = () => {
+    onContextAction?.("open_app");
+    if (isTauriRuntime()) {
+      void invoke("botdock_focus_app").catch(() => {});
+    }
+  };
+
+  const handleComposerClose = useCallback(() => {
     onCloseComposer?.();
     if (isTauriRuntime()) {
       void invoke("botdock_composer_close").catch(() => {});
     }
-  };
+  }, [onCloseComposer]);
 
-  // Zero-JSON raw binary staging for pasted files via `botdock_stage_inline_file`
-  const handlePasteFiles = async (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(e.clipboardData.files ?? []);
-    if (files.length === 0) return;
-
-    for (const file of files.slice(0, Math.max(0, 10 - droppedFiles.length))) {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const fileName = file.name || "pasted-file.bin";
-      if (isTauriRuntime()) {
-        try {
-          const meta = await invoke<BotDockDroppedFileItem>("botdock_stage_inline_file", bytes, {
-            headers: { "x-file-name": encodeURIComponent(fileName) },
-          });
-          setDroppedFiles((prev) => [...prev, meta]);
-        } catch (err) {
-          setErrorMsg(formatSurfaceError(err, t("botdockDeliveryFailed")));
+  const delivery = useMemo<DockComposerDelivery>(
+    () => ({
+      confirmsAsync: !onSend && isTauriRuntime(),
+      deliver: async (payload) => {
+        if (onSend) {
+          await onSend(payload);
+        } else if (isTauriRuntime()) {
+          await invoke("botdock_send", { request: payload });
         }
-      } else {
-        setDroppedFiles((prev) => [
-          ...prev,
-          {
-            id: `paste-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            fileName,
-            mimeType: file.type || "application/octet-stream",
-            byteSize: bytes.byteLength,
-          },
-        ]);
-      }
-    }
-  };
-
-  const handleSend = async () => {
-    if (!selectedBotId || sending || (!draft.trim() && droppedFiles.length === 0)) return;
-    setSending(true);
-    setErrorMsg(null);
-    const payload = {
-      botId: selectedBotId,
-      mode,
-      content: draft.trim(),
-      droppedIds: droppedFiles.map((f) => f.id),
-    };
-    try {
-      if (onSend) {
-        await onSend(payload);
-        setSending(false);
-        setDraft("");
-        setDroppedFiles([]);
-      } else if (isTauriRuntime()) {
-        await invoke("botdock_send", { request: payload });
-      }
-    } catch (err) {
-      setSending(false);
-      setErrorMsg(formatSurfaceError(err, t("botdockDeliveryFailed")));
-    }
-  };
-
-  const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      handleComposerClose();
-    } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-      e.preventDefault();
-      void handleSend();
-    }
-  };
+      },
+    }),
+    [onSend],
+  );
 
   // Surface 2: Global Drag Invitation Zone
   if (surface === "invitation") {
     return (
-      <div
-        data-testid="botdock-invitation-surface"
-        className="w-full h-full p-3 flex items-center justify-center bs-glass-floating rounded-[var(--radius-xl)] border-2 border-dashed border-[var(--accent)]"
-      >
-        <div className="flex items-center gap-3 text-left">
-          <span className="w-10 h-10 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
-            <Upload className="w-5 h-5" strokeWidth={1.75} />
-          </span>
-          <div>
-            <div className="text-body-sm font-semibold text-[var(--text-primary)]">
-              {t("botdockInvitationTitle")}
-            </div>
-            <div className="text-micro text-[var(--text-tertiary)]">
-              {t("botdockInvitationDesc")}
+      <div className="dock-invitation-frame">
+        <div data-testid="botdock-invitation-surface" className="dock-invitation">
+          <div className="flex items-center gap-3 text-left">
+            <span className="dock-invitation-icon">
+              <Upload className="w-5 h-5" strokeWidth={1.75} />
+            </span>
+            <div>
+              <div className="text-body-sm font-semibold">{t("botdockInvitationTitle")}</div>
+              <div className="text-micro opacity-60">{t("botdockInvitationDesc")}</div>
             </div>
           </div>
         </div>
@@ -502,239 +418,166 @@ export function BotDockApp({
 
   // Surface 3: Focusable Quick Composer Panel
   if (surface === "composer") {
-    const roster = state?.roster ?? [];
     return (
-      <div
-        data-testid="botdock-composer-surface"
-        className="w-full h-full bs-glass-floating rounded-[var(--radius-xl)] p-3.5 flex flex-col gap-2.5"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <SegmentedControl<"chat" | "outcome">
-            ariaLabel={t("botdockTitle")}
-            size="xs"
-            value={mode}
-            onChange={setMode}
-            options={[
-              {
-                value: "chat",
-                label: t("botdockModeChat"),
-                icon: <MessageSquare strokeWidth={1.75} />,
-              },
-              {
-                value: "outcome",
-                label: t("botdockModeOutcome"),
-                icon: <Target strokeWidth={1.75} />,
-              },
-            ]}
-          />
-          <IconButton label={t("close")} size="sm" onClick={handleComposerClose}>
-            <X strokeWidth={1.75} />
-          </IconButton>
-        </div>
-
-        <div className="flex flex-wrap gap-1">
-          {roster.map((bot) => (
-            <Button
-              key={bot.id}
-              size="xs"
-              pill
-              variant={bot.id === selectedBotId ? "primary" : "secondary"}
-              onClick={() => setSelectedBotId(bot.id)}
-            >
-              @{bot.name}
-            </Button>
-          ))}
-        </div>
-
-        {droppedFiles.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            {droppedFiles.map((file) => (
-              <span
-                key={file.id}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-micro text-[var(--text-primary)]"
-              >
-                <FileText className="w-3 h-3 shrink-0" strokeWidth={1.75} />
-                <span className="truncate max-w-[120px]">{file.fileName}</span>
-                <span className="text-[var(--text-tertiary)] tabular-nums">
-                  {formatByteSize(file.byteSize)}
-                </span>
-                <button
-                  type="button"
-                  aria-label={t("cancel")}
-                  onClick={() => setDroppedFiles((prev) => prev.filter((f) => f.id !== file.id))}
-                  className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
-                >
-                  <X className="w-3 h-3" strokeWidth={1.75} />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-
-        <textarea
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onPaste={(e) => void handlePasteFiles(e)}
-          onKeyDown={handleComposerKeyDown}
-          rows={3}
-          placeholder={t("botdockComposerPlaceholder")}
-          className="flex-1 w-full rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-2 text-body-sm text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none resize-none"
-        />
-
-        {errorMsg && <div className="text-micro text-[var(--status-danger-fg)]">{errorMsg}</div>}
-
-        <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1 text-micro text-[var(--text-tertiary)]">
-            <Paperclip className="w-3 h-3" strokeWidth={1.75} />
-            {t("botdockDropHint")}
-          </span>
-          <Button
-            variant="primary"
-            size="xs"
-            disabled={!selectedBotId || sending || (!draft.trim() && droppedFiles.length === 0)}
-            leftIcon={<Send strokeWidth={1.75} />}
-            onClick={() => void handleSend()}
-          >
-            {t("sendBtn")}
-          </Button>
+      <div className="dock-frame dock-composer-frame" data-visible="" ref={frameRef}>
+        <div data-testid="botdock-composer-surface">
+          {state ? (
+            <DockComposer
+              locale={locale}
+              roster={roster}
+              model={composer}
+              delivery={delivery}
+              onClose={handleComposerClose}
+            />
+          ) : null}
         </div>
       </div>
     );
   }
 
-  // Surface 1: Compact 44px Liquid Glass Capsule
+  // Surface 1: the capsule (planet button, overlapped Bots with ringed badges, goals entry)
   const activeBots = state?.bots ?? [];
-  const totalUnread = activeBots.reduce((sum, b) => sum + b.messages, 0);
+  const visibleBots = activeBots.slice(0, MAX_VISIBLE_BOTS);
+  const hiddenBots = activeBots.length - visibleBots.length;
   const actionCount = state?.outcomes?.action ?? 0;
   const reviewCount = state?.outcomes?.review ?? 0;
+  const hasOutcomes = actionCount + reviewCount > 0;
+  const outcomeParts = [
+    actionCount > 0 ? `${t("botdockGoalsLabel")}: ${actionCount}` : "",
+    reviewCount > 0 ? `${t("botdockReviewLabel")}: ${reviewCount}` : "",
+  ].filter(Boolean);
+  const running = Boolean(state?.anyRunning);
+  const runningLabel = running ? t("botdockRunning") : undefined;
+  const openLabel = t("botdockIdleHint");
 
   return (
-    <div
-      ref={capsuleRef}
-      data-testid="botdock-capsule-surface"
-      onMouseDown={handleCapsuleMouseDown}
-      onContextMenu={(e: MouseEvent) => {
-        e.preventDefault();
-        if (isTauriRuntime()) {
-          // Native OS popup menu — never clipped by the 44px capsule window bounds!
-          void invoke("botdock_context_menu", { payload: { action: "show_menu" } }).catch(() => {});
-        } else {
-          setMenuOpen((v) => !v);
-        }
-      }}
-      className="relative inline-flex items-center gap-2 h-[44px] px-3 bs-glass-floating rounded-full select-none cursor-grab active:cursor-grabbing"
-    >
-      {state?.anyRunning && <StatusDot tone="success" pulse />}
-
-      {activeBots.length > 0 ? (
-        <div className="flex items-center gap-1.5">
-          {activeBots.slice(0, 4).map((bot, idx) => (
-            <button
-              key={bot.id}
-              type="button"
-              onClick={() => handleOpenBot(bot)}
-              title={bot.name}
-              className="relative w-7 h-7 rounded-full inline-flex items-center justify-center text-[11px] font-semibold cursor-pointer transition-transform hover:scale-105"
-              style={{
-                background: AVATAR_TONES[idx % AVATAR_TONES.length],
-                color: "var(--avatar-fg)",
-              }}
-            >
-              {bot.name.slice(0, 1).toUpperCase()}
-              {bot.messages > 0 && (
-                <span className="absolute -top-1 -right-1">
-                  <CountBadge count={bot.messages} tone="danger" size="sm" />
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
-      ) : (
-        <button
-          type="button"
-          onClick={handleOpenComposer}
-          className="inline-flex items-center gap-1.5 text-caption font-medium text-[var(--text-primary)] cursor-pointer"
-        >
-          <Sparkles className="w-3.5 h-3.5 text-[var(--accent-text)]" strokeWidth={1.75} />
-          <span>{t("botdockIdleHint")}</span>
-        </button>
-      )}
-
-      {/* Red unread / Yellow action / Blue review global counters */}
-      <div className="flex items-center gap-1">
-        {totalUnread > 0 && (
-          <Badge tone="danger" size="sm" aria-label={t("botdockUnreadLabel")}>
-            {totalUnread}
-          </Badge>
-        )}
-        {actionCount > 0 && (
-          <button
-            type="button"
-            aria-label={t("botdockGoalsLabel")}
-            onClick={handleOpenGoals}
-            className="cursor-pointer"
-          >
-            <Badge tone="warning" size="sm">
-              {actionCount}
-            </Badge>
-          </button>
-        )}
-        {reviewCount > 0 && (
-          <button
-            type="button"
-            aria-label={t("botdockReviewLabel")}
-            onClick={handleOpenGoals}
-            className="cursor-pointer"
-          >
-            <Badge tone="info" size="sm">
-              {reviewCount}
-            </Badge>
-          </button>
-        )}
-      </div>
-
-      {/* Fallback Bilingual Menu for non-Tauri / Vitest rendering */}
-      {menuOpen && (
+    <div className="dock-frame" ref={frameRef}>
+      <div
+        className="dock-message-motion"
+        data-message-shake={messageShake ? "true" : undefined}
+        onAnimationEnd={(event) => {
+          if (event.target === event.currentTarget && event.animationName === "dock-shake") {
+            setMessageShake(false);
+          }
+        }}
+      >
         <div
-          data-testid="botdock-context-menu"
-          className="absolute bottom-[50px] right-0 min-w-[188px] bs-glass-floating rounded-[var(--radius-md)] p-1.5 shadow-xl space-y-0.5 z-30 text-caption"
+          aria-label="BotSeat"
+          data-testid="botdock-capsule-surface"
+          data-running={running ? "" : undefined}
+          onMouseDown={handleCapsuleMouseDown}
+          onClickCapture={swallowClickAfterDrag}
+          onContextMenu={(e: MouseEvent) => {
+            e.preventDefault();
+            dragStateRef.current = null;
+            if (isTauriRuntime()) {
+              // Native OS popup menu — never clipped by the capsule window bounds.
+              void invoke("botdock_context_menu", { payload: { action: "show_menu" } }).catch(
+                () => {},
+              );
+            } else {
+              setMenuOpen((v) => !v);
+            }
+          }}
+          className="dock-capsule"
         >
           <button
             type="button"
-            onClick={() => triggerContextAction("open_app")}
-            className="w-full text-left px-2.5 py-1.5 rounded-[var(--radius-sm)] hover:bg-[var(--bg-surface-hover)] text-[var(--text-primary)] cursor-pointer"
-          >
-            {t("botdockContextOpenApp")}
-          </button>
-          <div className="my-1 border-t border-[var(--border-hairline)]" />
-          {(
-            [
-              ["5m", t("botdockContextSnooze5m")],
-              ["30m", t("botdockContextSnooze30m")],
-              ["1h", t("botdockContextSnooze1h")],
-              ["today", t("botdockContextSnoozeToday")],
-            ] as const
-          ).map(([preset, label]) => (
-            <button
-              key={preset}
-              type="button"
-              onClick={() => triggerContextAction("snooze", preset)}
-              className="w-full flex items-center gap-1.5 text-left px-2.5 py-1.5 rounded-[var(--radius-sm)] hover:bg-[var(--bg-surface-hover)] text-[var(--text-secondary)] cursor-pointer"
-            >
-              <Clock className="w-3 h-3 shrink-0" strokeWidth={1.75} />
-              <span>{label}</span>
-            </button>
-          ))}
-          <div className="my-1 border-t border-[var(--border-hairline)]" />
-          <button
-            type="button"
-            onClick={() => triggerContextAction("disable")}
-            className="w-full text-left px-2.5 py-1.5 rounded-[var(--radius-sm)] hover:bg-[var(--bg-surface-hover)] text-[var(--status-danger-fg)] cursor-pointer"
-          >
-            {t("botdockContextDisable")}
-          </button>
+            className="dock-home"
+            title={runningLabel}
+            aria-label={runningLabel ? `${openLabel}, ${runningLabel}` : openLabel}
+            onClick={handleOpenComposer}
+          />
+
+          {(visibleBots.length > 0 || hasOutcomes) && (
+            <div className="dock-bots">
+              {hasOutcomes && (
+                <button
+                  type="button"
+                  className="dock-outcomes"
+                  aria-label={[t("botdockOutcomesLabel"), ...outcomeParts].join(", ")}
+                  title={[t("botdockOutcomesLabel"), ...outcomeParts].join(" · ")}
+                  onClick={handleOpenGoals}
+                >
+                  <Target aria-hidden="true" className="dock-outcomes-icon" strokeWidth={1.8} />
+                  {actionCount > 0 && (
+                    <span className="dock-badge dock-badge-goals dock-badge-top">
+                      {badgeText(actionCount)}
+                    </span>
+                  )}
+                  {reviewCount > 0 && (
+                    <span className="dock-badge dock-badge-review">{badgeText(reviewCount)}</span>
+                  )}
+                </button>
+              )}
+              {visibleBots.map((bot, idx) => (
+                <button
+                  key={bot.id}
+                  type="button"
+                  onClick={() => handleOpenBot(bot)}
+                  title={bot.name}
+                  aria-label={[
+                    bot.name,
+                    bot.messages > 0 ? `${t("botdockUnreadLabel")}: ${bot.messages}` : "",
+                    bot.goals > 0 ? `${t("botdockOutcomesLabel")}: ${bot.goals}` : "",
+                  ]
+                    .filter(Boolean)
+                    .join(", ")}
+                  className="dock-bot"
+                  // Earlier Bots sit on top, so each badge stays visible over the next avatar.
+                  style={{ zIndex: visibleBots.length - idx }}
+                >
+                  <DockBotAvatar bot={bot} size={32} className="dock-avatar" />
+                  {bot.messages > 0 && (
+                    <span className="dock-badge dock-badge-messages">
+                      {badgeText(bot.messages)}
+                    </span>
+                  )}
+                  {bot.goals > 0 && (
+                    <span className="dock-badge dock-badge-goals">{badgeText(bot.goals)}</span>
+                  )}
+                </button>
+              ))}
+              {hiddenBots > 0 && (
+                <button type="button" className="dock-more" onClick={handleFocusApp}>
+                  +{hiddenBots}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Fallback bilingual menu for non-Tauri / Vitest rendering */}
+          {menuOpen && (
+            <div data-testid="botdock-context-menu" className="dock-menu">
+              <button type="button" onClick={() => triggerContextAction("open_app")}>
+                {t("botdockContextOpenApp")}
+              </button>
+              <hr />
+              {(
+                [
+                  ["5m", t("botdockContextSnooze5m")],
+                  ["30m", t("botdockContextSnooze30m")],
+                  ["1h", t("botdockContextSnooze1h")],
+                  ["today", t("botdockContextSnoozeToday")],
+                ] as const
+              ).map(([preset, label]) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => triggerContextAction("snooze", preset)}
+                >
+                  <Clock className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+                  <span>{label}</span>
+                </button>
+              ))}
+              <hr />
+              <button type="button" data-danger="" onClick={() => triggerContextAction("disable")}>
+                {t("botdockContextDisable")}
+              </button>
+            </div>
+          )}
         </div>
-      )}
+      </div>
     </div>
   );
 }
