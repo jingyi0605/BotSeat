@@ -49,9 +49,11 @@ fn main() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut found_lib = false;
+    let mut saw_search_dir = false;
     for token in stdout.split_whitespace() {
         if let Some(dir) = token.strip_prefix("-L") {
             println!("cargo:rustc-link-search=native={dir}");
+            saw_search_dir = true;
         } else if let Some(lib) = token.strip_prefix("-l") {
             if lib == "opus" {
                 if static_opus {
@@ -63,6 +65,22 @@ fn main() {
             } else {
                 println!("cargo:rustc-link-lib={lib}");
             }
+        }
+    }
+
+    // On Debian/Ubuntu, `pkg-config --libs --static opus` strips system `-L/usr/lib/<arch>-linux-gnu`
+    // paths by default, which causes rustc to fail locating `libopus.a` for `static=opus`.
+    if (!saw_search_dir || static_opus)
+        && let Ok(libdir_out) = Command::new("pkg-config")
+            .args(["--variable=libdir", "opus"])
+            .output()
+        && libdir_out.status.success()
+    {
+        let libdir = String::from_utf8_lossy(&libdir_out.stdout)
+            .trim()
+            .to_owned();
+        if !libdir.is_empty() {
+            println!("cargo:rustc-link-search=native={libdir}");
         }
     }
 

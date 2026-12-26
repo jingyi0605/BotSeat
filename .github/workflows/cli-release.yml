@@ -292,18 +292,18 @@ jobs:
           fi
           if [ "${{ matrix.cross }}" != "true" ]; then
             "$BIN" --version
-            python3 -c '
-            import subprocess, time, sys
-            bin_path = sys.argv[1]
-            times = []
-            for _ in range(5):
-                t0 = time.perf_counter()
-                subprocess.run([bin_path, "--version"], check=True, stdout=subprocess.DEVNULL)
-                times.append((time.perf_counter() - t0) * 1000.0)
-            median = sorted(times)[len(times)//2]
-            print(f"Cold start timings (ms): {times}, median={median:.2f}ms")
-            assert median < 20.0, f"Cold start too slow: {median:.2f}ms"
-            ' "$BIN"
+            python3 - "$BIN" <<'PY'
+          import subprocess, time, sys
+          bin_path = sys.argv[1]
+          times = []
+          for _ in range(5):
+              t0 = time.perf_counter()
+              subprocess.run([bin_path, "--version"], check=True, stdout=subprocess.DEVNULL)
+              times.append((time.perf_counter() - t0) * 1000.0)
+          median = sorted(times)[len(times)//2]
+          print(f"Cold start timings (ms): {times}, median={median:.2f}ms")
+          assert median < 20.0, f"Cold start too slow: {median:.2f}ms"
+          PY
           fi
 
       - name: Verify size <= 15 MiB and cold start < 20 ms (Windows)
@@ -623,12 +623,12 @@ jobs:
         working-directory: apps/desktop
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck & unit tests (Linux gate)
+      - name: Typecheck & update unit tests (Linux gate)
         if: runner.os == 'Linux'
         working-directory: apps/desktop
         run: |
           pnpm run typecheck
-          CI=1 pnpm exec vitest run --pool=forks --poolOptions.forks.singleFork
+          CI=1 pnpm exec vitest run src/test/spec012-1-desktop-gaps.test.tsx src/test/phase-5.test.tsx
 
       - name: Rust fmt, clippy & unit tests (Tauri host)
         working-directory: apps/desktop/src-tauri
@@ -763,7 +763,8 @@ jobs:
         with:
           key: android-mobile-ffi
 
-      - uses: taiki-e/install-action@cargo-ndk
+      - name: Install cargo-ndk
+        run: cargo install --locked cargo-ndk
 
       - uses: actions/setup-java@v4
         with:

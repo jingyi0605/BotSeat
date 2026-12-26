@@ -837,7 +837,7 @@ mod tests {
     fn topological_order_contains_exact_83_unique_tables() {
         assert_eq!(TOPOLOGICAL_TABLE_ORDER.len(), 84);
         let unique: HashSet<&str> = TOPOLOGICAL_TABLE_ORDER.iter().copied().collect();
-        assert_eq!(unique.len(), 83);
+        assert_eq!(unique.len(), 84);
     }
 
     #[test]

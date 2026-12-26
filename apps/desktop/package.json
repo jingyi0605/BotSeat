@@ -18,7 +18,7 @@
     "@radix-ui/react-popover": "^1.1.15",
     "@radix-ui/react-switch": "^1.2.5",
     "@radix-ui/react-tooltip": "^1.2.7",
-    "@tauri-apps/api": "^2.5.0",
+    "@tauri-apps/api": "~2.11.1",
     "@xmldom/xmldom": "0.8.15",
     "clsx": "^2.1.1",
     "echarts": "^6.1.0",
