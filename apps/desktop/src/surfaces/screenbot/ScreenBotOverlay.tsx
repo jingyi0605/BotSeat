@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowUp, Camera, Loader2, Mic, Square, X } from "lucide-react";
+import { ArrowUp, Camera, Crop, Loader2, Mic, Square, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -17,7 +17,14 @@ import { detectPreferredAudioFormat } from "../../lib/audio-recorder";
 import { openMicrophone } from "../../lib/live-voice-audio";
 import type { Locale } from "../../lib/theme";
 import { BotPicker, ScreenBotBotAvatar } from "./BotPicker";
+import {
+  EMPTY_EDIT_STATE,
+  hasEffectiveEdits,
+  type ExportedEditedImage,
+  type ScreenBotEditState,
+} from "./image-editor-engine";
 import { Mascot, type MascotHandle } from "./Mascot";
+import { ScreenBotImageEditor } from "./ScreenBotImageEditor";
 import {
   clamp,
   easeInCubic,
@@ -62,7 +69,13 @@ export interface ScreenBotShotView {
 export interface ScreenBotOverlayProps {
   /** Optional initial shot for isolated tests/previews; live Tauri window pulls + listens. */
   initialShot?: ScreenBotShotView | null;
-  onSend?: (payload: { shotId: string; botId: string; content: string }) => Promise<void> | void;
+  onSend?: (payload: {
+    shotId: string;
+    botId: string;
+    content: string;
+    editedImageBase64?: string;
+    editedMimeType?: "image/png" | "image/jpeg";
+  }) => Promise<void> | void;
   onClose?: (shotId: string) => void;
   onRecapture?: () => void;
   onOpenChat?: (botId: string) => void;
@@ -74,7 +87,7 @@ export interface ScreenBotOverlayProps {
   }) => Promise<void> | void;
 }
 
-type Phase = "idle" | "intro" | "compose" | "sending" | "sent" | "closing";
+type Phase = "idle" | "intro" | "compose" | "editing" | "sending" | "sent" | "closing";
 type SendOutcome = { ok: true } | { ok: false; error: string };
 
 interface LoadedShot {
@@ -316,6 +329,8 @@ export function ScreenBotOverlay({
   const [transcribing, setTranscribing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [sent, setSent] = useState<{ bot: ScreenBotRosterBotView; leaving: boolean } | null>(null);
+  const [editState, setEditState] = useState<ScreenBotEditState>(EMPTY_EDIT_STATE);
+  const [editedExport, setEditedExport] = useState<ExportedEditedImage | null>(null);
 
   const phaseRef = useRef<Phase>(phase);
   const setPhase = useCallback((next: Phase) => {
@@ -325,6 +340,8 @@ export function ScreenBotOverlay({
 
   const loadedRef = useRef<LoadedShot | null>(loaded);
   loadedRef.current = loaded;
+  const editedExportRef = useRef<ExportedEditedImage | null>(editedExport);
+  editedExportRef.current = editedExport;
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const selectedBotIdRef = useRef(selectedBotId);
@@ -416,6 +433,12 @@ export function ScreenBotOverlay({
     const curPhase = phaseRef.current;
     if (curPhase === "idle") {
       void invoke("screenbot_set_interactive_rect", { rect: null }).catch(() => {});
+      return;
+    }
+    if (curPhase === "editing") {
+      void invoke("screenbot_set_interactive_rect", {
+        rect: { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
+      }).catch(() => {});
       return;
     }
     if (curPhase === "sent") {
@@ -1314,6 +1337,8 @@ export function ScreenBotOverlay({
     setErrorMsg(null);
     setSent(null);
     setMenuOpen(false);
+    setEditState(EMPTY_EDIT_STATE);
+    setEditedExport(null);
     setPhase(isTauriRuntime() ? "intro" : "compose");
 
     if (previous) window.setTimeout(() => revokeDerivatives(previous), 2_000);
@@ -1474,7 +1499,16 @@ export function ScreenBotOverlay({
     const target = cur?.bots.find((b) => b.id === selectedBotIdRef.current);
     if (phaseRef.current !== "compose" || !cur || !target) return;
 
-    const payload = { shotId: cur.shotId, botId: target.id, content: draftRef.current.trim() };
+    const edited = editedExportRef.current;
+    const payload = edited
+      ? {
+          shotId: cur.shotId,
+          botId: target.id,
+          content: draftRef.current.trim(),
+          editedImageBase64: edited.base64,
+          editedMimeType: edited.mimeType,
+        }
+      : { shotId: cur.shotId, botId: target.id, content: draftRef.current.trim() };
 
     if (onSend) {
       setErrorMsg(null);
@@ -1579,6 +1613,8 @@ export function ScreenBotOverlay({
       setDraft("");
       setSent(null);
       setMenuOpen(false);
+      setEditState(EMPTY_EDIT_STATE);
+      setEditedExport(null);
       setTranscribing(false);
       setErrorMsg(null);
       setPhase("idle");
@@ -1691,7 +1727,7 @@ export function ScreenBotOverlay({
     if (phaseRef.current === "sending" || !loadedRef.current) return;
     resizeInput(phaseRef.current === "compose" || phaseRef.current === "intro");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft, errorMsg, selectedBotId]);
+  }, [draft, errorMsg, selectedBotId, editedExport]);
 
   useLayoutEffect(() => {
     syncGlass();
@@ -1874,6 +1910,18 @@ export function ScreenBotOverlay({
     inputRef.current?.focus();
   };
 
+  const openImageEditor = useCallback(() => {
+    if (phaseRef.current !== "compose" || !loadedRef.current) return;
+    setMenuOpen(false);
+    endDrag();
+    setPhase("editing");
+    if (isTauriRuntime()) void invoke("screenbot_focus").catch(() => {});
+  }, [setPhase]);
+
+  const activeThumbSrc = editedExport?.dataUrl ?? loaded?.thumb ?? "";
+  const activeFlySrc = editedExport?.dataUrl ?? loaded?.url ?? "";
+  const hasImageEdits = hasEffectiveEdits(editState);
+
   if (!loaded && !sent) return null;
 
   const viewport = loaded?.frame;
@@ -2026,24 +2074,51 @@ export function ScreenBotOverlay({
           <div
             ref={thumbRef}
             className="screenbot-thumb"
+            data-edited={hasImageEdits || undefined}
             style={{
-              aspectRatio: viewport ? `${viewport.width} / ${viewport.height}` : "16 / 10",
+              aspectRatio: editedExport
+                ? `${editedExport.width} / ${editedExport.height}`
+                : viewport
+                  ? `${viewport.width} / ${viewport.height}`
+                  : "16 / 10",
             }}
           >
             {loaded && (
-              <img alt={t("screenbotScreenshotAlt")} src={loaded.thumb} draggable={false} />
-            )}
-            {(onRecapture || isTauriRuntime()) && (
               <button
                 type="button"
-                className="screenbot-thumb-retake"
-                aria-label={t("screenbotRecaptureBtn")}
-                title={t("screenbotRecaptureBtn")}
-                onClick={handleRecapture}
+                className="screenbot-thumb-trigger"
+                aria-label={t("screenbotEditImageBtn")}
+                title={t("screenbotEditImageBtn")}
+                onClick={openImageEditor}
               >
-                <Camera size={11} strokeWidth={2.2} />
+                <img alt={t("screenbotScreenshotAlt")} src={activeThumbSrc} draggable={false} />
               </button>
             )}
+            {hasImageEdits && (
+              <span className="screenbot-thumb-edited">{t("screenbotEditedBadge")}</span>
+            )}
+            <div className="screenbot-thumb-actions">
+              <button
+                type="button"
+                className="screenbot-thumb-action"
+                aria-label={t("screenbotToolCrop")}
+                title={t("screenbotEditImageBtn")}
+                onClick={openImageEditor}
+              >
+                <Crop size={11} strokeWidth={2.2} />
+              </button>
+              {(onRecapture || isTauriRuntime()) && (
+                <button
+                  type="button"
+                  className="screenbot-thumb-action"
+                  aria-label={t("screenbotRecaptureBtn")}
+                  title={t("screenbotRecaptureBtn")}
+                  onClick={handleRecapture}
+                >
+                  <Camera size={11} strokeWidth={2.2} />
+                </button>
+              )}
+            </div>
           </div>
 
           <textarea
@@ -2152,7 +2227,7 @@ export function ScreenBotOverlay({
       </div>
 
       <div ref={flyRef} className="screenbot-fly" aria-hidden="true">
-        {loaded && <img alt="" src={loaded.url} draggable={false} />}
+        {loaded && <img alt="" src={activeFlySrc} draggable={false} />}
       </div>
       <i
         ref={(el) => {
@@ -2172,6 +2247,24 @@ export function ScreenBotOverlay({
         ))}
       </div>
       <div ref={flashRef} className="screenbot-flash" />
+
+      {phase === "editing" && loaded && (
+        <ScreenBotImageEditor
+          imageUrl={loaded.url}
+          locale={locale}
+          initialState={editState}
+          onCancel={() => {
+            setPhase("compose");
+            requestAnimationFrame(() => inputRef.current?.focus());
+          }}
+          onApply={(nextState, exported) => {
+            setEditState(nextState);
+            setEditedExport(exported);
+            setPhase("compose");
+            requestAnimationFrame(() => inputRef.current?.focus());
+          }}
+        />
+      )}
 
       {sent && positionRef.current && (
         <div
