@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../bridge/api.dart' as ffi;
@@ -708,6 +708,11 @@ class LiveBackendService extends ChangeNotifier {
     }
   }
 
+  static const MethodChannel _mediaThumbnailChannel = MethodChannel('com.botseat.mobile/media_thumbnail');
+
+  /// Cache key in [AppController.assetBytesFor] for an extracted video thumbnail frame.
+  static String videoThumbnailCacheKey(String cacheKey) => 'vthumb:$cacheKey';
+
   /// Fetches an authenticated binary asset once (e.g. `/api/v0/assets/{sha256}`)
   /// and caches it in [AppController] so images render immediately on rebuilds.
   Future<Uint8List?> fetchAssetBytes({required String cacheKey, required String apiPath}) async {
@@ -717,6 +722,62 @@ class LiveBackendService extends ChangeNotifier {
       return null;
     }
     return _assetInFlight.putIfAbsent(cacheKey, () => _downloadAsset(cacheKey, apiPath));
+  }
+
+  /// Downloads an authenticated video asset and extracts a scaled JPEG frame
+  /// thumbnail via the native platform channel, caching the result in [AppController].
+  Future<Uint8List?> fetchVideoThumbnailBytes({
+    required String cacheKey,
+    required String apiPath,
+    String? fileExtension,
+  }) async {
+    final thumbKey = videoThumbnailCacheKey(cacheKey);
+    final cached = controller.assetBytesFor(thumbKey);
+    if (cached != null) return cached;
+    if (!controller.isLive || cacheKey.isEmpty || apiPath.isEmpty || _assetFailed.contains(thumbKey)) {
+      return null;
+    }
+    return _assetInFlight.putIfAbsent(
+      thumbKey,
+      () => _downloadVideoThumbnail(thumbKey: thumbKey, apiPath: apiPath, fileExtension: fileExtension),
+    );
+  }
+
+  Future<Uint8List?> _downloadVideoThumbnail({
+    required String thumbKey,
+    required String apiPath,
+    String? fileExtension,
+  }) async {
+    try {
+      final raw = await ffi.apiGetBytes(apiPath: apiPath);
+      if (raw.isEmpty) {
+        _assetFailed.add(thumbKey);
+        return null;
+      }
+      final thumb = await _mediaThumbnailChannel.invokeMethod<Uint8List>(
+        'extractVideoFrame',
+        <String, Object?>{
+          'bytes': Uint8List.fromList(raw),
+          'maxDim': 480,
+          'ext': (fileExtension ?? 'mp4').toLowerCase(),
+        },
+      );
+      if (thumb != null && thumb.isNotEmpty) {
+        controller.putAssetBytes(thumbKey, thumb);
+        return thumb;
+      }
+      _assetFailed.add(thumbKey);
+      return null;
+    } on MissingPluginException {
+      _assetFailed.add(thumbKey);
+      return null;
+    } catch (err) {
+      _assetFailed.add(thumbKey);
+      debugPrint('[LiveBackendService] video thumbnail ($apiPath) failed: $err');
+      return null;
+    } finally {
+      _assetInFlight.remove(thumbKey);
+    }
   }
 
   Future<Uint8List?> _downloadAsset(String cacheKey, String apiPath) async {
@@ -1858,14 +1919,20 @@ class LiveBackendService extends ChangeNotifier {
         mime == 'application/json' ||
         const {'txt', 'md', 'csv', 'tsv', 'json', 'log'}.contains(extension);
 
-    // These endpoints return the whole file. Match desktop's image limit and
-    // only load small text files when the library has no excerpt.
+    // These endpoints return the whole file. Match desktop's image limit, allow
+    // video frame extraction up to 50 MiB, and only load small text files when
+    // the library has no excerpt.
     ({String cacheKey, String apiPath})? asset;
-    final canPreview =
-        kind == LibraryKind.image ? size <= 10 * 1024 * 1024 : text && snippet.isEmpty && size <= 256 * 1024;
+    final canPreview = kind == LibraryKind.image
+        ? size <= 10 * 1024 * 1024
+        : (kind == LibraryKind.video
+            ? size <= 50 * 1024 * 1024
+            : text && snippet.isEmpty && size <= 256 * 1024);
     if (!note) {
-      final sha =
-          entry['assetSha256']?.toString() ?? _assetRefRe.firstMatch(entry['assetRef']?.toString() ?? '')?.group(1);
+      final sha = entry['assetSha256']?.toString() ??
+          file?['sha256']?.toString() ??
+          file?['assetSha256']?.toString() ??
+          _assetRefRe.firstMatch(entry['assetRef']?.toString() ?? '')?.group(1);
       final output = entry['outputFileUrl']?.toString() ?? '';
       if (sha != null && RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(sha)) {
         asset = (cacheKey: sha, apiPath: '/api/v0/assets/$sha');
@@ -1882,12 +1949,16 @@ class LiveBackendService extends ChangeNotifier {
     final archived = entry['archived'] == true || entry['archivedAt'] != null;
     final trashed = entry['trashed'] == true || entry['trashedAt'] != null;
     final updatedAt = DateTime.tryParse((entry['updatedAt'] ?? entry['createdAt'] ?? '').toString());
+    final botMap = entry['bot'] is Map ? entry['bot'] as Map : null;
+    final rawBotId = (entry['botId'] ?? botMap?['id'])?.toString().trim();
+    final rawChannelId = entry['channelId']?.toString().trim();
     return LibraryEntry(
       id: (entry['id'] ?? '').toString(),
       title: LocalizedText.same((entry['title'] ?? (name.isEmpty ? '文件' : name)).toString()),
       kind: kind,
       meta: LocalizedText.same((entry['sourceLabel'] ?? entry['mimeType'] ?? mime).toString()),
-      botId: entry['botId']?.toString(),
+      botId: (rawBotId != null && rawBotId.isNotEmpty) ? rawBotId : null,
+      channelId: (rawChannelId != null && rawChannelId.isNotEmpty) ? rawChannelId : null,
       pinned: entry['pinned'] == true,
       preview: snippet.isEmpty ? null : LocalizedText.same(snippet),
       previewAsset: canPreview ? asset : null,
@@ -2183,13 +2254,14 @@ class LiveBackendService extends ChangeNotifier {
 
   static LibraryKind _parseLibraryKind(String? extension, String mime) {
     if (mime.startsWith('image/')) return LibraryKind.image;
+    if (mime.startsWith('video/')) return LibraryKind.video;
     return switch (extension) {
       'pdf' => LibraryKind.pdf,
       'xlsx' || 'csv' || 'tsv' => LibraryKind.xlsx,
       'pptx' => LibraryKind.pptx,
       'docx' => LibraryKind.docx,
       'json' => LibraryKind.json,
-      'mp4' || 'mov' => LibraryKind.video,
+      'mp4' || 'mov' || 'webm' || 'mkv' || 'm4v' || 'avi' || '3gp' => LibraryKind.video,
       'png' || 'jpg' || 'jpeg' || 'gif' || 'webp' || 'bmp' || 'avif' || 'heic' || 'tif' || 'tiff' => LibraryKind.image,
       _ => LibraryKind.note,
     };

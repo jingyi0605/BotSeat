@@ -91,7 +91,10 @@ abstract final class AppRouter {
       case AppRoutes.chat:
         return SpatialDepthPageRoute<void>(
           settings: settings,
-          builder: (_) => ChatScreen(conversationId: match.id ?? 'conv-researcher'),
+          builder: (_) => ChatScreen(
+            conversationId: match.id ?? 'conv-researcher',
+            initialReply: args is ViewerReplyRequest ? args : null,
+          ),
         );
 
       case AppRoutes.outbox:

@@ -10,8 +10,8 @@ import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
 
+import '../outcomes/library_tab.dart' show openLibraryEntry;
 import '../outcomes/widgets/workspace_kit.dart';
-import '../rich_media/media_models.dart';
 import '../settings/shell_kit.dart';
 import 'bot_computer_viewer_screen.dart';
 import 'bot_run_detail_screen.dart';
@@ -143,33 +143,7 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
   }
 
   void _openLibraryEntry(LibraryEntry entry, AppLocale locale) {
-    switch (entry.kind) {
-      case LibraryKind.image:
-      case LibraryKind.video:
-        final video = entry.kind == LibraryKind.video;
-        _push(
-          AppRoutes.mediaViewer,
-          arguments: MediaViewerArgs(
-            items: <MediaItem>[
-              MediaItem(
-                id: entry.id,
-                title: entry.title.resolve(locale),
-                kind: video ? MediaItemKind.video : MediaItemKind.image,
-                colors: video ? _LibraryPalette.videoGradient : _LibraryPalette.imageGradient,
-                caption: entry.meta,
-                imageBytes: video ? null : AppScope.read(context).assetBytesFor(entry.previewAsset?.cacheKey),
-              ),
-            ],
-          ),
-        );
-      case LibraryKind.pdf:
-      case LibraryKind.xlsx:
-      case LibraryKind.pptx:
-      case LibraryKind.note:
-      case LibraryKind.docx:
-      case LibraryKind.json:
-        _push(AppRoutes.documentViewer, arguments: entry);
-    }
+    unawaited(openLibraryEntry(context, entry, fallbackBotId: widget.botId));
   }
 
   List<LibraryEntry> _filteredLibrary(List<LibraryEntry> raw, S s) {
@@ -1074,15 +1048,29 @@ class _BotLibraryGridCard extends StatelessWidget {
     final s = S.of(context);
     final title = entry.title.resolve(s.locale);
     final asset = entry.previewAsset;
-    final bytes = controller.assetBytesFor(asset?.cacheKey);
+    final isImage = entry.kind == LibraryKind.image;
+    final isVideo = entry.kind == LibraryKind.video;
+    final thumbCacheKey = asset == null
+        ? null
+        : (isVideo ? LiveBackendService.videoThumbnailCacheKey(asset.cacheKey) : asset.cacheKey);
+    final bytes = controller.assetBytesFor(thumbCacheKey);
     if (asset != null && bytes == null && controller.isLive) {
       final live = LiveBackendService.maybeOf(controller);
-      unawaited(live?.fetchAssetBytes(cacheKey: asset.cacheKey, apiPath: asset.apiPath));
+      if (isVideo) {
+        unawaited(
+          live?.fetchVideoThumbnailBytes(
+            cacheKey: asset.cacheKey,
+            apiPath: asset.apiPath,
+            fileExtension: entry.fileExtension,
+          ),
+        );
+      } else {
+        unawaited(live?.fetchAssetBytes(cacheKey: asset.cacheKey, apiPath: asset.apiPath));
+      }
     }
 
     var excerpt = entry.preview?.resolve(s.locale).trim() ?? '';
-    final isImage = entry.kind == LibraryKind.image;
-    if (!isImage && bytes != null && excerpt.isEmpty) {
+    if (!isImage && !isVideo && bytes != null && excerpt.isEmpty) {
       excerpt = const Utf8Decoder(allowMalformed: true).convert(bytes, 0, bytes.length.clamp(0, 1024)).trim();
     }
     if (excerpt == title || excerpt.startsWith('$title\n') || excerpt.startsWith('$title\r\n')) {
@@ -1108,12 +1096,26 @@ class _BotLibraryGridCard extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
-                  if (isImage && bytes != null)
-                    Image(
-                      image: ResizeImage(MemoryImage(bytes),
-                          width: pixelSize, height: pixelSize, policy: ResizeImagePolicy.fit),
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => _previewSurface(context, entry, title, excerpt),
+                  if ((isImage || isVideo) && bytes != null)
+                    Stack(
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        Image(
+                          image: ResizeImage(MemoryImage(bytes),
+                              width: pixelSize, height: pixelSize, policy: ResizeImagePolicy.fit),
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) => _previewSurface(context, entry, title, excerpt),
+                        ),
+                        if (isVideo)
+                          Center(
+                            child: Container(
+                              width: 30,
+                              height: 30,
+                              decoration: const BoxDecoration(color: Color(0x66000000), shape: BoxShape.circle),
+                              child: const Icon(BotSeatIcons.play, size: 15, color: Color(0xFFFFFFFF)),
+                            ),
+                          ),
+                      ],
                     )
                   else
                     _previewSurface(context, entry, title, excerpt),

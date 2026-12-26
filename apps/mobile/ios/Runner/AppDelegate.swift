@@ -1,3 +1,4 @@
+import AVFoundation
 import Flutter
 import UIKit
 import WebKit
@@ -31,6 +32,13 @@ import WebKit
         return
       }
       self.hapticsBridge.handle(call, result: result)
+    }
+    let thumbnailChannel = FlutterMethodChannel(
+      name: VideoThumbnailBridge.channelName,
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    thumbnailChannel.setMethodCallHandler { call, result in
+      VideoThumbnailBridge.handle(call, result: result)
     }
     let channel = FlutterMethodChannel(
       name: "com.botseat.mobile/platform_security",
@@ -70,6 +78,50 @@ import WebKit
         result(self.migrationBridge.exportLegacyIosStoresInMemory())
       default:
         result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+}
+
+/// Native side of the `com.botseat.mobile/media_thumbnail` channel.
+enum VideoThumbnailBridge {
+  static let channelName = "com.botseat.mobile/media_thumbnail"
+
+  static func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard call.method == "extractVideoFrame" else {
+      result(FlutterMethodNotImplemented)
+      return
+    }
+    guard
+      let args = call.arguments as? [String: Any],
+      let typed = args["bytes"] as? FlutterStandardTypedData,
+      !typed.data.isEmpty
+    else {
+      result(nil)
+      return
+    }
+    let maxDim = CGFloat(min(max((args["maxDim"] as? Int) ?? 480, 64), 1024))
+    let rawExt = ((args["ext"] as? String) ?? "mp4").lowercased().filter { $0.isLetter || $0.isNumber }
+    let ext = rawExt.isEmpty ? "mp4" : rawExt
+    let videoData = typed.data
+
+    DispatchQueue.global(qos: .userInitiated).async {
+      let tempUrl = FileManager.default.temporaryDirectory
+        .appendingPathComponent("vthumb_\(UUID().uuidString).\(ext)")
+      defer { try? FileManager.default.removeItem(at: tempUrl) }
+      do {
+        try videoData.write(to: tempUrl, options: .atomic)
+        let asset = AVURLAsset(url: tempUrl)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxDim, height: maxDim)
+        let cgImage = try generator.copyCGImage(at: .zero, actualTime: nil)
+        let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.8)
+        DispatchQueue.main.async {
+          result(jpeg.map { FlutterStandardTypedData(bytes: $0) })
+        }
+      } catch {
+        DispatchQueue.main.async { result(nil) }
       }
     }
   }

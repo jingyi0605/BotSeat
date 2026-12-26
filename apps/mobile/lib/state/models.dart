@@ -432,6 +432,7 @@ class LibraryEntry {
     required this.kind,
     required this.meta,
     this.botId,
+    this.channelId,
     this.pinned = false,
     this.linkedGoals = 0,
     this.preview,
@@ -450,13 +451,14 @@ class LibraryEntry {
   final LibraryKind kind;
   final LocalizedText meta;
   final String? botId;
+  final String? channelId;
   final bool pinned;
   final int linkedGoals;
 
   /// Short text preview (notes, contracts, JSON samples).
   final LocalizedText? preview;
 
-  /// Authenticated image or UTF-8 file suitable for a small inline preview.
+  /// Authenticated image, video, or UTF-8 file suitable for a small inline preview.
   final ({String cacheKey, String apiPath})? previewAsset;
 
   /// Full file fetched only when the document viewer opens.
@@ -481,6 +483,7 @@ class LibraryEntry {
         kind: kind,
         meta: meta,
         botId: botId,
+        channelId: channelId,
         pinned: pinned ?? this.pinned,
         linkedGoals: linkedGoals,
         preview: preview,

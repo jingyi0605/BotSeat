@@ -2,6 +2,7 @@
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/bot_details/bot_memory_and_library_screens.dart';
 import 'package:botseat_mobile/features/bot_details/bot_settings_screen.dart';
+import 'package:botseat_mobile/features/chat/chat_screen.dart';
 import 'package:botseat_mobile/features/outcomes/goal_model.dart';
 import 'package:botseat_mobile/features/outcomes/outcome_sub_screens.dart';
 import 'package:botseat_mobile/features/outcomes/outcomes_store.dart';
@@ -284,6 +285,86 @@ void main() {
       expect(find.text('每日新闻早报'), findsOneWidget);
       expect(find.text('routine_run'), findsNothing);
       expect(byKey('event-todo:t1'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('library renders image/video thumbnails and jumps to bot chat on reply', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      // Valid 1x1 transparent PNG bytes.
+      final png = Uint8List.fromList(<int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82,
+      ]);
+      const imgSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const vidSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+      final parsedImg = LiveBackendService.parseLibraryEntry(<String, Object?>{
+        'id': 'lib-live-img',
+        'kind': 'file',
+        'title': 'image.png',
+        'assetSha256': imgSha,
+        'mimeType': 'image/png',
+        'byteSize': png.length,
+        'botId': 'bot-writer',
+        'channelId': 'conv-writer',
+      });
+      final parsedVid = LiveBackendService.parseLibraryEntry(<String, Object?>{
+        'id': 'lib-live-vid',
+        'kind': 'file',
+        'title': 'demo.mp4',
+        'assetSha256': vidSha,
+        'mimeType': 'video/mp4',
+        'byteSize': 4096,
+        'botId': 'bot-engineer',
+      });
+      expect(parsedImg.kind, LibraryKind.image);
+      expect(parsedImg.previewAsset?.cacheKey, imgSha);
+      expect(parsedImg.channelId, 'conv-writer');
+      expect(parsedVid.kind, LibraryKind.video);
+      expect(parsedVid.previewAsset?.cacheKey, vidSha);
+
+      controller.putAssetBytes(imgSha, png);
+      controller.putAssetBytes(LiveBackendService.videoThumbnailCacheKey(vidSha), png);
+      controller.applyLibrary(<LibraryEntry>[
+        parsedImg,
+        parsedVid,
+        controller.library.firstWhere((e) => e.id == 'lib-vendor-pdf'),
+      ]);
+
+      await pumpScreen(
+        tester,
+        controller,
+        const OutcomesWorkspaceScreen(initialTab: OutcomesTab.library),
+      );
+
+      // Both image and video cards render real thumbnail widgets.
+      expect(byKey('library-image-thumb-lib-live-img'), findsOneWidget);
+      expect(byKey('library-video-thumb-lib-live-vid'), findsOneWidget);
+
+      // Opening a media item and tapping "回复 / 追问" navigates to the bot's chat with the quote attached.
+      await tapAndPump(tester, byKey('library-card-lib-live-img'), frames: 8);
+      expect(byKey('media-viewer-ask-bot'), findsOneWidget);
+      await tapAndPump(tester, byKey('media-viewer-ask-bot'), frames: 10);
+      final chatAfterMedia = tester.widget<ChatScreen>(find.byType(ChatScreen));
+      expect(chatAfterMedia.conversationId, 'conv-writer');
+      expect(chatAfterMedia.initialReply?.title, 'image.png');
+      expect(byKey('composer-quote-bar'), findsOneWidget);
+
+      // Return to library, open a document, tap "针对此文档追问", and verify jump to bot-researcher chat.
+      Navigator.of(tester.element(find.byType(ChatScreen))).pop();
+      await pumpFrames(tester, frames: 8);
+      await tapAndPump(tester, byKey('library-card-lib-vendor-pdf'), frames: 8);
+      expect(byKey('doc-viewer-ask-bot'), findsOneWidget);
+      await tapAndPump(tester, byKey('doc-viewer-ask-bot'), frames: 10);
+      final chatAfterDoc = tester.widget<ChatScreen>(find.byType(ChatScreen));
+      expect(chatAfterDoc.conversationId, 'conv-researcher');
+      expect(chatAfterDoc.initialReply?.title, contains('供应商对比报告'));
+      expect(byKey('composer-quote-bar'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await disposeApp(tester, controller);
     });

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:botseat_mobile/design_system/design_system.dart';
@@ -57,40 +58,107 @@ extension LibraryTypeFilterX on LibraryTypeFilter {
 
 enum LibrarySort { recent, name, type }
 
-/// Opens a library entry in the right viewer (`/media-viewer` for images and
-/// video, `/document-viewer` for everything else).
-///
-/// Images are resolved to real bytes first (cache, then an authenticated fetch) so the media viewer never falls
-/// back to its built-in sample gallery.
-Future<void> openLibraryEntry(BuildContext context, LibraryEntry entry) async {
-  final media = entry.kind == LibraryKind.image || entry.kind == LibraryKind.video;
-  if (!media) {
-    await Navigator.of(context).pushNamed(AppRoutes.documentViewer, arguments: entry);
-    return;
+/// Resolves the best conversation ID to jump to when the user taps "回复 / 追问"
+/// or "针对此文档追问" from a library document/media viewer.
+String? resolveLibraryReplyConversationId(
+  AppController app,
+  LibraryEntry entry, {
+  String? fallbackBotId,
+}) {
+  final channelId = entry.channelId?.trim();
+  if (channelId != null && channelId.isNotEmpty) {
+    if (app.conversationById(channelId) != null) return channelId;
   }
+
+  final botId = (entry.botId != null && entry.botId!.trim().isNotEmpty)
+      ? entry.botId!.trim()
+      : fallbackBotId?.trim();
+  if (botId != null && botId.isNotEmpty) {
+    final conv = app.conversationForBot(botId);
+    if (conv != null) return conv.id;
+    final dm = app.botById(botId)?.dmChannelId?.trim();
+    if (dm != null && dm.isNotEmpty) return dm;
+  }
+
+  if (channelId != null && channelId.isNotEmpty && app.isLive) {
+    return channelId;
+  }
+
+  final primaryBot = app.bots.where((b) => b.isPrimary).firstOrNull;
+  if (primaryBot != null) {
+    final primaryConv = app.conversationForBot(primaryBot.id);
+    if (primaryConv != null) return primaryConv.id;
+    final dm = primaryBot.dmChannelId?.trim();
+    if (dm != null && dm.isNotEmpty) return dm;
+  }
+
+  final direct = app.conversations.where((c) => !c.isGroup).firstOrNull;
+  if (direct != null) return direct.id;
+  return app.conversations.firstOrNull?.id;
+}
+
+/// Opens a library entry in the right viewer (`/media-viewer` for images and
+/// video, `/document-viewer` for everything else). When the user taps reply /
+/// ask-bot inside the viewer, jumps directly to the matching bot chat with the
+/// quoted document/media attached to the composer.
+Future<void> openLibraryEntry(
+  BuildContext context,
+  LibraryEntry entry, {
+  String? fallbackBotId,
+}) async {
   final app = AppScope.read(context);
   final locale = S.of(context).locale;
-  final video = entry.kind == LibraryKind.video;
-  final asset = entry.previewAsset;
-  Uint8List? bytes = video ? null : app.assetBytesFor(asset?.cacheKey);
-  if (bytes == null && !video && asset != null) {
-    bytes = await LiveBackendService.maybeOf(app)?.openDocumentAsset(asset);
+  final navigator = Navigator.of(context);
+  final media = entry.kind == LibraryKind.image || entry.kind == LibraryKind.video;
+
+  final Object? result;
+  if (!media) {
+    result = await navigator.pushNamed(AppRoutes.documentViewer, arguments: entry);
+  } else {
+    final video = entry.kind == LibraryKind.video;
+    final asset = entry.previewAsset;
+    Uint8List? bytes;
+    if (asset != null) {
+      if (video) {
+        final thumbKey = LiveBackendService.videoThumbnailCacheKey(asset.cacheKey);
+        bytes = app.assetBytesFor(thumbKey) ??
+            await LiveBackendService.maybeOf(app)?.fetchVideoThumbnailBytes(
+              cacheKey: asset.cacheKey,
+              apiPath: asset.apiPath,
+              fileExtension: entry.fileExtension,
+            );
+      } else {
+        bytes = app.assetBytesFor(asset.cacheKey) ??
+            await LiveBackendService.maybeOf(app)?.openDocumentAsset(asset);
+      }
+    }
+    if (!context.mounted) return;
+    final targetConvId = resolveLibraryReplyConversationId(app, entry, fallbackBotId: fallbackBotId);
+    result = await navigator.pushNamed(
+      AppRoutes.mediaViewer,
+      arguments: MediaViewerArgs(
+        channelId: targetConvId,
+        items: <MediaItem>[
+          MediaItem(
+            id: entry.id,
+            title: entry.title.resolve(locale),
+            kind: video ? MediaItemKind.video : MediaItemKind.image,
+            colors: const <Color>[Color(0xFF23262E), Color(0xFF3A3F4B)],
+            caption: entry.meta,
+            imageBytes: bytes,
+          ),
+        ],
+      ),
+    );
   }
-  if (!context.mounted) return;
-  await Navigator.of(context).pushNamed(
-    AppRoutes.mediaViewer,
-    arguments: MediaViewerArgs(
-      items: <MediaItem>[
-        MediaItem(
-          id: entry.id,
-          title: entry.title.resolve(locale),
-          kind: video ? MediaItemKind.video : MediaItemKind.image,
-          colors: const <Color>[Color(0xFF23262E), Color(0xFF3A3F4B)],
-          caption: entry.meta,
-          imageBytes: bytes,
-        ),
-      ],
-    ),
+
+  if (!context.mounted || result is! ViewerReplyRequest) return;
+  final targetConversationId = resolveLibraryReplyConversationId(app, entry, fallbackBotId: fallbackBotId);
+  if (targetConversationId == null) return;
+  app.markConversationRead(targetConversationId);
+  await navigator.pushNamed(
+    AppRoutes.chatPath(targetConversationId),
+    arguments: result,
   );
 }
 
@@ -761,7 +829,13 @@ class LibraryPreview extends StatelessWidget {
           ),
         );
       case LibraryKind.image:
-        return const DecoratedBox(
+        final app = AppScope.of(context);
+        final asset = entry.previewAsset;
+        final bytes = app.assetBytesFor(asset?.cacheKey);
+        if (asset != null && bytes == null && app.isLive) {
+          unawaited(LiveBackendService.maybeOf(app)?.fetchAssetBytes(cacheKey: asset.cacheKey, apiPath: asset.apiPath));
+        }
+        const fallback = DecoratedBox(
           decoration: BoxDecoration(
             gradient: LinearGradient(
               begin: Alignment.topLeft,
@@ -776,6 +850,17 @@ class LibraryPreview extends StatelessWidget {
                 child: DecoratedBox(decoration: BoxDecoration(color: Color(0xFFFFE2B0), shape: BoxShape.circle))),
           ),
         );
+        if (bytes != null && bytes.isNotEmpty) {
+          final pixelSize = ((compact ? 48 : 140) * MediaQuery.devicePixelRatioOf(context)).ceil();
+          return Image(
+            key: ValueKey<String>('library-image-thumb-${entry.id}'),
+            image: ResizeImage(MemoryImage(bytes), width: pixelSize, height: pixelSize, policy: ResizeImagePolicy.fit),
+            fit: BoxFit.cover,
+            gaplessPlayback: true,
+            errorBuilder: (_, __, ___) => fallback,
+          );
+        }
+        return fallback;
       case LibraryKind.pptx:
         return DecoratedBox(
           decoration:
@@ -837,20 +922,54 @@ class LibraryPreview extends StatelessWidget {
                 ),
         );
       case LibraryKind.video:
-        return DecoratedBox(
-          decoration: const BoxDecoration(
+        final app = AppScope.of(context);
+        final asset = entry.previewAsset;
+        final thumbKey = asset == null ? null : LiveBackendService.videoThumbnailCacheKey(asset.cacheKey);
+        final thumbBytes = app.assetBytesFor(thumbKey);
+        if (asset != null && thumbBytes == null && app.isLive) {
+          unawaited(
+            LiveBackendService.maybeOf(app)?.fetchVideoThumbnailBytes(
+              cacheKey: asset.cacheKey,
+              apiPath: asset.apiPath,
+              fileExtension: entry.fileExtension,
+            ),
+          );
+        }
+        const gradientFallback = DecoratedBox(
+          decoration: BoxDecoration(
               gradient: LinearGradient(
                   begin: Alignment.topLeft,
                   end: Alignment.bottomRight,
                   colors: <Color>[Color(0xFF1F2937), Color(0xFF0B0F17)])),
-          child: Center(
-            child: Container(
-              width: compact ? 16 : 34,
-              height: compact ? 16 : 34,
-              decoration: const BoxDecoration(color: Color(0x40FFFFFF), shape: BoxShape.circle),
-              child: Icon(BotSeatIcons.play, size: compact ? 10 : 16, color: const Color(0xFFFFFFFF)),
+        );
+        final pixelSize = ((compact ? 48 : 140) * MediaQuery.devicePixelRatioOf(context)).ceil();
+        return Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            if (thumbBytes != null && thumbBytes.isNotEmpty)
+              Image(
+                key: ValueKey<String>('library-video-thumb-${entry.id}'),
+                image: ResizeImage(
+                  MemoryImage(thumbBytes),
+                  width: pixelSize,
+                  height: pixelSize,
+                  policy: ResizeImagePolicy.fit,
+                ),
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                errorBuilder: (_, __, ___) => gradientFallback,
+              )
+            else
+              gradientFallback,
+            Center(
+              child: Container(
+                width: compact ? 16 : 34,
+                height: compact ? 16 : 34,
+                decoration: const BoxDecoration(color: Color(0x66000000), shape: BoxShape.circle),
+                child: Icon(BotSeatIcons.play, size: compact ? 10 : 16, color: const Color(0xFFFFFFFF)),
+              ),
             ),
-          ),
+          ],
         );
       case LibraryKind.json:
         return ColoredBox(

@@ -25,6 +25,11 @@ class MainActivity : FlutterActivity() {
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
+            VideoThumbnailBridge.CHANNEL,
+        ).setMethodCallHandler(VideoThumbnailBridge(applicationContext))
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
             PLATFORM_SECURITY_CHANNEL,
         ).setMethodCallHandler { call, result ->
             when (call.method) {

@@ -30,12 +30,14 @@ class ChatScreen extends StatefulWidget {
     this.draftStore,
     this.outboxStore,
     this.offlineMode = false,
+    this.initialReply,
   });
 
   final String conversationId;
   final ChatDraftStore? draftStore;
   final OutboxStore? outboxStore;
   final bool offlineMode;
+  final ViewerReplyRequest? initialReply;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -60,6 +62,14 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
+    final initialReply = widget.initialReply;
+    if (initialReply != null) {
+      _quote = QuotedReply(
+        messageId: 'library',
+        author: initialReply.title,
+        excerpt: initialReply.excerpt,
+      );
+    }
     _scrollController.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;

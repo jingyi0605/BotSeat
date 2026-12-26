@@ -1,7 +1,9 @@
+import 'dart:async';
+
 import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/features/outcomes/library_tab.dart' show openLibraryEntry;
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
-import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
 
@@ -539,7 +541,7 @@ class BotLibraryScreen extends StatelessWidget {
                   subtitle: e.meta.resolve(s.locale),
                   icon: BotSeatIcons.doc,
                   showChevron: true,
-                  onTap: () => Navigator.of(context).pushNamed(AppRoutes.documentViewer, arguments: e),
+                  onTap: () => unawaited(openLibraryEntry(context, e, fallbackBotId: targetBotId)),
                 ),
           ],
         ),
