@@ -17,6 +17,7 @@
 - `requirements.md` 需求 3（CLI 断点续传校验下载与托管引擎自安装）
 - `requirements.md` 需求 4（`install.sh` / `install.ps1` 安装脚本与发布资产）
 - `requirements.md` 需求 5（安全发布门禁、矩阵更新与实机验收）
+- `requirements.md` 需求 6（托管引擎故障恢复、Store/MSI WSL2 兼容、NAT 探测兜底与资产下载对等核验）
 
 ### 1.3 技术约束
 
@@ -108,6 +109,45 @@ flowchart LR
 1. `install.ps1` 校验下载 `botseat-windows-x86_64.exe` 至 `%LOCALAPPDATA%\BotSeat\bin\botseat.exe`，调用 `botseat.exe install`。
 2. `ManagedWslEngine::ensure_assets_ready` 断点续传下载并校验 `botseat-engine-windows-x86_64.tar.gz` 到 `<install_dir>\engine\assets\`。
 3. 若 `botseat-engine` 未注册，执行 `wsl.exe --import botseat-engine <install_dir>\engine\wsl <asset> --version 2`，随后在分发版内启动 `docker.service` 并等待 `docker info` + `docker compose version` 就绪。
+
+#### 2.3.4 托管引擎故障恢复与兼容性状态机（阶段 5 增量设计）
+
+覆盖需求：`requirements.md` 需求 6（6.1–6.6），对标 `OutcomeGo` 最终修复提交 `a34466a0f`、`0447423e8`、`82b62bfdd` 与 `feb1a8fdd`。
+
+1. **Windows WSL2 环境探测与 Store/MSI 兼容（`82b62bfdd`）**：
+   - `EngineDetection` 补充可选结构化错误码 `code: Option<DeployErrorCode>`（`#[serde(default, skip_serializing_if = "Option::is_none")]`），保持向后兼容 JSON 序列化。
+   - `ManagedWslEngine::detect_state(runner, defer_unavailable_probe)`：
+     - 调用 `wsl.exe --status` 与 PowerShell `Win32_OptionalFeature` 查询，区分 `enabled`、`vm-only`、`disabled` 三态。
+     - 当 `feature_state == "vm-only"` 时，调用 `wsl.exe --version` 检测 Store/MSI 打包版 WSL（兼容 UTF-16LE NUL 字节输出）：若可用则直接放行，即使存在旧版遗留 `deploy-state.json` 也不阻塞；若不可用则进入 `wsl_not_ready()`。
+     - `wsl_not_ready()` 依次检查：（1）固件虚拟化（`Win32_ComputerSystem.HypervisorPresent` / `Win32_Processor.VirtualizationFirmwareEnabled`）关闭时返回 `VIRTUALIZATION_DISABLED`；（2）读取 `deploy-state.json` 判断等待重启标记，并与宿主机最近一次开机时间戳 `boot_time_ms` 比较（`REBOOT_CLOCK_SKEW_MS = 5_000`）：仅当 `recorded_at >= boot_time_ms - 5_000` 时返回 `REBOOT_REQUIRED`，系统已重启后自动回退为 `WSL_NOT_ENABLED`；（3）默认返回 `WSL_NOT_ENABLED`。
+     - `enable_wsl_feature()` 启用成功且无需重启时自动清除 `deploy-state.json`。
+     - 通过 PowerShell 查询 `HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss` 校验 `botseat-engine` 注册归属（`BasePath` 指向 `<install_dir>\engine\wsl` 且 `Version == 2`）；非 2 返回 `ENGINE_INCOMPATIBLE`，归属不明/异目录返回 `ENGINE_UNAVAILABLE`；若 POSIX 测试环境未提供 `powershell.exe`（`EngineUnavailable`），降级使用 `wsl.exe --list --verbose` 保证跨平台兼容。
+
+2. **Windows WSL2 NAT 探测、`wsl --update` 重试与只读 `.wslconfig` 兜底（`a34466a0f`）**：
+   - `probe_nat_network()` 执行 `wsl.exe --distribution <distro> --user root --exec /usr/bin/wslinfo --networking-mode`，归类为 `Nat` / `NonNat` / `Unavailable`。
+   - `detect()` 保持纯只读：若 `probe == Unavailable`，不执行 `wsl --update`，仅调用只读 `inspect_wslconfig_networking()`（支持 UTF-8 / UTF-16LE / UTF-16BE BOM、解析 `[wsl2]` 下 `networkingMode`、忽略 `#`/`;` 注释、严禁创建或改写 `.wslconfig`）：缺失文件或未设键视为 `Nat`，显式非 NAT 返回 `ENGINE_INCOMPATIBLE`，不可读/非法值返回 `Stopped`（无错误码）。
+   - `ensure_ready()` 采用 `defer_unavailable_probe = true` 避免重复探测：
+     - `Nat`：直接启动 `docker.service` 并等待就绪。
+     - `NonNat`：直接返回不可重试的 `ENGINE_INCOMPATIBLE`，绝不调用 `wsl --update`。
+     - `Unavailable`：发出双语提示（`Updating WSL to check networking mode…` / `正在更新 WSL 以检查网络模式…`），最佳努力执行一次 `wsl.exe --update`（超时 `120s`），再重试 `probe_nat_network()`；若仍 `Unavailable`，再查只读 `.wslconfig`；若仍 `Undeterminable`，返回**可重试**的 `ENGINE_START_FAILED`（退出码 `3`，`Could not determine the WSL networking mode.` / `无法确定 WSL 网络模式。`）。
+
+3. **macOS Lima 首次启动失败恢复与归属强校验（`0447423e8`）**：
+   - `ManagedLimaEngine` 新增 `safe_directories()`（拒绝符号链接）、`owner_record()`（解析 `botseat-instance.json`）、`owned()`（安全目录 + 实例目录存在 + `owner.directory == paths.root` + `verify_runtime_integrity()` 通过）与 `is_incomplete_instance()`（`owned() && !manifest_exists && owner.ready != Some(true)`）。
+   - `inspect_state()`：
+     - 存在实例目录但 `!owned()`（缺 owner、异目录、运行时未通过 `botseat-runtime.sha256` 校验）一律返回 `ENGINE_UNAVAILABLE`，零删除、零下载。
+     - `limactl list --json` 无法报告状态时：若 `is_incomplete_instance()` 返回 `NeedsSetup`（允许重建恢复）；已安装实例返回 `ENGINE_UNAVAILABLE`。
+     - 实例处于 `Running` 但 Docker 尚未就绪且 `is_incomplete_instance()` 时返回 `NeedsSetup`（允许续启）。
+   - `ensure_ready()`：
+     - 校验 `api_port` 合法性（`1..=65535` 且避开 `6200..=6299` 查看器端口段），非法返回 `INVALID_INPUT`。
+     - 实例已存在且 `status` 不可报告：仅对 `incomplete` 执行 `delete_owned_instance -> create_instance -> start_and_wait`；已安装实例直接返回 `ENGINE_UNAVAILABLE`。
+     - 实例已存在且 `status` 可报告：若端口变更且已有 `installation.json` 则返回 `PORT_IN_USE`（提示原端口）；否则优先执行 `start_and_wait` 续启（不删除、不重下资产）；若续启因可重试的 `ENGINE_START_FAILED` 失败且 `incomplete`，才执行二次校验归属后的 `delete --force`（及安全目录残留清理）+ 重建启动；若 `start_and_wait` 阶段 Docker 探测返回 `Unsupported`/`EngineIncompatible` 且 `incomplete`，转换为可重试的 `ENGINE_START_FAILED`。
+     - 建机内置 `LIMA_DOCKER_PROVISION_SCRIPT` 保持 `apt-get` 最多 3 次退避重试与源回退。
+
+4. **资产下载停滞超时与 Range 断点续传对等核验（`feb1a8fdd`）**：
+   - 核验 `crates/botseat-cli/src/release/assets.rs` 已实现 `DEFAULT_STALL_TIMEOUT = 60s`（按 chunk 停滞超时）、`Range: bytes=<offset>-` 断点续传（`206`/`200`/`416`）、瞬时错误保留 `.part` 续传与验签失败立即删除 `.part` 并校验 `SHA256SUMS` + Sigstore，与 `OutcomeGo@feb1a8fdd` 完全对等，无需重复改动。
+
+5. **双语本地化消息（`crates/botseat-cli/src/i18n.rs`）**：
+   - 新增 `ManagedEngineMessage` 枚举与中英双语渲染函数（通过 `BOTSEAT_LANGUAGE` 显式切换 `zh-CN` / `en`，默认 `en` 保持脚本与测试输出稳定），覆盖全部新增错误与提示文案。
 
 ## 3. 组件和接口
 
@@ -275,6 +315,7 @@ flowchart LR
 | `requirements.md` 需求 3 | `design.md` §2.3.2、§2.3.3、§3.3.1 | `cargo test -p botseat-cli` + macOS 无 Docker/limactl 实机 E2E |
 | `requirements.md` 需求 4 | `design.md` §3.2.1、§3.3.2 | `test-release-scripts.mjs` + macOS/Linux 真实 `install.sh` 端到端执行 |
 | `requirements.md` 需求 5 | `design.md` §7.3 | `cargo fmt/clippy/test` + 阶段验收记录 + 独立 Agent 复核 |
+| `requirements.md` 需求 6 | `design.md` §2.3.4 | `cargo test -p botseat-cli engine::` + 伪造 `wsl.exe`/`powershell.exe`/`limactl` PATH 实跑 `botseat` CLI 业务验收 + 阶段验收记录 |
 
 ## 8. 风险与待确认项
 

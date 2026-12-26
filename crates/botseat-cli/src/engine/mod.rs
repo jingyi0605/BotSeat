@@ -47,6 +47,8 @@ impl EngineState {
 pub struct EngineDetection {
     pub kind: EngineKind,
     pub state: EngineState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<DeployErrorCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -125,7 +127,7 @@ pub fn resolve_engine_provider(
     paths: &InstallationPaths,
     runner: &dyn CommandRunner,
 ) -> CliResult<Arc<dyn EngineProvider>> {
-    resolve_engine_provider_with_port(selector, manifest, paths, managed::DEFAULT_API_PORT, runner)
+    resolve_engine_provider_inner(selector, manifest, paths, None, runner)
 }
 
 /// Resolve the active `EngineProvider` with an explicit API port and target `SandboxProviderKind`.
@@ -161,6 +163,16 @@ pub fn resolve_engine_provider_with_port(
     api_port: u16,
     runner: &dyn CommandRunner,
 ) -> CliResult<Arc<dyn EngineProvider>> {
+    resolve_engine_provider_inner(selector, manifest, paths, Some(api_port), runner)
+}
+
+fn resolve_engine_provider_inner(
+    selector: EngineSelector,
+    manifest: Option<&InstallationManifest>,
+    paths: &InstallationPaths,
+    explicit_api_port: Option<u16>,
+    runner: &dyn CommandRunner,
+) -> CliResult<Arc<dyn EngineProvider>> {
     if let Some(m) = manifest {
         // Strict lock: existing installation MUST NOT silently switch engine kind.
         let locked = m.engine.kind;
@@ -185,13 +197,13 @@ pub fn resolve_engine_provider_with_port(
             }
             _ => {}
         }
-        return Ok(provider_for_kind_with_port(locked, paths, api_port));
+        return Ok(provider_for_kind_inner(locked, paths, explicit_api_port));
     }
 
     match selector {
         EngineSelector::Native => Ok(Arc::new(native::NativeEngine::new(paths.clone()))),
         EngineSelector::External => Ok(Arc::new(external::ExternalEngine)),
-        EngineSelector::Managed => Ok(default_managed_provider_with_port(paths, api_port)?),
+        EngineSelector::Managed => default_managed_provider_inner(paths, explicit_api_port),
         EngineSelector::Auto => {
             let ext = external::ExternalEngine;
             if let Ok(det) = ext.detect(runner)
@@ -199,7 +211,7 @@ pub fn resolve_engine_provider_with_port(
             {
                 return Ok(Arc::new(ext));
             }
-            if let Ok(managed) = default_managed_provider_with_port(paths, api_port) {
+            if let Ok(managed) = default_managed_provider_inner(paths, explicit_api_port) {
                 return Ok(managed);
             }
             Ok(Arc::new(ext))
@@ -208,7 +220,7 @@ pub fn resolve_engine_provider_with_port(
 }
 
 pub fn provider_for_kind(kind: EngineKind, paths: &InstallationPaths) -> Arc<dyn EngineProvider> {
-    provider_for_kind_with_port(kind, paths, managed::DEFAULT_API_PORT)
+    provider_for_kind_inner(kind, paths, None)
 }
 
 pub fn provider_for_kind_with_port(
@@ -216,28 +228,51 @@ pub fn provider_for_kind_with_port(
     paths: &InstallationPaths,
     api_port: u16,
 ) -> Arc<dyn EngineProvider> {
+    provider_for_kind_inner(kind, paths, Some(api_port))
+}
+
+fn provider_for_kind_inner(
+    kind: EngineKind,
+    paths: &InstallationPaths,
+    explicit_api_port: Option<u16>,
+) -> Arc<dyn EngineProvider> {
     match kind {
         EngineKind::Native => Arc::new(native::NativeEngine::new(paths.clone())),
         EngineKind::External => Arc::new(external::ExternalEngine),
         EngineKind::ManagedLima => {
-            Arc::new(managed::ManagedLimaEngine::new(paths.clone()).with_api_port(api_port))
+            let engine = managed::ManagedLimaEngine::new(paths.clone());
+            let engine = match explicit_api_port {
+                Some(port) => engine.with_explicit_api_port(port),
+                None => engine,
+            };
+            Arc::new(engine)
         }
         EngineKind::ManagedWsl => Arc::new(managed::ManagedWslEngine::new(paths.clone())),
     }
 }
 
 pub fn default_managed_provider(paths: &InstallationPaths) -> CliResult<Arc<dyn EngineProvider>> {
-    default_managed_provider_with_port(paths, managed::DEFAULT_API_PORT)
+    default_managed_provider_inner(paths, None)
 }
 
 pub fn default_managed_provider_with_port(
     paths: &InstallationPaths,
     api_port: u16,
 ) -> CliResult<Arc<dyn EngineProvider>> {
+    default_managed_provider_inner(paths, Some(api_port))
+}
+
+fn default_managed_provider_inner(
+    paths: &InstallationPaths,
+    explicit_api_port: Option<u16>,
+) -> CliResult<Arc<dyn EngineProvider>> {
     if cfg!(target_os = "macos") {
-        Ok(Arc::new(
-            managed::ManagedLimaEngine::new(paths.clone()).with_api_port(api_port),
-        ))
+        let engine = managed::ManagedLimaEngine::new(paths.clone());
+        let engine = match explicit_api_port {
+            Some(port) => engine.with_explicit_api_port(port),
+            None => engine,
+        };
+        Ok(Arc::new(engine))
     } else if cfg!(target_os = "windows") {
         Ok(Arc::new(managed::ManagedWslEngine::new(paths.clone())))
     } else {

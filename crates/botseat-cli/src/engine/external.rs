@@ -30,6 +30,7 @@ impl EngineProvider for ExternalEngine {
                 return Ok(EngineDetection {
                     kind: EngineKind::External,
                     state: EngineState::NeedsSetup,
+                    code: None,
                     name: Some("docker".to_owned()),
                     docker_version: None,
                     compose_version: None,
@@ -46,6 +47,7 @@ impl EngineProvider for ExternalEngine {
             return Ok(EngineDetection {
                 kind: EngineKind::External,
                 state: EngineState::Stopped,
+                code: None,
                 name: Some("docker".to_owned()),
                 docker_version: None,
                 compose_version: None,
@@ -94,6 +96,7 @@ impl EngineProvider for ExternalEngine {
         Ok(EngineDetection {
             kind: EngineKind::External,
             state,
+            code: None,
             name: Some("docker".to_owned()),
             docker_version,
             compose_version,

@@ -77,6 +77,7 @@ impl EngineProvider for NativeEngine {
         Ok(EngineDetection {
             kind: EngineKind::Native,
             state,
+            code: None,
             name: Some("botseat-native".to_owned()),
             docker_version: None,
             compose_version: None,

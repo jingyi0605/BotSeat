@@ -96,6 +96,19 @@
    - Windows：若环境可用则实测，否则诚实标记为 `BLOCKED` 并记录已覆盖的自动化验证项与缺口。
 3. WHEN Spec 003.1 完成时 THEN System SHALL 更新 `specs/001-BotSeat-Rust轻量化重写总体规划/docs/feature-parity-matrix.md` 中的 `FP-010`、`FP-013`、`FP-016` 描述与验证状态，且通过 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、CLI 全部测试及独立 Agent 复核（最多 2 轮）。
 
+### 需求 6：托管引擎故障恢复、Store/MSI WSL2 兼容与网络探测兜底（阶段 5 增量对账）
+
+**用户故事：** 作为在旧版 Windows WSL、仅启用 `VirtualMachinePlatform` 的 Store/MSI 版 WSL，或首次建机中途中断的 macOS 宿主机上部署 BotSeat 的用户，我希望托管引擎在探测、首次启动失败与系统重启后均能自动恢复或给出可重试错误，而非被误判为不可恢复的不兼容或永久卡在重启提示。
+
+#### 验收标准
+
+1. WHEN Windows 托管 WSL2 引擎在运行态无法通过 `/usr/bin/wslinfo --networking-mode` 探测网络模式（例如旧版 WSL 返回非零退出码或空输出）时 THEN System SHALL 在 `ensure_ready` 中先执行一次最佳努力的 `wsl.exe --update`（超时 120s，不因更新失败直接终止）并重试探测；若 `wslinfo` 明确报告 `nat` 或显式非 NAT 模式（如 `mirrored`、`virtioproxy`、`none`），则绝不调用 `wsl.exe --update`（非 NAT 直接返回不可重试的 `ENGINE_INCOMPATIBLE`）。
+2. WHEN 执行 `wsl.exe --update` 并重试后 `wslinfo` 仍不可用（或在只读 `detect()` 中 `wslinfo` 不可用）时 THEN System SHALL 以严格只读方式解析用户 `.wslconfig`（支持 UTF-8 / UTF-16LE / UTF-16BE BOM、忽略注释，严禁创建或修改该文件）：未配置 `[wsl2].networkingMode` 或设为 `nat` 视为 NAT；显式设为非 NAT 模式返回 `ENGINE_INCOMPATIBLE`；若路径缺失、不可读（例如目录）或键值非法无法判断，在 `detect()` 返回 `Stopped`（不标 `ENGINE_INCOMPATIBLE`），在 `ensure_ready()` 返回**可重试**的 `ENGINE_START_FAILED`（退出码 `3`），并输出中英双语提示。
+3. WHEN Windows 宿主机仅启用 `VirtualMachinePlatform` 可选功能（`vm-only`）而未启用旧版 `Microsoft-Windows-Subsystem-Linux` 功能时 THEN System SHALL 通过 `wsl.exe --version` 判断是否安装了 Store/MSI 打包版 WSL：若已安装则判定环境满足 WSL2 要求，不误报 `WSL_NOT_ENABLED` 且不受遗留 `deploy-state.json` 阻塞；若仍为旧版 inbox WSL（`--version` 不可用）则继续报 `WSL_NOT_ENABLED`，待启用/安装打包版 WSL 后自动清理过期部署状态。
+4. WHEN `deploy-state.json` 记录了等待重启（`reboot_required` / `awaiting-reboot`）且 Windows 宿主机在记录时间之后已经完成重启（按 `recorded_at < boot_time - 5s` 容忍时钟偏移判定）但 WSL 功能仍未就绪时 THEN System SHALL 自动忽略过期重启标记并回退报告 `WSL_NOT_ENABLED`（若固件虚拟化关闭则优先报告 `VIRTUALIZATION_DISABLED`），避免用户永久陷入 `REBOOT_REQUIRED` 死循环。
+5. WHEN macOS 托管 Lima 引擎存在首次启动未完成的残留实例（已通过安全目录、非符号链接、`botseat-instance.json` 目录归属与 `botseat-runtime.sha256` 运行时校验，且尚未生成 `installation.json` 且 `ready != true`）时 THEN System SHALL 优先尝试直接续启该残留实例（成功则不删除、不重新下载资产并写入 `ready: true`）；若续启失败（可恢复 `ENGINE_START_FAILED`）或 `limactl list` 无法报告该残留实例状态，仅在二次校验归属通过后执行 `delete --force` 并重建启动；首次建机/启动阶段 Docker 未就绪或失败须返回可重试的 `ENGINE_START_FAILED`；对已完整安装（存在 `installation.json` 或 `ready == true`）的实例失败时绝不删除，对无归属/异目录/未验签运行时的外部实例一律拒绝并返回 `ENGINE_UNAVAILABLE` 且零删除。
+6. WHEN macOS Lima 首次建机执行内置 Docker 安装脚本（`LIMA_DOCKER_PROVISION_SCRIPT`）时 THEN System SHALL 对 `apt-get update && apt-get install` 执行最多 3 次退避重试（`sleep $((attempt * 2))`），并在镜像源失败时回退原 `/etc/apt/sources.list.orig` 重试；同时确认 `crates/botseat-cli/src/release/assets.rs` 已对等满足 `OutcomeGo@feb1a8fdd`（60 秒无数据停滞超时 + HTTP `Range` 断点续传 + 临时 `.part` 续传保留与验签失败即删）。
+
 ## 非功能需求
 
 ### 非功能需求 1：性能与体积

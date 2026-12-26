@@ -1,6 +1,6 @@
 # 任务清单 - 容器镜像与托管引擎资产发布（人话版）
 
-状态：In Progress
+状态：Done
 
 ## 这份文档是干什么的
 
@@ -222,3 +222,89 @@
     - 复核报告 + `git status` + `git log`。
   - 对应需求：`requirements.md` 全部需求
   - 对应设计：`design.md` 全文
+
+---
+
+## 阶段 5：托管引擎故障恢复、Store/MSI WSL2 兼容与 NAT 探测兜底（对齐 `OutcomeGo` 最终修复）
+
+- [x] 5.1 扩展 Spec 003.1 需求、设计与任务文档并核验 `release/assets.rs` 下载器对等性
+  - 状态：DONE
+  - 这一步到底做什么：在 `requirements.md` 追加需求 6、在 `design.md` 追加 §2.3.4 与验证映射、在 `tasks.md` 追加阶段 5，并逐项核验 `crates/botseat-cli/src/release/assets.rs` 与 `OutcomeGo@feb1a8fdd`（60s 停滞超时 + Range 断点续传 + 摘要/签名校验）的对等性。
+  - 做完你能看到什么：阶段 5 的需求、设计、任务追踪闭环，并记录 `feb1a8fdd` 已对等结论。
+  - 先依赖什么：4.2
+  - 开始前先看：
+    - `OutcomeGo` commits `a34466a0f`、`0447423e8`、`82b62bfdd`、`feb1a8fdd`
+    - `crates/botseat-cli/src/release/assets.rs`
+    - `crates/botseat-cli/src/engine/managed.rs`
+  - 主要改哪里：
+    - `specs/003.1-容器镜像与托管引擎资产发布/{README.md,requirements.md,design.md,tasks.md}`
+  - 这一步先不做什么：不修改 `release/assets.rs`（已确认对等）。
+  - 怎么算完成：
+    1. 需求 6、设计 §2.3.4、任务 5.1–5.4 全部落盘且相互可追踪。
+  - 怎么验证：
+    - 人工核对文档互链与 `release/assets.rs` 实现。
+  - 对应需求：`requirements.md` 需求 6（6.1–6.6）
+  - 对应设计：`design.md` §2.3.4
+
+- [x] 5.2 实现 `ManagedWslEngine` 与 `ManagedLimaEngine` 故障恢复逻辑与中英双语提示
+  - 状态：DONE
+  - 这一步到底做什么：在 `crates/botseat-cli/src/i18n.rs` 新增托管引擎双语消息；在 `crates/botseat-cli/src/engine/mod.rs` 为 `EngineDetection` 增加可选 `code: Option<DeployErrorCode>`；在 `crates/botseat-cli/src/engine/managed.rs` 完整移植：（1）`82b62bfdd` Store/MSI WSL `vm-only` 兼容与重启后自动清理过期 `REBOOT_REQUIRED`；（2）`a34466a0f` NAT 探测失败时 `wsl --update` 重试 + 只读 `.wslconfig` 兜底 + 无法确定返回可重试 `ENGINE_START_FAILED`；（3）`0447423e8` Lima 首次启动失败后残留实例优先续启、失败后仅删已校验归属实例并重建、已安装实例永不删除、外部实例拒绝且零删除、首次启动失败可重试与 `apt-get` 3 次重试断言。
+  - 做完你能看到什么：`ManagedWslEngine` 与 `ManagedLimaEngine` 完整具备上述三项恢复能力与双语输出，且保持既有单测与调用方 100% 兼容。
+  - 先依赖什么：5.1
+  - 开始前先看：
+    - `design.md` §2.3.4
+    - `crates/botseat-cli/src/engine/managed.rs`
+    - `crates/botseat-cli/src/engine/mod.rs`
+    - `crates/botseat-cli/src/i18n.rs`
+  - 主要改哪里：
+    - `crates/botseat-cli/src/i18n.rs`
+    - `crates/botseat-cli/src/engine/mod.rs`
+    - `crates/botseat-cli/src/engine/external.rs`
+    - `crates/botseat-cli/src/engine/native.rs`
+    - `crates/botseat-cli/src/engine/managed.rs`
+  - 这一步先不做什么：不修改 `crates/botseat-cli` 以外的 crate，不修改 `commands/` 或 `config/`。
+  - 怎么算完成：
+    1. 全部缺失行为与中英双语提示实现完毕。
+    2. 对标 `OutcomeGo/apps/cli/test/managed-engine.test.ts` 的全部场景补齐 Rust 单元测试并通过。
+  - 怎么验证：
+    - `HEAVY_OWNER=S6 /tmp/botseat-agent-tools/heavy.sh cargo test -p botseat-cli`
+  - 对应需求：`requirements.md` 需求 6（6.1–6.6）
+  - 对应设计：`design.md` §2.3.4
+
+- [x] 5.3 编译 `botseat` CLI 并基于伪造 PATH 可执行脚本完成业务验收与证据归档
+  - 状态：DONE
+  - 这一步到底做什么：编译真实 `botseat` 二进制，在临时隔离目录中构造伪造 `wsl.exe`/`powershell.exe`/`limactl` 脚本置于 `PATH` 前端，真实运行 `botseat engine status --json` 与 `botseat engine start` 覆盖每条失败→恢复/拒绝场景（绝不触碰本机真实 `limactl`/Docker/WSL），并将命令与输出证据归档至 `specs/003.1-容器镜像与托管引擎资产发布/docs/20261226-托管引擎恢复修复阶段验收记录.md`，同时诚实标注真机 Windows / 干净 macOS 验证项为剩余待测项。
+  - 做完你能看到什么：可复现的真实 CLI 黑盒业务验收日志与阶段验收文档。
+  - 先依赖什么：5.2
+  - 开始前先看：
+    - `requirements.md` 需求 6
+    - `design.md` §2.3.4、§7.4
+  - 主要改哪里：
+    - `specs/003.1-容器镜像与托管引擎资产发布/docs/20261226-托管引擎恢复修复阶段验收记录.md`
+    - `specs/003.1-容器镜像与托管引擎资产发布/docs/README.md`
+  - 这一步先不做什么：不在本机运行真实破坏性引擎命令，不推送或提交代码。
+  - 怎么算完成：
+    1. 伪造 PATH 实跑 `botseat` 二进制覆盖 WSL `vm-only`、过期重启回退、NAT `wsl --update` 恢复、`.wslconfig` 只读兜底/不可判定重试、Lima 残留续启/重建/已安装保护/外部实例拒绝与双语输出。
+    2. 验收记录文档落盘并在 `docs/README.md` 登记。
+  - 怎么验证：
+    - 实际执行脚本并核对退出码与 stdout/stderr 输出。
+  - 对应需求：`requirements.md` 需求 6
+  - 对应设计：`design.md` §2.3.4、§7.4
+
+- [x] 5.4 独立 Agent 复核闭环与最终质量门禁
+  - 状态：DONE
+  - 这一步到底做什么：委派独立只读复核 Agent 审查 Spec 003.1 阶段 5 文档、代码改动、单测与业务验收记录，处理整改意见（最多 2 轮），执行 `rustfmt --edition 2024`（仅格式化本人改动文件）、`cargo fmt --check`、`cargo test -p botseat-cli` 与 `cargo clippy --workspace --all-targets -- -D warnings`（他人文件问题仅报告不越界修改），回写 `tasks.md` 状态。
+  - 做完你能看到什么：独立复核通过、质量门禁结果明确、任务状态准确回写。
+  - 先依赖什么：5.3
+  - 开始前先看：
+    - `specs/003.1-容器镜像与托管引擎资产发布/*`
+  - 主要改哪里：
+    - 复核指出的整改项与 `tasks.md`、`README.md`
+  - 这一步先不做什么：不 commit、不 push、不修改他人负责的 crate。
+  - 怎么算完成：
+    1. 独立复核 Agent 给出明确通过结论（或完成最多 2 轮整改）。
+    2. `botseat-cli` 全部单测与黑盒验收通过，质量门禁已运行并如实汇报。
+  - 怎么验证：
+    - 独立复核报告与门禁命令真实输出。
+  - 对应需求：`requirements.md` 需求 6
+  - 对应设计：`design.md` §2.3.4

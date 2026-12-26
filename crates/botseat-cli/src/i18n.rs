@@ -57,6 +57,90 @@ impl Language {
     }
 }
 
+/// Detect the active CLI display language from explicit opt-in (`BOTSEAT_LANGUAGE`).
+/// Ambient `LANG`/`LC_ALL` is intentionally ignored so scripts and automated tests keep stable
+/// English output unless the user explicitly opts into another language.
+pub fn current_managed_language() -> Language {
+    std::env::var("BOTSEAT_LANGUAGE")
+        .ok()
+        .and_then(|raw| Language::parse(&raw))
+        .unwrap_or(Language::En)
+}
+
+/// User-facing bilingual messages for managed Lima / WSL2 engine detection and recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedEngineMessage {
+    EnableVirtualization,
+    EnableWsl,
+    RebootRequired,
+    WindowsCouldNotReportWslStatus,
+    ManagedEngineRequiresWsl2,
+    WslRequiresNatNetworking,
+    UpdatingWslToCheckNetworkingMode,
+    CouldNotDetermineWslNetworkingMode,
+    CouldNotVerifyOwnership,
+    VirtualMachineCouldNotReportState,
+    InvalidApiPort,
+}
+
+/// Translate a `ManagedEngineMessage` into English or Simplified Chinese.
+pub fn managed_engine_message(lang: Language, msg: ManagedEngineMessage) -> &'static str {
+    let (en, zh) = match msg {
+        ManagedEngineMessage::EnableVirtualization => (
+            "Enable virtualization in your firmware, then retry.",
+            "请在固件设置中开启虚拟化，再重试。",
+        ),
+        ManagedEngineMessage::EnableWsl => (
+            "Enable WSL before deploying the managed engine.",
+            "请先启用 WSL，再部署托管引擎。",
+        ),
+        ManagedEngineMessage::RebootRequired => (
+            "Restart your computer, then reopen BotSeat to continue deployment.",
+            "请重启电脑，然后重新打开 BotSeat 继续部署。",
+        ),
+        ManagedEngineMessage::WindowsCouldNotReportWslStatus => (
+            "Windows could not report the WSL status.",
+            "Windows 无法报告 WSL 状态。",
+        ),
+        ManagedEngineMessage::ManagedEngineRequiresWsl2 => {
+            ("The managed engine requires WSL 2.", "托管引擎需要 WSL 2。")
+        }
+        ManagedEngineMessage::WslRequiresNatNetworking => (
+            "The managed WSL engine requires NAT networking. Use an existing container engine or server if NAT is unavailable.",
+            "WSL 托管引擎需要 NAT 网络。无法使用 NAT 时，请改用已有容器引擎或服务器。",
+        ),
+        ManagedEngineMessage::UpdatingWslToCheckNetworkingMode => (
+            "Updating WSL to check networking mode…",
+            "正在更新 WSL 以检查网络模式…",
+        ),
+        ManagedEngineMessage::CouldNotDetermineWslNetworkingMode => (
+            "Could not determine the WSL networking mode.",
+            "无法确定 WSL 网络模式。",
+        ),
+        ManagedEngineMessage::CouldNotVerifyOwnership => (
+            "The managed engine could not verify ownership of botseat-engine.",
+            "无法确认 botseat-engine 的归属。",
+        ),
+        ManagedEngineMessage::VirtualMachineCouldNotReportState => (
+            "The managed virtual machine could not report its state.",
+            "托管虚拟机无法报告状态。",
+        ),
+        ManagedEngineMessage::InvalidApiPort => (
+            "Choose an API port outside the screen-viewer port range.",
+            "请选择不在屏幕查看端口段内的 API 端口。",
+        ),
+    };
+    lang.text(en, zh)
+}
+
+/// Format bilingual message instructing the user to retry with the original API port.
+pub fn retry_with_original_api_port(lang: Language, port: u16) -> String {
+    match lang {
+        Language::En => format!("Retry with the original API port: {port}."),
+        Language::ZhCn => format!("请使用原 API 端口 {port} 重试。"),
+    }
+}
+
 /// Render bilingual global or topic help text.
 pub fn render_help(lang: Language, topic: Option<&str>) -> String {
     if let Some(t) = topic {
@@ -255,5 +339,35 @@ mod tests {
         assert!(zh_help.contains("单静态二进制双容器部署与运维工具"));
         let en_help = render_help(Language::En, None);
         assert!(en_help.contains("Single-binary dual-container deployment"));
+
+        assert_eq!(
+            managed_engine_message(
+                Language::En,
+                ManagedEngineMessage::UpdatingWslToCheckNetworkingMode
+            ),
+            "Updating WSL to check networking mode…"
+        );
+        assert_eq!(
+            managed_engine_message(
+                Language::ZhCn,
+                ManagedEngineMessage::UpdatingWslToCheckNetworkingMode
+            ),
+            "正在更新 WSL 以检查网络模式…"
+        );
+        assert_eq!(
+            managed_engine_message(
+                Language::ZhCn,
+                ManagedEngineMessage::CouldNotDetermineWslNetworkingMode
+            ),
+            "无法确定 WSL 网络模式。"
+        );
+        assert_eq!(
+            retry_with_original_api_port(Language::En, 8787),
+            "Retry with the original API port: 8787."
+        );
+        assert_eq!(
+            retry_with_original_api_port(Language::ZhCn, 8787),
+            "请使用原 API 端口 8787 重试。"
+        );
     }
 }
