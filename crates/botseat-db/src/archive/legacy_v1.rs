@@ -14,6 +14,12 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use crate::archive::legacy_crypto::{
+    decrypt_legacy_apns_private_key, decrypt_legacy_voice_secret, encrypt_jsonb_secret,
+};
+use crate::archive::legacy_providers::{
+    extract_legacy_inference_providers, extract_legacy_transcription_setting,
+};
 use crate::archive::{
     ExportOptions, ExportSummary, PORTABLE_ARCHIVE_SCHEMA_VERSION, TOPOLOGICAL_TABLE_ORDER,
     encode_pg_bytea_hex, export_assets_from_entries, hash_directory_tree,
@@ -932,10 +938,15 @@ pub fn all_handled_legacy_models() -> BTreeSet<&'static str> {
 /// Shared lookup context constructed during a single legacy v1 snapshot export.
 struct LegacyExportCtx<'a> {
     auth_secret: &'a [u8],
+    control_token: Option<&'a [u8]>,
+    asset_root: Option<&'a Path>,
     default_owner_id: String,
     installation_plugin_keys: HashMap<String, String>,
     connection_platforms: HashMap<String, String>,
     known_context_sessions: HashSet<String>,
+    group_channel_ids: HashSet<String>,
+    skipped_routine_ids: HashSet<String>,
+    first_criterion_by_revision: HashMap<String, String>,
     known_assets: HashSet<String>,
     asset_entries: Vec<(String, String, i64)>,
     new_assets: Vec<Value>,
@@ -944,10 +955,131 @@ struct LegacyExportCtx<'a> {
     voice_turn_seq: HashMap<String, i32>,
 }
 
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn extract_sha256_from_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let candidate = trimmed.strip_prefix("asset:").unwrap_or(trimmed);
+    if is_valid_sha256_hex(candidate) {
+        Some(candidate.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 impl<'a> LegacyExportCtx<'a> {
+    fn register_asset_sha(
+        &mut self,
+        sha: String,
+        mut byte_size: i64,
+        mut mime_type: String,
+        original_name: Value,
+        storage_path: Option<String>,
+    ) -> String {
+        if (byte_size <= 0 || mime_type == "application/octet-stream")
+            && let Some(root) = self.asset_root
+        {
+            // Read OutcomeGo's `<assetId>.json` sidecar or stat `<assetId>.blob` when metadata is sparse.
+            let meta_path = root.join(format!("{sha}.json"));
+            if let Ok(raw) = std::fs::read(&meta_path)
+                && let Ok(meta) = serde_json::from_slice::<Value>(&raw)
+            {
+                if byte_size <= 0
+                    && let Some(sz) = meta.get("byteSize").and_then(Value::as_i64)
+                {
+                    byte_size = sz;
+                }
+                if mime_type == "application/octet-stream"
+                    && let Some(mt) = meta.get("mimeType").and_then(Value::as_str)
+                    && !mt.is_empty()
+                {
+                    mime_type = mt.to_owned();
+                }
+            }
+            if byte_size <= 0 {
+                for candidate in [
+                    root.join(format!("{sha}.blob")),
+                    if sha.len() >= 2 {
+                        root.join(&sha[0..2]).join(&sha)
+                    } else {
+                        root.join(&sha)
+                    },
+                    root.join(&sha),
+                ] {
+                    if let Ok(m) = std::fs::metadata(&candidate)
+                        && m.is_file()
+                    {
+                        byte_size = m.len() as i64;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let resolved_path = storage_path.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+            if sha.len() >= 2 {
+                format!("{}/{sha}", &sha[0..2])
+            } else {
+                sha.clone()
+            }
+        });
+
+        if self.known_assets.insert(sha.clone()) {
+            let now_val = json!(Utc::now());
+            self.new_assets.push(json!({
+                "sha256": sha,
+                "byte_size": byte_size,
+                "mime_type": mime_type,
+                "original_name": original_name,
+                "storage_path": resolved_path,
+                "ref_count": 1,
+                "created_at": now_val,
+                "last_accessed_at": now_val,
+            }));
+            self.asset_entries
+                .push((sha.clone(), resolved_path, byte_size));
+        }
+        sha
+    }
+
     fn register_asset_from_ref(&mut self, asset_ref: &Value) -> Option<String> {
+        if let Some(s) = asset_ref.as_str() {
+            let sha = extract_sha256_from_str(s)?;
+            return Some(self.register_asset_sha(
+                sha,
+                0,
+                "application/octet-stream".to_owned(),
+                Value::Null,
+                None,
+            ));
+        }
         let obj = asset_ref.as_object()?;
-        let sha = obj.get("sha256").and_then(Value::as_str)?.to_owned();
+        let sha = obj
+            .get("sha256")
+            .or_else(|| obj.get("assetId"))
+            .or_else(|| obj.get("asset_id"))
+            .and_then(Value::as_str)
+            .and_then(|s| {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(
+                        trimmed
+                            .strip_prefix("asset:")
+                            .unwrap_or(trimmed)
+                            .to_ascii_lowercase(),
+                    )
+                }
+            })
+            .or_else(|| {
+                obj.get("assetRef")
+                    .or_else(|| obj.get("asset_ref"))
+                    .and_then(Value::as_str)
+                    .and_then(extract_sha256_from_str)
+            })?;
         if sha.is_empty() {
             return None;
         }
@@ -960,24 +1092,29 @@ impl<'a> LegacyExportCtx<'a> {
             .get("storagePath")
             .or_else(|| obj.get("storage_path"))
             .and_then(Value::as_str)
-            .unwrap_or(&sha)
+            .map(ToOwned::to_owned);
+        let mime_type = obj
+            .get("mimeType")
+            .or_else(|| obj.get("mime_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream")
             .to_owned();
-        if self.known_assets.insert(sha.clone()) {
-            let now_val = json!(Utc::now());
-            self.new_assets.push(json!({
-                "sha256": sha,
-                "byte_size": byte_size,
-                "mime_type": obj.get("mimeType").or_else(|| obj.get("mime_type")).and_then(Value::as_str).unwrap_or("application/octet-stream"),
-                "original_name": obj.get("originalName").or_else(|| obj.get("original_name")).or_else(|| obj.get("fileName")).cloned().unwrap_or(Value::Null),
-                "storage_path": storage_path,
-                "ref_count": 1,
-                "created_at": now_val,
-                "last_accessed_at": now_val,
-            }));
-            self.asset_entries
-                .push((sha.clone(), storage_path, byte_size));
+        let original_name = obj
+            .get("originalName")
+            .or_else(|| obj.get("original_name"))
+            .or_else(|| obj.get("fileName"))
+            .or_else(|| obj.get("file_name"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        Some(self.register_asset_sha(sha, byte_size, mime_type, original_name, storage_path))
+    }
+
+    fn register_assets_from_array(&mut self, val: &Value) {
+        if let Some(arr) = val.as_array() {
+            for item in arr {
+                let _ = self.register_asset_from_ref(item);
+            }
         }
-        Some(sha)
     }
 }
 
@@ -1063,12 +1200,59 @@ pub async fn export_legacy_v1(
         }
     }
 
+    let mut group_channel_ids = HashSet::new();
+    if existing_tables.contains("botseat_channel") {
+        for r in fetch_pg_rows(&mut tx, "botseat_channel", None).await? {
+            if r.get("kind").and_then(Value::as_str) == Some("group")
+                && let Some(id) = r.get("id").and_then(Value::as_str)
+            {
+                group_channel_ids.insert(id.to_owned());
+            }
+        }
+    }
+
+    let mut skipped_routine_ids = HashSet::new();
+    if existing_tables.contains("botseat_routine") {
+        for r in fetch_pg_rows(&mut tx, "botseat_routine", None).await? {
+            if r.get("deleted_at").is_some_and(|v| !v.is_null())
+                && let Some(id) = r.get("id").and_then(Value::as_str)
+            {
+                skipped_routine_ids.insert(id.to_owned());
+            }
+        }
+    }
+
+    let mut first_criterion_by_revision = HashMap::new();
+    if existing_tables.contains("botseat_outcome_acceptance_criterion") {
+        for r in fetch_pg_rows(
+            &mut tx,
+            "botseat_outcome_acceptance_criterion",
+            Some("ordinal ASC, id ASC"),
+        )
+        .await?
+        {
+            if let (Some(rev_id), Some(cid)) = (
+                r.get("contract_revision_id").and_then(Value::as_str),
+                r.get("id").and_then(Value::as_str),
+            ) {
+                first_criterion_by_revision
+                    .entry(rev_id.to_owned())
+                    .or_insert_with(|| cid.to_owned());
+            }
+        }
+    }
+
     let mut ctx = LegacyExportCtx {
         auth_secret: &opts.auth_secret,
+        control_token: opts.control_token.as_deref(),
+        asset_root: opts.asset_root.as_deref(),
         default_owner_id,
         installation_plugin_keys,
         connection_platforms,
         known_context_sessions,
+        group_channel_ids,
+        skipped_routine_ids,
+        first_criterion_by_revision,
         known_assets: HashSet::new(),
         asset_entries: Vec::new(),
         new_assets: Vec::new(),
@@ -1110,8 +1294,9 @@ pub async fn export_legacy_v1(
         let rows = fetch_pg_rows(&mut tx, spec.pg_table, spec.order_by).await?;
         let target_rows = bucketed.entry(spec.target_table.to_owned()).or_default();
         for raw in rows {
-            let transformed = transform_direct_table_row(spec.model, raw, &mut ctx)?;
-            target_rows.push(transformed);
+            if let Some(transformed) = transform_direct_table_row(spec.model, raw, &mut ctx)? {
+                target_rows.push(transformed);
+            }
         }
     }
 
@@ -1190,32 +1375,10 @@ pub async fn export_legacy_v1(
         }
     }
 
-    // 3. Fold 17 legacy settings tables (15 singletons + 2 multi-row collections) into `system_settings`.
+    // 3. Fold 17 legacy settings tables (15 singletons + 2 multi-row collections) into `system_settings`
+    //    aligned to BotSeat runtime camelCase schemas and re-encrypting legacy AES-GCM secrets.
     let mut settings_by_ns: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
-    for &(_model, pg_table, namespace) in LEGACY_SETTINGS_SINGLETONS {
-        if !existing_tables.contains(pg_table) {
-            continue;
-        }
-        let rows = fetch_pg_rows(&mut tx, pg_table, None).await?;
-        if let Some(first) = rows.into_iter().next() {
-            let mut normalized = normalize_object_keys_snake_recursive(first);
-            let version = normalized
-                .remove("version")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(1);
-            let updated_at = normalized
-                .remove("updated_at")
-                .filter(|v| !v.is_null())
-                .unwrap_or_else(|| json!(Utc::now()));
-            let mut row = Map::new();
-            row.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
-            row.insert("value".to_owned(), Value::Object(normalized));
-            row.insert("version".to_owned(), json!(version));
-            row.insert("updated_at".to_owned(), updated_at);
-            settings_by_ns.insert(namespace.to_owned(), row);
-        }
-    }
-    for &(_model, pg_table, namespace, list_key) in LEGACY_SETTINGS_COLLECTIONS {
+    for &(model, pg_table, namespace) in LEGACY_SETTINGS_SINGLETONS {
         if !existing_tables.contains(pg_table) {
             continue;
         }
@@ -1223,6 +1386,145 @@ pub async fn export_legacy_v1(
         if rows.is_empty() {
             continue;
         }
+        if model == "UserLocation" {
+            let mut by_user = Map::new();
+            let mut latest_updated = json!(Utc::now());
+            for raw in rows {
+                let norm = normalize_object_keys_snake_recursive(raw);
+                if let Some(u) = norm.get("updated_at").filter(|v| !v.is_null()) {
+                    latest_updated = u.clone();
+                }
+                let owner_key = norm
+                    .get("owner_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| ctx.default_owner_id.clone());
+                let sharing_enabled = norm
+                    .get("sharing_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let sharing_rev = norm
+                    .get("sharing_revision")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let fix = match (
+                    norm.get("latitude").and_then(Value::as_f64),
+                    norm.get("longitude").and_then(Value::as_f64),
+                ) {
+                    (Some(lat), Some(lon)) => json!({
+                        "latitude": lat,
+                        "longitude": lon,
+                        "accuracyMeters": norm.get("accuracy_meters").cloned().unwrap_or(Value::Null),
+                        "capturedAt": norm.get("captured_at").cloned().unwrap_or_else(|| json!(Utc::now())),
+                        "device": norm.get("device").and_then(Value::as_str).unwrap_or("legacy"),
+                    }),
+                    _ => Value::Null,
+                };
+                by_user.insert(
+                    owner_key,
+                    json!({
+                        "sharing": {
+                            "enabled": sharing_enabled,
+                            "revision": sharing_rev,
+                        },
+                        "location": fix,
+                    }),
+                );
+            }
+            let mut row = Map::new();
+            row.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
+            row.insert("value".to_owned(), Value::Object(by_user));
+            row.insert("version".to_owned(), json!(1));
+            row.insert("updated_at".to_owned(), latest_updated);
+            settings_by_ns.insert(namespace.to_owned(), row);
+            continue;
+        }
+
+        if let Some(first) = rows.into_iter().next() {
+            let mut norm = normalize_object_keys_snake_recursive(first);
+            let version = norm.remove("version").and_then(|v| v.as_i64()).unwrap_or(1);
+            let updated_at = norm
+                .remove("updated_at")
+                .filter(|v| !v.is_null())
+                .unwrap_or_else(|| json!(Utc::now()));
+            let value_obj = transform_legacy_singleton_setting(model, norm, &ctx)?;
+            let mut row = Map::new();
+            row.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
+            row.insert("value".to_owned(), Value::Object(value_obj));
+            row.insert("version".to_owned(), json!(version));
+            row.insert("updated_at".to_owned(), updated_at);
+            settings_by_ns.insert(namespace.to_owned(), row);
+        }
+    }
+    for &(model, pg_table, namespace, list_key) in LEGACY_SETTINGS_COLLECTIONS {
+        if !existing_tables.contains(pg_table) {
+            continue;
+        }
+        let rows = fetch_pg_rows(&mut tx, pg_table, None).await?;
+        if rows.is_empty() {
+            continue;
+        }
+        if model == "WebToolProvider" {
+            let mut latest_updated: Option<Value> = None;
+            let mut entries_map = Map::new();
+            for raw in rows {
+                let norm = normalize_object_keys_snake_recursive(raw);
+                if let Some(u) = norm.get("updated_at").filter(|v| !v.is_null()) {
+                    latest_updated = Some(u.clone());
+                }
+                let Some(tool) = norm.get("tool").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(provider) = norm.get("provider").and_then(Value::as_str) else {
+                    continue;
+                };
+                let key = format!("{tool}:{provider}");
+                let (encrypted_secret, secret_fingerprint) = match norm
+                    .get("secret")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(plain) => (
+                        Some(encrypt_jsonb_secret(ctx.auth_secret, plain)?),
+                        Some(sha256_hex(plain.as_bytes())),
+                    ),
+                    None => (None, None),
+                };
+                let check = match (
+                    norm.get("check_status").and_then(Value::as_str),
+                    norm.get("checked_at").filter(|v| !v.is_null()),
+                ) {
+                    (Some(st), Some(at)) => json!({
+                        "status": st,
+                        "message": norm.get("check_message").and_then(Value::as_str).unwrap_or(""),
+                        "checkedAt": at,
+                    }),
+                    _ => Value::Null,
+                };
+                entries_map.insert(
+                    key,
+                    json!({
+                        "encryptedSecret": encrypted_secret,
+                        "secretFingerprint": secret_fingerprint,
+                        "check": check,
+                    }),
+                );
+            }
+            let mut row = Map::new();
+            row.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
+            row.insert("value".to_owned(), Value::Object(entries_map));
+            row.insert("version".to_owned(), json!(1));
+            row.insert(
+                "updated_at".to_owned(),
+                latest_updated.unwrap_or_else(|| json!(Utc::now())),
+            );
+            settings_by_ns.insert(namespace.to_owned(), row);
+            continue;
+        }
+
         let mut latest_updated: Option<Value> = None;
         let mut max_version = 1i64;
         let mut items = Vec::with_capacity(rows.len());
@@ -1245,6 +1547,55 @@ pub async fn export_legacy_v1(
             latest_updated.unwrap_or_else(|| json!(Utc::now())),
         );
         settings_by_ns.insert(namespace.to_owned(), row);
+    }
+
+    // 3b. Extract OutcomeGo file-backed inference providers (`/home/box/.pi/agent/*`) and
+    //     transcription config (`<agent-data>/transcription.json`) when directories are provided.
+    if let Some(pi_dir) = opts.pi_agent_dir.as_deref() {
+        let (extracted_providers, inference_sel) =
+            extract_legacy_inference_providers(pi_dir, &opts.auth_secret)?;
+        if !extracted_providers.is_empty() {
+            let target = bucketed
+                .entry("inference_providers".to_owned())
+                .or_default();
+            let existing_ids: HashSet<String> = target
+                .iter()
+                .filter_map(|p| p.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                .collect();
+            for prov in extracted_providers {
+                if let Some(id) = prov.get("id").and_then(Value::as_str)
+                    && !existing_ids.contains(id)
+                {
+                    target.push(prov);
+                }
+            }
+        }
+        if let Some(sel) = inference_sel
+            && !settings_by_ns.contains_key("inference")
+        {
+            let mut row = Map::new();
+            row.insert(
+                "namespace".to_owned(),
+                Value::String("inference".to_owned()),
+            );
+            row.insert("value".to_owned(), sel);
+            row.insert("version".to_owned(), json!(1));
+            row.insert("updated_at".to_owned(), json!(Utc::now()));
+            settings_by_ns.insert("inference".to_owned(), row);
+        }
+    }
+    if let Some(ad_root) = opts.agent_data_root.as_deref()
+        && let Some(trans_val) = extract_legacy_transcription_setting(ad_root, &opts.auth_secret)?
+    {
+        let mut row = Map::new();
+        row.insert(
+            "namespace".to_owned(),
+            Value::String("transcription".to_owned()),
+        );
+        row.insert("value".to_owned(), trans_val);
+        row.insert("version".to_owned(), json!(1));
+        row.insert("updated_at".to_owned(), json!(Utc::now()));
+        settings_by_ns.insert("transcription".to_owned(), row);
     }
 
     // 4. PluginNotificationSubscription (`botseat_plugin_notification_subscription`) -> `system_settings[notification_preferences]`
@@ -1794,14 +2145,19 @@ pub async fn export_legacy_v1(
         for raw in rows {
             let res_obj = raw.get("result").and_then(Value::as_object);
             let sha = res_obj
-                .and_then(|o| o.get("sha256").and_then(Value::as_str))
-                .map(ToOwned::to_owned)
+                .and_then(|o| {
+                    o.get("sha256")
+                        .or_else(|| o.get("assetId"))
+                        .or_else(|| o.get("asset_id"))
+                        .and_then(Value::as_str)
+                        .and_then(extract_sha256_from_str)
+                })
                 .unwrap_or_else(|| {
                     let fp = raw
                         .get("fingerprint")
                         .and_then(Value::as_str)
                         .unwrap_or("empty");
-                    if fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if is_valid_sha256_hex(fp) {
                         fp.to_ascii_lowercase()
                     } else {
                         sha256_hex(fp.as_bytes())
@@ -1814,31 +2170,24 @@ pub async fn export_legacy_v1(
                         .and_then(Value::as_i64)
                 })
                 .unwrap_or(0);
-            let storage_path = res_obj
+            let storage_path = res_obj.and_then(|o| {
+                o.get("storagePath")
+                    .or_else(|| o.get("storage_path"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
+            let mime_type = res_obj
                 .and_then(|o| {
-                    o.get("storagePath")
-                        .or_else(|| o.get("storage_path"))
+                    o.get("mimeType")
+                        .or_else(|| o.get("mime_type"))
                         .and_then(Value::as_str)
                 })
-                .unwrap_or(&sha)
+                .unwrap_or("application/octet-stream")
                 .to_owned();
-            if ctx.known_assets.insert(sha.clone()) {
-                let now_val = raw
-                    .get("created_at")
-                    .cloned()
-                    .unwrap_or_else(|| json!(Utc::now()));
-                ctx.new_assets.push(json!({
-                    "sha256": sha,
-                    "byte_size": byte_size,
-                    "mime_type": res_obj.and_then(|o| o.get("mimeType").or_else(|| o.get("mime_type")).and_then(Value::as_str)).unwrap_or("application/octet-stream"),
-                    "original_name": res_obj.and_then(|o| o.get("originalName").or_else(|| o.get("fileName")).cloned()).unwrap_or(Value::Null),
-                    "storage_path": storage_path,
-                    "ref_count": 1,
-                    "created_at": now_val,
-                    "last_accessed_at": raw.get("updated_at").cloned().unwrap_or(now_val),
-                }));
-                ctx.asset_entries.push((sha, storage_path, byte_size));
-            }
+            let orig = res_obj
+                .and_then(|o| o.get("originalName").or_else(|| o.get("fileName")).cloned())
+                .unwrap_or(Value::Null);
+            let _ = ctx.register_asset_sha(sha, byte_size, mime_type, orig, storage_path);
         }
     }
 
@@ -2104,6 +2453,95 @@ pub async fn export_legacy_v1(
         }
     }
 
+    // Ensure any `external_channel_mappings` row with `channel_id = NULL` (standard OutcomeGo
+    // `bot_dm` routing) is bound to the bot's `bot_dm` channel so BotSeat's `NOT NULL` FK passes.
+    if let Some(mappings) = bucketed.get("external_channel_mappings") {
+        let needs_fix = mappings
+            .iter()
+            .any(|m| m.get("channel_id").is_none_or(Value::is_null));
+        if needs_fix {
+            let mut bot_dm_channels: HashMap<String, String> = HashMap::new();
+            let dm_ids: HashSet<String> = bucketed
+                .get("channels")
+                .into_iter()
+                .flatten()
+                .filter(|c| c.get("kind").and_then(Value::as_str) == Some("bot_dm"))
+                .filter_map(|c| c.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                .collect();
+            if let Some(members) = bucketed.get("channel_members") {
+                for mem in members {
+                    if let (Some(cid), Some(bid)) = (
+                        mem.get("channel_id").and_then(Value::as_str),
+                        mem.get("bot_id").and_then(Value::as_str),
+                    ) && dm_ids.contains(cid)
+                    {
+                        bot_dm_channels
+                            .entry(bid.to_owned())
+                            .or_insert_with(|| cid.to_owned());
+                    }
+                }
+            }
+            let mut synth_channels = Vec::new();
+            let mut synth_members = Vec::new();
+            if let Some(mappings_mut) = bucketed.get_mut("external_channel_mappings") {
+                for m in mappings_mut.iter_mut() {
+                    if m.get("channel_id").is_some_and(|v| !v.is_null()) {
+                        continue;
+                    }
+                    let Some(bot_id) = m
+                        .get("bot_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                    else {
+                        continue;
+                    };
+                    let resolved_cid = if let Some(cid) = bot_dm_channels.get(&bot_id) {
+                        cid.clone()
+                    } else {
+                        let synth_cid = stable_uuid_str(&format!("legacy-bot-dm:{bot_id}"));
+                        let now_val = m
+                            .get("created_at")
+                            .cloned()
+                            .unwrap_or_else(|| json!(Utc::now()));
+                        synth_channels.push(json!({
+                            "id": synth_cid,
+                            "kind": "bot_dm",
+                            "direct_key": format!("bot:{bot_id}"),
+                            "group_mode": "relay",
+                            "notifications_muted": false,
+                            "muted_through_notification_seq": 0,
+                            "hidden_from_sidebar": false,
+                            "metadata": json!({ "synthesized_from": "external_channel_mapping" }),
+                            "created_at": now_val,
+                            "updated_at": now_val,
+                        }));
+                        synth_members.push(json!({
+                            "channel_id": synth_cid,
+                            "bot_id": bot_id,
+                            "ordinal": 0,
+                            "created_at": now_val,
+                        }));
+                        bot_dm_channels.insert(bot_id, synth_cid.clone());
+                        synth_cid
+                    };
+                    if let Some(obj) = m.as_object_mut() {
+                        obj.insert("channel_id".to_owned(), Value::String(resolved_cid));
+                    }
+                }
+            }
+            if !synth_channels.is_empty() {
+                bucketed
+                    .entry("channels".to_owned())
+                    .or_default()
+                    .extend(synth_channels);
+                bucketed
+                    .entry("channel_members".to_owned())
+                    .or_default()
+                    .extend(synth_members);
+            }
+        }
+    }
+
     // Flush system_settings (after all fold adapters had a chance to append to it).
     if !settings_by_ns.is_empty() {
         bucketed.insert(
@@ -2152,6 +2590,7 @@ pub async fn export_legacy_v1(
     let assets = export_assets_from_entries(
         &ctx.asset_entries,
         opts.asset_root.as_deref(),
+        opts.agent_data_root.as_deref(),
         &assets_out_dir,
     )
     .await?;
@@ -2181,12 +2620,14 @@ pub async fn export_legacy_v1(
     })
 }
 
-/// Explicit per-model column transformation mapping real legacy `botseat_*` columns to 83-table targets.
+/// Explicit per-model column transformation mapping real legacy `botseat_*` columns to 84-table targets.
+/// Returns `Ok(None)` when a legacy row should be intentionally omitted (e.g., soft-deleted routine
+/// or orphan record referencing a deleted parent).
 fn transform_direct_table_row(
     model: &str,
     raw: Value,
     ctx: &mut LegacyExportCtx<'_>,
-) -> Result<Value, DbError> {
+) -> Result<Option<Value>, DbError> {
     let mut m = match raw {
         Value::Object(obj) => obj,
         _ => Map::new(),
@@ -2196,6 +2637,15 @@ fn transform_direct_table_row(
         "User" => {
             if let Some(name) = m.remove("name") {
                 m.entry("display_name".to_owned()).or_insert(name);
+            }
+            if let Some(img) = m
+                .remove("image")
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                && let Some(sha) = extract_sha256_from_str(&img)
+            {
+                let sha = ctx.register_asset_sha(sha, 0, "image/png".to_owned(), Value::Null, None);
+                m.entry("avatar_sha256".to_owned())
+                    .or_insert(Value::String(sha));
             }
             m.entry("account_source".to_owned())
                 .or_insert_with(|| Value::String("local".to_owned()));
@@ -2384,6 +2834,9 @@ fn transform_direct_table_row(
                 .or_else(|| m.remove("sender_kind"))
                 .unwrap_or_else(|| Value::String("user".to_owned()));
             m.insert("sender_kind".to_owned(), sender);
+            if let Some(atts) = m.get("metadata").and_then(|md| md.get("attachments")) {
+                ctx.register_assets_from_array(atts);
+            }
             let created = m
                 .get("created_at")
                 .cloned()
@@ -2549,6 +3002,9 @@ fn transform_direct_table_row(
             if let Some(desc) = m.remove("description") {
                 m.insert("summary".to_owned(), desc);
             }
+            if let Some(atts) = m.get("attachments") {
+                ctx.register_assets_from_array(atts);
+            }
             if m.get("current_contract_revision")
                 .is_none_or(Value::is_null)
             {
@@ -2696,6 +3152,17 @@ fn transform_direct_table_row(
                 .unwrap_or_else(|| json!(Utc::now()));
             m.entry("updated_at".to_owned()).or_insert(created);
         }
+        "OutcomeHumanReceipt" => {
+            if let Some(refs) = m.get("asset_refs") {
+                ctx.register_assets_from_array(refs);
+            }
+            if let Some(obs) = m.get("observations")
+                && !obs.is_null()
+                && !obs.is_string()
+            {
+                m.insert("observations".to_owned(), Value::String(obs.to_string()));
+            }
+        }
         "OutcomeOutput" => {
             if let Some(asset_ref) = m.remove("asset_ref")
                 && let Some(sha) = ctx.register_asset_from_ref(&asset_ref)
@@ -2704,6 +3171,22 @@ fn transform_direct_table_row(
             }
         }
         "OutcomeEvidence" => {
+            if m.get("criterion_id").is_none_or(Value::is_null) {
+                let fallback_cid = m
+                    .get("contract_revision_id")
+                    .and_then(Value::as_str)
+                    .and_then(|rev| ctx.first_criterion_by_revision.get(rev))
+                    .cloned();
+                match fallback_cid {
+                    Some(cid) => {
+                        m.insert("criterion_id".to_owned(), Value::String(cid));
+                    }
+                    None => {
+                        // Orphan evidence without any acceptance criterion cannot satisfy NOT NULL FK.
+                        return Ok(None);
+                    }
+                }
+            }
             let cap = m
                 .remove("captured_at")
                 .filter(|v| !v.is_null())
@@ -2735,15 +3218,44 @@ fn transform_direct_table_row(
             m.insert("custom_tags".to_owned(), tags);
             let pinned = m.remove("pinned_at").is_some_and(|v| !v.is_null());
             m.insert("pinned".to_owned(), json!(pinned));
-            if let Some(asset_ref) = m.remove("asset_ref")
-                && let Some(sha) = ctx.register_asset_from_ref(&asset_ref)
+            if let Some(cid) = m.get("channel_id").and_then(Value::as_str)
+                && ctx.group_channel_ids.contains(cid)
             {
+                m.insert("group_channel_id".to_owned(), Value::String(cid.to_owned()));
+            }
+            let mut sha_opt = None;
+            if let Some(asset_ref) = m.remove("asset_ref") {
+                sha_opt = ctx.register_asset_from_ref(&asset_ref);
+            }
+            if sha_opt.is_none()
+                && let Some(aid) = m
+                    .remove("asset_id")
+                    .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                && let Some(sha) = extract_sha256_from_str(&aid)
+            {
+                let byte_size = m.get("byte_size").and_then(Value::as_i64).unwrap_or(0);
+                let mime_type = m
+                    .get("mime_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream")
+                    .to_owned();
+                let orig = m.get("file_name").cloned().unwrap_or(Value::Null);
+                sha_opt = Some(ctx.register_asset_sha(sha, byte_size, mime_type, orig, None));
+            }
+            if let Some(sha) = sha_opt {
                 m.insert("asset_sha256".to_owned(), Value::String(sha));
             }
             m.entry("outcome_links".to_owned())
                 .or_insert_with(|| json!([]));
         }
         "Routine" => {
+            // TD-002-1: skip soft-deleted legacy routines and map `paused_at` -> `enabled = false`.
+            if m.remove("deleted_at").is_some_and(|v| !v.is_null()) {
+                return Ok(None);
+            }
+            if m.remove("paused_at").is_some_and(|v| !v.is_null()) {
+                m.insert("enabled".to_owned(), json!(false));
+            }
             let trig = take_non_null(&mut m, "trigger").unwrap_or_else(|| json!({}));
             m.insert("trigger_config".to_owned(), trig);
             if let Some(rev) = take_non_null(&mut m, "revision") {
@@ -2752,6 +3264,11 @@ fn transform_direct_table_row(
             m.entry("current_revision".to_owned()).or_insert(json!(1));
         }
         "RoutineRevision" => {
+            if let Some(rid) = m.get("routine_id").and_then(Value::as_str)
+                && ctx.skipped_routine_ids.contains(rid)
+            {
+                return Ok(None);
+            }
             let mut snap = Map::new();
             for k in [
                 "name",
@@ -2775,7 +3292,26 @@ fn transform_direct_table_row(
             }
             m.insert("snapshot".to_owned(), Value::Object(snap));
         }
+        "RoutineExecution" => {
+            if let Some(rid) = m.get("routine_id").and_then(Value::as_str)
+                && ctx.skipped_routine_ids.contains(rid)
+            {
+                return Ok(None);
+            }
+            if let Some(err) = m.get("error").cloned()
+                && !err.is_null()
+                && !err.is_string()
+            {
+                m.insert("error".to_owned(), Value::String(err.to_string()));
+            }
+        }
         "AutomationWebhook" => {
+            let routine_id = m.get("routine_id").and_then(Value::as_str);
+            if routine_id.is_none_or(|rid| rid.is_empty() || ctx.skipped_routine_ids.contains(rid))
+            {
+                // BotSeat requires `automation_webhooks.routine_id NOT NULL REFERENCES routines(id)`.
+                return Ok(None);
+            }
             let owner = m
                 .remove("owner_id")
                 .and_then(|v| v.as_str().map(ToOwned::to_owned))
@@ -3410,7 +3946,202 @@ fn transform_direct_table_row(
         _ => {}
     }
 
-    Ok(Value::Object(m))
+    Ok(Some(Value::Object(m)))
+}
+
+fn rename_key(m: &mut Map<String, Value>, from: &str, to: &str) {
+    if let Some(v) = m.remove(from) {
+        m.insert(to.to_owned(), v);
+    }
+}
+
+fn try_reencrypt_legacy_voice(auth_secret: &[u8], raw: Option<&Value>) -> Option<String> {
+    let enc = raw
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())?;
+    let plain = decrypt_legacy_voice_secret(auth_secret, enc).ok()?;
+    if plain.is_empty() {
+        return None;
+    }
+    encrypt_jsonb_secret(auth_secret, &plain).ok()
+}
+
+/// Transform a normalized (`snake_case`) legacy settings row into BotSeat's exact runtime
+/// `camelCase` JSONB schema while re-encrypting legacy OutcomeGo AES-GCM secrets.
+fn transform_legacy_singleton_setting(
+    model: &str,
+    mut norm: Map<String, Value>,
+    ctx: &LegacyExportCtx<'_>,
+) -> Result<Map<String, Value>, DbError> {
+    norm.remove("id");
+    match model {
+        "FeatureSettings" => {
+            for (from, to) in [
+                ("outcomes_enabled", "outcomesEnabled"),
+                ("stream_bot_replies", "streamBotReplies"),
+                ("planner_bot_id", "plannerBotId"),
+                ("reviewer_bot_id", "reviewerBotId"),
+                ("planner_model", "plannerModel"),
+                ("reviewer_model", "reviewerModel"),
+                ("utility_model", "utilityModel"),
+                ("routine_model", "routineModel"),
+                ("environment_note", "environmentNote"),
+                ("task_policy", "taskPolicy"),
+                ("activity_panel_since", "activityPanelSince"),
+            ] {
+                rename_key(&mut norm, from, to);
+            }
+            Ok(norm)
+        }
+        "NotificationPreferences" => {
+            rename_key(&mut norm, "smart_enabled", "smartEnabled");
+            rename_key(&mut norm, "bot_message_level", "botMessageLevel");
+            Ok(norm)
+        }
+        "UserTimeZoneSettings" => {
+            rename_key(&mut norm, "detected", "detectedTimeZone");
+            rename_key(&mut norm, "override", "overrideTimeZone");
+            Ok(norm)
+        }
+        "ImageGenerationSettings" => {
+            for (from, to) in [
+                ("provider_id", "providerId"),
+                ("model_id", "modelId"),
+                ("edit_provider_id", "editProviderId"),
+                ("edit_model_id", "editModelId"),
+                ("max_calls_per_turn", "maxCallsPerTurn"),
+            ] {
+                rename_key(&mut norm, from, to);
+            }
+            Ok(norm)
+        }
+        "AutomationWebhookSettings" => {
+            rename_key(&mut norm, "public_url", "publicUrl");
+            rename_key(&mut norm, "plugin_webhook_base_url", "pluginWebhookBaseUrl");
+            Ok(norm)
+        }
+        "BrowserNetworkSettings" => {
+            for (from, to) in [
+                ("computer_id", "computerId"),
+                ("deployment_id", "deploymentId"),
+                ("machine_id", "machineId"),
+                ("source_order", "sourceOrder"),
+            ] {
+                rename_key(&mut norm, from, to);
+            }
+            Ok(norm)
+        }
+        "ComputerDisplaySettings" | "ComputerNetworkPolicy" => {
+            rename_key(&mut norm, "computer_id", "computerId");
+            Ok(norm)
+        }
+        "LibraryPreferences" => {
+            rename_key(&mut norm, "owner_id", "ownerId");
+            rename_key(&mut norm, "hidden_bot_ids", "hiddenBotIds");
+            Ok(norm)
+        }
+        "ApnsSettings" => {
+            let key_id = norm
+                .remove("key_id")
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .unwrap_or_default();
+            let team_id = norm
+                .remove("team_id")
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .unwrap_or_default();
+            let topic = norm
+                .remove("topic")
+                .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                .unwrap_or_default();
+            let raw_enc = norm
+                .remove("encrypted_private_key")
+                .and_then(|v| v.as_str().map(ToOwned::to_owned));
+            let reencrypted = match (ctx.control_token, raw_enc.as_deref()) {
+                (Some(tok), Some(enc)) if !enc.is_empty() => {
+                    match decrypt_legacy_apns_private_key(tok, enc, &key_id, &team_id, &topic) {
+                        Ok(pem) => Some(encrypt_jsonb_secret(ctx.auth_secret, &pem)?),
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
+            };
+            let mut out = Map::new();
+            out.insert("keyId".to_owned(), Value::String(key_id));
+            out.insert("teamId".to_owned(), Value::String(team_id));
+            out.insert("topic".to_owned(), Value::String(topic));
+            if let Some(enc) = reencrypted {
+                out.insert("privateKeyEnc".to_owned(), Value::String(enc));
+            }
+            Ok(out)
+        }
+        "VoiceSettings" => {
+            let volc_key = try_reencrypt_legacy_voice(
+                ctx.auth_secret,
+                norm.get("encrypted_volcengine_api_key"),
+            );
+            let deepgram_key =
+                try_reencrypt_legacy_voice(ctx.auth_secret, norm.get("encrypted_deepgram_api_key"));
+            let stt_key =
+                try_reencrypt_legacy_voice(ctx.auth_secret, norm.get("encrypted_stt_key"));
+            let tts_key =
+                try_reencrypt_legacy_voice(ctx.auth_secret, norm.get("encrypted_tts_key"));
+
+            let mut routing = norm.get("routing").cloned().unwrap_or(Value::Null);
+            let gemini_raw = routing
+                .as_object()
+                .and_then(|r| {
+                    r.get("encrypted_gemini_api_key")
+                        .or_else(|| r.get("encryptedGeminiApiKey"))
+                })
+                .cloned();
+            let gemini_key = try_reencrypt_legacy_voice(ctx.auth_secret, gemini_raw.as_ref());
+            if let Some(r_obj) = routing.as_object_mut() {
+                r_obj.remove("encrypted_gemini_api_key");
+                r_obj.remove("encryptedGeminiApiKey");
+            }
+
+            let out = json!({
+                "enabled": norm.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                "realtimeMode": "auto",
+                "defaultProvider": norm.get("provider").and_then(Value::as_str).unwrap_or("volcengine"),
+                "volcengine": {
+                    "baseUrl": norm.get("volcengine_base_url").and_then(Value::as_str).unwrap_or("https://openspeech.bytedance.com"),
+                    "sttUrl": norm.get("volcengine_stt_url").and_then(Value::as_str).unwrap_or(""),
+                    "ttsUrl": norm.get("volcengine_tts_url").and_then(Value::as_str).unwrap_or(""),
+                    "resourceId": norm.get("volcengine_stt_resource_id").and_then(Value::as_str).unwrap_or("volc.seedasr.sauc.duration"),
+                    "ttsResourceId": norm.get("volcengine_tts_resource_id").and_then(Value::as_str).unwrap_or("seed-tts-2.0"),
+                    "encryptedApiKey": volc_key,
+                },
+                "deepgram": {
+                    "baseUrl": norm.get("deepgram_base_url").and_then(Value::as_str).unwrap_or("https://api.deepgram.com"),
+                    "sttUrl": "",
+                    "ttsUrl": "",
+                    "resourceId": "",
+                    "ttsResourceId": "",
+                    "encryptedApiKey": deepgram_key,
+                },
+                "gemini": {
+                    "baseUrl": "https://generativelanguage.googleapis.com",
+                    "sttUrl": "",
+                    "ttsUrl": "",
+                    "resourceId": "",
+                    "ttsResourceId": "",
+                    "encryptedApiKey": gemini_key,
+                },
+                "sttModel": norm.get("stt_model").and_then(Value::as_str).unwrap_or(""),
+                "ttsModel": norm.get("tts_model").and_then(Value::as_str).unwrap_or(""),
+                "voice": norm.get("voice").and_then(Value::as_str).unwrap_or(""),
+                "language": norm.get("language").and_then(Value::as_str).unwrap_or(""),
+                "narrationModel": norm.get("narration_model").and_then(Value::as_str).unwrap_or(""),
+                "interaction": norm.get("interaction").cloned().unwrap_or_else(|| json!({})),
+                "routing": routing,
+                "compatSttKeyEnc": stt_key,
+                "compatTtsKeyEnc": tts_key,
+            });
+            Ok(out.as_object().cloned().unwrap_or_default())
+        }
+        _ => Ok(norm),
+    }
 }
 
 /// Fetches all rows from a legacy PG table, normalizes top-level `camelCase` column keys to

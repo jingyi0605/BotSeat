@@ -1367,7 +1367,10 @@ async fn enterprise_isolation_handover_grant_revocation_and_archive_import_reset
         &archive_dir,
         &botseat_db::ExportOptions {
             auth_secret: secret.clone(),
+            control_token: None,
             asset_root: None,
+            agent_data_root: None,
+            pi_agent_dir: None,
             workspace_root: None,
             companion_volumes: vec![],
         },

@@ -1643,7 +1643,10 @@ async fn portable_archive_v1_full_119_models_field_parity_5_secrets_reencrypt_an
         &tmp.path().join("archive_missing_root"),
         &ExportOptions {
             auth_secret: source_secret.clone(),
+            control_token: None,
             asset_root: None,
+            agent_data_root: None,
+            pi_agent_dir: None,
             workspace_root: None,
             companion_volumes: vec![],
         },
@@ -1675,7 +1678,10 @@ async fn portable_archive_v1_full_119_models_field_parity_5_secrets_reencrypt_an
         &archive_v1_dir,
         &ExportOptions {
             auth_secret: source_secret.clone(),
+            control_token: None,
             asset_root: Some(src_asset_root.clone()),
+            agent_data_root: None,
+            pi_agent_dir: None,
             workspace_root: Some(src_workspace.clone()),
             companion_volumes: companion_volumes.clone(),
         },
@@ -1722,11 +1728,11 @@ async fn portable_archive_v1_full_119_models_field_parity_5_secrets_reencrypt_an
     assert_eq!(same_summary.reencrypted_fields, 0);
     assert_eq!(same_summary.max_event_sequence, 3);
     assert_eq!(
-        std::fs::read(dst_asset_same.join(&asset1_sha)).unwrap(),
+        std::fs::read(dst_asset_same.join(&asset1_sha[0..2]).join(&asset1_sha)).unwrap(),
         asset1_bytes
     );
     assert_eq!(
-        std::fs::read(dst_asset_same.join(&asset2_sha)).unwrap(),
+        std::fs::read(dst_asset_same.join(&asset2_sha[0..2]).join(&asset2_sha)).unwrap(),
         asset2_bytes
     );
 
@@ -2246,7 +2252,10 @@ async fn portable_archive_v1_full_119_models_field_parity_5_secrets_reencrypt_an
         &archive_v2_dir,
         &ExportOptions {
             auth_secret: target_secret.clone(),
+            control_token: None,
             asset_root: Some(dst_asset_reenc.clone()),
+            agent_data_root: None,
+            pi_agent_dir: None,
             workspace_root: Some(src_workspace.clone()),
             companion_volumes,
         },
@@ -2887,7 +2896,10 @@ async fn legacy_real_54_migrations_end_to_end() {
         &archive_dir,
         &ExportOptions {
             auth_secret: src_secret.clone(),
+            control_token: None,
             asset_root: Some(src_asset_root.clone()),
+            agent_data_root: None,
+            pi_agent_dir: None,
             workspace_root: Some(src_workspace.clone()),
             companion_volumes: vec![],
         },

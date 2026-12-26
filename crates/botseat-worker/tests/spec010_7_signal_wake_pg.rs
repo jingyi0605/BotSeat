@@ -779,7 +779,10 @@ async fn portable_archive_resets_signal_to_needs_auth_and_handover_strips_person
         &archive_dir,
         &ExportOptions {
             auth_secret: auth_secret.clone(),
+            control_token: None,
             asset_root: Some(asset_root.clone()),
+            agent_data_root: None,
+            pi_agent_dir: None,
             workspace_root: None,
             companion_volumes: Vec::new(),
         },

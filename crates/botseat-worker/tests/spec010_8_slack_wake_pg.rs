@@ -865,7 +865,10 @@ async fn slack_wake_channel_dm_workspace_expiry_restore_fp082_archive_and_handov
         &archive_dir,
         &ExportOptions {
             auth_secret: auth_secret.clone(),
+            control_token: None,
             asset_root: None,
+            agent_data_root: None,
+            pi_agent_dir: None,
             workspace_root: None,
             companion_volumes: Vec::new(),
         },

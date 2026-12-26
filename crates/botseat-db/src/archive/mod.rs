@@ -2,6 +2,8 @@
 //! per-file JSONL & asset SHA-256 verification, workspace digest, companion volume inventory,
 //! atomic transactional import, same-key / re-encryption secret rotation, and sequence HWM reset.
 
+pub mod legacy_crypto;
+pub mod legacy_providers;
 pub mod legacy_v1;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -136,7 +138,13 @@ fn encrypted_columns_for_table(table: &str) -> &'static [&'static str] {
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
     pub auth_secret: Vec<u8>,
+    /// Optional OutcomeGo `BOTSEAT_CONTROL_TOKEN` used to decrypt legacy `ApnsSettings`.
+    pub control_token: Option<Vec<u8>>,
     pub asset_root: Option<PathBuf>,
+    /// Optional OutcomeGo `agent-data` root (contains `transcription.json` and agent attachments).
+    pub agent_data_root: Option<PathBuf>,
+    /// Optional OutcomeGo `/home/box/.pi/agent` dir (contains `auth.json`, `models.json`).
+    pub pi_agent_dir: Option<PathBuf>,
     pub workspace_root: Option<PathBuf>,
     pub companion_volumes: Vec<CompanionVolume>,
 }
@@ -333,9 +341,13 @@ impl PortableArchive {
 
         tx.commit().await?;
 
-        let assets =
-            export_assets_from_entries(&asset_entries, opts.asset_root.as_deref(), &assets_out_dir)
-                .await?;
+        let assets = export_assets_from_entries(
+            &asset_entries,
+            opts.asset_root.as_deref(),
+            opts.agent_data_root.as_deref(),
+            &assets_out_dir,
+        )
+        .await?;
         let workspace_digest = match opts.workspace_root.as_deref() {
             Some(ws) => Some(hash_directory_tree(ws).await?),
             None => None,
@@ -564,6 +576,36 @@ impl PortableArchive {
                     )?;
                 }
 
+                // Re-encrypt or verify base64 AES-256-GCM secrets stored inside `system_settings` JSONB.
+                if table == "system_settings"
+                    && let Some(ns) = row_obj
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                    && let Some(val) = row_obj.get_mut("value")
+                {
+                    reencrypted_fields += legacy_crypto::process_system_setting_secrets(
+                        &ns,
+                        val,
+                        opts.source_auth_secret.as_deref(),
+                        &opts.target_auth_secret,
+                    )?;
+                }
+
+                // Normalize `assets.storage_path` to BotSeat's canonical 2-char prefix sharding layout.
+                if table == "assets"
+                    && let Some(sha) = row_obj
+                        .get("sha256")
+                        .and_then(Value::as_str)
+                        .filter(|s| s.len() >= 2)
+                        .map(ToOwned::to_owned)
+                {
+                    row_obj.insert(
+                        "storage_path".to_owned(),
+                        Value::String(format!("{}/{sha}", &sha[0..2])),
+                    );
+                }
+
                 // Clear auth_session_id when importing legacy v1 where sessions are skipped.
                 if manifest.source_kind == ArchiveSourceKind::BotseatV1
                     && matches!(table, "push_devices" | "host_machines")
@@ -672,7 +714,31 @@ impl PortableArchive {
             total_records += ordered_rows.len() as u64;
         }
 
-        // Step 4: Reset all BIGSERIAL sequences to imported high-water marks.
+        // Step 4: Backfill post-0001 invariants (primary bot per owner) & reset BIGSERIAL sequences.
+        sqlx::query(
+            r#"
+            WITH earliest AS (
+                SELECT DISTINCT ON (owner_user_id) id
+                FROM public.bots
+                WHERE archived_at IS NULL
+                ORDER BY owner_user_id, created_at ASC, id ASC
+            )
+            UPDATE public.bots b
+            SET is_primary = TRUE
+            FROM earliest e
+            WHERE b.id = e.id
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM public.bots p
+                  WHERE p.owner_user_id = b.owner_user_id
+                    AND p.is_primary = TRUE
+                    AND p.archived_at IS NULL
+              )
+            "#,
+        )
+        .execute(&mut *tx)
+        .await?;
+
         reset_serial_sequence(&mut tx, "channel_messages", "sequence").await?;
         reset_serial_sequence(&mut tx, "channel_notifications", "sequence").await?;
 
@@ -683,10 +749,17 @@ impl PortableArchive {
 
         tx.commit().await?;
 
-        // Step 5: Persist verified content-addressed assets to target asset_root.
+        // Step 5: Persist verified content-addressed assets to target asset_root using BotSeat's
+        // canonical `<asset_root>/<sha[0..2]>/<sha256>` layout (`AssetStore::blob_path`).
         tokio::fs::create_dir_all(&opts.asset_root).await?;
         for (sha, bytes) in &verified_assets {
-            tokio::fs::write(opts.asset_root.join(sha), bytes).await?;
+            if sha.len() >= 2 {
+                let prefix_dir = opts.asset_root.join(&sha[0..2]);
+                tokio::fs::create_dir_all(&prefix_dir).await?;
+                tokio::fs::write(prefix_dir.join(sha), bytes).await?;
+            } else {
+                tokio::fs::write(opts.asset_root.join(sha), bytes).await?;
+            }
         }
 
         Ok(ImportSummary {
@@ -832,13 +905,14 @@ async fn reset_serial_sequence(
 pub(crate) async fn export_assets_from_entries(
     asset_entries: &[(String, String, i64)],
     asset_root: Option<&Path>,
+    agent_data_root: Option<&Path>,
     assets_out_dir: &Path,
 ) -> Result<Vec<AssetDigest>, DbError> {
     let required_blobs: Vec<&(String, String, i64)> = asset_entries
         .iter()
         .filter(|(_, _, size)| *size > 0)
         .collect();
-    if required_blobs.is_empty() {
+    if required_blobs.is_empty() && (asset_entries.is_empty() || asset_root.is_none()) {
         return Ok(Vec::new());
     }
     let root = asset_root.ok_or_else(|| {
@@ -850,17 +924,40 @@ pub(crate) async fn export_assets_from_entries(
 
     let mut digests = Vec::new();
     let mut seen = HashSet::new();
-    for (sha, storage_path, _) in required_blobs {
+    for (sha, storage_path, expected_size) in asset_entries {
         if !seen.insert(sha.clone()) {
             continue;
         }
-        let candidate_by_sha = root.join(sha);
-        let candidate_by_rel = root.join(storage_path);
-        let src_path = if candidate_by_sha.exists() {
-            candidate_by_sha
-        } else {
-            candidate_by_rel
+        let mut candidates = Vec::with_capacity(6);
+        // 1. OutcomeGo canonical `<asset_root>/<sha256>.blob`
+        candidates.push(root.join(format!("{sha}.blob")));
+        // 2. BotSeat v2 canonical `<asset_root>/<sha[0..2]>/<sha256>`
+        if sha.len() >= 2 {
+            candidates.push(root.join(&sha[0..2]).join(sha));
+        }
+        // 3. Explicit relative storage_path
+        if !storage_path.is_empty() {
+            candidates.push(root.join(storage_path));
+        }
+        // 4. Flat `<asset_root>/<sha256>`
+        candidates.push(root.join(sha));
+        // 5. OutcomeGo agent-data attachment fallback
+        if let Some(ad_root) = agent_data_root {
+            candidates.push(ad_root.join("attachments").join(sha));
+            candidates.push(ad_root.join("attachments").join(format!("{sha}.blob")));
+        }
+
+        let Some(src_path) = candidates.into_iter().find(|p| p.is_file()) else {
+            if *expected_size <= 0 {
+                // Zero-size metadata-only reference with no blob on disk: skip cleanly.
+                continue;
+            }
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Source asset blob not found for sha256 '{sha}'"),
+            )));
         };
+
         let bytes = tokio::fs::read(&src_path).await?;
         let actual_sha = sha256_hex(&bytes);
         if actual_sha != *sha {
