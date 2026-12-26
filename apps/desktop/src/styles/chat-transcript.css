@@ -1,3 +1,8 @@
+/* Pin the cascade-layer order before this file opens `@layer components`.
+ * Multi-entry builds may load this chunk before the Tailwind chunk from
+ * tokens.css; without this, `@layer base` would rank above `components`. */
+@layer properties, theme, base, components, utilities;
+
 /* ============================================================================
  * Chat transcript (bubbles, thinking slot, group activity, A2A exchange)
  * Layout and spacing styles for the desktop chat pane.

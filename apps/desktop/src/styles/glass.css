@@ -1,3 +1,8 @@
+/* Pin the cascade-layer order before this file opens `@layer components`.
+ * Multi-entry builds may load this chunk before the Tailwind chunk from
+ * tokens.css; without this, `@layer base` would rank above `components`. */
+@layer properties, theme, base, components, utilities;
+
 /* ============================================================================
  * BotSeat Liquid Glass Surface & Spatial Chrome Utilities
  * Aligned with Spec 012 §2.1 & docs/design-system-and-tokens.md
