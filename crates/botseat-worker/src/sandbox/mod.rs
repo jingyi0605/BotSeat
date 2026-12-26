@@ -482,14 +482,19 @@ pub(crate) async fn read_binary_via_shell_fallback<D: SandboxExecutionDriver + ?
         )
         .await?;
     if resp.exit_code.unwrap_or(-1) != 0 {
-        let stderr = resp.stderr.trim();
-        if stderr.contains("file_not_found") {
+        // PTY-backed drivers (e.g. `botseat-computer`) merge stderr into `stdout`.
+        let err_out = if !resp.stderr.trim().is_empty() {
+            resp.stderr.trim()
+        } else {
+            resp.stdout.trim()
+        };
+        if err_out.contains("file_not_found") {
             return Err(CoreError::not_found(
                 "file_not_found",
                 format!("File '{path}' does not exist in sandbox"),
             ));
         }
-        if stderr.contains("exceeds_legacy_shell_limit") {
+        if err_out.contains("exceeds_legacy_shell_limit") {
             return Err(CoreError::validation(
                 "file_too_large",
                 format!(
@@ -499,10 +504,10 @@ pub(crate) async fn read_binary_via_shell_fallback<D: SandboxExecutionDriver + ?
         }
         return Err(CoreError::unavailable(
             "sandbox_file_read_failed",
-            if stderr.is_empty() {
+            if err_out.is_empty() {
                 format!("Failed reading '{path}' from sandbox")
             } else {
-                stderr.to_owned()
+                err_out.to_owned()
             },
         ));
     }
@@ -529,6 +534,9 @@ pub(crate) async fn read_binary_via_shell_fallback<D: SandboxExecutionDriver + ?
 
 /// Legacy small-file base64 write fallback for older `botseat-computer` containers or remote
 /// sandbox providers that do not expose `PUT /v1/sandbox/file`.
+///
+/// Chunks writes at 48 KiB raw (64 KiB base64) so each `/bin/sh -c <command>` argument stays well
+/// below Linux's 128 KiB `MAX_ARG_STRLEN` limit (`E2BIG`).
 pub(crate) async fn write_binary_via_shell_fallback<D: SandboxExecutionDriver + ?Sized>(
     driver: &D,
     handle: &SandboxInstanceHandle,
@@ -536,6 +544,8 @@ pub(crate) async fn write_binary_via_shell_fallback<D: SandboxExecutionDriver + 
     bytes: &[u8],
 ) -> Result<(), CoreError> {
     const SHELL_WRITE_FALLBACK_MAX_BYTES: usize = 512 * 1024;
+    // Exact multiple of 3 (49,152 bytes) -> 65,536 base64 chars, safely under Linux MAX_ARG_STRLEN.
+    const SHELL_WRITE_CHUNK_RAW_BYTES: usize = 48 * 1024;
     if bytes.len() > SHELL_WRITE_FALLBACK_MAX_BYTES {
         return Err(CoreError::validation(
             "file_too_large",
@@ -546,33 +556,245 @@ pub(crate) async fn write_binary_via_shell_fallback<D: SandboxExecutionDriver + 
         ));
     }
     use base64::Engine as _;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     let quoted = shell_single_quote(path);
-    let cmd =
-        format!("mkdir -p \"$(dirname {quoted})\" && printf '%s' '{b64}' | base64 -d > {quoted}");
-    let resp = driver
-        .execute_command(
-            handle,
-            &SandboxExecRequest {
-                bot_id: handle.bot_id.clone(),
-                run_id: None,
-                command: cmd,
-                cwd: None,
-                timeout_ms: Some(20_000),
-                channel_id: None,
-                title: None,
-            },
-        )
-        .await?;
-    if resp.exit_code.unwrap_or(-1) != 0 {
-        return Err(CoreError::unavailable(
-            "sandbox_file_write_failed",
-            if resp.stderr.trim().is_empty() {
-                format!("Failed writing '{path}' in sandbox")
+    let commands: Vec<String> = if bytes.is_empty() {
+        vec![format!("mkdir -p \"$(dirname {quoted})\" && : > {quoted}")]
+    } else {
+        bytes
+            .chunks(SHELL_WRITE_CHUNK_RAW_BYTES)
+            .enumerate()
+            .map(|(idx, chunk)| {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+                if idx == 0 {
+                    format!(
+                        "mkdir -p \"$(dirname {quoted})\" && printf '%s' '{b64}' | base64 -d > {quoted}"
+                    )
+                } else {
+                    format!("printf '%s' '{b64}' | base64 -d >> {quoted}")
+                }
+            })
+            .collect()
+    };
+
+    for cmd in commands {
+        let resp = driver
+            .execute_command(
+                handle,
+                &SandboxExecRequest {
+                    bot_id: handle.bot_id.clone(),
+                    run_id: None,
+                    command: cmd,
+                    cwd: None,
+                    timeout_ms: Some(20_000),
+                    channel_id: None,
+                    title: None,
+                },
+            )
+            .await?;
+        if resp.exit_code.unwrap_or(-1) != 0 {
+            let err_out = if !resp.stderr.trim().is_empty() {
+                resp.stderr.trim()
             } else {
-                resp.stderr.trim().to_owned()
-            },
-        ));
+                resp.stdout.trim()
+            };
+            return Err(CoreError::unavailable(
+                "sandbox_file_write_failed",
+                if err_out.is_empty() {
+                    format!("Failed writing '{path}' in sandbox")
+                } else {
+                    err_out.to_owned()
+                },
+            ));
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct RecordingExecDriver {
+        commands: Mutex<Vec<String>>,
+        next_response: Mutex<SandboxExecResponse>,
+    }
+
+    impl RecordingExecDriver {
+        fn ok() -> Self {
+            Self {
+                commands: Mutex::new(Vec::new()),
+                next_response: Mutex::new(SandboxExecResponse {
+                    status: "completed".to_owned(),
+                    shell_id: None,
+                    exit_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+            }
+        }
+
+        fn failing(exit_code: i32, stdout: &str, stderr: &str) -> Self {
+            Self {
+                commands: Mutex::new(Vec::new()),
+                next_response: Mutex::new(SandboxExecResponse {
+                    status: "completed".to_owned(),
+                    shell_id: None,
+                    exit_code: Some(exit_code),
+                    stdout: stdout.to_owned(),
+                    stderr: stderr.to_owned(),
+                }),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SandboxExecutionDriver for RecordingExecDriver {
+        fn provider_kind(&self) -> SandboxProviderKind {
+            SandboxProviderKind::Docker
+        }
+
+        async fn health_status(&self) -> String {
+            "ready".to_owned()
+        }
+
+        async fn provision(
+            &self,
+            bot_id: &str,
+            workspace_revision: u64,
+        ) -> Result<SandboxInstanceHandle, CoreError> {
+            Ok(SandboxInstanceHandle {
+                provider_kind: SandboxProviderKind::Docker,
+                provider_ref: format!("mock:{bot_id}"),
+                bot_id: bot_id.to_owned(),
+                endpoint_url: None,
+                workspace_revision,
+            })
+        }
+
+        async fn wake(&self, _handle: &SandboxInstanceHandle) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        async fn execute_command(
+            &self,
+            _handle: &SandboxInstanceHandle,
+            req: &SandboxExecRequest,
+        ) -> Result<SandboxExecResponse, CoreError> {
+            self.commands.lock().unwrap().push(req.command.clone());
+            Ok(self.next_response.lock().unwrap().clone())
+        }
+
+        async fn fs_op(
+            &self,
+            _handle: &SandboxInstanceHandle,
+            _op: &SandboxFsOp,
+        ) -> Result<SandboxFsResult, CoreError> {
+            Err(CoreError::unavailable("unused", "unused"))
+        }
+
+        async fn browser_call(
+            &self,
+            _handle: &SandboxInstanceHandle,
+            _tool_name: &str,
+            _args: &Value,
+        ) -> Result<Value, CoreError> {
+            Err(CoreError::unavailable("unused", "unused"))
+        }
+
+        async fn suspend(&self, _handle: &SandboxInstanceHandle) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        async fn destroy(&self, _handle: &SandboxInstanceHandle) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    fn sample_handle() -> SandboxInstanceHandle {
+        SandboxInstanceHandle {
+            provider_kind: SandboxProviderKind::Docker,
+            provider_ref: "mock:bot-1".to_owned(),
+            bot_id: "bot-1".to_owned(),
+            endpoint_url: None,
+            workspace_revision: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn write_binary_via_shell_fallback_chunks_payloads_below_max_arg_strlen() {
+        let driver = RecordingExecDriver::ok();
+        let handle = sample_handle();
+        let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+
+        write_binary_via_shell_fallback(&driver, &handle, "/workspace/img.png", &payload)
+            .await
+            .expect("chunked shell fallback write should succeed");
+
+        let cmds = driver.commands.lock().unwrap().clone();
+        assert_eq!(
+            cmds.len(),
+            4,
+            "150 KiB should split into four 48 KiB chunks"
+        );
+        assert!(cmds[0].contains("mkdir -p") && cmds[0].contains(" > '/workspace/img.png'"));
+        for cmd in &cmds[1..] {
+            assert!(cmd.contains(" >> '/workspace/img.png'"));
+        }
+        // Every individual `/bin/sh -c <cmd>` argument must stay well under Linux's 128 KiB limit.
+        for cmd in &cmds {
+            assert!(
+                cmd.len() < 100 * 1024,
+                "command length {} exceeds safe MAX_ARG_STRLEN margin",
+                cmd.len()
+            );
+        }
+
+        // Reconstruct decoded bytes from each `printf '%s' '<b64>'` chunk to prove exact fidelity.
+        use base64::Engine as _;
+        let mut decoded = Vec::new();
+        for cmd in &cmds {
+            let start = cmd.find("printf '%s' '").unwrap() + "printf '%s' '".len();
+            let rest = &cmd[start..];
+            let end = rest.find('\'').unwrap();
+            let chunk = base64::engine::general_purpose::STANDARD
+                .decode(&rest[..end])
+                .expect("valid base64 chunk");
+            decoded.extend_from_slice(&chunk);
+        }
+        assert_eq!(decoded, payload);
+    }
+
+    #[tokio::test]
+    async fn write_binary_via_shell_fallback_surfaces_pty_stdout_on_error() {
+        let driver = RecordingExecDriver::failing(1, "Permission denied\r\n", "");
+        let handle = sample_handle();
+
+        let err = write_binary_via_shell_fallback(&driver, &handle, "/workspace/a.bin", b"abc")
+            .await
+            .expect_err("non-zero exit should fail");
+        assert_eq!(err.code(), "sandbox_file_write_failed");
+        assert!(
+            err.message().contains("Permission denied"),
+            "expected PTY stdout error to be surfaced, got: {}",
+            err.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_binary_via_shell_fallback_detects_pty_stdout_markers() {
+        let missing = RecordingExecDriver::failing(4, "file_not_found\r\n", "");
+        let handle = sample_handle();
+        let err = read_binary_via_shell_fallback(&missing, &handle, "/workspace/missing.png", 1024)
+            .await
+            .expect_err("missing file should fail");
+        assert_eq!(err.code(), "file_not_found");
+
+        let oversize = RecordingExecDriver::failing(3, "exceeds_legacy_shell_limit\r\n", "");
+        let err =
+            read_binary_via_shell_fallback(&oversize, &handle, "/workspace/huge.png", 10_000_000)
+                .await
+                .expect_err("oversized file should fail");
+        assert_eq!(err.code(), "file_too_large");
+    }
 }
