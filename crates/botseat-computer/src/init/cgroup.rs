@@ -343,6 +343,7 @@ fn verify_cgroup2_super_magic(cgroup_root: &Path) -> Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
+    #[allow(clippy::unnecessary_cast)]
     if st.f_type as i64 != CGROUP2_SUPER_MAGIC {
         return Err(format!(
             "'{}' is not a cgroup v2 mount (f_type=0x{:x})",
