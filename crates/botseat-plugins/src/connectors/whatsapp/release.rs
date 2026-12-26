@@ -165,6 +165,18 @@ pub fn needs_bundled_glibc(platform_key: &str) -> bool {
     !pin.system_ld_paths.iter().any(|p| Path::new(p).exists())
 }
 
+/// Render an error with its full source chain (reqwest hides the real cause behind "error sending request").
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
+}
+
 /// Verify raw `wacli` executable bytes against its pinned size and SHA-256 digest.
 pub fn verify_executable_bytes(bytes: &[u8], pin: &WacliBinaryPin) -> Result<(), CoreError> {
     if bytes.len() != pin.size || sha256_hex(bytes) != pin.sha256 {
@@ -467,7 +479,9 @@ async fn ensure_bundled_glibc(
     set_mode_0700(&parent)?;
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(600))
         .build()
         .map_err(|e| CoreError::unavailable("glibc_download_failed", e.to_string()))?;
 
@@ -545,7 +559,10 @@ async fn fetch_and_verify_deb(
     let resp = client.get(url).send().await.map_err(|e| {
         CoreError::unavailable(
             "glibc_download_failed",
-            format!("Failed downloading Debian libc6 runtime: {e}"),
+            format!(
+                "Failed downloading Debian libc6 runtime: {}",
+                error_chain(&e)
+            ),
         )
     })?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -563,7 +580,7 @@ async fn fetch_and_verify_deb(
     let bytes = resp.bytes().await.map_err(|e| {
         CoreError::unavailable(
             "glibc_download_failed",
-            format!("Failed reading libc6 body: {e}"),
+            format!("Failed reading libc6 body: {}", error_chain(&e)),
         )
     })?;
     if sha256_hex(&bytes) != expected_sha256.to_ascii_lowercase() {
@@ -584,7 +601,10 @@ async fn resolve_latest_bookworm_libc6(
     let resp = client.get(&index_url).send().await.map_err(|e| {
         CoreError::unavailable(
             "glibc_download_failed",
-            format!("Failed fetching Debian bookworm package index: {e}"),
+            format!(
+                "Failed fetching Debian bookworm package index: {}",
+                error_chain(&e)
+            ),
         )
     })?;
     if !resp.status().is_success() {
@@ -596,7 +616,7 @@ async fn resolve_latest_bookworm_libc6(
     let gz_bytes = resp.bytes().await.map_err(|e| {
         CoreError::unavailable(
             "glibc_download_failed",
-            format!("Failed reading Packages.gz: {e}"),
+            format!("Failed reading Packages.gz: {}", error_chain(&e)),
         )
     })?;
     let mut gz = GzDecoder::new(&gz_bytes[..]);
@@ -638,6 +658,58 @@ async fn resolve_latest_bookworm_libc6(
             "Could not resolve libc6 package metadata from Debian bookworm index",
         )),
     }
+}
+
+/// Download `url`, retrying transient network failures (connect timeouts/resets, stalled bodies)
+/// with a growing delay. HTTP error statuses are final; integrity is verified by the caller.
+async fn download_with_retry(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, CoreError> {
+    download_with_retry_after(client, url, Duration::from_secs(2)).await
+}
+
+async fn download_with_retry_after(
+    client: &reqwest::Client,
+    url: &str,
+    base_delay: Duration,
+) -> Result<Vec<u8>, CoreError> {
+    const ATTEMPTS: u32 = 4;
+    let mut last_err = String::new();
+    for attempt in 1..=ATTEMPTS {
+        if attempt > 1 {
+            tokio::time::sleep(base_delay * (attempt - 1)).await;
+        }
+        let resp = match client.get(url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!(
+                    "Failed downloading wacli release archive: {}",
+                    error_chain(&e)
+                );
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            return Err(CoreError::unavailable(
+                "wacli_download_failed",
+                format!(
+                    "Downloading pinned wacli release archive returned HTTP {}",
+                    resp.status()
+                ),
+            ));
+        }
+        match resp.bytes().await {
+            Ok(bytes) => return Ok(bytes.to_vec()),
+            Err(e) => {
+                last_err = format!(
+                    "Failed reading wacli release archive body: {}",
+                    error_chain(&e)
+                );
+            }
+        }
+    }
+    Err(CoreError::unavailable(
+        "wacli_download_failed",
+        format!("{last_err} (after {ATTEMPTS} attempts)"),
+    ))
 }
 
 /// Resolve and SHA-256-verify the pinned `wacli` binary (on-demand download, zero image pre-bake):
@@ -690,30 +762,25 @@ pub async fn ensure_verified_wacli(runtime_root: &Path) -> Result<PathBuf, CoreE
 
     // 3. Download pinned archive & double-verify SHA-256
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        // Slow links must still finish: fail on connect or a stalled transfer, not on total time.
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(600))
         .build()
         .map_err(|e| CoreError::unavailable("wacli_download_failed", e.to_string()))?;
-    let resp = client.get(&pin.release_archive).send().await.map_err(|e| {
+    // Finish (or fail clearly) before the supervisor's 300s `initialize` timeout kills the connector
+    // and throws away a partial download.
+    let archive_bytes = tokio::time::timeout(
+        Duration::from_secs(270),
+        download_with_retry(&client, &pin.release_archive),
+    )
+    .await
+    .map_err(|_| {
         CoreError::unavailable(
             "wacli_download_failed",
-            format!("Failed downloading pinned wacli release archive: {e}"),
+            "Downloading the pinned wacli release archive timed out; check the network speed.",
         )
-    })?;
-    if !resp.status().is_success() {
-        return Err(CoreError::unavailable(
-            "wacli_download_failed",
-            format!(
-                "Downloading pinned wacli release archive returned HTTP {}",
-                resp.status()
-            ),
-        ));
-    }
-    let archive_bytes = resp.bytes().await.map_err(|e| {
-        CoreError::unavailable(
-            "wacli_download_failed",
-            format!("Failed reading wacli release archive body: {e}"),
-        )
-    })?;
+    })??;
     let exe_bytes = extract_verified_wacli(&archive_bytes, pin)?;
 
     let tmp_path = cache_dir.join(format!("wacli-{}", Uuid::new_v4()));
@@ -818,6 +885,73 @@ mod tests {
                     .starts_with("https://github.com/openclaw/wacli/releases/download/v0.26.0/")
             );
         }
+    }
+
+    /// Minimal HTTP server: the first `drops` connections are closed without a response (simulated
+    /// reset), later ones answer with `status` and `body`. Returns the base URL and an attempt counter.
+    async fn flaky_server(
+        drops: usize,
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = std::sync::Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                if n < drops {
+                    drop(sock);
+                    continue;
+                }
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/wacli.zip"), hits)
+    }
+
+    #[tokio::test]
+    async fn download_retries_transient_failures_but_not_http_errors() {
+        use std::sync::atomic::Ordering;
+        // Ignore proxy environment variables so the loopback server is always reached directly.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (url, hits) = flaky_server(2, "200 OK", "hello").await;
+        let bytes = download_with_retry_after(&client, &url, Duration::from_millis(10))
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"hello");
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "two resets then success");
+
+        let (url, hits) = flaky_server(0, "404 Not Found", "nope").await;
+        let err = download_with_retry_after(&client, &url, Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "wacli_download_failed");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "HTTP errors are final");
+
+        let (url, hits) = flaky_server(usize::MAX, "200 OK", "x").await;
+        let err = download_with_retry_after(&client, &url, Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message().contains("after 4 attempts"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
     }
 
     #[test]

@@ -913,8 +913,9 @@ impl PersistentConnectorSupervisor {
             });
 
             let init_timeout = if spec.plugin_key == "whatsapp" {
-                // Allow enough headroom if on-demand wacli/glibc download runs on first cold spawn.
-                Duration::from_secs(150)
+                // First cold spawn downloads wacli (~10-30 MB) before answering `initialize`; leave
+                // room for slow links (the download itself only fails on a stalled transfer).
+                Duration::from_secs(300)
             } else {
                 Duration::from_secs(20)
             };
