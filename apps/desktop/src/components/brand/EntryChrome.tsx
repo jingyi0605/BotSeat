@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { Languages, Moon, Sun } from "lucide-react";
-import { Button, IconButton } from "../ui/Button";
+import { IconButton } from "../ui/Button";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { AppearanceMode, Locale } from "../../lib/theme";
 
@@ -44,15 +44,14 @@ export function EntryControls({
       >
         {isDark ? <Sun strokeWidth={1.75} /> : <Moon strokeWidth={1.75} />}
       </IconButton>
-      <Button
+      <IconButton
+        label={t("toggleLanguage")}
         variant="glass"
-        size="xs"
-        aria-label={t("toggleLanguage")}
-        leftIcon={<Languages strokeWidth={1.75} />}
+        size="sm"
         onClick={() => onChangeLocale(locale === "zh-CN" ? "en-US" : "zh-CN")}
       >
-        {locale === "zh-CN" ? "EN" : "中文"}
-      </Button>
+        <Languages strokeWidth={1.75} />
+      </IconButton>
     </div>
   );
 }
