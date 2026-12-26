@@ -148,7 +148,7 @@ async fn load_hidden_bot_ids(state: &AppState, owner_id: &str) -> ApiResult<Vec<
     Ok(ids)
 }
 
-async fn require_library_entry_owner(
+pub(crate) async fn require_library_entry_owner(
     state: &AppState,
     auth: &AuthContext,
     entry_id: Uuid,
@@ -704,7 +704,7 @@ async fn hydrate_entries_to_json(
     Ok(out)
 }
 
-async fn hydrate_entry_to_json(
+pub(crate) async fn hydrate_entry_to_json(
     pool: &sqlx::PgPool,
     owner_id: &str,
     entry: &LibraryEntry,
@@ -1056,9 +1056,39 @@ pub async fn patch_library_entry_handler(
         &req.client_request_id,
         &canonical,
         || async {
+            let mut tx = state.pool.begin().await?;
+            sqlx::query(
+                "UPDATE library_entries SET custom_tags = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(eid)
+            .bind(&clean_tags)
+            .execute(&mut *tx)
+            .await?;
+            if entry.kind == LibraryEntryKind::Note
+                && let Some(oid_str) = entry
+                    .dedupe_key
+                    .as_deref()
+                    .and_then(|k| k.strip_prefix("note:"))
+                && let Ok(oid) = Uuid::parse_str(oid_str)
+            {
+                sqlx::query(
+                    "UPDATE outcomes SET metadata = jsonb_set(metadata, '{tags}', $2::jsonb, true), updated_at = now() WHERE id = $1 AND owner_id = $3",
+                )
+                .bind(oid)
+                .bind(json!(clean_tags))
+                .bind(&auth.user_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
             let repo = LibraryRepo::new(state.pool.clone());
-            let updated = repo.update_custom_tags(eid, &clean_tags).await?;
-            let hydrated = hydrate_entry_to_json(&state.pool, &auth.user_id, &updated).await?;
+            let updated = repo
+                .get_entry(eid)
+                .await?
+                .ok_or_else(|| ApiError::from(OutcomeErrors::library_entry_not_found()))?;
+            let hydrated =
+                crate::library::notes::hydrate_entry_detail_to_json(&state.pool, &auth.user_id, &updated)
+                    .await?;
             Ok((StatusCode::OK, hydrated))
         },
     )
@@ -1405,7 +1435,9 @@ pub async fn add_library_entry_link_handler(
     let _ = require_outcome_owner(&state, &auth, req.outcome_id).await?;
     let repo = LibraryRepo::new(state.pool.clone());
     let updated = repo.add_manual_link(eid, req.outcome_id).await?;
-    let hydrated = hydrate_entry_to_json(&state.pool, &auth.user_id, &updated).await?;
+    let hydrated =
+        crate::library::notes::hydrate_entry_detail_to_json(&state.pool, &auth.user_id, &updated)
+            .await?;
     Ok((StatusCode::OK, Json(hydrated)).into_response())
 }
 
@@ -1421,7 +1453,9 @@ pub async fn delete_library_entry_link_handler(
     }
     let repo = LibraryRepo::new(state.pool.clone());
     let updated = repo.remove_manual_link(eid, oid).await?;
-    let hydrated = hydrate_entry_to_json(&state.pool, &auth.user_id, &updated).await?;
+    let hydrated =
+        crate::library::notes::hydrate_entry_detail_to_json(&state.pool, &auth.user_id, &updated)
+            .await?;
     Ok((
         StatusCode::OK,
         Json(json!({

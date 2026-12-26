@@ -29,7 +29,8 @@ use uuid::Uuid;
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::outcome::memory_sync::{
-    sync_note_library_in_tx, sync_note_memory_in_tx, sync_outcome_attachments_library_in_tx,
+    retire_note_in_tx, sync_note_library_in_tx, sync_note_memory_in_tx,
+    sync_outcome_attachments_library_in_tx,
 };
 use crate::outcome::owner::{
     assert_model_override_allowed, assert_outcome_acceptance_authority,
@@ -808,7 +809,18 @@ pub async fn update_outcome_handler(
             if let Some(fu) = req.follow_up_at {
                 meta.insert("followUpAt".to_owned(), json!(fu));
             }
-            if let Some(tags) = &req.tags {
+            let normalized_note_tags = if current.kind == OutcomeKind::Note
+                && let Some(raw_tags) = &req.tags
+            {
+                Some(botseat_core::library::validate_and_normalize_custom_tags(
+                    raw_tags,
+                )?)
+            } else {
+                None
+            };
+            if let Some(clean_tags) = &normalized_note_tags {
+                meta.insert("tags".to_owned(), json!(clean_tags));
+            } else if let Some(tags) = &req.tags {
                 meta.insert("tags".to_owned(), json!(tags));
             }
             if let Some(atts) = &req.attachments {
@@ -823,6 +835,45 @@ pub async fn update_outcome_handler(
                     .await?;
             sync_note_memory_in_tx(&mut tx, &updated).await?;
             sync_note_library_in_tx(&mut tx, &updated).await?;
+            if let Some(clean_tags) = &normalized_note_tags {
+                sqlx::query(
+                    "UPDATE library_entries SET custom_tags = $2, updated_at = now() WHERE dedupe_key = $1",
+                )
+                .bind(format!("note:{}", updated.id))
+                .bind(clean_tags)
+                .execute(&mut *tx)
+                .await?;
+            } else if updated.kind != OutcomeKind::Note {
+                // Keep any legacy `note:<id>` library card in sync if this outcome was previously converted.
+                let snippet = updated
+                    .metadata
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .or(updated.summary.as_deref())
+                    .map(|s| botseat_core::outcome::truncate_chars(s.trim(), 240));
+                let legacy_tags = req
+                    .tags
+                    .as_ref()
+                    .map(|raw| botseat_core::library::validate_and_normalize_custom_tags(raw))
+                    .transpose()?;
+                sqlx::query(
+                    r#"
+                    UPDATE library_entries
+                    SET title = $2,
+                        search_snippet = $3,
+                        custom_tags = COALESCE($4, custom_tags),
+                        updated_at = now()
+                    WHERE owner_id = $1 AND dedupe_key = $5
+                    "#,
+                )
+                .bind(&updated.owner_id)
+                .bind(&updated.title)
+                .bind(&snippet)
+                .bind(legacy_tags)
+                .bind(format!("note:{}", updated.id))
+                .execute(&mut *tx)
+                .await?;
+            }
             sync_outcome_attachments_library_in_tx(&mut tx, &updated).await?;
             if updated.kind == OutcomeKind::ScheduledOnce
                 && (req.scheduled_at.is_some()
@@ -908,6 +959,9 @@ pub async fn convert_outcome_handler(
             let updated =
                 OutcomeRepo::save_outcome_in_tx(&mut tx, &current, Some(req.expected_revision))
                     .await?;
+            if prev_kind == OutcomeKind::Note && updated.kind != OutcomeKind::Note {
+                retire_note_in_tx(&mut tx, &updated).await?;
+            }
 
             let mut turn_json = Value::Null;
             if trigger_plan {

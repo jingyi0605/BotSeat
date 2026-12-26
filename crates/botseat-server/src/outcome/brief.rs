@@ -153,6 +153,18 @@ impl OutcomeBriefService {
         }
     }
 
+    /// Reuse the configured `BriefInference` backend for lightweight structured text extraction.
+    pub async fn infer_text(
+        &self,
+        owner: &str,
+        bot: Option<Uuid>,
+        instructions: &str,
+        source: &str,
+    ) -> Option<String> {
+        let model = self.model.as_ref()?;
+        model.infer(owner, bot, instructions, source).await
+    }
+
     /// Fire and forget only after commit. The first read retries unavailable summaries.
     pub fn warm(self: &Arc<Self>, pool: &PgPool, id: Uuid) {
         if self.model.is_none() {

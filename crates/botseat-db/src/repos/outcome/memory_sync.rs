@@ -155,9 +155,10 @@ pub async fn sync_note_library_in_tx(
     }
     let now = Utc::now();
     let snippet = outcome
-        .summary
-        .as_deref()
-        .or_else(|| outcome.metadata.get("description").and_then(Value::as_str))
+        .metadata
+        .get("description")
+        .and_then(Value::as_str)
+        .or(outcome.summary.as_deref())
         .map(|s| botseat_core::outcome::truncate_chars(s.trim(), 240));
     let trashed_at = if outcome.status == "archived"
         || outcome.status == "cancelled"

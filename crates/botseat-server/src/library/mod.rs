@@ -1,10 +1,11 @@
 //! Materials Space (`library_entries` & `assets`) HTTP routes and Outcome output materialization (`FP-045`).
 
+pub mod notes;
 pub mod output_file;
 pub mod routes;
 
 use axum::Router;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, post};
 
 use crate::state::AppState;
 
@@ -30,7 +31,17 @@ pub fn mount_library_routes(router: Router<AppState>) -> Router<AppState> {
         )
         .route(
             "/api/library/entries/{eid}",
-            patch(routes::patch_library_entry_handler).delete(routes::delete_library_entry_handler),
+            get(notes::get_library_entry_handler)
+                .patch(routes::patch_library_entry_handler)
+                .delete(routes::delete_library_entry_handler),
+        )
+        .route(
+            "/api/library/entries/{eid}/mention-bot",
+            post(notes::mention_bot_from_note_handler),
+        )
+        .route(
+            "/api/library/entries/{eid}/todos",
+            post(notes::generate_note_todos_handler),
         )
         .route(
             "/api/library/entries/{eid}/materialize",
