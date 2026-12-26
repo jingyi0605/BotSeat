@@ -1,10 +1,12 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowUp, Bot, Paperclip, Users, X } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { BotAvatar } from "../../components/brand/BotAvatar";
 import { FileGlyph, fileGlyphVariant } from "../../components/ui/FileGlyph";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { classifyAttachmentKind } from "../../lib/attachments";
+import { activeMention, filterComposeBots } from "../../lib/bot-dock-compose";
 import type { Locale } from "../../lib/theme";
 import type { BotSummary } from "../../lib/types";
 
@@ -150,6 +152,9 @@ export function QuickCapture({
 }: Props) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const [text, setText] = useState("");
+  const [caret, setCaret] = useState(0);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
   const [mode, setMode] = useState<Mode>("auto");
   const [members, setMembers] = useState<string[]>([]);
   const [files, setFiles] = useState<File[]>([]);
@@ -166,6 +171,12 @@ export function QuickCapture({
       mounted.current = false;
     };
   }, []);
+  useEffect(() => {
+    if (!open) {
+      setMentionDismissed(false);
+      setMentionIndex(0);
+    }
+  }, [open]);
   useLayoutEffect(() => {
     if (!open) return;
     const update = () => {
@@ -177,6 +188,16 @@ export function QuickCapture({
   }, [open, anchor]);
 
   const group = mode === "group";
+  const activeBots = useMemo(
+    () => bots.filter((b) => ["active", "running", "idle"].includes(b.status)),
+    [bots],
+  );
+  const mention = !group && !mentionDismissed ? activeMention(text, caret) : null;
+  const mentionOptions = useMemo(
+    () => (mention ? filterComposeBots(activeBots, mention.query) : []),
+    [activeBots, mention],
+  );
+  const activeMentionIndex = Math.min(mentionIndex, Math.max(0, mentionOptions.length - 1));
   const draft = captureDraft(text, bots);
   const empty = !text.trim() && !files.length;
   const menu = mode === "auto" && empty;
@@ -188,9 +209,31 @@ export function QuickCapture({
     requestId.current = "";
     setError("");
   }
+  function applyMention(bot: BotSummary) {
+    if (!mention) return;
+    const handle = bot.name.replace(/\s+/g, "");
+    const before = text.slice(0, mention.start);
+    const after = text.slice(mention.end);
+    const spacer = after.length > 0 && /^\s/.test(after) ? "" : " ";
+    const inserted = `@${handle}${spacer}`;
+    const nextText = before + inserted + after;
+    const nextCaret = before.length + inserted.length;
+    changed();
+    setText(nextText);
+    setCaret(nextCaret);
+    setMentionIndex(0);
+    setMentionDismissed(false);
+    requestAnimationFrame(() => {
+      const el = input.current;
+      el?.focus();
+      el?.setSelectionRange(nextCaret, nextCaret);
+    });
+  }
   function switchMode(next: Mode) {
     changed();
     setMode(next);
+    setMentionDismissed(false);
+    setMentionIndex(0);
     input.current?.focus();
   }
   function addFiles(items: File[]) {
@@ -242,6 +285,9 @@ export function QuickCapture({
       }
       if (!mounted.current) return;
       setText("");
+      setCaret(0);
+      setMentionIndex(0);
+      setMentionDismissed(false);
       setMembers([]);
       setFiles([]);
       setMode("auto");
@@ -286,6 +332,12 @@ export function QuickCapture({
           onCloseAutoFocus={(e) => {
             e.preventDefault();
           }}
+          onEscapeKeyDown={(e) => {
+            if (mention !== null) {
+              e.preventDefault();
+              setMentionDismissed(true);
+            }
+          }}
         >
           <Dialog.Title className="sr-only">{t("captureTitle")}</Dialog.Title>
           <div className="p-2">
@@ -301,7 +353,14 @@ export function QuickCapture({
               value={text}
               onChange={(e) => {
                 changed();
-                setText(e.target.value);
+                const nextValue = e.target.value;
+                setText(nextValue);
+                setCaret(e.target.selectionStart ?? nextValue.length);
+                setMentionDismissed(false);
+                setMentionIndex(0);
+              }}
+              onSelect={(e) => {
+                setCaret(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
               }}
               onPaste={(e) => {
                 if (!group && e.clipboardData.files.length) {
@@ -311,6 +370,32 @@ export function QuickCapture({
               }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (mention !== null) {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setMentionDismissed(true);
+                    return;
+                  }
+                  if (mentionOptions.length > 0) {
+                    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                      e.preventDefault();
+                      const step = e.key === "ArrowDown" ? 1 : -1;
+                      setMentionIndex(
+                        (current) =>
+                          (current + step + mentionOptions.length) % mentionOptions.length,
+                      );
+                      return;
+                    }
+                    if (!e.shiftKey && (e.key === "Enter" || e.key === "Tab")) {
+                      e.preventDefault();
+                      if (e.key === "Enter" && e.repeat) return;
+                      const chosen = mentionOptions[activeMentionIndex];
+                      if (chosen) applyMention(chosen);
+                      return;
+                    }
+                  }
+                }
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   if (!e.repeat) void submit();
@@ -318,9 +403,7 @@ export function QuickCapture({
               }}
             />
             {group &&
-              bots
-                .filter((b) => ["active", "running", "idle"].includes(b.status))
-                .map((b) => (
+              activeBots.map((b) => (
                   <label key={b.id} className="flex items-center gap-2 py-1 text-sm">
                     <input
                       type="checkbox"
@@ -406,6 +489,77 @@ export function QuickCapture({
               </p>
             )}
           </div>
+          {mention !== null && (
+            <div>
+              <div className="bs-menu-separator" />
+              <div
+                role="listbox"
+                aria-label={t("mentionSuggestionsLabel")}
+                data-testid="quick-capture-mention-list"
+                className="max-h-[220px] overflow-y-auto p-1 space-y-0.5"
+              >
+                {mentionOptions.length === 0 ? (
+                  <div className="px-2.5 py-2 text-xs text-[var(--text-tertiary)]">
+                    {t("mentionNoMatches")}
+                  </div>
+                ) : (
+                  mentionOptions.map((bot, idx) => {
+                    const active = idx === activeMentionIndex;
+                    const subtitle = bot.title || bot.description;
+                    return (
+                      <button
+                        key={bot.id}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        data-testid={`quick-capture-mention-${bot.id}`}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          applyMention(bot);
+                        }}
+                        onPointerMove={() => setMentionIndex(idx)}
+                        className={`w-full flex items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                          active
+                            ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
+                            : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <span className="size-5 shrink-0 grid place-items-center overflow-hidden rounded-full">
+                          <BotAvatar
+                            icon={bot.icon}
+                            color={bot.color}
+                            avatarUrl={bot.avatarUrl}
+                            fallbackName={bot.name}
+                            size={20}
+                          >
+                            <span
+                              className="size-5 rounded-full inline-flex items-center justify-center text-[10px] font-semibold"
+                              style={{
+                                background: "var(--avatar-indigo)",
+                                color: "var(--avatar-fg)",
+                              }}
+                            >
+                              {bot.name.slice(0, 1).toUpperCase()}
+                            </span>
+                          </BotAvatar>
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[13px] font-medium leading-[18px] text-[var(--text-primary)]">
+                            {bot.name}
+                          </span>
+                          {subtitle ? (
+                            <span className="block truncate text-[11px] leading-[15px] text-[var(--text-tertiary)]">
+                              {subtitle}
+                            </span>
+                          ) : null}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
           {menu &&
             actions.map(([id, label, Icon]) =>
               id === "group" && !api?.createGroup ? null : (

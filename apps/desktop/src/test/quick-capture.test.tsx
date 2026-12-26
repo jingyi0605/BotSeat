@@ -76,6 +76,67 @@ describe("Quick capture", () => {
     expect(draft.bot.id).toBe(bots[1].id);
     expect(draft.body).toEqual(body);
   });
+  it("shows a filterable @ bot list, inserts selection via keyboard or click, and routes submit to that bot", async () => {
+    const { input, bots, api, onClose, onCreated } = await fixture();
+    const submit = vi.spyOn(api, "createOutcomeIntake");
+    const activeBots = bots.filter((b) => ["active", "running", "idle"].includes(b.status));
+    expect(activeBots.length).toBeGreaterThanOrEqual(2);
+
+    // Typing "@" opens the bot list with all active bots
+    fireEvent.change(input, { target: { value: "@", selectionStart: 1 } });
+    const listbox = screen.getByTestId("quick-capture-mention-list");
+    expect(within(listbox).getAllByRole("option")).toHaveLength(activeBots.length);
+
+    // Escape closes the mention list without closing QuickCapture
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByTestId("quick-capture-mention-list")).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Typing a query reopens and filters the list
+    fireEvent.change(input, {
+      target: {
+        value: `@${activeBots[1].name.slice(0, 2)}`,
+        selectionStart: 1 + activeBots[1].name.slice(0, 2).length,
+      },
+    });
+    const filteredList = screen.getByTestId("quick-capture-mention-list");
+    expect(within(filteredList).getByTestId(`quick-capture-mention-${activeBots[1].id}`)).toBeVisible();
+
+    // Reopening full list and using ArrowDown + Enter inserts the second bot without submitting
+    fireEvent.change(input, { target: { value: "@", selectionStart: 1 } });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    const expectedHandle = activeBots[1].name.replace(/\s+/g, "");
+    expect(input).toHaveValue(`@${expectedHandle} `);
+    expect(screen.queryByTestId("quick-capture-mention-list")).toBeNull();
+    expect(submit).not.toHaveBeenCalled();
+
+    // Typing message body and pressing Enter submits to the mentioned bot
+    fireEvent.change(input, {
+      target: {
+        value: `@${expectedHandle} Draft release notes`,
+        selectionStart: `@${expectedHandle} Draft release notes`.length,
+      },
+    });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
+    expect(submit).toHaveBeenCalledWith(
+      "Draft release notes",
+      activeBots[1].name,
+      [],
+      expect.objectContaining({ botId: activeBots[1].id, botSpecified: true, kind: "auto" }),
+    );
+  });
+  it("inserts the clicked bot when selecting from the @ mention list with mouse", async () => {
+    const { input, bots } = await fixture();
+    const activeBots = bots.filter((b) => ["active", "running", "idle"].includes(b.status));
+    fireEvent.change(input, { target: { value: "Check @", selectionStart: 7 } });
+    const option = screen.getByTestId(`quick-capture-mention-${activeBots[0].id}`);
+    fireEvent.mouseDown(option);
+    const expectedHandle = activeBots[0].name.replace(/\s+/g, "");
+    expect(input).toHaveValue(`Check @${expectedHandle} `);
+    expect(screen.queryByTestId("quick-capture-mention-list")).toBeNull();
+  });
   it("keeps only New Bot and New group chat in the plus menu", async () => {
     const demo = new DemoWorkspaceApi("personal");
     const api: WorkspaceApi = Object.assign(demo, {
