@@ -1,7 +1,10 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
@@ -54,6 +57,7 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
                 kind: video ? MediaItemKind.video : MediaItemKind.image,
                 colors: video ? _ThumbColors.videoGradient : _ThumbColors.imageGradient,
                 caption: entry.meta,
+                imageBytes: video ? null : AppScope.read(context).assetBytesFor(entry.previewAsset?.cacheKey),
               ),
             ],
           ),
@@ -794,7 +798,8 @@ abstract final class _ThumbColors {
   static const Color mediaBadge = Color(0x73000000);
 }
 
-/// `.files .th`: 84dp mini-document preview with a colored type badge.
+/// Only mounted tiles request assets. The live service shares pending requests
+/// and cached bytes with chat attachments.
 class _FileThumb extends StatelessWidget {
   const _FileThumb({super.key, required this.entry, required this.onTap});
 
@@ -803,219 +808,104 @@ class _FileThumb extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final controller = AppScope.of(context);
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
     final s = S.of(context);
-    final dark = p.isDark;
-    final paper = dark ? const Color(0xFF26262A) : const Color(0xFFFFFFFF);
-    final line = dark ? const Color(0xFF3A3A3F) : const Color(0xFFDDDDDD);
-    final ink = dark ? const Color(0xFFE5E5EA) : const Color(0xFF222222);
     final title = entry.title.resolve(s.locale);
-
-    Decoration background = BoxDecoration(color: paper);
-    Widget body;
-    String badge = entry.kind.badge;
-    Color badgeColor;
-
-    Widget bar({double? widthFactor, double height = 2.5, Color? color}) {
-      final child = Container(
-        height: height,
-        decoration: BoxDecoration(color: color ?? line, borderRadius: BorderRadius.circular(2)),
-      );
-      return widthFactor == null
-          ? child
-          : FractionallySizedBox(alignment: Alignment.centerLeft, widthFactor: widthFactor, child: child);
+    final asset = entry.previewAsset;
+    final bytes = controller.assetBytesFor(asset?.cacheKey);
+    if (asset != null && bytes == null && controller.isLive) {
+      final live = LiveBackendService.maybeOf(controller);
+      unawaited(live?.fetchAssetBytes(cacheKey: asset.cacheKey, apiPath: asset.apiPath));
     }
 
-    Widget docPreview({required Color titleColor, required Color lineColor, Widget? extra}) {
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(7, 8, 7, 0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Text(
-              title,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: theme.typography.caption.copyWith(fontSize: 8.5, fontWeight: FontWeight.w700, color: titleColor, height: 1.2),
-            ),
-            const SizedBox(height: 5),
-            bar(color: lineColor),
-            const SizedBox(height: 3.5),
-            bar(widthFactor: 0.8, color: lineColor),
-            if (extra != null) ...<Widget>[const SizedBox(height: 4), extra],
-          ],
-        ),
-      );
-    }
+    final badge = entry.fileExtension?.toUpperCase() ??
+        (entry.kind == LibraryKind.note ? s.tr('笔记', 'Note') : entry.kind.badge);
+    final badgeColor = switch (entry.kind) {
+      LibraryKind.pdf => _ThumbColors.pdfBadge,
+      LibraryKind.xlsx => _ThumbColors.xlsxBadge,
+      LibraryKind.note => _ThumbColors.noteBadge,
+      LibraryKind.docx => _ThumbColors.docxBadge,
+      LibraryKind.pptx => _ThumbColors.pptxBadge,
+      LibraryKind.json => _ThumbColors.jsonBadge,
+      LibraryKind.image || LibraryKind.video => _ThumbColors.mediaBadge,
+    };
 
-    switch (entry.kind) {
-      case LibraryKind.pdf:
-        badgeColor = _ThumbColors.pdfBadge;
-        body = Padding(
-          padding: const EdgeInsets.fromLTRB(7, 8, 7, 0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              bar(widthFactor: 0.7, height: 4.5, color: ink),
-              const SizedBox(height: 3.5),
-              bar(),
-              const SizedBox(height: 3.5),
-              bar(),
-              const SizedBox(height: 5.5),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(2.5),
-                child: SizedBox(
-                  height: 18,
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      Expanded(flex: 40, child: ColoredBox(color: dark ? const Color(0xFFF2F2F2) : const Color(0xFF111111))),
-                      Expanded(flex: 20, child: ColoredBox(color: dark ? const Color(0xFF6A6A70) : const Color(0xFFCCCCCC))),
-                      Expanded(flex: 40, child: ColoredBox(color: dark ? const Color(0xFF3A3A3F) : const Color(0xFFE5E5E5))),
-                    ],
-                  ),
+    final isImage = entry.kind == LibraryKind.image;
+    var excerpt = entry.preview?.resolve(s.locale).trim() ?? '';
+    if (!isImage && bytes != null && excerpt.isEmpty) {
+      // A few lines suffice even for a dense CSV or minified JSON file.
+      excerpt = const Utf8Decoder(allowMalformed: true).convert(bytes, 0, bytes.length.clamp(0, 1024)).trim();
+    }
+    // Intake notes use their first line as the title.
+    if (excerpt == title || excerpt.startsWith('$title\n') || excerpt.startsWith('$title\r\n')) {
+      excerpt = excerpt.substring(title.length).trimLeft();
+    }
+    final paper = Padding(
+      padding: const EdgeInsets.fromLTRB(7, 7, 7, 23),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            title,
+            textScaler: TextScaler.noScaling,
+            maxLines: excerpt.isEmpty ? 4 : 2,
+            overflow: TextOverflow.ellipsis,
+            style: theme.typography.caption.copyWith(fontSize: 9, fontWeight: FontWeight.w700, color: p.text, height: 1.2),
+          ),
+          if (excerpt.isNotEmpty)
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 3),
+                child: Text(
+                  excerpt,
+                  textScaler: TextScaler.noScaling,
+                  overflow: TextOverflow.clip,
+                  style: theme.typography.caption.copyWith(fontSize: 8, color: p.text2, height: 1.25),
                 ),
               ),
-            ],
-          ),
-        );
-      case LibraryKind.xlsx:
-        badgeColor = _ThumbColors.xlsxBadge;
-        final head = dark ? const Color(0xFF1F3A2A) : const Color(0xFFE6F2EA);
-        final cell = dark ? const Color(0xFF323236) : const Color(0xFFF2F2F2);
-        body = Padding(
-          padding: const EdgeInsets.all(7),
-          child: Column(
-            children: <Widget>[
-              for (var r = 0; r < 3; r++) ...<Widget>[
-                if (r > 0) const SizedBox(height: 1),
-                Expanded(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      for (var c = 0; c < 3; c++) ...<Widget>[
-                        if (c > 0) const SizedBox(width: 1),
-                        Expanded(child: ColoredBox(color: r == 0 ? head : cell)),
-                      ],
-                    ],
-                  ),
-                ),
-              ],
-            ],
-          ),
-        );
-      case LibraryKind.image:
-      case LibraryKind.video:
-        final video = entry.kind == LibraryKind.video;
-        badgeColor = _ThumbColors.mediaBadge;
-        background = BoxDecoration(
-          gradient: LinearGradient(
-            begin: const Alignment(-0.35, -1),
-            end: const Alignment(0.35, 1),
-            colors: video ? _ThumbColors.videoGradient : _ThumbColors.imageGradient,
-            stops: const <double>[0, 0.6, 1],
-          ),
-        );
-        body = video
-            ? Center(
-                child: Container(
-                  width: 26,
-                  height: 26,
-                  decoration: const BoxDecoration(color: Color(0x59000000), shape: BoxShape.circle),
-                  child: const Icon(BotSeatIcons.play, size: 13, color: Color(0xFFFFFFFF)),
-                ),
-              )
-            : const SizedBox.expand();
-      case LibraryKind.note:
-        badgeColor = _ThumbColors.noteBadge;
-        badge = s.tr('笔记', 'Note');
-        background = BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: dark
-                ? const <Color>[Color(0xFF3A3326), Color(0xFF2E281E)]
-                : const <Color>[Color(0xFFF7F1E3), Color(0xFFEFE4CC)],
-          ),
-        );
-        body = docPreview(
-          titleColor: dark ? const Color(0xFFE8D9B5) : const Color(0xFF5B4A2A),
-          lineColor: dark ? const Color(0xFF5A4E38) : const Color(0xFFD9C9A5),
-        );
-      case LibraryKind.docx:
-        badgeColor = _ThumbColors.docxBadge;
-        body = docPreview(
-          titleColor: ink,
-          lineColor: line,
-          extra: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[bar(), const SizedBox(height: 3.5), bar(widthFactor: 0.6)],
-          ),
-        );
-      case LibraryKind.pptx:
-        badgeColor = _ThumbColors.pptxBadge;
-        body = docPreview(
-          titleColor: ink,
-          lineColor: line,
-          extra: Container(
-            height: 14,
-            decoration: BoxDecoration(
-              color: _ThumbColors.pptxBadge.withValues(alpha: dark ? 0.35 : 0.18),
-              borderRadius: BorderRadius.circular(2.5),
             ),
-          ),
-        );
-      case LibraryKind.json:
-        badgeColor = _ThumbColors.jsonBadge;
-        final code = _ThumbColors.jsonBadge.withValues(alpha: dark ? 0.55 : 0.35);
-        body = docPreview(
-          titleColor: ink,
-          lineColor: line,
-          extra: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Padding(padding: const EdgeInsets.only(left: 6), child: bar(widthFactor: 0.7, color: code)),
-              const SizedBox(height: 3.5),
-              Padding(padding: const EdgeInsets.only(left: 6), child: bar(widthFactor: 0.5, color: code)),
-            ],
-          ),
-        );
-    }
-
+        ],
+      ),
+    );
+    final pixelSize = (84 * MediaQuery.devicePixelRatioOf(context)).ceil();
     return GlassPressable(
       semanticLabel: title,
       onPressed: onTap,
       minSize: Size.zero,
       builder: (context, _) => Container(
         height: 84,
+        clipBehavior: Clip.antiAlias,
         decoration: BoxDecoration(
+          color: p.card,
           borderRadius: BorderRadius.circular(12),
           boxShadow: <BoxShadow>[BoxShadow(color: p.hairline, spreadRadius: 0.5)],
         ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(12),
-          child: DecoratedBox(
-            decoration: background,
-            child: Stack(
-              fit: StackFit.expand,
-              children: <Widget>[
-                ClipRect(child: body),
-                Positioned(
-                  left: 5,
-                  bottom: 5,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1),
-                    decoration: BoxDecoration(color: badgeColor, borderRadius: BorderRadius.circular(4)),
-                    child: Text(
-                      badge,
-                      style: theme.typography.badge.copyWith(fontSize: 9.5, fontWeight: FontWeight.w700, height: 1.25),
-                    ),
-                  ),
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            if (isImage && bytes != null)
+              Image(
+                image: ResizeImage(MemoryImage(bytes), width: pixelSize, height: pixelSize, policy: ResizeImagePolicy.fit),
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) => paper,
+              )
+            else
+              paper,
+            Positioned(
+              left: 5,
+              bottom: 5,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1),
+                decoration: BoxDecoration(color: badgeColor, borderRadius: BorderRadius.circular(4)),
+                child: Text(
+                  badge,
+                  style: theme.typography.badge.copyWith(fontSize: 9.5, fontWeight: FontWeight.w700, height: 1.25),
                 ),
-              ],
+              ),
             ),
-          ),
+          ],
         ),
       ),
     );

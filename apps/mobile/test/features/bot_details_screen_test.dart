@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:botseat_mobile/features/bot_details/bot_details_screen.dart';
 import 'package:botseat_mobile/features/bot_details/bot_memory_and_library_screens.dart';
 import 'package:botseat_mobile/features/bot_details/bot_settings_screen.dart';
@@ -6,6 +9,7 @@ import 'package:botseat_mobile/features/rich_media/document_viewer_screen.dart';
 import 'package:botseat_mobile/features/rich_media/media_viewer_screen.dart';
 import 'package:botseat_mobile/features/routines/routines_screens.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
@@ -14,6 +18,21 @@ import 'package:flutter_test/flutter_test.dart';
 import '../support/app_harness.dart';
 
 const String _botId = 'bot-researcher';
+
+class _LibraryBackend extends LiveBackendService {
+  _LibraryBackend({required super.controller});
+
+  final requests = <String>[];
+
+  @override
+  Future<Uint8List?> fetchAssetBytes({required String cacheKey, required String apiPath}) async {
+    requests.add(apiPath);
+    final bytes = utf8.encode('city,total\nOslo,42');
+    await Future<void>.delayed(Duration.zero);
+    controller.putAssetBytes(cacheKey, bytes);
+    return bytes;
+  }
+}
 
 /// Gives the researcher one library entry of each thumbnail family.
 void _seedResearcherLibrary(AppController controller) {
@@ -128,6 +147,52 @@ void main() {
         });
       }
     }
+
+    testWidgets('library shows real note, CSV and image content and only requests visible missing assets', (tester) async {
+      useViewport(tester, logical: const Size(360, 800));
+      final controller = makeController()..setConnectionMode(ConnectionMode.liveBackend);
+      final live = _LibraryBackend(controller: controller);
+      LiveBackendService.attach(controller, live);
+      addTearDown(live.dispose);
+      final sha = 'a' * 64;
+      final image = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+      );
+      controller.putAssetBytes(sha, image);
+      const csvPath = '/api/v0/outcomes/one/outputs/two/file';
+      controller.applyLibrary([
+        for (final item in <Map<String, Object>>[
+          {'id': 'note', 'kind': 'note', 'title': '记录', 'searchSnippet': '记录\n今天核对了三项数据。'},
+          {'id': 'csv', 'file': {'fileName': 'sales.csv', 'byteSize': 20}, 'outputFileUrl': csvPath},
+          {'id': 'photo', 'title': 'Photo', 'mimeType': 'image/png', 'assetSha256': sha},
+          {'id': 'large', 'title': 'Large.jpg', 'assetSha256': 'b' * 64, 'byteSize': 12000000},
+          {'id': 'hidden', 'title': 'Hidden.webp', 'assetSha256': 'c' * 64},
+        ])
+          LiveBackendService.parseLibraryEntry({...item, 'botId': _botId}).copyWith(pinned: true),
+      ]);
+      await pumpRoute(tester, controller, AppRoutes.botDetailsPath(_botId));
+      final photo = byKey('bot-details-file-photo');
+      await tester.ensureVisible(photo);
+      await pumpFrames(tester);
+
+      expect(find.text('记录'), findsOneWidget);
+      expect(find.text('今天核对了三项数据。'), findsOneWidget);
+      expect(find.text('CSV'), findsOneWidget);
+      expect(find.text('city,total\nOslo,42'), findsOneWidget);
+      expect(find.text('Large.jpg'), findsOneWidget);
+      expect(live.requests, [csvPath]);
+      final thumbnail = tester.widget<Image>(find.descendant(of: photo, matching: find.byType(Image)));
+      expect(thumbnail.fit, BoxFit.cover);
+      await tester.runAsync(() => precacheImage(thumbnail.image, tester.element(photo)));
+      await tester.pump();
+      final pixels = tester.widget<RawImage>(find.descendant(of: photo, matching: find.byType(RawImage)));
+      expect(pixels.image, isNotNull);
+
+      await tapAndPump(tester, photo, frames: 10);
+      expect(tester.widget<MediaViewerScreen>(find.byType(MediaViewerScreen)).args!.items.single.imageBytes, same(image));
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
 
     for (final enterprise in <bool>[false, true]) {
       testWidgets('model pill ${enterprise ? 'hidden in enterprise' : 'shown in personal'} space', (tester) async {
