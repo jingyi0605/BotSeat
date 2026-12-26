@@ -147,6 +147,23 @@ pub struct EffectiveVoiceRuntimePlan {
     pub default_provider: String,
 }
 
+impl EffectiveVoiceRuntimePlan {
+    /// Returns `true` when Gemini is selected as the unified voice provider (both STT and TTS).
+    pub fn gemini_route_selected(&self) -> bool {
+        self.effective_route.stt.kind == VoiceProviderKind::Gemini
+            && self.effective_route.tts.kind == VoiceProviderKind::Gemini
+    }
+
+    /// Returns `true` when Gemini Live full-duplex mode is eligible and configured:
+    /// requires `!local_only`, a configured Gemini API key, and either Gemini selected as the
+    /// active voice provider or an explicit `realtimeMode = "live"`.
+    pub fn gemini_live_ready(&self) -> bool {
+        !self.local_only
+            && self.gemini_api_key.is_some()
+            && (self.gemini_route_selected() || self.realtime_mode == RealtimeVoiceMode::Live)
+    }
+}
+
 /// Public redacted `GET /api/v0/server-settings/voice` view (NEVER leaks plaintext API keys).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -652,19 +669,19 @@ impl VoiceSettingsService {
         let plan = self.resolve_effective_route(&stored);
         let secret = &self.config.auth_secret;
 
+        let gemini_live_ready = plan.gemini_live_ready();
         let (engine, screen_control) = resolve_effective_realtime_engine(
             stored.realtime_mode,
             false,
             false,
             plan.local_only,
-            plan.gemini_api_key.is_some(),
+            gemini_live_ready,
             stream_infer_available,
             plan.effective_route.available,
         );
 
         let capabilities = VoiceCapabilitiesView {
-            realtime_voice: stored.enabled
-                && (plan.effective_route.available || plan.gemini_api_key.is_some()),
+            realtime_voice: stored.enabled && (plan.effective_route.available || gemini_live_ready),
             screen_control: stored.enabled && screen_control && screen_bridge_connected,
             voice_transcription: true,
             managed_models: true,
@@ -1139,5 +1156,113 @@ fn non_empty_or(s: &str, default: &str) -> String {
         default.to_owned()
     } else {
         t.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_plan(
+        stt_kind: VoiceProviderKind,
+        tts_kind: VoiceProviderKind,
+        realtime_mode: RealtimeVoiceMode,
+        local_only: bool,
+        has_gemini_key: bool,
+    ) -> EffectiveVoiceRuntimePlan {
+        let mk_stage = |kind: VoiceProviderKind| VoiceStageEffectiveRoute {
+            kind,
+            model: String::new(),
+            voice: None,
+            language: None,
+            available: true,
+            reason: None,
+            data_location: if kind == VoiceProviderKind::Managed {
+                VoiceDataLocation::LocalManaged
+            } else {
+                VoiceDataLocation::Cloud
+            },
+        };
+        EffectiveVoiceRuntimePlan {
+            enabled: true,
+            realtime_mode,
+            transcribe_notes: None,
+            narration_model: None,
+            local_only,
+            retention: VoiceRetentionPolicy::Balanced,
+            interaction: VoiceInteractionConfig::default(),
+            effective_route: VoiceEffectiveRoute {
+                available: true,
+                local_only,
+                stt: mk_stage(stt_kind),
+                tts: mk_stage(tts_kind),
+                data_location: VoiceDataLocation::Cloud,
+            },
+            stt_stage: None,
+            tts_stage: None,
+            gemini_api_key: has_gemini_key.then(|| "AIzaTestKey".to_owned()),
+            gemini_base_url: DEFAULT_GEMINI_BASE_URL.to_owned(),
+            has_explicit_routing: true,
+            default_provider: "volcengine".to_owned(),
+        }
+    }
+
+    #[test]
+    fn gemini_live_auto_enables_only_when_gemini_is_selected() {
+        // Unified Gemini + key + auto -> Gemini Live auto-enabled
+        let gemini_plan = make_plan(
+            VoiceProviderKind::Gemini,
+            VoiceProviderKind::Gemini,
+            RealtimeVoiceMode::Auto,
+            false,
+            true,
+        );
+        assert!(gemini_plan.gemini_route_selected());
+        assert!(gemini_plan.gemini_live_ready());
+        assert_eq!(
+            resolve_effective_realtime_engine(
+                gemini_plan.realtime_mode,
+                false,
+                false,
+                gemini_plan.local_only,
+                gemini_plan.gemini_live_ready(),
+                true,
+                true,
+            ),
+            ("gemini_live", true)
+        );
+
+        // Volcengine selected + leftover Gemini key + auto -> stays on Volcengine (cascaded), NOT hijacked by Gemini Live
+        let volc_plan = make_plan(
+            VoiceProviderKind::Volcengine,
+            VoiceProviderKind::Volcengine,
+            RealtimeVoiceMode::Auto,
+            false,
+            true,
+        );
+        assert!(!volc_plan.gemini_route_selected());
+        assert!(!volc_plan.gemini_live_ready());
+        assert_eq!(
+            resolve_effective_realtime_engine(
+                volc_plan.realtime_mode,
+                false,
+                false,
+                volc_plan.local_only,
+                volc_plan.gemini_live_ready(),
+                true,
+                true,
+            ),
+            ("cascaded", true)
+        );
+
+        // Local-only never enables Gemini Live even with explicit live mode
+        let local_plan = make_plan(
+            VoiceProviderKind::Managed,
+            VoiceProviderKind::Managed,
+            RealtimeVoiceMode::Live,
+            true,
+            true,
+        );
+        assert!(!local_plan.gemini_live_ready());
     }
 }

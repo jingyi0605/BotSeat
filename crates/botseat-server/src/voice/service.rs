@@ -913,7 +913,7 @@ impl VoiceService {
                 false,
                 is_group,
                 plan.local_only,
-                plan.gemini_api_key.is_some(),
+                plan.gemini_live_ready(),
                 stream_ok,
                 plan.effective_route.available,
             );
@@ -2188,7 +2188,7 @@ fn session_complies_with_plan(
     if !plan.effective_route.available && snap.engine != "gemini_live" {
         return false;
     }
-    if snap.engine == "gemini_live" && plan.gemini_api_key.is_none() {
+    if snap.engine == "gemini_live" && !plan.gemini_live_ready() {
         return false;
     }
     true

@@ -102,7 +102,7 @@ impl RealtimeVoiceBrain for GeminiLiveSession {
             let mut active_ws = ws;
             let mut pending_first_msg = initial_msg;
             let mut latest_handle: Option<String> = None;
-            let mut current_turn_id = new_uuid_v7().to_string();
+            let mut turn_state = GeminiTurnTranscriptState::new();
 
             'outer: loop {
                 let (mut sink, mut stream) = active_ws.split();
@@ -213,7 +213,7 @@ impl RealtimeVoiceBrain for GeminiLiveSession {
                                     &ev_tx,
                                     &mut latest_handle,
                                     &mut need_resume,
-                                    &mut current_turn_id,
+                                    &mut turn_state,
                                 );
                                 if need_resume {
                                     let _ = sink.send(WsMsg::Close(None)).await;
@@ -228,7 +228,7 @@ impl RealtimeVoiceBrain for GeminiLiveSession {
                                     &ev_tx,
                                     &mut latest_handle,
                                     &mut need_resume,
-                                    &mut current_turn_id,
+                                    &mut turn_state,
                                 );
                                 if need_resume {
                                     let _ = sink.send(WsMsg::Close(None)).await;
@@ -489,12 +489,68 @@ async fn open_gemini_live_ws(
     Ok((ws, unhandled_first))
 }
 
+struct GeminiTurnTranscriptState {
+    turn_id: String,
+    pending_user: String,
+    flushed_user: String,
+}
+
+impl GeminiTurnTranscriptState {
+    fn new() -> Self {
+        Self {
+            turn_id: new_uuid_v7().to_string(),
+            pending_user: String::new(),
+            flushed_user: String::new(),
+        }
+    }
+
+    fn flush_user_final(&mut self, ev_tx: &mpsc::UnboundedSender<BrainEvent>) {
+        if self.pending_user.trim().is_empty() {
+            self.pending_user.clear();
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_user);
+        merge_transcript_chunk(&mut self.flushed_user, &pending);
+        let text = self.flushed_user.trim().to_owned();
+        if !text.is_empty() {
+            let _ = ev_tx.send(BrainEvent::UserFinal {
+                turn_id: self.turn_id.clone(),
+                text,
+            });
+        }
+    }
+
+    fn advance_turn(&mut self) {
+        self.turn_id = new_uuid_v7().to_string();
+        self.pending_user.clear();
+        self.flushed_user.clear();
+    }
+}
+
+fn merge_transcript_chunk(acc: &mut String, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    if acc.is_empty() {
+        acc.push_str(chunk);
+        return;
+    }
+    if chunk.starts_with(acc.as_str()) {
+        acc.clear();
+        acc.push_str(chunk);
+    } else if acc.ends_with(chunk) {
+        // Ignore duplicate trailing fragment.
+    } else {
+        acc.push_str(chunk);
+    }
+}
+
 fn handle_gemini_live_json(
     val: &Value,
     ev_tx: &mpsc::UnboundedSender<BrainEvent>,
     latest_handle: &mut Option<String>,
     need_resume: &mut bool,
-    current_turn_id: &mut String,
+    turn: &mut GeminiTurnTranscriptState,
 ) {
     // 1. Track sessionResumption handle
     if let Some(handle) = val
@@ -516,6 +572,7 @@ fn handle_gemini_live_json(
         .pointer("/toolCall/functionCalls")
         .and_then(Value::as_array)
     {
+        turn.flush_user_final(ev_tx);
         for c in calls {
             let call_id = c
                 .get("id")
@@ -540,27 +597,55 @@ fn handle_gemini_live_json(
 
     // 4. Server content (user transcript, assistant text/audio, interrupt, turnComplete)
     if let Some(sc) = val.get("serverContent") {
-        if sc.get("interrupted").and_then(Value::as_bool) == Some(true) {
+        let interrupted = sc.get("interrupted").and_then(Value::as_bool) == Some(true);
+        if interrupted {
+            turn.flush_user_final(ev_tx);
             let _ = ev_tx.send(BrainEvent::Interrupted);
+            turn.advance_turn();
         }
         if let Some(t) = sc
             .pointer("/inputTranscription/text")
             .and_then(Value::as_str)
             && !t.is_empty()
         {
-            let _ = ev_tx.send(BrainEvent::UserPartial {
-                turn_id: current_turn_id.clone(),
-                text: t.to_owned(),
-            });
+            if !turn.flushed_user.is_empty() {
+                // Late inputTranscription fragment arriving after assistant started replying:
+                // update the finalized user turn in place rather than reopening a bottom partial.
+                merge_transcript_chunk(&mut turn.flushed_user, t);
+                let text = turn.flushed_user.trim().to_owned();
+                if !text.is_empty() {
+                    let _ = ev_tx.send(BrainEvent::UserFinal {
+                        turn_id: turn.turn_id.clone(),
+                        text,
+                    });
+                }
+            } else {
+                merge_transcript_chunk(&mut turn.pending_user, t);
+                let finished = sc
+                    .pointer("/inputTranscription/finished")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if finished {
+                    turn.flush_user_final(ev_tx);
+                } else {
+                    let _ = ev_tx.send(BrainEvent::UserPartial {
+                        turn_id: turn.turn_id.clone(),
+                        text: turn.pending_user.clone(),
+                    });
+                }
+            }
         }
         if let Some(t) = sc
             .pointer("/interimInputTranscription/text")
             .and_then(Value::as_str)
             && !t.is_empty()
+            && turn.flushed_user.is_empty()
         {
+            let mut preview = turn.pending_user.clone();
+            merge_transcript_chunk(&mut preview, t);
             let _ = ev_tx.send(BrainEvent::UserPartial {
-                turn_id: current_turn_id.clone(),
-                text: t.to_owned(),
+                turn_id: turn.turn_id.clone(),
+                text: preview,
             });
         }
         if let Some(t) = sc
@@ -569,8 +654,9 @@ fn handle_gemini_live_json(
         {
             let cleaned = strip_gemini_ctrl_tokens(t);
             if !cleaned.is_empty() {
+                turn.flush_user_final(ev_tx);
                 let _ = ev_tx.send(BrainEvent::AssistantText {
-                    turn_id: current_turn_id.clone(),
+                    turn_id: turn.turn_id.clone(),
                     text: cleaned,
                 });
             }
@@ -580,8 +666,9 @@ fn handle_gemini_live_json(
                 if let Some(txt) = p.get("text").and_then(Value::as_str)
                     && !txt.is_empty()
                 {
+                    turn.flush_user_final(ev_tx);
                     let _ = ev_tx.send(BrainEvent::AssistantText {
-                        turn_id: current_turn_id.clone(),
+                        turn_id: turn.turn_id.clone(),
                         text: txt.to_owned(),
                     });
                 }
@@ -589,18 +676,20 @@ fn handle_gemini_live_json(
                     && let Ok(pcm) = STANDARD.decode(b64)
                     && !pcm.is_empty()
                 {
+                    turn.flush_user_final(ev_tx);
                     let _ = ev_tx.send(BrainEvent::AssistantAudio24k {
-                        turn_id: current_turn_id.clone(),
+                        turn_id: turn.turn_id.clone(),
                         pcm_24k: pcm,
                     });
                 }
             }
         }
         if sc.get("turnComplete").and_then(Value::as_bool) == Some(true) {
+            turn.flush_user_final(ev_tx);
             let _ = ev_tx.send(BrainEvent::TurnDone {
-                turn_id: current_turn_id.clone(),
+                turn_id: turn.turn_id.clone(),
             });
-            *current_turn_id = new_uuid_v7().to_string();
+            turn.advance_turn();
         }
     }
 }
@@ -628,4 +717,89 @@ fn strip_gemini_ctrl_tokens(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_live_flushes_user_final_before_assistant_reply() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut handle = None;
+        let mut need_resume = false;
+        let mut turn = GeminiTurnTranscriptState::new();
+        let initial_turn_id = turn.turn_id.clone();
+
+        // Incremental user inputTranscription chunks
+        handle_gemini_live_json(
+            &json!({ "serverContent": { "inputTranscription": { "text": "可以听到" } } }),
+            &tx,
+            &mut handle,
+            &mut need_resume,
+            &mut turn,
+        );
+        handle_gemini_live_json(
+            &json!({ "serverContent": { "inputTranscription": { "text": "我说话吗？" } } }),
+            &tx,
+            &mut handle,
+            &mut need_resume,
+            &mut turn,
+        );
+        // Assistant output arrives -> MUST flush accumulated UserFinal first
+        handle_gemini_live_json(
+            &json!({ "serverContent": { "outputTranscription": { "text": "可以听到的，声音很清晰。" } } }),
+            &tx,
+            &mut handle,
+            &mut need_resume,
+            &mut turn,
+        );
+        // Trailing user fragment after reply started -> updates UserFinal, not UserPartial
+        handle_gemini_live_json(
+            &json!({ "serverContent": { "inputTranscription": { "text": "喂" } } }),
+            &tx,
+            &mut handle,
+            &mut need_resume,
+            &mut turn,
+        );
+        handle_gemini_live_json(
+            &json!({ "serverContent": { "turnComplete": true } }),
+            &tx,
+            &mut handle,
+            &mut need_resume,
+            &mut turn,
+        );
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+
+        assert_eq!(events.len(), 6);
+        assert!(matches!(
+            &events[0],
+            BrainEvent::UserPartial { turn_id, text } if turn_id == &initial_turn_id && text == "可以听到"
+        ));
+        assert!(matches!(
+            &events[1],
+            BrainEvent::UserPartial { turn_id, text } if turn_id == &initial_turn_id && text == "可以听到我说话吗？"
+        ));
+        assert!(matches!(
+            &events[2],
+            BrainEvent::UserFinal { turn_id, text } if turn_id == &initial_turn_id && text == "可以听到我说话吗？"
+        ));
+        assert!(matches!(
+            &events[3],
+            BrainEvent::AssistantText { turn_id, text } if turn_id == &initial_turn_id && text == "可以听到的，声音很清晰。"
+        ));
+        assert!(matches!(
+            &events[4],
+            BrainEvent::UserFinal { turn_id, text } if turn_id == &initial_turn_id && text == "可以听到我说话吗？喂"
+        ));
+        assert!(matches!(
+            &events[5],
+            BrainEvent::TurnDone { turn_id } if turn_id == &initial_turn_id
+        ));
+        assert_ne!(turn.turn_id, initial_turn_id);
+    }
 }

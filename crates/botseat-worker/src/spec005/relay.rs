@@ -1116,6 +1116,10 @@ impl JobHandler for BotWakeQueueHandler {
                                 "SendToUser".to_owned(),
                                 "host_screen".to_owned(),
                                 "enable_screen_control".to_owned(),
+                                "RecallMemory".to_owned(),
+                                "UpdateMemory".to_owned(),
+                                "FindTools".to_owned(),
+                                "CallTool".to_owned(),
                                 "memory_write".to_owned(),
                                 "memory_search".to_owned(),
                             ]

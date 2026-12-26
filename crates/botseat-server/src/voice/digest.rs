@@ -64,6 +64,92 @@ impl PgVoiceDigestQueueSink {
     }
 }
 
+const VOICE_DIGEST_SUMMARY_MAX_CHARS: usize = 2_000;
+const VOICE_DIGEST_TRANSCRIPT_MAX_CHARS: usize = 16_000;
+
+fn truncate_chars_head(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn truncate_chars_tail(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_owned();
+    }
+    s.chars().skip(total - max_chars).collect()
+}
+
+fn matches_fact_hint(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "喜欢", "偏好", "记住", "我是", "希望", "习惯", "prefer", "remember", "my ",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn matches_followup_hint(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["将", "稍后", "待办", "会", "will", "follow up"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+/// Build OutcomeGo-parity structured summary (`Discussion`, `Facts and preferences`,
+/// `Screen actions`, `Background tasks`, `Follow up`) capped at 2,000 characters.
+pub fn summarize_voice_entries(entries: &[VoiceTimelineEntry]) -> String {
+    let take = |kind: &str, pred: fn(&str) -> bool| -> String {
+        let joined = entries
+            .iter()
+            .filter(|item| item.kind == kind && pred(&item.text))
+            .map(|item| truncate_chars_head(item.text.trim(), 360))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        truncate_chars_tail(&joined, 360)
+    };
+    let all = |_: &str| true;
+    let combined = [
+        format!("Discussion: {}", take("user", all)),
+        format!("Facts and preferences: {}", take("user", matches_fact_hint)),
+        format!("Screen actions: {}", take("screen", all)),
+        format!("Background tasks: {}", take("task", all)),
+        format!("Follow up: {}", take("assistant", matches_followup_hint)),
+    ]
+    .join("\n");
+    truncate_chars_head(&combined, VOICE_DIGEST_SUMMARY_MAX_CHARS)
+}
+
+/// Build OutcomeGo-parity `<voice_call_record>` silent digest prompt so the bot absorbs
+/// its own live voice conversation directly into its context and updates durable memory.
+pub fn format_voice_digest_prompt(entries: &[VoiceTimelineEntry]) -> (String, String, String) {
+    let summary = summarize_voice_entries(entries);
+    let raw_transcript = entries
+        .iter()
+        .filter(|item| !item.text.trim().is_empty())
+        .map(|item| {
+            format!(
+                "{}: {}",
+                item.kind,
+                truncate_chars_head(item.text.trim(), 1200)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let transcript = truncate_chars_tail(&raw_transcript, VOICE_DIGEST_TRANSCRIPT_MAX_CHARS);
+    let prompt = [
+        "<voice_call_record>",
+        "This is YOUR OWN live voice conversation directly with the user (you spoke with them in realtime voice mode, NOT another assistant).",
+        "In the transcript below, 'assistant:' is YOUR own spoken reply during the call. Remember everything discussed and done here as your own recent conversation with the user so you can continue seamlessly in text or voice.",
+        "For this silent digest turn only: absorb this context and call UpdateMemory if any durable fact/preference is worth saving, then output only (pass). Do not reply to the user or re-execute past requests.",
+        &summary,
+        &transcript,
+        "</voice_call_record>",
+    ]
+    .join("\n");
+    (prompt, summary, transcript)
+}
+
 #[async_trait]
 impl VoiceDigestQueueSink for PgVoiceDigestQueueSink {
     async fn enqueue_digest(
@@ -74,6 +160,7 @@ impl VoiceDigestQueueSink for PgVoiceDigestQueueSink {
         session_id: Uuid,
         entries: &[VoiceTimelineEntry],
     ) -> Result<(), String> {
+        let (prompt, summary, transcript) = format_voice_digest_prompt(entries);
         let queue = JobQueueRepo::new(self.pool.clone());
         let mut job = EnqueueJob::new(
             JobQueueName::BotWake,
@@ -84,6 +171,10 @@ impl VoiceDigestQueueSink for PgVoiceDigestQueueSink {
                 "channelId": channel_id,
                 "sessionId": session_id,
                 "idempotencyKey": idempotency_key,
+                "prompt": prompt,
+                "replacePrompt": true,
+                "summary": summary,
+                "transcript": transcript,
                 "entries": entries,
             }),
         );
@@ -239,5 +330,35 @@ impl LiveVoiceDigestService {
 
     pub async fn dlq_len(&self) -> usize {
         self.state.lock().await.dlq.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_digest_prompt_formats_summary_and_transcript_for_bot_context() {
+        let entries = vec![
+            VoiceTimelineEntry {
+                kind: "user".to_owned(),
+                text: "记住我偏好每天早上九点收早报".to_owned(),
+                ts_ms: 1_000,
+            },
+            VoiceTimelineEntry {
+                kind: "assistant".to_owned(),
+                text: "好的，我稍后会把早报时间调到九点。".to_owned(),
+                ts_ms: 2_000,
+            },
+        ];
+        let (prompt, summary, transcript) = format_voice_digest_prompt(&entries);
+        assert!(summary.contains("Discussion: 记住我偏好每天早上九点收早报"));
+        assert!(summary.contains("Facts and preferences: 记住我偏好每天早上九点收早报"));
+        assert!(summary.contains("Follow up: 好的，我稍后会把早报时间调到九点。"));
+        assert!(transcript.contains("user: 记住我偏好每天早上九点收早报"));
+        assert!(transcript.contains("assistant: 好的，我稍后会把早报时间调到九点。"));
+        assert!(prompt.contains("<voice_call_record>"));
+        assert!(prompt.contains("UpdateMemory"));
+        assert!(prompt.contains("</voice_call_record>"));
     }
 }

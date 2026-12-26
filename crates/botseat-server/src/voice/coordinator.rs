@@ -306,7 +306,24 @@ impl LiveTurnPersistenceSink for PgLiveTurnPersistenceSink {
             )
             .await
         {
-            Ok(sent) => Some(sent.message.id.to_string()),
+            Ok(sent) => {
+                if sent.was_duplicate && sent.message.content.trim() != trimmed {
+                    let _ = sqlx::query(
+                        "UPDATE channel_messages SET content = $1, updated_at = now() WHERE id = $2",
+                    )
+                    .bind(trimmed)
+                    .bind(sent.message.id)
+                    .execute(&self.pool)
+                    .await;
+                    let _ =
+                        sqlx::query("UPDATE voice_turns SET transcript_user = $1 WHERE id = $2")
+                            .bind(trimmed)
+                            .bind(turn_uuid)
+                            .execute(&self.pool)
+                            .await;
+                }
+                Some(sent.message.id.to_string())
+            }
             Err(err) => {
                 tracing::warn!(
                     session_id = %session_id,
@@ -640,7 +657,10 @@ impl LiveVoiceCoordinator {
                                 g
                             }
                         };
-                        digest.record("user", &text).await;
+                        let first_for_turn = !turn_user_msg_ids.contains_key(&turn_id);
+                        if first_for_turn {
+                            digest.record("user", &text).await;
+                        }
                         if let Some(sink) = &turn_persistence
                             && let Some(uid) = sink
                                 .persist_user_final(session_id, &turn_id, gen_id, &text)
@@ -669,20 +689,31 @@ impl LiveVoiceCoordinator {
                         if gen_id != media.current_generation().await {
                             continue;
                         }
-                        digest.record("assistant", &text).await;
                         let entry = turn_assistant_texts.entry(turn_id.clone()).or_default();
-                        if !entry.is_empty() {
-                            entry.push(' ');
+                        let had_prior = !entry.is_empty();
+                        if had_prior {
+                            let needs_space = entry
+                                .chars()
+                                .last()
+                                .is_some_and(|c| c.is_ascii_alphanumeric())
+                                && text
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|c| c.is_ascii_alphanumeric());
+                            if needs_space {
+                                entry.push(' ');
+                            }
                         }
                         entry.push_str(&text);
+                        let msg_id = format!("live-reply:{turn_id}");
                         let _ = out_tx.send(OutboundWsItem::Control(
                             VoiceServerPayload::ReplyMessage {
                                 turn_id,
-                                message_id: new_uuid_v7().to_string(),
-                                text,
+                                message_id: msg_id.clone(),
+                                text: entry.clone(),
                                 generation: gen_id,
                                 speaker_bot_id: None,
-                                replaces: None,
+                                replaces: had_prior.then_some(msg_id),
                             },
                         ));
                     }
@@ -739,6 +770,9 @@ impl LiveVoiceCoordinator {
                         let user_msg_id = turn_user_msg_ids.remove(&turn_id);
                         let assistant_text =
                             turn_assistant_texts.remove(&turn_id).unwrap_or_default();
+                        if !assistant_text.trim().is_empty() {
+                            digest.record("assistant", &assistant_text).await;
+                        }
                         let mut assistant_message_ids = Vec::new();
                         if let Some(sink) = &turn_persistence
                             && let Some(aid) = sink

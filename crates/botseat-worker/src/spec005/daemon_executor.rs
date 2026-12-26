@@ -3007,12 +3007,39 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             (fallback_history, BTreeMap::new())
         };
 
+        let fallback_entries_prompt = if is_silent_digest {
+            req.payload
+                .get("entries")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    let lines: Vec<String> = arr
+                        .iter()
+                        .filter_map(|item| {
+                            let kind = item.get("kind").and_then(Value::as_str)?;
+                            let text = item.get("text").and_then(Value::as_str)?.trim();
+                            (!text.is_empty()).then(|| format!("{kind}: {text}"))
+                        })
+                        .collect();
+                    if lines.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "<voice_call_record>\nThis is YOUR OWN live voice conversation directly with the user (you spoke with them in realtime voice mode, NOT another assistant).\nIn the transcript below, 'assistant:' is YOUR own spoken reply during the call. Remember everything discussed and done here as your own recent conversation with the user so you can continue seamlessly in text or voice.\nFor this silent digest turn only: absorb this context and call UpdateMemory if any durable fact/preference is worth saving, then output only (pass). Do not reply to the user or re-execute past requests.\n{}\n</voice_call_record>",
+                            lines.join("\n")
+                        )
+                    }
+                })
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
         let synthetic_prompt = req
             .payload
             .get("prompt")
             .or_else(|| req.payload.get("transcript"))
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty());
+            .filter(|s| !s.trim().is_empty())
+            .or(fallback_entries_prompt.as_deref());
         let force_prompt = req
             .payload
             .get("forcePrompt")
@@ -3023,6 +3050,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .get("replacePrompt")
             .and_then(Value::as_bool)
             .unwrap_or(false)
+            || is_silent_digest
             || req.origin == "background_revival";
         let base_user_prompt = if replace_prompt && let Some(p) = synthetic_prompt {
             p.to_owned()
@@ -3181,7 +3209,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             };
             let intervening_rows = sqlx::query(
                 r#"
-                SELECT m.sequence, m.sender_kind, m.sender_bot_id, m.content, b.name AS sender_name
+                SELECT m.sequence, m.sender_kind, m.sender_bot_id, m.content, m.metadata, b.name AS sender_name
                 FROM channel_messages m
                 LEFT JOIN bots b ON b.id = m.sender_bot_id
                 WHERE m.channel_id = $1
@@ -3208,13 +3236,23 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     let sbot: Option<Uuid> = r.try_get("sender_bot_id").ok().flatten();
                     let sname: Option<String> = r.try_get("sender_name").ok().flatten();
                     let content: String = r.try_get("content").unwrap_or_default();
+                    let meta: Value = r.try_get("metadata").unwrap_or_else(|_| json!({}));
+                    let is_voice_msg = meta.get("voice").is_some_and(Value::is_object);
                     if content.trim().is_empty() {
                         continue;
                     }
                     let label = if sk == "user" {
-                        "User".to_owned()
+                        if is_voice_msg {
+                            "User (voice)".to_owned()
+                        } else {
+                            "User".to_owned()
+                        }
                     } else if sbot == Some(req.bot_id) {
-                        "You (background/routine)".to_owned()
+                        if is_voice_msg {
+                            "You (voice)".to_owned()
+                        } else {
+                            "You (background/routine)".to_owned()
+                        }
                     } else {
                         sname.unwrap_or_else(|| "Another agent".to_owned())
                     };
@@ -3554,8 +3592,9 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         }
 
         // Persist Epoch prefix freeze, section receipts, and replay turn atomically via CAS on
-        // `compaction_epoch` ONLY after a normal non-interrupted turn (`Spec 004.2` §3.2.2).
-        if !outcome.interrupted && !is_silent_digest {
+        // `compaction_epoch` after any non-interrupted turn (including `voice_digest_silent` so
+        // the bot absorbs `<voice_call_record>` into its active conversation context).
+        if !outcome.interrupted {
             let turn_generated_start = usize::from(has_system_msg) + initial_history_len + 1;
             let generated_slice = outcome.messages.get(turn_generated_start..).unwrap_or(&[]);
             snapshot_state.prefix_freeze = Some(next_freeze_snapshot);
