@@ -2021,8 +2021,7 @@ impl NativeAgentLoop {
                     // still calls `fs::read_to_string` on binary image files.
                     if err_text.contains("valid UTF-8")
                         && let Ok(bytes) =
-                            read_sandbox_binary_via_shell(self.sandbox.as_ref(), handle, cfg, path)
-                                .await
+                            read_sandbox_binary_file(self.sandbox.as_ref(), handle, cfg, path).await
                         && sniff_avatar_image(&bytes).is_some_and(|f| f.is_raster())
                     {
                         return format_inspected_image_output(
@@ -2494,10 +2493,6 @@ fn format_inspected_image_output(
     })
 }
 
-fn shell_single_quote(input: &str) -> String {
-    format!("'{}'", input.replace('\'', "'\\''"))
-}
-
 /// Keep inline images only on the most recent `max_tool_messages` tool responses so multi-step
 /// image searches do not resend stale base64 previews on every turn step.
 fn prune_older_tool_images(messages: &mut [AgentTurnMessage], max_tool_messages: usize) {
@@ -2512,56 +2507,18 @@ fn prune_older_tool_images(messages: &mut [AgentTurnMessage], max_tool_messages:
     }
 }
 
-async fn read_sandbox_binary_via_shell(
+/// Read raw file bytes (binary image or text/SVG) from the active sandbox workspace via the
+/// unified `SandboxExecutionDriver::read_file_bytes` method (which handles native streaming
+/// reads plus legacy shell fallback automatically).
+pub async fn read_sandbox_binary_file(
     sandbox: &dyn SandboxExecutionDriver,
     handle: &SandboxInstanceHandle,
-    cfg: &AgentTurnConfig,
+    _cfg: &AgentTurnConfig,
     path: &str,
 ) -> Result<Vec<u8>, CoreError> {
-    // Legacy `botseat-computer` PTY shell output is capped at 2 MiB; base64 expands bytes by 4/3,
-    // so keep shell-fallback reads under 1.4 MiB to guarantee no silent mid-stream truncation.
-    const SHELL_FALLBACK_MAX_BYTES: usize = 1_400_000;
-    let quoted = shell_single_quote(path);
-    let cmd = format!(
-        "size=$(wc -c < {quoted}) && \
-         if [ \"$size\" -le 0 ]; then echo 'empty_file' >&2; exit 2; fi && \
-         if [ \"$size\" -gt {SHELL_FALLBACK_MAX_BYTES} ]; then echo 'exceeds_legacy_shell_limit' >&2; exit 3; fi && \
-         base64 < {quoted} | tr -d '\\r\\n'"
-    );
-    let resp = sandbox
-        .execute_command(
-            handle,
-            &SandboxExecRequest {
-                bot_id: cfg.bot_id.clone(),
-                run_id: Some(cfg.run_id.to_string()),
-                command: cmd,
-                cwd: None,
-                timeout_ms: Some(15_000),
-                channel_id: None,
-                title: None,
-            },
-        )
+    let bytes = sandbox
+        .read_file_bytes(handle, path, MAX_AVATAR_BYTES as u64)
         .await?;
-    if resp.exit_code.unwrap_or(-1) != 0 {
-        let stderr = resp.stderr.trim();
-        let detail = if stderr.contains("exceeds_legacy_shell_limit") {
-            format!(
-                "Image '{path}' exceeds 1.4 MiB on a legacy sandbox container; resize/compress it (e.g. with ffmpeg/convert) or rebuild botseat-computer to read up to 5 MiB natively"
-            )
-        } else if stderr.is_empty() {
-            format!("failed reading '{path}' from sandbox")
-        } else {
-            stderr.to_owned()
-        };
-        return Err(CoreError::validation("sandbox_file_read_failed", detail));
-    }
-    let b64 = resp.stdout.trim();
-    let bytes = B64.decode(b64).map_err(|e| {
-        CoreError::unavailable(
-            "sandbox_file_decode_failed",
-            format!("Failed decoding base64 bytes for '{path}': {e}"),
-        )
-    })?;
     if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
         return Err(CoreError::validation(
             "invalid_avatar",
@@ -2569,45 +2526,6 @@ async fn read_sandbox_binary_via_shell(
         ));
     }
     Ok(bytes)
-}
-
-/// Read raw file bytes (binary image or text/SVG) from the active sandbox workspace, with
-/// automatic `Shell` `base64` fallback when talking to an older remote `botseat-computer`.
-pub async fn read_sandbox_binary_file(
-    sandbox: &dyn SandboxExecutionDriver,
-    handle: &SandboxInstanceHandle,
-    cfg: &AgentTurnConfig,
-    path: &str,
-) -> Result<Vec<u8>, CoreError> {
-    let res = sandbox
-        .fs_op(
-            handle,
-            &SandboxFsOp::ReadFile {
-                path: path.to_owned(),
-            },
-        )
-        .await?;
-    if res.ok {
-        if let Some(b64) = res.content_base64.as_deref() {
-            return B64.decode(b64.trim()).map_err(|e| {
-                CoreError::unavailable(
-                    "sandbox_file_decode_failed",
-                    format!("Failed decoding sandbox image bytes: {e}"),
-                )
-            });
-        }
-        if let Some(content) = res.content {
-            return Ok(content.into_bytes());
-        }
-    }
-    let err_text = res.error.unwrap_or_else(|| "ReadFile failed".to_owned());
-    if err_text.contains("valid UTF-8") {
-        return read_sandbox_binary_via_shell(sandbox, handle, cfg, path).await;
-    }
-    Err(CoreError::validation(
-        "sandbox_file_read_failed",
-        format!("Could not read '{path}' from sandbox: {err_text}"),
-    ))
 }
 
 fn is_length_finish_reason(reason: Option<&str>) -> bool {

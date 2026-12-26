@@ -629,7 +629,11 @@ pub fn render_platform_tool_guidance_with_caps(
             cap_lines.push("- Bot rules: only the owner's primary bot can create new bots or query workspace token usage; deleting a bot is strictly a manual action by the owner in the UI. Always use `<active_bots_data>` or `ListAgents` as the sole source of truth for active bots.".to_owned());
         }
         if ctx.channel_id.is_some() {
-            cap_lines.push("- File delivery: when asked for a downloadable file, use `SendToUser(type='file')` with `fileName` plus `content` (md/txt/json/csv/html/docx), `sheets` (xlsx), or `slides` (pptx) instead of pasting a code block. For complex local generation/conversion in private chat, use `SendToUser(type='desktop_job')` with `engine` `python` or `libreoffice`. After sending files, give a brief final reply highlighting what changed or a useful next step.".to_owned());
+            if has_sandbox_tools {
+                cap_lines.push("- File delivery: when asked for a downloadable file, either (a) use `SendToUser(type='file')` with `fileName` plus inline `content` (md/txt/json/csv/html/docx), `sheets` (xlsx), or `slides` (pptx) for simple files, or (b) generate styled documents, PDFs, charts, conversions, or archives in your sandbox or cloud computer workspace (`/workspace/...`) and send that finished file directly to chat with `SendToUser(type='file', sourcePath='/workspace/...', fileName='...')` (up to 100 MiB). Never use `desktop_job` when you can generate the file in your sandbox or cloud computer; reserve `desktop_job` only when the user explicitly needs execution on their local desktop. To edit or convert a user-uploaded chat attachment inside your sandbox or cloud computer, call `ReadChannelAttachment(assetSha256=..., saveToPath='/workspace/...')` to copy the raw file into `/workspace`. After sending files, give a brief final reply highlighting what changed or a useful next step.".to_owned());
+            } else {
+                cap_lines.push("- File delivery: when asked for a downloadable file, use `SendToUser(type='file')` with `fileName` plus `content` (md/txt/json/csv/html/docx), `sheets` (xlsx), or `slides` (pptx) instead of pasting a code block. For complex local generation/conversion in private chat without a sandbox, use `SendToUser(type='desktop_job')` with `engine` `python` or `libreoffice`. After sending files, give a brief final reply highlighting what changed or a useful next step.".to_owned());
+            }
         }
         if !has_web_search {
             cap_lines.push("- Web search status: no search provider is currently configured; tell the user plainly if they ask for web search and never fabricate search results.".to_owned());
@@ -1071,6 +1075,207 @@ impl InternalToolsHttpClient {
             }
         }))
     }
+
+    /// Stream raw file bytes (up to 100 MiB) read from a sandbox or cloud computer directly to
+    /// `POST /api/internal/channels/{channel_id}/deliver-file`.
+    pub async fn deliver_channel_file(
+        &self,
+        ctx: &InternalToolTurnContext,
+        file_name: &str,
+        client_id: &str,
+        text: Option<&str>,
+        bytes: Vec<u8>,
+    ) -> Result<String, CoreError> {
+        let channel_id = ctx.channel_id.ok_or_else(|| {
+            CoreError::unavailable(
+                "send_to_user_not_bound",
+                "SendToUser is not bound to a delivery channel in this turn",
+            )
+        })?;
+        let max_bytes = botseat_core::sandbox::MAX_SANDBOX_CHAT_FILE_BYTES;
+        if bytes.is_empty() {
+            return Err(CoreError::validation(
+                "invalid_document",
+                "Cannot deliver an empty file",
+            ));
+        }
+        if bytes.len() as u64 > max_bytes {
+            return Err(CoreError::validation(
+                "file_too_large",
+                format!(
+                    "File '{file_name}' ({} bytes) exceeds the {} MiB chat delivery limit",
+                    bytes.len(),
+                    max_bytes / (1024 * 1024)
+                ),
+            ));
+        }
+        let url = format!(
+            "{}/api/internal/channels/{channel_id}/deliver-file",
+            self.base_url
+        );
+        let bot_id_str = ctx.bot_id.to_string();
+        let run_id_str = ctx.run_id.map(|id| id.to_string());
+        let mut query: Vec<(&str, &str)> = vec![
+            ("botId", bot_id_str.as_str()),
+            ("fileName", file_name),
+            ("clientId", client_id),
+        ];
+        if let Some(ref rid) = run_id_str {
+            query.push(("runId", rid.as_str()));
+        }
+        if let Some(caption) = text.map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(("text", caption));
+        }
+        let mut req = self
+            .http
+            .post(&url)
+            .query(&query)
+            .header("content-type", "application/octet-stream")
+            .body(bytes);
+        if let Some(tok) = self
+            .control_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.map_err(|e| {
+            CoreError::unavailable(
+                "file_delivery_failed",
+                format!("Failed delivering file '{file_name}' to server: {e}"),
+            )
+        })?;
+        let status = resp.status();
+        let body_text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(match status.as_u16() {
+                400 => CoreError::validation("invalid_document", body_text),
+                401 | 403 => CoreError::forbidden("file_delivery_forbidden", body_text),
+                404 => CoreError::not_found("channel_not_found", body_text),
+                413 => CoreError::validation("file_too_large", body_text),
+                _ => CoreError::unavailable("file_delivery_failed", body_text),
+            });
+        }
+        Ok(body_text)
+    }
+
+    /// Download raw bytes (up to 100 MiB) of an authorized channel attachment or bot library file
+    /// from `GET /api/internal/channels/{channel_id}/attachments/{sha256}` so the worker can
+    /// materialize it into the active sandbox or cloud computer workspace.
+    pub async fn download_channel_attachment(
+        &self,
+        ctx: &InternalToolTurnContext,
+        sha256: &str,
+    ) -> Result<DownloadedChannelAttachment, CoreError> {
+        let channel_id = ctx.channel_id.ok_or_else(|| {
+            CoreError::unavailable(
+                "channel_not_bound",
+                "ReadChannelAttachment(saveToPath) requires an active channel",
+            )
+        })?;
+        let sha = sha256.trim().to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(CoreError::validation(
+                "invalid_asset_sha256",
+                "ReadChannelAttachment requires a valid 64-character hex assetSha256",
+            ));
+        }
+        let url = format!(
+            "{}/api/internal/channels/{channel_id}/attachments/{sha}",
+            self.base_url
+        );
+        let bot_id_str = ctx.bot_id.to_string();
+        let run_id_str = ctx.run_id.map(|id| id.to_string());
+        let mut query: Vec<(&str, &str)> = vec![("botId", bot_id_str.as_str())];
+        if let Some(ref rid) = run_id_str {
+            query.push(("runId", rid.as_str()));
+        }
+        let mut req = self.http.get(&url).query(&query);
+        if let Some(tok) = self
+            .control_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.map_err(|e| {
+            CoreError::unavailable(
+                "attachment_download_failed",
+                format!("Failed downloading attachment '{sha}': {e}"),
+            )
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(match status.as_u16() {
+                400 => CoreError::validation("invalid_asset_sha256", err_text),
+                401 | 403 => CoreError::forbidden("attachment_access_denied", err_text),
+                404 => CoreError::not_found("asset_not_found", err_text),
+                413 => CoreError::validation("file_too_large", err_text),
+                _ => CoreError::unavailable("attachment_download_failed", err_text),
+            });
+        }
+        let mime_type = resp
+            .headers()
+            .get("x-asset-mime-type")
+            .or_else(|| resp.headers().get(reqwest::header::CONTENT_TYPE))
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let file_name = resp
+            .headers()
+            .get("x-asset-file-name-b64")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|b64| {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.decode(b64).ok()
+            })
+            .and_then(|raw| String::from_utf8(raw).ok());
+        let bytes = resp.bytes().await.map_err(|e| {
+            CoreError::unavailable(
+                "attachment_download_failed",
+                format!("Failed reading attachment response body: {e}"),
+            )
+        })?;
+        let max_bytes = botseat_core::sandbox::MAX_SANDBOX_CHAT_FILE_BYTES;
+        if bytes.len() as u64 > max_bytes {
+            return Err(CoreError::validation(
+                "file_too_large",
+                format!(
+                    "Attachment '{sha}' exceeds the {} MiB sandbox transfer limit",
+                    max_bytes / (1024 * 1024)
+                ),
+            ));
+        }
+        let actual_sha = {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha256::digest(&bytes))
+        };
+        if !actual_sha.eq_ignore_ascii_case(&sha) {
+            return Err(CoreError::unavailable(
+                "attachment_sha256_mismatch",
+                format!("Downloaded attachment SHA-256 mismatch: expected {sha}, got {actual_sha}"),
+            ));
+        }
+        Ok(DownloadedChannelAttachment {
+            sha256: sha,
+            file_name,
+            mime_type,
+            bytes: bytes.to_vec(),
+        })
+    }
+}
+
+/// Verified raw attachment payload downloaded from `botseat-server` for materialization into a
+/// sandbox or cloud computer workspace.
+#[derive(Debug, Clone)]
+pub struct DownloadedChannelAttachment {
+    pub sha256: String,
+    pub file_name: Option<String>,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -1325,7 +1530,17 @@ mod os_sandbox_prompt_tests {
             frozen.has_web_search,
         );
         assert!(guidance.contains("Local OS sandbox"));
+        assert!(guidance.contains("sourcePath='/workspace/...'"));
+        assert!(guidance.contains("Never use `desktop_job`"));
+        assert!(guidance.contains("saveToPath='/workspace/...'"));
         assert!(!guidance.contains("FindTools(\"browser\")"));
         assert!(!guidance.contains("FindTools(\"desktop\")"));
+
+        let headless_guidance =
+            render_platform_tool_guidance_with_caps(&ctx, false, false, false, true);
+        assert!(
+            headless_guidance.contains("without a sandbox, use `SendToUser(type='desktop_job')`")
+        );
+        assert!(!headless_guidance.contains("sourcePath="));
     }
 }

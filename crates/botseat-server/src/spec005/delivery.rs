@@ -10,15 +10,19 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Extension, Path, Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use botseat_core::{
     enums::{ChannelKind, HostDeviceKind, LibraryEntryKind, LibraryOrigin, MessageSenderKind},
     ids::new_uuid_v7,
     library::derive_library_system_tags,
     models::{Bot, Channel, ChannelMessage, LibraryEntry},
+    sandbox::MAX_SANDBOX_CHAT_FILE_BYTES,
 };
-use botseat_db::{HostMachineGrantsRepo, LibraryRepo, Spec005ChatRepo};
+use botseat_db::{
+    HostMachineGrantsRepo, LibraryRepo, RuntimeRepo, Spec005BotRepo, Spec005ChatRepo,
+};
 use chrono::Utc;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -115,6 +119,7 @@ pub(super) async fn send(
             channel: ch.id,
             group: !dm,
             name,
+            mime_override: None,
             client_id: cid,
             run,
         };
@@ -125,12 +130,290 @@ pub(super) async fn send(
     Ok(Json(json!({"ok":true,"message":msg,"duplicate":duplicate})))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct InternalDeliverFileQuery {
+    bot_id: Uuid,
+    run_id: Option<Uuid>,
+    file_name: String,
+    client_id: Option<String>,
+    text: Option<String>,
+}
+
+/// `POST /api/internal/channels/{channel_id}/deliver-file` (protected by `BOTSEAT_CONTROL_TOKEN`).
+///
+/// Streams raw file bytes (up to 100 MiB) read from a bot's active sandbox or cloud computer
+/// directly into the chat channel, reusing the exact asset storage, attachment metadata,
+/// idempotency, and Library indexing pipeline as `SendToUser(type='file')`.
+pub(super) async fn deliver_internal_file(
+    State(state): State<AppState>,
+    Path(channel_id): Path<Uuid>,
+    Query(query): Query<InternalDeliverFileQuery>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    if body.is_empty() {
+        return Err(invalid("Cannot deliver an empty file"));
+    }
+    if body.len() as u64 > MAX_SANDBOX_CHAT_FILE_BYTES {
+        return Err(ApiError::custom(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+            format!(
+                "File exceeds the {} MiB chat delivery limit",
+                MAX_SANDBOX_CHAT_FILE_BYTES / (1024 * 1024)
+            ),
+            false,
+        ));
+    }
+    let name = query.file_name.trim();
+    let mime = documents::mime_for_binary_delivery(name).map_err(invalid)?;
+
+    let bot = Spec005BotRepo::new(state.pool.clone())
+        .get_bot(query.bot_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("bot_not_found", "Bot not found"))?;
+
+    if let Some(rid) = query.run_id {
+        let auth_run = RuntimeRepo::new(state.pool.clone())
+            .get_authoritative_run_context(rid)
+            .await?
+            .ok_or_else(|| {
+                ApiError::forbidden("invalid_run_context", "Referenced runId does not exist")
+            })?;
+        if auth_run.bot_id != bot.id {
+            return Err(ApiError::forbidden(
+                "run_context_mismatch",
+                "runId does not belong to botId",
+            ));
+        }
+        if let Some(auth_cid) = auth_run.channel_id
+            && auth_cid != channel_id
+        {
+            return Err(ApiError::forbidden(
+                "run_context_mismatch",
+                "channelId mismatches authoritative run channelId",
+            ));
+        }
+        if auth_run.is_subagent
+            || matches!(
+                auth_run.origin.as_str(),
+                "routine" | "curation" | "automation" | "voice_digest_silent"
+            )
+        {
+            return Err(ApiError::forbidden(
+                "foreground_required",
+                "File delivery requires a foreground chat",
+            ));
+        }
+    }
+
+    let chat = Spec005ChatRepo::new(state.pool.clone());
+    let ch = chat
+        .get_channel(channel_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("channel_not_found", "Channel not found"))?;
+    let dm = ch.kind == ChannelKind::BotDm && ch.metadata["botId"] == bot.id.to_string();
+    if !(dm
+        || ch.kind == ChannelKind::Group
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM channel_members WHERE channel_id=$1 AND bot_id=$2)",
+            )
+            .bind(ch.id)
+            .bind(bot.id)
+            .fetch_one(&state.pool)
+            .await?)
+    {
+        return Err(denied());
+    }
+
+    let cid = query.client_id.as_deref().filter(|s| !s.is_empty());
+    if let Some(id) = cid
+        && let Some(existing) = chat.get_message_by_client_id(ch.id, id).await?
+        && existing.sender_bot_id == Some(bot.id)
+    {
+        return Ok(Json(json!({"ok":true,"message":existing,"duplicate":true})));
+    }
+
+    let file = Delivery {
+        state: &state,
+        bot: &bot,
+        channel: ch.id,
+        group: !dm,
+        name,
+        mime_override: Some(mime),
+        client_id: cid,
+        run: query.run_id,
+    };
+    let (msg, duplicate) = file.publish(body, query.text.as_deref(), None).await?;
+    state.wakeup.notify();
+    Ok(Json(json!({"ok":true,"message":msg,"duplicate":duplicate})))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct InternalAttachmentDownloadQuery {
+    bot_id: Uuid,
+    run_id: Option<Uuid>,
+}
+
+/// `GET /api/internal/channels/{channel_id}/attachments/{sha256}` (protected by `BOTSEAT_CONTROL_TOKEN`).
+///
+/// Streams raw bytes (up to 100 MiB) of an authorized channel attachment or bot library file
+/// so the worker can materialize it into the bot's sandbox or cloud computer workspace.
+pub(super) async fn download_internal_attachment(
+    State(state): State<AppState>,
+    Path((channel_id, raw_sha)): Path<(Uuid, String)>,
+    Query(query): Query<InternalAttachmentDownloadQuery>,
+) -> ApiResult<Response> {
+    let sha = raw_sha.trim().to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(ApiError::bad_request(
+            "invalid_asset_sha256",
+            "Attachment download requires a valid 64-character hex assetSha256",
+        ));
+    }
+
+    let bot = Spec005BotRepo::new(state.pool.clone())
+        .get_bot(query.bot_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("bot_not_found", "Bot not found"))?;
+
+    if let Some(rid) = query.run_id {
+        let auth_run = RuntimeRepo::new(state.pool.clone())
+            .get_authoritative_run_context(rid)
+            .await?
+            .ok_or_else(|| {
+                ApiError::forbidden("invalid_run_context", "Referenced runId does not exist")
+            })?;
+        if auth_run.bot_id != bot.id {
+            return Err(ApiError::forbidden(
+                "run_context_mismatch",
+                "runId does not belong to botId",
+            ));
+        }
+        if let Some(auth_cid) = auth_run.channel_id
+            && auth_cid != channel_id
+        {
+            return Err(ApiError::forbidden(
+                "run_context_mismatch",
+                "channelId mismatches authoritative run channelId",
+            ));
+        }
+    }
+
+    let in_channel: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM channel_messages m,
+                 LATERAL jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(m.metadata->'attachments') = 'array'
+                          THEN m.metadata->'attachments'
+                          ELSE '[]'::jsonb END
+                 ) AS att
+            WHERE m.channel_id = $1
+              AND (
+                  LOWER(COALESCE(att->>'sha256', '')) = $2
+                  OR LOWER(COALESCE(att->>'assetRef', '')) = 'asset:' || $2
+              )
+        )
+        "#,
+    )
+    .bind(channel_id)
+    .bind(&sha)
+    .fetch_one(&state.pool)
+    .await?;
+
+    let authorized = if in_channel {
+        true
+    } else {
+        sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM library_entries
+                WHERE owner_id = $1
+                  AND (
+                      bot_id = $2
+                      OR (bot_id IS NULL AND source_kind <> 'chat_attachment')
+                  )
+                  AND LOWER(COALESCE(asset_sha256, '')) = $3
+                  AND trashed_at IS NULL
+            )
+            "#,
+        )
+        .bind(&bot.owner_user_id)
+        .bind(bot.id)
+        .bind(&sha)
+        .fetch_one(&state.pool)
+        .await?
+    };
+
+    if !authorized {
+        return Err(ApiError::forbidden(
+            "attachment_access_denied",
+            "Asset is not attached to the current channel or this bot's library",
+        ));
+    }
+
+    let meta = state
+        .assets
+        .get_metadata(&state.pool, &sha)
+        .await?
+        .ok_or_else(|| ApiError::not_found("asset_not_found", "Attachment asset not found"))?;
+    if meta.byte_size < 0 || meta.byte_size as u64 > MAX_SANDBOX_CHAT_FILE_BYTES {
+        return Err(ApiError::custom(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+            format!(
+                "Attachment exceeds the {} MiB sandbox transfer limit",
+                MAX_SANDBOX_CHAT_FILE_BYTES / (1024 * 1024)
+            ),
+            false,
+        ));
+    }
+
+    let blob_path = state.assets.blob_path(&sha);
+    let raw_bytes = tokio::fs::read(&blob_path)
+        .await
+        .map_err(|_| ApiError::not_found("asset_not_found", "Attachment file missing on disk"))?;
+    if raw_bytes.len() as u64 > MAX_SANDBOX_CHAT_FILE_BYTES {
+        return Err(ApiError::custom(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+            format!(
+                "Attachment exceeds the {} MiB sandbox transfer limit",
+                MAX_SANDBOX_CHAT_FILE_BYTES / (1024 * 1024)
+            ),
+            false,
+        ));
+    }
+
+    let mut resp = (StatusCode::OK, raw_bytes).into_response();
+    let headers = resp.headers_mut();
+    let mime_val = HeaderValue::from_str(&meta.mime_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::CONTENT_TYPE, mime_val.clone());
+    headers.insert("x-asset-mime-type", mime_val);
+    if let Ok(sha_val) = HeaderValue::from_str(&sha) {
+        headers.insert("x-asset-sha256", sha_val);
+    }
+    if let Some(ref file_name) = meta.file_name {
+        // Encode filename as base64 in header to preserve arbitrary UTF-8 (e.g. CJK filenames).
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(file_name.as_bytes());
+        if let Ok(val) = HeaderValue::from_str(&encoded) {
+            headers.insert("x-asset-file-name-b64", val);
+        }
+    }
+    Ok(resp)
+}
+
 struct Delivery<'a> {
     state: &'a AppState,
     bot: &'a Bot,
     channel: Uuid,
     group: bool,
     name: &'a str,
+    mime_override: Option<&'a str>,
     client_id: Option<&'a str>,
     run: Option<Uuid>,
 }
@@ -142,7 +425,10 @@ impl Delivery<'_> {
         job: Option<(Uuid, String)>,
     ) -> ApiResult<(ChannelMessage, bool)> {
         let name = self.name;
-        let mime = documents::mime(name).map_err(invalid)?;
+        let mime = match self.mime_override {
+            Some(m) => m,
+            None => documents::mime(name).map_err(invalid)?,
+        };
         let pool = &self.state.pool;
         let mut tx = pool.begin().await?;
         if let Some((id, proof)) = job {
@@ -631,6 +917,7 @@ pub(super) async fn desktop_job(
             channel: msg.channel_id,
             group: false,
             name: job["fileName"].as_str().ok_or_else(denied)?,
+            mime_override: None,
             client_id: Some(&cid),
             run: None,
         };

@@ -256,6 +256,16 @@ pub fn mount_routes(router: Router<AppState>) -> Router<AppState> {
             post(internal_tools::post_internal_tool_call)
                 .layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
         )
+        .route(
+            "/api/internal/channels/{channel_id}/deliver-file",
+            post(delivery::deliver_internal_file).layer(DefaultBodyLimit::max(
+                botseat_core::sandbox::MAX_SANDBOX_CHAT_FILE_BYTES as usize,
+            )),
+        )
+        .route(
+            "/api/internal/channels/{channel_id}/attachments/{sha256}",
+            get(delivery::download_internal_attachment),
+        )
         // 1.3 Routines & Automation Webhooks (`FP-036`)
         .route(
             "/api/bots/{id}/routines",

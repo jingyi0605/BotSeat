@@ -1064,6 +1064,152 @@ impl CustomToolHandler for ChannelSendToUserHandler {
             }
             return Ok(Some(ToolExecutionOutput::text(raw_text)));
         }
+        // `SendToUser(type='file', sourcePath=...)` reads raw bytes directly from the bot's active
+        // sandbox or cloud computer (up to 100 MiB) and streams them to `botseat-server` so the
+        // file lands in chat on Web, Desktop, and Mobile without any local desktop_job round-trip.
+        if tool_name == "SendToUser"
+            && let Some(source_path) = args
+                .get("sourcePath")
+                .or_else(|| args.get("source_path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            if self.is_silent_digest {
+                return Err(CoreError::forbidden(
+                    "voice_digest_silent_send_forbidden",
+                    "SendToUser is strictly forbidden during voice_digest_silent turns",
+                ));
+            }
+            let msg_type = args.get("type").and_then(Value::as_str).unwrap_or("file");
+            if msg_type != "file" {
+                return Err(CoreError::validation(
+                    "invalid_send_to_user_args",
+                    "sourcePath is only supported with SendToUser(type='file')",
+                ));
+            }
+            let Some(handle) = sandbox_handle else {
+                return Err(CoreError::validation(
+                    "sandbox_unavailable",
+                    "sourcePath requires an active sandbox or cloud computer; pass inline 'content', 'sheets', or 'slides' instead",
+                ));
+            };
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to deliver files from sandbox",
+                ));
+            };
+            let derived_name = std::path::Path::new(source_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let file_name = args
+                .get("fileName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(derived_name)
+                .ok_or_else(|| {
+                    CoreError::validation(
+                        "invalid_document",
+                        "Could not derive fileName from sourcePath; specify 'fileName' explicitly",
+                    )
+                })?;
+            let raw_bytes = sandbox
+                .read_file_bytes(
+                    handle,
+                    source_path,
+                    botseat_core::sandbox::MAX_SANDBOX_CHAT_FILE_BYTES,
+                )
+                .await?;
+            let client_id = args
+                .get("clientId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("send:{}:{call_id}", self.run_id));
+            let caption = args.get("text").and_then(Value::as_str);
+            let raw_out = client
+                .deliver_channel_file(
+                    &self.internal_ctx,
+                    file_name,
+                    &client_id,
+                    caption,
+                    raw_bytes,
+                )
+                .await?;
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw_out) {
+                let suppressed = parsed
+                    .get("suppressed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let has_delivered_message = parsed.get("message").is_some_and(|v| !v.is_null());
+                if has_delivered_message && !suppressed {
+                    self.delivery.record_file(&parsed["message"]);
+                    if let Some(cb) = &self.wakeup {
+                        cb();
+                    }
+                }
+            }
+            return Ok(Some(ToolExecutionOutput::text(raw_out)));
+        }
+        // `ReadChannelAttachment(saveToPath=...)` copies an authorized chat/library attachment
+        // directly into the bot's active sandbox or cloud computer workspace (up to 100 MiB).
+        if tool_name == "ReadChannelAttachment"
+            && let Some(save_to_path) = args
+                .get("saveToPath")
+                .or_else(|| args.get("save_to_path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let Some(handle) = sandbox_handle else {
+                return Err(CoreError::validation(
+                    "sandbox_unavailable",
+                    "saveToPath requires an active sandbox or cloud computer; omit saveToPath to read extracted text directly",
+                ));
+            };
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to download channel attachments",
+                ));
+            };
+            let sha = args
+                .get("assetSha256")
+                .or_else(|| args.get("sha256"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::validation(
+                        "invalid_asset_sha256",
+                        "ReadChannelAttachment requires a valid 64-character hex assetSha256",
+                    )
+                })?;
+            let downloaded = client
+                .download_channel_attachment(&self.internal_ctx, sha)
+                .await?;
+            sandbox
+                .write_file_bytes(handle, save_to_path, &downloaded.bytes)
+                .await?;
+            return Ok(Some(ToolExecutionOutput::text(
+                serde_json::to_string(&json!({
+                    "ok": true,
+                    "result": {
+                        "assetSha256": downloaded.sha256,
+                        "fileName": downloaded.file_name,
+                        "mimeType": downloaded.mime_type,
+                        "byteSize": downloaded.bytes.len(),
+                        "savedPath": save_to_path,
+                    }
+                }))
+                .unwrap_or_default(),
+            )));
+        }
         // `CopyToBox` with an active sandbox pulls the staged host bytes from `botseat-server`
         // (up to 256 MiB), verifies SHA-256, and writes the file directly into the sandbox.
         if tool_name == "CopyToBox"
@@ -1166,34 +1312,13 @@ impl CustomToolHandler for ChannelSendToUserHandler {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("./{file_name}"));
 
-            let res = sandbox
-                .fs_op(
+            let raw_bytes = sandbox
+                .read_file_bytes(
                     handle,
-                    &botseat_core::sandbox::SandboxFsOp::ReadFile {
-                        path: box_path.to_owned(),
-                    },
+                    box_path,
+                    botseat_core::host_bridge::MAX_HOST_FILE_TRANSFER_BYTES,
                 )
                 .await?;
-            if !res.ok {
-                return Err(CoreError::not_found(
-                    "sandbox_read_failed",
-                    res.error
-                        .unwrap_or_else(|| format!("Failed reading sandbox file '{box_path}'")),
-                ));
-            }
-            let raw_bytes = if let Some(b64) = res.content_base64 {
-                use base64::Engine as _;
-                base64::engine::general_purpose::STANDARD
-                    .decode(b64.trim())
-                    .map_err(|e| {
-                        CoreError::unavailable(
-                            "sandbox_read_failed",
-                            format!("Invalid base64 returned by sandbox ReadFile: {e}"),
-                        )
-                    })?
-            } else {
-                res.content.unwrap_or_default().into_bytes()
-            };
             let Some(client) = &self.internal_client else {
                 return Err(CoreError::unavailable(
                     "internal_tools_unconfigured",
@@ -3524,93 +3649,11 @@ fn extract_host_screen_image(raw_text: &str) -> Option<(String, String, String)>
 async fn write_bytes_to_sandbox(
     sandbox: &dyn crate::sandbox::SandboxExecutionDriver,
     handle: &crate::sandbox::SandboxInstanceHandle,
-    ctx: &InternalToolTurnContext,
+    _ctx: &InternalToolTurnContext,
     box_path: &str,
     bytes: &[u8],
 ) -> Result<(), CoreError> {
-    if let Some(parent) = std::path::Path::new(box_path)
-        .parent()
-        .and_then(|p| p.to_str())
-        .filter(|p| !p.is_empty() && *p != "." && *p != "/")
-    {
-        let _ = sandbox
-            .fs_op(
-                handle,
-                &botseat_core::sandbox::SandboxFsOp::Mkdir {
-                    path: parent.to_owned(),
-                },
-            )
-            .await;
-    }
-
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        let res = sandbox
-            .fs_op(
-                handle,
-                &botseat_core::sandbox::SandboxFsOp::WriteFile {
-                    path: box_path.to_owned(),
-                    content: text.to_owned(),
-                },
-            )
-            .await?;
-        if res.ok {
-            return Ok(());
-        }
-        return Err(CoreError::unavailable(
-            "sandbox_write_failed",
-            res.error
-                .unwrap_or_else(|| format!("Failed writing sandbox file '{box_path}'")),
-        ));
-    }
-
-    use base64::Engine as _;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let tmp_b64 = format!("{box_path}.botseat-tmp-{}.b64", Uuid::now_v7().simple());
-    let wr = sandbox
-        .fs_op(
-            handle,
-            &botseat_core::sandbox::SandboxFsOp::WriteFile {
-                path: tmp_b64.clone(),
-                content: b64,
-            },
-        )
-        .await?;
-    if !wr.ok {
-        return Err(CoreError::unavailable(
-            "sandbox_write_failed",
-            wr.error
-                .unwrap_or_else(|| format!("Failed staging binary transfer '{tmp_b64}'")),
-        ));
-    }
-    let esc_tmp = tmp_b64.replace('\'', "'\\''");
-    let esc_dst = box_path.replace('\'', "'\\''");
-    let cmd = format!(
-        "base64 -d '{esc_tmp}' > '{esc_dst}' && rm -f '{esc_tmp}' || (rm -f '{esc_tmp}'; exit 1)"
-    );
-    let exec_res = sandbox
-        .execute_command(
-            handle,
-            &botseat_core::sandbox::SandboxExecRequest {
-                bot_id: ctx.bot_id.to_string(),
-                run_id: ctx.run_id.map(|id| id.to_string()),
-                command: cmd,
-                cwd: None,
-                timeout_ms: Some(30_000),
-                channel_id: ctx.channel_id.map(|id| id.to_string()),
-                title: Some("Decode binary CopyToBox transfer".to_owned()),
-            },
-        )
-        .await?;
-    if exec_res.exit_code.unwrap_or(-1) != 0 {
-        return Err(CoreError::unavailable(
-            "sandbox_write_failed",
-            format!(
-                "Failed decoding binary CopyToBox file '{box_path}': {}",
-                exec_res.stderr
-            ),
-        ));
-    }
-    Ok(())
+    sandbox.write_file_bytes(handle, box_path, bytes).await
 }
 
 #[cfg(test)]

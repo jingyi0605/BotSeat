@@ -579,3 +579,144 @@ async fn group_inspector_isolates_files_runs_and_schedules() {
     let list = response_json(app.send(get(&routines)).await).await;
     assert_eq!(list["routines"][0]["name"], "Daily", "{result} {list}");
 }
+
+#[tokio::test]
+async fn internal_sandbox_file_deliver_and_attachment_download_roundtrip() {
+    use base64::Engine as _;
+
+    let app = personal_app().await;
+    let bot_a = response_json(
+        app.send(json_req("POST", "/api/v0/bots", json!({"name":"雪兔"})))
+            .await,
+    )
+    .await;
+    let bot_b = response_json(
+        app.send(json_req("POST", "/api/v0/bots", json!({"name":"Other"})))
+            .await,
+    )
+    .await;
+    let bot_a_id = bot_a["bot"]["id"].as_str().unwrap();
+    let bot_b_id = bot_b["bot"]["id"].as_str().unwrap();
+    let dm_a_id = bot_a["dmChannelId"].as_str().unwrap();
+
+    // Non-UTF-8 binary DOCX (PK header + invalid UTF-8 bytes)
+    let docx_bytes: Vec<u8> = vec![
+        0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0xFF, 0xFE, 0x00, 0x80, 0x99, 0xAA,
+    ];
+    let file_name = "Token用量报告_2026-12-26.docx";
+    let encoded_name =
+        url::form_urlencoded::byte_serialize(file_name.as_bytes()).collect::<String>();
+    let deliver_uri = format!(
+        "/api/internal/channels/{dm_a_id}/deliver-file?botId={bot_a_id}&fileName={encoded_name}&clientId=send:test:1"
+    );
+
+    let deliver_req = |uri: &str, bytes: Vec<u8>| {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::AUTHORIZATION, "Bearer test-control-token-secret")
+            .body(Body::from(bytes))
+            .unwrap()
+    };
+
+    // 1. Direct binary delivery to DM succeeds, stores asset, creates chat attachment + library entry
+    let resp = app
+        .send(deliver_req(&deliver_uri, docx_bytes.clone()))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["duplicate"], false);
+    let att = &body["message"]["metadata"]["attachments"][0];
+    assert_eq!(att["fileName"], file_name);
+    assert_eq!(
+        att["mimeType"],
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    );
+    assert_eq!(att["byteSize"], docx_bytes.len() as i64);
+    let sha = att["sha256"].as_str().unwrap().to_owned();
+
+    // 2. Retry with same clientId is idempotent (duplicate=true)
+    let dup = response_json(
+        app.send(deliver_req(&deliver_uri, docx_bytes.clone()))
+            .await,
+    )
+    .await;
+    assert_eq!(dup["duplicate"], true);
+    assert_eq!(dup["message"]["id"], body["message"]["id"]);
+
+    // 3. Unauthorized bot cannot deliver into another bot's DM
+    let unauth_uri =
+        format!("/api/internal/channels/{dm_a_id}/deliver-file?botId={bot_b_id}&fileName=bad.docx");
+    assert_eq!(
+        app.send(deliver_req(&unauth_uri, docx_bytes.clone()))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 4. Empty body and path-traversal filename are rejected
+    assert_eq!(
+        app.send(deliver_req(&deliver_uri, Vec::new()))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let bad_name_uri = format!(
+        "/api/internal/channels/{dm_a_id}/deliver-file?botId={bot_a_id}&fileName=..%2Fevil.docx"
+    );
+    assert_eq!(
+        app.send(deliver_req(&bad_name_uri, docx_bytes.clone()))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 5. Internal binary attachment download returns exact bytes + UTF-8 filename header
+    let dl_req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/api/internal/channels/{dm_a_id}/attachments/{sha}?botId={bot_a_id}"
+        ))
+        .header(header::AUTHORIZATION, "Bearer test-control-token-secret")
+        .body(Body::empty())
+        .unwrap();
+    let dl_resp = app.send(dl_req).await;
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    assert_eq!(
+        dl_resp
+            .headers()
+            .get("x-asset-sha256")
+            .and_then(|v| v.to_str().ok()),
+        Some(sha.as_str())
+    );
+    let hdr_name_b64 = dl_resp
+        .headers()
+        .get("x-asset-file-name-b64")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    let decoded_name = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(hdr_name_b64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(decoded_name, file_name);
+    let downloaded_bytes = axum::body::to_bytes(dl_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(downloaded_bytes.as_ref(), docx_bytes.as_slice());
+
+    // 6. Unauthorized channel cannot download an attachment that does not belong to it
+    let dm_b_id = bot_b["dmChannelId"].as_str().unwrap();
+    let denied_dl = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/api/internal/channels/{dm_b_id}/attachments/{sha}?botId={bot_b_id}"
+        ))
+        .header(header::AUTHORIZATION, "Bearer test-control-token-secret")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.send(denied_dl).await.status(), StatusCode::FORBIDDEN);
+}

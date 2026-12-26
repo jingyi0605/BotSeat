@@ -6,7 +6,7 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 
 mod word;
 
-pub(super) fn mime(name: &str) -> Result<&'static str, String> {
+fn validate_file_name_ext(name: &str) -> Result<String, String> {
     let stem = name
         .split('.')
         .next()
@@ -26,32 +26,90 @@ pub(super) fn mime(name: &str) -> Result<&'static str, String> {
     {
         return Err("Expected a plain file name without a path".into());
     }
-    Ok(
-        match name
-            .rsplit_once('.')
-            .ok_or("Missing file extension")?
-            .1
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "txt" => "text/plain",
-            "md" | "markdown" => "text/markdown",
-            "csv" => "text/csv",
-            "json" => "application/json",
-            "html" | "htm" => "text/html",
-            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            "pdf" => "application/pdf",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "zip" => "application/zip",
-            "odt" => "application/vnd.oasis.opendocument.text",
-            "ods" => "application/vnd.oasis.opendocument.spreadsheet",
-            "odp" => "application/vnd.oasis.opendocument.presentation",
-            _ => return Err("Unsupported file extension".into()),
-        },
-    )
+    let ext = name
+        .rsplit_once('.')
+        .ok_or("Missing file extension")?
+        .1
+        .to_ascii_lowercase();
+    if ext.is_empty() {
+        return Err("Missing file extension".into());
+    }
+    Ok(ext)
+}
+
+pub(super) fn mime(name: &str) -> Result<&'static str, String> {
+    Ok(match validate_file_name_ext(name)?.as_str() {
+        "txt" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "html" | "htm" => "text/html",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "zip" => "application/zip",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        _ => return Err("Unsupported file extension".into()),
+    })
+}
+
+/// Resolve MIME type for arbitrary binary files delivered directly from a sandbox or cloud
+/// computer (`SendToUser(type='file', sourcePath=...)`), enforcing the same filename safety
+/// rules as `mime()` while supporting common media, office, archive, and text formats.
+pub(super) fn mime_for_binary_delivery(name: &str) -> Result<&'static str, String> {
+    Ok(match validate_file_name_ext(name)?.as_str() {
+        "txt" | "log" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "json" | "jsonl" => "application/json",
+        "yaml" | "yml" => "application/yaml",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "ts" => "text/typescript",
+        "py" => "text/x-python",
+        "sql" => "application/sql",
+        "ics" => "text/calendar",
+        "vcf" => "text/vcard",
+        "rtf" => "application/rtf",
+        "doc" => "application/msword",
+        "xls" => "application/vnd.ms-excel",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "pdf" => "application/pdf",
+        "epub" => "application/epub+zip",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" | "tgz" => "application/gzip",
+        "7z" => "application/x-7z-compressed",
+        _ => "application/octet-stream",
+    })
 }
 
 pub(super) fn generate(name: &str, args: &Value) -> Result<Vec<u8>, String> {
