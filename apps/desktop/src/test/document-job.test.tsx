@@ -5,10 +5,13 @@ import { isTauriDesktop } from "../lib/glass";
 import { DesktopJobCard, DocumentJobProvider } from "../features/chat/DesktopJobCard";
 import { CloudComputersSection } from "../features/settings/CloudComputersSection";
 import type { DesktopJob, WorkspaceApi } from "../lib/api-client";
-import type { HostBridge } from "../lib/host-bridge";
+import { hostBridge, type DesktopHostBridgeStatusView, type HostBridge } from "../lib/host-bridge";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
-vi.mock("../lib/glass", () => ({ isTauriDesktop: vi.fn(() => true) }));
+vi.mock("../lib/glass", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/glass")>()),
+  isTauriDesktop: vi.fn(() => true),
+}));
 
 const job: DesktopJob = {
   state: "pending", engine: "python", fileName: "report.xlsx", script: "print(123)",
@@ -29,6 +32,22 @@ function fixture() {
   const writePrefs = vi.fn().mockResolvedValue({});
   const bridge = { readPrefs, writePrefs } as unknown as HostBridge;
   return { desktopJob, downloadAsset, refresh, api, card, pendingDesktopJobs, bridge, readPrefs, writePrefs };
+}
+
+const hostStatus = {
+  machineId: "m-1", label: "Mac", configured: true, connected: true, spaceKind: "personal",
+  error: null, screenEnabled: false, screenSessionState: "idle",
+  screenPermissions: { screenRecording: true, accessibility: true },
+} as unknown as DesktopHostBridgeStatusView;
+
+function stubHostBridge(status = hostStatus) {
+  const bridge = hostBridge as Required<HostBridge>;
+  vi.spyOn(bridge, "getHostBridgeStatus").mockResolvedValue(status);
+  vi.spyOn(bridge, "subscribeHostBridgeStatus").mockReturnValue(() => {});
+  vi.spyOn(bridge, "getHostMessagesPermissions").mockResolvedValue(null);
+  return vi.spyOn(bridge, "setHostScreenEnabled").mockImplementation(
+    async (enabled: boolean) => ({ ...status, screenEnabled: enabled }),
+  );
 }
 
 function Settings({ api }: { api: WorkspaceApi }) {
@@ -206,6 +225,7 @@ describe("Sandboxed desktop document processing", () => {
   });
 
   it("captures the opt-in cursor per account and leaves older requests manual", async () => {
+    const setScreen = stubHostBridge();
     const f = fixture();
     f.pendingDesktopJobs.mockResolvedValueOnce({ cursor: 6, ids: [] });
     render(<DocumentJobProvider api={f.api} bridge={f.bridge} scope="other" channelEvents={1}>
@@ -223,9 +243,35 @@ describe("Sandboxed desktop document processing", () => {
     await waitFor(() => expect(toggle).not.toBeChecked());
     expect(f.writePrefs).toHaveBeenLastCalledWith({ localComputerControl: { scope: 5 } });
     expect(invoke).not.toHaveBeenCalled();
+    expect(setScreen).not.toHaveBeenCalled();
+  });
+
+  it("keeps screen control and file generation on separate switches", async () => {
+    const setScreen = stubHostBridge();
+    const f = fixture();
+    render(<DocumentJobProvider api={f.api} bridge={f.bridge} scope="other" channelEvents={1}>
+      <Settings api={f.api} />
+    </DocumentJobProvider>);
+    const screenToggle = await screen.findByRole("switch", { name: "允许机器人控制这台电脑屏幕" });
+    const filesToggle = screen.getByRole("switch", { name: "允许机器人使用这台电脑生成文件" });
+    await waitFor(() => expect(screenToggle).not.toBeDisabled());
+    expect(screenToggle).not.toBeChecked();
+    fireEvent.click(screenToggle);
+    await waitFor(() => expect(screenToggle).toBeChecked());
+    expect(setScreen).toHaveBeenCalledWith(true);
+    expect(filesToggle).not.toBeChecked();
+    expect(f.writePrefs).not.toHaveBeenCalled();
+  });
+
+  it("explains why screen control is unavailable while this computer is offline", async () => {
+    stubHostBridge({ ...hostStatus, connected: false, error: "Enroll failed (403 Forbidden): machine_disabled" });
+    const f = fixture();
+    render(<Settings api={f.api} />);
+    await screen.findByText(/已在“服务器”设置中被停用/);
   });
 
   it("does not start an automatic job when control is turned off during download", async () => {
+    stubHostBridge();
     const f = fixture();
     f.pendingDesktopJobs.mockResolvedValueOnce({ ids: ["mid"] });
     let finish!: (bytes: Uint8Array) => void;

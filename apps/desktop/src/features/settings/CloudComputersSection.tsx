@@ -762,6 +762,20 @@ export interface CloudComputersSectionProps {
   settings: SettingsWorkspaceSnapshot | null;
 }
 
+function PermissionState({ granted, locale }: { granted: boolean; locale: Locale }) {
+  return (
+    <span
+      className={
+        granted
+          ? "font-medium text-emerald-600 dark:text-emerald-400"
+          : "font-medium text-amber-600 dark:text-amber-400"
+      }
+    >
+      {translate(locale, granted ? "settingsPermGranted" : "settingsPermNotGranted")}
+    </span>
+  );
+}
+
 export function CloudComputersSection({
   api,
   locale,
@@ -773,6 +787,9 @@ export function CloudComputersSection({
 
   const localControl = useContext(LocalControl);
   const [savingControl, setSavingControl] = useState(false);
+  const [savingScreen, setSavingScreen] = useState(false);
+  // Only macOS gates screen capture and input behind user-grantable privacy permissions.
+  const isMacHost = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
   const [controlError, setControlError] = useState("");
   const [hostStatus, setHostStatus] = useState<DesktopHostBridgeStatusView | null>(null);
   const [permBusy, setPermBusy] = useState<string | null>(null);
@@ -1522,29 +1539,111 @@ export function CloudComputersSection({
               <SettingsGroup>
                 <SettingsRow
                   title={t("settingsYourComputerScreenToggle")}
-                  description={t("settingsYourComputerScreenDesc")}
+                  description={
+                    hostStatus && !hostStatus.connected
+                      ? `${t("settingsYourComputerScreenDesc")} ${
+                          hostStatus.error?.includes("machine_disabled")
+                            ? t("settingsYourComputerScreenDisabled")
+                            : t("settingsYourComputerScreenOffline")
+                        }`
+                      : t("settingsYourComputerScreenDesc")
+                  }
                   locale={locale}
                   control={
                     <Switch
-                      checked={
-                        hostStatus ? hostStatus.screenEnabled : localControl.after != null
-                      }
-                      disabled={
-                        (!hostStatus && (!localControl.ready || !localControl.setEnabled)) ||
-                        savingControl
-                      }
+                      checked={Boolean(hostStatus?.screenEnabled)}
+                      disabled={!hostStatus || !hostBridge.setHostScreenEnabled || savingScreen}
                       ariaLabel={t("settingsYourComputerScreenToggle")}
+                      onCheckedChange={async (value) => {
+                        setSavingScreen(true);
+                        setControlError("");
+                        try {
+                          const updated = await hostBridge.setHostScreenEnabled?.(value);
+                          if (updated) setHostStatus(updated);
+                        } catch (err) {
+                          setControlError(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setSavingScreen(false);
+                        }
+                      }}
+                    />
+                  }
+                />
+                <SettingsRow
+                  title={t("settingsYourComputerScreenPerms")}
+                  description={
+                    hostStatus ? (
+                      <>
+                        {t("settingsYourComputerPermScreenLabel")}
+                        <PermissionState
+                          granted={hostStatus.screenPermissions.screenRecording}
+                          locale={locale}
+                        />
+                        {" · "}
+                        {t("settingsYourComputerPermAxLabel")}
+                        <PermissionState
+                          granted={hostStatus.screenPermissions.accessibility}
+                          locale={locale}
+                        />
+                      </>
+                    ) : undefined
+                  }
+                  locale={locale}
+                  control={
+                    isMacHost ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          loading={permBusy === "screenRecording"}
+                          disabled={!hostBridge.isDesktop || permBusy !== null}
+                          onClick={() => {
+                            setPermBusy("screenRecording");
+                            void hostBridge
+                              .requestHostScreenPermission?.("screenRecording")
+                              .then((status) => {
+                                if (status) setHostStatus(status);
+                              })
+                              .finally(() => setPermBusy(null));
+                          }}
+                        >
+                          {t("settingsYourComputerPermScreenButton")}
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          loading={permBusy === "accessibility"}
+                          disabled={!hostBridge.isDesktop || permBusy !== null}
+                          onClick={() => {
+                            setPermBusy("accessibility");
+                            void hostBridge
+                              .requestHostScreenPermission?.("accessibility")
+                              .then((status) => {
+                                if (status) setHostStatus(status);
+                              })
+                              .finally(() => setPermBusy(null));
+                          }}
+                        >
+                          {t("settingsYourComputerPermAxButton")}
+                        </Button>
+                      </div>
+                    ) : undefined
+                  }
+                />
+                <SettingsRow
+                  title={t("settingsYourComputerFilesToggle")}
+                  description={t("settingsYourComputerFilesDesc")}
+                  locale={locale}
+                  control={
+                    <Switch
+                      checked={localControl.after != null}
+                      disabled={!localControl.ready || !localControl.setEnabled || savingControl}
+                      ariaLabel={t("settingsYourComputerFilesToggle")}
                       onCheckedChange={async (value) => {
                         setSavingControl(true);
                         setControlError("");
                         try {
-                          if (hostBridge.isDesktop && hostBridge.setHostScreenEnabled) {
-                            const updated = await hostBridge.setHostScreenEnabled(value);
-                            if (updated) setHostStatus(updated);
-                          }
-                          if (localControl.setEnabled) {
-                            await localControl.setEnabled(value);
-                          }
+                          await localControl.setEnabled?.(value);
                         } catch (err) {
                           setControlError(err instanceof Error ? err.message : String(err));
                         } finally {
@@ -1555,55 +1654,6 @@ export function CloudComputersSection({
                   }
                 />
                 {controlError && <p role="alert">{controlError}</p>}
-                <SettingsRow
-                  title={t("settingsYourComputerScreenPerms")}
-                  description={
-                    hostStatus
-                      ? locale === "zh-CN"
-                        ? `屏幕录制：${hostStatus.screenPermissions.screenRecording ? "已授权" : "未授权"} · 辅助功能：${hostStatus.screenPermissions.accessibility ? "已授权" : "未授权"}`
-                        : `Screen Recording: ${hostStatus.screenPermissions.screenRecording ? "Granted" : "Not granted"} · Accessibility: ${hostStatus.screenPermissions.accessibility ? "Granted" : "Not granted"}`
-                      : undefined
-                  }
-                  locale={locale}
-                  control={
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        loading={permBusy === "screenRecording"}
-                        disabled={!hostBridge.isDesktop || permBusy !== null}
-                        onClick={() => {
-                          setPermBusy("screenRecording");
-                          void hostBridge
-                            .requestHostScreenPermission?.("screenRecording")
-                            .then((status) => {
-                              if (status) setHostStatus(status);
-                            })
-                            .finally(() => setPermBusy(null));
-                        }}
-                      >
-                        {locale === "zh-CN" ? "屏幕录制权限" : "Screen Recording"}
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        loading={permBusy === "accessibility"}
-                        disabled={!hostBridge.isDesktop || permBusy !== null}
-                        onClick={() => {
-                          setPermBusy("accessibility");
-                          void hostBridge
-                            .requestHostScreenPermission?.("accessibility")
-                            .then((status) => {
-                              if (status) setHostStatus(status);
-                            })
-                            .finally(() => setPermBusy(null));
-                        }}
-                      >
-                        {locale === "zh-CN" ? "辅助功能权限" : "Accessibility"}
-                      </Button>
-                    </div>
-                  }
-                />
               </SettingsGroup>
             </>
           ) : null}
