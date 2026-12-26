@@ -1,7 +1,8 @@
 # Canonical BotSeat release Compose definition (Spec 003 / Spec 003.1).
 # Default core deployment runs strictly 2 containers: `worker` + `computer`.
 # Non-docker BYO sandbox modes (`COMPOSE_PROFILES=worker-only`) run only `worker`.
-# Release CI pins `worker`, `computer`, and `voice-local` to immutable `@sha256:...` digests.
+# Release CI pins `worker` and `computer` to immutable `@sha256:...` digests.
+# Local offline voice (`voice-local`) is dynamically bootstrapped on demand inside `worker`.
 
 services:
   worker:
@@ -30,7 +31,7 @@ services:
       BOTSEAT_COMPUTER_NAME: "${BOTSEAT_COMPUTER_NAME:-}"
       BOTSEAT_COMPUTER_VIEWER_PORT_BASE: "${BOTSEAT_COMPUTER_VIEWER_PORT_BASE:-}"
       BOTSEAT_VOICE_MODELS_DIR: "/voice-models"
-      BOTSEAT_VOICE_LOCAL_URL: "${BOTSEAT_VOICE_LOCAL_URL:-http://voice-local:8795}"
+      BOTSEAT_VOICE_LOCAL_URL: "${BOTSEAT_VOICE_LOCAL_URL:-}"
       BOTSEAT_VOICE_LOCAL_TOKEN: "${BOTSEAT_VOICE_LOCAL_TOKEN:-}"
       BOTSEAT_UPDATE_CHANNEL: "${BOTSEAT_UPDATE_CHANNEL:-stable}"
       BOTSEAT_HUB_URL: "${BOTSEAT_HUB_URL:-}"
@@ -38,13 +39,13 @@ services:
       BOTSEAT_HUB_INSTANCE_TOKEN: "${BOTSEAT_HUB_INSTANCE_TOKEN:-}"
       HTTP_PROXY: "${HTTP_PROXY:-}"
       HTTPS_PROXY: "${HTTPS_PROXY:-}"
-      NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost,::1,worker,computer,voice-local}"
+      NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost,::1,worker,computer}"
     volumes:
       - botseat_worker_pg:/data/postgres
       - botseat_assets:/data/assets
       - botseat_agent_data:/data/agent-data
       - botseat_workspace:/workspace:ro
-      - botseat_voice_models:/voice-models:ro
+      - botseat_voice_models:/voice-models
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${BOTSEAT_PORT:-8787}/api/v0/health || exit 1"]
       interval: 10s
@@ -71,7 +72,7 @@ services:
       BOTSEAT_VIEWER_PUBLIC_PORT_BASE: "${BOTSEAT_VIEWER_PUBLIC_PORT_BASE:-6200}"
       HTTP_PROXY: "${HTTP_PROXY:-}"
       HTTPS_PROXY: "${HTTPS_PROXY:-}"
-      NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost,::1,worker,computer,voice-local}"
+      NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost,::1,worker,computer}"
     volumes:
       - botseat_agent_data:/home/box/sand-data
       - botseat_workspace:/workspace
@@ -99,16 +100,6 @@ services:
       - caddy_config:/config
     depends_on:
       - worker
-
-  voice-local:
-    image: ${BOTSEAT_IMAGE_PREFIX:-ghcr.io/jingyi0605}/botseat-voice-local:${BOTSEAT_VERSION:-latest}
-    profiles: ["voice-local"]
-    restart: unless-stopped
-    environment:
-      BOTSEAT_VOICE_LOCAL_TOKEN: "${BOTSEAT_VOICE_LOCAL_TOKEN:-}"
-      VOICE_MODELS_DIR: "/models"
-    volumes:
-      - botseat_voice_models:/models
 
 volumes:
   botseat_worker_pg:

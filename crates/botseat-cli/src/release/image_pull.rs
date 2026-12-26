@@ -98,14 +98,6 @@ pub fn write_compose_image_override(
             "image": image_ref_for_service(&compose_text, prefix, "computer", version)
         }),
     );
-    if compose_text.contains("botseat-voice-local") {
-        services.insert(
-            "voice-local".to_owned(),
-            serde_json::json!({
-                "image": image_ref_for_service(&compose_text, prefix, "voice-local", version)
-            }),
-        );
-    }
 
     let override_doc = serde_json::json!({
         "services": services
@@ -124,9 +116,8 @@ mod tests {
         let paths = InstallationPaths::new(tmp.path().to_path_buf());
         let dw = "a".repeat(64);
         let dc = "b".repeat(64);
-        let dv = "c".repeat(64);
         let compose = format!(
-            "services:\n  worker:\n    image: ghcr.io/jingyi0605/botseat-worker@sha256:{dw}\n  computer:\n    image: ghcr.io/jingyi0605/botseat-computer@sha256:{dc}\n  voice-local:\n    image: ghcr.io/jingyi0605/botseat-voice-local@sha256:{dv}\n"
+            "services:\n  worker:\n    image: ghcr.io/jingyi0605/botseat-worker@sha256:{dw}\n  computer:\n    image: ghcr.io/jingyi0605/botseat-computer@sha256:{dc}\n"
         );
         let path = write_compose_image_override(
             &paths,
@@ -144,10 +135,6 @@ mod tests {
         assert_eq!(
             parsed["services"]["computer"]["image"],
             format!("ghcr.m.daocloud.io/jingyi0605/botseat-computer@sha256:{dc}")
-        );
-        assert_eq!(
-            parsed["services"]["voice-local"]["image"],
-            format!("ghcr.m.daocloud.io/jingyi0605/botseat-voice-local@sha256:{dv}")
         );
     }
 }

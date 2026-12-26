@@ -168,11 +168,7 @@ pub fn resolved_sandbox_provider(env: &BTreeMap<String, String>) -> SandboxProvi
 }
 
 /// Build the canonical `COMPOSE_PROFILES` value for a sandbox provider plus optional profiles.
-pub fn compose_profiles_for(
-    sandbox_provider: SandboxProviderKind,
-    enable_https: bool,
-    enable_voice_local: bool,
-) -> String {
+pub fn compose_profiles_for(sandbox_provider: SandboxProviderKind, enable_https: bool) -> String {
     let mut profiles = vec![if sandbox_provider.requires_local_computer_container() {
         "direct".to_owned()
     } else {
@@ -181,14 +177,11 @@ pub fn compose_profiles_for(
     if enable_https {
         profiles.push("https".to_owned());
     }
-    if enable_voice_local {
-        profiles.push("voice-local".to_owned());
-    }
     profiles.join(",")
 }
 
 /// Apply `sandbox_provider` settings (`BOTSEAT_SANDBOX_PROVIDER`, `BOTSEAT_COMPUTER_URL`,
-/// and base profile in `COMPOSE_PROFILES`) to an `.env` map while preserving `https`/`voice-local`.
+/// and base profile in `COMPOSE_PROFILES`) to an `.env` map while preserving `https`.
 pub fn apply_sandbox_provider_to_env(
     env: &mut BTreeMap<String, String>,
     sandbox_provider: SandboxProviderKind,
@@ -199,9 +192,6 @@ pub fn apply_sandbox_provider_to_env(
         .unwrap_or("");
     let enable_https = existing_profiles.split(',').any(|p| p.trim() == "https")
         || env.get("BOTSEAT_ACCESS_MODE").map(String::as_str) == Some("https");
-    let enable_voice_local = existing_profiles
-        .split(',')
-        .any(|p| p.trim() == "voice-local");
 
     env.insert(
         "BOTSEAT_SANDBOX_PROVIDER".to_owned(),
@@ -209,7 +199,7 @@ pub fn apply_sandbox_provider_to_env(
     );
     env.insert(
         "COMPOSE_PROFILES".to_owned(),
-        compose_profiles_for(sandbox_provider, enable_https, enable_voice_local),
+        compose_profiles_for(sandbox_provider, enable_https),
     );
     if sandbox_provider.requires_local_computer_container() {
         env.insert(

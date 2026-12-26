@@ -392,8 +392,8 @@ async fn install_setup_wizard_and_doctor_personal_vs_enterprise() {
 
     let dir_s = install_dir.display().to_string();
 
-    // 1. `install` with interactive wizard stdin (`https` + domain + `--advanced` port & voice-local).
-    let wizard_in = format!("https\nbotseat.example.com\n{}\ny\n", free_ephemeral_port());
+    // 1. `install` with interactive wizard stdin (`https` + domain + `--advanced` port).
+    let wizard_in = format!("https\nbotseat.example.com\n{}\n", free_ephemeral_port());
     let inst_out = run_cli_async(
         &argv(&[
             "botseat",
@@ -421,7 +421,7 @@ async fn install_setup_wizard_and_doctor_personal_vs_enterprise() {
         "botseat.example.com"
     );
     assert!(env_after_install["COMPOSE_PROFILES"].contains("https"));
-    assert!(env_after_install["COMPOSE_PROFILES"].contains("voice-local"));
+    assert!(!env_after_install["COMPOSE_PROFILES"].contains("voice-local"));
 
     // 2. `setup` switches back to `local` and applies to stack.
     let setup_out = run_cli_async(

@@ -66,7 +66,7 @@ RUN apk add --no-cache \
         postgresql17-client && \
     rm -rf /usr/share/doc /usr/share/man /var/cache/apk/* && \
     mkdir -p /data/postgres /data/assets /data/plugin-state /data/plugin-media \
-             /run/postgresql /run/botseat /app/pi-model-bridge /app/web \
+             /voice-models /run/postgresql /run/botseat /app/pi-model-bridge /app/web \
              /usr/share/botseat/licenses/whatsapp && \
     chmod 700 /run/botseat /data/plugin-state && \
     chown -R postgres:postgres /data/postgres /run/postgresql

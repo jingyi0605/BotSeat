@@ -1,8 +1,6 @@
-# BotSeat core 2-container deployment (`worker` + `computer`) plus optional on-demand
-# `voice-local` profile (`Spec 009` `FP-068`).
-#
-# Default `docker compose up -d` starts ONLY `worker` + `computer` (2 containers).
-# Opt-in local offline voice: `docker compose --profile voice-local up -d`.
+# BotSeat core 2-container deployment (`worker` + `computer`).
+# Local offline voice (`voice-local`) is dynamically bootstrapped on demand inside `worker`
+# in personal space (zero idle processes, zero extra container images).
 
 services:
   worker:
@@ -19,11 +17,11 @@ services:
       BOTSEAT_COMPUTER_VIEWER_PORT_BASE: ${BOTSEAT_COMPUTER_VIEWER_PORT_BASE:-}
       BOTSEAT_CONTROL_TOKEN: ${BOTSEAT_CONTROL_TOKEN:-change-me}
       BOTSEAT_VOICE_MODELS_DIR: /voice-models
-      BOTSEAT_VOICE_LOCAL_URL: http://voice-local:8795
+      BOTSEAT_VOICE_LOCAL_URL: ${BOTSEAT_VOICE_LOCAL_URL:-}
       BOTSEAT_VOICE_LOCAL_TOKEN: ${BOTSEAT_VOICE_LOCAL_TOKEN:-}
     volumes:
       - botseat_worker_data:/data
-      - botseat_voice_models:/voice-models:ro
+      - botseat_voice_models:/voice-models
     restart: unless-stopped
 
   computer:
@@ -39,18 +37,6 @@ services:
       BOTSEAT_VIEWER_PUBLIC_PORT_BASE: ${BOTSEAT_VIEWER_PUBLIC_PORT_BASE:-6200}
     volumes:
       - botseat_computer_workspace:/workspace
-    restart: unless-stopped
-
-  voice-local:
-    profiles: ["voice-local"]
-    build:
-      context: ./voice-local
-      dockerfile: Dockerfile
-    environment:
-      BOTSEAT_VOICE_LOCAL_TOKEN: ${BOTSEAT_VOICE_LOCAL_TOKEN:-}
-      VOICE_MODELS_DIR: /models
-    volumes:
-      - botseat_voice_models:/models
     restart: unless-stopped
 
 volumes:
