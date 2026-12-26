@@ -100,6 +100,8 @@ pub struct RawPluginEvent {
     #[serde(default)]
     pub actor: Option<String>,
     #[serde(default)]
+    pub actor_aliases: Vec<String>,
+    #[serde(default)]
     pub authenticated_user: Option<bool>,
     #[serde(default)]
     pub text: Option<String>,
@@ -232,8 +234,9 @@ impl PluginEventPoller {
             .get("event_cursor")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let is_personal_long_poll = matches!(plugin_key, "whatsapp" | "signal");
         let cursor_arg: Value = match current_cursor.as_deref() {
-            Some(s) if plugin_key == "whatsapp" => s
+            Some(s) if is_personal_long_poll => s
                 .trim()
                 .parse::<u64>()
                 .map(|n| Value::Number(n.into()))
@@ -259,7 +262,7 @@ impl PluginEventPoller {
             .map(|s| s.trim().to_ascii_lowercase());
         let authoritative_account_key = plugin_account_key(&connection_id.to_string());
 
-        let poll_args = if plugin_key == "whatsapp" {
+        let poll_args = if is_personal_long_poll {
             json!({
                 "cursor": cursor_arg,
                 "waitSeconds": wait_seconds.min(20),
@@ -309,9 +312,9 @@ impl PluginEventPoller {
         };
 
         // Load enabled event routines with their latest subscription revision creation timestamp
-        // (for Spec 005.5 / Spec 010.5 pre-subscription backlog watermark filtering).
-        // Fail closed for WhatsApp when `ownerUserId` is missing so no event ever crosses owners.
-        let routine_rows = if plugin_key == "whatsapp" && conn_owner.is_none() {
+        // (for Spec 005.5 / Spec 010.5 / Spec 010.7 pre-subscription backlog watermark filtering).
+        // Fail closed for WhatsApp & Signal when `ownerUserId` is missing so no event crosses owners.
+        let routine_rows = if is_personal_long_poll && conn_owner.is_none() {
             Vec::new()
         } else {
             sqlx::query(
@@ -369,6 +372,7 @@ impl PluginEventPoller {
                 "resourceId": raw_ev.resource_id,
                 "channel": raw_ev.channel.clone().or_else(|| conn_inbox.clone()),
                 "actor": raw_ev.actor,
+                "actorAliases": raw_ev.actor_aliases,
                 "messageId": raw_ev.message_id,
                 "authenticatedUser": raw_ev.authenticated_user,
                 "text": raw_ev.text,
@@ -398,9 +402,9 @@ impl PluginEventPoller {
                 let subscription_since: Option<DateTime<Utc>> =
                     r.try_get("subscription_since").unwrap_or(None);
 
-                // Spec 005.5 Req 3.2: do not fire a WhatsApp routine for older queued events
-                // that arrived before the current subscription revision was created.
-                if plugin_key == "whatsapp"
+                // Spec 005.5 / Spec 010.5 / Spec 010.7: do not fire a WhatsApp or Signal routine
+                // for older queued events that arrived before the current subscription revision was created.
+                if is_personal_long_poll
                     && let (Some(ev_ts), Some(sub_since)) = (event_received_at, subscription_since)
                     && ev_ts < sub_since
                 {
@@ -626,6 +630,7 @@ fn matches_plugin_trigger(
             event_type: &ev.event_type,
             resource_id: ev.resource_id.as_deref(),
             actor: ev.actor.as_deref(),
+            actor_aliases: &ev.actor_aliases,
         },
     )
 }

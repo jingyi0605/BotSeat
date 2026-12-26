@@ -542,16 +542,16 @@ impl PortableArchive {
                     );
                 }
 
-                // Spec 010.5 (`FP-101`): Portable Archive never embeds live personal device-link
-                // session keys (`session.db`) because cloning Signal ratchet keys causes instant
-                // WhatsApp session revocation. Reset persistent device-link connections to
-                // `needs_auth` and clear stale cursors/leases so the user cleanly re-links on the
-                // target host while keeping account labels, settings, and routines intact.
+                // Spec 010.5 (`FP-101`) & Spec 010.7: Portable Archive never embeds live personal
+                // device-link session keys (`session.db` / Signal account keys) because cloning
+                // ratchet keys causes instant session revocation. Reset persistent device-link
+                // connections to `needs_auth` and clear stale cursors/leases so the user cleanly
+                // re-links on the target host while keeping account labels, settings, and routines intact.
                 if table == "plugin_connections" {
                     let is_persistent_device_link = row_obj
                         .get("plugin_key")
                         .and_then(Value::as_str)
-                        .is_some_and(|pk| pk == "whatsapp")
+                        .is_some_and(|pk| matches!(pk, "whatsapp" | "signal"))
                         || row_obj
                             .get("config")
                             .and_then(|c| c.get("persistentState"))

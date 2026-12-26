@@ -140,10 +140,10 @@ impl ToolPermissionGate {
                 is_destructive,
             }),
             ToolPermissionMode::Default => {
-                // Spec 010.5 (`FP-101`): follow original WhatsApp send behavior without adding
-                // extra approval gates the original did not have (enterprise policy, HostOnlyToolSet,
-                // research_readonly, WHATSAPP_READ_ONLY, and explicit user Ask/Block overrides still apply).
-                if tool.is_read_only() || plugin_key == "whatsapp" {
+                // Spec 010.5 (`FP-101`) & Spec 010.7: follow original WhatsApp / Signal send behavior
+                // without adding extra approval gates the original did not have (enterprise policy,
+                // HostOnlyToolSet, research_readonly, and explicit user Ask/Block overrides still apply).
+                if tool.is_read_only() || matches!(plugin_key, "whatsapp" | "signal") {
                     Ok(ToolGateDecision::Allow)
                 } else {
                     Ok(ToolGateDecision::RequireApproval {

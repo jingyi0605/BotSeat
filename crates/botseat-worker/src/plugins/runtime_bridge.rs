@@ -99,6 +99,7 @@ async fn resolve_worker_installed_package_root(
 async fn resolve_worker_plugin_runtime_env(
     supervisor: &PersistentConnectorSupervisor,
     manifest: Option<&PluginManifest>,
+    spec_env: Option<&BTreeMap<String, String>>,
 ) -> Result<BTreeMap<String, String>, CoreError> {
     let Some(m) = manifest else {
         return Ok(BTreeMap::new());
@@ -106,12 +107,21 @@ async fn resolve_worker_plugin_runtime_env(
     if m.runtime_assets.is_empty() || m.key == "whatsapp" {
         return Ok(BTreeMap::new());
     }
-    if std::env::var("BOTSEAT_TEST_DB_EPHEMERAL").as_deref() == Ok("1")
+    let skip_ephemeral_https = std::env::var("BOTSEAT_TEST_DB_EPHEMERAL").as_deref() == Ok("1")
         && m.runtime_assets.iter().all(|a| {
             a.url.starts_with("https://")
                 || a.sources.values().all(|s| s.url.starts_with("https://"))
-        })
-    {
+        });
+    if m.key == "signal" {
+        return botseat_plugins::connectors::signal::resolve_signal_managed_runtime_env(
+            supervisor.plugin_state_root(),
+            &m.runtime_assets,
+            spec_env,
+            skip_ephemeral_https,
+        )
+        .await;
+    }
+    if skip_ephemeral_https {
         return Ok(BTreeMap::new());
     }
     let cache = ManagedRuntimeCache::from_state_root(supervisor.plugin_state_root());
@@ -154,7 +164,8 @@ async fn build_worker_stdio_client(
     let manifest = load_plugin_manifest(repo, &conn.plugin_key).await;
     let plugin_root =
         resolve_worker_installed_package_root(supervisor, repo, &conn.plugin_key).await;
-    let runtime_env = resolve_worker_plugin_runtime_env(supervisor, manifest.as_ref()).await?;
+    let runtime_env =
+        resolve_worker_plugin_runtime_env(supervisor, manifest.as_ref(), None).await?;
     let Some(launch) = resolve_stdio_connector_launch_with_manifest(
         &conn.config,
         conn_def,
@@ -340,7 +351,7 @@ async fn resolve_supervised_connector_transport(
         spec.env
             .insert("BOTSEAT_PLUGIN_ROOT".to_owned(), root.display().to_string());
     }
-    for (k, v) in resolve_worker_plugin_runtime_env(supervisor, manifest).await? {
+    for (k, v) in resolve_worker_plugin_runtime_env(supervisor, manifest, Some(&spec.env)).await? {
         spec.env.insert(k, v);
     }
     Ok(Some(SupervisedConnectorTransport::new(
@@ -1488,6 +1499,16 @@ impl DbPluginToolBridge {
                         .get("ownerUserId")
                         .and_then(Value::as_str)
                         .is_none_or(|o| o.is_empty() || o == self.owner_user_id)
+                    && self
+                        .policy_hook
+                        .authorize(&PluginPolicyRequest::new(
+                            self.space_type,
+                            self.enterprise_id.clone(),
+                            self.owner_user_id.clone(),
+                            Some(conn.plugin_key.clone()),
+                            PluginPolicyAction::InvokeTool,
+                        ))
+                        .is_ok()
             })
             .collect();
 
@@ -2712,6 +2733,19 @@ impl PluginToolBridge for DbPluginToolBridge {
                 continue;
             }
             if self.exclude_credential_plugins && is_credential_plugin_key(&conn.plugin_key) {
+                continue;
+            }
+            if self
+                .policy_hook
+                .authorize(&PluginPolicyRequest::new(
+                    self.space_type,
+                    self.enterprise_id.clone(),
+                    self.owner_user_id.clone(),
+                    Some(conn.plugin_key.clone()),
+                    PluginPolicyAction::InvokeTool,
+                ))
+                .is_err()
+            {
                 continue;
             }
             // Do not expose unauthorized storage connections

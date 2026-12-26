@@ -682,14 +682,17 @@ pub(crate) async fn cleanup_persistent_plugin_on_uninstall(
     repo: &Spec010PluginRepo,
     key: &str,
 ) {
-    let uninstall_def = repo
+    let manifest = repo
         .get_installation(key)
         .await
         .ok()
         .flatten()
         .and_then(|inst| serde_json::from_value::<PluginManifest>(inst.manifest).ok())
-        .or_else(|| find_builtin_manifest(key))
-        .and_then(|m| m.connections.into_iter().next());
+        .or_else(|| find_builtin_manifest(key));
+    let uninstall_def = manifest
+        .as_ref()
+        .and_then(|m| m.connections.first())
+        .cloned();
     let remove_tool = uninstall_def
         .as_ref()
         .and_then(|d| d.device_link.as_ref())
@@ -697,19 +700,40 @@ pub(crate) async fn cleanup_persistent_plugin_on_uninstall(
 
     if let Ok(conns) = repo.list_connections(Some(key)).await {
         for conn in conns {
-            if let Some(spec) = botseat_plugins::mcp_client::build_persistent_connector_spec(
+            if let Some(mut spec) = botseat_plugins::mcp_client::build_persistent_connector_spec(
                 conn.id,
                 &conn.plugin_key,
                 &conn.config,
                 uninstall_def.as_ref(),
             ) {
+                let spawn_spec = match crate::plugins::resolve_plugin_runtime_env_for_connection(
+                    state,
+                    manifest.as_ref(),
+                    Some(&spec.env),
+                )
+                .await
+                {
+                    Ok(runtime_env) => {
+                        spec.env.extend(runtime_env);
+                        Some(&spec)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            connection_id = %conn.id,
+                            plugin_key = %conn.plugin_key,
+                            error = ?err,
+                            "Runtime env resolution failed during plugin uninstall; skipping transient unregister spawn and wiping local state"
+                        );
+                        None
+                    }
+                };
                 let _ = state
                     .connector_supervisor
                     .remove_state(
                         &spec.connection_id,
                         &spec.plugin_key,
                         remove_tool,
-                        Some(&spec),
+                        spawn_spec,
                     )
                     .await;
             }
@@ -734,6 +758,40 @@ pub(crate) async fn cleanup_persistent_plugin_on_uninstall(
             .plugin_state_root()
             .join("_runtime");
         botseat_plugins::connectors::whatsapp::remove_whatsapp_runtime(&runtime_root);
+    } else if let Some(ref m) = manifest
+        && !m.runtime_assets.is_empty()
+    {
+        if let Ok(all_inst) = repo.list_installations().await {
+            let mut keep_keys = std::collections::BTreeSet::new();
+            for other in all_inst {
+                if other.plugin_key == key {
+                    continue;
+                }
+                if let Ok(om) = serde_json::from_value::<PluginManifest>(other.manifest) {
+                    keep_keys.extend(
+                        botseat_plugins::package_cache::ManagedRuntimeCache::asset_source_keys(
+                            &om.runtime_assets,
+                        ),
+                    );
+                }
+                if let Some(bm) = find_builtin_manifest(&other.plugin_key) {
+                    keep_keys.extend(
+                        botseat_plugins::package_cache::ManagedRuntimeCache::asset_source_keys(
+                            &bm.runtime_assets,
+                        ),
+                    );
+                }
+            }
+            botseat_plugins::package_cache::ManagedRuntimeCache::from_state_root(
+                state.connector_supervisor.plugin_state_root(),
+            )
+            .remove_assets(&m.runtime_assets, &keep_keys);
+        } else {
+            tracing::warn!(
+                plugin_key = %key,
+                "Skipping managed runtime asset cleanup because list_installations failed"
+            );
+        }
     }
 }
 
