@@ -38,14 +38,31 @@ pub struct WacliRelease {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WacliBinaryPin {
+    #[serde(default)]
     pub path: String,
     pub sha256: String,
     pub size: usize,
     pub release_archive: String,
     pub release_archive_sha256: String,
+    #[serde(default)]
     pub compression: String,
+    #[serde(default)]
     pub compressed_size: usize,
+    #[serde(default)]
     pub compressed_sha256: String,
+    /// Executable file name inside the release archive (`wacli`, or `wacli.exe` on Windows).
+    #[serde(default = "default_binary_name")]
+    pub binary_name: String,
+}
+
+fn default_binary_name() -> String {
+    "wacli".to_owned()
+}
+
+impl WacliBinaryPin {
+    fn is_zip_archive(&self) -> bool {
+        self.release_archive.to_ascii_lowercase().ends_with(".zip")
+    }
 }
 
 /// Verified launch specification for invoking `wacli`.
@@ -125,6 +142,9 @@ pub fn current_platform_key() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("linux-x64"),
         ("linux", "aarch64") => Some("linux-arm64"),
+        ("macos", "x86_64") => Some("darwin-x64"),
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        ("windows", "x86_64") => Some("windows-x64"),
         _ => None,
     }
 }
@@ -156,9 +176,9 @@ pub fn verify_executable_bytes(bytes: &[u8], pin: &WacliBinaryPin) -> Result<(),
     Ok(())
 }
 
-/// Verify a downloaded `.tar.gz` release archive against `releaseArchiveSha256` and extract
-/// the verified `wacli` binary bytes.
-pub fn extract_verified_wacli_from_tar_gz(
+/// Verify a downloaded release archive (`.tar.gz`, or `.zip` on Windows) against
+/// `releaseArchiveSha256` and extract the verified `wacli` binary bytes.
+pub fn extract_verified_wacli(
     archive_bytes: &[u8],
     pin: &WacliBinaryPin,
 ) -> Result<Vec<u8>, CoreError> {
@@ -168,6 +188,53 @@ pub fn extract_verified_wacli_from_tar_gz(
             "WhatsApp release archive SHA-256 verification failed.",
         ));
     }
+    if pin.is_zip_archive() {
+        extract_wacli_from_zip(archive_bytes, pin)
+    } else {
+        extract_wacli_from_tar_gz(archive_bytes, pin)
+    }
+}
+
+fn extract_wacli_from_zip(
+    archive_bytes: &[u8],
+    pin: &WacliBinaryPin,
+) -> Result<Vec<u8>, CoreError> {
+    let unpack_err = |msg: String| CoreError::unavailable("wacli_archive_unpack_failed", msg);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive_bytes))
+        .map_err(|e| unpack_err(format!("Invalid zip: {e}")))?;
+    for i in 0..zip.len() {
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| unpack_err(format!("Invalid zip entry: {e}")))?;
+        if !entry.is_file() {
+            continue;
+        }
+        let name = entry
+            .name()
+            .map_err(|e| unpack_err(format!("Invalid zip entry name: {e}")))?
+            .replace('\\', "/");
+        if name.rsplit('/').next() == Some(pin.binary_name.as_str()) {
+            let mut out = Vec::with_capacity(pin.size);
+            entry.read_to_end(&mut out).map_err(|e| {
+                unpack_err(format!("Failed reading wacli binary from archive: {e}"))
+            })?;
+            verify_executable_bytes(&out, pin)?;
+            return Ok(out);
+        }
+    }
+    Err(CoreError::unavailable(
+        "wacli_archive_missing_binary",
+        format!(
+            "Pinned wacli release archive did not contain a '{}' binary.",
+            pin.binary_name
+        ),
+    ))
+}
+
+fn extract_wacli_from_tar_gz(
+    archive_bytes: &[u8],
+    pin: &WacliBinaryPin,
+) -> Result<Vec<u8>, CoreError> {
     let gz = GzDecoder::new(archive_bytes);
     let mut tar = tar::Archive::new(gz);
     for entry_res in tar.entries().map_err(|e| {
@@ -188,7 +255,7 @@ pub fn extract_verified_wacli_from_tar_gz(
                 format!("Bad entry path: {e}"),
             )
         })?;
-        if path.file_name().and_then(|n| n.to_str()) == Some("wacli") {
+        if path.file_name().and_then(|n| n.to_str()) == Some(pin.binary_name.as_str()) {
             let mut out = Vec::with_capacity(pin.size);
             entry.read_to_end(&mut out).map_err(|e| {
                 CoreError::unavailable(
@@ -202,7 +269,10 @@ pub fn extract_verified_wacli_from_tar_gz(
     }
     Err(CoreError::unavailable(
         "wacli_archive_missing_binary",
-        "Pinned wacli release archive did not contain a 'wacli' binary.",
+        format!(
+            "Pinned wacli release archive did not contain a '{}' binary.",
+            pin.binary_name
+        ),
     ))
 }
 
@@ -571,7 +641,7 @@ async fn resolve_latest_bookworm_libc6(
 }
 
 /// Resolve and SHA-256-verify the pinned `wacli` binary (on-demand download, zero image pre-bake):
-/// 1. Check optional pre-installed `/usr/lib/botseat/wacli` if present and verified;
+/// 1. On Linux, check optional pre-installed `/usr/lib/botseat/wacli` if present and verified;
 /// 2. Check persistent on-demand cache `<runtime_root>/whatsapp/<version>/wacli`;
 /// 3. If absent, download pinned `releaseArchive`, verify archive SHA-256, extract & verify binary
 ///    SHA-256, and atomically install into `<runtime_root>/whatsapp/<version>/wacli` (`0700`).
@@ -580,7 +650,7 @@ pub async fn ensure_verified_wacli(runtime_root: &Path) -> Result<PathBuf, CoreE
     let platform_key = current_platform_key().ok_or_else(|| {
         CoreError::unavailable(
             "wacli_platform_unsupported",
-            "WhatsApp requires a BotSeat Linux worker with x64 or arm64 architecture.",
+            "WhatsApp supports Linux (x64/arm64), macOS (Intel/Apple Silicon) and Windows (x64) only.",
         )
     })?;
     let pin = release.binaries.get(platform_key).ok_or_else(|| {
@@ -592,7 +662,8 @@ pub async fn ensure_verified_wacli(runtime_root: &Path) -> Result<PathBuf, CoreE
 
     // 1. Optional pre-installed system binary (only if SHA-256 verified)
     let prebaked = PathBuf::from("/usr/lib/botseat/wacli");
-    if prebaked.is_file()
+    if cfg!(target_os = "linux")
+        && prebaked.is_file()
         && let Ok(bytes) = fs::read(&prebaked)
         && verify_executable_bytes(&bytes, pin).is_ok()
     {
@@ -608,7 +679,7 @@ pub async fn ensure_verified_wacli(runtime_root: &Path) -> Result<PathBuf, CoreE
         )
     })?;
     set_mode_0700(&cache_dir)?;
-    let cached_bin = cache_dir.join("wacli");
+    let cached_bin = cache_dir.join(&pin.binary_name);
     if cached_bin.is_file()
         && let Ok(bytes) = fs::read(&cached_bin)
         && verify_executable_bytes(&bytes, pin).is_ok()
@@ -643,7 +714,7 @@ pub async fn ensure_verified_wacli(runtime_root: &Path) -> Result<PathBuf, CoreE
             format!("Failed reading wacli release archive body: {e}"),
         )
     })?;
-    let exe_bytes = extract_verified_wacli_from_tar_gz(&archive_bytes, pin)?;
+    let exe_bytes = extract_verified_wacli(&archive_bytes, pin)?;
 
     let tmp_path = cache_dir.join(format!("wacli-{}", Uuid::new_v4()));
     fs::write(&tmp_path, &exe_bytes).map_err(|e| {
@@ -672,7 +743,7 @@ pub async fn ensure_whatsapp_runtime(runtime_root: &Path) -> Result<WacliLaunchS
     let platform_key = current_platform_key().ok_or_else(|| {
         CoreError::unavailable(
             "wacli_platform_unsupported",
-            "WhatsApp requires a BotSeat Linux worker with x64 or arm64 architecture.",
+            "WhatsApp supports Linux (x64/arm64), macOS (Intel/Apple Silicon) and Windows (x64) only.",
         )
     })?;
     let binary_path = ensure_verified_wacli(runtime_root).await?;
@@ -726,12 +797,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn release_manifest_pins_both_linux_architectures_with_sha256() {
+    fn release_manifest_pins_every_supported_platform_with_sha256() {
         let rel = pinned_release();
         assert_eq!(rel.repository, "openclaw/wacli");
         assert_eq!(rel.version, "v0.26.0");
         assert_eq!(rel.revision, "535a8b969cc83c3aad57f66be77e8fd4a7fcaaa3");
-        for arch in ["linux-x64", "linux-arm64"] {
+        for arch in [
+            "linux-x64",
+            "linux-arm64",
+            "darwin-x64",
+            "darwin-arm64",
+            "windows-x64",
+        ] {
             let pin = rel.binaries.get(arch).expect("missing arch pin");
             assert_eq!(pin.sha256.len(), 64);
             assert_eq!(pin.release_archive_sha256.len(), 64);
@@ -744,10 +821,54 @@ mod tests {
     }
 
     #[test]
+    fn windows_pin_uses_exe_name_and_zip_archive() {
+        let pin = pinned_release().binaries.get("windows-x64").unwrap();
+        assert_eq!(pin.binary_name, "wacli.exe");
+        assert!(pin.is_zip_archive());
+        let linux = pinned_release().binaries.get("linux-x64").unwrap();
+        assert_eq!(linux.binary_name, "wacli");
+        assert!(!linux.is_zip_archive());
+    }
+
+    #[test]
+    fn zip_archive_extraction_verifies_archive_and_binary_digests() {
+        use std::io::Write;
+        let exe = b"MZ-fake-wacli-binary".to_vec();
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("LICENSE", opts).unwrap();
+            zw.write_all(b"license").unwrap();
+            zw.start_file("wacli.exe", opts).unwrap();
+            zw.write_all(&exe).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut pin = pinned_release()
+            .binaries
+            .get("windows-x64")
+            .unwrap()
+            .clone();
+        pin.size = exe.len();
+        pin.sha256 = sha256_hex(&exe);
+        pin.release_archive_sha256 = sha256_hex(&buf);
+        assert_eq!(extract_verified_wacli(&buf, &pin).unwrap(), exe);
+
+        // Wrong archive digest is rejected before unpacking.
+        let mut bad_archive = pin.clone();
+        bad_archive.release_archive_sha256 = "0".repeat(64);
+        assert!(extract_verified_wacli(&buf, &bad_archive).is_err());
+        // Wrong binary digest is rejected after unpacking.
+        let mut bad_bin = pin.clone();
+        bad_bin.sha256 = "0".repeat(64);
+        assert!(extract_verified_wacli(&buf, &bad_bin).is_err());
+    }
+
+    #[test]
     fn tampered_bytes_fail_verification() {
         let pin = pinned_release().binaries.get("linux-x64").unwrap();
         assert!(verify_executable_bytes(b"tampered", pin).is_err());
-        assert!(extract_verified_wacli_from_tar_gz(b"not-a-valid-archive", pin).is_err());
+        assert!(extract_verified_wacli(b"not-a-valid-archive", pin).is_err());
     }
 
     #[test]

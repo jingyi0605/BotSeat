@@ -36,6 +36,16 @@ const SAFE_CHILD_ENV_KEYS: &[&str] = &[
     "http_proxy",
     "https_proxy",
     "no_proxy",
+    // Windows runtime essentials (Go `wacli` needs them for DNS/TLS, temp files and home lookup).
+    "SystemRoot",
+    "SystemDrive",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "COMSPEC",
+    "PATHEXT",
 ];
 
 #[derive(Debug, Clone)]

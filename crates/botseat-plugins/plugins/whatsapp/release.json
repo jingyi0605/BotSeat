@@ -22,6 +22,27 @@
       "compression": "brotli",
       "compressedSize": 6647413,
       "compressedSha256": "f678204d023552251f91ab5a30c6116c54af39c9c7f99dece9f2efe172ef2b1a"
+    },
+    "darwin-x64": {
+      "sha256": "a3850ca4250db63f0b3885578d3ada463d1f9e897be5b1c36684373a3794e012",
+      "size": 25293104,
+      "releaseArchive": "https://github.com/openclaw/wacli/releases/download/v0.26.0/wacli_0.26.0_darwin_amd64.tar.gz",
+      "releaseArchiveSha256": "fd87aa18873886376b0a8b4fa43c4ac1c47e047177a559fa4b6add594371733a",
+      "binaryName": "wacli"
+    },
+    "darwin-arm64": {
+      "sha256": "ae63d96c8afdf2e22c52e572f6da78a5d1eaa673a765d778723ae4a64fa5a1d0",
+      "size": 23547648,
+      "releaseArchive": "https://github.com/openclaw/wacli/releases/download/v0.26.0/wacli_0.26.0_darwin_arm64.tar.gz",
+      "releaseArchiveSha256": "51ea21ebecc47ccd5df6bd90940fe827fc0eb1e191098bf56dd03363d69d34a5",
+      "binaryName": "wacli"
+    },
+    "windows-x64": {
+      "sha256": "c504a219a22b747436f3ee63b5d7ac547786620922aad5dbb8d6dfe5a7a7aa2a",
+      "size": 28717737,
+      "releaseArchive": "https://github.com/openclaw/wacli/releases/download/v0.26.0/wacli_0.26.0_windows_amd64.zip",
+      "releaseArchiveSha256": "13c40d140c463037484d1b0955f99084db1f1de3e3e1811ac688ecc809c17014",
+      "binaryName": "wacli.exe"
     }
   }
 }

@@ -56,8 +56,10 @@ pub async fn run_whatsapp_stdio_server(cli_args: &[String]) -> Result<(), CoreEr
     let env_map: BTreeMap<String, String> = std::env::vars().collect();
     let home = env_map
         .get("HOME")
+        .or_else(|| env_map.get("USERPROFILE"))
+        .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+        .unwrap_or_else(std::env::temp_dir);
     let settings = WhatsAppSettings::from_env(
         &env_map,
         &home,

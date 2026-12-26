@@ -46,6 +46,16 @@ const SAFE_BASE_ENV_KEYS: &[&str] = &[
     "http_proxy",
     "https_proxy",
     "no_proxy",
+    // Windows runtime essentials.
+    "SystemRoot",
+    "SystemDrive",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "COMSPEC",
+    "PATHEXT",
 ];
 
 const DEFAULT_INVOKE_TIMEOUT_MS: u64 = 45_000;
@@ -90,6 +100,42 @@ struct ManagedConnector {
     /// Serializes process spawn / stop / generation transitions without blocking in-flight RPCs.
     lifecycle_lock: Mutex<()>,
     shutdown_flag: AtomicBool,
+    /// True while a supervised restart loop owns recovery of this connector. Exit watchers of
+    /// children spawned by that loop must not fork another loop, otherwise failed restarts
+    /// multiply loops and flood the log.
+    restart_loop_active: AtomicBool,
+}
+
+/// Clears `ManagedConnector::restart_loop_active` when the restart loop ends for any reason.
+struct RestartLoopGuard {
+    managed: Arc<ManagedConnector>,
+    armed: bool,
+}
+
+impl RestartLoopGuard {
+    fn new(managed: Arc<ManagedConnector>) -> Self {
+        Self {
+            managed,
+            armed: true,
+        }
+    }
+
+    /// Release ownership explicitly (the caller holds `ManagedConnector::inner`, which is also
+    /// where exit watchers decide whether to fork a loop, so release and decision cannot interleave).
+    fn release(&mut self) {
+        if self.armed {
+            self.managed
+                .restart_loop_active
+                .store(false, Ordering::SeqCst);
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for RestartLoopGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Supervisor owning all persistent `stdio` MCP connectors hosted inside `botseat-worker` / `botseat-daemon`.
@@ -510,6 +556,7 @@ impl PersistentConnectorSupervisor {
                         }),
                         lifecycle_lock: Mutex::new(()),
                         shutdown_flag: AtomicBool::new(false),
+                        restart_loop_active: AtomicBool::new(false),
                     })
                 })
                 .clone()
@@ -553,6 +600,15 @@ impl PersistentConnectorSupervisor {
                 let guard = managed.inner.lock().await;
                 (guard.spec.clone(), guard.state_dir.clone())
             };
+
+            if let Some(err) = unsupported_platform_error(
+                &spec,
+                crate::connectors::whatsapp::release::current_platform_key(),
+            ) {
+                let mut guard = managed.inner.lock().await;
+                guard.last_error = Some(err.message().to_owned());
+                return Err(err);
+            }
 
             let (resolved_cmd, resolved_args) =
                 resolve_connector_command_and_args(&spec.command, &spec.args);
@@ -733,7 +789,12 @@ impl PersistentConnectorSupervisor {
                         || guard.stopping
                         || !guard.auto_start
                         || managed_watch.shutdown_flag.load(Ordering::SeqCst)
+                        || managed_watch
+                            .restart_loop_active
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_err()
                     {
+                        // Either nothing to restart, or an existing restart loop already owns recovery.
                         None
                     } else {
                         if started_at.elapsed() >= Duration::from_secs(60) {
@@ -762,6 +823,7 @@ impl PersistentConnectorSupervisor {
                         delay_secs = delay.as_secs(),
                         "Persistent connector crashed; scheduling supervised restart"
                     );
+                    let mut loop_guard = RestartLoopGuard::new(Arc::clone(&managed_watch));
                     let mut next_delay = delay;
                     loop {
                         tokio::time::sleep(next_delay).await;
@@ -771,16 +833,63 @@ impl PersistentConnectorSupervisor {
                         let _life = managed_watch.lifecycle_lock.lock().await;
                         let still_wanted = {
                             let guard = managed_watch.inner.lock().await;
-                            guard.auto_start && !guard.stopping && guard.child.is_none()
+                            let wanted =
+                                guard.auto_start && !guard.stopping && guard.child.is_none();
+                            if !wanted {
+                                // Release under the inner lock so a crash of a manually started
+                                // child cannot slip in between this check and the release.
+                                loop_guard.release();
+                            }
+                            wanted
                         };
                         if !still_wanted {
                             return;
                         }
                         match supervisor_clone.spawn_and_initialize(&managed_watch).await {
-                            Ok(()) => return,
+                            Ok(()) => {
+                                // The new child may already have crashed while this loop still owned
+                                // recovery (its watcher then skipped forking). Decide under the inner
+                                // lock so the watcher cannot slip between the check and the release.
+                                let mut guard = managed_watch.inner.lock().await;
+                                let crashed = guard.child.is_none()
+                                    && guard.auto_start
+                                    && !guard.stopping
+                                    && !managed_watch.shutdown_flag.load(Ordering::SeqCst);
+                                if !crashed {
+                                    loop_guard.release();
+                                    return;
+                                }
+                                let idx = (guard.consecutive_failures as usize)
+                                    .min(RESTART_BACKOFF_SECS.len() - 1);
+                                next_delay = Duration::from_secs(RESTART_BACKOFF_SECS[idx]);
+                                guard.consecutive_failures =
+                                    guard.consecutive_failures.saturating_add(1);
+                                guard.restart_count = guard.restart_count.saturating_add(1);
+                            }
+                            Err(err) if is_permanent_spawn_error(&err) => {
+                                let mut guard = managed_watch.inner.lock().await;
+                                guard.auto_start = false;
+                                guard.last_error = Some(err.message().to_owned());
+                                warn!(
+                                    connection_id = %conn_id,
+                                    plugin_key = %plugin_key,
+                                    error = %err,
+                                    "Connector cannot run on this host; supervised restart disabled"
+                                );
+                                return;
+                            }
                             Err(err) => {
                                 let mut guard = managed_watch.inner.lock().await;
                                 guard.last_error = Some(err.message().to_owned());
+                                let stderr_tail = guard
+                                    .diag_lines
+                                    .iter()
+                                    .rev()
+                                    .take(3)
+                                    .rev()
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(" | ");
                                 let idx = (guard.consecutive_failures as usize)
                                     .min(RESTART_BACKOFF_SECS.len() - 1);
                                 next_delay = Duration::from_secs(RESTART_BACKOFF_SECS[idx]);
@@ -791,6 +900,7 @@ impl PersistentConnectorSupervisor {
                                     connection_id = %conn_id,
                                     plugin_key = %plugin_key,
                                     error = %err,
+                                    stderr_tail = %stderr_tail,
                                     retry_in_secs = next_delay.as_secs(),
                                     "Supervised connector restart failed; retrying after backoff"
                                 );
@@ -1178,6 +1288,29 @@ fn spec_changed(a: &PersistentConnectorSpec, b: &PersistentConnectorSpec) -> boo
         || a.media_root != b.media_root
 }
 
+/// Errors that retrying can never fix (e.g. connector unsupported on this OS/arch).
+fn is_permanent_spawn_error(err: &CoreError) -> bool {
+    err.code() == "wacli_platform_unsupported"
+}
+
+/// Fail fast, with a clear message, when the built-in WhatsApp connector has no pinned `wacli`
+/// build for this host (`platform_key == None`) instead of spawning a child that exits immediately.
+fn unsupported_platform_error(
+    spec: &PersistentConnectorSpec,
+    platform_key: Option<&str>,
+) -> Option<CoreError> {
+    if spec.plugin_key == "whatsapp"
+        && spec.command == "botseat-connector"
+        && platform_key.is_none()
+    {
+        return Some(CoreError::unavailable(
+            "wacli_platform_unsupported",
+            "WhatsApp supports Linux (x64/arm64), macOS (Intel/Apple Silicon) and Windows (x64) only.",
+        ));
+    }
+    None
+}
+
 fn resolve_connector_command_and_args(raw: &str, args: &[String]) -> (String, Vec<String>) {
     if raw == "botseat-connector" {
         if let Ok(explicit) = std::env::var("BOTSEAT_CONNECTOR_BIN")
@@ -1188,7 +1321,8 @@ fn resolve_connector_command_and_args(raw: &str, args: &[String]) -> (String, Ve
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let sibling = dir.join("botseat-connector");
+                let sibling =
+                    dir.join(format!("botseat-connector{}", std::env::consts::EXE_SUFFIX));
                 if sibling.is_file() {
                     return (sibling.display().to_string(), args.to_vec());
                 }
@@ -1421,6 +1555,128 @@ for line in sys.stdin:
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         }
         script
+    }
+
+    fn instant_exit_spec(connection_id: &str) -> PersistentConnectorSpec {
+        PersistentConnectorSpec {
+            connection_id: connection_id.to_owned(),
+            plugin_key: "flaky".to_owned(),
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), "exit 1".to_owned()],
+            env: BTreeMap::new(),
+            runtime_generation: 1,
+            media_root: None,
+        }
+    }
+
+    /// Answers `initialize`, stays up for ~0.5s, then crashes.
+    fn init_then_crash_spec(connection_id: &str) -> PersistentConnectorSpec {
+        let mut spec = instant_exit_spec(connection_id);
+        spec.args = vec![
+            "-c".to_owned(),
+            r#"read l; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}'; sleep 0.5; exit 1"#
+                .to_owned(),
+        ];
+        spec
+    }
+
+    #[tokio::test]
+    async fn exit_watcher_does_not_fork_restart_loop_while_one_is_active() {
+        let td = tempfile::tempdir().unwrap();
+        let sup = PersistentConnectorSupervisor::new(
+            td.path().join("plugin-state"),
+            td.path().join("plugin-media"),
+        )
+        .unwrap();
+
+        // Control: with no active loop, the crash schedules a supervised restart.
+        let free = init_then_crash_spec("01960000-0000-7000-8000-0000000000a1");
+        sup.ensure_started(&free).await.unwrap();
+        // Treated: an active restart loop already owns recovery, so the watcher must stay quiet.
+        let owned = init_then_crash_spec("01960000-0000-7000-8000-0000000000a3");
+        let managed = sup.ensure_started(&owned).await.unwrap();
+        managed.restart_loop_active.store(true, Ordering::SeqCst);
+
+        // Poll (bounded) for the control restart instead of relying on a fixed sleep.
+        let mut free_st = sup
+            .status(&free.connection_id, &free.plugin_key)
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if free_st.restart_count >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            free_st = sup
+                .status(&free.connection_id, &free.plugin_key)
+                .await
+                .unwrap();
+        }
+        let owned_st = sup
+            .status(&owned.connection_id, &owned.plugin_key)
+            .await
+            .unwrap();
+        assert!(
+            free_st.restart_count >= 1,
+            "control must schedule a restart"
+        );
+        assert_eq!(
+            owned_st.restart_count, 0,
+            "watcher forked a duplicate restart loop"
+        );
+        sup.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn crashing_connector_is_restarted_repeatedly_and_releases_loop_ownership() {
+        let td = tempfile::tempdir().unwrap();
+        let sup = PersistentConnectorSupervisor::new(
+            td.path().join("plugin-state"),
+            td.path().join("plugin-media"),
+        )
+        .unwrap();
+        let spec = init_then_crash_spec("01960000-0000-7000-8000-0000000000a4");
+        let managed = sup.ensure_started(&spec).await.unwrap();
+
+        // Every restarted child crashes again; supervision must keep going (1s, 2s, ... backoff)
+        // rather than stalling after the first successful restart.
+        let mut count = 0;
+        for _ in 0..120 {
+            count = sup
+                .status(&spec.connection_id, &spec.plugin_key)
+                .await
+                .unwrap()
+                .restart_count;
+            if count >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(count >= 2, "supervision stalled after restart: {count}");
+
+        // Stopping must end the loop and leave no loop ownership behind.
+        sup.stop_all().await;
+        for _ in 0..80 {
+            if !managed.restart_loop_active.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!managed.restart_loop_active.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn whatsapp_connector_fails_fast_on_unsupported_platform() {
+        let mut spec = instant_exit_spec("01960000-0000-7000-8000-0000000000a2");
+        spec.plugin_key = "whatsapp".to_owned();
+        spec.command = "botseat-connector".to_owned();
+        let err = unsupported_platform_error(&spec, None).expect("must fail");
+        assert_eq!(err.code(), "wacli_platform_unsupported");
+        assert!(is_permanent_spawn_error(&err));
+        assert!(unsupported_platform_error(&spec, Some("darwin-arm64")).is_none());
+        // Mock connectors using other commands are never gated.
+        spec.command = "python3".to_owned();
+        assert!(unsupported_platform_error(&spec, None).is_none());
     }
 
     #[tokio::test]

@@ -23,8 +23,8 @@ pub use process::{
 pub use qr_png::{pairing_png_bytes, pairing_png_data_url};
 pub use release::{
     WacliBinaryPin, WacliLaunchSpec, WacliRelease, current_platform_key, ensure_verified_wacli,
-    ensure_whatsapp_runtime, extract_verified_wacli_from_tar_gz, pinned_release,
-    remove_whatsapp_runtime, verify_executable_bytes,
+    ensure_whatsapp_runtime, extract_verified_wacli, pinned_release, remove_whatsapp_runtime,
+    verify_executable_bytes,
 };
 pub use server::{run_whatsapp_stdio_server, serve_whatsapp_over_stdio};
 pub use tools::{PagedResultStore, dispatch_whatsapp_tool, whatsapp_tool_descriptors};
@@ -346,11 +346,8 @@ mod tests {
         .unwrap();
         let dl_json: Value =
             serde_json::from_str(dl["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert!(
-            dl_json["output_path"]
-                .as_str()
-                .unwrap()
-                .contains("/whatsapp/")
-        );
+        // Normalize Windows path separators so the assertion is platform independent.
+        let output_path = dl_json["output_path"].as_str().unwrap().replace('\\', "/");
+        assert!(output_path.contains("/whatsapp/"), "{output_path}");
     }
 }
