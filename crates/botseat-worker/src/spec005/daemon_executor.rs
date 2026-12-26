@@ -1156,59 +1156,65 @@ impl CustomToolHandler for ChannelSendToUserHandler {
             }
             return Ok(Some(ToolExecutionOutput::text(raw_out)));
         }
-        // `ReadChannelAttachment(saveToPath=...)` copies an authorized chat/library attachment
-        // directly into the bot's active sandbox or cloud computer workspace (up to 100 MiB).
-        if tool_name == "ReadChannelAttachment"
-            && let Some(save_to_path) = args
+        // `ReadChannelAttachment` either copies an authorized chat/library attachment directly into
+        // the bot's active sandbox (`saveToPath=...`, up to 100 MiB) or reads extracted text /
+        // vision image preview directly from `botseat-server` without touching the sandbox.
+        if tool_name == "ReadChannelAttachment" {
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to invoke ReadChannelAttachment",
+                ));
+            };
+            if let Some(save_to_path) = args
                 .get("saveToPath")
                 .or_else(|| args.get("save_to_path"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-        {
-            let Some(handle) = sandbox_handle else {
-                return Err(CoreError::validation(
-                    "sandbox_unavailable",
-                    "saveToPath requires an active sandbox or cloud computer; omit saveToPath to read extracted text directly",
-                ));
-            };
-            let Some(client) = &self.internal_client else {
-                return Err(CoreError::unavailable(
-                    "internal_tools_unconfigured",
-                    "Internal server URL is not configured to download channel attachments",
-                ));
-            };
-            let sha = args
-                .get("assetSha256")
-                .or_else(|| args.get("sha256"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CoreError::validation(
-                        "invalid_asset_sha256",
-                        "ReadChannelAttachment requires a valid 64-character hex assetSha256",
-                    )
-                })?;
-            let downloaded = client
-                .download_channel_attachment(&self.internal_ctx, sha)
+            {
+                let Some(handle) = sandbox_handle else {
+                    return Err(CoreError::validation(
+                        "sandbox_unavailable",
+                        "saveToPath requires an active sandbox or cloud computer; omit saveToPath to read extracted text or image preview directly",
+                    ));
+                };
+                let sha = args
+                    .get("assetSha256")
+                    .or_else(|| args.get("sha256"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::validation(
+                            "invalid_asset_sha256",
+                            "ReadChannelAttachment requires a valid 64-character hex assetSha256",
+                        )
+                    })?;
+                let downloaded = client
+                    .download_channel_attachment(&self.internal_ctx, sha)
+                    .await?;
+                sandbox
+                    .write_file_bytes(handle, save_to_path, &downloaded.bytes)
+                    .await?;
+                return Ok(Some(ToolExecutionOutput::text(
+                    serde_json::to_string(&json!({
+                        "ok": true,
+                        "result": {
+                            "assetSha256": downloaded.sha256,
+                            "fileName": downloaded.file_name,
+                            "mimeType": downloaded.mime_type,
+                            "byteSize": downloaded.bytes.len(),
+                            "savedPath": save_to_path,
+                        }
+                    }))
+                    .unwrap_or_default(),
+                )));
+            }
+            let raw = client
+                .call_tool(&self.internal_ctx, "ReadChannelAttachment", args)
                 .await?;
-            sandbox
-                .write_file_bytes(handle, save_to_path, &downloaded.bytes)
-                .await?;
-            return Ok(Some(ToolExecutionOutput::text(
-                serde_json::to_string(&json!({
-                    "ok": true,
-                    "result": {
-                        "assetSha256": downloaded.sha256,
-                        "fileName": downloaded.file_name,
-                        "mimeType": downloaded.mime_type,
-                        "byteSize": downloaded.bytes.len(),
-                        "savedPath": save_to_path,
-                    }
-                }))
-                .unwrap_or_default(),
-            )));
+            return Ok(Some(extract_preview_image_from_tool_response(raw)));
         }
         // `CopyToBox` with an active sandbox pulls the staged host bytes from `botseat-server`
         // (up to 256 MiB), verifies SHA-256, and writes the file directly into the sandbox.
@@ -2049,9 +2055,9 @@ impl ChannelSendToUserHandler {
     }
 }
 
-/// Pull optional `previewBase64` / `previewMimeType` out of a server `UpdateAvatar` JSON response
-/// so huge base64 strings never bloat text history or `run_items`, while attaching the preview as
-/// a real multimodal `MessageImage` for the LLM.
+/// Pull optional `previewBase64` / `previewMimeType` out of a server JSON response (such as
+/// `UpdateAvatar` or `ReadChannelAttachment`) so huge base64 strings never bloat text history or
+/// `run_items`, while attaching the preview as a real multimodal `MessageImage` for the LLM.
 fn extract_preview_image_from_tool_response(raw: String) -> ToolExecutionOutput {
     let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
         return ToolExecutionOutput::text(raw);
@@ -2068,6 +2074,7 @@ fn extract_preview_image_from_tool_response(raw: String) -> ToolExecutionOutput 
             && !data_base64.is_empty()
             && !mime_type.is_empty()
         {
+            res_obj.insert("imageAttached".to_owned(), json!(true));
             images.push(MessageImage {
                 mime_type,
                 data_base64,
@@ -3770,5 +3777,49 @@ mod delivery_tests {
         ));
         assert!(!is_credential_plugin_tool_name("gmail:send_message"));
         assert!(!is_credential_plugin_tool_name("ListCredentials"));
+    }
+
+    #[test]
+    fn extract_preview_image_unwraps_read_channel_attachment_vision_payload() {
+        let raw_image = json!({
+            "ok": true,
+            "result": {
+                "kind": "image",
+                "assetSha256": "43eb2d485b4aac0ac646fba176869c0e409237f7fbfd2485de21f53ef10b8cd1",
+                "fileName": "image.png",
+                "mimeType": "image/png",
+                "byteSize": 111_877,
+                "width": 1207,
+                "height": 475,
+                "previewBase64": "iVBORw0KGgoAAAANSUhEUg==",
+                "previewMimeType": "image/png",
+            }
+        })
+        .to_string();
+
+        let out = extract_preview_image_from_tool_response(raw_image);
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.images[0].mime_type, "image/png");
+        assert_eq!(out.images[0].data_base64, "iVBORw0KGgoAAAANSUhEUg==");
+
+        let parsed: Value = serde_json::from_str(&out.text).expect("valid JSON text");
+        assert!(parsed["result"].get("previewBase64").is_none());
+        assert!(parsed["result"].get("previewMimeType").is_none());
+        assert_eq!(parsed["result"]["imageAttached"], json!(true));
+        assert_eq!(parsed["result"]["fileName"], json!("image.png"));
+
+        let raw_text = json!({
+            "ok": true,
+            "result": {
+                "kind": "text",
+                "content": "hello world",
+            }
+        })
+        .to_string();
+        let text_out = extract_preview_image_from_tool_response(raw_text);
+        assert!(text_out.images.is_empty());
+        let parsed_text: Value = serde_json::from_str(&text_out.text).expect("valid JSON text");
+        assert_eq!(parsed_text["result"]["content"], json!("hello world"));
+        assert!(parsed_text["result"].get("imageAttached").is_none());
     }
 }
