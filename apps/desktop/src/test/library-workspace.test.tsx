@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui";
+import { OutcomesView } from "../features/outcomes/OutcomesView";
 import { LibraryView } from "../features/workspace/LibraryView";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 
@@ -37,25 +38,35 @@ describe("LibraryWorkspace", () => {
     installMemoryLocalStorage();
   });
 
-  it("renders sidebar scopes, tag facets, list/grid toggle, sidebar collapse, and bot hide preferences", async () => {
+  it("renders scope tabs, tag facets, list/grid toggle, recent files, and bot preferences", async () => {
     const api = new DemoWorkspaceApi("enterprise");
     const bootstrap = await api.getClientBootstrap();
     const onPreviewDocument = vi.fn();
 
     const { container } = render(
       <TooltipProvider>
-        <LibraryView
+        <OutcomesView
           api={api}
-          bots={bootstrap.bots}
-          accountName="jackson"
           enterprisePaused={false}
-          onPreviewDocument={onPreviewDocument}
+          initialTab="library"
+          library={
+            <LibraryView
+              api={api}
+              bots={bootstrap.bots}
+              accountName="jackson"
+              enterprisePaused={false}
+              onPreviewDocument={onPreviewDocument}
+            />
+          }
         />
       </TooltipProvider>,
     );
 
     const nav = screen.getByLabelText("资料库导航");
     const main = screen.getByRole("main");
+
+    expect(screen.getByRole("heading", { level: 1, name: "资料库" })).toBeVisible();
+    expect(nav.closest(".go-page")).toContainElement(main);
 
     // 1. Initial list view shows seeded items with formatted byte sizes and FileGlyphs
     await within(main).findByText("Q4-交付验收报告.pdf");
@@ -94,12 +105,16 @@ describe("LibraryWorkspace", () => {
     fireEvent.click(within(main).getByRole("button", { name: "列表视图" }));
     expect(container.querySelector(".library-list-view")).not.toBeNull();
 
-    // 5. Sidebar collapse toggle persists preference
-    fireEvent.click(within(nav).getByRole("button", { name: "收起侧栏" }));
-    expect(nav.className).toContain("is-collapsed");
+    // 5. The recent files strip remembers its visibility without hiding scopes.
+    const recent = within(nav).getByRole("button", { name: "最近" });
+    expect(recent).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(recent);
+    expect(within(nav).getByRole("region", { name: "最近" })).toBeInTheDocument();
+    expect(localStorage.getItem("botseat.library.sidebarCollapsed")).toBe("0");
+    fireEvent.click(recent);
+    expect(within(nav).queryByRole("region", { name: "最近" })).toBeNull();
     expect(localStorage.getItem("botseat.library.sidebarCollapsed")).toBe("1");
-    fireEvent.click(within(nav).getByRole("button", { name: "展开侧栏" }));
-    expect(nav.className).not.toContain("is-collapsed");
+    expect(within(nav).getByRole("button", { name: "全部", pressed: true })).toBeVisible();
 
     // 6. Bot filter popover: hide Atlas attachments & restore all bots
     fireEvent.click(within(main).getByRole("button", { name: "机器人筛选" }));
@@ -117,6 +132,13 @@ describe("LibraryWorkspace", () => {
     // 7. Clicking an item previews it
     fireEvent.click(within(main).getByText("2027-供应商框架协议模板.docx"));
     await waitFor(() => expect(onPreviewDocument).toHaveBeenCalled());
+
+    // 8. Reopening the tab restores the files and the recent strip preference.
+    fireEvent.click(screen.getByRole("button", { name: "日历" }));
+    expect(screen.getByRole("heading", { level: 1, name: "日历" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "资料库" }));
+    await within(screen.getByRole("main")).findByText("2027-供应商框架协议模板.docx");
+    expect(screen.getByRole("button", { name: "最近" })).toHaveAttribute("aria-expanded", "false");
   });
 
   it("supports creating a note, editing tags, linking outcomes, and trashing/deleting permanently", async () => {

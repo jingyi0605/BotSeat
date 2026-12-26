@@ -2081,31 +2081,15 @@ button.go-card:active {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px;
   margin-bottom: var(--go-top);
 }
 .go-subbar .go-guide-link {
   flex: none;
   margin-left: auto;
 }
-/* Library shares the Goals / Calendar content width and sits in a bordered card. */
-.go-library {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-  min-width: 0;
-  flex-direction: column;
-  padding: var(--go-top) var(--go-inset) 24px;
-}
-.go-library > * {
-  border: 0.5px solid var(--border-hairline);
-  border-radius: var(--go-radius);
-  overflow: hidden;
-}
 @container goals (max-width: 650px) {
-  .go-subbar {
-    flex-wrap: wrap;
-  }
   .go-subnav {
     flex: 1 1 100%;
     width: 100%;

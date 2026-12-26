@@ -29,7 +29,7 @@ import { LibraryGridView } from "./LibraryGridView";
 import { LibraryLinkDialog } from "./LibraryLinkDialog";
 import { LibraryListView } from "./LibraryListView";
 import { LibraryNewNoteDialog } from "./LibraryNewNoteDialog";
-import { LibrarySidebar } from "./LibrarySidebar";
+import { LibraryNavigation } from "./LibraryNavigation";
 import { LibraryTagDialog } from "./LibraryTagDialog";
 import { LibraryToolbar } from "./LibraryToolbar";
 import "./library.css";
@@ -39,7 +39,6 @@ type FetchMode = "first" | "refresh" | "more";
 const PAGE_BATCH_SIZE = 40;
 const MAX_REFRESH_LIMIT = 100;
 const SEARCH_DEBOUNCE_MS = 250;
-const NARROW_VIEWPORT_QUERY = "(max-width: 839px)";
 
 export interface LibraryWorkspaceProps {
   api: WorkspaceApi | null;
@@ -102,16 +101,6 @@ export function LibraryWorkspace({
   const [layoutMode, setLayoutMode] = useState<"list" | "grid">(
     readLibraryPreference("botseat.library.viewMode", "list") === "grid" ? "grid" : "list",
   );
-  const [sidebarFolded, setSidebarFolded] = useState(
-    readLibraryPreference("botseat.library.sidebarCollapsed", "0") === "1",
-  );
-  const [compactViewport, setCompactViewport] = useState(() =>
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia(NARROW_VIEWPORT_QUERY).matches
-      : false,
-  );
-  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [recentExpanded, setRecentExpanded] = useState(false);
   const [recentlyOpened, setRecentlyOpened] = useState<LibraryEntryView[]>([]);
   const [listing, setListing] = useState<LibraryListResponse | null>(null);
   const [counts, setCounts] = useState<LibraryScopeCounts | null>(null);
@@ -300,17 +289,6 @@ export function LibraryWorkspace({
       window.clearInterval(intervalId);
     };
   }, [fetchRecent]);
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mql = window.matchMedia(NARROW_VIEWPORT_QUERY);
-    const onViewportChange = (ev: MediaQueryListEvent) => {
-      setCompactViewport(ev.matches);
-      setMobileDrawerOpen(false);
-    };
-    mql.addEventListener("change", onViewportChange);
-    return () => mql.removeEventListener("change", onViewportChange);
-  }, []);
 
   const botDirectory = useMemo(() => {
     const map = new Map<string, LibraryEntryBotView>();
@@ -556,13 +534,11 @@ export function LibraryWorkspace({
   };
 
   const switchScope = (nextScope: LibraryScope) => {
-    setMobileDrawerOpen(false);
     if (nextScope === scope) return;
     setScope(nextScope);
     setActiveTags([]);
   };
 
-  const sidebarCollapsed = compactViewport ? !mobileDrawerOpen : sidebarFolded;
   const hasFilters = Boolean(searchInput || activeTags.length > 0 || activeBotId);
   const canForward = Boolean(api?.forwardLibraryItem && forwardableBots.length > 0);
   const entryViewProps = {
@@ -582,34 +558,21 @@ export function LibraryWorkspace({
 
   return (
     <div className="library-workspace" data-materials-workspace="">
-      <LibrarySidebar
+      <LibraryNavigation
         api={api}
         t={t}
         scope={scope}
         scopeCounts={counts}
         recentItems={recentlyOpened}
-        recentExpanded={recentExpanded}
-        collapsed={sidebarCollapsed}
         disabled={enterprisePaused}
         onNewNote={() => setNewNoteOpen(true)}
         onScopeChange={switchScope}
-        onRecentExpandedChange={setRecentExpanded}
         onOpenRecent={openEntry}
-        onToggle={() => {
-          if (compactViewport) {
-            setMobileDrawerOpen((prev) => !prev);
-            return;
-          }
-          const next = !sidebarFolded;
-          setSidebarFolded(next);
-          writeLibraryPreference("botseat.library.sidebarCollapsed", next ? "1" : "0");
-        }}
       />
 
       <main className="library-main">
         <LibraryToolbar
           t={t}
-          scope={scope}
           query={searchInput}
           facets={listing?.facets ?? []}
           selectedTags={activeTags}
@@ -631,7 +594,7 @@ export function LibraryWorkspace({
           }}
         />
 
-        <div className="library-results-scroll">
+        <div className="library-results">
           {actionNotice && (
             <div role="status" className="library-notice-banner">
               {actionNotice}

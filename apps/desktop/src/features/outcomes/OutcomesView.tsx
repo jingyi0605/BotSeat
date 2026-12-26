@@ -411,113 +411,113 @@ export function OutcomesView({
         </nav>
         <div className="go-header-end" data-tauri-drag-region={drag} />
       </header>
-      {tab === "library" ? (
-        <div className="go-library">{library}</div>
-      ) : (
       <div
         className="go-scroll"
         ref={scroll}
         onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 2)}
       >
         <div className="go-page">
-          {tab !== "goalCalendar" && (
-            <div className="go-subbar">
-              <nav aria-label={t("goGoals")} className="go-subnav">
-                {goalSubTabs.map((k) => (
+          {tab === "library" ? library : (
+            <>
+              {tab !== "goalCalendar" && (
+                <div className="go-subbar">
+                  <nav aria-label={t("goGoals")} className="go-subnav">
+                    {goalSubTabs.map((k) => (
+                      <button
+                        key={k}
+                        onClick={() => tab !== k && navigate(k)}
+                        aria-pressed={tab === k}
+                      >
+                        {t(k)}
+                        {k === "goalNeedsMe" && needsCount > 0 && (
+                          <span className="go-subnav-count" aria-hidden>{needsCount}</span>
+                        )}
+                      </button>
+                    ))}
+                  </nav>
                   <button
-                    key={k}
-                    onClick={() => tab !== k && navigate(k)}
-                    aria-pressed={tab === k}
+                    className="go-link go-guide-link"
+                    aria-expanded={guide}
+                    onClick={() => setGuide(!guide)}
+                    title={t("goGuide")}
                   >
-                    {t(k)}
-                    {k === "goalNeedsMe" && needsCount > 0 && (
-                      <span className="go-subnav-count" aria-hidden>{needsCount}</span>
-                    )}
+                    <BookOpen size={15} aria-hidden />
+                    <span className="go-guide-label">{t("goGuide")}</span>
+                    <span className="go-sr">
+                      {t(guide ? "goCollapseGuide" : "goExpandGuide")}
+                    </span>
                   </button>
-                ))}
-              </nav>
-              <button
-                className="go-link go-guide-link"
-                aria-expanded={guide}
-                onClick={() => setGuide(!guide)}
-                title={t("goGuide")}
-              >
-                <BookOpen size={15} aria-hidden />
-                <span className="go-guide-label">{t("goGuide")}</span>
-                <span className="go-sr">
-                  {t(guide ? "goCollapseGuide" : "goExpandGuide")}
-                </span>
-              </button>
-            </div>
-          )}
-          {tab !== "goalCalendar" && guide && <GuidePanel locale={locale} />}
-          {!id && alert}
-          {external.error && (
-            <p className="go-error" role="status">
-              {t("goExternalError")}
-            </p>
-          )}
-          {tab === "goalNeedsMe" && (
-            <div className="go-tools" data-view={tab}>
-              <Heading label={t("goAttention")} count={needsCount} />
-              {filters}
-            </div>
-          )}
-          {loading && tab !== "goalCalendar" ? (
-            <Spinner size={18} />
-          ) : tab === "goalOverview" ? (
-            <GoalDashboard
-              ctx={ctx}
-              groups={groups}
-              navigate={navigate}
-              activity={activity}
-              external={external}
-            />
-          ) : tab === "goalCalendar" ? (
-            <GoalCalendar
-              items={visible}
-              ctx={ctx}
-              tools={filters}
-              loading={loading}
-              api={api}
-            />
-          ) : tab === "goalNeedsMe" ? (
-            <section className="go-needs">
-              {groups.goalNeedsMe.length > 0 && (
-                <GoalRows items={groups.goalNeedsMe} ctx={ctx} />
+                </div>
               )}
-              <PluginCards
-                ctx={ctx}
-                activity={external}
-                items={external.attention}
-              />
-              {!needsCount && (
-                <p className="go-empty">
-                  {t(query || kind ? "goalEmpty" : "goNoAttention")}
+              {tab !== "goalCalendar" && guide && <GuidePanel locale={locale} />}
+              {!id && alert}
+              {external.error && (
+                <p className="go-error" role="status">
+                  {t("goExternalError")}
                 </p>
               )}
-            </section>
-          ) : tab === "goalNotes" ? (
-            <AllRecords
-              ctx={ctx}
-              items={notes}
-              search={search}
-              scope="goalAll"
-              resetScope={() => setScope("goalAll")}
-              fixedKind="note"
-            />
-          ) : (
-            <AllRecords
-              ctx={ctx}
-              items={records}
-              search={search}
-              scope={scope}
-              resetScope={() => setScope("goalAll")}
-            />
+              {tab === "goalNeedsMe" && (
+                <div className="go-tools" data-view={tab}>
+                  <Heading label={t("goAttention")} count={needsCount} />
+                  {filters}
+                </div>
+              )}
+              {loading && tab !== "goalCalendar" ? (
+                <Spinner size={18} />
+              ) : tab === "goalOverview" ? (
+                <GoalDashboard
+                  ctx={ctx}
+                  groups={groups}
+                  navigate={navigate}
+                  activity={activity}
+                  external={external}
+                />
+              ) : tab === "goalCalendar" ? (
+                <GoalCalendar
+                  items={visible}
+                  ctx={ctx}
+                  tools={filters}
+                  loading={loading}
+                  api={api}
+                />
+              ) : tab === "goalNeedsMe" ? (
+                <section className="go-needs">
+                  {groups.goalNeedsMe.length > 0 && (
+                    <GoalRows items={groups.goalNeedsMe} ctx={ctx} />
+                  )}
+                  <PluginCards
+                    ctx={ctx}
+                    activity={external}
+                    items={external.attention}
+                  />
+                  {!needsCount && (
+                    <p className="go-empty">
+                      {t(query || kind ? "goalEmpty" : "goNoAttention")}
+                    </p>
+                  )}
+                </section>
+              ) : tab === "goalNotes" ? (
+                <AllRecords
+                  ctx={ctx}
+                  items={notes}
+                  search={search}
+                  scope="goalAll"
+                  resetScope={() => setScope("goalAll")}
+                  fixedKind="note"
+                />
+              ) : (
+                <AllRecords
+                  ctx={ctx}
+                  items={records}
+                  search={search}
+                  scope={scope}
+                  resetScope={() => setScope("goalAll")}
+                />
+              )}
+            </>
           )}
         </div>
       </div>
-      )}
       <GoalRichContext.Provider value={{ locale, api, appearance: "system", ...preview }}>
         <Dialog.Root
           open={!!selected}
