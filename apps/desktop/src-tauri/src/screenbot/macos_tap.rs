@@ -74,9 +74,10 @@ pub fn resolve_listener_mode(is_chord: bool) -> ListenerMode {
 }
 
 /// Deterministic state machine for detecting left+right double-modifier chords
-/// (e.g. Left Command + Right Command held simultaneously) plus independent `Fn` dictation key.
+/// (e.g. Left Shift + Right Shift held simultaneously) plus independent `Fn` dictation key.
 #[derive(Debug, Default)]
 pub struct ModifierChordDetector {
+    pub active_target: Option<ChordModifier>,
     pub left_down: bool,
     pub right_down: bool,
     pub chord_fired: bool,
@@ -91,23 +92,65 @@ pub enum ChordEvent {
     FnReleased,
 }
 
-impl ModifierChordDetector {
-    pub fn on_modifier_change(
-        &mut self,
-        target: ChordModifier,
-        modifier: ChordModifier,
-        is_right: bool,
-        down: bool,
-    ) -> ChordEvent {
-        if modifier != target {
-            return ChordEvent::None;
-        }
-        if is_right {
-            self.right_down = down;
-        } else {
-            self.left_down = down;
-        }
+// Apple IOKit (`IOLLEvent.h`) device-dependent left/right modifier flag masks present in
+// `CGEventGetFlags(event)` and `CGEventSourceFlagsState(...)`.
+pub const NX_DEVICELCTLKEYMASK: u64 = 0x0000_0001;
+pub const NX_DEVICELSHIFTKEYMASK: u64 = 0x0000_0002;
+pub const NX_DEVICERSHIFTKEYMASK: u64 = 0x0000_0004;
+pub const NX_DEVICELCMDKEYMASK: u64 = 0x0000_0008;
+pub const NX_DEVICERCMDKEYMASK: u64 = 0x0000_0010;
+pub const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;
+pub const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
+pub const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
+pub const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+pub const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+pub const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+pub const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+pub const K_CG_EVENT_FLAG_MASK_SECONDARY_FN: u64 = 0x0080_0000;
 
+/// Returns `(left_device_mask, right_device_mask, generic_mask)` for a chord modifier.
+pub fn chord_flag_masks(modifier: ChordModifier) -> (u64, u64, u64) {
+    match modifier {
+        ChordModifier::Command => (
+            NX_DEVICELCMDKEYMASK,
+            NX_DEVICERCMDKEYMASK,
+            K_CG_EVENT_FLAG_MASK_COMMAND,
+        ),
+        ChordModifier::Option => (
+            NX_DEVICELALTKEYMASK,
+            NX_DEVICERALTKEYMASK,
+            K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        ),
+        ChordModifier::Shift => (
+            NX_DEVICELSHIFTKEYMASK,
+            NX_DEVICERSHIFTKEYMASK,
+            K_CG_EVENT_FLAG_MASK_SHIFT,
+        ),
+        ChordModifier::Control => (
+            NX_DEVICELCTLKEYMASK,
+            NX_DEVICERCTLKEYMASK,
+            K_CG_EVENT_FLAG_MASK_CONTROL,
+        ),
+    }
+}
+
+/// Extracts `(left_down, right_down)` for `modifier` directly from a macOS `CGEventFlags` bitmask.
+pub fn chord_state_from_flags(modifier: ChordModifier, flags: u64) -> (bool, bool) {
+    let (left_mask, right_mask, _) = chord_flag_masks(modifier);
+    ((flags & left_mask) != 0, (flags & right_mask) != 0)
+}
+
+impl ModifierChordDetector {
+    fn sync_target(&mut self, target: ChordModifier) {
+        if self.active_target != Some(target) {
+            self.active_target = Some(target);
+            self.left_down = false;
+            self.right_down = false;
+            self.chord_fired = false;
+        }
+    }
+
+    fn evaluate_chord(&mut self) -> ChordEvent {
         if self.left_down && self.right_down {
             if !self.chord_fired {
                 self.chord_fired = true;
@@ -117,6 +160,37 @@ impl ModifierChordDetector {
             self.chord_fired = false;
         }
         ChordEvent::None
+    }
+
+    pub fn on_chord_flags(
+        &mut self,
+        target: ChordModifier,
+        left_down: bool,
+        right_down: bool,
+    ) -> ChordEvent {
+        self.sync_target(target);
+        self.left_down = left_down;
+        self.right_down = right_down;
+        self.evaluate_chord()
+    }
+
+    pub fn on_modifier_change(
+        &mut self,
+        target: ChordModifier,
+        modifier: ChordModifier,
+        is_right: bool,
+        down: bool,
+    ) -> ChordEvent {
+        self.sync_target(target);
+        if modifier != target {
+            return ChordEvent::None;
+        }
+        if is_right {
+            self.right_down = down;
+        } else {
+            self.left_down = down;
+        }
+        self.evaluate_chord()
     }
 
     pub fn on_fn_change(&mut self, down: bool) -> ChordEvent {
@@ -162,7 +236,10 @@ mod macos_impl {
 
     use tauri::{AppHandle, Emitter, Manager};
 
-    use super::{ChordEvent, ModifierChordDetector, has_input_monitoring_permission};
+    use super::{
+        ChordEvent, K_CG_EVENT_FLAG_MASK_SECONDARY_FN, ModifierChordDetector, chord_flag_masks,
+        chord_state_from_flags, has_input_monitoring_permission,
+    };
     use crate::screenbot::shortcut::{ChordModifier, ScreenBotShortcut};
     use crate::screenbot::{ScreenBotController, trigger_capture_internal};
     use crate::window::SCREENBOT_WINDOW_LABEL;
@@ -185,7 +262,7 @@ mod macos_impl {
     const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFFFFFE;
     const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFFFFFF;
     const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
-    const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
+    const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 
     type CGEventTapProxy = *mut c_void;
     type CGEventRef = *mut c_void;
@@ -211,8 +288,10 @@ mod macos_impl {
             user_info: *mut c_void,
         ) -> CFMachPortRef;
         fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+        fn CGEventGetFlags(event: CGEventRef) -> u64;
         fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
         fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+        fn CGEventSourceFlagsState(state_id: i32) -> u64;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -247,12 +326,26 @@ mod macos_impl {
             .is_some_and(|store| store.dictation_uses_fn())
     }
 
+    fn is_shortcut_recording(app: &AppHandle) -> bool {
+        app.try_state::<crate::shortcuts::ShortcutsStore>()
+            .is_some_and(|store| store.get().recording)
+    }
+
     fn dispatch_event(app: &AppHandle, ev: ChordEvent) {
         match ev {
             ChordEvent::TriggerScreenBot => {
+                if is_shortcut_recording(app) {
+                    return;
+                }
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = trigger_capture_internal(&handle).await;
+                    if let Err(err) = trigger_capture_internal(&handle).await {
+                        tracing::warn!(
+                            code = %err.code,
+                            "ScreenBot shortcut capture trigger failed: {}",
+                            err.message
+                        );
+                    }
                 });
             }
             ChordEvent::FnPressed | ChordEvent::FnReleased => {
@@ -320,38 +413,41 @@ mod macos_impl {
         let cfg = controller.current_shortcut_config();
         let keycode =
             unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u16;
+        let flags = unsafe { CGEventGetFlags(event) };
 
         let Ok(mut det) = ctx.detector.lock() else {
             return event;
         };
 
         if let ScreenBotShortcut::Chord { modifier } = cfg.shortcut {
-            let (left_kc, right_kc) = keycodes_for(modifier);
-            if keycode == left_kc || keycode == right_kc {
-                let left_down = unsafe {
-                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, left_kc)
+            let (mut left_down, mut right_down) = chord_state_from_flags(modifier, flags);
+            let (_, _, generic_mask) = chord_flag_masks(modifier);
+            // Fallback for virtual/non-standard drivers that set only the generic modifier mask
+            // without the per-side `NX_DEVICE*` bits.
+            if !left_down && !right_down && (flags & generic_mask) != 0 {
+                let (left_kc, right_kc) = keycodes_for(modifier);
+                left_down = unsafe {
+                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, left_kc)
                 };
-                let right_down = unsafe {
-                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, right_kc)
+                right_down = unsafe {
+                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, right_kc)
                 };
-                let ev1 = det.on_modifier_change(modifier, modifier, false, left_down);
-                let ev2 = det.on_modifier_change(modifier, modifier, true, right_down);
+            }
+            let ev = det.on_chord_flags(modifier, left_down, right_down);
+            if ev != ChordEvent::None {
                 drop(det);
-                if ev1 != ChordEvent::None {
-                    dispatch_event(&ctx.app, ev1);
-                } else if ev2 != ChordEvent::None {
-                    dispatch_event(&ctx.app, ev2);
-                }
+                dispatch_event(&ctx.app, ev);
                 return event;
             }
         }
 
-        if (cfg.watch_fn || fn_dictation_bound(&ctx.app)) && keycode == KC_FN {
-            let fn_down =
-                unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, KC_FN) };
-            let ev = det.on_fn_change(fn_down);
-            drop(det);
-            dispatch_event(&ctx.app, ev);
+        if cfg.watch_fn || fn_dictation_bound(&ctx.app) {
+            let fn_down = (flags & K_CG_EVENT_FLAG_MASK_SECONDARY_FN) != 0;
+            if keycode == KC_FN || (det.fn_down && !fn_down) {
+                let ev = det.on_fn_change(fn_down);
+                drop(det);
+                dispatch_event(&ctx.app, ev);
+            }
         }
 
         event
@@ -392,6 +488,9 @@ mod macos_impl {
             }
             return true;
         }
+        tracing::warn!(
+            "ScreenBot CGEventTapCreate returned null; falling back to 50ms HID modifier poll"
+        );
         unsafe {
             drop(Box::from_raw(ctx_ptr));
         }
@@ -421,26 +520,29 @@ mod macos_impl {
                 continue;
             };
             let cfg = controller.current_shortcut_config();
+            let flags =
+                unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
             if let ScreenBotShortcut::Chord { modifier } = cfg.shortcut {
                 let (left_kc, right_kc) = keycodes_for(modifier);
-                let left_down = unsafe {
-                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, left_kc)
-                };
-                let right_down = unsafe {
-                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, right_kc)
-                };
-                let ev1 = detector.on_modifier_change(modifier, modifier, false, left_down);
-                let ev2 = detector.on_modifier_change(modifier, modifier, true, right_down);
-                if ev1 != ChordEvent::None {
-                    dispatch_event(&app, ev1);
-                } else if ev2 != ChordEvent::None {
-                    dispatch_event(&app, ev2);
+                let (flag_left, flag_right) = chord_state_from_flags(modifier, flags);
+                let left_down = flag_left
+                    || unsafe {
+                        CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, left_kc)
+                    };
+                let right_down = flag_right
+                    || unsafe {
+                        CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, right_kc)
+                    };
+                let ev = detector.on_chord_flags(modifier, left_down, right_down);
+                if ev != ChordEvent::None {
+                    dispatch_event(&app, ev);
                 }
             }
             if cfg.watch_fn || fn_dictation_bound(&app) {
-                let fn_down = unsafe {
-                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, KC_FN)
-                };
+                let fn_down = (flags & K_CG_EVENT_FLAG_MASK_SECONDARY_FN) != 0
+                    || unsafe {
+                        CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, KC_FN)
+                    };
                 let ev = detector.on_fn_change(fn_down);
                 if ev != ChordEvent::None {
                     dispatch_event(&app, ev);

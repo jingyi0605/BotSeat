@@ -133,6 +133,36 @@ fn parse_shortcut(raw: &str, platform: ShortcutPlatform) -> Result<ParsedShortcu
             key: "DOUBLE_COMMAND".to_string(),
         });
     }
+    if trimmed.eq_ignore_ascii_case("DoubleOption") {
+        return Ok(ParsedShortcut {
+            cmd: false,
+            ctrl: false,
+            alt: true,
+            shift: false,
+            meta: false,
+            key: "DOUBLE_OPTION".to_string(),
+        });
+    }
+    if trimmed.eq_ignore_ascii_case("DoubleShift") {
+        return Ok(ParsedShortcut {
+            cmd: false,
+            ctrl: false,
+            alt: false,
+            shift: true,
+            meta: false,
+            key: "DOUBLE_SHIFT".to_string(),
+        });
+    }
+    if trimmed.eq_ignore_ascii_case("DoubleControl") {
+        return Ok(ParsedShortcut {
+            cmd: false,
+            ctrl: true,
+            alt: false,
+            shift: false,
+            meta: false,
+            key: "DOUBLE_CONTROL".to_string(),
+        });
+    }
 
     let mut cmd = false;
     let mut ctrl = false;
@@ -197,8 +227,12 @@ fn is_function_key(key: &str) -> bool {
 }
 
 fn canonical_string(parsed: &ParsedShortcut, platform: ShortcutPlatform) -> String {
-    if parsed.key == "DOUBLE_COMMAND" {
-        return "DoubleCommand".to_string();
+    match parsed.key.as_str() {
+        "DOUBLE_COMMAND" => return "DoubleCommand".to_string(),
+        "DOUBLE_OPTION" => return "DoubleOption".to_string(),
+        "DOUBLE_SHIFT" => return "DoubleShift".to_string(),
+        "DOUBLE_CONTROL" => return "DoubleControl".to_string(),
+        _ => {}
     }
     let mut parts = Vec::new();
     match platform {
@@ -258,13 +292,17 @@ pub fn validate_shortcut_binding(
         ));
     }
     let parsed = parse_shortcut(raw_binding, platform).map_err(DesktopError::invalid_input)?;
-    if parsed.key == "DOUBLE_COMMAND" {
+    if matches!(
+        parsed.key.as_str(),
+        "DOUBLE_COMMAND" | "DOUBLE_OPTION" | "DOUBLE_SHIFT" | "DOUBLE_CONTROL"
+    ) {
+        let label = canonical_string(&parsed, platform);
         if action == "screenbot" {
-            return Ok("DoubleCommand".to_string());
+            return Ok(label);
         }
-        return Err(DesktopError::invalid_input(
-            "DoubleCommand is reserved exclusively for ScreenBot",
-        ));
+        return Err(DesktopError::invalid_input(format!(
+            "{label} is reserved exclusively for ScreenBot"
+        )));
     }
 
     // 1. OS reserved key guards

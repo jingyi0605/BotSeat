@@ -69,6 +69,26 @@ export function KeyboardSection({
       }
       const combo = formatKeyboardEventToBinding(event);
       if (!combo) return;
+      if (recordingAction === "screenbot" && bridge.setScreenBotShortcut) {
+        void bridge
+          .setScreenBotShortcut(
+            { kind: "accelerator", accelerator: combo },
+            screenbotStatus?.watchFn ?? false,
+          )
+          .then(async (nextStatus) => {
+            onScreenbotStatusUpdate(nextStatus);
+            const nextShortcuts = await bridge.setShortcut("screenbot", nextStatus.displayLabel);
+            onShortcutsUpdate(nextShortcuts);
+            setShortcutError(null);
+            setRecordingAction(null);
+            onRecordingChange?.(false);
+            void bridge.setShortcutRecording(false);
+          })
+          .catch((err) => {
+            setShortcutError(formatDesktopError(err, t("settingsShortcutErrorHeading")));
+          });
+        return;
+      }
       void bridge
         .setShortcut(recordingAction, combo)
         .then((next) => {
@@ -84,7 +104,14 @@ export function KeyboardSection({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [recordingAction, bridge, onShortcutsUpdate, onRecordingChange]);
+  }, [
+    recordingAction,
+    bridge,
+    onShortcutsUpdate,
+    onScreenbotStatusUpdate,
+    onRecordingChange,
+    screenbotStatus,
+  ]);
 
   if (!shortcuts) return null;
 
@@ -145,6 +172,28 @@ export function KeyboardSection({
                 size="xs"
                 onClick={() => {
                   setShortcutError(null);
+                  const defaultPayload =
+                    detectShortcutPlatform() === "macos"
+                      ? ({ kind: "chord", modifier: "command" } as const)
+                      : ({ kind: "accelerator", accelerator: "Ctrl+Shift+2" } as const);
+                  if (bridge.setScreenBotShortcut) {
+                    void bridge
+                      .setScreenBotShortcut(defaultPayload, screenbotStatus?.watchFn ?? false)
+                      .then(async (nextStatus) => {
+                        onScreenbotStatusUpdate(nextStatus);
+                        const nextShortcuts = await bridge.setShortcut(
+                          "screenbot",
+                          defaultScreenbotKey,
+                        );
+                        onShortcutsUpdate(nextShortcuts);
+                      })
+                      .catch((err) =>
+                        setShortcutError(
+                          formatDesktopError(err, t("settingsShortcutErrorHeading")),
+                        ),
+                      );
+                    return;
+                  }
                   void bridge
                     .setShortcut("screenbot", defaultScreenbotKey)
                     .then(onShortcutsUpdate)

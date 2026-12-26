@@ -1347,6 +1347,7 @@ pub fn screenbot_shortcut_set(
     let in_app = shortcuts_store.get().bindings;
     let status =
         controller.set_shortcut(shortcut, watch_fn, &in_app, ShortcutPlatform::current())?;
+    let _ = shortcuts_store.set_binding("screenbot", Some(status.display_label.clone()));
     sync_global_shortcut(&app);
     Ok(status)
 }
@@ -1470,6 +1471,44 @@ mod tests {
         );
         assert_eq!(
             detector.on_modifier_change(ChordModifier::Command, ChordModifier::Command, true, true),
+            ChordEvent::TriggerScreenBot
+        );
+        // Switching target from Command to Shift resets prior chord state immediately.
+        let (l_shift_only_l, l_shift_only_r) = macos_tap::chord_state_from_flags(
+            ChordModifier::Shift,
+            macos_tap::K_CG_EVENT_FLAG_MASK_SHIFT | macos_tap::NX_DEVICELSHIFTKEYMASK,
+        );
+        assert_eq!((l_shift_only_l, l_shift_only_r), (true, false));
+        assert_eq!(
+            detector.on_chord_flags(ChordModifier::Shift, l_shift_only_l, l_shift_only_r),
+            ChordEvent::None
+        );
+        let (both_shift_l, both_shift_r) = macos_tap::chord_state_from_flags(
+            ChordModifier::Shift,
+            macos_tap::K_CG_EVENT_FLAG_MASK_SHIFT
+                | macos_tap::NX_DEVICELSHIFTKEYMASK
+                | macos_tap::NX_DEVICERSHIFTKEYMASK,
+        );
+        assert_eq!((both_shift_l, both_shift_r), (true, true));
+        assert_eq!(
+            detector.on_chord_flags(ChordModifier::Shift, both_shift_l, both_shift_r),
+            ChordEvent::TriggerScreenBot
+        );
+        // Releasing only one Shift must not re-fire; releasing both re-arms the chord.
+        assert_eq!(
+            detector.on_chord_flags(ChordModifier::Shift, true, false),
+            ChordEvent::None
+        );
+        assert_eq!(
+            detector.on_chord_flags(ChordModifier::Shift, true, true),
+            ChordEvent::None
+        );
+        assert_eq!(
+            detector.on_chord_flags(ChordModifier::Shift, false, false),
+            ChordEvent::None
+        );
+        assert_eq!(
+            detector.on_chord_flags(ChordModifier::Shift, true, true),
             ChordEvent::TriggerScreenBot
         );
         assert_eq!(detector.on_fn_change(true), ChordEvent::FnPressed);
