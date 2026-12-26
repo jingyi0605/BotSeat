@@ -375,16 +375,13 @@ pub fn check_permissions() -> ScreenPermissionsSnapshot {
 pub fn prompt_permission_guidance(permission: &str) {
     match permission {
         "screenRecording" | "screen_recording" => {
-            let granted =
-                unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() };
-            if !granted {
-                let _ = std::process::Command::new("open")
-                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-                    .spawn();
-            }
+            // Trigger the one-time system prompt when not yet granted, then always open the
+            // privacy pane so the button visibly responds and an existing grant can be reviewed.
+            let _ = unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() };
+            open_privacy_pane("Privacy_ScreenCapture");
         }
         "accessibility" => {
-            let trusted = unsafe {
+            let _ = unsafe {
                 let keys = [kAXTrustedCheckOptionPrompt as CFTypeRef];
                 let vals = [kCFBooleanTrue as CFTypeRef];
                 let opts = CFDictionaryCreate(
@@ -403,14 +400,18 @@ pub fn prompt_permission_guidance(permission: &str) {
                     AXIsProcessTrusted()
                 }
             };
-            if !trusted {
-                let _ = std::process::Command::new("open")
-                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-                    .spawn();
-            }
+            open_privacy_pane("Privacy_Accessibility");
         }
         _ => {}
     }
+}
+
+fn open_privacy_pane(anchor: &str) {
+    let _ = std::process::Command::new("open")
+        .arg(format!(
+            "x-apple.systempreferences:com.apple.preference.security?{anchor}"
+        ))
+        .spawn();
 }
 
 pub fn list_displays() -> Result<Vec<DisplayInfo>, CoreError> {
