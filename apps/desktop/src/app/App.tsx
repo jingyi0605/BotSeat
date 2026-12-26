@@ -45,6 +45,15 @@ export function App() {
     if (typeof document !== "undefined") {
       document.documentElement.dataset.hostMode = desktopHost ? "desktop" : "web";
     }
+    if (theme.appearance !== "system" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const syncTheme = () => {
+      applyThemeToDocument(theme);
+      // Refresh the native tint while keeping the window free to follow the OS.
+      if (desktopHost) void hostBridge.setNativeTheme("system");
+    };
+    media.addEventListener?.("change", syncTheme);
+    return () => media.removeEventListener?.("change", syncTheme);
   }, [theme, desktopHost]);
 
   const handleLocale = (locale: Locale) => {

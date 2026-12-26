@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
-import { Languages, Moon, Sun } from "lucide-react";
+import { Languages, Monitor, Moon, Sun } from "lucide-react";
 import { IconButton } from "../ui/Button";
-import { translate, type AppMessageKey } from "../../i18n";
+import { translate, translateVars } from "../../i18n";
 import type { AppearanceMode, Locale } from "../../lib/theme";
 
 export interface EntryChromeProps {
@@ -24,6 +24,12 @@ export interface EntryControlsProps {
   className?: string;
 }
 
+const appearanceModes = {
+  dark: { icon: Moon, label: "entryThemeDark", next: "light" },
+  light: { icon: Sun, label: "entryThemeLight", next: "system" },
+  system: { icon: Monitor, label: "entryThemeAuto", next: "dark" },
+} as const;
+
 /** Appearance + language toggles shared by the page header and the sign-in sheet. */
 export function EntryControls({
   locale,
@@ -32,20 +38,22 @@ export function EntryControls({
   onChangeAppearance,
   className,
 }: EntryControlsProps) {
-  const t = (key: AppMessageKey) => translate(locale, key);
-  const isDark = appearance === "dark";
+  const { icon: ThemeIcon, label, next } = appearanceModes[appearance];
   return (
     <div className={`flex items-center gap-1.5 ${className ?? ""}`}>
       <IconButton
-        label={t("toggleAppearance")}
+        label={translateVars(locale, "toggleAppearance", {
+          current: translate(locale, label),
+          next: translate(locale, appearanceModes[next].label),
+        })}
         variant="glass"
         size="sm"
-        onClick={() => onChangeAppearance(isDark ? "light" : "dark")}
+        onClick={() => onChangeAppearance(next)}
       >
-        {isDark ? <Sun strokeWidth={1.75} /> : <Moon strokeWidth={1.75} />}
+        <ThemeIcon strokeWidth={1.75} />
       </IconButton>
       <IconButton
-        label={t("toggleLanguage")}
+        label={translate(locale, "toggleLanguage")}
         variant="glass"
         size="sm"
         onClick={() => onChangeLocale(locale === "zh-CN" ? "en-US" : "zh-CN")}

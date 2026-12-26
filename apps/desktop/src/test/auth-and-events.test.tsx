@@ -674,6 +674,47 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     expect(mockApi.getAuthConfig).toHaveBeenCalledTimes(1);
   });
 
+  it("cycles the entry theme and follows system changes only in Auto", async ({ onTestFinished }) => {
+    const media = Object.assign(new EventTarget(), { matches: true });
+    vi.stubGlobal("matchMedia", () => media);
+    const desktop = vi.spyOn(hostBridge, "isDesktop", "get").mockReturnValue(true);
+    const nativeTheme = vi.spyOn(hostBridge, "setNativeTheme").mockResolvedValue();
+    const hosted = vi.spyOn(hostBridge, "isHostedWeb", "get").mockReturnValue(false);
+    const read = vi.spyOn(hostBridge, "readPrefs").mockResolvedValue({
+      ...DEFAULT_HOST_PREFS, theme: "dark", locale: "en-US",
+    });
+    const write = vi.spyOn(hostBridge, "writePrefs").mockResolvedValue(DEFAULT_HOST_PREFS);
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      desktop.mockRestore();
+      nativeTheme.mockRestore();
+      hosted.mockRestore();
+      read.mockRestore();
+      write.mockRestore();
+    });
+
+    render(<App />);
+    const root = document.documentElement;
+    const toggle = (await screen.findAllByRole("button", { name: "Dark theme · Switch to Light" }))[0];
+    fireEvent.click(toggle);
+    expect(root.dataset.theme).toBe("light");
+    expect(toggle).toHaveAccessibleName("Light theme · Switch to Auto");
+    fireEvent.click(toggle);
+    expect(write).toHaveBeenLastCalledWith({ theme: "system" });
+    expect(toggle).toHaveAccessibleName("Auto theme · Switch to Dark");
+    expect(root.dataset.theme).toBe("dark");
+    nativeTheme.mockClear();
+    media.matches = false;
+    media.dispatchEvent(new Event("change"));
+    expect(root.dataset.theme).toBe("light");
+    expect(nativeTheme).toHaveBeenCalledExactlyOnceWith("system");
+    fireEvent.click(toggle);
+    expect(write).toHaveBeenLastCalledWith({ theme: "dark" });
+    media.dispatchEvent(new Event("change"));
+    expect(root.dataset.theme).toBe("dark");
+    expect(nativeTheme).toHaveBeenLastCalledWith("dark");
+  });
+
   it("keeps the component gallery out of the entry header and workspace menu", async ({ onTestFinished }) => {
     const hosted = vi.spyOn(hostBridge, "isHostedWeb", "get").mockReturnValue(false);
     const saveProfile = vi.spyOn(hostBridge, "writeLastProfile").mockImplementation(() => {});

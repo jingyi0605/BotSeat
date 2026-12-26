@@ -6,7 +6,9 @@ use objc2_app_kit::{
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow, NSWindowOrderingMode, NSWorkspace,
 };
-use objc2_foundation::{NSNumber, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, ns_string};
+use objc2_foundation::{
+    NSArray, NSNumber, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, ns_string,
+};
 use tauri::WebviewWindow;
 use tracing::{info, warn};
 
@@ -84,9 +86,13 @@ pub fn apply_window_backing(
                     } else {
                         GlassVariant::Regular
                     };
-                    if let Some(glass_view) =
-                        create_liquid_glass_view(bounds, variant, 0.0, is_overlay, None)
-                    {
+                    if let Some(glass_view) = create_liquid_glass_view(
+                        bounds,
+                        variant,
+                        0.0,
+                        is_overlay,
+                        &ns_window.effectiveAppearance(),
+                    ) {
                         set_view_identifier(&glass_view, GLASS_ROOT_ID);
                         glass_view.setAutoresizingMask(
                             NSAutoresizingMaskOptions::ViewWidthSizable
@@ -178,7 +184,7 @@ pub fn sync_regions(
                         region.variant,
                         rect.corner_radius,
                         region_is_overlay,
-                        None,
+                        &ns_window.effectiveAppearance(),
                     ) {
                         set_view_identifier(&view, &id_tag);
                         insert_below_webview(&content_view, &view);
@@ -213,7 +219,7 @@ pub fn apply_window_theme(window: &WebviewWindow, theme: GlassThemeMode) -> Desk
             };
             ns_window.setAppearance(appearance.as_deref());
             if let Some(content_view) = ns_window.contentView() {
-                update_tagged_glass_tint(&content_view, theme);
+                update_tagged_glass_tint(&content_view, &ns_window.effectiveAppearance());
             }
         })
         .map_err(|e| DesktopError::glass(format!("Failed to apply macOS appearance: {e}")))
@@ -224,7 +230,7 @@ fn create_liquid_glass_view(
     variant: GlassVariant,
     corner_radius: f64,
     is_overlay: bool,
-    theme: Option<GlassThemeMode>,
+    appearance: &NSAppearance,
 ) -> Option<Retained<NSView>> {
     let cls = AnyClass::get(c"NSGlassEffectView")?;
     // SAFETY: `NSGlassEffectView` inherits from `NSView` on macOS 26+. We check
@@ -256,40 +262,42 @@ fn create_liquid_glass_view(
         }
 
         if !is_overlay {
-            apply_glass_tint(&view, theme.unwrap_or(GlassThemeMode::Light));
+            apply_glass_tint(&view, appearance);
         }
 
         Some(view)
     }
 }
 
-/// Applies a restrained porcelain/obsidian tint to main-window NSGlassEffectView
-/// (matching Apple Notes / Finder sidebar legibility over vibrant wallpapers).
-fn apply_glass_tint(view: &NSView, theme: GlassThemeMode) {
+/// AppKit resolves both explicit and inherited appearances to the same two tints.
+fn glass_tint(appearance: &NSAppearance) -> Retained<NSColor> {
+    let dark = ns_string!("NSAppearanceNameDarkAqua");
+    let names = NSArray::from_slice(&[ns_string!("NSAppearanceNameAqua"), dark]);
+    if appearance
+        .bestMatchFromAppearancesWithNames(&names)
+        .as_deref()
+        == Some(dark)
+    {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.085, 0.10, 0.38)
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.97, 0.975, 0.985, 0.34)
+    }
+}
+
+fn apply_glass_tint(view: &NSView, appearance: &NSAppearance) {
     let tint_sel = sel!(setTintColor:);
     let responds: Bool = unsafe { msg_send![view, respondsToSelector: tint_sel] };
     if !responds.as_bool() {
         return;
     }
 
-    let tint: Option<Retained<NSColor>> = match theme {
-        GlassThemeMode::Light => Some(NSColor::colorWithSRGBRed_green_blue_alpha(
-            0.97, 0.975, 0.985, 0.34,
-        )),
-        GlassThemeMode::Dark => Some(NSColor::colorWithSRGBRed_green_blue_alpha(
-            0.08, 0.085, 0.10, 0.38,
-        )),
-        GlassThemeMode::System => Some(NSColor::colorWithSRGBRed_green_blue_alpha(
-            0.97, 0.975, 0.985, 0.24,
-        )),
-    };
-
+    let tint = glass_tint(appearance);
     unsafe {
-        let _: () = msg_send![view, setTintColor: tint.as_deref()];
+        let _: () = msg_send![view, setTintColor: &*tint];
     }
 }
 
-fn update_tagged_glass_tint(content_view: &NSView, theme: GlassThemeMode) {
+fn update_tagged_glass_tint(content_view: &NSView, appearance: &NSAppearance) {
     let subviews = content_view.subviews();
     let count = subviews.count();
     for idx in 0..count {
@@ -298,7 +306,7 @@ fn update_tagged_glass_tint(content_view: &NSView, theme: GlassThemeMode) {
         if let Some(id_str) = id
             && id_str.to_string() == GLASS_ROOT_ID
         {
-            apply_glass_tint(&subview, theme);
+            apply_glass_tint(&subview, appearance);
         }
     }
 }
@@ -395,6 +403,23 @@ fn set_webview_draws_background(view: &NSView, draws_background: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_uses_the_same_two_tints_for_standard_and_vibrant_appearances() {
+        let tint = |name: &NSString| glass_tint(&NSAppearance::appearanceNamed(name).unwrap());
+        let dark = tint(ns_string!("NSAppearanceNameDarkAqua"));
+        let light = tint(ns_string!("NSAppearanceNameAqua"));
+        assert_eq!(
+            dark,
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.085, 0.10, 0.38)
+        );
+        assert_eq!(
+            light,
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.97, 0.975, 0.985, 0.34)
+        );
+        assert_eq!(tint(ns_string!("NSAppearanceNameVibrantDark")), dark);
+        assert_eq!(tint(ns_string!("NSAppearanceNameVibrantLight")), light);
+    }
 
     #[test]
     fn probes_live_macos_version_and_liquid_glass_class() {
