@@ -386,15 +386,19 @@ pub fn html_to_markdown(html: &str) -> (String, String) {
         return (title, stripped);
     }
 
-    // Preserve JSON-LD blocks before removing <script> tags
+    // Preserve compact JSON-LD blocks before removing <script> tags, skipping massive hydration blobs
+    const MAX_JSON_LD_TOTAL_CHARS: usize = 4_000;
     let mut json_ld_blocks = Vec::new();
+    let mut json_ld_chars = 0usize;
     if let Ok(re_ld) = Regex::new(
         r#"(?is)<script[^>]+type\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>"#,
     ) {
         for cap in re_ld.captures_iter(html) {
             if let Some(m) = cap.get(1) {
                 let s = m.as_str().trim();
-                if !s.is_empty() {
+                let len = s.chars().count();
+                if !s.is_empty() && json_ld_chars.saturating_add(len) <= MAX_JSON_LD_TOTAL_CHARS {
+                    json_ld_chars += len;
                     json_ld_blocks.push(s.to_owned());
                 }
             }
@@ -402,11 +406,13 @@ pub fn html_to_markdown(html: &str) -> (String, String) {
     }
 
     let mut work = html.to_owned();
-    // Strip script, style, noscript, hidden elements
+    // Strip comments, script, style, noscript, svg, and hidden elements
     for pat in [
+        r"(?is)<!--.*?-->",
         r"(?is)<script\b[^>]*>.*?</script>",
         r"(?is)<style\b[^>]*>.*?</style>",
         r"(?is)<noscript\b[^>]*>.*?</noscript>",
+        r"(?is)<svg\b[^>]*>.*?</svg>",
         r#"(?is)<[^>]+style\s*=\s*["'][^"']*display\s*:\s*none[^"']*["'][^>]*>.*?</[^>]+>"#,
     ] {
         if let Ok(re) = Regex::new(pat) {

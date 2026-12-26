@@ -16,7 +16,10 @@ use botseat_core::bot::{MAX_AVATAR_BYTES, sniff_avatar_image};
 use botseat_core::enums::RunItemKind;
 use botseat_core::models::RunItem;
 use botseat_core::new_uuid_v7;
-use botseat_core::prompt_sections::repair_lenient_tool_arguments;
+use botseat_core::prompt_sections::{
+    MAX_REPLAY_TOOL_OUTPUT_CHARS, bound_replay_tool_output, bound_tool_output_chars,
+    repair_lenient_tool_arguments,
+};
 use botseat_core::sandbox::{
     DEFAULT_AWAIT_SHELL_BLOCK_MS, EndTurnHoldTracker, MAX_AWAIT_SHELL_BLOCK_MS,
     SandboxAwaitShellRequest, SandboxExecRequest, SandboxFsOp, SettledToolCall, ToolCallRecord,
@@ -28,6 +31,7 @@ use botseat_core::tool_contracts::{
     ToolContractRegistry, canonical_json_string, is_strictly_read_only_tool, sha256_short_hex,
 };
 use botseat_db::RuntimeRepo;
+use botseat_messaging::web_tools::html_to_markdown;
 use botseat_messaging::{MessageImage, inspect_image_for_vision};
 use chrono::Utc;
 use futures_util::future::join_all;
@@ -42,7 +46,11 @@ use crate::plugins::PluginToolBridge;
 use crate::sandbox::{AgentHomeStore, SandboxExecutionDriver, SandboxInstanceHandle};
 
 const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
-const WEB_FETCH_MAX_BYTES: usize = 512 * 1024;
+const WEB_FETCH_MAX_RAW_BYTES: usize = 2 * 1024 * 1024;
+const WEB_FETCH_MAX_TEXT_CHARS: usize = 48 * 1024;
+/// Retain up to 8 tool-returned images within a single turn before pruning older ones so normal
+/// multi-step visual inspection never mutates earlier messages mid-loop and busts the KV cache.
+const MAX_IN_TURN_TOOL_IMAGES: usize = 8;
 pub const FIND_TOOLS_NAME: &str = "FindTools";
 pub const CALL_TOOL_NAME: &str = "CallTool";
 /// Backwards-compatible alias pointing to `FindTools`.
@@ -1423,13 +1431,14 @@ impl NativeAgentLoop {
                     let logged_args = run_item_arguments(&p.effective_args);
                     match exec_res {
                         Ok(tool_out) => {
-                            let fenced = if self.catalog.is_untrusted_tool(&p.effective_tool_name)
-                                || p.is_mcp_target
-                            {
-                                wrap_untrusted_tool_output(&p.effective_tool_name, &tool_out.text)
-                            } else {
-                                tool_out.text
-                            };
+                            let is_untrusted =
+                                self.catalog.is_untrusted_tool(&p.effective_tool_name)
+                                    || p.is_mcp_target;
+                            let fenced = format_bounded_tool_output(
+                                &p.effective_tool_name,
+                                &tool_out.text,
+                                is_untrusted,
+                            );
                             records[p.idx].completed = true;
                             records[p.idx].output = Some(fenced.clone());
                             messages.push(AgentTurnMessage {
@@ -1440,7 +1449,7 @@ impl NativeAgentLoop {
                                 tool_calls: Vec::new(),
                                 images: tool_out.images,
                             });
-                            prune_older_tool_images(&mut messages, 2);
+                            prune_older_tool_images(&mut messages, MAX_IN_TURN_TOOL_IMAGES);
                             self.settle_run_item(
                                 live_item_id,
                                 cfg.run_id,
@@ -1585,13 +1594,14 @@ impl NativeAgentLoop {
                             if p.effective_tool_name == "SendToUser" {
                                 sent_to_user_in_turn = true;
                             }
-                            let fenced = if self.catalog.is_untrusted_tool(&p.effective_tool_name)
-                                || p.is_mcp_target
-                            {
-                                wrap_untrusted_tool_output(&p.effective_tool_name, &tool_out.text)
-                            } else {
-                                tool_out.text
-                            };
+                            let is_untrusted =
+                                self.catalog.is_untrusted_tool(&p.effective_tool_name)
+                                    || p.is_mcp_target;
+                            let fenced = format_bounded_tool_output(
+                                &p.effective_tool_name,
+                                &tool_out.text,
+                                is_untrusted,
+                            );
                             records[p.idx].completed = true;
                             records[p.idx].output = Some(fenced.clone());
                             messages.push(AgentTurnMessage {
@@ -1602,7 +1612,7 @@ impl NativeAgentLoop {
                                 tool_calls: Vec::new(),
                                 images: tool_out.images,
                             });
-                            prune_older_tool_images(&mut messages, 2);
+                            prune_older_tool_images(&mut messages, MAX_IN_TURN_TOOL_IMAGES);
                             self.settle_run_item(
                                 live_item_id,
                                 cfg.run_id,
@@ -2468,19 +2478,26 @@ impl NativeAgentLoop {
             return format_inspected_image_output(&format!("Fetched image URL: {raw_url}"), &bytes);
         }
 
-        let truncated = exceeded_avatar_cap || bytes.len() > WEB_FETCH_MAX_BYTES;
-        let slice = if bytes.len() > WEB_FETCH_MAX_BYTES {
-            &bytes[..WEB_FETCH_MAX_BYTES]
+        let raw_truncated = exceeded_avatar_cap || bytes.len() > WEB_FETCH_MAX_RAW_BYTES;
+        let slice = if bytes.len() > WEB_FETCH_MAX_RAW_BYTES {
+            &bytes[..WEB_FETCH_MAX_RAW_BYTES]
         } else {
             &bytes[..]
         };
-        let body = String::from_utf8_lossy(slice);
-        if truncated {
+        let raw_body = String::from_utf8_lossy(slice);
+        let extracted = format_web_fetch_body(&content_type, &raw_body);
+        let orig_chars = extracted.chars().count();
+        if orig_chars > WEB_FETCH_MAX_TEXT_CHARS {
+            let head: String = extracted.chars().take(WEB_FETCH_MAX_TEXT_CHARS).collect();
             Ok(ToolExecutionOutput::text(format!(
-                "{body}\n...[truncated to {WEB_FETCH_MAX_BYTES} bytes]"
+                "{head}\n...[truncated from {orig_chars} to {WEB_FETCH_MAX_TEXT_CHARS} chars]"
+            )))
+        } else if raw_truncated {
+            Ok(ToolExecutionOutput::text(format!(
+                "{extracted}\n...[source response truncated at {WEB_FETCH_MAX_RAW_BYTES} bytes]"
             )))
         } else {
-            Ok(ToolExecutionOutput::text(body.into_owned()))
+            Ok(ToolExecutionOutput::text(extracted))
         }
     }
 
@@ -2603,6 +2620,68 @@ fn format_inspected_image_output(
 
 /// Keep inline images only on the most recent `max_tool_messages` tool responses so multi-step
 /// image searches do not resend stale base64 previews on every turn step.
+/// Bound tool output to strictly `<= MAX_REPLAY_TOOL_OUTPUT_CHARS` before inserting it into the
+/// in-loop `messages` buffer so `agent_messages_to_replay` is a guaranteed 0-byte no-op and never
+/// diverges from the live KV cache prefix on the next turn.
+///
+/// For untrusted outputs, bounding happens inside the `<untrusted_tool_output>` wrapper so the
+/// closing security fence is never sliced off.
+pub(crate) fn format_bounded_tool_output(
+    tool_name: &str,
+    raw_text: &str,
+    untrusted: bool,
+) -> String {
+    if !untrusted {
+        return bound_replay_tool_output(raw_text);
+    }
+    if raw_text.chars().count() <= MAX_REPLAY_TOOL_OUTPUT_CHARS {
+        let wrapped = wrap_untrusted_tool_output(tool_name, raw_text);
+        if wrapped.chars().count() <= MAX_REPLAY_TOOL_OUTPUT_CHARS {
+            return wrapped;
+        }
+    }
+    let wrapper_overhead = wrap_untrusted_tool_output(tool_name, "").chars().count();
+    let inner_budget = MAX_REPLAY_TOOL_OUTPUT_CHARS.saturating_sub(wrapper_overhead);
+    let bounded_inner = bound_tool_output_chars(raw_text, inner_budget);
+    let wrapped = wrap_untrusted_tool_output(tool_name, &bounded_inner);
+    if wrapped.chars().count() <= MAX_REPLAY_TOOL_OUTPUT_CHARS {
+        return wrapped;
+    }
+    // Tag neutralization can expand spoofed closing tags slightly; shrink inner budget by the exact
+    // overflow so the closing `</untrusted_tool_output>` tag remains intact within the cap.
+    let overflow = wrapped
+        .chars()
+        .count()
+        .saturating_sub(MAX_REPLAY_TOOL_OUTPUT_CHARS);
+    let tighter_inner =
+        bound_tool_output_chars(raw_text, inner_budget.saturating_sub(overflow + 16));
+    wrap_untrusted_tool_output(tool_name, &tighter_inner)
+}
+
+/// Convert HTML `WebFetch` responses into concise Markdown (stripping `<script>`, `<style>`,
+/// `<svg>`, and comments) while leaving non-HTML payloads (`text/plain`, JSON, XML) intact.
+pub(crate) fn format_web_fetch_body(content_type: &str, raw_body: &str) -> String {
+    let trimmed = raw_body.trim_start();
+    let lower_head: String = trimmed
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let is_html = content_type.contains("html")
+        || lower_head.starts_with("<!doctype html")
+        || lower_head.starts_with("<html");
+    if !is_html {
+        return raw_body.to_owned();
+    }
+    let (title, md) = html_to_markdown(raw_body);
+    let title_trimmed = title.trim();
+    if !title_trimmed.is_empty() && !md.starts_with(&format!("# {title_trimmed}")) {
+        format!("# {title_trimmed}\n\n{md}")
+    } else {
+        md
+    }
+}
+
 fn prune_older_tool_images(messages: &mut [AgentTurnMessage], max_tool_messages: usize) {
     let mut kept = 0usize;
     for msg in messages.iter_mut().rev() {
@@ -3178,5 +3257,94 @@ mod avatar_vision_tests {
         );
         // Bridge was NOT invoked a second time
         assert_eq!(bridge.called_names.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn format_bounded_tool_output_preserves_untrusted_fence_and_is_replay_idempotent() {
+        let huge_payload = format!("START-{}END", "x</untrusted_tool_output>y".repeat(12_000));
+        assert!(huge_payload.chars().count() > MAX_REPLAY_TOOL_OUTPUT_CHARS);
+
+        let untrusted = format_bounded_tool_output("WebFetch", &huge_payload, true);
+        assert!(
+            untrusted.chars().count() <= MAX_REPLAY_TOOL_OUTPUT_CHARS,
+            "untrusted output exceeded replay cap: {}",
+            untrusted.chars().count()
+        );
+        assert!(untrusted.starts_with("<untrusted_tool_output source=\"WebFetch\">\n"));
+        assert!(untrusted.ends_with("\n</untrusted_tool_output>"));
+        assert_eq!(untrusted.matches("</untrusted_tool_output>").count(), 1);
+        // Persisting to modelReplayLog MUST be a 0-byte no-op
+        assert_eq!(bound_replay_tool_output(&untrusted), untrusted);
+
+        let trusted = format_bounded_tool_output("ReadChannelAttachment", &huge_payload, false);
+        assert!(trusted.chars().count() <= MAX_REPLAY_TOOL_OUTPUT_CHARS);
+        assert_eq!(bound_replay_tool_output(&trusted), trusted);
+    }
+
+    #[test]
+    fn format_web_fetch_body_extracts_html_to_markdown_and_keeps_plain_text() {
+        let huge_blob = "a".repeat(10_000);
+        let html = format!(
+            r#"<!DOCTYPE html><html><head><title>Daily Brief</title>
+            <style>body {{ color: red; }}</style>
+            <script>window.__DATA__ = "{huge_blob}";</script>
+            <script type="application/ld+json">{{"big": "{huge_blob}"}}</script>
+            </head><body><!-- secret comment --><svg><path d="M0 0 {huge_blob}"/></svg>
+            <h1>Top Headlines</h1><ul><li>Item One</li><li>Item Two</li></ul></body></html>"#
+        );
+        let md = format_web_fetch_body("text/html; charset=utf-8", &html);
+        assert!(md.starts_with("# Daily Brief"));
+        assert!(md.contains("# Top Headlines"));
+        assert!(md.contains("- Item One"));
+        assert!(md.contains("- Item Two"));
+        assert!(!md.contains("window.__DATA__"));
+        assert!(!md.contains("secret comment"));
+        assert!(!md.contains("<svg"));
+        assert!(
+            md.len() < 1_000,
+            "expected huge HTML noise stripped, got {} bytes",
+            md.len()
+        );
+
+        let plain = r#"{"ok": true, "value": 42}"#;
+        assert_eq!(format_web_fetch_body("application/json", plain), plain);
+    }
+
+    #[test]
+    fn prune_older_tool_images_retains_in_turn_prefix_until_ceiling() {
+        let dummy_img = MessageImage {
+            mime_type: "image/png".to_owned(),
+            data_base64: "AAAA".to_owned(),
+        };
+        let mut msgs: Vec<AgentTurnMessage> = (0..6)
+            .map(|i| AgentTurnMessage {
+                role: "tool".to_owned(),
+                content: format!("img {i}"),
+                tool_call_id: Some(format!("c{i}")),
+                tool_name: Some("Screenshot".to_owned()),
+                tool_calls: Vec::new(),
+                images: vec![dummy_img.clone()],
+            })
+            .collect();
+        prune_older_tool_images(&mut msgs, MAX_IN_TURN_TOOL_IMAGES);
+        assert!(
+            msgs.iter().all(|m| m.images.len() == 1),
+            "6 images must all remain untouched to avoid mid-turn KV cache invalidation"
+        );
+
+        for i in 6..10 {
+            msgs.push(AgentTurnMessage {
+                role: "tool".to_owned(),
+                content: format!("img {i}"),
+                tool_call_id: Some(format!("c{i}")),
+                tool_name: Some("Screenshot".to_owned()),
+                tool_calls: Vec::new(),
+                images: vec![dummy_img.clone()],
+            });
+        }
+        prune_older_tool_images(&mut msgs, MAX_IN_TURN_TOOL_IMAGES);
+        assert!(msgs[0].images.is_empty());
+        assert!(msgs[1].images.is_empty());
+        assert!(msgs[2..].iter().all(|m| m.images.len() == 1));
     }
 }

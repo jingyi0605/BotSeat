@@ -1201,3 +1201,651 @@ async fn scheduled_once_delivers_idempotent_channel_message_and_completes_outcom
     assert_eq!(msgs.len(), 1);
     assert!(msgs[0].content.contains("15:00 standup meeting"));
 }
+
+#[tokio::test]
+async fn cache_opt_first_change_diff_oversized_tool_replay_and_user_tz_stability() {
+    use botseat_core::prompt_sections::MAX_REPLAY_TOOL_OUTPUT_CHARS;
+
+    let pool = create_isolated_pool().await;
+    let huge_body = format!("SKILL-HEAD-{}SKILL-TAIL", "LinePayloadData".repeat(12_000));
+    assert!(huge_body.chars().count() > MAX_REPLAY_TOOL_OUTPUT_CHARS);
+
+    let llm_state = RecordingLlmState::default();
+    let huge_for_route = huge_body.clone();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(mock_chat_completions))
+        .route(
+            "/api/internal/tools/call",
+            post(move |Json(body): Json<Value>| {
+                let payload = huge_for_route.clone();
+                async move {
+                    let tool = body["toolName"].as_str().unwrap_or("");
+                    Json(json!({
+                        "ok": true,
+                        "tool": tool,
+                        "skill": {
+                            "id": "routines",
+                            "body": payload
+                        }
+                    }))
+                }
+            }),
+        )
+        .with_state(llm_state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let now = Utc::now();
+    InferenceProviderRepo::new(pool.clone())
+        .upsert(&InferenceProvider {
+            id: "mock-openai".to_owned(),
+            display_name: "Mock OpenAI".to_owned(),
+            api_format: InferenceApiFormat::OpenaiCompletions.as_str().to_owned(),
+            base_url: format!("http://{addr}/v1"),
+            auth_kind: "api_key".to_owned(),
+            credentials_enc: None,
+            models_json: json!(["mock-gpt"]),
+            is_custom: true,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    ModelSettingsRepo::new(pool.clone())
+        .save_inference_selection(&InferenceSelectionSettings {
+            provider_id: "mock-openai".to_owned(),
+            model_id: "mock-gpt".to_owned(),
+            reasoning: "off".to_owned(),
+            context_window_limit: None,
+            compaction_threshold_percent: None,
+        })
+        .await
+        .unwrap();
+
+    let bot_id = new_uuid_v7();
+    let bot = Bot {
+        id: bot_id,
+        owner_user_id: "local-owner".to_owned(),
+        name: "CacheBot".to_owned(),
+        title: None,
+        description: None,
+        instructions: "You are CacheBot.".to_owned(),
+        voice: None,
+        icon: None,
+        color: None,
+        named_by: None,
+        is_primary: true,
+        status: BotStatus::Active,
+        onboarding_status: "ready".to_owned(),
+        space_type: SpaceType::Personal,
+        enterprise_lifecycle: EnterpriseLifecycle::Active,
+        freeze_reason: None,
+        ownership_epoch: 1,
+        environment_mode: "none".to_owned(),
+        target_computer_id: None,
+        required_isolation_rank: 0,
+        default_working_directory: None,
+        inference_config: None,
+        drafting_policy: json!({}),
+        template_recipe: None,
+        notify_level: "every_message".to_owned(),
+        preferences: json!({}),
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+    };
+    let (_, channel_id) = Spec005BotRepo::new(pool.clone())
+        .create_bot_with_dm(&bot)
+        .await
+        .unwrap();
+    let chat_repo = Spec005ChatRepo::new(pool.clone());
+    let routine_repo = Spec005RoutineRepo::new(pool.clone());
+    let mem_repo = Spec005MemoryRepo::new(pool.clone());
+
+    // Seed 6 baseline memories before Turn 1 so Layer 1 freezes all of them.
+    for i in 1..=6 {
+        mem_repo
+            .add_memory_fact(&AddMemoryInput {
+                bot_id: Some(bot_id),
+                owner_user_id: "local-owner".to_owned(),
+                scope: MemoryScope::Agent,
+                tier: MemoryTier::Profile,
+                visibility_class: MemoryVisibility::PersonalPrivate,
+                fact: format!("Baseline preference item {i} frozen in Layer 1"),
+                logical_id: None,
+                importance: 80.0,
+                origin: "owner".to_owned(),
+                source: "chat".to_owned(),
+                run_id: None,
+                ownership_epoch: 1,
+                actor_user_id: Some("local-owner".to_owned()),
+                reason: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Seed a user-timezone cron routine initially stamped with Asia/Singapore.
+    let routine = routine_repo
+        .create_routine(&CreateRoutineInput {
+            bot_id: Some(bot_id),
+            channel_id: Some(channel_id),
+            executor_bot_id: Some(bot_id),
+            slug: "morning-brief".to_owned(),
+            name: "每日早报".to_owned(),
+            prompt: "Summarize morning news.".to_owned(),
+            schedule_kind: RoutineScheduleKind::Cron,
+            cron_expression: Some("0 8 * * *".to_owned()),
+            interval_seconds: None,
+            timezone_mode: "owner_tz".to_owned(),
+            timezone: Some("Asia/Singapore".to_owned()),
+            trigger_config: json!({}),
+            enabled: true,
+            next_run_at: Some(now + chrono::Duration::hours(6)),
+        })
+        .await
+        .unwrap();
+
+    let runtime = Arc::new(RoutedModelRuntime::new(
+        pool.clone(),
+        RoutedModelRuntimeConfig {
+            is_enterprise: false,
+            space_id: "personal".to_owned(),
+            enterprise_id: None,
+            hub_url: None,
+            hub_instance_token: None,
+            auth_secret: b"test-secret".to_vec(),
+            pi_bridge_socket_path: None,
+            pi_bridge_lease_provider: None,
+        },
+    ));
+    let executor = DaemonBotRunExecutor::new(pool.clone(), runtime)
+        .with_internal_voice_callback(format!("http://{addr}"), Some("tok".to_owned()));
+
+    {
+        let mut q = llm_state.responses.lock().unwrap();
+        // Turn 1 Step 1 -> triggers oversized ReadSkill tool output
+        q.push(sse_tool_call_response(
+            "call_oversized_skill",
+            "CallTool",
+            r#"{"namespace":"builtin","tool":"ReadSkill","arguments":{"id":"routines"}}"#,
+        ));
+        // Turn 1 Step 2 -> finishes Turn 1
+        q.push(sse_text_response("Processed oversized skill output."));
+        // Turn 2 -> receives first-time memory diff and replays Turn 1
+        q.push(sse_text_response("Acknowledged memory delta."));
+    }
+
+    // --- Turn 1 ---
+    let u1 = chat_repo
+        .send_user_message_atomic(channel_id, "Read routines skill", None, None, None)
+        .await
+        .unwrap()
+        .message;
+    executor
+        .execute_bot_turn(BotTurnRequest {
+            run_id: new_uuid_v7(),
+            bot_id,
+            channel_id,
+            user_message_id: Some(u1.id),
+            delivery_id: None,
+            origin: "user".to_owned(),
+            payload: json!({}),
+        })
+        .await
+        .unwrap();
+
+    // Between Turn 1 and Turn 2:
+    // (a) Add 1 new memory (first change since Layer 1 freeze!)
+    mem_repo
+        .add_memory_fact(&AddMemoryInput {
+            bot_id: Some(bot_id),
+            owner_user_id: "local-owner".to_owned(),
+            scope: MemoryScope::Agent,
+            tier: MemoryTier::Profile,
+            visibility_class: MemoryVisibility::PersonalPrivate,
+            fact: "Target prompt cache hit rate is above 95 percent".to_owned(),
+            logical_id: None,
+            importance: 80.0,
+            origin: "owner".to_owned(),
+            source: "chat".to_owned(),
+            run_id: None,
+            ownership_epoch: 1,
+            actor_user_id: Some("local-owner".to_owned()),
+            reason: None,
+        })
+        .await
+        .unwrap();
+    // (b) Flip user-timezone routine's detected IANA zone Asia/Singapore -> Asia/Shanghai (same next_run_at)
+    sqlx::query("UPDATE routines SET timezone = 'Asia/Shanghai' WHERE id = $1")
+        .bind(routine.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // --- Turn 2 ---
+    let u2 = chat_repo
+        .send_user_message_atomic(channel_id, "Confirm cache settings", None, None, None)
+        .await
+        .unwrap()
+        .message;
+    executor
+        .execute_bot_turn(BotTurnRequest {
+            run_id: new_uuid_v7(),
+            bot_id,
+            channel_id,
+            user_message_id: Some(u2.id),
+            delivery_id: None,
+            origin: "user".to_owned(),
+            payload: json!({}),
+        })
+        .await
+        .unwrap();
+
+    let bodies = llm_state.recorded_bodies.lock().unwrap().clone();
+    assert_eq!(
+        bodies.len(),
+        3,
+        "expected 2 steps in Turn 1 + 1 step in Turn 2"
+    );
+
+    // 1. Oversized tool output MUST be bounded in-loop (Turn 1 Step 2) AND match Turn 2 replay byte-for-byte!
+    let t1_step2_msgs = bodies[1]["messages"].as_array().unwrap();
+    let t2_msgs = bodies[2]["messages"].as_array().unwrap();
+    let t1_tool_content = t1_step2_msgs.iter().find(|m| m["role"] == "tool").unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let t2_tool_content = t2_msgs.iter().find(|m| m["role"] == "tool").unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        t1_tool_content.chars().count() <= MAX_REPLAY_TOOL_OUTPUT_CHARS,
+        "in-loop tool output must be bounded to <= MAX_REPLAY_TOOL_OUTPUT_CHARS"
+    );
+    assert_eq!(
+        t1_tool_content, t2_tool_content,
+        "oversized tool output MUST replay byte-identically between Turn 1 and Turn 2"
+    );
+    // Entire Turn 1 Step 2 prefix (system + user1 + assistant_tool_call + tool_result) MUST be byte-identical in Turn 2!
+    assert_eq!(
+        &t1_step2_msgs[..],
+        &t2_msgs[..t1_step2_msgs.len()],
+        "full Layer 0+1+2 prefix must stay 100% byte-identical across turns even with oversized tool outputs"
+    );
+
+    // 2. First-time memory change after Layer 1 freeze MUST emit compact LCS diff (not full replacement)!
+    let t2_user_msg = t2_msgs.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        t2_user_msg.contains("## Memory (changed lines only)"),
+        "first-time change after Layer 1 freeze must use compact LCS diff, got:\n{t2_user_msg}"
+    );
+    assert!(t2_user_msg.contains("Target prompt cache hit rate is above 95 percent"));
+    assert!(
+        !t2_user_msg.contains("Baseline preference item 1 frozen in Layer 1"),
+        "compact LCS diff must NOT re-emit unchanged Layer 1 baseline memories"
+    );
+
+    // 3. User-timezone routine flipping Asia/Singapore -> Asia/Shanghai MUST NOT re-emit <automation_status>!
+    assert!(
+        !t2_user_msg.contains("<automation_status>"),
+        "equivalent UTC-offset user timezone flip must not spuriously re-emit <automation_status>, got:\n{t2_user_msg}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires an existing Magpie /v1/chat/completions service on 127.0.0.1:3425 and internet access"]
+async fn live_magpie_cache_hit_and_web_fetch_verification() {
+    use botseat_core::prompt_sections::MAX_REPLAY_TOOL_OUTPUT_CHARS;
+    use sqlx::Row;
+
+    let pool = create_isolated_pool().await;
+    let now = Utc::now();
+
+    InferenceProviderRepo::new(pool.clone())
+        .upsert(&InferenceProvider {
+            id: "magpie-local".to_owned(),
+            display_name: "magpie".to_owned(),
+            api_format: InferenceApiFormat::OpenaiCompletions.as_str().to_owned(),
+            base_url: "http://127.0.0.1:3425/v1".to_owned(),
+            auth_kind: "none".to_owned(),
+            credentials_enc: None,
+            models_json: json!(["auto/deepseek-v4.1-flash"]),
+            is_custom: true,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    ModelSettingsRepo::new(pool.clone())
+        .save_inference_selection(&InferenceSelectionSettings {
+            provider_id: "magpie-local".to_owned(),
+            model_id: "auto/deepseek-v4.1-flash".to_owned(),
+            reasoning: "off".to_owned(),
+            context_window_limit: None,
+            compaction_threshold_percent: None,
+        })
+        .await
+        .unwrap();
+
+    let bot_id = new_uuid_v7();
+    let bot = Bot {
+        id: bot_id,
+        owner_user_id: "local-owner".to_owned(),
+        name: "LiveCacheVerifier".to_owned(),
+        title: None,
+        description: None,
+        instructions: "You are a concise assistant. Follow instructions strictly.".to_owned(),
+        voice: None,
+        icon: None,
+        color: None,
+        named_by: None,
+        is_primary: true,
+        status: BotStatus::Active,
+        onboarding_status: "ready".to_owned(),
+        space_type: SpaceType::Personal,
+        enterprise_lifecycle: EnterpriseLifecycle::Active,
+        freeze_reason: None,
+        ownership_epoch: 1,
+        environment_mode: "none".to_owned(),
+        target_computer_id: None,
+        required_isolation_rank: 0,
+        default_working_directory: None,
+        inference_config: None,
+        drafting_policy: json!({}),
+        template_recipe: None,
+        notify_level: "every_message".to_owned(),
+        preferences: json!({}),
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+    };
+    let (_, channel_id) = Spec005BotRepo::new(pool.clone())
+        .create_bot_with_dm(&bot)
+        .await
+        .unwrap();
+    let chat_repo = Spec005ChatRepo::new(pool.clone());
+    let routine_repo = Spec005RoutineRepo::new(pool.clone());
+    let mem_repo = Spec005MemoryRepo::new(pool.clone());
+
+    for i in 1..=6 {
+        mem_repo
+            .add_memory_fact(&AddMemoryInput {
+                bot_id: Some(bot_id),
+                owner_user_id: "local-owner".to_owned(),
+                scope: MemoryScope::Agent,
+                tier: MemoryTier::Profile,
+                visibility_class: MemoryVisibility::PersonalPrivate,
+                fact: format!("Live baseline memory fact #{i} frozen in Layer 1"),
+                logical_id: None,
+                importance: 80.0,
+                origin: "owner".to_owned(),
+                source: "chat".to_owned(),
+                run_id: None,
+                ownership_epoch: 1,
+                actor_user_id: Some("local-owner".to_owned()),
+                reason: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let routine = routine_repo
+        .create_routine(&CreateRoutineInput {
+            bot_id: Some(bot_id),
+            channel_id: Some(channel_id),
+            executor_bot_id: Some(bot_id),
+            slug: "live-morning-brief".to_owned(),
+            name: "每日新闻早报".to_owned(),
+            prompt: "Summarize news.".to_owned(),
+            schedule_kind: RoutineScheduleKind::Cron,
+            cron_expression: Some("0 8 * * *".to_owned()),
+            interval_seconds: None,
+            timezone_mode: "owner_tz".to_owned(),
+            timezone: Some("Asia/Singapore".to_owned()),
+            trigger_config: json!({}),
+            enabled: true,
+            next_run_at: Some(now + chrono::Duration::hours(6)),
+        })
+        .await
+        .unwrap();
+
+    let runtime = Arc::new(RoutedModelRuntime::new(
+        pool.clone(),
+        RoutedModelRuntimeConfig {
+            is_enterprise: false,
+            space_id: "personal".to_owned(),
+            enterprise_id: None,
+            hub_url: None,
+            hub_instance_token: None,
+            auth_secret: b"live-verify-secret".to_vec(),
+            pi_bridge_socket_path: None,
+            pi_bridge_lease_provider: None,
+        },
+    ));
+    let executor = DaemonBotRunExecutor::new(pool.clone(), Arc::clone(&runtime));
+
+    // --- Turn 1: Live WebFetch of https://www.bbc.com/news ---
+    let m1 = chat_repo
+        .send_user_message_atomic(
+            channel_id,
+            "Use WebFetch on https://www.bbc.com/news and list 3 top headlines in one short sentence each.",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    let run1_id = new_uuid_v7();
+    executor
+        .execute_bot_turn(BotTurnRequest {
+            run_id: run1_id,
+            bot_id,
+            channel_id,
+            delivery_id: None,
+            user_message_id: Some(m1.id),
+            origin: "user".to_owned(),
+            payload: json!({}),
+        })
+        .await
+        .unwrap();
+
+    // Mutate memory (first-time Layer 1 diff) + flip routine timezone Asia/Singapore -> Asia/Shanghai
+    mem_repo
+        .add_memory_fact(&AddMemoryInput {
+            bot_id: Some(bot_id),
+            owner_user_id: "local-owner".to_owned(),
+            scope: MemoryScope::Agent,
+            tier: MemoryTier::Profile,
+            visibility_class: MemoryVisibility::PersonalPrivate,
+            fact: "Owner prefers 3-bullet concise news summaries".to_owned(),
+            logical_id: None,
+            importance: 85.0,
+            origin: "owner".to_owned(),
+            source: "chat".to_owned(),
+            run_id: None,
+            ownership_epoch: 1,
+            actor_user_id: Some("local-owner".to_owned()),
+            reason: None,
+        })
+        .await
+        .unwrap();
+    sqlx::query("UPDATE routines SET timezone = 'Asia/Shanghai' WHERE id = $1")
+        .bind(routine.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // --- Turn 2: Follow-up turn (no tools) ---
+    let m2 = chat_repo
+        .send_user_message_atomic(
+            channel_id,
+            "Without calling any tools, which of those 3 headlines is most significant? Answer in 2 sentences.",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    let run2_id = new_uuid_v7();
+    executor
+        .execute_bot_turn(BotTurnRequest {
+            run_id: run2_id,
+            bot_id,
+            channel_id,
+            delivery_id: None,
+            user_message_id: Some(m2.id),
+            origin: "user".to_owned(),
+            payload: json!({}),
+        })
+        .await
+        .unwrap();
+
+    // --- Turn 3: Second follow-up turn (no tools) ---
+    let m3 = chat_repo
+        .send_user_message_atomic(
+            channel_id,
+            "Without calling any tools, summarize your previous answer in 12 words.",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .message;
+    let run3_id = new_uuid_v7();
+    executor
+        .execute_bot_turn(BotTurnRequest {
+            run_id: run3_id,
+            bot_id,
+            channel_id,
+            delivery_id: None,
+            user_message_id: Some(m3.id),
+            origin: "user".to_owned(),
+            payload: json!({}),
+        })
+        .await
+        .unwrap();
+
+    // Also wait briefly so any spawned background memory-learning calls settle
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+
+    // Inspect real WebFetch output length from run_items
+    let fetch_rows = sqlx::query(
+        r#"
+        SELECT payload->>'toolName' AS tool_name, length(COALESCE(payload->>'output', '')) AS out_chars
+        FROM run_items
+        WHERE run_id = $1 AND kind = 'tool'
+        ORDER BY sequence ASC
+        "#,
+    )
+    .bind(run1_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for r in &fetch_rows {
+        let name: String = r.try_get("tool_name").unwrap_or_default();
+        let chars: i32 = r.try_get("out_chars").unwrap_or(0);
+        println!("[LIVE-VERIFY] Turn1 tool={name} output_chars={chars}");
+        assert!(
+            (chars as usize) <= MAX_REPLAY_TOOL_OUTPUT_CHARS,
+            "tool output exceeded replay cap: {chars}"
+        );
+        if name == "WebFetch" {
+            assert!(
+                chars < 60_000,
+                "WebFetch HTML-to-Markdown output should be compact (<60k chars vs old 400k raw HTML), got {chars}"
+            );
+        }
+    }
+
+    // Inspect real model_usage_records returned by live magpie-local
+    let usage_rows = sqlx::query(
+        r#"
+        SELECT run_id, capability, input_tokens, cache_read_tokens, output_tokens
+        FROM model_usage_records
+        ORDER BY created_at ASC
+        "#,
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut turn2_hit = 0.0_f64;
+    let mut turn3_hit = 0.0_f64;
+    for (i, r) in usage_rows.iter().enumerate() {
+        let rid: Option<Uuid> = r.try_get("run_id").unwrap_or(None);
+        let cap: String = r.try_get("capability").unwrap_or_default();
+        let inp: i64 = r
+            .try_get::<Option<i64>, _>("input_tokens")
+            .unwrap_or(None)
+            .unwrap_or(0);
+        let cr: i64 = r
+            .try_get::<Option<i64>, _>("cache_read_tokens")
+            .unwrap_or(None)
+            .unwrap_or(0);
+        let out: i64 = r
+            .try_get::<Option<i64>, _>("output_tokens")
+            .unwrap_or(None)
+            .unwrap_or(0);
+        let pct = if inp > 0 {
+            100.0 * (cr as f64) / (inp as f64)
+        } else {
+            0.0
+        };
+        let label = if rid == Some(run1_id) {
+            "turn1"
+        } else if rid == Some(run2_id) {
+            "turn2"
+        } else if rid == Some(run3_id) {
+            "turn3"
+        } else {
+            "other"
+        };
+        println!(
+            "[LIVE-VERIFY] call#{i} {label} cap={cap} input={inp} cache_read={cr} miss={} hit={pct:.2}% output={out}",
+            inp - cr
+        );
+        if rid == Some(run2_id) && cap == "chat" {
+            turn2_hit = pct;
+        }
+        if rid == Some(run3_id) && cap == "chat" {
+            turn3_hit = pct;
+        }
+    }
+    assert!(
+        turn2_hit >= 90.0,
+        "Expected live magpie Turn 2 cache hit >= 90%, got {turn2_hit:.2}%"
+    );
+    assert!(
+        turn3_hit >= 95.0,
+        "Expected live magpie Turn 3 cache hit >= 95%, got {turn3_hit:.2}%"
+    );
+
+    // Inspect Turn 2 userContent in context_sessions.prompt_snapshot
+    let snap: Value = sqlx::query_scalar(
+        "SELECT prompt_snapshot FROM context_sessions WHERE bot_id = $1 AND scope_id = $2",
+    )
+    .bind(bot_id)
+    .bind(channel_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let t2_user_content = snap["modelReplayLog"][1]["userContent"]
+        .as_str()
+        .unwrap_or_default();
+    println!(
+        "[LIVE-VERIFY] Turn2 userContent chars={} has_compact_mem_diff={} has_automation_status={}",
+        t2_user_content.len(),
+        t2_user_content.contains("## Memory (changed lines only)"),
+        t2_user_content.contains("<automation_status>")
+    );
+    assert!(t2_user_content.contains("## Memory (changed lines only)"));
+    assert!(!t2_user_content.contains("Live baseline memory fact #1"));
+    assert!(!t2_user_content.contains("<automation_status>"));
+}

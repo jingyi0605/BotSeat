@@ -472,14 +472,25 @@ fn strip_json_fence(s: &str) -> &str {
     }
 }
 
-/// Truncate long tool output deterministically when storing in `modelReplayLog`.
-pub fn bound_replay_tool_output(text: &str) -> String {
+/// Deterministically bound a tool output string to strictly `<= max_chars` Unicode scalar values
+/// (preserving both head and tail context around an explicit truncation marker).
+///
+/// Strictly idempotent: calling `bound_tool_output_chars(&bound_tool_output_chars(s, n), n)`
+/// always returns the exact same bytes, guaranteeing zero prefix drift between in-loop messages
+/// and persisted `modelReplayLog` entries.
+pub fn bound_tool_output_chars(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
-    if count <= MAX_REPLAY_TOOL_OUTPUT_CHARS {
+    if count <= max_chars {
         return text.to_owned();
     }
-    let head_len = (MAX_REPLAY_TOOL_OUTPUT_CHARS * 2) / 3;
-    let tail_len = MAX_REPLAY_TOOL_OUTPUT_CHARS.saturating_sub(head_len);
+    let marker = format!("\n[...truncated {count} chars...]\n");
+    let marker_len = marker.chars().count();
+    if max_chars <= marker_len {
+        return text.chars().take(max_chars).collect();
+    }
+    let content_budget = max_chars - marker_len;
+    let head_len = (content_budget * 2) / 3;
+    let tail_len = content_budget.saturating_sub(head_len);
     let head: String = text.chars().take(head_len).collect();
     let tail: String = text
         .chars()
@@ -489,7 +500,12 @@ pub fn bound_replay_tool_output(text: &str) -> String {
         .chars()
         .rev()
         .collect();
-    format!("{head}\n[...truncated {count} chars...]\n{tail}")
+    format!("{head}{marker}{tail}")
+}
+
+/// Truncate long tool output deterministically when storing in `modelReplayLog`.
+pub fn bound_replay_tool_output(text: &str) -> String {
+    bound_tool_output_chars(text, MAX_REPLAY_TOOL_OUTPUT_CHARS)
 }
 
 #[cfg(test)]
@@ -643,5 +659,25 @@ mod tests {
         assert_eq!(merged["archiveId"], "arch-1");
         assert_eq!(merged["throughSequence"], 42);
         assert!(merged["sectionReceipts"]["automations"].is_object());
+    }
+
+    #[test]
+    fn bound_replay_tool_output_is_strictly_bounded_and_idempotent() {
+        let huge = format!("HEAD-{}TAIL", "中文字符abc123".repeat(25_000));
+        assert!(huge.chars().count() > MAX_REPLAY_TOOL_OUTPUT_CHARS);
+
+        let once = bound_replay_tool_output(&huge);
+        assert!(
+            once.chars().count() <= MAX_REPLAY_TOOL_OUTPUT_CHARS,
+            "bounded output exceeded cap: {}",
+            once.chars().count()
+        );
+        assert!(once.starts_with("HEAD-"));
+        assert!(once.ends_with("TAIL"));
+        assert!(once.contains("[...truncated "));
+
+        // Calling a second time on persistence MUST be a 0-byte no-op
+        let twice = bound_replay_tool_output(&once);
+        assert_eq!(once, twice);
     }
 }

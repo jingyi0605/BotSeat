@@ -97,7 +97,14 @@ fn format_routine_schedule_summary(r: &Routine) -> String {
     match r.schedule_kind.as_str() {
         "cron" => {
             let expr = r.cron_expression.as_deref().unwrap_or("* * * * *");
-            let tz = r.timezone.as_deref().unwrap_or("owner_tz");
+            // Keep user-timezone routines invariant across equivalent UTC-offset client detections
+            // (e.g. Asia/Shanghai vs Asia/Singapore) since Layer 3 <timestamp> already carries the
+            // active owner timezone; fixed-timezone routines continue to show their explicit IANA zone.
+            let tz = if r.timezone_mode == "fixed" {
+                r.timezone.as_deref().unwrap_or("owner_tz")
+            } else {
+                "user_tz"
+            };
             format!("cron({expr}, {tz})")
         }
         "interval" => format!("every {}s", r.interval_seconds.unwrap_or(3600)),
@@ -3148,7 +3155,18 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     let prev_still_in_replay = snapshot_state
                         .latest_section_sha_in_replay(session_epoch, key)
                         .is_some();
-                    let prev_text = if prev_still_in_replay {
+                    // On the first change to a section after Layer 1 freeze, no Layer 3 delta is
+                    // in `model_replay_log` yet, while the frozen Layer 1 baseline IS still visible
+                    // and its exact render is held in `section_receipts` (`receipt.sha == base`).
+                    // If a prior Layer 3 delta slid out of the 40-turn replay window, `receipt.sha`
+                    // no longer equals `frozen_baseline_sha`, so we safely fall back to full replacement.
+                    let prev_matches_frozen_layer1 = !prev_still_in_replay
+                        && frozen_baseline_sha.is_some_and(|base| {
+                            snapshot_state.section_receipts.get(key).is_some_and(|r| {
+                                r.compaction_epoch == session_epoch && r.sha == base
+                            })
+                        });
+                    let prev_text = if prev_still_in_replay || prev_matches_frozen_layer1 {
                         snapshot_state
                             .section_receipts
                             .get(key)

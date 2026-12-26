@@ -16,6 +16,7 @@ use botseat_core::memory::{
 };
 use botseat_core::models::MemoryFact;
 use botseat_db::{AddMemoryInput, Spec005MemoryRepo};
+use botseat_messaging::PromptCacheHints;
 use sqlx::PgPool;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -63,7 +64,13 @@ pub async fn run_turn_memory_extraction(
         reasoning_override: None,
         voice_stream: None,
         preview_publisher: None,
-        cache_hints: None,
+        cache_hints: Some(PromptCacheHints {
+            cache_key: Some(format!("botseat:memory-extract:{}", req.bot_id)),
+            layer0_system_chars: Some(MEMORY_EXTRACTION_SYSTEM_PROMPT.len()),
+            enable_breakpoints: true,
+            compaction_epoch: None,
+            frozen_prefix_sha: None,
+        }),
     });
     let _ = run_turn_memory_extraction_with_provider(pool, provider, wakeup, req).await;
 }
