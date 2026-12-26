@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { Languages, Moon, Sun } from "lucide-react";
-import { Button, IconButton } from "../ui";
+import { Button, IconButton } from "../ui/Button";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { AppearanceMode, Locale } from "../../lib/theme";
 

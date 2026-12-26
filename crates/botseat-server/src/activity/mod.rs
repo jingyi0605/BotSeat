@@ -138,11 +138,32 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
             // Expired check
             if status == "expired" || expires_at.is_some_and(|exp| exp <= Utc::now()) {
                 sqlx::query(
-                    "UPDATE approval_requests SET status = 'expired', updated_at = now() WHERE id = $1",
+                    "UPDATE approval_requests SET status = 'expired', read_lease_digest = NULL, updated_at = now() WHERE id = $1",
                 )
                 .bind(approval_id)
                 .execute(&mut *tx)
                 .await?;
+                if let Some(msg_id) = message_id {
+                    let _ = sqlx::query(
+                        r#"
+                        UPDATE channel_messages
+                        SET metadata = jsonb_set(
+                                COALESCE(metadata, '{}'::jsonb),
+                                '{cardState}',
+                                CASE
+                                    WHEN COALESCE(metadata->>'type', '') = 'external-draft' THEN '"dismissed"'::jsonb
+                                    ELSE '"rejected"'::jsonb
+                                END,
+                                true
+                            ),
+                            updated_at = now()
+                        WHERE id = $1
+                        "#,
+                    )
+                    .bind(msg_id)
+                    .execute(&mut *tx)
+                    .await;
+                }
                 tx.commit().await?;
                 return Err(ApiError::conflict(
                     "approval_expired",

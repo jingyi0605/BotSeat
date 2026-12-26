@@ -124,6 +124,8 @@ pub struct FrozenToolPlan {
     /// True when the bot has at least one authorized `ready` file-transfer connection supporting download.
     #[serde(default)]
     pub has_file_download: bool,
+    #[serde(default)]
+    pub has_messages: bool,
 }
 
 /// Authoritative Tier 1 direct tool names (excluding conditional sandbox/search/channel guards).
@@ -158,7 +160,12 @@ pub const TIER2_PRELOADED_TOOLS: &[&str] = &[
 
 /// Read-only tools safe to execute concurrently within a multi-call batch.
 pub const READ_ONLY_SAFE_TOOLS: &[&str] = &[
+    "ChatItems",
+    "CheckIMessagePermissions",
     "CheckSubagent",
+    "FetchIMessageAttachment",
+    "FindContacts",
+    "FindIMessageChats",
     "FindTools",
     "GetCredentialProviderStatus",
     "GetEnterpriseTemplate",
@@ -166,6 +173,7 @@ pub const READ_ONLY_SAFE_TOOLS: &[&str] = &[
     "GetPlugin",
     "GetTokenUsage",
     "GetUserLocation",
+    "IMessageActivity",
     "ListAgents",
     "ListCredentials",
     "ListDir",
@@ -182,6 +190,7 @@ pub const READ_ONLY_SAFE_TOOLS: &[&str] = &[
     "RecallMemory",
     "Screenshot",
     "SearchEnterpriseTemplates",
+    "SearchIMessages",
     "SearchPlugins",
     "WebFetch",
     "WebSearch",
@@ -382,20 +391,13 @@ impl ToolContractRegistry {
     }
 }
 
-/// Deferred platform features (`FP-093` macOS iMessage bridge, `FP-094` macOS Contacts bridge)
-/// intentionally omitted from the active tool catalog. Any direct lookup or call must return
-/// an explicit `tool_unsupported` response rather than falling through to 404 or sandbox errors.
-pub const DEFERRED_UNSUPPORTED_TOOLS: &[&str] = &[
-    "ChatItems",
-    "CheckIMessagePermissions",
-    "FetchIMessageAttachment",
-    "FindContacts",
-    "FindIMessageChats",
-    "IMessageActivity",
-    "ReadIMessages",
-    "SearchIMessages",
-    "SendIMessage",
-];
+/// Legacy or intentionally unsupported tool names that must return an explicit `tool_unsupported`
+/// response rather than falling through to 404 or sandbox errors.
+///
+/// The 8 `FP-093`/`FP-094` macOS Messages & Contacts tools (`FindIMessageChats`, `ChatItems`,
+/// `SearchIMessages`, `IMessageActivity`, `FetchIMessageAttachment`, `CheckIMessagePermissions`,
+/// `FindContacts`, `SendIMessage`) are routed end to end in `Spec 013.2` and removed from here.
+pub const DEFERRED_UNSUPPORTED_TOOLS: &[&str] = &["ReadIMessages"];
 
 /// Return true if `tool_name` is one of the deferred built-in tools (`FP-093`/`FP-094`).
 ///
@@ -435,6 +437,8 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     // Tier 3 builtin
     "AddMcpServer",
     "AuthenticateMcpServer",
+    "ChatItems",
+    "CheckIMessagePermissions",
     "CheckSubagent",
     "CloseOutcome",
     "CopyFromBox",
@@ -446,12 +450,16 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "DisconnectChannel",
     "DownloadFile",
     "DraftExternalMessage",
+    "FetchIMessageAttachment",
+    "FindContacts",
+    "FindIMessageChats",
     "GetCredentialProviderStatus",
     "GetMcpServerStatus",
     "GetPlugin",
     "GetTokenUsage",
     "GetUserLocation",
     "HostScreen",
+    "IMessageActivity",
     "InstallPlugin",
     "ListAgents",
     "ListCredentials",
@@ -470,7 +478,9 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "RequestCredentialReadApproval",
     "RestartMcpServers",
     "RetireMemory",
+    "SearchIMessages",
     "SearchPlugins",
+    "SendIMessage",
     "SetMcpInstructions",
     "SuggestTodo",
     "TrackOutcome",

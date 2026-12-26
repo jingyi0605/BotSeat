@@ -248,6 +248,53 @@ impl PortableArchive {
                 {
                     obj.remove("tsv");
                 }
+                // Spec 013.2 (`m6`): never serialize personal Messages auto-send flags or recipient
+                // allowlist PII into exported Portable Archive JSONL snapshots (import also resets).
+                if table == "host_machines"
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    obj.insert(
+                        "messages_send_without_asking".to_owned(),
+                        Value::Bool(false),
+                    );
+                    obj.insert(
+                        "messages_allowed_recipients".to_owned(),
+                        Value::Array(Vec::new()),
+                    );
+                }
+                // Spec 010.8: Portable Archive MUST NEVER export live personal Slack session
+                // credentials (`secrets_enc`) or session identity/health state. Strip them on
+                // export so archive files contain zero Slack session tokens.
+                if table == "plugin_connections"
+                    && let Some(obj) = val.as_object_mut()
+                    && obj
+                        .get("plugin_key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|pk| pk == "slack-stealth")
+                {
+                    obj.insert("secrets_enc".to_owned(), Value::Null);
+                    obj.insert("status".to_owned(), Value::String("needs_auth".to_owned()));
+                    obj.insert("device_link_state".to_owned(), Value::Null);
+                    obj.insert("poll_lease_owner".to_owned(), Value::Null);
+                    obj.insert("poll_lease_expires_at".to_owned(), Value::Null);
+                    if let Some(cfg) = obj.get_mut("config").and_then(Value::as_object_mut) {
+                        for k in [
+                            "event_cursor",
+                            "sessionHealth",
+                            "sessionExpiredReason",
+                            "sessionExpiredAt",
+                            "teamId",
+                            "workspaceName",
+                            "userId",
+                            "userName",
+                            "workspaceDomain",
+                            "lastVerifiedAt",
+                            "authMethod",
+                        ] {
+                            cfg.remove(k);
+                        }
+                    }
+                }
                 let line = serde_json::to_string(&val)?;
                 buf.extend_from_slice(line.as_bytes());
                 buf.push(b'\n');
@@ -498,6 +545,15 @@ impl PortableArchive {
                     })?
                     .clone();
 
+                // Spec 010.8: Strip personal Slack credentials BEFORE `process_encrypted_column`
+                // so a tampered or foreign-key archive JSONL row for `slack-stealth` can never be
+                // decrypted, re-encrypted, or imported with live session secrets.
+                if table == "plugin_connections"
+                    && row_obj.get("plugin_key").and_then(Value::as_str) == Some("slack-stealth")
+                {
+                    row_obj.insert("secrets_enc".to_owned(), Value::Null);
+                }
+
                 // Re-encrypt or verify encrypted BYTEA columns.
                 for &col in enc_cols {
                     reencrypted_fields += process_encrypted_column(
@@ -515,29 +571,62 @@ impl PortableArchive {
                     row_obj.insert("auth_session_id".to_owned(), Value::Null);
                 }
 
-                // Spec 010.5 (`FP-101`): Portable Archive never embeds live personal device-link
-                // session keys (`session.db`) because cloning Signal ratchet keys causes instant
-                // WhatsApp session revocation. Reset persistent device-link connections to
-                // `needs_auth` and clear stale cursors/leases so the user cleanly re-links on the
-                // target host while keeping account labels, settings, and routines intact.
+                // Spec 013.2: never carry over standing Messages auto-send or per-recipient allowlists
+                // across archive imports so the user must explicitly re-enable trust on the target host.
+                if table == "host_machines" {
+                    row_obj.insert(
+                        "messages_send_without_asking".to_owned(),
+                        Value::Bool(false),
+                    );
+                    row_obj.insert(
+                        "messages_allowed_recipients".to_owned(),
+                        Value::Array(Vec::new()),
+                    );
+                }
+
+                // Spec 010.5 (`FP-101`) & Spec 010.7: Portable Archive never embeds live personal
+                // device-link session keys (`session.db` / Signal account keys) because cloning
+                // ratchet keys causes instant session revocation. Reset persistent device-link
+                // connections to `needs_auth` and clear stale cursors/leases so the user cleanly
+                // re-links on the target host while keeping account labels, settings, and routines intact.
                 if table == "plugin_connections" {
-                    let is_persistent_device_link = row_obj
-                        .get("plugin_key")
-                        .and_then(Value::as_str)
-                        .is_some_and(|pk| pk == "whatsapp")
-                        || row_obj
-                            .get("config")
-                            .and_then(|c| c.get("persistentState"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
+                    let plugin_key_str = row_obj.get("plugin_key").and_then(Value::as_str);
+                    let is_slack = plugin_key_str == Some("slack-stealth");
+                    let is_persistent_device_link = matches!(
+                        plugin_key_str,
+                        Some("whatsapp" | "signal" | "slack-stealth")
+                    ) || row_obj
+                        .get("config")
+                        .and_then(|c| c.get("persistentState"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     if is_persistent_device_link {
                         row_obj.insert("status".to_owned(), Value::String("needs_auth".to_owned()));
                         row_obj.insert("device_link_state".to_owned(), Value::Null);
                         row_obj.insert("poll_lease_owner".to_owned(), Value::Null);
                         row_obj.insert("poll_lease_expires_at".to_owned(), Value::Null);
+                        if is_slack {
+                            row_obj.insert("secrets_enc".to_owned(), Value::Null);
+                        }
                         if let Some(cfg) = row_obj.get_mut("config").and_then(Value::as_object_mut)
                         {
                             cfg.remove("event_cursor");
+                            if is_slack {
+                                for k in [
+                                    "sessionHealth",
+                                    "sessionExpiredReason",
+                                    "sessionExpiredAt",
+                                    "teamId",
+                                    "workspaceName",
+                                    "userId",
+                                    "userName",
+                                    "workspaceDomain",
+                                    "lastVerifiedAt",
+                                    "authMethod",
+                                ] {
+                                    cfg.remove(k);
+                                }
+                            }
                         }
                     }
                 }

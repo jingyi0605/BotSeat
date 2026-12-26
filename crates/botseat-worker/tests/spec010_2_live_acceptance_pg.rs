@@ -308,12 +308,12 @@ async fn live_acceptance_siyuan_ha_codexhost_amap_osm_in_real_bot_chat() {
             ModelToolCall {
                 call_id: "def-find".into(),
                 tool_name: "FindTools".into(),
-                arguments: json!({"tool": "SendIMessage"}),
+                arguments: json!({"tool": "ReadIMessages"}),
             },
             ModelToolCall {
                 call_id: "def-call".into(),
                 tool_name: "CallTool".into(),
-                arguments: json!({"namespace": "contacts", "tool": "FindContacts", "arguments": {"query": "test"}}),
+                arguments: json!({"namespace": "messages", "tool": "ReadIMessages", "arguments": {}}),
             },
         ],
     )
@@ -321,7 +321,7 @@ async fn live_acceptance_siyuan_ha_codexhost_amap_osm_in_real_bot_chat() {
     assert!(def_res["def-find"].contains("tool_unsupported"));
     assert!(def_res["def-call"].contains("tool_unsupported"));
     println!(
-        "[PASS] deferred_tools: FindTools(SendIMessage) & CallTool(FindContacts) -> tool_unsupported"
+        "[PASS] deferred_tools: FindTools(ReadIMessages) & CallTool(ReadIMessages) -> tool_unsupported"
     );
 
     // -------------------------------------------------------------------------

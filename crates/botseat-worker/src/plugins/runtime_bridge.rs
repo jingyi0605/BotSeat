@@ -52,8 +52,9 @@ use botseat_plugins::manifest::{
 };
 use botseat_plugins::mcp_client::{
     DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpCallResult, McpClientError, McpInitializeResult,
-    McpTransport, StdioMcpClient, build_persistent_connector_spec,
-    is_enterprise_whitelisted_persistent_connector, parse_mcp_call_json_content,
+    McpTransport, StdioMcpClient, apply_persistent_connector_secrets,
+    build_persistent_connector_spec, is_enterprise_whitelisted_persistent_connector,
+    parse_mcp_call_json_content,
 };
 use botseat_plugins::openapi::{OpenApiAuthConfig, OpenApiExecutor, OpenApiParsedSpec};
 use botseat_plugins::package_cache::{
@@ -102,6 +103,7 @@ async fn resolve_worker_installed_package_root(
 async fn resolve_worker_plugin_runtime_env(
     supervisor: &PersistentConnectorSupervisor,
     manifest: Option<&PluginManifest>,
+    spec_env: Option<&BTreeMap<String, String>>,
 ) -> Result<BTreeMap<String, String>, CoreError> {
     let Some(m) = manifest else {
         return Ok(BTreeMap::new());
@@ -109,12 +111,21 @@ async fn resolve_worker_plugin_runtime_env(
     if m.runtime_assets.is_empty() || m.key == "whatsapp" {
         return Ok(BTreeMap::new());
     }
-    if std::env::var("BOTSEAT_TEST_DB_EPHEMERAL").as_deref() == Ok("1")
+    let skip_ephemeral_https = std::env::var("BOTSEAT_TEST_DB_EPHEMERAL").as_deref() == Ok("1")
         && m.runtime_assets.iter().all(|a| {
             a.url.starts_with("https://")
                 || a.sources.values().all(|s| s.url.starts_with("https://"))
-        })
-    {
+        });
+    if m.key == "signal" {
+        return botseat_plugins::connectors::signal::resolve_signal_managed_runtime_env(
+            supervisor.plugin_state_root(),
+            &m.runtime_assets,
+            spec_env,
+            skip_ephemeral_https,
+        )
+        .await;
+    }
+    if skip_ephemeral_https {
         return Ok(BTreeMap::new());
     }
     let cache = ManagedRuntimeCache::from_state_root(supervisor.plugin_state_root());
@@ -157,7 +168,8 @@ async fn build_worker_stdio_client(
     let manifest = load_plugin_manifest(repo, &conn.plugin_key).await;
     let plugin_root =
         resolve_worker_installed_package_root(supervisor, repo, &conn.plugin_key).await;
-    let runtime_env = resolve_worker_plugin_runtime_env(supervisor, manifest.as_ref()).await?;
+    let runtime_env =
+        resolve_worker_plugin_runtime_env(supervisor, manifest.as_ref(), None).await?;
     let Some(launch) = resolve_stdio_connector_launch_with_manifest(
         &conn.config,
         conn_def,
@@ -310,12 +322,14 @@ async fn is_enterprise_admitted_private_package(
     is_verified_enterprise_custom_installation(&inst.install_path, &inst.manifest, &inst.sha256)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_supervised_connector_transport(
     supervisor: &Arc<PersistentConnectorSupervisor>,
     repo: &Spec010PluginRepo,
     conn: &PluginConnection,
     conn_def: Option<&PluginConnectorDef>,
     manifest: Option<&PluginManifest>,
+    secrets: &Value,
     allow_stdio: bool,
     timeout: std::time::Duration,
 ) -> Result<Option<SupervisedConnectorTransport>, CoreError> {
@@ -338,7 +352,8 @@ async fn resolve_supervised_connector_transport(
     }
     let plugin_root =
         resolve_worker_installed_package_root(supervisor, repo, &conn.plugin_key).await;
-    // NEVER pass decrypted secrets into `PersistentConnectorSpec` (persisted to `supervisor.json`).
+    // NEVER pass decrypted secrets into `build_template_vars` (persisted to `supervisor.json`);
+    // instead inject them strictly into `spec.secret_env` (`#[serde(skip)]`, memory-only).
     let empty_secrets = json!({});
     let vars = build_template_vars_with_defaults(
         plugin_root.as_deref(),
@@ -357,14 +372,123 @@ async fn resolve_supervised_connector_transport(
         spec.env
             .insert("BOTSEAT_PLUGIN_ROOT".to_owned(), root.display().to_string());
     }
-    for (k, v) in resolve_worker_plugin_runtime_env(supervisor, manifest).await? {
+    for (k, v) in resolve_worker_plugin_runtime_env(supervisor, manifest, Some(&spec.env)).await? {
         spec.env.insert(k, v);
+    }
+    apply_persistent_connector_secrets(&mut spec, conn_def, secrets);
+    if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY {
+        if let Some(api_base) = conn
+            .config
+            .get("slackApiBaseUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("BOTSEAT_SLACK_API_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+        {
+            spec.env.insert("SLACK_API_BASE_URL".to_owned(), api_base);
+        }
+        if let Some(poll_ms) = conn.config.get("slackWatchPollMs").and_then(Value::as_u64) {
+            spec.env
+                .insert("SLACK_WATCH_POLL_MS".to_owned(), poll_ms.to_string());
+        }
     }
     Ok(Some(SupervisedConnectorTransport::new(
         Arc::clone(supervisor),
         spec,
         timeout,
     )))
+}
+
+fn extract_raw_slack_expired_code(msg: &str) -> String {
+    let trimmed = msg.trim();
+    if botseat_plugins::connectors::slack::is_slack_session_expired_code(trimmed) {
+        return trimmed.to_ascii_lowercase();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for code in [
+        "token_revoked",
+        "token_expired",
+        "account_inactive",
+        "not_authed",
+        "ekm_access_denied",
+        "org_login_required",
+        "user_disabled",
+        "team_access_not_granted",
+        "invalid_cookie",
+        "invalid_auth",
+    ] {
+        if lower.contains(code) {
+            return code.to_owned();
+        }
+    }
+    "invalid_auth".to_owned()
+}
+
+async fn mark_worker_slack_connection_expired(
+    pool: &PgPool,
+    supervisor: &PersistentConnectorSupervisor,
+    wakeup: Option<&crate::runtime::WakeupCallback>,
+    conn_id: Uuid,
+    raw_reason: &str,
+) {
+    let repo = Spec010PluginRepo::new(pool.clone());
+    let Ok(Some(conn)) = repo.get_connection(conn_id).await else {
+        return;
+    };
+    let mut cfg = conn.config.clone();
+    if !cfg.is_object() {
+        cfg = json!({});
+    }
+    let safe_reason =
+        botseat_plugins::redactor::redact_text(&extract_raw_slack_expired_code(raw_reason), &[]);
+    cfg["sessionHealth"] = json!("expired");
+    cfg["sessionExpiredReason"] = json!(safe_reason);
+    cfg["sessionExpiredAt"] = json!(Utc::now().to_rfc3339());
+    let friendly = format!(
+        "Slack session expired ({safe_reason}). Reconnect using one-click Chrome import or paste updated xoxc/xoxd tokens."
+    );
+    let _ = supervisor
+        .stop(
+            &conn_id.to_string(),
+            botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY,
+        )
+        .await;
+    let _ = repo
+        .update_connection_state(
+            conn_id,
+            PluginConnectionStatus::NeedsAuth,
+            &cfg,
+            None,
+            Some(&friendly),
+        )
+        .await;
+    if let Ok(mut tx) = pool.begin().await {
+        let _ = botseat_db::EventLogRepo::append_in_tx(
+            &mut tx,
+            &botseat_core::models::NewEvent {
+                topic: botseat_core::event_topics::PLUGIN_CONNECTION_DISCONNECTED.to_owned(),
+                entity_id: Some(conn_id.to_string()),
+                payload: json!({
+                    "connectionId": conn_id,
+                    "pluginKey": botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY,
+                    "status": "needs_auth",
+                    "reason": "session_expired",
+                    "errorCode": safe_reason,
+                }),
+            },
+        )
+        .await;
+        if tx.commit().await.is_ok()
+            && let Some(cb) = wakeup
+        {
+            cb();
+        }
+    }
 }
 
 async fn build_transport_for_connection_with_supervisor(
@@ -383,6 +507,7 @@ async fn build_transport_for_connection_with_supervisor(
         conn,
         conn_def,
         manifest.as_ref(),
+        secrets,
         allow_stdio,
         timeout,
     )
@@ -702,6 +827,7 @@ pub struct Spec010BackgroundCoordinator {
     policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
     connector_supervisor: Arc<PersistentConnectorSupervisor>,
     long_poll_supervisor_active: std::sync::atomic::AtomicBool,
+    wakeup: Option<crate::runtime::WakeupCallback>,
 }
 
 impl Spec010BackgroundCoordinator {
@@ -727,9 +853,15 @@ impl Spec010BackgroundCoordinator {
             policy_hook: Arc::new(DefaultEnterprisePluginPolicyHook::new()),
             connector_supervisor: PersistentConnectorSupervisor::global(),
             long_poll_supervisor_active: std::sync::atomic::AtomicBool::new(false),
+            wakeup: None,
             pool,
             auth_secret,
         }
+    }
+
+    pub fn with_wakeup(mut self, wakeup: Option<crate::runtime::WakeupCallback>) -> Self {
+        self.wakeup = wakeup;
+        self
     }
 
     pub fn with_connector_supervisor(
@@ -825,7 +957,8 @@ impl Spec010BackgroundCoordinator {
             PluginEventSourceKind::Email => "email",
             PluginEventSourceKind::Plugin => "plugin",
         };
-        self.event_poller
+        let res = self
+            .event_poller
             .poll_connection_once_with_wait(
                 conn.id,
                 &conn.plugin_key,
@@ -836,7 +969,24 @@ impl Spec010BackgroundCoordinator {
                 transport.as_ref(),
                 now,
             )
-            .await
+            .await;
+        if let Err(ref err) = res
+            && conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+            && (err.code() == "slack_session_expired"
+                || botseat_plugins::connectors::slack::is_slack_session_expired_message(
+                    err.message(),
+                ))
+        {
+            mark_worker_slack_connection_expired(
+                &self.pool,
+                &self.connector_supervisor,
+                self.wakeup.as_ref(),
+                conn.id,
+                err.message(),
+            )
+            .await;
+        }
+        res
     }
 
     /// Spawn a dedicated long-poll supervisor (`Spec 010.5`, `FP-101`):
@@ -884,6 +1034,23 @@ impl Spec010BackgroundCoordinator {
                             };
                             if !conn_def.events.as_ref().is_some_and(|e| e.long_poll) {
                                 continue;
+                            }
+                            if let Some(ref eid) = self.enterprise_id {
+                                let owner = conn
+                                    .config
+                                    .get("ownerUserId")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let req = PluginPolicyRequest::new(
+                                    SpaceType::Enterprise,
+                                    Some(eid.clone()),
+                                    owner.to_owned(),
+                                    Some(conn.plugin_key.clone()),
+                                    PluginPolicyAction::InvokeTool,
+                                );
+                                if self.policy_hook.authorize(&req).is_err() {
+                                    continue;
+                                }
                             }
                             let runtime_gen = conn
                                 .config
@@ -947,6 +1114,25 @@ impl Spec010BackgroundCoordinator {
                                                 _ = conn_tok.cancelled() => break,
                                                 _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
                                             }
+                                        }
+                                        Err(err) if err.code() == "slack_session_expired" => {
+                                            warn!(
+                                                connection_id = %conn.id,
+                                                plugin_key = %conn.plugin_key,
+                                                "Slack session expired during long-poll; connection transitioned to needs_auth"
+                                            );
+                                            break;
+                                        }
+                                        Err(err)
+                                            if matches!(err, CoreError::Forbidden { .. }) =>
+                                        {
+                                            warn!(
+                                                connection_id = %conn.id,
+                                                plugin_key = %conn.plugin_key,
+                                                code = %err.code(),
+                                                "Long-poll skipped because enterprise plugin policy denied access"
+                                            );
+                                            break;
                                         }
                                         Err(err) => {
                                             warn!(
@@ -1363,6 +1549,7 @@ pub struct DbPluginToolBridge {
     control_token: Option<String>,
     policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
     connector_supervisor: Arc<PersistentConnectorSupervisor>,
+    wakeup: Option<crate::runtime::WakeupCallback>,
 }
 
 fn is_credential_plugin_key(plugin_key: &str) -> bool {
@@ -1390,7 +1577,13 @@ impl DbPluginToolBridge {
             control_token: None,
             policy_hook: Arc::new(DefaultEnterprisePluginPolicyHook::new()),
             connector_supervisor: PersistentConnectorSupervisor::global(),
+            wakeup: None,
         }
+    }
+
+    pub fn with_wakeup(mut self, wakeup: Option<crate::runtime::WakeupCallback>) -> Self {
+        self.wakeup = wakeup;
+        self
     }
 
     pub fn with_connector_supervisor(
@@ -1516,6 +1709,16 @@ impl DbPluginToolBridge {
                         .get("ownerUserId")
                         .and_then(Value::as_str)
                         .is_none_or(|o| o.is_empty() || o == self.owner_user_id)
+                    && self
+                        .policy_hook
+                        .authorize(&PluginPolicyRequest::new(
+                            self.space_type,
+                            self.enterprise_id.clone(),
+                            self.owner_user_id.clone(),
+                            Some(conn.plugin_key.clone()),
+                            PluginPolicyAction::InvokeTool,
+                        ))
+                        .is_ok()
             })
             .collect();
 
@@ -1563,6 +1766,20 @@ impl DbPluginToolBridge {
         for conn in non_storage_conns {
             let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
             let mut raw_tools = resolve_connection_raw_tools(&conn);
+            if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY {
+                let read_only = conn
+                    .config
+                    .get("values")
+                    .and_then(|v| v.get("SLACK_READ_ONLY"))
+                    .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")))
+                    .unwrap_or(false);
+                if read_only {
+                    raw_tools.retain(|t| {
+                        !botseat_plugins::connectors::slack::SLACK_WRITE_TOOLS
+                            .contains(&t.name.as_str())
+                    });
+                }
+            }
             if conn.plugin_key == "whatsapp" {
                 let read_only = conn
                     .config
@@ -2181,6 +2398,7 @@ impl DbPluginToolBridge {
             &conn,
             conn_def.as_ref(),
             manifest.as_ref(),
+            &secrets,
             self.space_type != SpaceType::Enterprise,
             if matches!(tool_name, "send_file" | "backfill_history") {
                 std::time::Duration::from_secs(130)
@@ -2196,6 +2414,7 @@ impl DbPluginToolBridge {
                 .map_err(|e| e.to_core_error())
             {
                 Ok(res) if res.is_error => {
+                    let parsed = parse_mcp_call_json_content(&res);
                     let err_text = res
                         .content
                         .as_array()
@@ -2203,6 +2422,27 @@ impl DbPluginToolBridge {
                         .and_then(|i| i.get("text"))
                         .and_then(Value::as_str)
                         .unwrap_or("Persistent connector tool returned an error");
+                    if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+                        && (parsed.get("sessionExpired").and_then(Value::as_bool) == Some(true)
+                            || botseat_plugins::connectors::slack::is_slack_session_expired_message(
+                                err_text,
+                            ))
+                    {
+                        let reason = parsed
+                            .get("reason")
+                            .or_else(|| parsed.get("errorCode"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(err_text);
+                        mark_worker_slack_connection_expired(
+                            &self.pool,
+                            &self.connector_supervisor,
+                            self.wakeup.as_ref(),
+                            conn.id,
+                            reason,
+                        )
+                        .await;
+                        return Err(CoreError::unauthorized("slack_session_expired", err_text));
+                    }
                     Err(CoreError::unavailable("plugin_tool_error", err_text))
                 }
                 Ok(res) => Ok(res.content.to_string()),
@@ -2770,6 +3010,19 @@ impl PluginToolBridge for DbPluginToolBridge {
                 continue;
             }
             if self.exclude_credential_plugins && is_credential_plugin_key(&conn.plugin_key) {
+                continue;
+            }
+            if self
+                .policy_hook
+                .authorize(&PluginPolicyRequest::new(
+                    self.space_type,
+                    self.enterprise_id.clone(),
+                    self.owner_user_id.clone(),
+                    Some(conn.plugin_key.clone()),
+                    PluginPolicyAction::InvokeTool,
+                ))
+                .is_err()
+            {
                 continue;
             }
             // Do not expose unauthorized storage connections

@@ -276,12 +276,21 @@ export interface EnginePreflightSnapshot {
   cliAvailable: boolean;
   cliPath: string;
   cpuCores: number;
+  totalMemoryBytes?: number;
+  freeDiskBytes?: number;
   defaultPortAvailable: boolean;
   defaultInstallDir: string;
   drives: DriveCandidate[];
   hasPendingResume: boolean;
   externalEngine?: Record<string, unknown> | null;
   managedEngine?: Record<string, unknown> | null;
+}
+
+export interface CliVersionReconcileStatusView {
+  cliAvailable: boolean;
+  installedVersion?: string | null;
+  expectedVersion: string;
+  needsReconcile: boolean;
 }
 
 export interface LocalDeployProgressEvent {
@@ -428,6 +437,14 @@ export interface BrowserNetworkSharingView {
   lastError: string | null;
 }
 
+export type HostMessagesGrantState = "granted" | "denied" | "notAsked" | "unknown";
+
+export interface HostMessagesPermissionsView {
+  fullDiskAccess: boolean;
+  automation: HostMessagesGrantState;
+  contacts: HostMessagesGrantState;
+}
+
 export interface DesktopHostBridgeStatusView {
   machineId: string;
   label: string;
@@ -441,6 +458,9 @@ export interface DesktopHostBridgeStatusView {
     screenRecording: boolean;
     accessibility: boolean;
   };
+  messagesSupported?: boolean;
+  messagesEnabled?: boolean;
+  messagesPermissions?: HostMessagesPermissionsView;
   browserNetwork: BrowserNetworkSharingView;
 }
 
@@ -566,8 +586,13 @@ export interface HostBridge {
   }): () => void;
   // Phase 5 — Local Deploy, System Tray, OAuth, Updater & FP-100 Desktop Ecosystem
   localDeployStatus?(): Promise<LocalDeployStatusView>;
-  localDeployEngines?(apiPort?: number): Promise<EnginePreflightSnapshot>;
+  localDeployEngines?(
+    apiPort?: number,
+    includeContainerEngines?: boolean,
+  ): Promise<EnginePreflightSnapshot>;
   localDeployEnsureCli?(version?: string): Promise<string>;
+  localDeployCliReconcileStatus?(): Promise<CliVersionReconcileStatusView>;
+  localDeployReconcileCli?(): Promise<string>;
   localDeployStart?(req: {
     engine: string;
     apiPort: number;
@@ -707,6 +732,12 @@ export interface HostBridge {
   requestHostScreenPermission?(
     permission: "screenRecording" | "accessibility",
   ): Promise<DesktopHostBridgeStatusView | null>;
+  // Spec 013.2 — macOS Messages & Contacts host bridge
+  setHostMessagesEnabled?(enabled: boolean): Promise<DesktopHostBridgeStatusView | null>;
+  getHostMessagesPermissions?(): Promise<HostMessagesPermissionsView | null>;
+  requestHostMessagesPermission?(
+    grant: "fullDiskAccess" | "automation" | "contacts",
+  ): Promise<HostMessagesPermissionsView | null>;
   // Spec 012.1 — OS settings deep links, BotDock Accessibility trust, Fn dictation, location
   openSystemSettings?(pane: SystemSettingsPane): Promise<void>;
   accessibilityStatus?(): Promise<AccessibilityStatusView | null>;
@@ -1213,14 +1244,22 @@ export const hostBridge: HostBridge = {
     };
   },
 
-  async localDeployEngines(apiPort?: number): Promise<EnginePreflightSnapshot> {
+  async localDeployEngines(
+    apiPort?: number,
+    includeContainerEngines?: boolean,
+  ): Promise<EnginePreflightSnapshot> {
     if (isTauriDesktop()) {
-      return invoke<EnginePreflightSnapshot>("local_deploy_engines", { apiPort });
+      return invoke<EnginePreflightSnapshot>("local_deploy_engines", {
+        apiPort,
+        includeContainerEngines,
+      });
     }
     return {
       cliAvailable: false,
       cliPath: "",
       cpuCores: 4,
+      totalMemoryBytes: 0,
+      freeDiskBytes: 0,
       defaultPortAvailable: true,
       defaultInstallDir: "~/.botseat",
       drives: [],
@@ -1235,6 +1274,25 @@ export const hostBridge: HostBridge = {
       throw new Error("CLI verification download is only available in the desktop app");
     }
     return invoke<string>("local_deploy_ensure_cli", { version });
+  },
+
+  async localDeployCliReconcileStatus(): Promise<CliVersionReconcileStatusView> {
+    if (!isTauriDesktop()) {
+      return {
+        cliAvailable: false,
+        installedVersion: null,
+        expectedVersion: "0.1.0",
+        needsReconcile: false,
+      };
+    }
+    return invoke<CliVersionReconcileStatusView>("local_deploy_cli_reconcile_status");
+  },
+
+  async localDeployReconcileCli(): Promise<string> {
+    if (!isTauriDesktop()) {
+      throw new Error("CLI reconciliation is only available in the desktop app");
+    }
+    return invoke<string>("local_deploy_reconcile_cli");
   },
 
   async localDeployStart(request): Promise<CliCommandOutcome> {
@@ -1643,6 +1701,23 @@ export const hostBridge: HostBridge = {
   ): Promise<DesktopHostBridgeStatusView | null> {
     if (!isTauriDesktop()) return null;
     return invoke<DesktopHostBridgeStatusView>("host_screen_request_permission", { permission });
+  },
+
+  async setHostMessagesEnabled(enabled: boolean): Promise<DesktopHostBridgeStatusView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<DesktopHostBridgeStatusView>("host_messages_set_enabled", { enabled });
+  },
+
+  async getHostMessagesPermissions(): Promise<HostMessagesPermissionsView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<HostMessagesPermissionsView>("host_messages_permissions");
+  },
+
+  async requestHostMessagesPermission(
+    grant: "fullDiskAccess" | "automation" | "contacts",
+  ): Promise<HostMessagesPermissionsView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<HostMessagesPermissionsView>("host_messages_request_permission", { grant });
   },
 
   async openSystemSettings(pane: SystemSettingsPane): Promise<void> {

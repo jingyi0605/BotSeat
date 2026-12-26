@@ -2,7 +2,6 @@ import { DocumentJobProvider } from "../features/chat/DesktopJobCard";
 import { BotAvatar, PrimaryBotCrownBadge } from "../components/brand/BotAvatar";
 import { robotLook } from "../components/brand/robotLooks";
 import {
-  lazy,
   Suspense,
   useCallback,
   useEffect,
@@ -52,7 +51,9 @@ import {
   Badge,
   Banner,
   Button,
+  ChunkErrorBoundary,
   CountBadge,
+  lazyWithRetry,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -65,32 +66,52 @@ import {
   SearchInput,
   StatusDot,
   Tooltip,
+  TooltipProvider,
 } from "../components/ui";
 import { translate, type AppMessageKey } from "../i18n";
 import { ChatView } from "../features/chat/ChatView";
-import { DecisionInboxView } from "../features/outcomes/DecisionInboxView";
 import type { DeepLinkRouteEvent } from "../lib/host-bridge";
 import { usePersonalSpaceName } from "../lib/space-names";
 import { QuickCapture } from "../features/outcomes/QuickCapture";
 import { useGoalBadge } from "../features/outcomes/useGoalBadge";
-import { OutcomesView } from "../features/outcomes/OutcomesView";
-import { AttachmentPreviewModal } from "../features/preview/AttachmentPreviewModal";
 import { RichMarkdown } from "../features/preview/RichMarkdown";
 
-const LazyPresentationView = lazy(() =>
+const LazyPresentationView = lazyWithRetry(() =>
   import("../features/rich/PresentationView").then((m) => ({ default: m.PresentationView })),
+);
+const LazyOutcomesView = lazyWithRetry(() =>
+  import("../features/outcomes/OutcomesView").then((m) => ({ default: m.OutcomesView })),
+);
+const LazyDecisionInboxView = lazyWithRetry(() =>
+  import("../features/outcomes/DecisionInboxView").then((m) => ({ default: m.DecisionInboxView })),
+);
+const LazyRoutinesView = lazyWithRetry(() =>
+  import("../features/workspace/RoutinesView").then((m) => ({ default: m.RoutinesView })),
+);
+const LazyLibraryView = lazyWithRetry(() =>
+  import("../features/workspace/LibraryView").then((m) => ({ default: m.LibraryView })),
+);
+const LazyAttachmentPreviewModal = lazyWithRetry(() =>
+  import("../features/preview/AttachmentPreviewModal").then((m) => ({
+    default: m.AttachmentPreviewModal,
+  })),
+);
+const LazyPluginCenterModal = lazyWithRetry(() =>
+  import("../features/workspace/PluginsView").then((m) => ({ default: m.PluginCenterModal })),
+);
+const LazyEnterpriseCenterModal = lazyWithRetry(() =>
+  import("../features/enterprise/EnterpriseCenterModal").then((m) => ({
+    default: m.EnterpriseCenterModal,
+  })),
 );
 import { nextActivityFocusSeq } from "../features/activity/BotActivityLog";
 import { BotInspector } from "../features/workspace/BotInspector";
 import { SettingsModal, type SettingsTabId } from "../features/settings/SettingsView";
 import { VersionMismatchBanner } from "./VersionMismatchBanner";
 import { resolveDeepLinkTab } from "../features/settings/settingsNavigation";
-import { LibraryView } from "../features/workspace/LibraryView";
-import { PluginCenterModal, type PluginCenterView } from "../features/workspace/PluginsView";
-import { EnterpriseCenterModal } from "../features/enterprise/EnterpriseCenterModal";
+import type { PluginCenterView } from "../features/workspace/PluginsView";
 import { useEnterpriseBadge } from "../features/enterprise/useEnterpriseBadge";
 import { entTranslate } from "../i18n/enterprise";
-import { RoutinesView } from "../features/workspace/RoutinesView";
 import { useSidebarLayout } from "../features/workspace/useSidebarLayout";
 import {
   DEFAULT_IN_APP_SHORTCUTS,
@@ -1384,6 +1405,7 @@ export function WorkspaceShell({
   ) : null;
 
   return (
+    <TooltipProvider>
     <DocumentJobProvider
       key={session?.authScope ?? "default"}
       scope={!isEnterprise && !isHostedWeb ? session?.authScope : undefined}
@@ -2162,50 +2184,68 @@ export function WorkspaceShell({
               />
             )}
             renderPresentation={(presentation) => (
-              <Suspense fallback={null}>
-                <LazyPresentationView presentation={presentation} locale={locale} />
-              </Suspense>
+              <ChunkErrorBoundary locale={locale} compact>
+                <Suspense fallback={null}>
+                  <LazyPresentationView presentation={presentation} locale={locale} />
+                </Suspense>
+              </ChunkErrorBoundary>
             )}
           />
         ) : activeSection === "outcomes" ? (
-          <OutcomesView preview={{ appearance, bridge, onPreviewAttachment: setPreviewDoc }} key={[session?.authScope,captureSeq,goalTarget.id,goalTarget.calendar].join(":")}
-            refreshSeq={goalRefresh} onPendingChange={goalBadge.update}
-            api={api} locale={locale} enterprisePaused={enterprisePaused} bots={snapshot?.bots}
-            desktopHost={!!desktopHost} collapsed={!sidebarPresence.shown}
-            activity={snapshot?.activeRuns.filter(isVisibleActiveRun).flatMap(run => {
-              const bot = snapshot.bots.find(b => b.id === run.botId);
-              if (!bot || run.origin === "outcome") return [];
-              const channel = snapshot.channels.find(c => c.id === run.channelId);
-              return [{
-                id: run.id,
-                title: channel?.name || t("goActivity"),
-                bot: bot.name,
-                date: run.startedAt || run.createdAt,
-                open: () => channel ? selectChannel(channel.id) : selectBot(bot.id),
-              }];
-            })}
-            initialTab={goalTarget.calendar ? "goalCalendar" : "goalOverview"}
-            initialId={goalTarget.id} />
+          <ChunkErrorBoundary locale={locale}>
+            <Suspense fallback={null}>
+              <LazyOutcomesView preview={{ appearance, bridge, onPreviewAttachment: setPreviewDoc }} key={[session?.authScope,captureSeq,goalTarget.id,goalTarget.calendar].join(":")}
+                refreshSeq={goalRefresh} onPendingChange={goalBadge.update}
+                api={api} locale={locale} enterprisePaused={enterprisePaused} bots={snapshot?.bots}
+                desktopHost={!!desktopHost} collapsed={!sidebarPresence.shown}
+                activity={snapshot?.activeRuns.filter(isVisibleActiveRun).flatMap(run => {
+                  const bot = snapshot.bots.find(b => b.id === run.botId);
+                  if (!bot || run.origin === "outcome") return [];
+                  const channel = snapshot.channels.find(c => c.id === run.channelId);
+                  return [{
+                    id: run.id,
+                    title: channel?.name || t("goActivity"),
+                    bot: bot.name,
+                    date: run.startedAt || run.createdAt,
+                    open: () => channel ? selectChannel(channel.id) : selectBot(bot.id),
+                  }];
+                })}
+                initialTab={goalTarget.calendar ? "goalCalendar" : "goalOverview"}
+                initialId={goalTarget.id} />
+            </Suspense>
+          </ChunkErrorBoundary>
         ) : activeSection === "inbox" ? (
-          <DecisionInboxView api={api} locale={locale} enterprisePaused={enterprisePaused}
-            onOpenOutcome={(id) => {setGoalTarget({id});setActiveSection("outcomes");}} />
+          <ChunkErrorBoundary locale={locale}>
+            <Suspense fallback={null}>
+              <LazyDecisionInboxView api={api} locale={locale} enterprisePaused={enterprisePaused}
+                onOpenOutcome={(id) => {setGoalTarget({id});setActiveSection("outcomes");}} />
+            </Suspense>
+          </ChunkErrorBoundary>
         ) : activeSection === "routines" ? (
-          <RoutinesView bots={snapshot?.bots} api={api} locale={locale} enterprisePaused={enterprisePaused} />
+          <ChunkErrorBoundary locale={locale}>
+            <Suspense fallback={null}>
+              <LazyRoutinesView bots={snapshot?.bots} api={api} locale={locale} enterprisePaused={enterprisePaused} />
+            </Suspense>
+          </ChunkErrorBoundary>
         ) : activeSection === "library" ? (
-          <LibraryView
-            api={api}
-            bots={snapshot?.bots ?? []}
-            locale={locale}
-            accountName={accountDisplayName}
-            enterprisePaused={enterprisePaused}
-            refreshSeq={libraryRefreshSeq}
-            onPreviewDocument={setPreviewDoc}
-            onOpenOutcome={(id) => {setGoalTarget({id});setActiveSection("outcomes");}}
-            onOpenChannel={(channelId) => {
-              selectChannel(channelId);
-              setActiveSection("chat");
-            }}
-          />
+          <ChunkErrorBoundary locale={locale}>
+            <Suspense fallback={null}>
+              <LazyLibraryView
+                api={api}
+                bots={snapshot?.bots ?? []}
+                locale={locale}
+                accountName={accountDisplayName}
+                enterprisePaused={enterprisePaused}
+                refreshSeq={libraryRefreshSeq}
+                onPreviewDocument={setPreviewDoc}
+                onOpenOutcome={(id) => {setGoalTarget({id});setActiveSection("outcomes");}}
+                onOpenChannel={(channelId) => {
+                  selectChannel(channelId);
+                  setActiveSection("chat");
+                }}
+              />
+            </Suspense>
+          </ChunkErrorBoundary>
         ) : null}
       </section>
 
@@ -2240,46 +2280,58 @@ export function WorkspaceShell({
       )}
 
       {/* Enterprise collaboration center (enterprise spaces only) */}
-      <EnterpriseCenterModal
-        open={enterpriseCenterOpen}
-        onOpenChange={setEnterpriseCenterOpen}
-        isEnterprise={isEnterprise}
-        api={api}
-        locale={locale}
-        bots={snapshot?.bots ?? []}
-        enterprisePaused={enterprisePaused}
-        refreshSeq={enterpriseRefresh}
-        onOpenBot={(botId) => {
-          selectBot(botId);
-          setActiveSection("chat");
-        }}
-        onChanged={() => void refreshSnapshot()}
-      />
+      {enterpriseCenterOpen && (
+        <ChunkErrorBoundary locale={locale} compact>
+          <Suspense fallback={null}>
+            <LazyEnterpriseCenterModal
+              open={enterpriseCenterOpen}
+              onOpenChange={setEnterpriseCenterOpen}
+              isEnterprise={isEnterprise}
+              api={api}
+              locale={locale}
+              bots={snapshot?.bots ?? []}
+              enterprisePaused={enterprisePaused}
+              refreshSeq={enterpriseRefresh}
+              onOpenBot={(botId) => {
+                selectBot(botId);
+                setActiveSection("chat");
+              }}
+              onChanged={() => void refreshSnapshot()}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
+      )}
 
       {/* Floating Plugin Center */}
-      <PluginCenterModal
-        open={pluginsOpen}
-        onOpenChange={(nextOpen) => {
-          setPluginsOpen(nextOpen);
-          if (!nextOpen) {
-            setPluginsInitialView("featured");
-            setStorageComposerRefreshSeq((s) => s + 1);
-          }
-        }}
-        api={api}
-        bridge={bridge}
-        authScope={session?.authScope ?? "personal"}
-        locale={locale}
-        isEnterprise={isEnterprise}
-        enterprisePaused={enterprisePaused}
-        bots={snapshot?.bots ?? []}
-        initialView={pluginsInitialView}
-        onUseRecipe={(prompt) => {
-          setPluginsOpen(false);
-          setActiveSection("chat");
-          setQueuedPrompt({ id: Date.now(), text: prompt });
-        }}
-      />
+      {pluginsOpen && (
+        <ChunkErrorBoundary locale={locale} compact>
+          <Suspense fallback={null}>
+            <LazyPluginCenterModal
+              open={pluginsOpen}
+              onOpenChange={(nextOpen) => {
+                setPluginsOpen(nextOpen);
+                if (!nextOpen) {
+                  setPluginsInitialView("featured");
+                  setStorageComposerRefreshSeq((s) => s + 1);
+                }
+              }}
+              api={api}
+              bridge={bridge}
+              authScope={session?.authScope ?? "personal"}
+              locale={locale}
+              isEnterprise={isEnterprise}
+              enterprisePaused={enterprisePaused}
+              bots={snapshot?.bots ?? []}
+              initialView={pluginsInitialView}
+              onUseRecipe={(prompt) => {
+                setPluginsOpen(false);
+                setActiveSection("chat");
+                setQueuedPrompt({ id: Date.now(), text: prompt });
+              }}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
+      )}
 
       {/* Persistent Version Mismatch Banner (Desktop personal spaces only) */}
       <VersionMismatchBanner
@@ -2296,78 +2348,86 @@ export function WorkspaceShell({
       />
 
       {/* Floating Settings Modal */}
-      <SettingsModal
-        open={settingsOpen}
-        onOpenChange={(open) => {
-          setSettingsOpen(open);
-          if (!open) {
-            setDeepLinkSettingsTab(null);
-            setDeepLinkSettingsPanel(null);
-            setFeatureSettingsSeq((n) => n + 1);
+      {settingsOpen && (
+        <SettingsModal
+          open={settingsOpen}
+          onOpenChange={(open) => {
+            setSettingsOpen(open);
+            if (!open) {
+              setDeepLinkSettingsTab(null);
+              setDeepLinkSettingsPanel(null);
+              setFeatureSettingsSeq((n) => n + 1);
+            }
+          }}
+          api={api}
+          bridge={bridge}
+          locale={locale}
+          appearance={appearance}
+          accent={accent}
+          glassDisabled={glassDisabled}
+          glassBackend={glassBackend}
+          isEnterprise={isEnterprise}
+          isHostedWeb={isHostedWeb}
+          enterprisePaused={enterprisePaused}
+          serverUrl={session?.serverUrl ?? ""}
+          enterpriseName={snapshot?.spaceContext.enterpriseName || session?.enterpriseName}
+          policyState={snapshot?.spaceContext.policyState}
+          accountName={accountDisplayName}
+          accountDetail={accountSubtitle}
+          bots={snapshot?.bots ?? []}
+          initialTab={deepLinkSettingsTab}
+          initialPanel={deepLinkSettingsPanel}
+          onChangeLocale={onChangeLocale}
+          onChangeAppearance={onChangeAppearance}
+          onChangeAccent={onChangeAccent}
+          onToggleGlassDisabled={onToggleGlassDisabled}
+          onShortcutsChanged={setShortcuts}
+          onRecordingChange={setShortcutRecording}
+          onSignOut={() => {
+            setSettingsOpen(false);
+            void signOut();
+          }}
+          onSwitchServer={
+            !isHostedWeb && session?.mode === "live"
+              ? () => {
+                  setSettingsOpen(false);
+                  switchServer();
+                }
+              : undefined
           }
-        }}
-        api={api}
-        bridge={bridge}
-        locale={locale}
-        appearance={appearance}
-        accent={accent}
-        glassDisabled={glassDisabled}
-        glassBackend={glassBackend}
-        isEnterprise={isEnterprise}
-        isHostedWeb={isHostedWeb}
-        enterprisePaused={enterprisePaused}
-        serverUrl={session?.serverUrl ?? ""}
-        enterpriseName={snapshot?.spaceContext.enterpriseName || session?.enterpriseName}
-        policyState={snapshot?.spaceContext.policyState}
-        accountName={accountDisplayName}
-        accountDetail={accountSubtitle}
-        bots={snapshot?.bots ?? []}
-        initialTab={deepLinkSettingsTab}
-        initialPanel={deepLinkSettingsPanel}
-        onChangeLocale={onChangeLocale}
-        onChangeAppearance={onChangeAppearance}
-        onChangeAccent={onChangeAccent}
-        onToggleGlassDisabled={onToggleGlassDisabled}
-        onShortcutsChanged={setShortcuts}
-        onRecordingChange={setShortcutRecording}
-        onSignOut={() => {
-          setSettingsOpen(false);
-          void signOut();
-        }}
-        onSwitchServer={
-          !isHostedWeb && session?.mode === "live"
-            ? () => {
-                setSettingsOpen(false);
-                switchServer();
-              }
-            : undefined
-        }
-      />
+        />
+      )}
 
       {/* Full-Format Lazy-Loaded Document & Media Preview Modal */}
-      <AttachmentPreviewModal
-        doc={previewDoc}
-        open={Boolean(previewDoc)}
-        onOpenChange={(open) => {
-          if (!open) setPreviewDoc(null);
-        }}
-        locale={locale}
-        appearance={appearance}
-        api={api}
-        bridge={bridge}
-        onFollowUp={(doc, question) => {
-          setActiveSection("chat");
-          doc.onReply?.();
-          let file: IncomingAttachmentFile | undefined;
-          if (doc.libraryItemId && doc.bytes) {
-            const { name, mimeType, bytes, assetSha256 } = doc;
-            file = assetSha256
-              ? { name, mimeType, kind: "preuploaded", uploadedAssetSha256: assetSha256, byteSize: bytes.byteLength }
-              : { name, mimeType, bytes };
-          }
-          setQueuedPrompt({ id: Date.now(), text: `[${doc.name}] ${question}`, file });
-        }}
-      />
+      {previewDoc && (
+        <ChunkErrorBoundary locale={locale} compact>
+          <Suspense fallback={null}>
+            <LazyAttachmentPreviewModal
+              doc={previewDoc}
+              open={Boolean(previewDoc)}
+              onOpenChange={(open) => {
+                if (!open) setPreviewDoc(null);
+              }}
+              locale={locale}
+              appearance={appearance}
+              api={api}
+              bridge={bridge}
+              onFollowUp={(doc, question) => {
+                setActiveSection("chat");
+                doc.onReply?.();
+                let file: IncomingAttachmentFile | undefined;
+                if (doc.libraryItemId && doc.bytes) {
+                  const { name, mimeType, bytes, assetSha256 } = doc;
+                  file = assetSha256
+                    ? { name, mimeType, kind: "preuploaded", uploadedAssetSha256: assetSha256, byteSize: bytes.byteLength }
+                    : { name, mimeType, bytes };
+                }
+                setQueuedPrompt({ id: Date.now(), text: `[${doc.name}] ${question}`, file });
+              }}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
+      )}
 
       {/* Sidebar Bot Row Right-Click Context Menu (Pin / Unpin / Move to section) */}
       {contextMenu && (
@@ -2737,5 +2797,6 @@ export function WorkspaceShell({
     </div>
     </DurableSendProvider>
     </DocumentJobProvider>
+    </TooltipProvider>
   );
 }

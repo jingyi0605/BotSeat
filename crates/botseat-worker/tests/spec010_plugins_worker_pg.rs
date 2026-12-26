@@ -1968,12 +1968,12 @@ async fn spec010_2_tier3_siyuan_40_tools_and_deferred_tools_unsupported() {
                         ModelToolCall {
                             call_id: "c-find-deferred".into(),
                             tool_name: "FindTools".into(),
-                            arguments: json!({"tool": "SendIMessage"}),
+                            arguments: json!({"tool": "ReadIMessages"}),
                         },
                         ModelToolCall {
                             call_id: "c-call-deferred".into(),
                             tool_name: "CallTool".into(),
-                            arguments: json!({"namespace": "messages", "tool": "SendIMessage", "arguments": {"text": "hi"}}),
+                            arguments: json!({"namespace": "messages", "tool": "ReadIMessages", "arguments": {"text": "hi"}}),
                         },
                     ],
                     waiting_for_user_input: false,

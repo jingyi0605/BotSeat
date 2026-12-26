@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use botseat_core::CoreError;
 use botseat_core::host_bridge::{
-    FileTransferDirection, HostScreenCapability, HostShellJobRequest, MAX_HOST_FILE_TRANSFER_BYTES,
+    FileTransferDirection, HostMessagesCapability, HostScreenCapability, HostShellJobRequest,
+    MAX_HOST_FILE_TRANSFER_BYTES,
 };
 use bytes::Bytes;
 use serde::Deserialize;
@@ -53,6 +54,7 @@ pub struct HostBridgeWorker {
     file_transfer: HostFileTransferClient,
     confined_root: Option<PathBuf>,
     screen_capability: Arc<RwLock<Option<HostScreenCapability>>>,
+    messages_capability: Arc<RwLock<Option<HostMessagesCapability>>>,
     screen_controller: Option<Arc<ScreenController>>,
 }
 
@@ -71,6 +73,7 @@ impl HostBridgeWorker {
             file_transfer: HostFileTransferClient::default(),
             confined_root: None,
             screen_capability: Arc::new(RwLock::new(None)),
+            messages_capability: Arc::new(RwLock::new(None)),
             screen_controller: None,
         }
     }
@@ -99,6 +102,19 @@ impl HostBridgeWorker {
         self
     }
 
+    pub fn with_messages_capability(mut self, cap: HostMessagesCapability) -> Self {
+        self.messages_capability = Arc::new(RwLock::new(Some(cap)));
+        self
+    }
+
+    pub fn with_messages_capability_handle(
+        mut self,
+        handle: Arc<RwLock<Option<HostMessagesCapability>>>,
+    ) -> Self {
+        self.messages_capability = handle;
+        self
+    }
+
     pub fn with_screen_controller(mut self, controller: Arc<ScreenController>) -> Self {
         self.screen_controller = Some(controller);
         self
@@ -121,11 +137,17 @@ impl HostBridgeWorker {
         *self.screen_capability.write().await = cap;
     }
 
-    /// Immediately send a heartbeat carrying the latest label and screen capability state.
+    /// Update the live macOS Messages capability snapshot reported on polls and heartbeats.
+    pub async fn set_messages_capability(&self, cap: Option<HostMessagesCapability>) {
+        *self.messages_capability.write().await = cap;
+    }
+
+    /// Immediately send a heartbeat carrying the latest label, screen, and Messages capability state.
     pub async fn report_heartbeat(&self) -> Result<(), CoreError> {
         let screen_snap = self.screen_capability.read().await.clone();
+        let messages_snap = self.messages_capability.read().await.clone();
         self.client
-            .heartbeat(&self.label, screen_snap.as_ref())
+            .heartbeat_with_capabilities(&self.label, screen_snap.as_ref(), messages_snap.as_ref())
             .await
     }
 
@@ -164,10 +186,15 @@ impl HostBridgeWorker {
                 break Ok(());
             }
             let screen_snap = self.screen_capability.read().await.clone();
+            let messages_snap = self.messages_capability.read().await.clone();
             let poll_res = tokio::select! {
                 biased;
                 _ = worker_cancel.cancelled() => break Ok(()),
-                res = self.client.poll(&self.label, screen_snap.as_ref()) => res,
+                res = self.client.poll_with_capabilities(
+                    &self.label,
+                    screen_snap.as_ref(),
+                    messages_snap.as_ref(),
+                ) => res,
             };
 
             let batch = match poll_res {
@@ -309,6 +336,59 @@ async fn dispatch_bridge_operation(
         ("POST", "/v1/capabilities") => {
             let cap_req: CapabilityDispatchRequest = serde_json::from_slice(&body_bytes)
                 .map_err(|e| CoreError::validation("invalid_capability_request", e.to_string()))?;
+            let out = dispatcher.dispatch_capability(&cap_req, cancel).await?;
+            Ok((
+                200,
+                Bytes::from(serde_json::to_vec(&out).unwrap_or_default()),
+            ))
+        }
+        (
+            "GET" | "POST",
+            p @ ("/v1/imessage/permissions"
+            | "/v1/imessage/chats"
+            | "/v1/imessage/items"
+            | "/v1/imessage/search"
+            | "/v1/imessage/activity"
+            | "/v1/imessage/attachment"
+            | "/v1/imessage/send"
+            | "/v1/contacts/find"),
+        ) => {
+            let tool = match p {
+                "/v1/imessage/permissions" => "CheckIMessagePermissions",
+                "/v1/imessage/chats" => "FindIMessageChats",
+                "/v1/imessage/items" => "ChatItems",
+                "/v1/imessage/search" => "SearchIMessages",
+                "/v1/imessage/activity" => "IMessageActivity",
+                "/v1/imessage/attachment" => "FetchIMessageAttachment",
+                "/v1/imessage/send" => "SendIMessage",
+                "/v1/contacts/find" => "FindContacts",
+                _ => unreachable!(),
+            };
+            let arguments: Value = if body_bytes.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_slice(&body_bytes).map_err(|e| {
+                    CoreError::validation("invalid_capability_request", e.to_string())
+                })?
+            };
+            let call_id = arguments
+                .get("callId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("bridge-{}", Uuid::now_v7().simple()));
+            let bot_id = arguments
+                .get("botId")
+                .and_then(Value::as_str)
+                .unwrap_or("direct-bridge")
+                .to_owned();
+            let cap_req = CapabilityDispatchRequest {
+                tool: tool.to_owned(),
+                bot_id,
+                call_id,
+                machine_id: None,
+                arguments,
+                idempotent_side_effect: false,
+            };
             let out = dispatcher.dispatch_capability(&cap_req, cancel).await?;
             Ok((
                 200,

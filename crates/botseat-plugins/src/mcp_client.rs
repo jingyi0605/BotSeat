@@ -1239,7 +1239,7 @@ pub fn is_enterprise_whitelisted_persistent_connector(plugin_key: &str, command:
     cmd == "botseat-connector"
         && matches!(
             plugin_key,
-            "whatsapp" | "feishu-bot" | "dingtalk-bot" | "wechat"
+            "whatsapp" | "signal" | "slack-stealth" | "feishu-bot" | "dingtalk-bot" | "wechat"
         )
 }
 
@@ -1289,12 +1289,11 @@ pub fn build_persistent_connector_spec(
         .unwrap_or_default();
 
     let mut env = BTreeMap::new();
-    let allowed_setup_keys: Option<std::collections::HashSet<&str>> = conn_def
-        .and_then(|d| d.setup.as_ref())
-        .filter(|s| !s.fields.is_empty())
-        .map(|s| {
+    let allowed_setup_keys: Option<std::collections::HashSet<&str>> =
+        conn_def.and_then(|d| d.setup.as_ref()).map(|s| {
             s.fields
                 .iter()
+                .filter(|f| !f.secret)
                 .flat_map(|f| {
                     [f.name.as_str()]
                         .into_iter()
@@ -1304,6 +1303,9 @@ pub fn build_persistent_connector_spec(
         });
     if let Some(vals) = conn_config.get("values").and_then(Value::as_object) {
         for (k, v) in vals {
+            if plugin_key == "signal" && matches!(k.as_str(), "SIGNAL_CLI_PATH" | "JAVA_HOME") {
+                continue;
+            }
             if let Some(ref allowed) = allowed_setup_keys
                 && !allowed.contains(k.as_str())
             {
@@ -1337,9 +1339,66 @@ pub fn build_persistent_connector_spec(
         command,
         args,
         env,
+        secret_env: BTreeMap::new(),
         runtime_generation,
         media_root,
+        persist_auto_start: plugin_key != botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY,
     })
+}
+
+/// Populate `spec.secret_env` in memory ONLY (`Zeroizing<String>`) from decrypted
+/// `plugin_connections.secrets_enc` according to `secret: true` fields declared on
+/// `conn_def.setup.fields`. Passed strictly over the private stdio handshake pipe,
+/// NEVER written to `supervisor.json` (`#[serde(skip)]`) and NEVER placed in child `env`.
+pub fn apply_persistent_connector_secrets(
+    spec: &mut botseat_core::plugin_triggers::PersistentConnectorSpec,
+    conn_def: Option<&crate::manifest::PluginConnectorDef>,
+    secrets: &Value,
+) {
+    let Some(sec_obj) = secrets.as_object() else {
+        return;
+    };
+    if let Some(setup) = conn_def.and_then(|d| d.setup.as_ref()) {
+        for field in &setup.fields {
+            if !field.secret {
+                continue;
+            }
+            if let Some(raw) = sec_obj
+                .get(&field.name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let env_key = field.environment.as_deref().unwrap_or(&field.name);
+                spec.secret_env
+                    .insert(env_key.to_owned(), zeroize::Zeroizing::new(raw.to_owned()));
+            }
+        }
+    }
+    if spec.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY {
+        if let Some(xoxc) = sec_obj
+            .get("SLACK_BROWSER_TOKEN")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            spec.secret_env.insert(
+                "SLACK_MCP_XOXC_TOKEN".to_owned(),
+                zeroize::Zeroizing::new(xoxc.to_owned()),
+            );
+        }
+        if let Some(xoxd) = sec_obj
+            .get("SLACK_SESSION_COOKIE")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            spec.secret_env.insert(
+                "SLACK_MCP_XOXD_TOKEN".to_owned(),
+                zeroize::Zeroizing::new(xoxd.to_owned()),
+            );
+        }
+    }
 }
 
 /// Convert a declared `PluginToolDef` list into `DiscoveredMcpTool` items.

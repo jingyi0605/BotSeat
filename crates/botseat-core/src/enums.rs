@@ -544,6 +544,7 @@ string_enum! {
         ComputerNetworkPolicy => "computer_network_policy",
         ExternalDraft => "external_draft",
         HostAction => "host_action",
+        ImessageSend => "imessage_send",
     }
 }
 

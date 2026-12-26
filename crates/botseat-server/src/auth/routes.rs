@@ -219,11 +219,15 @@ async fn login_response(
     Ok(resp)
 }
 
-/// `POST /api/auth/sign-out` (optional session; revokes session + cascades to VNC/location/push/presence/host_machines).
+/// `POST /api/auth/sign-out` (origin-checked, optional session; revokes session + cascades to VNC/location/push/presence/host_machines).
 pub async fn auth_sign_out(
     State(state): State<AppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    let peer_ip = connect_info.map(|Extension(ci)| ci.0.ip());
+    validate_effective_origin(&headers, peer_ip, &state.config)?;
+
     if let Some(extracted) = extract_session_token(&headers)
         && let Some(session) = verify_and_slide_session(&state.pool, &extracted.raw).await?
     {

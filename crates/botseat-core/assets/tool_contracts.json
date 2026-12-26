@@ -175,6 +175,58 @@
       },
       "name": "CallTool"
     },
+    "ChatItems": {
+      "description": "Read a Messages conversation on the user's Mac: messages with their reply threading, tapbacks, edits, unsends, attachments, and group events, newest last. Returns the newest page; `total` counts every item, and a truncated result carries `nextBefore` to pass as `before` for the next-older page. On a message, `handle` is the other party (the recipient on the user's own one-to-one messages, absent on their group messages), never the user's own address, and `body.fallback: true` means the text was recovered lossily. `people` maps the handles in the result that matched a Contacts entry to that person's name; call people by that name, and show a handle only when it has no entry.",
+      "inputSchema": {
+        "properties": {
+          "before": {
+            "description": "Copy a truncated result's `nextBefore` (`{date, id}`) verbatim to get the next-older page.",
+            "properties": {
+              "date": {
+                "type": "string"
+              },
+              "id": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "date",
+              "id"
+            ],
+            "type": "object"
+          },
+          "chatGuid": {
+            "description": "The chat's guid, from FindIMessageChats (e.g. `iMessage;-;+15555550100`). Omitting it reads the whole history, keeps only the newest page, and truncates; prefer a guid, SearchIMessages, or IMessageActivity.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max results to return; the newest are kept. Defaults to 50; the Mac clamps to 200.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "ChatItems"
+    },
+    "CheckIMessagePermissions": {
+      "description": "Check which macOS permissions are granted for the Messages and Contacts bridge without triggering system prompts: `fullDiskAccess` (reading history), `automation` (sending via Messages.app), and `contacts` (FindContacts). Call this after a `permission_denied` or `automation_denied` error to guide the owner to Settings -> Computer -> Messages. A declined approval card is not a permission error.",
+      "inputSchema": {
+        "properties": {
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "CheckIMessagePermissions"
+    },
     "CheckSubagent": {
       "description": "Inspect a running background subagent launched via Task without blocking on its completion. Reports current status, elapsed runtime, recent tool invocations, and where to inspect its full activity log. Supply subagent_id (reported on the Task response's \"Agent ID:\" line), or omit it to enumerate all active subagents. Useful for spotting stalled or looping subagents—especially computerUse agents operating the box desktop—before deciding to intervene via MessageSubagent or StopSubagent. Read-only inspection and not for polling completion, since you resume automatically once the subagent finishes.",
       "inputSchema": {
@@ -1077,6 +1129,82 @@
       },
       "name": "DraftExternalMessage"
     },
+    "FetchIMessageAttachment": {
+      "description": "Fetch an attachment from a message in the owner's macOS Messages history. Inline images (PNG, JPEG, WebP, GIF; HEIC converted to JPEG) are returned for visual inspection; non-image files are saved to the active sandbox computer where you can inspect them with ReadFile. Fails for files over 100 MiB or attachments not yet downloaded locally.",
+      "inputSchema": {
+        "properties": {
+          "attachmentGuid": {
+            "description": "The attachment's guid, from the message's `attachments` list.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
+          },
+          "messageGuid": {
+            "description": "The guid of the message carrying the attachment.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "messageGuid",
+          "attachmentGuid"
+        ],
+        "type": "object"
+      },
+      "name": "FetchIMessageAttachment"
+    },
+    "FindContacts": {
+      "description": "Look up people by name in the user's Contacts on their Mac. Each match carries `name`, `phones` in E.164 (pass one straight to FindIMessageChats `handle` or SendIMessage `to`), and `emails`. `region` is the Mac's country: a number stored without a country code was read as that country's. `unresolvedPhones` are numbers as the user stored them that could not be read as complete; quote them and ask rather than guessing. `total` counts every match. A person never messaged from this Mac has no chat; that is not a reason to stop, send to the phone.",
+      "inputSchema": {
+        "properties": {
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
+          },
+          "query": {
+            "description": "A person's name or the start of one; matches any name part, case-insensitively.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "FindContacts"
+    },
+    "FindIMessageChats": {
+      "description": "Find chats in the user's Messages app on their Mac, by group title or by participant handle (E.164 phone or email). Returns each chat's `guid` (the chat id the other Messages tools take; `identifier` is not it), participants, service, and last activity, most recently active first, with `total` counting every match. Start here. `people` maps the handles in the result that matched a Contacts entry to that person's name; call people by that name, and show a handle only when it has no entry.",
+      "inputSchema": {
+        "properties": {
+          "displayName": {
+            "description": "Match a group chat by its exact title, not a substring. One-to-one chats have no title, so this never finds a person; get the handle from FindContacts.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "handle": {
+            "description": "Match a chat whose participant handle equals this exactly, as Messages stores it: an E.164 number (`+15555550100`) or an email.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max results to return; the newest are kept. Defaults to 50; the Mac clamps to 500.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "FindIMessageChats"
+    },
     "FindTools": {
       "description": "Look up schemas for deferred tools (connected MCP connectors, enterprise templates, desktop GUI actions, browser_* CDP actions, and builtin plugin/outcome/group/management tools) without changing the active tool list. Supply `namespace` + `toolName` for a single full schema, `namespace` alone to enumerate that namespace, or `query` to search by keyword/regex. Tools already present in `<preloaded_tool_schemas>` can be run directly via `CallTool` without invoking `FindTools` first.",
       "inputSchema": {
@@ -1362,6 +1490,32 @@
         "type": "object"
       },
       "name": "HostScreen"
+    },
+    "IMessageActivity": {
+      "description": "Count messages sent and received per chat over a time window in the user's Messages history, as `{chatGuid, count, handles, displayName}` rows, most recently active chat first; `chatGuid` is what ChatItems takes. `people` maps the handles in the result that matched a Contacts entry to that person's name; call people by that name, and show a handle only when it has no entry. Use this to see which chats have been active before reading any conversation.",
+      "inputSchema": {
+        "properties": {
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
+          },
+          "since": {
+            "description": "Start of the window (inclusive), an ISO-8601 timestamp with offset.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "until": {
+            "description": "End of the window (exclusive), an ISO-8601 timestamp with offset. Omit to run up to now.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "since"
+        ],
+        "type": "object"
+      },
+      "name": "IMessageActivity"
     },
     "InstallEnterpriseSkill": {
       "description": "Enterprise mode only: deploy an approved standalone Enterprise Skill from Hub into managed enterprise-skills storage.",
@@ -2390,6 +2544,48 @@
       },
       "name": "SearchEnterpriseTemplates"
     },
+    "SearchIMessages": {
+      "description": "Search the user's Messages history on their Mac across every chat. Matches are case-insensitive substrings of message bodies only, not attachments, group titles, names, or handles. Returns the newest matches with their chat guids, so you can follow one up with ChatItems; `total` counts every match, and a truncated result carries `nextBefore` to pass as `before` for the next-older page. `people` maps the handles in the result that matched a Contacts entry to that person's name; call people by that name, and show a handle only when it has no entry.",
+      "inputSchema": {
+        "properties": {
+          "before": {
+            "description": "Copy a truncated result's `nextBefore` (`{date, id}`) verbatim to get the next-older page.",
+            "properties": {
+              "date": {
+                "type": "string"
+              },
+              "id": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "date",
+              "id"
+            ],
+            "type": "object"
+          },
+          "limit": {
+            "description": "Max results to return; the newest are kept. Defaults to 25; the Mac clamps to 100.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
+          },
+          "query": {
+            "description": "Text to look for in message bodies.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "SearchIMessages"
+    },
     "SearchPlugins": {
       "description": "Read-only catalog lookup (no user approval needed) for installable or already-installed marketplace plugins that package connectors and skills. Describe the desired capability in plain language to retrieve relevance-ranked entries with each plugin's stable ID, installation state, and bundled contents. Call this when looking for an integration (e.g. Linear, Notion, or Word document authoring) missing from FindTools, or to check installation status; connectors already visible in FindTools do not require searching because their IDs, statuses, and tools are already provided. Call GetPlugin to examine a single entry in detail. When a needed plugin is not yet installed, share the add link listed in the result; if that link is absent or no plugin matches, relay the Connect Apps fallback instead, and never fabricate a URL.",
       "inputSchema": {
@@ -2402,6 +2598,58 @@
         "type": "object"
       },
       "name": "SearchPlugins"
+    },
+    "SendIMessage": {
+      "description": "Send a message from the user's Mac, as the user. Address it with exactly one of `to` (one handle) or `chatId` (a chat guid); a call with both is rejected. Every call raises an approval card the user must accept, unless the user has allowed that recipient, or every send, on their computer; send once and report the result. `via` echoes how it was addressed, and `verified` is whether the text has already appeared in the local chat log, so `false` means not seen yet, not failed. Never resend on `verified: false`.",
+      "inputSchema": {
+        "properties": {
+          "attachmentPaths": {
+            "description": "Optional list of 1-10 absolute sandbox file paths to attach (snapshotted before owner approval; max 25 MiB total).",
+            "items": {
+              "pattern": "^/",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "type": "array"
+          },
+          "chatId": {
+            "description": "The chat's `guid` from FindIMessageChats (`iMessage;+;chat…` for a group), not its `identifier`. The only way to reach a group chat. Use this or `to`.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
+          },
+          "recipientName": {
+            "description": "The recipient's name exactly as FindContacts returned it. Only a `to` send shows it, on the approval card beside the handle; a `chatId` card shows a one-to-one chat's handle or \"Group chat\", never a name. So to text one person whose handle and name you have, send with `to` and this, even if you found their chat. Omit when you do not have one.",
+            "type": "string"
+          },
+          "service": {
+            "description": "`iMessage` or `SMS` to force one. Omit (or `auto`) to try iMessage, then SMS only if the address is not on iMessage. Ignored with `chatId`, whose guid already carries the service.",
+            "enum": [
+              "iMessage",
+              "SMS",
+              "auto"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "The message body, sent verbatim.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "to": {
+            "description": "One recipient's handle, exactly an E.164 number (`+15555550100`) or an email; a name or a national-format number is rejected before anything is sent. Get a number from FindContacts. Reaches a one-to-one chat only. Use this or `chatId`.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "SendIMessage"
     },
     "SendToAgent": {
       "description": "Asynchronously message another agent belonging to the user or post to a group chat you are a member of, addressing it by ID (use SendToUser to message the user directly). Delivery is fire-and-forget and returns an acknowledgement immediately without any reply—do not poll or wait in the same turn; responses arrive separately later (priority replies wake you in a new turn, while non-priority ones surface on your next turn). The mandatory `priority` flag controls 1:1 wake behavior: set `priority=true` when action is required or someone awaits an answer (tasks, needed questions, handoffs, halts, or plan changes—default to true when uncertain); set `priority=false` for informational notices (status updates, FYIs, acknowledgements, thanks, or replies nobody is waiting on) queued until the recipient's next turn without waking them. Group posts are always delivered right away. Attach visual context (screenshots, charts, photos) via `images` (`[{\"url\":\"file:///workspace/capture.png\",\"alt\":\"...\"}]`, supporting file:// or https://); never embed images as markdown `![](...)` syntax in message text. Use this tool with restraint: waking peers or groups is an external side effect akin to sending messages for the user. Only reach out when it genuinely advances the user's objective—never merely because another agent was mentioned or complained about—and never spam groups. Never forward raw user complaints or private remarks verbatim; summarize only the constructive, actionable substance neutrally. When unsure whether outreach is wanted, handle it yourself or check with the user first. Messaging one directly relevant peer is routine, but contacting multiple agents for the same task or posting to a group triggers a fan-out whose replies land in the user's chats; only fan out upon explicit user instruction, otherwise propose it through a question widget and wait for approval—never fan out proactively while awaiting user input or decisions.",

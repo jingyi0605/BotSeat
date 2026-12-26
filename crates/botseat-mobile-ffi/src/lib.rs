@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod egress;
 pub mod error;
 pub mod fingerprint;
 pub mod http_client;
@@ -12,5 +13,6 @@ pub mod space_guard;
 pub mod storage;
 pub mod sync;
 pub mod types;
+pub mod voice;
 
 mod frb_generated;

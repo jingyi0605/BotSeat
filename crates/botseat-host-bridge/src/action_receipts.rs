@@ -173,6 +173,24 @@ impl NativeActionReceipts {
         Ok(())
     }
 
+    /// Remove a `Running` receipt when a call fails strictly before any external side effect
+    /// could have started (e.g., validation failure, permission denial, `-1743`, or Messages off),
+    /// allowing a subsequent retry with the same `call_id` to proceed cleanly.
+    ///
+    /// Never removes a `Completed` or `Uncertain` receipt.
+    pub fn abort_if_running(&self, bot_id: &str, call_id: &str) -> Result<bool, CoreError> {
+        let key = receipt_key(bot_id, call_id);
+        let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = guard.receipts.get(&key)
+            && rec.state == ActionReceiptState::Running
+        {
+            guard.receipts.remove(&key);
+            persist_store_atomic(&self.path, &guard)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn get(&self, bot_id: &str, call_id: &str) -> Option<NativeActionReceipt> {
         let key = receipt_key(bot_id, call_id);
         self.store

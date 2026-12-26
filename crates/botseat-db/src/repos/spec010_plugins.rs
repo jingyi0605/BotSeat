@@ -2364,6 +2364,68 @@ impl Spec010PluginRepo {
         Ok(count.max(0) as u64)
     }
 
+    /// Revoke all pending or approved-but-unconsumed `bitwarden_read` approvals strictly bound to
+    /// any of `run_ids` inside an existing transaction and atomically update their DM approval
+    /// cards (`metadata.cardState = "rejected"`). Never touches approvals with `run_id IS NULL`
+    /// or belonging to other runs.
+    pub async fn revoke_credential_approvals_for_runs_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        run_ids: &[Uuid],
+        reason: &str,
+    ) -> Result<u64, DbError> {
+        if run_ids.is_empty() {
+            return Ok(0);
+        }
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            WITH revoked AS (
+                UPDATE approval_requests
+                SET status = 'denied',
+                    read_lease_digest = NULL,
+                    decision_payload = jsonb_build_object('revokedReason', $2::text),
+                    decided_at = now(),
+                    updated_at = now()
+                WHERE kind = $1
+                  AND run_id = ANY($3)
+                  AND (
+                      status IN ('pending', 'approval_pending', 'verification_pending')
+                      OR (status = 'approved' AND consumed_at IS NULL)
+                  )
+                RETURNING message_id
+            ),
+            updated_cards AS (
+                UPDATE channel_messages
+                SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{cardState}', '"rejected"'::jsonb, true),
+                    updated_at = now()
+                WHERE id IN (SELECT message_id FROM revoked WHERE message_id IS NOT NULL)
+            )
+            SELECT COUNT(*)::bigint FROM revoked
+            "#,
+        )
+        .bind(ApprovalKind::BitwardenRead.as_str())
+        .bind(reason)
+        .bind(run_ids)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Pool-backed convenience wrapper around [`Self::revoke_credential_approvals_for_runs_in_tx`].
+    pub async fn revoke_credential_approvals_for_runs(
+        &self,
+        run_ids: &[Uuid],
+        reason: &str,
+    ) -> Result<u64, DbError> {
+        if run_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin().await?;
+        let count =
+            Self::revoke_credential_approvals_for_runs_in_tx(&mut tx, run_ids, reason).await?;
+        tx.commit().await?;
+        Ok(count)
+    }
+
     /// Atomically verify and consume a single-use `bitwarden_read` approval matching
     /// `(owner_user_id, connection_id, item_id, task_scope_id, read_lease_digest)` and bound
     /// `(bot_id, run_id)` when present on the approval request.
@@ -2588,20 +2650,42 @@ impl Spec010PluginRepo {
         )))
     }
 
-    /// Expire overdue pending/approved approval requests using DB clock.
+    /// Expire overdue pending/approved approval requests using DB clock and synchronize their
+    /// linked DM approval cards to a terminal state (`"dismissed"` for external drafts, `"rejected"`
+    /// for credential/plugin write cards so desktop/mobile clients render them non-pending).
     pub async fn expire_overdue_approvals(&self) -> Result<u64, DbError> {
-        let res = sqlx::query(
+        let count: i64 = sqlx::query_scalar(
             r#"
-            UPDATE approval_requests
-            SET status = 'expired', updated_at = now()
-            WHERE status IN ('pending', 'approval_pending', 'verification_pending', 'approved')
-              AND expires_at IS NOT NULL
-              AND expires_at <= now()
+            WITH expired AS (
+                UPDATE approval_requests
+                SET status = 'expired',
+                    read_lease_digest = NULL,
+                    updated_at = now()
+                WHERE status IN ('pending', 'approval_pending', 'verification_pending', 'approved')
+                  AND expires_at IS NOT NULL
+                  AND expires_at <= now()
+                RETURNING message_id
+            ),
+            updated_cards AS (
+                UPDATE channel_messages
+                SET metadata = jsonb_set(
+                        COALESCE(metadata, '{}'::jsonb),
+                        '{cardState}',
+                        CASE
+                            WHEN COALESCE(metadata->>'type', '') = 'external-draft' THEN '"dismissed"'::jsonb
+                            ELSE '"rejected"'::jsonb
+                        END,
+                        true
+                    ),
+                    updated_at = now()
+                WHERE id IN (SELECT message_id FROM expired WHERE message_id IS NOT NULL)
+            )
+            SELECT COUNT(*)::bigint FROM expired
             "#,
         )
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(res.rows_affected())
+        Ok(count.max(0) as u64)
     }
 
     // -------------------------------------------------------------------------

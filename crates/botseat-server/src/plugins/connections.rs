@@ -222,6 +222,17 @@ pub async fn put_connection_configuration(
         PluginPolicyAction::ConfigureConnection,
     )?;
 
+    if conn.plugin_key == "signal" {
+        for key in req.values.keys() {
+            if matches!(key.as_str(), "SIGNAL_CLI_PATH" | "JAVA_HOME") {
+                return Err(ApiError::bad_request(
+                    "signal_runtime_override_forbidden",
+                    "SIGNAL_CLI_PATH and JAVA_HOME are operator-only host environment settings and cannot be configured via connection values.",
+                ));
+            }
+        }
+    }
+
     // Enforce strict URL rules per connector family
     if conn.plugin_key == "bitwarden"
         && let Some(raw_url) = req.values.get("BW_SERVER_URL").and_then(Value::as_str)
@@ -261,6 +272,10 @@ pub async fn put_connection_configuration(
         existing_secrets = json!({});
     }
     let sec_map = existing_secrets.as_object_mut().unwrap();
+    let slack_secret_replaced = req.secrets.iter().any(|(k, edit)| {
+        edit.mode == "replace"
+            && matches!(k.as_str(), "SLACK_BROWSER_TOKEN" | "SLACK_SESSION_COOKIE")
+    });
     for (k, edit) in req.secrets {
         match edit.mode.as_str() {
             "replace" => {
@@ -285,10 +300,56 @@ pub async fn put_connection_configuration(
         Some(port) => Some(crate::plugins::oauth_and_device::validate_oauth_loopback_port(port)?),
         None => None,
     };
+    // Validate Slack personal session token formats on save (without echoing raw input),
+    // with consistent trimming across both single-field and two-field saves and wire-form
+    // normalization for `SLACK_SESSION_COOKIE`.
+    if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY {
+        let tok = sec_map
+            .get("SLACK_BROWSER_TOKEN")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let ck = sec_map
+            .get("SLACK_SESSION_COOKIE")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        if !tok.is_empty() && !ck.is_empty() {
+            let creds = botseat_plugins::connectors::slack::validate_slack_credentials(&tok, &ck)?;
+            sec_map.insert("SLACK_BROWSER_TOKEN".to_owned(), json!(creds.xoxc.as_str()));
+            sec_map.insert(
+                "SLACK_SESSION_COOKIE".to_owned(),
+                json!(creds.xoxd.as_str()),
+            );
+        } else if !tok.is_empty() {
+            if !tok.starts_with("xoxc-")
+                || tok.len() <= 5
+                || tok
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == ';' || c.is_control())
+            {
+                return Err(ApiError::bad_request(
+                    "invalid_slack_credentials",
+                    "Enter a valid Slack browser token starting with xoxc- (no spaces or semicolons).",
+                ));
+            }
+            sec_map.insert("SLACK_BROWSER_TOKEN".to_owned(), json!(tok));
+        } else if !ck.is_empty() {
+            let wire_ck = botseat_plugins::connectors::slack::normalize_d_cookie_for_wire(&ck)?;
+            sec_map.insert("SLACK_SESSION_COOKIE".to_owned(), json!(wire_ck));
+        }
+    }
 
     let mut cfg = conn.config.clone();
     if !cfg.is_object() {
         cfg = json!({});
+    }
+    if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+        && slack_secret_replaced
+    {
+        cfg["authMethod"] = json!("manual");
     }
     let identity_changed = crate::plugins::storage_service::storage_identity_config_changed(
         cfg.get("values"),
@@ -310,8 +371,17 @@ pub async fn put_connection_configuration(
 
     // Stop any running supervised persistent connector so the next connect/invoke starts cleanly
     // with the updated settings (`WHATSAPP_READ_ONLY`, `WHATSAPP_MAX_MESSAGES`, etc.).
+    // If runtime resolution fails, fall back to direct supervisor `stop` so no child is orphaned.
     let conn_def_cfg = load_connector_def(&repo, &conn.plugin_key).await;
-    if let Ok(Some(transport)) = crate::plugins::resolve_persistent_connector_transport(
+    let is_persistent = botseat_plugins::mcp_client::build_persistent_connector_spec(
+        conn.id,
+        &conn.plugin_key,
+        &conn.config,
+        conn_def_cfg.as_ref(),
+    )
+    .is_some()
+        || conn.config.get("persistentState").and_then(Value::as_bool) == Some(true);
+    match crate::plugins::resolve_persistent_connector_transport(
         &state,
         &auth,
         &conn,
@@ -319,7 +389,23 @@ pub async fn put_connection_configuration(
     )
     .await
     {
-        let _ = transport.stop().await;
+        Ok(Some(transport)) => {
+            let _ = transport.stop().await;
+        }
+        Ok(None) => {}
+        Err(err) if is_persistent => {
+            tracing::warn!(
+                connection_id = %id,
+                plugin_key = %conn.plugin_key,
+                error = ?err,
+                "Persistent connector resolution failed during configuration update; falling back to direct supervisor stop"
+            );
+            let _ = state
+                .connector_supervisor
+                .stop(&id.to_string(), &conn.plugin_key)
+                .await;
+        }
+        Err(_) => {}
     }
 
     repo.set_connection_secrets(id, &state.config.auth_secret, &existing_secrets)
@@ -327,9 +413,14 @@ pub async fn put_connection_configuration(
     repo.update_connection_state(id, PluginConnectionStatus::Disconnected, &cfg, None, None)
         .await?;
     state.plugins.purge_connection_leases(id);
-    let _ = repo
+    if repo
         .revoke_credential_approvals_for_connection(id, "connection_reconfigured")
-        .await;
+        .await
+        .unwrap_or(0)
+        > 0
+    {
+        state.wakeup.notify();
+    }
     if identity_changed {
         let _ = repo.clear_storage_bot_grants_for_connection(id).await?;
     }
@@ -407,16 +498,95 @@ pub async fn connect_connection(
 
     let mut cfg = conn.config.clone();
 
-    // Spec 010.5 (`FP-101`): Route persistent stdio connectors (e.g. WhatsApp) to the
-    // worker-hosted `PersistentConnectorSupervisor` (zero `botseat-computer` dependency).
-    if let Some(transport) = crate::plugins::resolve_persistent_connector_transport(
+    // Spec 010.5 (`FP-101`), Spec 010.7, & Spec 010.8: Route persistent stdio connectors
+    // (WhatsApp, Signal, Slack) to the worker-hosted `PersistentConnectorSupervisor`
+    // (zero `botseat-computer` dependency).
+    if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY {
+        let slack_secrets = repo
+            .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let raw_xoxc = slack_secrets
+            .get("SLACK_BROWSER_TOKEN")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let raw_xoxd = slack_secrets
+            .get("SLACK_SESSION_COOKIE")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let creds =
+            botseat_plugins::connectors::slack::validate_slack_credentials(raw_xoxc, raw_xoxd)?;
+        let api_base = conn
+            .config
+            .get("slackApiBaseUrl")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("BOTSEAT_SLACK_API_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let client = botseat_plugins::connectors::slack::SlackApiClient::new(creds, api_base)?;
+        match client.auth_test().await {
+            Ok(ws) => {
+                cfg["persistentState"] = json!(true);
+                cfg["sessionHealth"] = json!("valid");
+                cfg["lastVerifiedAt"] = json!(Utc::now().to_rfc3339());
+                cfg["teamId"] = json!(ws.team_id);
+                cfg["workspaceName"] = json!(ws.team_name);
+                cfg["userId"] = json!(ws.user_id);
+                cfg["userName"] = json!(ws.user_name);
+                cfg["authMethod"] = json!("manual");
+                if let Some(obj) = cfg.as_object_mut() {
+                    obj.remove("sessionExpiredReason");
+                    obj.remove("sessionExpiredAt");
+                }
+            }
+            Err(botseat_plugins::connectors::slack::SlackApiError::SessionExpired { reason }) => {
+                let _ = crate::plugins::slack_chrome::mark_slack_connection_expired(
+                    &state, id, &reason,
+                )
+                .await;
+                return Err(ApiError::unauthorized(
+                    "slack_session_expired",
+                    format!(
+                        "Slack session expired ({reason}). Reconnect using one-click Chrome import or paste updated xoxc/xoxd tokens."
+                    ),
+                ));
+            }
+            Err(other) => return Err(ApiError::from(other.to_core_error())),
+        }
+    }
+
+    let persistent_transport = match crate::plugins::resolve_persistent_connector_transport(
         &state,
         &auth,
         &conn,
         conn_def.as_ref(),
     )
-    .await?
+    .await
     {
+        Ok(t) => t,
+        Err(err) => {
+            let err_msg = match &err {
+                ApiError::Core(c) => format!("{}: {}", c.code(), c.message()),
+                ApiError::Custom { code, message, .. } => format!("{code}: {message}"),
+                ApiError::RangeNotSatisfiable { .. } => "range_not_satisfiable".to_owned(),
+            };
+            let _ = repo
+                .update_connection_state(
+                    id,
+                    PluginConnectionStatus::Error,
+                    &cfg,
+                    None,
+                    Some(err_msg.as_str()),
+                )
+                .await;
+            return Err(err);
+        }
+    };
+    if let Some(transport) = persistent_transport {
         cfg["persistentState"] = json!(true);
         if let Some(ref dl_def) = conn_def.as_ref().and_then(|d| d.device_link.clone()) {
             let status_res = transport
@@ -516,6 +686,36 @@ pub async fn connect_connection(
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("dl-{}", Uuid::new_v4().simple()));
+                    if conn.plugin_key == "signal" {
+                        match transport
+                            .call_tool(&dl_def.finish_tool, json!({ "sessionId": sid }))
+                            .await
+                        {
+                            Ok(res) if !res.is_error => {}
+                            Ok(res) => {
+                                let _ = transport
+                                    .call_tool(&dl_def.cancel_tool, json!({ "sessionId": sid }))
+                                    .await;
+                                let msg = res
+                                    .content
+                                    .as_array()
+                                    .and_then(|a| a.first())
+                                    .and_then(|i| i.get("text"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Failed to start awaiting Signal device approval");
+                                return Err(ApiError::unavailable(
+                                    "plugin_device_link_failed",
+                                    msg,
+                                ));
+                            }
+                            Err(err) => {
+                                let _ = transport
+                                    .call_tool(&dl_def.cancel_tool, json!({ "sessionId": sid }))
+                                    .await;
+                                return Err(ApiError::from(err.to_core_error()));
+                            }
+                        }
+                    }
                     let now = Utc::now();
                     let dl_state = json!({
                         "status": "pending",
@@ -896,9 +1096,19 @@ pub async fn disconnect_connection(
         PluginPolicyAction::Disconnect,
     )?;
 
-    // Stop supervised persistent connector while PRESERVING private state (`Spec 010.5`)
+    // Stop supervised persistent connector while PRESERVING private state (`Spec 010.5`).
+    // If runtime resolution fails (e.g. musl host, invalid override, offline cache, enterprise
+    // restriction), fall back to direct supervisor `stop` so no running child is left orphaned.
     let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
-    if let Ok(Some(transport)) = crate::plugins::resolve_persistent_connector_transport(
+    let is_persistent = botseat_plugins::mcp_client::build_persistent_connector_spec(
+        conn.id,
+        &conn.plugin_key,
+        &conn.config,
+        conn_def.as_ref(),
+    )
+    .is_some()
+        || conn.config.get("persistentState").and_then(Value::as_bool) == Some(true);
+    match crate::plugins::resolve_persistent_connector_transport(
         &state,
         &auth,
         &conn,
@@ -906,7 +1116,23 @@ pub async fn disconnect_connection(
     )
     .await
     {
-        let _ = transport.stop().await;
+        Ok(Some(transport)) => {
+            let _ = transport.stop().await;
+        }
+        Ok(None) => {}
+        Err(err) if is_persistent => {
+            tracing::warn!(
+                connection_id = %id,
+                plugin_key = %conn.plugin_key,
+                error = ?err,
+                "Persistent connector resolution failed during disconnect; falling back to direct supervisor stop"
+            );
+            let _ = state
+                .connector_supervisor
+                .stop(&id.to_string(), &conn.plugin_key)
+                .await;
+        }
+        Err(_) => {}
     }
 
     // Immediately cancel pending outbound notifications & revoke credential leases/approvals
@@ -991,6 +1217,83 @@ pub async fn test_connection(
         Some(&conn.plugin_key),
         PluginPolicyAction::TestConnection,
     )?;
+
+    if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY {
+        let slack_secrets = repo
+            .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let raw_xoxc = slack_secrets
+            .get("SLACK_BROWSER_TOKEN")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let raw_xoxd = slack_secrets
+            .get("SLACK_SESSION_COOKIE")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let creds =
+            botseat_plugins::connectors::slack::validate_slack_credentials(raw_xoxc, raw_xoxd)?;
+        let api_base = conn
+            .config
+            .get("slackApiBaseUrl")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("BOTSEAT_SLACK_API_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let client = botseat_plugins::connectors::slack::SlackApiClient::new(creds, api_base)?;
+        match client.auth_test().await {
+            Ok(ws) => {
+                if let Some(obj) = conn.config.as_object_mut() {
+                    obj.insert("teamId".to_owned(), json!(ws.team_id));
+                    obj.insert("workspaceName".to_owned(), json!(ws.team_name));
+                    obj.insert("userId".to_owned(), json!(ws.user_id));
+                    obj.insert("userName".to_owned(), json!(ws.user_name));
+                    obj.insert("sessionHealth".to_owned(), json!("valid"));
+                    obj.insert("lastVerifiedAt".to_owned(), json!(Utc::now().to_rfc3339()));
+                    obj.remove("sessionExpiredReason");
+                    obj.remove("sessionExpiredAt");
+                }
+                let _ = repo
+                    .update_connection_state(
+                        id,
+                        PluginConnectionStatus::Ready,
+                        &conn.config,
+                        None,
+                        None,
+                    )
+                    .await;
+            }
+            Err(botseat_plugins::connectors::slack::SlackApiError::SessionExpired { reason }) => {
+                let _ = crate::plugins::slack_chrome::mark_slack_connection_expired(
+                    &state, id, &reason,
+                )
+                .await;
+                return Err(ApiError::unauthorized(
+                    "slack_session_expired",
+                    format!(
+                        "Slack session expired ({reason}). Reconnect using one-click Chrome import or paste updated xoxc/xoxd tokens."
+                    ),
+                ));
+            }
+            Err(other) => {
+                let err_core = other.to_core_error();
+                let _ = repo
+                    .update_connection_state(
+                        id,
+                        PluginConnectionStatus::Error,
+                        &conn.config,
+                        None,
+                        Some(err_core.message()),
+                    )
+                    .await;
+                return Err(ApiError::from(err_core));
+            }
+        }
+    }
 
     if conn.plugin_key == "bitwarden" {
         let raw_url = conn
@@ -1231,7 +1534,7 @@ pub async fn test_connection(
                 let msg = if st.get("phase").and_then(Value::as_str) == Some("syncing")
                     || st.get("recovering").and_then(Value::as_bool) == Some(true)
                 {
-                    "WhatsApp is still syncing initial session state; please wait a moment and try again."
+                    "This account is still syncing initial session state; please wait a moment and try again."
                 } else {
                     "This account is not linked yet. Complete QR device pairing first."
                 };
@@ -1420,8 +1723,22 @@ pub async fn delete_connection_account(
     )?;
     // Spec 010.5 (`FP-101`): For persistent supervised connectors, stop the process and
     // permanently delete its private per-account state directory before removing the DB row.
+    // Even if runtime resolution fails (musl host, offline, corrupt cache, enterprise restriction),
+    // fall back to direct supervisor `remove_state` so private keys/state are never orphaned.
     let conn_def = load_connector_def(&repo, &existing.plugin_key).await;
-    if let Ok(Some(transport)) = crate::plugins::resolve_persistent_connector_transport(
+    let is_persistent = botseat_plugins::mcp_client::build_persistent_connector_spec(
+        existing.id,
+        &existing.plugin_key,
+        &existing.config,
+        conn_def.as_ref(),
+    )
+    .is_some()
+        || existing
+            .config
+            .get("persistentState")
+            .and_then(Value::as_bool)
+            == Some(true);
+    match crate::plugins::resolve_persistent_connector_transport(
         &state,
         &auth,
         &existing,
@@ -1429,18 +1746,42 @@ pub async fn delete_connection_account(
     )
     .await
     {
-        let remove_tool = conn_def
-            .as_ref()
-            .and_then(|d| d.device_link.as_ref())
-            .map(|dl| dl.remove_tool.as_str());
-        if let Err(err) = transport.remove_state(remove_tool).await {
+        Ok(Some(transport)) => {
+            let remove_tool = conn_def
+                .as_ref()
+                .and_then(|d| d.device_link.as_ref())
+                .map(|dl| dl.remove_tool.as_str());
+            if let Err(err) = transport.remove_state(remove_tool).await {
+                tracing::warn!(
+                    connection_id = %id,
+                    plugin_key = %existing.plugin_key,
+                    error = ?err,
+                    "Failed removing persistent connector private state during account deletion"
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(err) if is_persistent => {
             tracing::warn!(
                 connection_id = %id,
                 plugin_key = %existing.plugin_key,
                 error = ?err,
-                "Failed removing persistent connector private state during account deletion"
+                "Persistent connector resolution failed during account deletion; falling back to direct supervisor state wipe"
             );
+            if let Err(rm_err) = state
+                .connector_supervisor
+                .remove_state(&id.to_string(), &existing.plugin_key, None, None)
+                .await
+            {
+                tracing::warn!(
+                    connection_id = %id,
+                    plugin_key = %existing.plugin_key,
+                    error = ?rm_err,
+                    "Fallback supervisor state wipe failed during account deletion"
+                );
+            }
         }
+        Err(_) => {}
     }
     state.plugins.purge_connection_leases(id);
     if let Err(err) = repo
@@ -1456,6 +1797,7 @@ pub async fn delete_connection_account(
         tracing::warn!(connection_id = %id, error = %err, "Failed cancelling pending notifications during connection deletion");
     }
     repo.delete_connection(id).await?;
+    state.wakeup.notify();
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -1989,6 +2331,27 @@ pub async fn invoke_plugin_tool(
             .call_tool_with_timeout(&req.tool_name, req.arguments.clone(), timeout)
             .await
             .map_err(|e| ApiError::from(e.to_core_error()))?;
+        if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+            && res.is_error
+        {
+            let parsed = parse_mcp_call_json_content(&res);
+            let expired = parsed
+                .get("sessionExpired")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || botseat_plugins::connectors::slack::is_slack_session_expired_message(
+                    &res.content.to_string(),
+                );
+            if expired {
+                let reason = parsed
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("invalid_auth");
+                let _ =
+                    crate::plugins::slack_chrome::mark_slack_connection_expired(&state, id, reason)
+                        .await;
+            }
+        }
         Ok(json!({ "content": res.content, "isError": res.is_error }))
     } else if let Some(client) =
         build_stdio_mcp_client(&state, &repo, &conn, conn_def.as_ref(), &secrets).await?
@@ -2639,7 +3002,9 @@ async fn build_stdio_mcp_client(
     let manifest = load_plugin_manifest(repo, &conn.plugin_key).await;
     let plugin_root =
         crate::plugins::resolve_installed_package_root(state, repo, &conn.plugin_key).await;
-    let runtime_env = crate::plugins::resolve_plugin_runtime_env(state, manifest.as_ref()).await?;
+    let runtime_env =
+        crate::plugins::resolve_plugin_runtime_env_for_connection(state, manifest.as_ref(), None)
+            .await?;
     let Some(launch) = resolve_stdio_connector_launch_with_manifest(
         &conn.config,
         conn_def,

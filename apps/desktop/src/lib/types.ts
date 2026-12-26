@@ -413,6 +413,25 @@ export type ChatInteractiveCard =
       shareUrl?: string | null;
       outcomeText?: string | null;
       recipe: BotTemplateRecipe;
+    }
+  | {
+      kind: "imessage_send";
+      cardId: string;
+      approvalId?: string | null;
+      cardState: "pending" | "sending" | "sent" | "failed" | "unknown" | "dismissed";
+      text: string;
+      to?: string | null;
+      chatId?: string | null;
+      service?: string | null;
+      recipientName?: string | null;
+      recipientLabel: string;
+      machineId?: string | null;
+      machineLabel: string;
+      allowable: boolean;
+      attachments: Array<{ assetId: string; fileName: string; byteSize: number }>;
+      allowedRecipient?: string | null;
+      sentUnder?: boolean;
+      sendError?: string | null;
     };
 
 export type BotTemplateCardState = "draft" | "published" | "unpublished";
@@ -470,6 +489,19 @@ export interface BotTemplateMutationResult {
     metadata?: Record<string, unknown> | null;
   } | null;
   runId?: string | null;
+}
+
+export interface MessagesAllowedRecipientView {
+  recipient: string;
+  recipientName?: string | null;
+}
+
+export interface MachineMessagesSettingsView {
+  machineId: string;
+  messagesSupported: boolean;
+  messagesEnabled: boolean;
+  sendWithoutAsking: boolean;
+  allowedRecipients: MessagesAllowedRecipientView[];
 }
 
 /** Display snapshot of a quoted message (sender + short excerpt). */
@@ -589,6 +621,21 @@ export interface ActivityLogTaskDetail {
   task: ActivityLogTask | null;
   ops: ActivityLogOp[];
   truncated: boolean;
+}
+
+/** Pending approval item returned alongside a bot's Activity Panel payload. */
+export interface ActivityPendingApproval {
+  id: string;
+  kind: string;
+  status: string;
+  title: string;
+  preview: string;
+  recipient?: string;
+  detail?: string;
+  bodyPreview?: string;
+  messageId?: string;
+  channelId?: string;
+  createdAt?: string;
 }
 
 export interface GroupRelayState {
@@ -1559,6 +1606,56 @@ export interface PluginDeviceLinkPollRequest {
 export interface PluginDeviceLinkPollResult {
   status: "pending" | "ready" | "expired" | "stale" | "idle";
   deviceLink: PluginDeviceLinkState | null;
+}
+
+export interface SlackChromeProfileSummary {
+  profileDir: string;
+  profileName: string;
+  origins: string[];
+  workspaceDomains: string[];
+}
+
+export interface SlackChromeDiscoverResult {
+  available: boolean;
+  reason?: string | null;
+  message?: string | null;
+  machineId?: string | null;
+  machineLabel?: string | null;
+  chromeInstalled: boolean;
+  slackProfiles: SlackChromeProfileSummary[];
+}
+
+export interface SlackDiscoveredWorkspace {
+  teamId: string;
+  teamName: string;
+  domain: string;
+  url?: string | null;
+}
+
+export interface SlackChromeConnectRequest {
+  machineId?: string;
+  profileDir?: string;
+  workspaceDomain?: string;
+  approvalId?: string;
+  selectionToken?: string;
+}
+
+export interface SlackChromeConnectResult {
+  status: "approval_required" | "select_workspace" | "ready";
+  approvalId?: string;
+  machineId?: string;
+  machineLabel?: string;
+  origins?: string[];
+  selectionToken?: string;
+  workspaces?: SlackDiscoveredWorkspace[];
+  connection?: PluginConnection;
+  workspace?: {
+    teamId: string;
+    teamName: string;
+    userId: string;
+    userName: string;
+  };
+  message?: string;
 }
 
 export interface DshPairRequest {

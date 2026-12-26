@@ -5,7 +5,7 @@ import assetActionsRaw from "../features/preview/AssetActions.tsx?raw";
 import { RichMarkdown } from "../features/preview/RichMarkdown";
 import { ContainerLogsDialog } from "../features/settings/ContainerLogsDialog";
 import containerLogsRaw from "../features/settings/ContainerLogsDialog.tsx?raw";
-import { LocalDeployWizard } from "../features/settings/LocalDeployWizard";
+import { LocalDeployWizard, resolveDeployStageIndex } from "../features/settings/LocalDeployWizard";
 import localDeployRaw from "../features/settings/LocalDeployWizard.tsx?raw";
 import { LocalServicesPanel } from "../features/settings/LocalServicesPanel";
 import localServicesRaw from "../features/settings/LocalServicesPanel.tsx?raw";
@@ -43,6 +43,8 @@ function createMockBridge(overrides: Partial<HostBridge> = {}): HostBridge {
       cliAvailable: true,
       cliPath: "/Users/test/.local/bin/botseat",
       cpuCores: 8,
+      totalMemoryBytes: 16 * 1024 * 1024 * 1024,
+      freeDiskBytes: 120 * 1024 * 1024 * 1024,
       defaultPortAvailable: true,
       defaultInstallDir: "/Users/test/.botseat",
       drives: [{ path: "/Users/test/.botseat", label: "Default", filesystem: "APFS", recommended: true }],
@@ -51,6 +53,13 @@ function createMockBridge(overrides: Partial<HostBridge> = {}): HostBridge {
       managedEngine: null,
     }),
     localDeployEnsureCli: vi.fn().mockResolvedValue("/Users/test/.local/bin/botseat"),
+    localDeployCliReconcileStatus: vi.fn().mockResolvedValue({
+      cliAvailable: true,
+      installedVersion: "0.1.0",
+      expectedVersion: "0.1.0",
+      needsReconcile: false,
+    }),
+    localDeployReconcileCli: vi.fn().mockResolvedValue("/Users/test/.local/bin/botseat"),
     localDeployStart: vi.fn().mockResolvedValue({
       ok: true,
       exitCode: 0,
@@ -502,6 +511,94 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
         "https://docs.example.com/guide/start",
       );
       expect(screen.getByTestId("link-favicon-chips")).toBeTruthy();
+    });
+  });
+
+  it("progresses through real CLI NDJSON stages, displays host RAM/disk/container engine preflight, and reconciles CLI version", async () => {
+    // 1. Verify all real CLI NDJSON stages + legacy aliases map monotonically
+    const cliStages = ["detect", "engine", "release", "configure", "database", "pull", "start", "health", "owner"];
+    cliStages.forEach((st, idx) => {
+      expect(resolveDeployStageIndex(st)).toBe(idx);
+    });
+    expect(resolveDeployStageIndex("preflight")).toBe(0);
+    expect(resolveDeployStageIndex("config")).toBe(3);
+    expect(resolveDeployStageIndex("images")).toBe(5);
+    expect(resolveDeployStageIndex("stack")).toBe(6);
+
+    // 2. Live NDJSON stage progression + RAM/disk/container engine preflight probe
+    let emitProgress: ((ev: { kind: string; stage?: string; message: string }) => void) | null = null;
+    const bridge = createMockBridge({
+      subscribeLocalDeployProgress: vi.fn((cb) => {
+        emitProgress = cb;
+        return () => {};
+      }),
+    });
+    render(<LocalDeployWizard locale="en-US" bridge={bridge} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("preflight-ram-badge")).toHaveTextContent("16 GB RAM");
+      expect(screen.getByTestId("preflight-disk-badge")).toHaveTextContent("120 GB");
+      expect(screen.getByTestId("preflight-engine-badge")).toHaveTextContent(/Docker.*Engine Ready/i);
+      expect(bridge.localDeployEngines).toHaveBeenCalledWith(8787, false);
+    });
+
+    // Switching to Docker sandbox / engine re-probes with includeContainerEngines = true
+    fireEvent.click(screen.getByRole("button", { name: "docker" }));
+    await waitFor(() => {
+      expect(bridge.localDeployEngines).toHaveBeenCalledWith(8787, true);
+    });
+
+    // Emit real CLI NDJSON stage progression (`release` -> `pull` -> `health`)
+    await waitFor(() => expect(emitProgress).not.toBeNull());
+    const fireStage = (stage: string) => {
+      emitProgress?.({ kind: "stage", stage, message: `Stage ${stage}` });
+    };
+    fireStage("configure");
+    await waitFor(() => {
+      const stagesEl = screen.getByTestId("local-deploy-stages");
+      expect(stagesEl.querySelector('[data-stage-id="detect"]')?.getAttribute("data-stage-state")).toBe("done");
+      expect(stagesEl.querySelector('[data-stage-id="release"]')?.getAttribute("data-stage-state")).toBe("done");
+      expect(stagesEl.querySelector('[data-stage-id="configure"]')?.getAttribute("data-stage-state")).toBe("current");
+      expect(stagesEl.querySelector('[data-stage-id="pull"]')?.getAttribute("data-stage-state")).toBe("pending");
+    });
+
+    fireStage("pull");
+    await waitFor(() => {
+      const stagesEl = screen.getByTestId("local-deploy-stages");
+      expect(stagesEl.querySelector('[data-stage-id="configure"]')?.getAttribute("data-stage-state")).toBe("done");
+      expect(stagesEl.querySelector('[data-stage-id="pull"]')?.getAttribute("data-stage-state")).toBe("current");
+    });
+
+    // 3. Post-update CLI version reconciliation offer in UpdatesSection
+    const reconcileBridge = createMockBridge({
+      localDeployCliReconcileStatus: vi
+        .fn()
+        .mockResolvedValueOnce({
+          cliAvailable: true,
+          installedVersion: "0.1.0",
+          expectedVersion: "0.2.0",
+          needsReconcile: true,
+        })
+        .mockResolvedValueOnce({
+          cliAvailable: true,
+          installedVersion: "0.2.0",
+          expectedVersion: "0.2.0",
+          needsReconcile: false,
+        }),
+    });
+    render(
+      <UpdatesSection
+        locale="en-US"
+        isHostedWeb={false}
+        isEnterprise={false}
+        serverInstanceVersion="v0.2.0"
+        bridge={reconcileBridge}
+      />,
+    );
+    const syncBtn = await screen.findByRole("button", { name: /Verify & Sync CLI/i });
+    fireEvent.click(syncBtn);
+    await waitFor(() => {
+      expect(reconcileBridge.localDeployReconcileCli).toHaveBeenCalledTimes(1);
     });
   });
 

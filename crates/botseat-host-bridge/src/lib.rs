@@ -15,6 +15,7 @@ pub mod chrome_cookies;
 pub mod enrollment;
 pub mod file_transfer;
 pub mod identity;
+pub mod messages;
 pub mod screen;
 pub mod shell_jobs;
 pub mod storage_mount;
@@ -28,6 +29,7 @@ pub use identity::{
     HardwareIdProvider, IdentityResolveOptions, ResolvedMachineIdentity, SystemHardwareIdProvider,
     resolve_or_persist_machine_identity,
 };
+pub use messages::{MacMessagesCapabilityHandler, MessagesAccess, MessagesBridgeConfig};
 pub use shell_jobs::HostShellJobManager;
 pub use storage_mount::HostMountedVolumeService;
 pub use worker::HostBridgeWorker;

@@ -85,6 +85,27 @@ impl InternalToolTurnContext {
         )
     }
 
+    /// Personal-space plan with explicit Messages/Contacts capability (enterprise always off).
+    pub fn to_frozen_tool_plan_with_all_caps(
+        &self,
+        has_sandbox: bool,
+        supports_browser: bool,
+        supports_screen: bool,
+        has_web_search: bool,
+        has_messages: bool,
+    ) -> FrozenToolPlan {
+        self.to_frozen_tool_plan_full(
+            has_sandbox,
+            supports_browser,
+            supports_screen,
+            has_web_search,
+            &TaskConfiguration::default(),
+            false,
+            false,
+            has_messages,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn to_frozen_tool_plan_with_task_config_and_transfers(
         &self,
@@ -95,6 +116,30 @@ impl InternalToolTurnContext {
         task_cfg: &TaskConfiguration,
         has_file_upload: bool,
         has_file_download: bool,
+    ) -> FrozenToolPlan {
+        self.to_frozen_tool_plan_full(
+            has_sandbox,
+            supports_browser,
+            supports_screen,
+            has_web_search,
+            task_cfg,
+            has_file_upload,
+            has_file_download,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn to_frozen_tool_plan_full(
+        &self,
+        has_sandbox: bool,
+        supports_browser: bool,
+        supports_screen: bool,
+        has_web_search: bool,
+        task_cfg: &TaskConfiguration,
+        has_file_upload: bool,
+        has_file_download: bool,
+        has_messages: bool,
     ) -> FrozenToolPlan {
         let is_group = self.channel_kind == Some(ChannelKind::Group);
         let graphical_available = task_cfg.is_graphical_available();
@@ -113,6 +158,7 @@ impl InternalToolTurnContext {
             disabled_tool_identifiers: task_cfg.disabled_tool_set(),
             has_file_upload,
             has_file_download,
+            has_messages: !self.is_enterprise && has_messages,
         }
     }
 }
@@ -331,6 +377,7 @@ pub fn build_internal_tool_plan_with_frozen(
     let is_enterprise = frozen.map_or(ctx.is_enterprise, |f| f.is_enterprise);
     let has_file_upload = frozen.is_some_and(|f| f.has_file_upload);
     let has_file_download = frozen.is_some_and(|f| f.has_file_download);
+    let has_messages = !is_enterprise && frozen.is_some_and(|f| f.has_messages);
 
     // Tier 1: Immutable high-frequency direct internal tools (zero discovery hops).
     let mut direct_tools = vec![
@@ -406,7 +453,7 @@ pub fn build_internal_tool_plan_with_frozen(
     push_builtin("ReadTranscript");
     push_builtin("ReadAgentActivity");
 
-    // Computer & host machine bridge control (`Spec 013` / `Spec 013.1`, all Tier 3 `builtin`)
+    // Computer & host machine bridge control (`Spec 013` / `Spec 013.1` / `Spec 013.2`, all Tier 3 `builtin`)
     push_builtin("ListMachines");
     push_builtin("CopyToBox");
     push_builtin("CopyFromBox");
@@ -428,6 +475,13 @@ pub fn build_internal_tool_plan_with_frozen(
     }
     if has_file_download {
         push_builtin("DownloadFile");
+    }
+    // macOS Messages (`FP-093`) & Contacts (`FP-094`) Tier 3 `builtin` tools:
+    // exposed strictly in personal spaces when a Messages-enabled Mac is connected at epoch freeze.
+    if has_messages {
+        push_builtin("CheckIMessagePermissions");
+        push_builtin("FindContacts");
+        push_builtin("SendIMessage");
     }
 
     // Saved credential providers (`Spec 010.4` — Tier 3 builtin, zero-plaintext).
@@ -455,6 +509,20 @@ pub fn build_internal_tool_plan_with_frozen(
     push_builtin("RemoveMcpAccount");
     push_builtin("SetMcpInstructions");
     push_builtin("RestartMcpServers");
+
+    if has_messages {
+        for untrusted_name in [
+            "FindIMessageChats",
+            "ChatItems",
+            "SearchIMessages",
+            "IMessageActivity",
+            "FetchIMessageAttachment",
+        ] {
+            if !builtin_tools.iter().any(|t| t.name == untrusted_name) {
+                builtin_tools.push(contract_tool(untrusted_name, "builtin", false, true));
+            }
+        }
+    }
 
     builtin_tools.sort_by(|a, b| a.name.cmp(&b.name));
 

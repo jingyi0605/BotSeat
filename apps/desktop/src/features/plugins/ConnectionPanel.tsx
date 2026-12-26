@@ -31,6 +31,7 @@ import { DeviceLinkBlock } from "./DeviceLinkBlock";
 import { NotificationBlock } from "./NotificationBlock";
 import { PluginToastContext, usePluginToast } from "./PluginToast";
 import { SetupForm, areRequiredFieldsConfigured } from "./SetupForm";
+import { SlackConnectBlock } from "./SlackConnectBlock";
 import { StorageAccessBlock } from "./StorageAccessBlock";
 import { localizeAccountLabel, localizeSetupInstructions } from "./setupLocale";
 import { useConnections } from "./useConnections";
@@ -661,6 +662,20 @@ export function ConnectionPanel({
                 </>
               )}
             </div>
+          )}
+
+          {!readonly && conn.pluginKey === "slack-stealth" && (
+            <SlackConnectBlock
+              api={api}
+              connection={conn}
+              locale={locale}
+              disabled={readonly}
+              busy={isBusy}
+              run={run}
+              onConnectionUpdated={mergeConnection}
+              onRefresh={refresh}
+              onChanged={onChanged}
+            />
           )}
 
           {!readonly && setupFields.length > 0 && (

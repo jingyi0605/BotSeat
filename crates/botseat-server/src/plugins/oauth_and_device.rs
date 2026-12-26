@@ -4,7 +4,7 @@
 
 use axum::Json;
 use axum::extract::{Extension, Path, RawQuery, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use base64::Engine as _;
 use botseat_core::PluginPolicyAction;
@@ -178,12 +178,72 @@ pub struct StartOAuthRequest {
     /// When true, replaces any in-progress OAuth state for this connection.
     #[serde(default)]
     pub force: bool,
+    /// When true (or when the initiating request declares a mobile `X-BotSeat-Client-Type`),
+    /// the HTTPS `/api/plugin-oauth/callback` landing page redirects and renders a fallback
+    /// link back to `botseat://app/v1/oauth/callback?state=...&code=...`.
+    #[serde(default)]
+    pub mobile_handoff: bool,
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Validate OAuth 2.1 `authorizationEndpoint`: strictly `https://` (allowing `http://` only
+/// for loopback hosts during local testing) with no URL userinfo to block
+/// `javascript:`/`file:`/userinfo-spoofing/downgrade attacks.
+pub(crate) fn validate_oauth_authorization_endpoint(raw: &str) -> Result<Url, ApiError> {
+    let url = Url::parse(raw.trim())
+        .map_err(|e| ApiError::bad_request("invalid_oauth_endpoint", e.to_string()))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_oauth_endpoint",
+            "OAuth authorizationEndpoint must not contain URL userinfo",
+        ));
+    }
+    match url.scheme() {
+        "https" if url.host().is_some() => Ok(url),
+        "http" if is_loopback_host(&url) => Ok(url),
+        _ => Err(ApiError::bad_request(
+            "invalid_oauth_endpoint",
+            "OAuth authorizationEndpoint must use https:// (or loopback http:// for local testing)",
+        )),
+    }
+}
+
+/// Validate OAuth 2.1 `redirectUri` against a strict scheme allowlist:
+/// `https://`, `botseat://`, or `http://` loopback (`localhost` / `127.0.0.1` / `[::1]`),
+/// rejecting any embedded URL userinfo.
+pub(crate) fn validate_oauth_redirect_uri(raw: &str) -> Result<Url, ApiError> {
+    let url = Url::parse(raw.trim())
+        .map_err(|e| ApiError::bad_request("invalid_oauth_redirect_uri", e.to_string()))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_oauth_redirect_uri",
+            "OAuth redirectUri must not contain URL userinfo",
+        ));
+    }
+    match url.scheme() {
+        "https" if url.host().is_some() => Ok(url),
+        "botseat" => Ok(url),
+        "http" if is_loopback_host(&url) => Ok(url),
+        _ => Err(ApiError::bad_request(
+            "invalid_oauth_redirect_uri",
+            "OAuth redirectUri scheme must be https://, botseat://, or loopback http://",
+        )),
+    }
 }
 
 /// `POST /api/plugin-connections/:id/authenticate`
 pub async fn start_oauth(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
     Json(req): Json<StartOAuthRequest>,
 ) -> ApiResult<Json<Value>> {
@@ -334,8 +394,10 @@ pub async fn start_oauth(
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(code_verifier.as_bytes()));
 
-    let mut auth_url = Url::parse(&req.authorization_endpoint)
-        .map_err(|e| ApiError::bad_request("invalid_oauth_endpoint", e.to_string()))?;
+    let mut auth_url = validate_oauth_authorization_endpoint(&req.authorization_endpoint)?;
+    if let Some(uri) = req_redirect {
+        validate_oauth_redirect_uri(uri)?;
+    }
     let is_google_auth = auth_url
         .host_str()
         .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"));
@@ -364,6 +426,15 @@ pub async fn start_oauth(
         }
     }
 
+    let is_mobile_header = headers
+        .get("x-botseat-client-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            let lower = v.trim().to_ascii_lowercase();
+            lower == "mobile" || lower == "ios" || lower == "android" || lower.starts_with("mobile")
+        });
+    let mobile_handoff = req.mobile_handoff || is_mobile_header;
+
     let authorization_url = auth_url.to_string();
     {
         let mut guard = state.plugins.oauth_states.lock().expect("oauth_states");
@@ -382,6 +453,7 @@ pub async fn start_oauth(
                 client_id: req.client_id,
                 scope: req.scope,
                 callback_mode,
+                mobile_handoff,
                 authorization_url: authorization_url.clone(),
                 // 15-minute OAuth state lifetime.
                 expires_at: now + Duration::minutes(15),
@@ -627,18 +699,20 @@ pub async fn post_manual_auth(
             ));
         }
         if !errors.is_empty() {
-            // Provider returned an OAuth error (e.g. access_denied): cancel matching state cleanly.
-            let removed = state
-                .plugins
-                .oauth_states
-                .lock()
-                .expect("oauth_states")
-                .remove(&states[0]);
-            if removed.is_none_or(|p| p.connection_id != id || p.owner_user_id != auth.user_id) {
-                return Err(ApiError::bad_request(
-                    "plugin_oauth_state_invalid",
-                    "OAuth state is invalid, expired, or already consumed",
-                ));
+            // Provider returned an OAuth error (e.g. access_denied): peek-then-remove so a
+            // wrong connection_id cannot burn another connection's active state.
+            {
+                let mut states_map = state.plugins.oauth_states.lock().expect("oauth_states");
+                let matches = states_map
+                    .get(&states[0])
+                    .is_some_and(|p| p.connection_id == id && p.owner_user_id == auth.user_id);
+                if !matches {
+                    return Err(ApiError::bad_request(
+                        "plugin_oauth_state_invalid",
+                        "OAuth state is invalid, expired, or already consumed",
+                    ));
+                }
+                states_map.remove(&states[0]);
             }
             repo.update_connection_state(
                 id,
@@ -773,60 +847,24 @@ pub async fn cancel_oauth(
     Ok(Json(json!({ "cancelled": true })))
 }
 
-/// Public `GET /api/plugin-oauth/callback` browser landing page:
-/// - Rejects duplicate `state`, `code`, `error`, or `iss` query parameters
-/// - Sets strict CSP (`script-src 'nonce-<random>'`, `frame-ancestors 'none'`),
-///   `Referrer-Policy: no-referrer`, `Cache-Control: no-store`
-/// - Calls `history.replaceState` to scrub `code`/`state` from browser URL bar/history.
-pub async fn get_oauth_callback_page(RawQuery(raw_query): RawQuery) -> Response {
-    let query_str = raw_query.unwrap_or_default();
-    let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query_str.as_bytes())
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    let state_count = pairs.iter().filter(|(k, _)| k == "state").count();
-    let code_count = pairs.iter().filter(|(k, _)| k == "code").count();
-    let error_count = pairs.iter().filter(|(k, _)| k == "error").count();
-    let iss_count = pairs.iter().filter(|(k, _)| k == "iss").count();
+pub(crate) fn build_mobile_oauth_deep_link(state: &str, code: &str) -> String {
+    let mut url = Url::parse("botseat://app/v1/oauth/callback").expect("valid constant url");
+    url.query_pairs_mut()
+        .append_pair("state", state)
+        .append_pair("code", code);
+    url.to_string()
+}
 
-    let mut nonce_bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut nonce_bytes);
-    let nonce = hex::encode(nonce_bytes);
+fn escape_html_attr(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
 
-    let valid_params = state_count == 1
-        && code_count <= 1
-        && error_count <= 1
-        && iss_count <= 1
-        && (code_count == 1) != (error_count == 1);
-
-    let (status, message) = if !valid_params {
-        (
-            StatusCode::BAD_REQUEST,
-            "OAuth callback parameters are invalid or duplicated. Please retry authentication.",
-        )
-    } else if error_count == 1 {
-        let is_denied = pairs
-            .iter()
-            .any(|(k, v)| k == "error" && v == "access_denied");
-        if is_denied {
-            (
-                StatusCode::OK,
-                "Authorization cancelled. You may close this window and return to BotSeat.",
-            )
-        } else {
-            (
-                StatusCode::OK,
-                "Could not finish sign-in. Return to BotSeat for connection details and try again.",
-            )
-        }
-    } else {
-        (
-            StatusCode::OK,
-            "Authorization received. You may close this window and return to BotSeat.",
-        )
-    };
-
-    let post_message_snippet = if status == StatusCode::OK {
-        r#"
+/// Forwards the provider result to the opener window, then scrubs the query from history.
+const OPENER_CALLBACK_SNIPPET: &str = r#"
 try {
   var params = new URLSearchParams(window.location.search);
   var st = params.get("state");
@@ -838,7 +876,127 @@ try {
     window.opener.postMessage({ type: "botseat:plugin-oauth-callback", state: st, code: cd || undefined, error: er || undefined, errorDescription: desc || undefined, iss: iss || undefined }, window.location.origin);
   }
 } catch (_) {}
+if (window.history && window.history.replaceState) {
+  window.history.replaceState(null, document.title, window.location.pathname);
+}
+"#;
+
+/// Public `GET /api/plugin-oauth/callback` browser landing page:
+/// - Rejects duplicate `state`, `code`, `error`, or `iss` query parameters
+/// - Sets strict CSP (`script-src 'nonce-<random>'`, `frame-ancestors 'none'`),
+///   `Referrer-Policy: no-referrer`, `Cache-Control: no-store`
+/// - Calls `history.replaceState` to scrub `code`/`state` from browser URL bar/history
+/// - For mobile-initiated HTTPS relay flows (`mobile_handoff == true`), redirects to and
+///   renders a fallback link for `botseat://app/v1/oauth/callback?state=...&code=...` so
+///   iOS `ASWebAuthenticationSession` and Android browser intents return cleanly to the app.
+pub async fn get_oauth_callback_page(
+    State(app_state): State<AppState>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let query_str = raw_query.unwrap_or_default();
+    let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query_str.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let state_count = pairs.iter().filter(|(k, _)| k == "state").count();
+    let code_count = pairs.iter().filter(|(k, _)| k == "code").count();
+    let error_count = pairs.iter().filter(|(k, _)| k == "error").count();
+    let iss_count = pairs.iter().filter(|(k, _)| k == "iss").count();
+    let states: Vec<&str> = pairs
+        .iter()
+        .filter(|(k, _)| k == "state")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    let codes: Vec<&str> = pairs
+        .iter()
+        .filter(|(k, _)| k == "code")
+        .map(|(_, v)| v.as_str())
+        .collect();
+
+    let mut nonce_bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce = hex::encode(nonce_bytes);
+
+    let valid_params = state_count == 1
+        && code_count <= 1
+        && error_count <= 1
+        && iss_count <= 1
+        && (code_count == 1) != (error_count == 1);
+
+    let is_mobile_flow = if valid_params && code_count == 1 {
+        let now = Utc::now();
+        app_state
+            .plugins
+            .oauth_states
+            .lock()
+            .expect("oauth_states")
+            .get(states[0])
+            .is_some_and(|p| p.mobile_handoff && now <= p.expires_at)
+    } else {
+        false
+    };
+
+    let (status, message, extra_body, action_snippet) = if !valid_params {
+        (
+            StatusCode::BAD_REQUEST,
+            "OAuth callback parameters are invalid or duplicated. Please retry authentication.",
+            String::new(),
+            String::new(),
+        )
+    } else if is_mobile_flow {
+        let deep_link = build_mobile_oauth_deep_link(states[0], codes[0]);
+        let href = escape_html_attr(&deep_link);
+        let js_deep_link = serde_json::to_string(&deep_link)
+            .unwrap_or_else(|_| "\"\"".to_owned())
+            .replace("</", "<\\/");
+        (
+            StatusCode::OK,
+            "Authorization received. Returning to BotSeat...",
+            format!(
+                "\n<p><a id=\"botseat-mobile-return\" href=\"{href}\">Return to BotSeat</a></p>"
+            ),
+            format!(
+                r#"
+if (window.history && window.history.replaceState) {{
+  window.history.replaceState(null, document.title, window.location.pathname);
+}}
+try {{
+  window.location.replace({js_deep_link});
+}} catch (_) {{}}
 "#
+            ),
+        )
+    } else if error_count == 1 {
+        let is_denied = pairs
+            .iter()
+            .any(|(k, v)| k == "error" && v == "access_denied");
+        if is_denied {
+            (
+                StatusCode::OK,
+                "Authorization cancelled. You may close this window and return to BotSeat.",
+                String::new(),
+                OPENER_CALLBACK_SNIPPET.to_owned(),
+            )
+        } else {
+            (
+                StatusCode::OK,
+                "Could not finish sign-in. Return to BotSeat for connection details and try again.",
+                String::new(),
+                OPENER_CALLBACK_SNIPPET.to_owned(),
+            )
+        }
+    } else {
+        (
+            StatusCode::OK,
+            "Authorization received. You may close this window and return to BotSeat.",
+            String::new(),
+            OPENER_CALLBACK_SNIPPET.to_owned(),
+        )
+    };
+
+    let scrub_if_error = if !valid_params {
+        r#"if (window.history && window.history.replaceState) {
+  window.history.replaceState(null, document.title, window.location.pathname);
+}"#
     } else {
         ""
     };
@@ -848,10 +1006,8 @@ try {
 <html lang="en">
 <head><meta charset="utf-8"><title>BotSeat OAuth Callback</title></head>
 <body>
-<p>{message}</p>
-<script nonce="{nonce}">{post_message_snippet}if (window.history && window.history.replaceState) {{
-  window.history.replaceState(null, document.title, window.location.pathname);
-}}
+<p>{message}</p>{extra_body}
+<script nonce="{nonce}">{action_snippet}{scrub_if_error}
 </script>
 </body>
 </html>"#
@@ -1739,6 +1895,36 @@ async fn drive_live_persistent_device_link(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("dl-{}", Uuid::new_v4().simple()));
+            // Spec 010.7: Signal's `startLink` returns a QR URI without awaiting approval until
+            // `finish_link` is invoked in the background. Kick off `finish_tool` immediately so
+            // the desktop 2-second `poll` loop converges to `ready` once approved on the phone.
+            if conn.plugin_key == "signal" {
+                match transport
+                    .call_tool(&dl_def.finish_tool, json!({ "sessionId": sid }))
+                    .await
+                {
+                    Ok(res) if !res.is_error => {}
+                    Ok(res) => {
+                        let _ = transport
+                            .call_tool(&dl_def.cancel_tool, json!({ "sessionId": sid }))
+                            .await;
+                        let msg = res
+                            .content
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|i| i.get("text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Failed to start awaiting Signal device approval");
+                        return Err(ApiError::unavailable("plugin_device_link_failed", msg));
+                    }
+                    Err(err) => {
+                        let _ = transport
+                            .call_tool(&dl_def.cancel_tool, json!({ "sessionId": sid }))
+                            .await;
+                        return Err(ApiError::from(err.to_core_error()));
+                    }
+                }
+            }
             let qr = start_payload
                 .get("qrCodeDataUrl")
                 .and_then(Value::as_str)
@@ -2158,5 +2344,106 @@ mod tests {
             "state-abc-12345679"
         ));
         assert!(!constant_time_str_eq("short", "longer-string"));
+    }
+}
+
+#[cfg(test)]
+mod oauth_validation_tests {
+    use super::*;
+
+    #[test]
+    fn authorization_endpoint_requires_https_or_loopback_http() {
+        assert!(
+            validate_oauth_authorization_endpoint("https://accounts.google.com/o/oauth2/v2/auth")
+                .is_ok()
+        );
+        assert!(validate_oauth_authorization_endpoint("http://127.0.0.1:9000/auth").is_ok());
+        assert!(validate_oauth_authorization_endpoint("http://localhost:8080/auth").is_ok());
+
+        for bad in [
+            "http://evil.example.com/auth",
+            "https://accounts.google.com@evil.example.com/auth",
+            "https://user:pass@accounts.google.com/auth",
+            "http://user@127.0.0.1:9000/auth",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "botseat://app/v1/share",
+            "not-a-url",
+        ] {
+            assert!(
+                validate_oauth_authorization_endpoint(bad).is_err(),
+                "must reject authorizationEndpoint: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn redirect_uri_enforces_strict_scheme_allowlist() {
+        assert!(
+            validate_oauth_redirect_uri("https://botseat.example.com/api/v0/plugin-oauth/callback")
+                .is_ok()
+        );
+        assert!(validate_oauth_redirect_uri("botseat://app/v1/oauth/callback").is_ok());
+        assert!(validate_oauth_redirect_uri("http://127.0.0.1:8787/callback").is_ok());
+        assert!(validate_oauth_redirect_uri("http://localhost:8787/callback").is_ok());
+
+        for bad in [
+            "http://evil.example.com/callback",
+            "https://trusted.example.com@evil.example.com/callback",
+            "https://user:pass@botseat.example.com/api/v0/plugin-oauth/callback",
+            "http://user@127.0.0.1:8787/callback",
+            "botseat://user@app/v1/oauth/callback",
+            "javascript:alert(1)",
+            "file:///tmp/cb",
+            "intent://evil",
+            "ftp://example.com/cb",
+            "",
+        ] {
+            assert!(
+                validate_oauth_redirect_uri(bad).is_err(),
+                "must reject redirectUri: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn mobile_oauth_callback_request_contract_deserializes() {
+        let req: OAuthCallbackRequest =
+            serde_json::from_str(r#"{"state":"st-abc1234567890123","code":"auth-code-xyz"}"#)
+                .expect("mobile OAuth callback JSON must deserialize");
+        assert_eq!(req.state, "st-abc1234567890123");
+        assert_eq!(req.code.as_deref(), Some("auth-code-xyz"));
+    }
+
+    #[test]
+    fn mobile_oauth_deep_link_and_start_request_contract() {
+        let link = build_mobile_oauth_deep_link("st_123+abc", "code/xyz=1&2");
+        assert!(link.starts_with("botseat://app/v1/oauth/callback?"));
+        let parsed = Url::parse(&link).expect("deep link must parse");
+        let pairs: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("state").map(String::as_str), Some("st_123+abc"));
+        assert_eq!(pairs.get("code").map(String::as_str), Some("code/xyz=1&2"));
+
+        let default_start: StartOAuthRequest = serde_json::from_str(
+            r#"{
+                "authorizationEndpoint": "https://accounts.google.com/o/oauth2/v2/auth",
+                "clientId": "cid-1",
+                "redirectUri": "botseat://app/v1/oauth/callback"
+            }"#,
+        )
+        .expect("default StartOAuthRequest must deserialize");
+        assert!(!default_start.mobile_handoff);
+
+        let mobile_start: StartOAuthRequest = serde_json::from_str(
+            r#"{
+                "authorizationEndpoint": "https://accounts.google.com/o/oauth2/v2/auth",
+                "clientId": "cid-1",
+                "redirectUri": "https://botseat.example.com/api/v0/plugin-oauth/callback",
+                "mobileHandoff": true
+            }"#,
+        )
+        .expect("mobile StartOAuthRequest must deserialize");
+        assert!(mobile_start.mobile_handoff);
     }
 }

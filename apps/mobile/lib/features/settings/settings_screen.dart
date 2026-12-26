@@ -4,6 +4,7 @@ import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
+import 'package:botseat_mobile/router/app_router.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
@@ -317,17 +318,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ];
 
     final developer = <(String, Widget)>[
-      (
-        'Stage 1 FFI Debug Harness',
-        GroupedRow(
-          key: const ValueKey<String>('settings-stage1-harness'),
-          icon: BotSeatIcons.code,
-          title: 'Stage 1 FFI Debug Harness',
-          subtitle: s.tr('Rust Core 桥接调试工具', 'Rust Core bridge diagnostics'),
-          showChevron: true,
-          onTap: () => _push(AppRoutes.stage1Harness),
+      if (AppRouter.isStage1HarnessAllowed)
+        (
+          'Stage 1 FFI Debug Harness',
+          GroupedRow(
+            key: const ValueKey<String>('settings-stage1-harness'),
+            icon: BotSeatIcons.code,
+            title: 'Stage 1 FFI Debug Harness',
+            subtitle: s.tr('Rust Core 桥接调试工具', 'Rust Core bridge diagnostics'),
+            showChevron: true,
+            onTap: () => _push(AppRoutes.stage1Harness),
+          ),
         ),
-      ),
     ];
 
     return ShellPage(

@@ -5,9 +5,9 @@
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use botseat_plugins::connectors::{
-    AmapClient, CodexHostClient, HomeAssistantClient, OsmClient, SiYuanClient, WebDavClient,
-    find_builtin_manifest, gcj02_to_wgs84, validate_builtin_catalog, validate_siyuan_readonly_sql,
-    wgs84_to_gcj02,
+    ALL_BUILTIN_PLUGIN_KEYS, AmapClient, CodexHostClient, HomeAssistantClient, OsmClient,
+    SiYuanClient, WebDavClient, find_builtin_manifest, gcj02_to_wgs84, validate_builtin_catalog,
+    validate_siyuan_readonly_sql, wgs84_to_gcj02,
 };
 use botseat_plugins::host_gate::{DiscoveredMcpTool, filter_bot_visible_tools};
 use serde_json::{Value, json};
@@ -39,7 +39,44 @@ fn every_builtin_plugin_is_authored_by_botseat() {
 #[test]
 fn builtin_catalog_validates_all_14_core_families_plus_t3_code() {
     let count = validate_builtin_catalog().expect("entire built-in catalog must pass validation");
-    assert_eq!(count, 42);
+    assert_eq!(count, ALL_BUILTIN_PLUGIN_KEYS.len());
+    assert!(count >= 44);
+
+    // Verify Signal exposes 6 Bot-visible tools and hides all 6 host-only tools (`Spec 010.7`)
+    let sig = find_builtin_manifest("signal").expect("signal manifest must exist");
+    let sig_conn = &sig.connections[0];
+    assert!(sig_conn.persistent_state);
+    assert!(sig_conn.events.as_ref().is_some_and(|e| e.long_poll));
+    assert!(sig_conn.device_link.is_some());
+    assert_eq!(sig.runtime_assets.len(), 3);
+    let sig_discovered: Vec<DiscoveredMcpTool> = sig_conn
+        .tools
+        .iter()
+        .map(|t| DiscoveredMcpTool {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            input_schema: t.input_schema.clone(),
+            risk: Some(t.risk),
+            annotations: None,
+            meta: if t.host_only {
+                Some(json!({"hostOnly": true}))
+            } else {
+                None
+            },
+        })
+        .collect();
+    let sig_visible = filter_bot_visible_tools(Some(sig_conn), &sig_discovered);
+    assert_eq!(sig_visible.len(), 6);
+    for host_tool in [
+        "signal_status",
+        "start_link",
+        "finish_link",
+        "cancel_link",
+        "remove_account",
+        "signal_poll_events",
+    ] {
+        assert!(sig_visible.iter().all(|t| t.name != host_tool));
+    }
 
     // Verify WhatsApp exposes 19 Bot-visible tools (18 core + read_result) and hides all 6 host-only tools
     let wa = find_builtin_manifest("whatsapp").expect("whatsapp manifest must exist");

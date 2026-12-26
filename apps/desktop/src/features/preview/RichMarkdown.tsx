@@ -1,7 +1,7 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Check, Copy, ExternalLink, Globe, ZoomIn, ZoomOut } from "lucide-react";
-import { Button, MarkdownText } from "../../components/ui";
+import { Button, lazyWithRetry, MarkdownText } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { hostBridge, type HostBridge } from "../../lib/host-bridge";
@@ -9,16 +9,16 @@ import type { AppearanceMode, Locale } from "../../lib/theme";
 import type { PreviewDocumentTarget } from "../../lib/types";
 import type { RichSkeletonKind } from "../rich/RichBlockSkeleton";
 
-const LazyRichBlockSkeleton = lazy(() =>
+const LazyRichBlockSkeleton = lazyWithRetry(() =>
   import("../rich/RichBlockSkeleton").then((m) => ({ default: m.RichBlockSkeleton })),
 );
-const LazyChartBlock = lazy(() =>
+const LazyChartBlock = lazyWithRetry(() =>
   import("../rich/ChartBlock").then((m) => ({ default: m.ChartBlock })),
 );
-const LazyDataTableBlock = lazy(() =>
+const LazyDataTableBlock = lazyWithRetry(() =>
   import("../rich/DataTableBlock").then((m) => ({ default: m.DataTableBlock })),
 );
-const LazyHtmlPreviewBlock = lazy(() =>
+const LazyHtmlPreviewBlock = lazyWithRetry(() =>
   import("../rich/HtmlPreviewBlock").then((m) => ({ default: m.HtmlPreviewBlock })),
 );
 
@@ -158,6 +158,130 @@ const RENDER_CACHE_LIMIT = 200;
 const mathHtmlCache = new Map<string, string>();
 const mermaidSvgCache = new Map<string, string>();
 const shikiHtmlCache = new Map<string, string>();
+
+type ShikiLangLoader = () => Promise<{ default: unknown }>;
+export interface ShikiLangEntry {
+  id: string;
+  load: ShikiLangLoader;
+}
+
+const loadJavaScript: ShikiLangLoader = () => import("shiki/langs/javascript.mjs");
+const loadTypeScript: ShikiLangLoader = () => import("shiki/langs/typescript.mjs");
+const loadBash: ShikiLangLoader = () => import("shiki/langs/bash.mjs");
+const loadPython: ShikiLangLoader = () => import("shiki/langs/python.mjs");
+const loadRust: ShikiLangLoader = () => import("shiki/langs/rust.mjs");
+const loadCpp: ShikiLangLoader = () => import("shiki/langs/cpp.mjs");
+const loadCsharp: ShikiLangLoader = () => import("shiki/langs/csharp.mjs");
+const loadRuby: ShikiLangLoader = () => import("shiki/langs/ruby.mjs");
+const loadYaml: ShikiLangLoader = () => import("shiki/langs/yaml.mjs");
+const loadMarkdown: ShikiLangLoader = () => import("shiki/langs/markdown.mjs");
+const loadDocker: ShikiLangLoader = () => import("shiki/langs/docker.mjs");
+const loadPowerShell: ShikiLangLoader = () => import("shiki/langs/powershell.mjs");
+const loadMake: ShikiLangLoader = () => import("shiki/langs/make.mjs");
+const loadHcl: ShikiLangLoader = () => import("shiki/langs/hcl.mjs");
+
+export const SHIKI_LANG_LOADERS: Record<string, ShikiLangEntry> = {
+  javascript: { id: "javascript", load: loadJavaScript },
+  js: { id: "javascript", load: loadJavaScript },
+  typescript: { id: "typescript", load: loadTypeScript },
+  ts: { id: "typescript", load: loadTypeScript },
+  tsx: { id: "tsx", load: () => import("shiki/langs/tsx.mjs") },
+  jsx: { id: "jsx", load: () => import("shiki/langs/jsx.mjs") },
+  json: { id: "json", load: () => import("shiki/langs/json.mjs") },
+  jsonc: { id: "jsonc", load: () => import("shiki/langs/jsonc.mjs") },
+  bash: { id: "shellscript", load: loadBash },
+  sh: { id: "shellscript", load: loadBash },
+  shell: { id: "shellscript", load: loadBash },
+  zsh: { id: "shellscript", load: loadBash },
+  python: { id: "python", load: loadPython },
+  py: { id: "python", load: loadPython },
+  rust: { id: "rust", load: loadRust },
+  rs: { id: "rust", load: loadRust },
+  go: { id: "go", load: () => import("shiki/langs/go.mjs") },
+  java: { id: "java", load: () => import("shiki/langs/java.mjs") },
+  c: { id: "c", load: () => import("shiki/langs/c.mjs") },
+  cpp: { id: "cpp", load: loadCpp },
+  "c++": { id: "cpp", load: loadCpp },
+  csharp: { id: "csharp", load: loadCsharp },
+  cs: { id: "csharp", load: loadCsharp },
+  swift: { id: "swift", load: () => import("shiki/langs/swift.mjs") },
+  kotlin: { id: "kotlin", load: () => import("shiki/langs/kotlin.mjs") },
+  ruby: { id: "ruby", load: loadRuby },
+  rb: { id: "ruby", load: loadRuby },
+  php: { id: "php", load: () => import("shiki/langs/php.mjs") },
+  sql: { id: "sql", load: () => import("shiki/langs/sql.mjs") },
+  yaml: { id: "yaml", load: loadYaml },
+  yml: { id: "yaml", load: loadYaml },
+  toml: { id: "toml", load: () => import("shiki/langs/toml.mjs") },
+  html: { id: "html", load: () => import("shiki/langs/html.mjs") },
+  css: { id: "css", load: () => import("shiki/langs/css.mjs") },
+  scss: { id: "scss", load: () => import("shiki/langs/scss.mjs") },
+  xml: { id: "xml", load: () => import("shiki/langs/xml.mjs") },
+  markdown: { id: "markdown", load: loadMarkdown },
+  md: { id: "markdown", load: loadMarkdown },
+  diff: { id: "diff", load: () => import("shiki/langs/diff.mjs") },
+  docker: { id: "docker", load: loadDocker },
+  dockerfile: { id: "docker", load: loadDocker },
+  graphql: { id: "graphql", load: () => import("shiki/langs/graphql.mjs") },
+  ini: { id: "ini", load: () => import("shiki/langs/ini.mjs") },
+  powershell: { id: "powershell", load: loadPowerShell },
+  ps1: { id: "powershell", load: loadPowerShell },
+  lua: { id: "lua", load: () => import("shiki/langs/lua.mjs") },
+  makefile: { id: "make", load: loadMake },
+  make: { id: "make", load: loadMake },
+  nginx: { id: "nginx", load: () => import("shiki/langs/nginx.mjs") },
+  hcl: { id: "hcl", load: loadHcl },
+  terraform: { id: "hcl", load: loadHcl },
+  proto: { id: "proto", load: () => import("shiki/langs/proto.mjs") },
+};
+
+type ShikiCoreInstance = Awaited<
+  ReturnType<typeof import("shiki/core").createHighlighterCore>
+>;
+let shikiHighlighterPromise: Promise<ShikiCoreInstance> | null = null;
+
+async function getShikiHighlighter(): Promise<ShikiCoreInstance> {
+  if (!shikiHighlighterPromise) {
+    shikiHighlighterPromise = (async () => {
+      const [{ createHighlighterCore }, { createJavaScriptRegexEngine }, darkTheme, lightTheme] =
+        await Promise.all([
+          import("shiki/core"),
+          import("shiki/engine/javascript"),
+          import("shiki/themes/github-dark.mjs"),
+          import("shiki/themes/github-light.mjs"),
+        ]);
+      return createHighlighterCore({
+        themes: [darkTheme.default, lightTheme.default],
+        langs: [],
+        engine: createJavaScriptRegexEngine(),
+      });
+    })().catch((err) => {
+      shikiHighlighterPromise = null;
+      throw err;
+    });
+  }
+  return shikiHighlighterPromise;
+}
+
+export async function highlightCodeWithShiki(
+  source: string,
+  lang: string,
+  theme: "github-dark" | "github-light",
+): Promise<string> {
+  const highlighter = await getShikiHighlighter();
+  const key = lang.trim().toLowerCase();
+  const entry = SHIKI_LANG_LOADERS[key];
+  let resolvedLang = "text";
+  if (entry) {
+    const loaded = new Set(highlighter.getLoadedLanguages());
+    if (!loaded.has(entry.id)) {
+      const mod = await entry.load();
+      await highlighter.loadLanguage(mod.default as never);
+    }
+    resolvedLang = entry.id;
+  }
+  return highlighter.codeToHtml(source, { lang: resolvedLang, theme });
+}
 
 function cacheGet(cache: Map<string, string>, key: string): string | undefined {
   const value = cache.get(key);
@@ -528,14 +652,8 @@ function LazyShikiCodeBlock({
     }
     const run = () => {
       lastHighlightAtRef.current = performance.now();
-      void import("shiki/bundle/web")
-        .then(async (shiki) => {
-          const supported = new Set(Object.keys(shiki.bundledLanguages));
-          const resolvedLang = supported.has(lang) ? lang : "text";
-          const html = await shiki.codeToHtml(source, {
-            lang: resolvedLang,
-            theme,
-          });
+      void highlightCodeWithShiki(source, lang, theme)
+        .then((html) => {
           // Intermediate streaming prefixes are never requested again; keep them out of the LRU.
           if (!streaming) cacheSet(shikiHtmlCache, cacheKey, html);
           if (mountedRef.current) accept(html);

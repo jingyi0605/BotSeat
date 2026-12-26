@@ -1,5 +1,4 @@
 import { useEffect, useLayoutEffect, useState } from "react";
-import { TooltipProvider } from "../components/ui";
 import { hostBridge } from "../lib/host-bridge";
 import {
   applyThemeToDocument,
@@ -83,23 +82,21 @@ export function App() {
   };
 
   return (
-    <TooltipProvider>
-      <AuthProvider>
-        <WorkspaceProvider>
-          <AuthGate
-            locale={theme.locale}
-            appearance={theme.appearance}
-            accent={theme.accent}
-            glassDisabled={theme.glassDisabled}
-            glassBackend={theme.glassBackend}
-            desktopHost={desktopHost}
-            onChangeLocale={handleLocale}
-            onChangeAppearance={handleAppearance}
-            onChangeAccent={handleAccent}
-            onToggleGlassDisabled={handleToggleGlass}
-          />
-        </WorkspaceProvider>
-      </AuthProvider>
-    </TooltipProvider>
+    <AuthProvider>
+      <WorkspaceProvider>
+        <AuthGate
+          locale={theme.locale}
+          appearance={theme.appearance}
+          accent={theme.accent}
+          glassDisabled={theme.glassDisabled}
+          glassBackend={theme.glassBackend}
+          desktopHost={desktopHost}
+          onChangeLocale={handleLocale}
+          onChangeAppearance={handleAppearance}
+          onChangeAccent={handleAccent}
+          onToggleGlassDisabled={handleToggleGlass}
+        />
+      </WorkspaceProvider>
+    </AuthProvider>
   );
 }

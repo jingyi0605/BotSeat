@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/botseat-core",
+    "crates/botseat-sigstore",
     "crates/botseat-os-sandbox",
     "crates/botseat-db",
     "crates/botseat-cli",
@@ -23,6 +24,7 @@ license = "MIT"
 
 [workspace.dependencies]
 botseat-core = { version = "0.1.0-beta.2", path = "crates/botseat-core" }
+botseat-sigstore = { version = "0.1.0-beta.2", path = "crates/botseat-sigstore" }
 botseat-os-sandbox = { version = "0.1.0-beta.2", path = "crates/botseat-os-sandbox" }
 botseat-db = { version = "0.1.0-beta.2", path = "crates/botseat-db" }
 botseat-computer = { version = "0.1.0-beta.2", path = "crates/botseat-computer" }
@@ -42,6 +44,7 @@ schemars = { version = "0.8", features = ["chrono", "uuid1"] }
 sha2 = "0.10"
 hex = "0.4"
 proptest = "1"
+zeroize = { version = "1", features = ["derive"] }
 
 # Database, async runtime, HTTP, and cryptography dependencies
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "uuid", "chrono", "json", "macros"] }

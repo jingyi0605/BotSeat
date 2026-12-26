@@ -25,6 +25,7 @@ use crate::spec005::skills_catalog::load_and_format_skills_catalog;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AssembledPromptContext {
     pub instructions_update: Option<String>,
+    pub imessage_send_outcomes: Option<String>,
     pub active_bots_block: String,
     pub skills_catalog: String,
     pub memory_data_block: String,
@@ -42,6 +43,11 @@ impl AssembledPromptContext {
             && !upd.is_empty()
         {
             parts.push(upd);
+        }
+        if let Some(ref outcomes) = self.imessage_send_outcomes
+            && !outcomes.is_empty()
+        {
+            parts.push(outcomes);
         }
         if !self.active_bots_block.is_empty() {
             parts.push(&self.active_bots_block);
@@ -173,6 +179,48 @@ impl PromptContextAssembler {
             .await?
             .map(|content| format!("<instructions_update>\n{content}\n</instructions_update>"));
 
+        // 1b. One-shot `<imessage_send_outcomes>` consumption (atomically flip `outcomeEchoed = true`)
+        let imessage_send_outcomes = if let Some(cid) = channel_id {
+            let outcome_texts: Vec<String> = sqlx::query_scalar(
+                r#"
+                WITH pending AS (
+                    SELECT id, sequence, metadata->>'outcomeText' AS outcome_text
+                    FROM channel_messages
+                    WHERE channel_id = $1
+                      AND sender_bot_id = $2
+                      AND metadata->>'type' = 'imessage-send'
+                      AND COALESCE((metadata->>'outcomeEchoed')::boolean, false) = false
+                      AND NULLIF(TRIM(COALESCE(metadata->>'outcomeText', '')), '') IS NOT NULL
+                    ORDER BY sequence ASC
+                    FOR UPDATE
+                ),
+                updated AS (
+                    UPDATE channel_messages cm
+                    SET metadata = jsonb_set(cm.metadata, '{outcomeEchoed}', 'true'::jsonb, true),
+                        updated_at = now()
+                    FROM pending p
+                    WHERE cm.id = p.id
+                    RETURNING p.sequence, p.outcome_text
+                )
+                SELECT outcome_text FROM updated ORDER BY sequence ASC
+                "#,
+            )
+            .bind(cid)
+            .bind(bot_id)
+            .fetch_all(&self.pool)
+            .await?;
+            if outcome_texts.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "<imessage_send_outcomes>\n{}\n</imessage_send_outcomes>",
+                    outcome_texts.join("\n\n---\n\n")
+                ))
+            }
+        } else {
+            None
+        };
+
         // 2. Live active-bot roster snapshot for the calling bot's owner
         let calling_bot = Spec005BotRepo::new(self.pool.clone())
             .get_bot(bot_id)
@@ -293,6 +341,7 @@ impl PromptContextAssembler {
 
         Ok(AssembledPromptContext {
             instructions_update,
+            imessage_send_outcomes,
             active_bots_block,
             skills_catalog,
             memory_data_block,

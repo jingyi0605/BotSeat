@@ -110,6 +110,14 @@ impl CookieKeyProvider for SystemCookieKeyProvider {
                     .to_owned(),
             })
         }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = chrome_root;
+            Err(CookieDecryptError {
+                class: ChromeCookieErrorClass::ChromeSafeStoragePermissionError,
+                message: "Chrome Safe Storage is not available on this platform".to_owned(),
+            })
+        }
     }
 }
 

@@ -161,7 +161,15 @@ class _GroupedRowState extends State<GroupedRow> {
             ),
             if (widget.value != null) ...<Widget>[
               const SizedBox(width: 6),
-              Text(widget.value!, style: t.body.copyWith(fontSize: 13.5, color: p.muted)),
+              Flexible(
+                child: Text(
+                  widget.value!,
+                  style: t.body.copyWith(fontSize: 13.5, color: p.muted),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.end,
+                ),
+              ),
             ],
             if (widget.trailing != null) ...<Widget>[const SizedBox(width: 8), widget.trailing!],
             if (widget.showChevron) ...<Widget>[

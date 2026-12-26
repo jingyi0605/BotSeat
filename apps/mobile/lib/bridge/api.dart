@@ -3,11 +3,13 @@
 
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
+import 'egress.dart';
 import 'error.dart';
 import 'frb_generated.dart';
 import 'migration.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'types.dart';
+import 'voice.dart';
 
 /// Initialize Rust Core with data directory, 32-byte hardware master key, and device identity.
 Future<MobileHandshake> mobileInit({required MobileInitConfig config}) =>
@@ -21,13 +23,16 @@ Stream<HeartbeatEvent> subscribeHeartbeat({required BigInt intervalMs, required 
     RustLib.instance.api.crateApiSubscribeHeartbeat(intervalMs: intervalMs, maxTicks: maxTicks);
 
 /// Sign in to a Personal server or Enterprise Hub (`POST /api/v0/auth/login`).
-Future<MobileSpaceSession> signIn({required SignInRequest req}) => RustLib.instance.api.crateApiSignIn(req: req);
+Future<MobileSpaceSession> signIn({required SignInRequest req}) =>
+    RustLib.instance.api.crateApiSignIn(req: req);
 
 /// Fetch `GET /api/v0/client-bootstrap` for the active space partition.
-Future<BootstrapSnapshot> bootstrapActiveSpace() => RustLib.instance.api.crateApiBootstrapActiveSpace();
+Future<BootstrapSnapshot> bootstrapActiveSpace() =>
+    RustLib.instance.api.crateApiBootstrapActiveSpace();
 
 /// List all saved spaces isolated under `spaces/<partition_key>/`.
-Future<List<MobileSpaceSession>> listSavedSpaces() => RustLib.instance.api.crateApiListSavedSpaces();
+Future<List<MobileSpaceSession>> listSavedSpaces() =>
+    RustLib.instance.api.crateApiListSavedSpaces();
 
 /// Switch active space partition without deleting offline drafts of any space.
 Future<MobileSpaceSession> switchSavedSpace({required String partitionKey}) =>
@@ -44,14 +49,16 @@ Future<void> startSync() => RustLib.instance.api.crateApiStartSync();
 Future<void> stopSync() => RustLib.instance.api.crateApiStopSync();
 
 /// Subscribe to projection & sync state deltas (`StreamSink`).
-Stream<ProjectionDelta> subscribeProjections() => RustLib.instance.api.crateApiSubscribeProjections();
+Stream<ProjectionDelta> subscribeProjections() =>
+    RustLib.instance.api.crateApiSubscribeProjections();
 
 /// Subscribe to channel message & outbox reconciliation deltas (`StreamSink`).
 Stream<ChannelFeedDelta> subscribeChannelMessages({required String channelId}) =>
     RustLib.instance.api.crateApiSubscribeChannelMessages(channelId: channelId);
 
 /// Subscribe to enterprise space policy / Fail-Closed state snapshots (`StreamSink`).
-Stream<SpacePolicySnapshot> subscribeSpacePolicy() => RustLib.instance.api.crateApiSubscribeSpacePolicy();
+Stream<SpacePolicySnapshot> subscribeSpacePolicy() =>
+    RustLib.instance.api.crateApiSubscribeSpacePolicy();
 
 /// Persist or clear a per-channel draft inside the active space partition.
 Future<void> saveDraft({required String channelId, required DraftPayload draft}) =>
@@ -64,7 +71,8 @@ Future<DraftPayload?> loadDraft({required String channelId}) =>
 /// Optimistically enqueue a UUIDv7 message into the encrypted outbox and optionally attempt immediate delivery.
 Future<OutboxMessageEntry> sendMessageOptimistic(
         {required SendMessageRequest req, required bool attemptImmediateSend}) =>
-    RustLib.instance.api.crateApiSendMessageOptimistic(req: req, attemptImmediateSend: attemptImmediateSend);
+    RustLib.instance.api
+        .crateApiSendMessageOptimistic(req: req, attemptImmediateSend: attemptImmediateSend);
 
 /// List durable outbox items for the active space (optionally filtered by channel).
 Future<List<OutboxMessageEntry>> listOutbox({String? channelId}) =>
@@ -89,11 +97,38 @@ Future<String> apiRequest({required String method, required String apiPath, Stri
 /// Execute an authenticated request with a raw binary body (e.g. bot avatar upload) and
 /// return the JSON response. Enterprise write guards and 401 handling match `api_request`.
 Future<String> apiUploadBytes(
-        {required String method, required String apiPath, required String contentType, required List<int> body}) =>
-    RustLib.instance.api.crateApiApiUploadBytes(method: method, apiPath: apiPath, contentType: contentType, body: body);
+        {required String method,
+        required String apiPath,
+        required String contentType,
+        required List<int> body}) =>
+    RustLib.instance.api.crateApiApiUploadBytes(
+        method: method, apiPath: apiPath, contentType: contentType, body: body);
 
 /// Execute an authenticated GET returning raw bytes (e.g. bot/channel avatars).
-Future<Uint8List> apiGetBytes({required String apiPath}) => RustLib.instance.api.crateApiApiGetBytes(apiPath: apiPath);
+Future<Uint8List> apiGetBytes({required String apiPath}) =>
+    RustLib.instance.api.crateApiApiGetBytes(apiPath: apiPath);
+
+/// Stream a local file to `POST /api/v0/assets` and return its content-addressed `LocalAttachmentRef`.
+Future<LocalAttachmentRef> uploadAssetFile(
+        {required String filePath, required String fileName, required String mimeType}) =>
+    RustLib.instance.api
+        .crateApiUploadAssetFile(filePath: filePath, fileName: fileName, mimeType: mimeType);
+
+/// Return a strictly monotonic persisted notification presence sequence for the active space.
+Future<PlatformInt64> nextPresenceSeq() => RustLib.instance.api.crateApiNextPresenceSeq();
+
+/// Store an encrypted UTF-8 string value inside the active space partition's `secure_kv` store
+/// (namespaced under `client_kv:`).
+Future<void> secureKvPut({required String key, required String value}) =>
+    RustLib.instance.api.crateApiSecureKvPut(key: key, value: value);
+
+/// Read an encrypted UTF-8 string value from the active space partition's `secure_kv` store.
+Future<String?> secureKvGet({required String key}) =>
+    RustLib.instance.api.crateApiSecureKvGet(key: key);
+
+/// Delete a key from the active space partition's `secure_kv` store.
+Future<void> secureKvDelete({required String key}) =>
+    RustLib.instance.api.crateApiSecureKvDelete(key: key);
 
 /// Guard check for enterprise write endpoints (`enterprise_model_managed_by_hub`).
 Future<void> guardEnterpriseWritePath({required String httpMethod, required String apiPath}) =>
@@ -101,21 +136,29 @@ Future<void> guardEnterpriseWritePath({required String httpMethod, required Stri
 
 /// Derive deterministic byte-exact `machineId` matching Kotlin / Rust / Swift fixed vectors.
 String deriveMobileMachineId({required String platform, required String rawHardwareId}) =>
-    RustLib.instance.api.crateApiDeriveMobileMachineId(platform: platform, rawHardwareId: rawHardwareId);
+    RustLib.instance.api
+        .crateApiDeriveMobileMachineId(platform: platform, rawHardwareId: rawHardwareId);
 
 /// Derive 64-char hex hardware fingerprint matching `Spec 013` / `Spec 014` §2.3.
 String deriveMobileHardwareFingerprint({required String platform, required String rawHardwareId}) =>
-    RustLib.instance.api.crateApiDeriveMobileHardwareFingerprint(platform: platform, rawHardwareId: rawHardwareId);
+    RustLib.instance.api
+        .crateApiDeriveMobileHardwareFingerprint(platform: platform, rawHardwareId: rawHardwareId);
 
 /// Compute canonical `botseat-core::SpacePartitionKey` SHA-256 hex digest.
 String computePartitionKeySha256(
-        {required MobileSpaceKind spaceKind, required String serverUrl, String? enterpriseId, String? userId}) =>
+        {required MobileSpaceKind spaceKind,
+        required String serverUrl,
+        String? enterpriseId,
+        String? userId}) =>
     RustLib.instance.api.crateApiComputePartitionKeySha256(
         spaceKind: spaceKind, serverUrl: serverUrl, enterpriseId: enterpriseId, userId: userId);
 
 /// Compute legacy Kotlin `SpaceAccess.kt` partition hash (for migration & vector verification).
 String computeLegacyKotlinPartitionSha256(
-        {required MobileSpaceKind spaceKind, required String serverUrl, String? enterpriseId, String? userId}) =>
+        {required MobileSpaceKind spaceKind,
+        required String serverUrl,
+        String? enterpriseId,
+        String? userId}) =>
     RustLib.instance.api.crateApiComputeLegacyKotlinPartitionSha256(
         spaceKind: spaceKind, serverUrl: serverUrl, enterpriseId: enterpriseId, userId: userId);
 
@@ -126,3 +169,43 @@ Future<MigrationReport> migrateLegacyAndroid({required LegacyAndroidMigrationPay
 /// One-shot idempotent migration from legacy iOS `DiskStore` + `.attachments/` + Keychain.
 Future<MigrationReport> migrateLegacyIos({required LegacyIosMigrationPayload payload}) =>
     RustLib.instance.api.crateApiMigrateLegacyIos(payload: payload);
+
+/// Start a real-time Opus voice session (`POST /api/v0/voice/sessions` + `botseat-voice.v1` WS).
+/// Audio PCM flows strictly between native OS audio callbacks and Rust C-ABI ring buffers.
+Future<VoiceSessionHandleDto> voiceStartSession({required StartLiveVoiceRequest req}) =>
+    RustLib.instance.api.crateApiVoiceStartSession(req: req);
+
+/// Stop the active real-time voice session (`DELETE /api/v0/voice/sessions/{id}`).
+Future<void> voiceStopSession({required String sessionId}) =>
+    RustLib.instance.api.crateApiVoiceStopSession(sessionId: sessionId);
+
+/// Send a voice control action (`mute` | `unmute` | `ptt_start` | `ptt_end` | `barge_in` | `set_end_silence_ms`).
+Future<void> voiceControlAction({required String action, int? valueU32}) =>
+    RustLib.instance.api.crateApiVoiceControlAction(action: action, valueU32: valueU32);
+
+/// Notify Rust Core of OS audio interruption (`began` | `ended_resume` | `route_changed`).
+Future<void> voiceNotifyAudioInterruption({required String kind}) =>
+    RustLib.instance.api.crateApiVoiceNotifyAudioInterruption(kind: kind);
+
+/// Subscribe to low-frequency live voice state, RMS energy, and transcripts (`StreamSink`).
+Stream<LiveVoiceEvent> subscribeLiveVoice() => RustLib.instance.api.crateApiSubscribeLiveVoice();
+
+/// Enable or disable mobile browser network sharing (`POST /api/v0/machines/enroll` + `BrowserNetworkProviderEngine`).
+Future<EgressStatusSnapshot> egressSetEnabled(
+        {required bool enabled, required String deviceLabel}) =>
+    RustLib.instance.api.crateApiEgressSetEnabled(enabled: enabled, deviceLabel: deviceLabel);
+
+/// Return current mobile browser network sharing status snapshot.
+Future<EgressStatusSnapshot> egressStatus() => RustLib.instance.api.crateApiEgressStatus();
+
+/// Notify Rust Core of app foreground/background transition (fences egress immediately on background).
+Future<EgressStatusSnapshot> egressNotifyLifecycle({required bool isForeground}) =>
+    RustLib.instance.api.crateApiEgressNotifyLifecycle(isForeground: isForeground);
+
+/// Notify Rust Core of OS network path change (fences & reconnects if foreground-active).
+Future<EgressStatusSnapshot> egressNotifyNetworkChange() =>
+    RustLib.instance.api.crateApiEgressNotifyNetworkChange();
+
+/// Subscribe to browser network egress status updates (`StreamSink`).
+Stream<EgressStatusSnapshot> subscribeNetworkEgress() =>
+    RustLib.instance.api.crateApiSubscribeNetworkEgress();

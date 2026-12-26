@@ -1,5 +1,12 @@
 import { type FormEvent, useCallback, useContext, useEffect, useState } from "react";
-import { MoreHorizontal, RefreshCw, SlidersHorizontal, Terminal } from "lucide-react";
+import {
+  ChevronDown,
+  MoreHorizontal,
+  RefreshCw,
+  SlidersHorizontal,
+  Terminal,
+  Trash2,
+} from "lucide-react";
 import {
   Button,
   DropdownMenu,
@@ -14,17 +21,26 @@ import {
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import { BotSeatApiError, type WorkspaceApi } from "../../lib/api-client";
-import { hostBridge, type DesktopHostBridgeStatusView } from "../../lib/host-bridge";
+import {
+  hostBridge,
+  type DesktopHostBridgeStatusView,
+  type HostMessagesPermissionsView,
+} from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
 import type {
   CloudComputerTelemetryItem,
   ExecutionEnvironmentTestResult,
   ExecutionEnvironmentView,
+  MachineMessagesSettingsView,
   SettingsWorkspaceSnapshot,
 } from "../../lib/types";
 import { LocalControl } from "../chat/DesktopJobCard";
 import { BrowserNetworkSection } from "./BrowserNetworkSection";
 import { ComputerNetworkPolicyDialog } from "./ComputerNetworkPolicyDialog";
+import {
+  MessagesPermissionsDialog,
+  listMissingMessagesGrants,
+} from "./MessagesPermissionsDialog";
 import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow } from "./SettingsUi";
 
 const TELEMETRY_INTERVAL_MS = 5000;
@@ -760,25 +776,68 @@ export function CloudComputersSection({
   const [controlError, setControlError] = useState("");
   const [hostStatus, setHostStatus] = useState<DesktopHostBridgeStatusView | null>(null);
   const [permBusy, setPermBusy] = useState<string | null>(null);
+  const [messagesPerms, setMessagesPerms] = useState<HostMessagesPermissionsView | null>(null);
+  const [messagesSettings, setMessagesSettings] = useState<MachineMessagesSettingsView | null>(
+    null,
+  );
+  const [messagesSettingsFailed, setMessagesSettingsFailed] = useState(false);
+  const [messagesSaving, setMessagesSaving] = useState<string | null>(null);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
+  const [messagesDialogOpen, setMessagesDialogOpen] = useState(false);
+  const [recipientsOpen, setRecipientsOpen] = useState(false);
+
+  const loadMessagesSettings = useCallback(
+    (machineId: string | undefined) => {
+      if (isEnterprise || !machineId || !api?.getMachineMessagesSettings) return;
+      void api
+        .getMachineMessagesSettings(machineId)
+        .then((val) => {
+          setMessagesSettings(val);
+          setMessagesSettingsFailed(false);
+        })
+        .catch(() => setMessagesSettingsFailed(true));
+    },
+    [api, isEnterprise],
+  );
 
   useEffect(() => {
     if (isHostedWeb || !hostBridge.isDesktop) return;
-    let mounted = true;
+    let active = true;
+    const refreshPerms = () => {
+      if (isEnterprise) return;
+      void hostBridge
+        .getHostMessagesPermissions?.()
+        .then((p) => {
+          if (active && p) setMessagesPerms(p);
+        })
+        .catch(() => {});
+    };
     void hostBridge
       .getHostBridgeStatus?.()
-      .then((status) => {
-        if (mounted && status) setHostStatus(status);
+      .then((st) => {
+        if (active && st) {
+          setHostStatus(st);
+          if (!isEnterprise) {
+            if (st.messagesPermissions) setMessagesPerms(st.messagesPermissions);
+            if (st.machineId) loadMessagesSettings(st.machineId);
+          }
+        }
       })
-      .catch(() => undefined);
-    const unsub = hostBridge.subscribeHostBridgeStatus?.((status) => {
-      if (mounted) setHostStatus(status);
+      .catch(() => {});
+    refreshPerms();
+    window.addEventListener("focus", refreshPerms);
+    const unsub = hostBridge.subscribeHostBridgeStatus?.((st) => {
+      if (active) {
+        setHostStatus(st);
+        if (!isEnterprise && st.messagesPermissions) setMessagesPerms(st.messagesPermissions);
+      }
     });
     return () => {
-      mounted = false;
+      active = false;
+      window.removeEventListener("focus", refreshPerms);
       unsub?.();
     };
-  }, [isHostedWeb]);
-
+  }, [isHostedWeb, isEnterprise, loadMessagesSettings]);
   const [envList, setEnvList] = useState<ExecutionEnvironmentView[]>([]);
   const [telemetryById, setTelemetryById] = useState<Record<string, CloudComputerTelemetryItem>>(
     {},
@@ -1178,49 +1237,284 @@ export function CloudComputersSection({
             />
           </SettingsGroup>
 
-          <SectionLabel>{t("settingsYourComputerMessagesSection")}</SectionLabel>
-          <SettingsGroup>
-            <SettingsRow
-              title={t("settingsYourComputerMessagesToggle")}
-              description={t("settingsYourComputerMessagesDesc")}
-              unimplemented
-              unimplementedReasonKey="settingsUnimplementedSpec013Hint"
-              locale={locale}
-              control={
-                <Switch
-                  checked={false}
-                  disabled
-                  ariaLabel={t("settingsYourComputerMessagesToggle")}
-                  onCheckedChange={() => undefined}
+          {/* macOS Messages & Contacts Integration (`Spec 013.2`, FP-093 / FP-094 — personal spaces only) */}
+          {!isEnterprise ? (
+            <>
+              <SectionLabel>{t("settingsYourComputerMessagesSection")}</SectionLabel>
+              <SettingsGroup>
+            {hostStatus && hostStatus.messagesSupported === false ? (
+              <SettingsRow
+                title={t("settingsYourComputerMessagesToggle")}
+                description={
+                  locale === "zh-CN"
+                    ? "当前操作系统不是 macOS，信息与通讯录桥接仅支持 macOS 电脑。"
+                    : "Messages and Contacts bridge is only supported on macOS."
+                }
+                locale={locale}
+                control={
+                  <Switch
+                    checked={false}
+                    disabled
+                    ariaLabel={t("settingsYourComputerMessagesToggle")}
+                    onCheckedChange={() => {}}
+                  />
+                }
+              />
+            ) : (
+              <>
+                <SettingsRow
+                  title={t("settingsYourComputerMessagesToggle")}
+                  description={
+                    messagesError
+                      ? messagesError
+                      : t("settingsYourComputerMessagesDesc")
+                  }
+                  locale={locale}
+                  control={
+                    <Switch
+                      checked={Boolean(hostStatus?.messagesEnabled)}
+                      disabled={!hostBridge.isDesktop || messagesSaving !== null}
+                      ariaLabel={t("settingsYourComputerMessagesToggle")}
+                      onCheckedChange={async (enabled) => {
+                        setMessagesSaving("enabled");
+                        setMessagesError(null);
+                        try {
+                          const updated = await hostBridge.setHostMessagesEnabled?.(enabled);
+                          if (updated) {
+                            setHostStatus(updated);
+                            if (updated.messagesPermissions) {
+                              setMessagesPerms(updated.messagesPermissions);
+                            }
+                          }
+                          setMessagesSettings((cur) =>
+                            cur
+                              ? {
+                                  ...cur,
+                                  messagesEnabled: enabled,
+                                  sendWithoutAsking: false,
+                                  allowedRecipients: [],
+                                }
+                              : cur,
+                          );
+                          if (enabled) {
+                            const currentPerms = await hostBridge
+                              .getHostMessagesPermissions?.()
+                              .catch(() => null);
+                            if (currentPerms) {
+                              setMessagesPerms(currentPerms);
+                              if (listMissingMessagesGrants(currentPerms, locale).length > 0) {
+                                setMessagesDialogOpen(true);
+                              }
+                            }
+                          }
+                        } catch (err) {
+                          setMessagesError((err as Error)?.message || String(err));
+                        } finally {
+                          setMessagesSaving(null);
+                        }
+                      }}
+                    />
+                  }
                 />
-              }
-            />
-            <SettingsRow
-              title={t("settingsYourComputerMessagesPerms")}
-              unimplemented
-              unimplementedReasonKey="settingsUnimplementedSpec013Hint"
-              locale={locale}
-              control={
-                <Button variant="secondary" size="xs" disabled>
-                  {t("settingsManageBtn")}
-                </Button>
-              }
-            />
-            <SettingsRow
-              title={t("settingsYourComputerMessagesAutoSend")}
-              unimplemented
-              unimplementedReasonKey="settingsUnimplementedSpec013Hint"
-              locale={locale}
-              control={
-                <Switch
-                  checked={false}
-                  disabled
-                  ariaLabel={t("settingsYourComputerMessagesAutoSend")}
-                  onCheckedChange={() => undefined}
-                />
-              }
-            />
+                {hostStatus?.messagesEnabled ? (
+                  <>
+                    <SettingsRow
+                      title={t("settingsYourComputerMessagesPerms")}
+                      description={(() => {
+                        if (!messagesPerms) {
+                          return locale === "zh-CN" ? "正在检查权限…" : "Checking permissions…";
+                        }
+                        const missing = listMissingMessagesGrants(messagesPerms, locale);
+                        if (missing.length > 0) {
+                          return locale === "zh-CN"
+                            ? `尚需授权：${missing.join("、")}`
+                            : `Needs ${missing.join(", ")}`;
+                        }
+                        return locale === "zh-CN"
+                          ? "完全磁盘访问、自动化和通讯录权限均已开启"
+                          : "Full Disk Access, Automation, and Contacts are allowed";
+                      })()}
+                      locale={locale}
+                      control={
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={!hostBridge.isDesktop}
+                          onClick={() => setMessagesDialogOpen(true)}
+                          data-testid="messages-perms-manage-btn"
+                        >
+                          {listMissingMessagesGrants(messagesPerms, locale).length > 0
+                            ? locale === "zh-CN"
+                              ? "立即配置"
+                              : "Set up"
+                            : t("settingsManageBtn")}
+                        </Button>
+                      }
+                    />
+                    <SettingsRow
+                      title={t("settingsYourComputerMessagesAutoSend")}
+                      description={
+                        !messagesSettings
+                          ? messagesSettingsFailed
+                            ? locale === "zh-CN"
+                              ? "无法加载自动发送设置"
+                              : "Couldn't load send settings"
+                            : locale === "zh-CN"
+                              ? "加载中…"
+                              : "Loading…"
+                          : locale === "zh-CN"
+                            ? "开启后将跳过所有短信/iMessage 发送审批卡片"
+                            : "Bypass confirmation cards for all outbound texts sent through this Mac"
+                      }
+                      locale={locale}
+                      control={
+                        messagesSettingsFailed ? (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => loadMessagesSettings(hostStatus?.machineId)}
+                          >
+                            {locale === "zh-CN" ? "重试" : "Retry"}
+                          </Button>
+                        ) : (
+                          <Switch
+                            checked={Boolean(messagesSettings?.sendWithoutAsking)}
+                            disabled={
+                              !messagesSettings ||
+                              !hostStatus?.machineId ||
+                              messagesSaving !== null ||
+                              !api?.updateMachineMessagesSettings
+                            }
+                            ariaLabel={t("settingsYourComputerMessagesAutoSend")}
+                            onCheckedChange={async (sendWithoutAsking) => {
+                              if (!hostStatus?.machineId || !api?.updateMachineMessagesSettings) {
+                                return;
+                              }
+                              setMessagesSaving("standing");
+                              setMessagesError(null);
+                              try {
+                                const next = await api.updateMachineMessagesSettings(
+                                  hostStatus.machineId,
+                                  { sendWithoutAsking },
+                                );
+                                setMessagesSettings(next);
+                              } catch (err) {
+                                setMessagesError((err as Error)?.message || String(err));
+                              } finally {
+                                setMessagesSaving(null);
+                              }
+                            }}
+                          />
+                        )
+                      }
+                    />
+                    {messagesSettings &&
+                    !messagesSettings.sendWithoutAsking &&
+                    messagesSettings.allowedRecipients.length > 0 ? (
+                      <>
+                        <SettingsRow
+                          title={locale === "zh-CN" ? "免确认联系人" : "Allowed recipients"}
+                          description={
+                            locale === "zh-CN"
+                              ? "机器人给以下联系人发消息时无需再次确认"
+                              : "Deliver messages to these saved recipients immediately without confirmation"
+                          }
+                          locale={locale}
+                          control={
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              onClick={() => setRecipientsOpen((open) => !open)}
+                              data-testid="messages-allowed-recipients-toggle"
+                            >
+                              <span>
+                                {locale === "zh-CN"
+                                  ? `${messagesSettings.allowedRecipients.length} 位联系人`
+                                  : messagesSettings.allowedRecipients.length === 1
+                                    ? "1 person"
+                                    : `${messagesSettings.allowedRecipients.length} people`}
+                              </span>
+                              <ChevronDown
+                                className={`size-3.5 ml-1 transition-transform ${
+                                  recipientsOpen ? "rotate-180" : ""
+                                }`}
+                                strokeWidth={2}
+                              />
+                            </Button>
+                          }
+                        />
+                        {recipientsOpen ? (
+                          <ul className="px-4 pb-2 space-y-1.5" data-testid="messages-allowed-recipients-list">
+                            {messagesSettings.allowedRecipients.map((item) => (
+                              <li
+                                key={item.recipient}
+                                className="flex items-center justify-between gap-2 py-1 border-t border-[var(--border-hairline)] first:border-t-0"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  {item.recipientName ? (
+                                    <div className="truncate text-body-sm font-medium text-[var(--text-primary)]">
+                                      {item.recipientName}
+                                    </div>
+                                  ) : null}
+                                  <div
+                                    className="truncate text-caption text-[var(--text-secondary)]"
+                                    dir="ltr"
+                                  >
+                                    {item.recipient}
+                                  </div>
+                                </div>
+                                <Button
+                                  variant="ghost"
+                                  size="xs"
+                                  disabled={messagesSaving !== null}
+                                  aria-label={
+                                    locale === "zh-CN"
+                                      ? `移除 ${item.recipientName ?? item.recipient}`
+                                      : `Remove ${item.recipientName ?? item.recipient}`
+                                  }
+                                  onClick={async () => {
+                                    if (
+                                      !hostStatus?.machineId ||
+                                      !api?.updateMachineMessagesSettings
+                                    ) {
+                                      return;
+                                    }
+                                    setMessagesSaving(item.recipient);
+                                    try {
+                                      const next = await api.updateMachineMessagesSettings(
+                                        hostStatus.machineId,
+                                        { removeRecipient: item.recipient },
+                                      );
+                                      setMessagesSettings(next);
+                                    } catch (err) {
+                                      setMessagesError((err as Error)?.message || String(err));
+                                    } finally {
+                                      setMessagesSaving(null);
+                                    }
+                                  }}
+                                >
+                                  <Trash2 className="size-3.5" strokeWidth={1.75} />
+                                </Button>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </>
+                    ) : null}
+                  </>
+                ) : null}
+              </>
+            )}
           </SettingsGroup>
+          <MessagesPermissionsDialog
+            open={messagesDialogOpen}
+            onOpenChange={setMessagesDialogOpen}
+            locale={locale}
+            initialPermissions={messagesPerms}
+            onPermissionsChange={setMessagesPerms}
+          />
+            </>
+          ) : null}
 
           {!isEnterprise ? (
             <>

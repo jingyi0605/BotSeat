@@ -13,7 +13,9 @@ pub mod maps;
 pub mod notify_shared;
 pub mod onepassword;
 pub mod productivity;
+pub mod signal;
 pub mod siyuan;
+pub mod slack;
 pub mod whatsapp;
 
 pub use bitwarden::{

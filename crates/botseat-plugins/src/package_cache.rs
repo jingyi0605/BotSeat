@@ -2,11 +2,12 @@
 //! template variable substitution (`${PLUGIN_ROOT}`, `${FIELD_NAME}`), and generic
 //! cross-platform runtime prerequisite downloader/verifier (`ManagedRuntimeCache`) (`Spec 010.6`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use botseat_core::CoreError;
 use flate2::read::GzDecoder;
@@ -377,6 +378,60 @@ struct RuntimeMarker {
     entry_sha256: String,
 }
 
+#[derive(Debug, Clone)]
+struct MemoizedRuntimeEntry {
+    entry_abs: PathBuf,
+    archive_sha256: String,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+type MemoMap = StdMutex<HashMap<(PathBuf, String), MemoizedRuntimeEntry>>;
+type SingleflightMap = StdMutex<HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>>;
+
+static RUNTIME_VERIFY_MEMO: OnceLock<MemoMap> = OnceLock::new();
+static RUNTIME_SINGLEFLIGHT: OnceLock<SingleflightMap> = OnceLock::new();
+
+fn runtime_memo() -> &'static MemoMap {
+    RUNTIME_VERIFY_MEMO.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn singleflight_lock_for(root: &Path, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let map = RUNTIME_SINGLEFLIGHT.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().expect("runtime singleflight map");
+    Arc::clone(
+        guard
+            .entry((root.to_path_buf(), key.to_owned()))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+fn source_cache_key(source: &RuntimeAssetSource) -> String {
+    sha256_hex_bytes(serde_json::to_string(source).unwrap_or_default().as_bytes())
+}
+
+fn runtime_asset_sources_for_pin(asset: &RuntimeAssetPin) -> Vec<RuntimeAssetSource> {
+    if !asset.sources.is_empty() {
+        asset.sources.values().cloned().collect()
+    } else if !asset.url.is_empty() {
+        vec![RuntimeAssetSource {
+            url: asset.url.clone(),
+            sha256: asset.sha256.clone(),
+            max_bytes: asset.max_bytes,
+            max_extracted_bytes: Some(asset.max_bytes.saturating_mul(4)),
+            format: if asset.url.ends_with(".tar.gz") || asset.url.ends_with(".tgz") {
+                "tar.gz".to_owned()
+            } else {
+                "file".to_owned()
+            },
+            path: Some(asset.name.clone()),
+            executable: true,
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Generic cross-platform managed runtime prerequisite cache (`<plugin_state_root>/_runtime/managed/`).
 #[derive(Debug, Clone)]
 pub struct ManagedRuntimeCache {
@@ -394,6 +449,37 @@ impl ManagedRuntimeCache {
 
     pub fn from_state_root(plugin_state_root: &Path) -> Self {
         Self::new(plugin_state_root.join("_runtime").join("managed"))
+    }
+
+    /// Collect the content-addressed cache keys referenced by `assets` across all platforms.
+    pub fn asset_source_keys(assets: &[RuntimeAssetPin]) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        for asset in assets {
+            for src in runtime_asset_sources_for_pin(asset) {
+                keys.insert(source_cache_key(&src));
+            }
+        }
+        keys
+    }
+
+    /// Remove cached runtime directories for `assets` whose keys are not in `keep_keys`,
+    /// evicting their in-process memo entries as well.
+    pub fn remove_assets(&self, assets: &[RuntimeAssetPin], keep_keys: &BTreeSet<String>) -> usize {
+        let mut removed = 0usize;
+        let keys = Self::asset_source_keys(assets);
+        for key in keys {
+            if keep_keys.contains(&key) {
+                continue;
+            }
+            if let Ok(mut memo) = runtime_memo().lock() {
+                memo.remove(&(self.root.clone(), key.clone()));
+            }
+            let dest = self.root.join(&key);
+            if dest.exists() && fs::remove_dir_all(&dest).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     #[cfg(test)]
@@ -469,9 +555,23 @@ impl ManagedRuntimeCache {
         })?;
         set_mode_0700(&self.root);
 
-        let key = sha256_hex_bytes(serde_json::to_string(source).unwrap_or_default().as_bytes());
+        let key = source_cache_key(source);
         let dest = self.root.join(&key);
+
+        // Fast path: check in-process verified memo (avoids re-hashing large binaries on every poll/invoke)
+        if let Some(memo_path) = self.check_memo(&key, &dest, source) {
+            return Ok(memo_path);
+        }
+
+        // Coalesce concurrent cold downloads / verifications for the same asset via singleflight lock
+        let sf_lock = singleflight_lock_for(&self.root, &key);
+        let _sf_guard = sf_lock.lock().await;
+
+        if let Some(memo_path) = self.check_memo(&key, &dest, source) {
+            return Ok(memo_path);
+        }
         if let Some(verified) = self.verify_cached(&dest, source)? {
+            self.record_memo(&key, &verified, source);
             return Ok(verified);
         }
 
@@ -554,11 +654,53 @@ impl ManagedRuntimeCache {
         })();
 
         match install_res {
-            Ok(p) => Ok(p),
+            Ok(p) => {
+                self.record_memo(&key, &p, source);
+                Ok(p)
+            }
             Err(err) => {
                 let _ = fs::remove_dir_all(&staging);
                 Err(err)
             }
+        }
+    }
+
+    fn check_memo(&self, key: &str, dest: &Path, source: &RuntimeAssetSource) -> Option<PathBuf> {
+        let entry = {
+            let guard = runtime_memo().lock().ok()?;
+            guard.get(&(self.root.clone(), key.to_owned()))?.clone()
+        };
+        if !entry
+            .archive_sha256
+            .eq_ignore_ascii_case(source.sha256.trim())
+            || !dest.join(".runtime.json").is_file()
+        {
+            return None;
+        }
+        let meta = fs::metadata(&entry.entry_abs).ok()?;
+        if meta.is_file() && meta.len() == entry.len && meta.modified().ok() == entry.modified {
+            Some(entry.entry_abs)
+        } else {
+            if let Ok(mut guard) = runtime_memo().lock() {
+                guard.remove(&(self.root.clone(), key.to_owned()));
+            }
+            None
+        }
+    }
+
+    fn record_memo(&self, key: &str, entry_abs: &Path, source: &RuntimeAssetSource) {
+        if let Ok(meta) = fs::metadata(entry_abs)
+            && let Ok(mut guard) = runtime_memo().lock()
+        {
+            guard.insert(
+                (self.root.clone(), key.to_owned()),
+                MemoizedRuntimeEntry {
+                    entry_abs: entry_abs.to_path_buf(),
+                    archive_sha256: source.sha256.to_ascii_lowercase(),
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                },
+            );
         }
     }
 
@@ -978,13 +1120,21 @@ mod tests {
 
         let td = tempfile::tempdir().unwrap();
         let cache = ManagedRuntimeCache::new(td.path().to_path_buf()).with_allow_http_for_tests();
-        let env = cache
-            .resolve_for_platform(&[pin], "test-arch")
-            .await
-            .unwrap();
+        // Concurrent resolves coalesce via singleflight & subsequent call hits memo cache
+        let (env1, env2) = tokio::join!(
+            cache.resolve_for_platform(std::slice::from_ref(&pin), "test-arch"),
+            cache.resolve_for_platform(std::slice::from_ref(&pin), "test-arch"),
+        );
+        let env = env1.unwrap();
+        assert_eq!(env, env2.unwrap());
         let path = PathBuf::from(env.get("BOTSEAT_RUNTIME_MY_HELPER").unwrap());
         assert!(path.is_file());
         assert_eq!(fs::read_to_string(&path).unwrap(), "#!/bin/sh\necho ok\n");
+
+        // Removing assets deletes cached directory and evicts memo
+        let removed = cache.remove_assets(&[pin], &BTreeSet::new());
+        assert_eq!(removed, 1);
+        assert!(!path.exists());
     }
 
     #[test]

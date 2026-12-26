@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use botseat_core::CoreError;
 use botseat_core::enums::HostDeviceKind;
-use botseat_core::host_bridge::HostScreenCapability;
+use botseat_core::host_bridge::{HostMessagesCapability, HostScreenCapability};
 use bytes::Bytes;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -198,6 +198,16 @@ impl MachineEnrollmentClient {
         label: &str,
         screen: Option<&HostScreenCapability>,
     ) -> Result<RelayPollResponse, CoreError> {
+        self.poll_with_capabilities(label, screen, None).await
+    }
+
+    /// Execute one outbound long-poll reporting optional screen and macOS Messages capabilities.
+    pub async fn poll_with_capabilities(
+        &self,
+        label: &str,
+        screen: Option<&HostScreenCapability>,
+        messages: Option<&HostMessagesCapability>,
+    ) -> Result<RelayPollResponse, CoreError> {
         let (creds, conn_id) = self.require_connected_creds().await?;
         let active: Vec<Uuid> = self
             .active_cancellations
@@ -223,6 +233,9 @@ impl MachineEnrollmentClient {
                 scr_obj["routesReady"] = serde_json::json!(rr);
             }
             payload["screen"] = scr_obj;
+        }
+        if let Some(m) = messages {
+            payload["messages"] = serde_json::to_value(m).unwrap_or_else(|_| serde_json::json!({}));
         }
 
         let resp = self
@@ -279,6 +292,15 @@ impl MachineEnrollmentClient {
         label: &str,
         screen: Option<&HostScreenCapability>,
     ) -> Result<(), CoreError> {
+        self.heartbeat_with_capabilities(label, screen, None).await
+    }
+
+    pub async fn heartbeat_with_capabilities(
+        &self,
+        label: &str,
+        screen: Option<&HostScreenCapability>,
+        messages: Option<&HostMessagesCapability>,
+    ) -> Result<(), CoreError> {
         let (creds, conn_id) = self.require_connected_creds().await?;
         let url = format!("{}/api/v0/machines/channel/heartbeat", self.server_url);
         let mut payload = serde_json::json!({ "label": label });
@@ -292,6 +314,9 @@ impl MachineEnrollmentClient {
                 scr_obj["routesReady"] = serde_json::json!(rr);
             }
             payload["screen"] = scr_obj;
+        }
+        if let Some(m) = messages {
+            payload["messages"] = serde_json::to_value(m).unwrap_or_else(|_| serde_json::json!({}));
         }
         let resp = self
             .http

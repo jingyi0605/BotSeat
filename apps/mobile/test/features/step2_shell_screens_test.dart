@@ -210,7 +210,6 @@ void main() {
     const writeEntries = <String>[
       'settings-ai-models',
       'settings-image-gen',
-      'settings-realtime-voice',
       'settings-web-search',
     ];
 

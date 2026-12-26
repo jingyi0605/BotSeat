@@ -1452,6 +1452,7 @@ async fn apply_directives_for_member(
                 | "plugin_suspended"
         ) {
             state.enterprise.plugin_policy.invalidate_all().await;
+            let mut revoked_ids = Vec::new();
             let target_plugin_key = dir
                 .plugin_key
                 .as_deref()
@@ -1472,14 +1473,18 @@ async fn apply_directives_for_member(
                         .stop(&inst.id.to_string(), &norm)
                         .await;
                 }
-                revoked_plugin_connections += plugin_repo
-                    .revoke_connections_for_plugins(&[norm], &ptype)
-                    .await?;
+                revoked_ids.extend(
+                    plugin_repo
+                        .revoke_connections_for_plugins_returning_ids(&[norm], &ptype)
+                        .await?,
+                );
             } else if ptype == "member_revoked" {
                 state.connector_supervisor.stop_all().await;
-                revoked_plugin_connections += plugin_repo
-                    .revoke_connections_not_in_allowlist(&[], "member_revoked")
-                    .await?;
+                revoked_ids.extend(
+                    plugin_repo
+                        .revoke_connections_not_in_allowlist_returning_ids(&[], "member_revoked")
+                        .await?,
+                );
             } else {
                 // Tenant-wide plugin policy directive (`plugin_key: None`): refresh effective Hub
                 // policy, stop persistent connectors for every disallowed plugin, and revoke all
@@ -1497,9 +1502,11 @@ async fn apply_directives_for_member(
                 if policy.managed {
                     if policy.policy_status != EnterprisePluginPolicyStatus::Synced {
                         state.connector_supervisor.stop_all().await;
-                        revoked_plugin_connections += plugin_repo
-                            .revoke_connections_not_in_allowlist(&[], &ptype)
-                            .await?;
+                        revoked_ids.extend(
+                            plugin_repo
+                                .revoke_connections_not_in_allowlist_returning_ids(&[], &ptype)
+                                .await?,
+                        );
                     } else {
                         let allowed_keys: Vec<String> = policy
                             .allowed_plugins
@@ -1535,11 +1542,20 @@ async fn apply_directives_for_member(
                                 }
                             }
                         }
-                        revoked_plugin_connections += plugin_repo
-                            .revoke_connections_not_in_allowlist(&allowed_keys, &ptype)
-                            .await?;
+                        revoked_ids.extend(
+                            plugin_repo
+                                .revoke_connections_not_in_allowlist_returning_ids(
+                                    &allowed_keys,
+                                    &ptype,
+                                )
+                                .await?,
+                        );
                     }
                 }
+            }
+            revoked_plugin_connections += revoked_ids.len() as u64;
+            for conn_id in revoked_ids {
+                state.plugins.purge_connection_leases(conn_id);
             }
         }
 

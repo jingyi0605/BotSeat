@@ -1,21 +1,117 @@
 import AVFoundation
+import AuthenticationServices
 import Flutter
 import UIKit
 import UniformTypeIdentifiers
+import UserNotifications
 import WebKit
 
 @main
-@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate, ASWebAuthenticationPresentationContextProviding {
   private let keychainBridge = KeychainBridge()
   private let migrationBridge = LegacyStoreMigrationBridge()
   private let hapticsBridge = HapticsBridge()
   private let composerMediaBridge = ComposerMediaBridge()
+  private var apnsDeviceTokenHex: String?
+  private var activeAuthSession: ASWebAuthenticationSession?
+  private static let appGroupId = "group.dev.botseat.mobile"
+  private static let apnsTokenDefaultsKey = "botseat_apns_token_hex"
+  private static var pendingDeepLink: String?
+  private static weak var pushAndShareChannel: FlutterMethodChannel?
+
+  static func handleIncomingDeepLink(_ url: URL) {
+    let raw = url.absoluteString
+    guard !raw.isEmpty else { return }
+    DispatchQueue.main.async {
+      if let channel = pushAndShareChannel {
+        // Channel is attached (warm start): deliver directly without leaving
+        // pendingDeepLink set so resumed lifecycle does not push a duplicate route.
+        pendingDeepLink = nil
+        channel.invokeMethod("onDeepLink", arguments: raw)
+      } else {
+        // Cold start before Flutter engine attaches: queue for consumePendingDeepLink.
+        pendingDeepLink = raw
+      }
+    }
+  }
 
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    apnsDeviceTokenHex = UserDefaults.standard.string(forKey: Self.apnsTokenDefaultsKey)
+    if let launchUrl = launchOptions?[.url] as? URL {
+      Self.pendingDeepLink = launchUrl.absoluteString
+    }
+    UNUserNotificationCenter.current().getNotificationSettings { settings in
+      if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
+        DispatchQueue.main.async {
+          application.registerForRemoteNotifications()
+        }
+      }
+    }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func application(
+    _ app: UIApplication,
+    open url: URL,
+    options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+  ) -> Bool {
+    Self.handleIncomingDeepLink(url)
+    return true
+  }
+
+  override func application(
+    _ application: UIApplication,
+    didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+  ) {
+    let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+    apnsDeviceTokenHex = hex
+    UserDefaults.standard.set(hex, forKey: Self.apnsTokenDefaultsKey)
+    DispatchQueue.main.async {
+      Self.pushAndShareChannel?.invokeMethod("onPushToken", arguments: hex)
+    }
+  }
+
+  func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+    let window = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .flatMap { $0.windows }
+      .first { $0.isKeyWindow }
+    return window ?? ASPresentationAnchor()
+  }
+
+  private func openAuthUrl(_ rawUrl: String, result: @escaping FlutterResult) {
+    guard let url = URL(string: rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+          let scheme = url.scheme?.lowercased(),
+          scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "::1"].contains(url.host?.lowercased() ?? ""))
+    else {
+      result(false)
+      return
+    }
+    DispatchQueue.main.async {
+      let session = ASWebAuthenticationSession(
+        url: url,
+        callbackURLScheme: "botseat"
+      ) { [weak self] callbackURL, _ in
+        self?.activeAuthSession = nil
+        if let callbackURL {
+          Self.handleIncomingDeepLink(callbackURL)
+        }
+      }
+      session.presentationContextProvider = self
+      session.prefersEphemeralWebBrowserSession = false
+      self.activeAuthSession = session
+      if session.start() {
+        result(true)
+      } else {
+        self.activeAuthSession = nil
+        UIApplication.shared.open(url, options: [:]) { ok in
+          result(ok)
+        }
+      }
+    }
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
@@ -52,6 +148,45 @@ import WebKit
         return
       }
       self.composerMediaBridge.handle(call, result: result)
+    }
+    let pushAndShareChannel = FlutterMethodChannel(
+      name: "com.botseat.mobile/push_and_share",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    Self.pushAndShareChannel = pushAndShareChannel
+    pushAndShareChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self else {
+        result(FlutterError(code: "disposed", message: "AppDelegate released", details: nil))
+        return
+      }
+      switch call.method {
+      case "getPushToken":
+        result(self.apnsDeviceTokenHex ?? UserDefaults.standard.string(forKey: Self.apnsTokenDefaultsKey))
+      case "requestPushPermission":
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) { granted, _ in
+          if granted {
+            DispatchQueue.main.async {
+              UIApplication.shared.registerForRemoteNotifications()
+            }
+          }
+          result(granted)
+        }
+      case "getPendingSharePayload":
+        result(self.readPendingAppGroupShare())
+      case "clearPendingSharePayload":
+        self.clearPendingAppGroupShare()
+        result(true)
+      case "consumePendingDeepLink":
+        let link = Self.pendingDeepLink
+        Self.pendingDeepLink = nil
+        result(link)
+      case "openAuthUrl":
+        let args = call.arguments as? [String: Any]
+        let url = (args?["url"] as? String) ?? ""
+        self.openAuthUrl(url, result: result)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
     }
     let channel = FlutterMethodChannel(
       name: "com.botseat.mobile/platform_security",
@@ -93,6 +228,26 @@ import WebKit
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  private func readPendingAppGroupShare() -> [String: Any]? {
+    guard
+      let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupId)
+    else { return nil }
+    let manifestUrl = container.appendingPathComponent("PendingShare/manifest.json")
+    guard
+      let data = try? Data(contentsOf: manifestUrl),
+      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return nil }
+    return json
+  }
+
+  private func clearPendingAppGroupShare() {
+    guard
+      let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupId)
+    else { return }
+    let dir = container.appendingPathComponent("PendingShare", isDirectory: true)
+    try? FileManager.default.removeItem(at: dir)
   }
 }
 

@@ -223,6 +223,7 @@ pub async fn ensure_native_daemon_installed(
         &sums_text,
         sig_bytes.as_deref(),
         repository,
+        version,
         allow_unsigned,
     )?;
 
@@ -250,6 +251,7 @@ pub async fn ensure_native_daemon_installed(
                 &sums_text,
                 web_sig.as_deref(),
                 repository,
+                version,
                 allow_unsigned,
             )
             .is_ok()

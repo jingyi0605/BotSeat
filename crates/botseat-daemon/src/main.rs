@@ -218,6 +218,10 @@ async fn main() {
             "whatsapp" => {
                 botseat_plugins::connectors::whatsapp::run_whatsapp_stdio_server(&args).await
             }
+            "signal" => botseat_plugins::connectors::signal::run_signal_stdio_server(&args).await,
+            "slack-stealth" => {
+                botseat_plugins::connectors::slack::run_slack_stdio_server(&args).await
+            }
             other => Err(botseat_core::CoreError::not_found(
                 "connector_not_found",
                 format!("Unsupported built-in persistent connector '{other}'"),
@@ -660,6 +664,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 .with_model_runtime(Arc::clone(&model_runtime))
                 .with_web_search_provider(Arc::clone(&web_search_provider))
                 .with_plugin_policy_hook(Arc::clone(&plugin_policy_hook))
+                .with_wakeup(Arc::clone(&wakeup_cb))
                 .with_voice_callback_target(
                     internal_server_url.clone(),
                     config.control_token.clone(),

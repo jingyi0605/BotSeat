@@ -474,8 +474,27 @@ pub async fn delete_plugin_connection(
     State(state): State<AppState>,
     AxumPath(connection_id): AxumPath<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    state.plugins.purge_connection_leases(connection_id);
+    let spec010_repo = Spec010PluginRepo::new(state.pool.clone());
+    let revoked_approvals = match spec010_repo
+        .revoke_credential_approvals_for_connection(connection_id, "connection_deleted")
+        .await
+    {
+        Ok(n) => n,
+        Err(err) => {
+            tracing::warn!(
+                connection_id = %connection_id,
+                error = %err,
+                "Failed revoking credential approvals during enterprise connection deletion"
+            );
+            0
+        }
+    };
     let repo = Spec011PluginRepo::new(state.pool.clone());
     let deleted = repo.delete_connection(connection_id).await?;
+    if deleted || revoked_approvals > 0 {
+        state.wakeup.notify();
+    }
     Ok(Json(
         json!({ "deleted": deleted, "connectionId": connection_id }),
     ))

@@ -6,6 +6,7 @@ import type { WorkspaceApi } from "../../lib/api-client";
 import {
   formatDesktopError,
   hostBridge,
+  type CliVersionReconcileStatusView,
   type DesktopUpdateChangedEvent,
   type DesktopUpdateCheckView,
   type DesktopUpdateStatusView,
@@ -98,6 +99,9 @@ export function UpdatesSection({
   const [downloadedVersion, setDownloadedVersion] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<DesktopUpdateChangedEvent | null>(null);
   const [checkResult, setCheckResult] = useState<DesktopUpdateCheckView | null>(null);
+  const [cliReconcile, setCliReconcile] = useState<CliVersionReconcileStatusView | null>(null);
+  const [reconcilingCli, setReconcilingCli] = useState(false);
+  const [cliSyncedNotice, setCliSyncedNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const effectiveChannel: "stable" | "beta" = serverChannel ?? localTrack;
@@ -137,6 +141,13 @@ export function UpdatesSection({
         setStatus(res);
         setLocalTrack(res.track);
         setDownloadedVersion(res.downloadedVersion ?? null);
+      })
+      .catch(() => {});
+
+    void bridge
+      .localDeployCliReconcileStatus?.()
+      .then((res) => {
+        if (active) setCliReconcile(res);
       })
       .catch(() => {});
 
@@ -286,6 +297,23 @@ export function UpdatesSection({
     }
   };
 
+  const handleReconcileCli = async () => {
+    if (!bridge.localDeployReconcileCli) return;
+    setReconcilingCli(true);
+    setError(null);
+    setCliSyncedNotice(false);
+    try {
+      await bridge.localDeployReconcileCli();
+      setCliSyncedNotice(true);
+      const next = await bridge.localDeployCliReconcileStatus?.().catch(() => null);
+      if (next) setCliReconcile(next);
+    } catch (err) {
+      setError(formatDesktopError(err));
+    } finally {
+      setReconcilingCli(false);
+    }
+  };
+
   const localizedFailure = (kind?: string | null): string => {
     const key = kind ? FAILURE_KEY_MAP[kind] : undefined;
     return t(key ?? "updatesErrUnknown");
@@ -312,6 +340,33 @@ export function UpdatesSection({
           {compatibility === "client-update-required"
             ? t("versionMismatchClientRequiredDesc")
             : t("versionMismatchServerRequiredDesc")}
+        </Banner>
+      )}
+
+      {!isHostedWeb && cliReconcile?.needsReconcile && (
+        <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              {t("updatesCliSyncNeeded")} (CLI v{cliReconcile.installedVersion} → v
+              {cliReconcile.expectedVersion})
+            </span>
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              loading={reconcilingCli}
+              leftIcon={<Download strokeWidth={1.75} />}
+              onClick={() => void handleReconcileCli()}
+            >
+              {t("updatesCliSyncBtn")}
+            </Button>
+          </div>
+        </Banner>
+      )}
+
+      {cliSyncedNotice && (
+        <Banner tone="success" icon={<CheckCircle2 strokeWidth={1.75} />}>
+          {t("updatesCliSynced")}
         </Banner>
       )}
 

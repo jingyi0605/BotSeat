@@ -452,6 +452,7 @@ pub async fn run_update_worker(
             &sums_text,
             sig_bytes.as_deref(),
             &repo_eff,
+            &target_version,
             args.allow_unsigned,
         )
         .inspect_err(|e| {
@@ -568,6 +569,7 @@ pub async fn run_update_worker(
         &sums_text,
         sig_bytes.as_deref(),
         &repo_eff,
+        &target_version,
         args.allow_unsigned,
     )
     .inspect_err(|e| {
@@ -1179,6 +1181,7 @@ async fn run_native_update_worker(
         &sums_text,
         daemon_sig_bytes.as_deref(),
         repo_eff,
+        target_version,
         args.allow_unsigned,
     )
     .inspect_err(|e| {
@@ -1262,6 +1265,7 @@ async fn run_native_update_worker(
             &sums_text,
             web_sig.as_deref(),
             repo_eff,
+            target_version,
             args.allow_unsigned,
         )
         .inspect_err(|e| {

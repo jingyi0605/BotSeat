@@ -131,10 +131,23 @@ enum SignInStep { welcome, server, credentials, aiSetup }
 /// numbered stepper. Only the floating top bar uses live blur (1 of 3 budget
 /// slots); every in-content surface is static.
 class SignInScreen extends StatefulWidget {
-  const SignInScreen({super.key, this.inviteLink, this.delegate = const PreviewSignInDelegate(), this.initialStep});
+  const SignInScreen({
+    super.key,
+    this.inviteLink,
+    this.initialEnterpriseHubUrl,
+    this.initialEnterpriseInviteCode,
+    this.delegate = const PreviewSignInDelegate(),
+    this.initialStep,
+  });
 
   /// `botseat://app/v1/enterprise/join?hub=...&invite=...`.
   final String? inviteLink;
+
+  /// Pre-validated Hub URL from [DeepLinkResolution] (prefill-only, never auto-submits).
+  final String? initialEnterpriseHubUrl;
+
+  /// Pre-validated invite code from [DeepLinkResolution] (prefill-only, never auto-submits).
+  final String? initialEnterpriseInviteCode;
   final SignInDelegate delegate;
   final SignInStep? initialStep;
 
@@ -145,15 +158,26 @@ class SignInScreen extends StatefulWidget {
 enum _AiTest { idle, testing, ok, failed }
 
 class _SignInScreenState extends State<SignInScreen> {
-  late final EnterpriseInvite? _invite = EnterpriseInvite.tryParse(widget.inviteLink);
+  late final EnterpriseInvite? _invite = _resolveInitialInvite();
   late SignInStep _step = widget.initialStep ?? (_invite != null ? SignInStep.server : SignInStep.welcome);
-  late final TextEditingController _server = TextEditingController(text: _invite?.hubUrl ?? 'https://');
+  late final TextEditingController _server = TextEditingController(
+    text: (_invite?.hubUrl.isNotEmpty ?? false) ? _invite!.hubUrl : 'https://',
+  );
   final TextEditingController _username = TextEditingController();
   final TextEditingController _password = TextEditingController();
   final TextEditingController _apiKey = TextEditingController();
   final FocusNode _passwordFocus = FocusNode();
   final ScrollController _scroll = ScrollController();
   late bool _enterprise = _invite != null;
+
+  EnterpriseInvite? _resolveInitialInvite() {
+    final fromLink = EnterpriseInvite.tryParse(widget.inviteLink);
+    if (fromLink != null) return fromLink;
+    final hub = widget.initialEnterpriseHubUrl?.trim() ?? '';
+    final code = widget.initialEnterpriseInviteCode?.trim() ?? '';
+    if (hub.isEmpty && code.isEmpty) return null;
+    return EnterpriseInvite(hubUrl: hub, inviteCode: code);
+  }
   bool _busy = false;
   String? _error;
   ServerProbeResult? _probe;
@@ -221,7 +245,7 @@ class _SignInScreenState extends State<SignInScreen> {
       username: _username.text,
       password: _password.text,
       enterprise: _enterprise,
-      inviteCode: _invite?.inviteCode,
+      inviteCode: (_invite?.inviteCode.isNotEmpty ?? false) ? _invite!.inviteCode : null,
     );
     if (!mounted) return;
     if (result.user == null) {
@@ -448,9 +472,13 @@ class _SignInScreenState extends State<SignInScreen> {
           _InviteBanner(
             key: const ValueKey<String>('sign-in-invite-banner'),
             title: s.tr('你收到了企业邀请', 'You have an enterprise invite'),
-            message: s.tr('将连接到 ${displayHost(invite.hubUrl)}，登录后自动加入企业。',
-                'Connecting to ${displayHost(invite.hubUrl)}; you join automatically after sign-in.'),
-            code: s.tr('邀请码 ${invite.inviteCode}', 'Code ${invite.inviteCode}'),
+            message: invite.hubUrl.isNotEmpty
+                ? s.tr('将连接到 ${displayHost(invite.hubUrl)}，登录后自动加入企业。',
+                    'Connecting to ${displayHost(invite.hubUrl)}; you join automatically after sign-in.')
+                : s.tr('请输入企业 Hub 地址，登录后加入企业。', 'Enter your enterprise Hub address to sign in and join.'),
+            code: invite.inviteCode.isNotEmpty
+                ? s.tr('邀请码 ${invite.inviteCode}', 'Code ${invite.inviteCode}')
+                : s.tr('企业空间', 'Enterprise space'),
           ),
           const SizedBox(height: 12),
         ],
@@ -574,7 +602,7 @@ class _SignInScreenState extends State<SignInScreen> {
                 onTap: () => setState(() => _showPassword = !_showPassword),
               ),
             ),
-            if (invite != null && _enterprise) ...<Widget>[
+            if (invite != null && invite.inviteCode.isNotEmpty && _enterprise) ...<Widget>[
               const SizedBox(height: 12),
               _RouteHint(
                 enterprise: true,

@@ -851,6 +851,7 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 &sums_text,
                 sig_bytes.as_deref(),
                 repo,
+                &version,
                 args.allow_unsigned,
             )?;
             let compose_yaml = String::from_utf8_lossy(&compose_bytes).into_owned();

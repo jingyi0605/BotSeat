@@ -1704,3 +1704,917 @@ async fn bitwarden_and_onepassword_full_decrypt_approval_status_and_secure_fill_
         assert!(!combined.contains(secret), "PG17 leaked secret '{secret}'!");
     }
 }
+
+/// Regression test for Spec 010.4 follow-up fixes:
+/// - MAJOR-1: Enterprise Hub directives (`plugin_disabled`, `member_revoked`) purge in-memory
+///   `SecureFillLease`s, revoke pending/approved credential approvals, and sync DM `cardState`.
+/// - MAJOR-2: Enterprise `DELETE /api/plugins/connections/{id}` purges leases and revokes approvals/cards.
+/// - MAJOR-3 & MINOR-1: Run cancel, branch stop, round stop, recursive subagent stop, and
+///   `StopSubagent` revoke approvals/cards strictly scoped to the stopped `run_id`(s) without
+///   affecting other runs or `run_id = NULL` approvals.
+/// - MINOR-3: `expire_overdue_approvals` and Activity Panel expired check sync `cardState` to a
+///   terminal UI state (`"rejected"` for credential cards, `"dismissed"` for external drafts).
+#[tokio::test]
+async fn spec010_4_enterprise_revocation_stop_paths_and_expiration_card_sync() {
+    let app = TestApp::new_personal().await;
+    let (owner_id, cookie, bot_id, dm_channel_id) = setup_owner_and_bot(&app).await;
+    let repo = Spec010PluginRepo::new(app.pool.clone());
+    let now = Utc::now();
+
+    // Helper closure to create a live credential connection, pending/approved approval + DM card,
+    // and in-memory SecureFillLease.
+    async fn insert_conn(
+        repo: &Spec010PluginRepo,
+        owner_id: &str,
+        plugin_key: &str,
+        label: &str,
+    ) -> Uuid {
+        let id = new_uuid_v7();
+        let now = Utc::now();
+        repo.insert_connection(&PluginConnection {
+            id,
+            plugin_key: plugin_key.to_owned(),
+            account_label: label.to_owned(),
+            status: PluginConnectionStatus::Ready,
+            config: json!({ "ownerUserId": owner_id, "values": {} }),
+            secrets_enc: None,
+            device_link_state: None,
+            poll_lease_owner: None,
+            poll_lease_expires_at: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_approval_and_card(
+        pool: &sqlx::PgPool,
+        owner_id: &str,
+        bot_id: Uuid,
+        channel_id: Uuid,
+        conn_id: Uuid,
+        run_id: Option<Uuid>,
+        status: &str,
+        expires_at: chrono::DateTime<Utc>,
+    ) -> (Uuid, Uuid) {
+        let msg_id = new_uuid_v7();
+        let app_id = new_uuid_v7();
+        sqlx::query(
+            r#"
+            INSERT INTO channel_messages (
+                id, channel_id, sender_kind, sender_bot_id, content, metadata, created_at, updated_at
+            )
+            VALUES ($1, $2, 'agent', $3, 'Credential approval card', $4, now(), now())
+            "#,
+        )
+        .bind(msg_id)
+        .bind(channel_id)
+        .bind(bot_id)
+        .bind(json!({
+            "cardKind": "credential_read_approval",
+            "cardState": "pending",
+            "approvalId": app_id,
+            "connectionId": conn_id,
+        }))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let digest = (status == "approved").then(|| format!("digest-{app_id}"));
+        sqlx::query(
+            r#"
+            INSERT INTO approval_requests (
+                id, kind, owner_user_id, bot_id, run_id, channel_id, message_id,
+                status, policy_version, read_lease_digest, request_payload, expires_at,
+                created_at, updated_at
+            )
+            VALUES ($1, 'bitwarden_read', $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, now(), now())
+            "#,
+        )
+        .bind(app_id)
+        .bind(owner_id)
+        .bind(bot_id)
+        .bind(run_id)
+        .bind(channel_id)
+        .bind(msg_id)
+        .bind(status)
+        .bind(digest)
+        .bind(json!({
+            "connectionId": conn_id.to_string(),
+            "itemId": "item-1",
+            "targetHostname": "portal.corp.test",
+            "fields": ["password"]
+        }))
+        .bind(expires_at)
+        .execute(pool)
+        .await
+        .unwrap();
+        (app_id, msg_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_lease(
+        app: &TestApp,
+        bot_id: Uuid,
+        owner_id: &str,
+        run_id: Option<Uuid>,
+        conn_id: Uuid,
+        app_id: Uuid,
+        provider: &str,
+        target_hostname: &str,
+        secret: &str,
+    ) -> String {
+        let tok = new_uuid_v7().simple().to_string();
+        let reference = format!("$BOTSEAT_CREDENTIAL_PASSWORD_{tok}");
+        let handle = format!("cred_{tok}");
+        app.state
+            .plugins
+            .insert_secure_fill_lease(botseat_server::plugins::SecureFillLease {
+                reference: reference.clone(),
+                handle,
+                owner_user_id: owner_id.to_owned(),
+                bot_id: Some(bot_id),
+                run_id,
+                approval_id: Some(app_id),
+                provider: provider.to_owned(),
+                connection_id: conn_id,
+                item_id: "item-1".to_owned(),
+                target_hostname: target_hostname.to_owned(),
+                field: "password".to_owned(),
+                value: secret.to_owned(),
+                expires_at: Utc::now() + chrono::Duration::seconds(120),
+            });
+        reference
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. MAJOR-1: Enterprise Hub directives (`plugin_disabled` & `member_revoked`)
+    // -------------------------------------------------------------------------
+    let ent_bw_conn = insert_conn(&repo, &owner_id, "bitwarden", "Ent BW").await;
+    let ent_op_conn = insert_conn(&repo, &owner_id, "1password", "Ent 1P").await;
+    let (ent_bw_app, ent_bw_msg) = insert_approval_and_card(
+        &app.pool,
+        &owner_id,
+        bot_id,
+        dm_channel_id,
+        ent_bw_conn,
+        None,
+        "approved",
+        now + chrono::Duration::minutes(5),
+    )
+    .await;
+    let (ent_op_app, ent_op_msg) = insert_approval_and_card(
+        &app.pool,
+        &owner_id,
+        bot_id,
+        dm_channel_id,
+        ent_op_conn,
+        None,
+        "pending",
+        now + chrono::Duration::minutes(5),
+    )
+    .await;
+    let ent_bw_ref = insert_lease(
+        &app,
+        bot_id,
+        &owner_id,
+        None,
+        ent_bw_conn,
+        ent_bw_app,
+        "bitwarden",
+        "portal.corp.test",
+        "ent-bw-secret",
+    );
+    let ent_op_ref = insert_lease(
+        &app,
+        bot_id,
+        &owner_id,
+        None,
+        ent_op_conn,
+        ent_op_app,
+        "1password",
+        "billing.corp.test",
+        "ent-op-secret",
+    );
+
+    // `plugin_disabled` for `bitwarden` revokes ONLY bitwarden connection/lease/approval/card
+    let dir_disable = botseat_core::enterprise::EnterprisePolicyDirective {
+        directive_id: "dir-bw-disable".to_owned(),
+        policy_type: "plugin_disabled".to_owned(),
+        enforcement: botseat_core::enterprise::PolicyEnforcement::Mandatory,
+        action: None,
+        plugin_key: Some("bitwarden".to_owned()),
+        target_asset_key: None,
+        target_entity_type: None,
+        target_entity_id: None,
+        policy_version: Some("v2".to_owned()),
+        payload: json!({}),
+    };
+    let res_dir = botseat_server::enterprise::template_routes::apply_directives(
+        &app.state,
+        "ent-test",
+        &[dir_disable],
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_dir["revokedPluginConnections"], json!(1));
+    assert!(
+        app.state
+            .plugins
+            .resolve_secure_fill_references(
+                bot_id,
+                &owner_id,
+                None,
+                std::slice::from_ref(&ent_bw_ref),
+                false
+            )
+            .is_empty(),
+        "plugin_disabled must immediately purge active SecureFillLease"
+    );
+    let bw_app_st: (String, Option<String>) =
+        sqlx::query_as("SELECT status, read_lease_digest FROM approval_requests WHERE id = $1")
+            .bind(ent_bw_app)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(bw_app_st.0, "denied");
+    assert!(bw_app_st.1.is_none());
+    let bw_card: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(ent_bw_msg)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(bw_card, "rejected");
+
+    // 1Password lease & approval must survive bitwarden-only directive, then be purged by `member_revoked`
+    assert!(
+        !app.state
+            .plugins
+            .resolve_secure_fill_references(
+                bot_id,
+                &owner_id,
+                None,
+                std::slice::from_ref(&ent_op_ref),
+                false
+            )
+            .is_empty()
+    );
+    let dir_member = botseat_core::enterprise::EnterprisePolicyDirective {
+        directive_id: "dir-member-revoked".to_owned(),
+        policy_type: "member_revoked".to_owned(),
+        enforcement: botseat_core::enterprise::PolicyEnforcement::Mandatory,
+        action: None,
+        plugin_key: None,
+        target_asset_key: None,
+        target_entity_type: None,
+        target_entity_id: None,
+        policy_version: Some("v3".to_owned()),
+        payload: json!({}),
+    };
+    let res_mem = botseat_server::enterprise::template_routes::apply_directives(
+        &app.state,
+        "ent-test",
+        &[dir_member],
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_mem["revokedPluginConnections"], json!(1));
+    assert!(
+        app.state
+            .plugins
+            .resolve_secure_fill_references(
+                bot_id,
+                &owner_id,
+                None,
+                std::slice::from_ref(&ent_op_ref),
+                false
+            )
+            .is_empty(),
+        "member_revoked must purge remaining leases"
+    );
+    let op_app_st: String =
+        sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+            .bind(ent_op_app)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(op_app_st, "denied");
+    let op_card: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(ent_op_msg)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(op_card, "rejected");
+
+    // -------------------------------------------------------------------------
+    // 2. MAJOR-2: Enterprise `DELETE /api/plugins/connections/{id}`
+    // -------------------------------------------------------------------------
+    let del_conn = insert_conn(&repo, &owner_id, "bitwarden", "Ent Delete BW").await;
+    let (del_app, del_msg) = insert_approval_and_card(
+        &app.pool,
+        &owner_id,
+        bot_id,
+        dm_channel_id,
+        del_conn,
+        None,
+        "approved",
+        now + chrono::Duration::minutes(5),
+    )
+    .await;
+    let del_ref = insert_lease(
+        &app,
+        bot_id,
+        &owner_id,
+        None,
+        del_conn,
+        del_app,
+        "bitwarden",
+        "portal.corp.test",
+        "ent-del-secret",
+    );
+    let (st_ent_del, ent_del_body) = send_authed_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/plugins/connections/{del_conn}"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_ent_del, StatusCode::OK, "{ent_del_body}");
+    assert_eq!(ent_del_body["deleted"], json!(true));
+    assert!(
+        app.state
+            .plugins
+            .resolve_secure_fill_references(
+                bot_id,
+                &owner_id,
+                None,
+                std::slice::from_ref(&del_ref),
+                false
+            )
+            .is_empty(),
+        "enterprise DELETE connection must purge SecureFillLease"
+    );
+    let del_app_st: String =
+        sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+            .bind(del_app)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(del_app_st, "denied");
+    let del_card: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(del_msg)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(del_card, "rejected");
+
+    // -------------------------------------------------------------------------
+    // 3. MAJOR-3 & MINOR-1: Run cancel, branch stop, round stop, subagent stop, StopSubagent
+    // -------------------------------------------------------------------------
+    let stop_conn = insert_conn(&repo, &owner_id, "bitwarden", "Stop Test BW").await;
+
+    // Sentinel unrelated run + `run_id = NULL` approval MUST remain untouched across all stops!
+    let other_run_id = new_uuid_v7();
+    sqlx::query(
+        "INSERT INTO runs (id, bot_id, channel_id, origin, status, created_at, updated_at) VALUES ($1, $2, $3, 'user', 'running', now(), now())",
+    )
+    .bind(other_run_id)
+    .bind(bot_id)
+    .bind(dm_channel_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let (other_run_app, other_run_msg) = insert_approval_and_card(
+        &app.pool,
+        &owner_id,
+        bot_id,
+        dm_channel_id,
+        stop_conn,
+        Some(other_run_id),
+        "pending",
+        now + chrono::Duration::minutes(5),
+    )
+    .await;
+    let (null_run_app, null_run_msg) = insert_approval_and_card(
+        &app.pool,
+        &owner_id,
+        bot_id,
+        dm_channel_id,
+        stop_conn,
+        None,
+        "pending",
+        now + chrono::Duration::minutes(5),
+    )
+    .await;
+
+    // (3a) Single `cancel_run` revokes approval/card & prevents subsequent `/approve`
+    let cancel_run_id = new_uuid_v7();
+    sqlx::query(
+        "INSERT INTO runs (id, bot_id, channel_id, origin, status, created_at, updated_at) VALUES ($1, $2, $3, 'user', 'running', now(), now())",
+    )
+    .bind(cancel_run_id)
+    .bind(bot_id)
+    .bind(dm_channel_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let (cancel_app, cancel_msg) = insert_approval_and_card(
+        &app.pool,
+        &owner_id,
+        bot_id,
+        dm_channel_id,
+        stop_conn,
+        Some(cancel_run_id),
+        "pending",
+        now + chrono::Duration::minutes(5),
+    )
+    .await;
+    let (st_c, _) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/runs/{cancel_run_id}/cancel"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::OK);
+    let cancel_card: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(cancel_msg)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(cancel_card, "rejected");
+    let (st_late_approve, _) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/approvals/{cancel_app}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_late_approve,
+        StatusCode::NOT_FOUND,
+        "approving a cancelled run's revoked approval must fail"
+    );
+
+    // (3b) `stop_channel_branch` revokes branch run's approval/card/lease
+    let branch_scope_id = new_uuid_v7();
+    let branch_user_msg_id = new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO channel_messages (
+            id, channel_id, sender_kind, content, metadata, created_at, updated_at
+        )
+        VALUES ($1, $2, 'user', 'Branch prompt', $3, now(), now())
+        "#,
+    )
+    .bind(branch_user_msg_id)
+    .bind(dm_channel_id)
+    .bind(json!({ "branched": true, "questionScopeId": branch_scope_id.to_string() }))
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let branch_run_id = new_uuid_v7();
+    sqlx::query(
+        "INSERT INTO runs (id, bot_id, channel_id, user_message_id, origin, status, created_at, updated_at) VALUES ($1, $2, $3, $4, 'user', 'running', now(), now())",
+    )
+    .bind(branch_run_id)
+    .bind(bot_id)
+    .bind(dm_channel_id)
+    .bind(branch_user_msg_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let (branch_app, branch_msg) = insert_approval_and_card(
+        &app.pool,
+        &owner_id,
+        bot_id,
+        dm_channel_id,
+        stop_conn,
+        Some(branch_run_id),
+        "pending",
+        now + chrono::Duration::minutes(5),
+    )
+    .await;
+    let branch_lease = insert_lease(
+        &app,
+        bot_id,
+        &owner_id,
+        Some(branch_run_id),
+        stop_conn,
+        branch_app,
+        "bitwarden",
+        "portal.corp.test",
+        "branch-secret",
+    );
+    let (st_br, br_body) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/channels/{dm_channel_id}/branches/{branch_scope_id}/stop"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_br, StatusCode::OK, "{br_body}");
+    assert!(
+        app.state
+            .plugins
+            .resolve_secure_fill_references(
+                bot_id,
+                &owner_id,
+                Some(branch_run_id),
+                std::slice::from_ref(&branch_lease),
+                false,
+            )
+            .is_empty()
+    );
+    let branch_app_st: String =
+        sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+            .bind(branch_app)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(branch_app_st, "denied");
+    let branch_card: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(branch_msg)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(branch_card, "rejected");
+
+    // (3c) `stop_channel_round` revokes stopped group round run's approval/card/lease
+    let group_ch_id = new_uuid_v7();
+    sqlx::query(
+        "INSERT INTO channels (id, kind, name, created_at, updated_at) VALUES ($1, 'group', 'Stop Round Group', now(), now())",
+    )
+    .bind(group_ch_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO channel_members (channel_id, bot_id, ordinal) VALUES ($1, $2, 1)")
+        .bind(group_ch_id)
+        .bind(bot_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let round_id = new_uuid_v7();
+    let root_msg_id = new_uuid_v7();
+    sqlx::query(
+        "INSERT INTO channel_messages (id, channel_id, sender_kind, content, metadata, created_at, updated_at) VALUES ($1, $2, 'user', 'Hi group', '{}'::jsonb, now(), now())",
+    )
+    .bind(root_msg_id)
+    .bind(group_ch_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_rounds (id, channel_id, trigger_message_id, root_message_id, round_index, status, created_at, updated_at) VALUES ($1, $2, $3, $3, 1, 'running', now(), now())",
+    )
+    .bind(round_id)
+    .bind(group_ch_id)
+    .bind(root_msg_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let delivery_id = new_uuid_v7();
+    let round_run_id = new_uuid_v7();
+    sqlx::query(
+        "INSERT INTO channel_deliveries (id, round_id, bot_id, ordinal, status, run_id, created_at, updated_at) VALUES ($1, $2, $3, 1, 'processing', $4, now(), now())",
+    )
+    .bind(delivery_id)
+    .bind(round_id)
+    .bind(bot_id)
+    .bind(round_run_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO runs (id, bot_id, channel_id, delivery_id, origin, status, created_at, updated_at) VALUES ($1, $2, $3, $4, 'group', 'running', now(), now())",
+    )
+    .bind(round_run_id)
+    .bind(bot_id)
+    .bind(group_ch_id)
+    .bind(delivery_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let (round_app, round_msg) = insert_approval_and_card(
+        &app.pool,
+        &owner_id,
+        bot_id,
+        dm_channel_id,
+        stop_conn,
+        Some(round_run_id),
+        "approved",
+        now + chrono::Duration::minutes(5),
+    )
+    .await;
+    let round_lease = insert_lease(
+        &app,
+        bot_id,
+        &owner_id,
+        Some(round_run_id),
+        stop_conn,
+        round_app,
+        "bitwarden",
+        "portal.corp.test",
+        "round-secret",
+    );
+    let (st_rnd, rnd_body) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/channels/{group_ch_id}/round/stop"),
+        &cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_rnd, StatusCode::OK, "{rnd_body}");
+    assert!(
+        app.state
+            .plugins
+            .resolve_secure_fill_references(
+                bot_id,
+                &owner_id,
+                Some(round_run_id),
+                std::slice::from_ref(&round_lease),
+                false,
+            )
+            .is_empty()
+    );
+    let round_app_st: String =
+        sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+            .bind(round_app)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(round_app_st, "denied");
+    let round_card: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(round_msg)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(round_card, "rejected");
+
+    // (3d) `stop_subagents_recursive` revokes child subagent run's approval/card/lease
+    let parent_run_for_sub = new_uuid_v7();
+    let child_sub_run_1 = new_uuid_v7();
+    for rid in [parent_run_for_sub, child_sub_run_1] {
+        sqlx::query(
+            "INSERT INTO runs (id, bot_id, channel_id, origin, status, created_at, updated_at) VALUES ($1, $2, $3, 'subagent', 'running', now(), now())",
+        )
+        .bind(rid)
+        .bind(bot_id)
+        .bind(dm_channel_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    }
+    let sub_id_1 = new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO subagents (
+            id, parent_bot_id, parent_run_id, parent_channel_id, current_run_id,
+            launch_call_id, subagent_type, prompt, status, created_at, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, 'call-sub-1', 'computerUse', 'Sign in', 'running', now(), now())
+        "#,
+    )
+    .bind(sub_id_1)
+    .bind(bot_id)
+    .bind(parent_run_for_sub)
+    .bind(dm_channel_id)
+    .bind(child_sub_run_1)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let (sub_app_1, sub_msg_1) = insert_approval_and_card(
+        &app.pool,
+        &owner_id,
+        bot_id,
+        dm_channel_id,
+        stop_conn,
+        Some(child_sub_run_1),
+        "pending",
+        now + chrono::Duration::minutes(5),
+    )
+    .await;
+    let sub_lease_1 = insert_lease(
+        &app,
+        bot_id,
+        &owner_id,
+        Some(child_sub_run_1),
+        stop_conn,
+        sub_app_1,
+        "bitwarden",
+        "portal.corp.test",
+        "sub-rec-secret",
+    );
+    botseat_server::stop::stop_subagents_recursive(&app.state, &[parent_run_for_sub])
+        .await
+        .unwrap();
+    assert!(
+        app.state
+            .plugins
+            .resolve_secure_fill_references(
+                bot_id,
+                &owner_id,
+                Some(child_sub_run_1),
+                std::slice::from_ref(&sub_lease_1),
+                false,
+            )
+            .is_empty()
+    );
+    let sub1_st: String = sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+        .bind(sub_app_1)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(sub1_st, "denied");
+    let sub1_card: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(sub_msg_1)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(sub1_card, "rejected");
+
+    // (3e) MINOR-1: `StopSubagent` internal tool purges child run's lease & revokes its approval/card
+    let child_sub_run_2 = new_uuid_v7();
+    sqlx::query(
+        "INSERT INTO runs (id, bot_id, channel_id, origin, status, created_at, updated_at) VALUES ($1, $2, $3, 'subagent', 'running', now(), now())",
+    )
+    .bind(child_sub_run_2)
+    .bind(bot_id)
+    .bind(dm_channel_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let sub_id_2 = new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO subagents (
+            id, parent_bot_id, parent_run_id, parent_channel_id, current_run_id,
+            launch_call_id, subagent_type, prompt, status, created_at, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, 'call-sub-2', 'computerUse', 'Sign in 2', 'running', now(), now())
+        "#,
+    )
+    .bind(sub_id_2)
+    .bind(bot_id)
+    .bind(other_run_id)
+    .bind(dm_channel_id)
+    .bind(child_sub_run_2)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let (sub_app_2, sub_msg_2) = insert_approval_and_card(
+        &app.pool,
+        &owner_id,
+        bot_id,
+        dm_channel_id,
+        stop_conn,
+        Some(child_sub_run_2),
+        "pending",
+        now + chrono::Duration::minutes(5),
+    )
+    .await;
+    let sub_lease_2 = insert_lease(
+        &app,
+        bot_id,
+        &owner_id,
+        Some(child_sub_run_2),
+        stop_conn,
+        sub_app_2,
+        "bitwarden",
+        "portal.corp.test",
+        "stop-sub-tool-secret",
+    );
+    let (st_stop_sub, stop_sub_body) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "StopSubagent",
+        json!({ "subagentId": sub_id_2 }),
+    )
+    .await;
+    assert_eq!(st_stop_sub, StatusCode::OK, "{stop_sub_body}");
+    assert!(
+        app.state
+            .plugins
+            .resolve_secure_fill_references(
+                bot_id,
+                &owner_id,
+                Some(child_sub_run_2),
+                std::slice::from_ref(&sub_lease_2),
+                false,
+            )
+            .is_empty(),
+        "StopSubagent internal tool must purge child run's SecureFillLease"
+    );
+    let sub2_st: String = sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+        .bind(sub_app_2)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(sub2_st, "denied");
+    let sub2_card: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(sub_msg_2)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(sub2_card, "rejected");
+
+    // Verify strict run_id scoping: unrelated `other_run_app` & `null_run_app` stayed pending!
+    for (app_id, msg_id) in [(other_run_app, other_run_msg), (null_run_app, null_run_msg)] {
+        let st: String = sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1")
+            .bind(app_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            st, "pending",
+            "unrelated approval must not be touched by other run stops"
+        );
+        let card: String =
+            sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+                .bind(msg_id)
+                .fetch_one(&app.pool)
+                .await
+                .unwrap();
+        assert_eq!(card, "pending");
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. MINOR-3: `expire_overdue_approvals` & Activity Panel expired check sync cardState
+    // -------------------------------------------------------------------------
+    let (exp_app_1, exp_msg_1) = insert_approval_and_card(
+        &app.pool,
+        &owner_id,
+        bot_id,
+        dm_channel_id,
+        stop_conn,
+        None,
+        "approved",
+        now - chrono::Duration::seconds(10),
+    )
+    .await;
+    let expired_cnt = repo.expire_overdue_approvals().await.unwrap();
+    assert!(expired_cnt >= 1);
+    let exp1_row: (String, Option<String>) =
+        sqlx::query_as("SELECT status, read_lease_digest FROM approval_requests WHERE id = $1")
+            .bind(exp_app_1)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(exp1_row.0, "expired");
+    assert!(exp1_row.1.is_none());
+    let exp1_card: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(exp_msg_1)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(exp1_card, "rejected");
+
+    // Activity Panel approve on an overdue approval returns 409 and marks cardState = "rejected"
+    let (exp_app_2, exp_msg_2) = insert_approval_and_card(
+        &app.pool,
+        &owner_id,
+        bot_id,
+        dm_channel_id,
+        stop_conn,
+        None,
+        "pending",
+        now - chrono::Duration::seconds(10),
+    )
+    .await;
+    let (st_panel_exp, panel_exp_body) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/activity/panel/approvals/{exp_app_2}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_panel_exp, StatusCode::CONFLICT, "{panel_exp_body}");
+    let exp2_card: String =
+        sqlx::query_scalar("SELECT metadata->>'cardState' FROM channel_messages WHERE id = $1")
+            .bind(exp_msg_2)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(exp2_card, "rejected");
+}

@@ -503,6 +503,7 @@ dependencies = [
  "botseat-core",
  "botseat-db",
  "botseat-os-sandbox",
+ "botseat-sigstore",
  "chrono",
  "clap",
  "flate2",
@@ -585,6 +586,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -724,6 +726,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "botseat-core",
+ "botseat-host-bridge",
  "bytes",
  "chrono",
  "flutter_rust_bridge",
@@ -739,6 +742,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.26.2",
  "tokio-util",
  "tracing",
  "url",
@@ -807,6 +811,7 @@ dependencies = [
  "webpki-roots 0.26.11",
  "windows-sys 0.61.2",
  "yaml-rust2",
+ "zeroize",
  "zip",
 ]
 
@@ -858,7 +863,21 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "zeroize",
  "zip",
+]
+
+[[package]]
+name = "botseat-sigstore"
+version = "0.1.0-beta.2"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "ring",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -18,6 +18,10 @@ import '../features/outbox/outbox_store.dart' as ui_outbox;
 import '../l10n/app_strings.dart';
 import '../state/app_state.dart';
 import 'bot_activity.dart';
+import 'live_computer_service.dart';
+import 'live_outcomes_service.dart';
+import 'live_plugins_service.dart';
+import 'live_push_and_share_service.dart';
 
 /// Bridges the Flutter Liquid Glass UI ([AppController]) to the real BotSeat
 /// backend via `crates/botseat-mobile-ffi` (Rust Core encrypted storage,
@@ -35,6 +39,11 @@ class LiveBackendService extends ChangeNotifier {
   static LiveBackendService? maybeOf(AppController controller) => _attached[controller];
 
   final AppController controller;
+  late final LiveOutcomeGateway outcomes = LiveOutcomeGateway(controller: controller);
+  late final LivePluginsGateway plugins = LivePluginsGateway(controller: controller);
+  late final LivePushAndShareGateway pushAndShare = LivePushAndShareGateway(controller: controller);
+  late final LiveComputerGateway computer = LiveComputerGateway(controller: controller);
+  String _installationId = 'mobile-device-default';
 
   bool _coreReady = false;
   ffi_types.SyncState _syncState = ffi_types.SyncState.hydratingCache;
@@ -60,9 +69,15 @@ class LiveBackendService extends ChangeNotifier {
   Future<ffi_types.MobileHandshake> ensureCoreReady() async {
     final hs = await BotSeatRustLoader.bootstrapCore();
     _coreReady = true;
+    final mid = hs.machineId;
+    if (mid != null && mid.isNotEmpty) {
+      _installationId = mid;
+    }
     notifyListeners();
     return hs;
   }
+
+  String get installationId => _installationId;
 
   /// Cold-start boot: initializes Rust Core and restores any saved real-server
   /// space session. Returns `true` if a signed-in session was restored, or
@@ -162,6 +177,20 @@ class LiveBackendService extends ChangeNotifier {
 
       // Catch any newly discovered group avatars after `_syncGroups`.
       unawaited(_prefetchAvatars());
+
+      // Report active foreground presence and register native push token if available.
+      final activeSpaceId = controller.activeSpace?.id;
+      unawaited(pushAndShare.updatePresence(
+        clientId: _installationId,
+        active: true,
+        activeChannelId: _activeChannelId,
+      ));
+      if (activeSpaceId != null && activeSpaceId.length == 64) {
+        unawaited(pushAndShare.syncNativePushToken(
+          installationId: _installationId,
+          notificationScope: activeSpaceId,
+        ));
+      }
 
       final activeChannel = _activeChannelId;
       if (activeChannel != null) {
@@ -711,6 +740,11 @@ class LiveBackendService extends ChangeNotifier {
   Future<void> loadChannelHistory(String channelId) async {
     _activeChannelId = channelId;
     if (!controller.isLive) return;
+    unawaited(pushAndShare.updatePresence(
+      clientId: _installationId,
+      active: true,
+      activeChannelId: channelId,
+    ));
     try {
       final raw = await ffi.apiRequest(
         method: 'GET',
@@ -967,7 +1001,16 @@ class LiveBackendService extends ChangeNotifier {
   }
 
   void clearActiveChannel(String channelId) {
-    if (_activeChannelId == channelId) _activeChannelId = null;
+    if (_activeChannelId == channelId) {
+      _activeChannelId = null;
+      if (controller.isLive) {
+        unawaited(pushAndShare.updatePresence(
+          clientId: _installationId,
+          active: true,
+          activeChannelId: null,
+        ));
+      }
+    }
   }
 
   /// Uploads a local file/photo via `POST /api/v0/assets` (Mode A JSON Base64 envelope)
@@ -1277,14 +1320,16 @@ class LiveBackendService extends ChangeNotifier {
     required String channelId,
     required String text,
     List<ComposerAttachment> attachments = const <ComposerAttachment>[],
+    List<ffi_types.LocalAttachmentRef> attachmentRefs = const <ffi_types.LocalAttachmentRef>[],
     String? replyToMessageId,
     Map<String, Object?>? replyTo,
     bool offlineOnly = false,
+    bool rethrowOnError = false,
   }) async {
     final trimmed = text.trim();
-    if (trimmed.isEmpty && attachments.isEmpty) return null;
+    if (trimmed.isEmpty && attachments.isEmpty && attachmentRefs.isEmpty) return null;
 
-    final resolvedRefs = <ffi_types.LocalAttachmentRef>[];
+    final resolvedRefs = <ffi_types.LocalAttachmentRef>[...attachmentRefs];
     final optimisticAttachments = <Map<String, Object?>>[];
 
     try {
@@ -1354,6 +1399,7 @@ class LiveBackendService extends ChangeNotifier {
       debugPrint('[LiveBackendService] sendLiveMessage failed: $err');
       await syncOutboxFromCore();
       notifyListeners();
+      if (rethrowOnError) rethrow;
       return null;
     }
   }

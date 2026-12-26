@@ -53,7 +53,22 @@ export default defineConfig({
           if (id.includes("node_modules/echarts") || id.includes("node_modules/zrender")) {
             return "echarts-vendor";
           }
-          if (id.includes("node_modules/@radix-ui")) return "radix-vendor";
+          if (
+            /\/src\/lib\/cn\.ts$/.test(id) ||
+            /\/src\/components\/ui\/(Button|Spinner|Input|Badge|Card|Switch)\.tsx$/.test(id)
+          ) {
+            return "ui-core";
+          }
+          if (
+            id.includes("node_modules/@radix-ui/react-dialog") ||
+            id.includes("node_modules/@radix-ui/react-dropdown-menu") ||
+            id.includes("node_modules/@radix-ui/react-popover") ||
+            id.includes("node_modules/@radix-ui/react-tooltip") ||
+            id.includes("node_modules/@floating-ui") ||
+            id.includes("node_modules/react-remove-scroll")
+          ) {
+            return "radix-overlays";
+          }
           if (id.includes("node_modules/lucide-react")) return "icons";
           if (id.includes("node_modules/react")) return "react-vendor";
           return undefined;
