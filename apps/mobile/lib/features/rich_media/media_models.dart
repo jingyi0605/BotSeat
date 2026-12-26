@@ -120,8 +120,11 @@ extension DocumentPreviewKindX on DocumentPreviewKind {
   /// Resolves a preview kind from a file name (extension based).
   static DocumentPreviewKind fromFileName(String name) {
     final dot = name.lastIndexOf('.');
-    final ext = dot < 0 ? '' : name.substring(dot + 1).toLowerCase();
-    switch (ext) {
+    return fromExtension(dot < 0 ? '' : name.substring(dot + 1));
+  }
+
+  static DocumentPreviewKind fromExtension(String extension) {
+    switch (extension.toLowerCase()) {
       case 'pdf':
         return DocumentPreviewKind.pdf;
       case 'docx':
@@ -130,6 +133,7 @@ extension DocumentPreviewKindX on DocumentPreviewKind {
       case 'xlsx':
       case 'xls':
       case 'csv':
+      case 'tsv':
         return DocumentPreviewKind.spreadsheet;
       case 'md':
       case 'markdown':
@@ -248,6 +252,9 @@ class DocumentPreviewData {
     this.slides = const <SlideData>[],
     this.duration,
     this.libraryEntryId,
+    this.fileBytes,
+    this.asset,
+    this.fileExtension,
   });
 
   final String id;
@@ -265,6 +272,9 @@ class DocumentPreviewData {
   final List<SlideData> slides;
   final Duration? duration;
   final String? libraryEntryId;
+  final Uint8List? fileBytes;
+  final ({String cacheKey, String apiPath})? asset;
+  final String? fileExtension;
 
   int get pageCount {
     switch (kind) {
@@ -537,7 +547,9 @@ abstract final class DocumentSamples {
       case 'lib-weekly-note':
         return markdownNote(locale);
     }
-    final kind = DocumentPreviewKindX.fromLibrary(entry.kind);
+    final kind = entry.fileExtension == null
+        ? DocumentPreviewKindX.fromLibrary(entry.kind)
+        : DocumentPreviewKindX.fromExtension(entry.fileExtension!);
     return DocumentPreviewData(
       id: entry.id,
       fileName: entry.title.resolve(locale),
@@ -545,6 +557,8 @@ abstract final class DocumentSamples {
       sizeLabel: entry.sizeLabel,
       text: entry.preview?.resolve(locale) ?? '',
       libraryEntryId: entry.id,
+      asset: entry.documentAsset ?? entry.previewAsset,
+      fileExtension: entry.fileExtension,
     );
   }
 

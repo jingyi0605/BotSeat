@@ -37,7 +37,7 @@ class LiveBackendService extends ChangeNotifier {
   String? _lastError;
   String? _activeChannelId;
   final Set<String> _avatarInFlight = <String>{};
-  final Set<String> _assetInFlight = <String>{};
+  final _assetInFlight = <String, Future<Uint8List?>>{};
   final Set<String> _assetFailed = <String>{};
 
   StreamSubscription<ffi_types.ProjectionDelta>? _projSub;
@@ -340,7 +340,10 @@ class LiveBackendService extends ChangeNotifier {
     if (!controller.isLive || cacheKey.isEmpty || apiPath.isEmpty || _assetFailed.contains(cacheKey)) {
       return null;
     }
-    if (!_assetInFlight.add(cacheKey)) return null;
+    return _assetInFlight.putIfAbsent(cacheKey, () => _downloadAsset(cacheKey, apiPath));
+  }
+
+  Future<Uint8List?> _downloadAsset(String cacheKey, String apiPath) async {
     try {
       final raw = await ffi.apiGetBytes(apiPath: apiPath);
       if (raw.isNotEmpty) {
@@ -357,6 +360,12 @@ class LiveBackendService extends ChangeNotifier {
     } finally {
       _assetInFlight.remove(cacheKey);
     }
+  }
+
+  Future<Uint8List?> openDocumentAsset(({String cacheKey, String apiPath}) asset) {
+    // An explicit open may retry a previously failed background request.
+    _assetFailed.remove(asset.cacheKey);
+    return fetchAssetBytes(cacheKey: asset.cacheKey, apiPath: asset.apiPath);
   }
 
   bool isAssetFailed(String cacheKey) => _assetFailed.contains(cacheKey);
@@ -1235,7 +1244,7 @@ class LiveBackendService extends ChangeNotifier {
     final canPreview = kind == LibraryKind.image
         ? size <= 10 * 1024 * 1024
         : text && snippet.isEmpty && size <= 256 * 1024;
-    if (!note && canPreview) {
+    if (!note) {
       final sha = entry['assetSha256']?.toString() ??
           _assetRefRe.firstMatch(entry['assetRef']?.toString() ?? '')?.group(1);
       final output = entry['outputFileUrl']?.toString() ?? '';
@@ -1253,7 +1262,8 @@ class LiveBackendService extends ChangeNotifier {
       botId: entry['botId']?.toString(),
       pinned: entry['pinned'] == true,
       preview: snippet.isEmpty ? null : LocalizedText.same(snippet),
-      previewAsset: asset,
+      previewAsset: canPreview ? asset : null,
+      documentAsset: kind == LibraryKind.image || kind == LibraryKind.video ? null : asset,
       fileExtension: extension,
     );
   }

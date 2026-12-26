@@ -368,6 +368,7 @@ class LibraryEntry {
     this.linkedGoals = 0,
     this.preview,
     this.previewAsset,
+    this.documentAsset,
     this.fileExtension,
     this.sizeLabel,
   });
@@ -385,6 +386,9 @@ class LibraryEntry {
 
   /// Authenticated image or UTF-8 file suitable for a small inline preview.
   final ({String cacheKey, String apiPath})? previewAsset;
+
+  /// Full file fetched only when the document viewer opens.
+  final ({String cacheKey, String apiPath})? documentAsset;
   final String? fileExtension;
   final String? sizeLabel;
 
@@ -398,6 +402,7 @@ class LibraryEntry {
         linkedGoals: linkedGoals,
         preview: preview,
         previewAsset: previewAsset,
+        documentAsset: documentAsset,
         fileExtension: fileExtension,
         sizeLabel: sizeLabel,
       );
