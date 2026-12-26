@@ -817,16 +817,22 @@ class AppSettingsValues {
   const AppSettingsValues({
     this.timeZoneId = 'Asia/Shanghai',
     this.timeZoneLabel = const LocalizedText('上海', 'Shanghai'),
+    this.defaultProviderId,
     this.defaultModel = 'Claude Sonnet 5.5',
+    this.defaultReasoning = 'medium',
     this.quickModel = 'Claude Haiku 5.5',
     this.imageGenerationEnabled = true,
+    this.imageGenerationModelLabel,
+    this.realtimeVoiceEnabled = false,
+    this.realtimeVoiceLabel,
     this.webSearchProviders = 3,
     this.tokenThisMonthLabel = '4.2M',
     this.serverVersion = '0.1.0-beta.2',
-    this.serverUpdateVersion = null,
+    this.serverUpdateVersion,
     this.updateChannel = 'stable',
     this.appVersion = '0.1.0-beta.2 (68)',
     this.botNotifications = true,
+    this.botMessageNotifyLevel = 'every_message',
     this.streamReplies = true,
     this.networkSharing = true,
     this.outboxPending = 2,
@@ -837,9 +843,14 @@ class AppSettingsValues {
   const AppSettingsValues.empty()
       : timeZoneId = '',
         timeZoneLabel = const LocalizedText('未设置', 'Not set'),
+        defaultProviderId = null,
         defaultModel = '—',
-        quickModel = '—',
+        defaultReasoning = 'medium',
+        quickModel = '',
         imageGenerationEnabled = false,
+        imageGenerationModelLabel = null,
+        realtimeVoiceEnabled = false,
+        realtimeVoiceLabel = null,
         webSearchProviders = 0,
         tokenThisMonthLabel = '—',
         serverVersion = '—',
@@ -847,6 +858,7 @@ class AppSettingsValues {
         updateChannel = 'stable',
         appVersion = '0.1.0-beta.2 (68)',
         botNotifications = true,
+        botMessageNotifyLevel = 'every_message',
         streamReplies = true,
         networkSharing = false,
         outboxPending = 0,
@@ -854,9 +866,14 @@ class AppSettingsValues {
 
   final String timeZoneId;
   final LocalizedText timeZoneLabel;
+  final String? defaultProviderId;
   final String defaultModel;
+  final String defaultReasoning;
   final String quickModel;
   final bool imageGenerationEnabled;
+  final String? imageGenerationModelLabel;
+  final bool realtimeVoiceEnabled;
+  final String? realtimeVoiceLabel;
   final int webSearchProviders;
   final String tokenThisMonthLabel;
   final String serverVersion;
@@ -864,6 +881,7 @@ class AppSettingsValues {
   final String updateChannel;
   final String appVersion;
   final bool botNotifications;
+  final String botMessageNotifyLevel;
   final bool streamReplies;
   final bool networkSharing;
   final int outboxPending;
@@ -872,9 +890,15 @@ class AppSettingsValues {
   AppSettingsValues copyWith({
     String? timeZoneId,
     LocalizedText? timeZoneLabel,
+    String? defaultProviderId,
     String? defaultModel,
+    String? defaultReasoning,
     String? quickModel,
     bool? imageGenerationEnabled,
+    String? imageGenerationModelLabel,
+    bool clearImageGenerationModelLabel = false,
+    bool? realtimeVoiceEnabled,
+    String? realtimeVoiceLabel,
     int? webSearchProviders,
     String? tokenThisMonthLabel,
     String? serverVersion,
@@ -882,6 +906,7 @@ class AppSettingsValues {
     String? updateChannel,
     bool clearServerUpdateVersion = false,
     bool? botNotifications,
+    String? botMessageNotifyLevel,
     bool? streamReplies,
     bool? networkSharing,
     int? outboxPending,
@@ -890,9 +915,15 @@ class AppSettingsValues {
     return AppSettingsValues(
       timeZoneId: timeZoneId ?? this.timeZoneId,
       timeZoneLabel: timeZoneLabel ?? this.timeZoneLabel,
+      defaultProviderId: defaultProviderId ?? this.defaultProviderId,
       defaultModel: defaultModel ?? this.defaultModel,
+      defaultReasoning: defaultReasoning ?? this.defaultReasoning,
       quickModel: quickModel ?? this.quickModel,
       imageGenerationEnabled: imageGenerationEnabled ?? this.imageGenerationEnabled,
+      imageGenerationModelLabel:
+          clearImageGenerationModelLabel ? null : (imageGenerationModelLabel ?? this.imageGenerationModelLabel),
+      realtimeVoiceEnabled: realtimeVoiceEnabled ?? this.realtimeVoiceEnabled,
+      realtimeVoiceLabel: realtimeVoiceLabel ?? this.realtimeVoiceLabel,
       webSearchProviders: webSearchProviders ?? this.webSearchProviders,
       tokenThisMonthLabel: tokenThisMonthLabel ?? this.tokenThisMonthLabel,
       serverVersion: serverVersion ?? this.serverVersion,
@@ -900,6 +931,7 @@ class AppSettingsValues {
       updateChannel: updateChannel ?? this.updateChannel,
       appVersion: appVersion,
       botNotifications: botNotifications ?? this.botNotifications,
+      botMessageNotifyLevel: botMessageNotifyLevel ?? this.botMessageNotifyLevel,
       streamReplies: streamReplies ?? this.streamReplies,
       networkSharing: networkSharing ?? this.networkSharing,
       outboxPending: outboxPending ?? this.outboxPending,

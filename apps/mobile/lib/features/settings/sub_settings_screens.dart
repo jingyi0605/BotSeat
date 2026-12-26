@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/settings/settings_screen.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
@@ -19,7 +22,8 @@ class AppearanceSettingsScreen extends StatelessWidget {
       title: s.appearanceAndLanguage,
       children: <Widget>[
         GroupedSection(
-          footer: s.tr('语言切换立即生效，不会中断正在进行的对话或输入。', 'Language changes apply instantly without interrupting chats or input.'),
+          footer:
+              s.tr('语言切换立即生效，不会中断正在进行的对话或输入。', 'Language changes apply instantly without interrupting chats or input.'),
           children: <Widget>[for (final row in AppearanceRows.build(context, controller)) row.$2],
         ),
       ],
@@ -36,17 +40,143 @@ class NotificationSettingsScreen extends StatefulWidget {
 }
 
 class _NotificationSettingsScreenState extends State<NotificationSettingsScreen> {
+  // Preview-only mock toggles (never rendered in live mode).
   bool _needsMe = true;
   bool _routineResults = true;
   bool _mentions = true;
   bool _quietHours = false;
 
+  bool _initialized = false;
+  bool _loading = false;
+  bool _saving = false;
+  String? _error;
+  Map<String, dynamic>? _livePrefs;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_initialized) return;
+    _initialized = true;
+    final controller = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (controller.isLive && live != null) {
+      unawaited(_loadLive(live));
+    }
+  }
+
+  Future<void> _loadLive(LiveBackendService live) async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final prefs = await live.fetchNotificationPreferences();
+      if (!mounted) return;
+      setState(() => _livePrefs = prefs);
+    } catch (err) {
+      if (!mounted) return;
+      setState(() => _error = err.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _patchLive(LiveBackendService live, {bool? smartEnabled, String? botMessageLevel}) async {
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final updated = await live.patchNotificationPreferences(
+        smartEnabled: smartEnabled,
+        botMessageLevel: botMessageLevel,
+      );
+      if (!mounted) return;
+      if (updated != null) setState(() => _livePrefs = updated);
+    } catch (err) {
+      if (!mounted) return;
+      setState(() => _error = err.toString());
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final controller = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(controller);
     final s = S.of(context);
+    final p = BotSeatTheme.of(context).palette;
     final settings = controller.settings;
     final master = settings.botNotifications;
+    final level = settings.botMessageNotifyLevel;
+
+    if (controller.isLive && live != null) {
+      final activeDevices = <String>[
+        if (_livePrefs?['iosActiveUntil'] != null) 'iOS',
+        if (_livePrefs?['androidActiveUntil'] != null) 'Android',
+        if (_livePrefs?['macActiveUntil'] != null) 'macOS',
+        if (_livePrefs?['windowsActiveUntil'] != null) 'Windows',
+      ];
+      return ShellPage(
+        key: const ValueKey<String>('notifications-screen'),
+        title: s.tr('通知', 'Notifications'),
+        children: <Widget>[
+          if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
+          GroupedSection(
+            footer: s.tr('开启智能通知后，服务端会结合你的在线设备状态自动投递机器人消息通知。',
+                'When smart notifications are enabled, the server routes bot notifications based on active device presence.'),
+            children: <Widget>[
+              GroupedRow(
+                icon: BotSeatIcons.bell,
+                title: s.tr('智能通知', 'Smart notifications'),
+                subtitle: _loading
+                    ? s.tr('正在同步服务端设置…', 'Syncing with server…')
+                    : s.tr('机器人完成任务或回复时推送通知', 'Notify when bots finish tasks or reply'),
+                trailing: CapsuleToggle(
+                  key: const ValueKey<String>('notifications-master'),
+                  value: master,
+                  onChanged: _saving ? null : (v) => unawaited(_patchLive(live, smartEnabled: v)),
+                ),
+              ),
+            ],
+          ),
+          GroupedSection(
+            header: s.tr('机器人消息通知级别', 'Bot message notification level'),
+            footer: s.tr('控制每轮对话中推送通知的频率。', 'Controls how often notifications fire during a bot turn.'),
+            children: <Widget>[
+              GroupedRow(
+                key: const ValueKey<String>('notifications-level-every'),
+                icon: BotSeatIcons.message,
+                title: s.tr('每条消息', 'Every message'),
+                subtitle: s.tr('机器人发出中间进度和最终回复时都通知', 'Notify on every intermediate update and final reply'),
+                trailing: level == 'every_message' ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
+                onTap: _saving ? null : () => unawaited(_patchLive(live, botMessageLevel: 'every_message')),
+              ),
+              GroupedRow(
+                key: const ValueKey<String>('notifications-level-final'),
+                icon: BotSeatIcons.checkCircle,
+                title: s.tr('仅最终回复', 'Final reply only'),
+                subtitle: s.tr('仅在机器人完成整轮回复后发送通知', 'Notify only once the bot finishes its final reply'),
+                trailing: level == 'final_only' ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
+                onTap: _saving ? null : () => unawaited(_patchLive(live, botMessageLevel: 'final_only')),
+              ),
+            ],
+          ),
+          GroupedSection(
+            header: s.tr('当前活跃设备', 'Active presence'),
+            children: <Widget>[
+              GroupedRow(
+                icon: BotSeatIcons.cpu,
+                title: s.tr('在线客户端', 'Active clients'),
+                value: activeDevices.isEmpty ? s.tr('无', 'None') : activeDevices.join(' · '),
+              ),
+            ],
+          ),
+        ],
+      );
+    }
+
     return ShellPage(
       key: const ValueKey<String>('notifications-screen'),
       title: s.tr('通知', 'Notifications'),
@@ -73,7 +203,8 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
               icon: BotSeatIcons.hand,
               title: s.needsMe,
               subtitle: s.tr('待批准、待决策、待验收与待办', 'Approvals, decisions, reviews and to-dos'),
-              trailing: CapsuleToggle(value: master && _needsMe, onChanged: master ? (v) => setState(() => _needsMe = v) : null),
+              trailing: CapsuleToggle(
+                  value: master && _needsMe, onChanged: master ? (v) => setState(() => _needsMe = v) : null),
             ),
             GroupedRow(
               icon: BotSeatIcons.clock,
@@ -86,7 +217,8 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
             GroupedRow(
               icon: BotSeatIcons.message,
               title: s.tr('群聊中被提及', 'Mentions in groups'),
-              trailing: CapsuleToggle(value: master && _mentions, onChanged: master ? (v) => setState(() => _mentions = v) : null),
+              trailing: CapsuleToggle(
+                  value: master && _mentions, onChanged: master ? (v) => setState(() => _mentions = v) : null),
             ),
           ],
         ),
@@ -126,10 +258,17 @@ class TimezoneSettingsScreen extends StatefulWidget {
     TimeZoneOption('Asia/Taipei', LocalizedText('台北', 'Taipei'), 'UTC+8'),
     TimeZoneOption('Asia/Singapore', LocalizedText('新加坡', 'Singapore'), 'UTC+8'),
     TimeZoneOption('Asia/Tokyo', LocalizedText('东京', 'Tokyo'), 'UTC+9'),
+    TimeZoneOption('Asia/Seoul', LocalizedText('首尔', 'Seoul'), 'UTC+9'),
+    TimeZoneOption('Asia/Bangkok', LocalizedText('曼谷', 'Bangkok'), 'UTC+7'),
+    TimeZoneOption('Asia/Dubai', LocalizedText('迪拜', 'Dubai'), 'UTC+4'),
     TimeZoneOption('Europe/London', LocalizedText('伦敦', 'London'), 'UTC+0'),
+    TimeZoneOption('Europe/Paris', LocalizedText('巴黎', 'Paris'), 'UTC+1'),
     TimeZoneOption('Europe/Berlin', LocalizedText('柏林', 'Berlin'), 'UTC+1'),
     TimeZoneOption('America/New_York', LocalizedText('纽约', 'New York'), 'UTC-5'),
+    TimeZoneOption('America/Chicago', LocalizedText('芝加哥', 'Chicago'), 'UTC-6'),
     TimeZoneOption('America/Los_Angeles', LocalizedText('洛杉矶', 'Los Angeles'), 'UTC-8'),
+    TimeZoneOption('Australia/Sydney', LocalizedText('悉尼', 'Sydney'), 'UTC+10'),
+    TimeZoneOption('Pacific/Auckland', LocalizedText('奥克兰', 'Auckland'), 'UTC+12'),
     TimeZoneOption('UTC', LocalizedText('协调世界时', 'UTC'), 'UTC+0'),
   ];
 
@@ -139,6 +278,8 @@ class TimezoneSettingsScreen extends StatefulWidget {
 
 class _TimezoneSettingsScreenState extends State<TimezoneSettingsScreen> {
   final TextEditingController _query = TextEditingController();
+  bool _saving = false;
+  String? _error;
 
   @override
   void dispose() {
@@ -146,13 +287,38 @@ class _TimezoneSettingsScreenState extends State<TimezoneSettingsScreen> {
     super.dispose();
   }
 
+  Future<void> _selectZone(AppController controller, LiveBackendService? live, TimeZoneOption z) async {
+    if (!controller.isLive || live == null) {
+      controller.updateSettings((c) => c.copyWith(timeZoneId: z.id, timeZoneLabel: z.label));
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await live.patchTimeZone(z.id, z.label);
+    } catch (err) {
+      if (mounted) setState(() => _error = err.toString());
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final controller = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(controller);
     final s = S.of(context);
     final p = BotSeatTheme.of(context).palette;
     final q = _query.text.trim().toLowerCase();
-    final zones = TimezoneSettingsScreen.zones
+    final activeId = controller.settings.timeZoneId;
+    final allZones = <TimeZoneOption>[
+      if (activeId.isNotEmpty && !TimezoneSettingsScreen.zones.any((z) => z.id == activeId))
+        TimeZoneOption(activeId, controller.settings.timeZoneLabel, s.tr('当前服务端时区', 'Server zone')),
+      ...TimezoneSettingsScreen.zones,
+    ];
+    final zones = allZones
         .where((z) =>
             q.isEmpty ||
             z.id.toLowerCase().contains(q) ||
@@ -168,6 +334,7 @@ class _TimezoneSettingsScreenState extends State<TimezoneSettingsScreen> {
           placeholder: s.tr('搜索城市或时区', 'Search city or zone'),
           onChanged: (_) => setState(() {}),
         ),
+        if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
         GroupedSection(
           footer: s.tr('用于定时任务和时间显示。', 'Used for routines and timestamps.'),
           children: <Widget>[
@@ -176,8 +343,8 @@ class _TimezoneSettingsScreenState extends State<TimezoneSettingsScreen> {
                 key: ValueKey<String>('tz-${z.id}'),
                 title: s.text(z.label),
                 subtitle: '${z.id} · ${z.offset}',
-                trailing: z.id == controller.settings.timeZoneId ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
-                onTap: () => controller.updateSettings((c) => c.copyWith(timeZoneId: z.id, timeZoneLabel: z.label)),
+                trailing: z.id == activeId ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
+                onTap: _saving ? null : () => unawaited(_selectZone(controller, live, z)),
               ),
           ],
         ),
@@ -187,15 +354,204 @@ class _TimezoneSettingsScreenState extends State<TimezoneSettingsScreen> {
 }
 
 /// `/settings/network`: network sharing + cloud computer egress.
-class NetworkSettingsScreen extends StatelessWidget {
+class NetworkSettingsScreen extends StatefulWidget {
   const NetworkSettingsScreen({super.key});
+
+  @override
+  State<NetworkSettingsScreen> createState() => _NetworkSettingsScreenState();
+}
+
+class _NetworkSettingsScreenState extends State<NetworkSettingsScreen> {
+  bool _initialized = false;
+  bool _loading = false;
+  bool _saving = false;
+  bool _probing = false;
+  String? _error;
+  Map<String, dynamic>? _liveData;
+  Map<String, dynamic>? _egress;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_initialized) return;
+    _initialized = true;
+    final controller = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (controller.isLive && live != null) {
+      unawaited(_loadLive(live));
+    }
+  }
+
+  Future<void> _loadLive(LiveBackendService live) async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final data = await live.fetchBrowserNetwork();
+      if (!mounted) return;
+      setState(() => _liveData = data);
+    } catch (err) {
+      if (!mounted) return;
+      setState(() => _error = err.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _setMode(LiveBackendService live, String mode) async {
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final rev = (_liveData?['revision'] as num?)?.toInt();
+      final updated = await live.patchBrowserNetwork(mode: mode, expectedRevision: rev);
+      if (!mounted) return;
+      if (updated != null) setState(() => _liveData = updated);
+    } catch (err) {
+      if (!mounted) return;
+      setState(() => _error = err.toString());
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _probeEgress(LiveBackendService live) async {
+    setState(() {
+      _probing = true;
+      _error = null;
+    });
+    try {
+      final res = await live.probeBrowserNetworkEgress();
+      if (!mounted) return;
+      setState(() => _egress = res);
+    } catch (err) {
+      if (!mounted) return;
+      setState(() => _error = err.toString());
+    } finally {
+      if (mounted) setState(() => _probing = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final controller = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(controller);
     final s = S.of(context);
     final theme = BotSeatTheme.of(context);
+    final p = theme.palette;
     final sharing = controller.settings.networkSharing;
+
+    if (controller.isLive && live != null) {
+      final mode = (_liveData?['mode'] ?? (sharing ? 'auto' : 'direct')).toString().toLowerCase();
+      final devices = (_liveData?['devices'] as List? ?? const <dynamic>[]).whereType<Map>().toList();
+      final egressIp = (_egress?['ip'] ?? _egress?['exitIp'] ?? _egress?['publicIp'])?.toString();
+      final egressLoc = (_egress?['location'] ?? _egress?['country'] ?? _egress?['region'])?.toString();
+      final egressRoute = (_egress?['route'] ?? _egress?['source'] ?? _egress?['mode'])?.toString();
+      final egressSummary = _egress == null
+          ? null
+          : <String>[
+              if (egressIp != null && egressIp.isNotEmpty) egressIp,
+              if (egressLoc != null && egressLoc.isNotEmpty) egressLoc,
+              if (egressRoute != null && egressRoute.isNotEmpty) egressRoute,
+            ].join(' · ');
+
+      return ShellPage(
+        key: const ValueKey<String>('network-screen'),
+        title: s.tr('网络共享', 'Network sharing'),
+        children: <Widget>[
+          if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
+          GroupedSection(
+            footer: s.tr('控制云电脑浏览器与沙箱是否通过已连接的共享设备访问网络。',
+                'Controls whether cloud computers reach networks through connected sharing devices.'),
+            children: <Widget>[
+              GroupedRow(
+                icon: BotSeatIcons.wifi,
+                title: s.tr('启用网络共享', 'Network sharing'),
+                subtitle: _loading
+                    ? s.tr('正在加载配置…', 'Loading…')
+                    : (mode == 'direct' ? s.tr('云端直连', 'Cloud direct') : s.tr('模式：$mode', 'Mode: $mode')),
+                trailing: CapsuleToggle(
+                  key: const ValueKey<String>('network-sharing-toggle'),
+                  value: mode != 'direct',
+                  onChanged: _saving ? null : (v) => unawaited(_setMode(live, v ? 'auto' : 'direct')),
+                ),
+              ),
+            ],
+          ),
+          GroupedSection(
+            header: s.tr('路由模式', 'Routing mode'),
+            children: <Widget>[
+              GroupedRow(
+                title: s.tr('自动切换（Auto）', 'Automatic (Auto)'),
+                subtitle: s.tr('有可用共享设备时优先走共享，否则回落直连', 'Prefer connected sharing host, fallback to direct'),
+                trailing: mode == 'auto' ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
+                onTap: _saving ? null : () => unawaited(_setMode(live, 'auto')),
+              ),
+              GroupedRow(
+                title: s.tr('仅通过共享设备（Host）', 'Shared host only (Host)'),
+                subtitle: s.tr('强制走已启用的桌面共享设备', 'Always route via enabled desktop sharing host'),
+                trailing: mode == 'host' ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
+                onTap: _saving ? null : () => unawaited(_setMode(live, 'host')),
+              ),
+              GroupedRow(
+                title: s.tr('云端直连（Direct）', 'Cloud direct (Direct)'),
+                subtitle: s.tr('不使用共享设备，云电脑直接访问外网', 'Bypass sharing devices and connect directly'),
+                trailing: mode == 'direct' ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
+                onTap: _saving ? null : () => unawaited(_setMode(live, 'direct')),
+              ),
+            ],
+          ),
+          GroupedSection(
+            header: s.tr('共享设备（${devices.length}）', 'Sharing devices (${devices.length})'),
+            children: <Widget>[
+              if (devices.isEmpty)
+                GroupedRow(
+                  title: s.tr('暂无已连接的桌面共享设备', 'No sharing devices connected'),
+                  subtitle: s.tr('可在 BotSeat 桌面端开启网络共享', 'Enable network sharing in BotSeat Desktop'),
+                )
+              else
+                for (final d in devices)
+                  GroupedRow(
+                    icon: BotSeatIcons.cpu,
+                    title: (d['label'] ?? d['machineId'] ?? 'Device').toString(),
+                    subtitle: d['working'] == true
+                        ? s.tr('正在共享出口', 'Active egress')
+                        : (d['connected'] == true ? s.tr('已在线', 'Online') : s.tr('离线', 'Offline')),
+                    value: d['enabled'] == false ? s.tr('已停用', 'Disabled') : s.tr('已启用', 'Enabled'),
+                  ),
+            ],
+          ),
+          GroupedSection(
+            header: s.tr('云电脑出口探测', 'Cloud computer egress probe'),
+            children: <Widget>[
+              GroupedRow(
+                key: const ValueKey<String>('network-probe-egress'),
+                icon: BotSeatIcons.globe,
+                title: _probing ? s.tr('正在探测出口…', 'Probing egress…') : s.tr('探测当前出口', 'Probe current egress'),
+                subtitle: egressSummary != null && egressSummary.isNotEmpty
+                    ? egressSummary
+                    : s.tr('点击检测服务端实际网络出口', 'Tap to probe real server egress'),
+                showChevron: !_probing,
+                onTap: _probing ? null : () => unawaited(_probeEgress(live)),
+              ),
+            ],
+          ),
+          if (controller.enterpriseFailClosed) ShellNotice(tone: NoticeTone.danger, message: s.enterpriseDisconnected),
+          const SizedBox(height: 12),
+          Center(
+            child: PrimaryActionPill(
+              label: s.outbox,
+              icon: BotSeatIcons.outbox,
+              secondary: true,
+              onPressed: () => Navigator.of(context).pushNamed(AppRoutes.outbox),
+            ),
+          ),
+        ],
+      );
+    }
+
     return ShellPage(
       key: const ValueKey<String>('network-screen'),
       title: s.tr('网络共享', 'Network sharing'),
@@ -226,12 +582,11 @@ class NetworkSettingsScreen extends StatelessWidget {
               title: s.tr('代理地址', 'Proxy'),
               value: sharing ? 'socks5://127.0.0.1:1080' : s.unknown,
             ),
-            GroupedRow(title: s.tr('今日流量', 'Traffic today'), value: controller.isLive ? s.unknown : '128 MB'),
-            GroupedRow(title: s.tr('速度', 'Speed'), value: controller.isLive ? s.unknown : '2.4 MB/s'),
+            GroupedRow(title: s.tr('今日流量', 'Traffic today'), value: '128 MB'),
+            GroupedRow(title: s.tr('速度', 'Speed'), value: '2.4 MB/s'),
           ],
         ),
-        if (controller.enterpriseFailClosed)
-          ShellNotice(tone: NoticeTone.danger, message: s.enterpriseDisconnected),
+        if (controller.enterpriseFailClosed) ShellNotice(tone: NoticeTone.danger, message: s.enterpriseDisconnected),
         Padding(
           padding: const EdgeInsets.fromLTRB(26, 10, 26, 0),
           child: Text(

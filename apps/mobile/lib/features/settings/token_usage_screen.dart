@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
 
@@ -11,8 +13,27 @@ import 'package:flutter/widgets.dart';
 ///
 /// Strictly the signed-in user's own usage: no enterprise total, no quota.
 /// Missing values render as "未知 / Unknown", never as 0.
-class TokenUsageScreen extends StatelessWidget {
+class TokenUsageScreen extends StatefulWidget {
   const TokenUsageScreen({super.key});
+
+  @override
+  State<TokenUsageScreen> createState() => _TokenUsageScreenState();
+}
+
+class _TokenUsageScreenState extends State<TokenUsageScreen> {
+  bool _fetched = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_fetched) return;
+    _fetched = true;
+    final controller = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (controller.isLive && live != null) {
+      unawaited(live.refreshTokenUsage());
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -22,7 +43,8 @@ class TokenUsageScreen extends StatelessWidget {
     final p = theme.palette;
     final usage = controller.tokenUsage;
     final enterprise = controller.isEnterprise;
-    final orgName = controller.enterpriseName ?? (controller.activeSpace == null ? '' : s.text(controller.activeSpace!.name));
+    final orgName =
+        controller.enterpriseName ?? (controller.activeSpace == null ? '' : s.text(controller.activeSpace!.name));
     final headerName = enterprise ? orgName : s.personalSpace;
     final days = usage.dailyTotals;
     final today = DateTime.now();
@@ -61,7 +83,8 @@ class TokenUsageScreen extends StatelessWidget {
                     Text(
                       enterprise
                           ? s.tr('企业空间 · 模型由企业统一提供', 'Enterprise space · models provided by your enterprise')
-                          : s.tr('个人空间 · ${displayHost(controller.serverUrl)}', 'Personal space · ${displayHost(controller.serverUrl)}'),
+                          : s.tr('个人空间 · ${displayHost(controller.serverUrl)}',
+                              'Personal space · ${displayHost(controller.serverUrl)}'),
                       style: theme.typography.caption,
                     ),
                   ],
@@ -98,7 +121,8 @@ class TokenUsageScreen extends StatelessWidget {
                   text: fmt(usage.monthTotal),
                   children: <InlineSpan>[
                     if (usage.monthTotal != null)
-                      TextSpan(text: ' tokens', style: theme.typography.secondary.copyWith(fontWeight: FontWeight.w500)),
+                      TextSpan(
+                          text: ' tokens', style: theme.typography.secondary.copyWith(fontWeight: FontWeight.w500)),
                   ],
                 ),
                 key: const ValueKey<String>('token-usage-month-total'),
@@ -127,15 +151,20 @@ class TokenUsageScreen extends StatelessWidget {
                       ),
               ),
               const SizedBox(height: 5),
-              Row(
-                children: <Widget>[
-                  Text(s.tr('${firstDay.month} 月 ${firstDay.day} 日', '${_monthEn(firstDay.month)} ${firstDay.day}'), style: theme.typography.caption),
-                  const Spacer(),
-                  Text(s.tr('近 ${days.length} 天每日趋势', 'Daily, last ${days.length} days'), style: theme.typography.caption),
-                  const Spacer(),
-                  Text(s.today, style: theme.typography.caption),
-                ],
-              ),
+              if (days.isNotEmpty)
+                Row(
+                  children: <Widget>[
+                    Text(
+                      s.tr('${firstDay.month} 月 ${firstDay.day} 日', '${_monthEn(firstDay.month)} ${firstDay.day}'),
+                      style: theme.typography.caption,
+                    ),
+                    const Spacer(),
+                    Text(s.tr('近 ${days.length} 天每日趋势', 'Daily, last ${days.length} days'),
+                        style: theme.typography.caption),
+                    const Spacer(),
+                    Text(s.today, style: theme.typography.caption),
+                  ],
+                ),
             ],
           ),
         ),
@@ -160,8 +189,20 @@ class TokenUsageScreen extends StatelessWidget {
     );
   }
 
-  static String _monthEn(int m) =>
-      const <String>['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][(m - 1).clamp(0, 11)];
+  static String _monthEn(int m) => const <String>[
+        'Jan',
+        'Feb',
+        'Mar',
+        'Apr',
+        'May',
+        'Jun',
+        'Jul',
+        'Aug',
+        'Sep',
+        'Oct',
+        'Nov',
+        'Dec'
+      ][(m - 1).clamp(0, 11)];
 
   Widget _periodRow(BuildContext context, String key, String title, int? value) {
     final s = S.of(context);

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
@@ -161,6 +163,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             key: const ValueKey<String>('settings-realtime-voice'),
             icon: BotSeatIcons.wave,
             title: s.tr('实时语音', 'Realtime voice'),
+            value:
+                settings.realtimeVoiceEnabled ? (settings.realtimeVoiceLabel ?? s.tr('已开启', 'On')) : s.tr('已关闭', 'Off'),
             showChevron: true,
             onTap: () => _showServerFeature(context, _ServerFeature.realtimeVoice),
           ),
@@ -213,7 +217,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
             key: const ValueKey<String>('settings-bot-notifications-toggle'),
             value: settings.botNotifications,
             semanticLabel: s.tr('机器人通知', 'Bot notifications'),
-            onChanged: (v) => controller.updateSettings((c) => c.copyWith(botNotifications: v)),
+            onChanged: (v) {
+              controller.updateSettings((c) => c.copyWith(botNotifications: v));
+              final live = LiveBackendService.maybeOf(controller);
+              if (controller.isLive && live != null) {
+                unawaited(live.patchNotificationPreferences(smartEnabled: v));
+              }
+            },
           ),
         ),
       ),
@@ -244,7 +254,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
           trailing: CapsuleToggle(
             value: settings.networkSharing,
             semanticLabel: s.tr('网络共享', 'Network sharing'),
-            onChanged: (v) => controller.updateSettings((c) => c.copyWith(networkSharing: v)),
+            onChanged: (v) {
+              controller.updateSettings((c) => c.copyWith(networkSharing: v));
+              final live = LiveBackendService.maybeOf(controller);
+              if (controller.isLive && live != null) {
+                unawaited(live.patchBrowserNetwork(mode: v ? 'auto' : 'direct'));
+              }
+            },
           ),
           onTap: () => _push(AppRoutes.settingsNetwork),
         ),
@@ -405,7 +421,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       confirmLabel: s.signOut,
     );
     if (!ok || !mounted) return;
-    controller.signOut();
+    final live = LiveBackendService.maybeOf(controller);
+    if (controller.isLive && live != null) {
+      await live.signOutActive();
+    } else {
+      controller.signOut();
+    }
     if (!context.mounted) return;
     Navigator.of(context).pushNamedAndRemoveUntil(AppRoutes.login, (_) => false);
   }
@@ -413,13 +434,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _showServerFeature(BuildContext context, _ServerFeature feature) {
     return showLiquidGlassSheet<void>(
       context: context,
-      detents: const <double>[0.5, 0.8],
+      detents: const <double>[0.58, 0.86],
       builder: (sheetContext) => _ServerFeatureSheet(feature: feature),
     );
   }
 }
 
-/// Account card with the one-tap personal ↔ enterprise space switcher.
+/// Account card — tapping opens `/account` directly to switch or add spaces.
 class AccountSpaceCard extends StatelessWidget {
   const AccountSpaceCard({super.key, required this.controller});
 
@@ -435,175 +456,56 @@ class AccountSpaceCard extends StatelessWidget {
     final spaceName = active == null ? s.personalSpace : s.text(active.name);
     return ShellCard(
       key: const ValueKey<String>('settings-account-card'),
-      padding: const EdgeInsets.fromLTRB(14, 12, 12, 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () => Navigator.of(context).pushNamed(AppRoutes.account),
-            child: Row(
-              children: <Widget>[
-                Container(
-                  width: 44,
-                  height: 44,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(color: p.primary, shape: BoxShape.circle),
-                  child: Text(user?.initial ?? '?',
-                      style: theme.typography.pageTitle.copyWith(color: p.onPrimary, fontSize: 18)),
-                ),
-                const SizedBox(width: 11),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+      padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
+      child: GestureDetector(
+        key: const ValueKey<String>('settings-account-card-tap'),
+        behavior: HitTestBehavior.opaque,
+        onTap: () => Navigator.of(context).pushNamed(AppRoutes.account),
+        child: Row(
+          children: <Widget>[
+            Container(
+              width: 44,
+              height: 44,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(color: p.primary, shape: BoxShape.circle),
+              child: Text(user?.initial ?? '?',
+                  style: theme.typography.pageTitle.copyWith(color: p.onPrimary, fontSize: 18)),
+            ),
+            const SizedBox(width: 11),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(user?.displayName ?? s.tr('未登录', 'Signed out'),
+                      style: theme.typography.rowTitle.copyWith(fontSize: 16)),
+                  const SizedBox(height: 2),
+                  Row(
                     children: <Widget>[
-                      Text(user?.displayName ?? s.tr('未登录', 'Signed out'),
-                          style: theme.typography.rowTitle.copyWith(fontSize: 16)),
-                      const SizedBox(height: 2),
-                      Row(
-                        children: <Widget>[
-                          Container(
-                            width: 6,
-                            height: 6,
-                            decoration: BoxDecoration(
-                              color: controller.enterpriseFailClosed ? p.danger : p.okBright,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          const SizedBox(width: 5),
-                          Flexible(
-                            child: Text(
-                              '$spaceName · ${displayHost(controller.serverUrl)}',
-                              key: const ValueKey<String>('settings-account-server'),
-                              style: theme.typography.caption,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          color: controller.enterpriseFailClosed ? p.danger : p.okBright,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Flexible(
+                        child: Text(
+                          '$spaceName · ${displayHost(controller.serverUrl)}',
+                          key: const ValueKey<String>('settings-account-server'),
+                          style: theme.typography.caption,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                     ],
                   ),
-                ),
-                Icon(BotSeatIcons.chevronRight, size: 16, color: p.faint),
-              ],
-            ),
-          ),
-          const SizedBox(height: 8),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: <Widget>[
-                for (final space in controller.savedSpaces) ...<Widget>[
-                  SpaceSwitchCapsule(
-                    key: ValueKey<String>('settings-space-${space.id}'),
-                    space: space,
-                    selected: space.id == active?.id,
-                    onTap: () {
-                      final live = LiveBackendService.maybeOf(controller);
-                      if (live != null && controller.isLive) {
-                        live.switchSpace(space.id);
-                      } else {
-                        controller.switchSpace(space.id);
-                      }
-                    },
-                  ),
-                  const SizedBox(width: 6),
-                ],
-                GestureDetector(
-                  key: const ValueKey<String>('settings-space-add'),
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => Navigator.of(context).pushNamed(AppRoutes.account),
-                  child: SizedBox(
-                    height: BotSeatMetrics.minTouchTarget,
-                    child: Center(
-                      widthFactor: 1,
-                      child: Container(
-                        height: 30,
-                        padding: const EdgeInsets.symmetric(horizontal: 11),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(color: p.separator),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Icon(BotSeatIcons.plus, size: 14, color: p.text2),
-                            const SizedBox(width: 3),
-                            Text(s.tr('切换/添加', 'Switch / add'),
-                                style: theme.typography.secondary.copyWith(color: p.text2)),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// One saved-space capsule ("● 个人空间", "🛡 星河科技 · 企业").
-class SpaceSwitchCapsule extends StatelessWidget {
-  const SpaceSwitchCapsule({super.key, required this.space, required this.selected, required this.onTap});
-
-  final SavedSpace space;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final s = S.of(context);
-    final theme = BotSeatTheme.of(context);
-    final p = theme.palette;
-    final label = space.isEnterprise
-        ? s.tr('${s.text(space.name)} · 企业', '${s.text(space.name)} · Enterprise')
-        : s.text(space.name);
-    final fg = selected ? p.onPrimary : p.text2;
-    return Semantics(
-      button: true,
-      selected: selected,
-      label: label,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () {
-          if (!selected) {
-            playHaptic(HapticEffect.mediumImpact);
-            onTap();
-          }
-        },
-        child: SizedBox(
-          height: BotSeatMetrics.minTouchTarget,
-          child: Center(
-            widthFactor: 1,
-            child: AnimatedContainer(
-              duration: GlassQualityScope.reduceMotionOf(context) ? Duration.zero : const Duration(milliseconds: 180),
-              height: 30,
-              padding: const EdgeInsets.symmetric(horizontal: 11),
-              decoration:
-                  BoxDecoration(color: selected ? p.primary : p.surface, borderRadius: BorderRadius.circular(999)),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  if (space.isEnterprise)
-                    Icon(BotSeatIcons.shield, size: 14, color: fg)
-                  else
-                    Container(
-                      width: 5.5,
-                      height: 5.5,
-                      decoration: BoxDecoration(color: p.okBright, shape: BoxShape.circle),
-                    ),
-                  const SizedBox(width: 5),
-                  Text(label,
-                      style: theme.typography.secondary.copyWith(color: fg, fontWeight: uiWeight(FontWeight.w600))),
                 ],
               ),
             ),
-          ),
+            Icon(BotSeatIcons.chevronRight, size: 16, color: p.faint),
+          ],
         ),
       ),
     );
@@ -757,8 +659,8 @@ class AccentDots extends StatelessWidget {
 
 enum _ServerFeature { imageGeneration, realtimeVoice, webSearch, updates }
 
-/// Lightweight personal-space server feature sheet (image / voice / web
-/// search / updates). Never reachable in enterprise spaces.
+/// Personal-space server feature sheet (image / voice / web search / updates),
+/// wired directly to real backend endpoints in live mode.
 class _ServerFeatureSheet extends StatefulWidget {
   const _ServerFeatureSheet({required this.feature});
 
@@ -769,89 +671,482 @@ class _ServerFeatureSheet extends StatefulWidget {
 }
 
 class _ServerFeatureSheetState extends State<_ServerFeatureSheet> {
-  bool _enabled = true;
-  String _provider = '';
+  bool _loaded = false;
+  bool _loading = false;
+  bool _saving = false;
+  String? _error;
+  Map<String, dynamic>? _data;
+
+  // Preview-mode fallbacks only (never used when controller.isLive == true).
+  bool _previewEnabled = true;
+  String _previewChoice = '';
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_loaded) {
+      _loaded = true;
+      unawaited(_fetch());
+    }
+  }
+
+  Future<void> _fetch() async {
+    final controller = AppScope.read(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (!controller.isLive || live == null) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      Map<String, dynamic>? result;
+      switch (widget.feature) {
+        case _ServerFeature.imageGeneration:
+          result = await live.fetchImageGenerationSettings();
+        case _ServerFeature.realtimeVoice:
+          result = await live.fetchVoiceSettings();
+        case _ServerFeature.webSearch:
+          result = await live.fetchWebProviders();
+        case _ServerFeature.updates:
+          result = await live.fetchSystemUpdate();
+      }
+      if (mounted) {
+        setState(() {
+          _data = result;
+          _loading = false;
+        });
+      }
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = err.toString();
+        });
+      }
+    }
+  }
+
+  Future<void> _saveImageGen({Map<String, Object?>? model, Map<String, Object?>? editModel, int? maxCalls}) async {
+    final controller = AppScope.read(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (!controller.isLive || live == null || _saving) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final updated = await live.putImageGenerationSettings(
+        model: model,
+        editModel: editModel,
+        maxCallsPerTurn: maxCalls,
+      );
+      if (mounted) {
+        setState(() {
+          _data = updated ?? _data;
+          _saving = false;
+        });
+      }
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = err.toString();
+        });
+      }
+    }
+  }
+
+  Future<void> _saveVoice(Map<String, Object?> patch) async {
+    final controller = AppScope.read(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (!controller.isLive || live == null || _saving) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final updated = await live.putVoiceSettings(patch);
+      if (mounted) {
+        setState(() {
+          _data = updated ?? _data;
+          _saving = false;
+        });
+      }
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = err.toString();
+        });
+      }
+    }
+  }
+
+  Future<void> _switchUpdateChannel(String channel) async {
+    final controller = AppScope.read(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (controller.isLive && live != null) {
+      setState(() {
+        _saving = true;
+        _error = null;
+      });
+      try {
+        await live.setUpdateChannel(channel);
+        final updated = await live.fetchSystemUpdate();
+        if (mounted) {
+          setState(() {
+            _data = updated ?? _data;
+            _saving = false;
+          });
+        }
+      } catch (err) {
+        if (mounted) {
+          setState(() {
+            _saving = false;
+            _error = err.toString();
+          });
+        }
+      }
+    } else {
+      controller.updateSettings((c) => c.copyWith(updateChannel: channel));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final s = S.of(context);
     final controller = AppScope.of(context);
     final settings = controller.settings;
+    final p = BotSeatTheme.of(context).palette;
+
     switch (widget.feature) {
       case _ServerFeature.imageGeneration:
-        final providers = <String>['OpenAI gpt-image-2', 'Google Imagen 4', 'Flux 2 Pro'];
-        if (_provider.isEmpty) _provider = providers.first;
+        if (!controller.isLive) {
+          final providers = <String>['OpenAI gpt-image-2', 'Google Imagen 4', 'Flux 2 Pro'];
+          if (_previewChoice.isEmpty) _previewChoice = providers.first;
+          return ShellSheetBody(
+            title: s.tr('图片生成', 'Image generation'),
+            subtitle: s.tr('机器人生成或编辑图片时使用', 'Used when bots create or edit images'),
+            children: <Widget>[
+              GroupedSection(children: <Widget>[
+                GroupedRow(
+                  title: s.tr('启用图片生成', 'Enable image generation'),
+                  trailing: CapsuleToggle(
+                    value: _previewEnabled,
+                    onChanged: (v) => setState(() => _previewEnabled = v),
+                  ),
+                ),
+              ]),
+              GroupedSection(
+                header: s.tr('模型', 'Model'),
+                children: <Widget>[
+                  for (final m in providers)
+                    GroupedRow(
+                      title: m,
+                      trailing: m == _previewChoice ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
+                      onTap: () => setState(() => _previewChoice = m),
+                    ),
+                ],
+              ),
+            ],
+          );
+        }
+        final modelMap = _data?['model'] is Map ? _data!['model'] as Map : null;
+        final editMap = _data?['editModel'] is Map ? _data!['editModel'] as Map : null;
+        final currentProviderId = modelMap?['providerId']?.toString() ?? '';
+        final currentModelId = modelMap?['modelId']?.toString() ?? '';
+        final maxCalls = (_data?['maxCallsPerTurn'] as num?)?.toInt();
+        final providers = (_data?['providers'] as List? ?? const <dynamic>[]).whereType<Map>().toList();
+        final enabled = currentModelId.isNotEmpty;
+
         return ShellSheetBody(
           title: s.tr('图片生成', 'Image generation'),
           subtitle: s.tr('机器人生成或编辑图片时使用', 'Used when bots create or edit images'),
           children: <Widget>[
-            GroupedSection(children: <Widget>[
-              GroupedRow(
-                title: s.tr('启用图片生成', 'Enable image generation'),
-                trailing: CapsuleToggle(value: _enabled, onChanged: (v) => setState(() => _enabled = v)),
-              ),
-            ]),
-            GroupedSection(
-              header: s.tr('模型', 'Model'),
-              children: <Widget>[
-                for (final p in providers)
+            if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
+            if (_loading)
+              ShellNotice(message: s.tr('正在加载图片生成配置…', 'Loading image generation settings…'))
+            else ...<Widget>[
+              GroupedSection(children: <Widget>[
+                GroupedRow(
+                  title: s.tr('启用状态', 'Status'),
+                  value: enabled ? s.tr('已启用', 'Enabled') : s.tr('未启用', 'Disabled'),
+                  trailing: enabled
+                      ? CapsuleToggle(
+                          value: true,
+                          onChanged: _saving
+                              ? null
+                              : (v) {
+                                  if (!v) {
+                                    unawaited(_saveImageGen(model: null, editModel: null, maxCalls: maxCalls));
+                                  }
+                                },
+                        )
+                      : null,
+                ),
+                GroupedRow(
+                  title: s.tr('当前生成模型', 'Generation model'),
+                  value: currentModelId.isEmpty
+                      ? s.tr('未配置', 'Not configured')
+                      : (currentProviderId.isEmpty ? currentModelId : '$currentProviderId / $currentModelId'),
+                ),
+                if (editMap != null && (editMap['modelId']?.toString().isNotEmpty ?? false))
                   GroupedRow(
-                    title: p,
-                    trailing: p == _provider
-                        ? Icon(BotSeatIcons.check, size: 18, color: BotSeatTheme.of(context).palette.link)
-                        : null,
-                    onTap: () => setState(() => _provider = p),
+                    title: s.tr('图片编辑模型', 'Edit model'),
+                    value: '${editMap['providerId'] ?? ''} / ${editMap['modelId']}',
                   ),
-              ],
-            ),
+                if (maxCalls != null)
+                  GroupedRow(
+                    title: s.tr('单轮上限', 'Max calls per turn'),
+                    value: '$maxCalls',
+                  ),
+              ]),
+              GroupedSection(
+                header: s.tr('可用图片生成服务商（${providers.length}）', 'Available image providers (${providers.length})'),
+                footer: providers.isEmpty
+                    ? s.tr('请先在“AI 模型”中连接支持图片生成的服务商。', 'Connect a supported provider in AI Models first.')
+                    : null,
+                children: <Widget>[
+                  if (providers.isEmpty)
+                    GroupedRow(title: s.tr('暂无可用服务商', 'No compatible providers connected'))
+                  else
+                    for (final item in providers)
+                      GroupedRow(
+                        title: (item['displayName'] ?? item['id'] ?? '').toString(),
+                        subtitle: (item['apiFormat'] ?? '').toString(),
+                        trailing: (item['id']?.toString() == currentProviderId && enabled)
+                            ? Icon(BotSeatIcons.check, size: 18, color: p.link)
+                            : null,
+                      ),
+                ],
+              ),
+            ],
           ],
         );
+
       case _ServerFeature.realtimeVoice:
-        final voices = <String>['OpenAI Realtime', 'Gemini Live', s.tr('系统语音', 'System voice')];
-        if (_provider.isEmpty) _provider = voices.first;
+        if (!controller.isLive) {
+          final voices = <String>['OpenAI Realtime', 'Gemini Live', s.tr('系统语音', 'System voice')];
+          if (_previewChoice.isEmpty) _previewChoice = voices.first;
+          return ShellSheetBody(
+            title: s.tr('实时语音', 'Realtime voice'),
+            subtitle: s.tr('通话与按住说话使用的语音模型', 'Voice model for calls and push-to-talk'),
+            children: <Widget>[
+              GroupedSection(children: <Widget>[
+                for (final v in voices)
+                  GroupedRow(
+                    title: v,
+                    trailing: v == _previewChoice ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
+                    onTap: () => setState(() => _previewChoice = v),
+                  ),
+              ]),
+            ],
+          );
+        }
+        final voiceEnabled = _data?['enabled'] == true;
+        final realtimeMode = (_data?['realtimeMode'] ?? 'auto').toString();
+        final defaultProvider = (_data?['defaultProvider'] ?? '').toString();
+        final language = (_data?['language'] ?? '').toString();
+        final caps = _data?['capabilities'] is Map ? _data!['capabilities'] as Map : const <dynamic, dynamic>{};
+        final effectiveEngine = (caps['effectiveEngine'] ?? '').toString();
+        final provs = _data?['providers'] is Map ? _data!['providers'] as Map : const <dynamic, dynamic>{};
+
+        String modeLabel(String mode) => switch (mode) {
+              'direct' => s.tr('直连', 'Direct'),
+              'cascaded' => s.tr('级联', 'Cascaded'),
+              _ => s.tr('自动', 'Auto'),
+            };
+
         return ShellSheetBody(
           title: s.tr('实时语音', 'Realtime voice'),
-          subtitle: s.tr('通话与按住说话使用的语音模型', 'Voice model for calls and push-to-talk'),
+          subtitle: s.tr('通话与语音转写使用的服务端语音配置', 'Server voice config for calls and transcription'),
           children: <Widget>[
-            GroupedSection(children: <Widget>[
-              for (final v in voices)
+            if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
+            if (_loading)
+              ShellNotice(message: s.tr('正在加载语音配置…', 'Loading voice settings…'))
+            else ...<Widget>[
+              GroupedSection(children: <Widget>[
                 GroupedRow(
-                  title: v,
-                  trailing: v == _provider
-                      ? Icon(BotSeatIcons.check, size: 18, color: BotSeatTheme.of(context).palette.link)
-                      : null,
-                  onTap: () => setState(() => _provider = v),
+                  title: s.tr('启用实时语音', 'Enable realtime voice'),
+                  trailing: CapsuleToggle(
+                    value: voiceEnabled,
+                    onChanged: _saving ? null : (v) => unawaited(_saveVoice(<String, Object?>{'enabled': v})),
+                  ),
                 ),
-            ]),
+                GroupedRow(
+                  title: s.tr('运行模式', 'Realtime mode'),
+                  trailing: SizedBox(
+                    width: 176,
+                    child: GlassSegmentedControl<String>(
+                      selected: realtimeMode,
+                      segments: <GlassSegment<String>>[
+                        GlassSegment<String>(value: 'auto', label: modeLabel('auto')),
+                        GlassSegment<String>(value: 'direct', label: modeLabel('direct')),
+                        GlassSegment<String>(value: 'cascaded', label: modeLabel('cascaded')),
+                      ],
+                      onChanged: (v) {
+                        if (!_saving) unawaited(_saveVoice(<String, Object?>{'realtimeMode': v}));
+                      },
+                    ),
+                  ),
+                ),
+                if (effectiveEngine.isNotEmpty)
+                  GroupedRow(title: s.tr('当前生效引擎', 'Effective engine'), value: effectiveEngine),
+                if (language.isNotEmpty) GroupedRow(title: s.tr('识别语言', 'Language'), value: language),
+              ]),
+              GroupedSection(
+                header: s.tr('服务端语音服务商状态', 'Voice provider status'),
+                children: <Widget>[
+                  for (final entry in <String>['volcengine', 'deepgram', 'gemini'])
+                    GroupedRow(
+                      title: switch (entry) {
+                        'volcengine' => s.tr('火山引擎 (Volcengine)', 'Volcengine'),
+                        'deepgram' => 'Deepgram',
+                        _ => 'Google Gemini Live',
+                      },
+                      subtitle: defaultProvider == entry ? s.tr('默认服务商', 'Default provider') : null,
+                      value: (provs[entry] is Map && provs[entry]['configured'] == true)
+                          ? s.tr('已配置', 'Configured')
+                          : s.tr('未配置', 'Not configured'),
+                      trailing: defaultProvider == entry ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
+                      onTap: _saving ? null : () => unawaited(_saveVoice(<String, Object?>{'defaultProvider': entry})),
+                    ),
+                ],
+              ),
+            ],
           ],
         );
+
       case _ServerFeature.webSearch:
+        if (!controller.isLive) {
+          return ShellSheetBody(
+            title: s.tr('网页搜索与抓取', 'Web search & fetch'),
+            subtitle: s.tr(
+              '${settings.webSearchProviders} 个服务商按顺序回退',
+              '${settings.webSearchProviders} providers with fallback',
+            ),
+            children: <Widget>[
+              GroupedSection(children: <Widget>[
+                GroupedRow(title: 'Brave Search', value: s.tr('首选', 'Primary')),
+                GroupedRow(title: 'Tavily', value: s.tr('备用', 'Fallback')),
+                GroupedRow(title: 'Jina Reader', value: s.tr('网页抓取', 'Fetch')),
+              ]),
+            ],
+          );
+        }
+        final searchMap = _data?['search'] is Map ? _data!['search'] as Map : const <dynamic, dynamic>{};
+        final fetchMap = _data?['fetch'] is Map ? _data!['fetch'] as Map : const <dynamic, dynamic>{};
+        final searchList = (searchMap['providers'] as List? ?? const <dynamic>[]).map((e) => e.toString()).toList();
+        final fetchList = (fetchMap['providers'] as List? ?? const <dynamic>[]).map((e) => e.toString()).toList();
+        final searchStates = <String, Map>{
+          for (final item in (_data?['searchProviders'] as List? ?? const <dynamic>[]).whereType<Map>())
+            (item['provider'] ?? '').toString(): item,
+        };
+        final fetchStates = <String, Map>{
+          for (final item in (_data?['fetchProviders'] as List? ?? const <dynamic>[]).whereType<Map>())
+            (item['provider'] ?? '').toString(): item,
+        };
+        final searchStrategy = (searchMap['strategy'] ?? 'failover').toString();
+        final fetchStrategy = (fetchMap['strategy'] ?? 'failover').toString();
+
+        String strategyText(String st) => switch (st) {
+              'round_robin' => s.tr('轮询负载均衡', 'Round-robin'),
+              'manual' => s.tr('手动指定', 'Manual'),
+              _ => s.tr('按顺序故障转移', 'Failover order'),
+            };
+
         return ShellSheetBody(
           title: s.tr('网页搜索与抓取', 'Web search & fetch'),
           subtitle: s.tr(
-              '${settings.webSearchProviders} 个服务商按顺序回退', '${settings.webSearchProviders} providers with fallback'),
+            '搜索：${strategyText(searchStrategy)} · 抓取：${strategyText(fetchStrategy)}',
+            'Search: ${strategyText(searchStrategy)} · Fetch: ${strategyText(fetchStrategy)}',
+          ),
           children: <Widget>[
-            GroupedSection(children: <Widget>[
-              GroupedRow(title: 'Brave Search', value: s.tr('首选', 'Primary')),
-              GroupedRow(title: 'Tavily', value: s.tr('备用', 'Fallback')),
-              GroupedRow(title: 'Jina Reader', value: s.tr('网页抓取', 'Fetch')),
-            ]),
+            if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
+            if (_loading)
+              ShellNotice(message: s.tr('正在加载搜索与抓取服务商…', 'Loading web providers…'))
+            else ...<Widget>[
+              GroupedSection(
+                header: s.tr('网页搜索服务商', 'Web Search Providers'),
+                children: <Widget>[
+                  if (searchList.isEmpty && searchStates.isEmpty)
+                    GroupedRow(title: s.tr('未配置搜索服务商', 'No search providers configured'))
+                  else
+                    for (var i = 0; i < (searchList.isNotEmpty ? searchList.length : searchStates.length); i++)
+                      () {
+                        final id = searchList.isNotEmpty ? searchList[i] : searchStates.keys.elementAt(i);
+                        final st = searchStates[id];
+                        final hasKey = st?['hasApiKey'] == true;
+                        return GroupedRow(
+                          title: id,
+                          subtitle: searchList.isNotEmpty
+                              ? (i == 0 ? s.tr('首选', 'Primary') : s.tr('顺位 ${i + 1}', 'Priority ${i + 1}'))
+                              : null,
+                          value: hasKey ? s.tr('已配置密钥', 'Key set') : s.tr('默认 / 免密钥', 'Default'),
+                        );
+                      }(),
+                ],
+              ),
+              GroupedSection(
+                header: s.tr('网页抓取服务商', 'Web Fetch Providers'),
+                children: <Widget>[
+                  if (fetchList.isEmpty && fetchStates.isEmpty)
+                    GroupedRow(title: s.tr('未配置抓取服务商', 'No fetch providers configured'))
+                  else
+                    for (var i = 0; i < (fetchList.isNotEmpty ? fetchList.length : fetchStates.length); i++)
+                      () {
+                        final id = fetchList.isNotEmpty ? fetchList[i] : fetchStates.keys.elementAt(i);
+                        final st = fetchStates[id];
+                        final hasKey = st?['hasApiKey'] == true;
+                        return GroupedRow(
+                          title: id,
+                          subtitle: fetchList.isNotEmpty
+                              ? (i == 0 ? s.tr('首选', 'Primary') : s.tr('顺位 ${i + 1}', 'Priority ${i + 1}'))
+                              : null,
+                          value: hasKey ? s.tr('已配置密钥', 'Key set') : s.tr('默认 / 免密钥', 'Default'),
+                        );
+                      }(),
+                ],
+              ),
+            ],
           ],
         );
+
       case _ServerFeature.updates:
+        final updateStatus = _data?['status']?.toString();
+        final updateMsg = _data?['message']?.toString().trim() ?? '';
         return ShellSheetBody(
           title: s.tr('应用与服务端更新', 'App & server updates'),
           children: <Widget>[
+            if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
             GroupedSection(children: <Widget>[
               GroupedRow(title: s.tr('当前应用版本', 'App version'), value: settings.appVersion),
               GroupedRow(title: s.tr('服务端版本', 'Server version'), value: settings.serverVersion),
               GroupedRow(
                 title: s.tr('更新通道', 'Update channel'),
-                value: settings.updateChannel == 'beta' ? s.tr('开发版 (Beta)', 'Beta') : s.tr('稳定版 (Stable)', 'Stable'),
+                trailing: SizedBox(
+                  width: 152,
+                  child: GlassSegmentedControl<String>(
+                    key: const ValueKey<String>('updates-channel-seg'),
+                    selected: settings.updateChannel,
+                    segments: <GlassSegment<String>>[
+                      GlassSegment<String>(value: 'stable', label: s.tr('稳定版', 'Stable')),
+                      GlassSegment<String>(value: 'beta', label: 'Beta'),
+                    ],
+                    onChanged: (v) {
+                      if (!_saving && v != settings.updateChannel) {
+                        unawaited(_switchUpdateChannel(v));
+                      }
+                    },
+                  ),
+                ),
               ),
               GroupedRow(
                 title: s.tr('可用更新', 'Available update'),
-                value: settings.serverUpdateVersion ?? s.tr('无', 'None'),
+                value: settings.serverUpdateVersion ?? s.tr('已是最新', 'Up to date'),
+                subtitle: updateMsg.isNotEmpty
+                    ? updateMsg
+                    : (updateStatus != null && updateStatus != 'idle' ? updateStatus : null),
               ),
             ]),
           ],

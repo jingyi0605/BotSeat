@@ -150,7 +150,10 @@ class LiveBackendService extends ChangeNotifier {
         _syncRoutines(),
         _syncServerSettings(),
         _syncImageGenSettings(),
+        _syncVoiceSettings(),
         _syncWebProviders(),
+        _syncNotificationPreferences(),
+        _syncBrowserNetwork(),
         _syncTimeZone(),
         _syncSystemVersion(),
         _syncTokenUsage(),
@@ -1632,10 +1635,10 @@ class LiveBackendService extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> switchSpace(String partitionKey) async {
+  Future<bool> switchSpace(String partitionKey) async {
     if (!_coreReady) {
       controller.switchSpace(partitionKey);
-      return;
+      return true;
     }
     try {
       await stopLiveStreams();
@@ -1646,9 +1649,12 @@ class LiveBackendService extends ChangeNotifier {
         await syncActiveSpace();
         await startLiveStreams();
       }
+      return true;
     } catch (err) {
-      debugPrint('[LiveBackendService] switchSpace fallback: $err');
-      controller.switchSpace(partitionKey);
+      debugPrint('[LiveBackendService] switchSpace failed: $err');
+      _lastError = err.toString();
+      notifyListeners();
+      return false;
     }
   }
 
@@ -1663,6 +1669,25 @@ class LiveBackendService extends ChangeNotifier {
       }
     }
     controller.signOut();
+  }
+
+  /// Signs out and optionally wipes a specific saved space partition (e.g. leaving an enterprise space).
+  Future<void> signOutSpace(String partitionKey, {bool wipeLocal = true}) async {
+    final isActive = controller.activeSpace?.id == partitionKey;
+    if (isActive) {
+      await stopLiveStreams();
+    }
+    if (_coreReady && controller.isLive) {
+      try {
+        await ffi.signOut(partitionKey: partitionKey, wipeLocal: wipeLocal);
+      } catch (err) {
+        debugPrint('[LiveBackendService] signOutSpace($partitionKey) error: $err');
+      }
+    }
+    controller.removeSpace(partitionKey);
+    if (isActive && controller.activeSpace != null && controller.isLive) {
+      await switchSpace(controller.activeSpace!.id);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2030,7 +2055,9 @@ class LiveBackendService extends ChangeNotifier {
           title: LocalizedText.same(title.isEmpty ? plugin : title),
           revision: rev,
           acknowledgedRevision: ackRev,
-          history: detail != null && detail.isNotEmpty ? <LocalizedText>[LocalizedText.same(detail)] : const <LocalizedText>[],
+          history: detail != null && detail.isNotEmpty
+              ? <LocalizedText>[LocalizedText.same(detail)]
+              : const <LocalizedText>[],
           updatedAt: updatedAt,
           state: state,
           attention: (attention != null && attention.isNotEmpty) ? attention : null,
@@ -2211,9 +2238,7 @@ class LiveBackendService extends ChangeNotifier {
       _ => CalendarEventKind.goalDue,
     };
     final allDay = e['allDay'] == true || e['all_day'] == true;
-    final timeLabel = allDay
-        ? null
-        : '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+    final timeLabel = allDay ? null : '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
     final title = (e['title'] ?? '日程').toString().trim();
     final desc = (e['description'] ?? '').toString().trim();
     final metaParts = <String>[
@@ -2292,9 +2317,7 @@ class LiveBackendService extends ChangeNotifier {
     ({String cacheKey, String apiPath})? asset;
     final canPreview = kind == LibraryKind.image
         ? size <= 10 * 1024 * 1024
-        : (kind == LibraryKind.video
-            ? size <= 50 * 1024 * 1024
-            : text && snippet.isEmpty && size <= 256 * 1024);
+        : (kind == LibraryKind.video ? size <= 50 * 1024 * 1024 : text && snippet.isEmpty && size <= 256 * 1024);
     if (!note) {
       final sha = entry['assetSha256']?.toString() ??
           file?['sha256']?.toString() ??
@@ -2424,6 +2447,46 @@ class LiveBackendService extends ChangeNotifier {
     );
   }
 
+  static LocalizedText _parseLocalizedField(Object? raw, String fallback) {
+    if (raw is Map) {
+      final zh = (raw['zhCn'] ?? raw['zh_cn'] ?? raw['zh'] ?? raw['en'] ?? fallback).toString().trim();
+      final en = (raw['en'] ?? raw['zhCn'] ?? raw['zh_cn'] ?? raw['zh'] ?? fallback).toString().trim();
+      return LocalizedText(zh.isEmpty ? fallback : zh, en.isEmpty ? fallback : en);
+    }
+    final text = raw?.toString().trim() ?? '';
+    return LocalizedText.same(text.isEmpty ? fallback : text);
+  }
+
+  static LocalizedText _pluginCategoryLabel(String raw) {
+    final k = raw.trim().toLowerCase();
+    return switch (k) {
+      'storage' => const LocalizedText('云盘存储', 'Storage'),
+      'messaging' || 'communication' => const LocalizedText('通讯', 'Messaging'),
+      'productivity' => const LocalizedText('效率', 'Productivity'),
+      'developer' || 'dev' => const LocalizedText('开发', 'Developer'),
+      'knowledge' || 'notes' => const LocalizedText('知识库', 'Knowledge'),
+      'smart_home' || 'smarthome' || 'iot' => const LocalizedText('智能家居', 'Smart Home'),
+      'search' || 'web' => const LocalizedText('搜索', 'Search'),
+      'custom' => const LocalizedText('自定义', 'Custom'),
+      _ => LocalizedText.same(raw.trim().isEmpty ? '工具' : raw.trim()),
+    };
+  }
+
+  static String? _pluginIconKey(String key, String category, bool hasStorage) {
+    if (hasStorage || category.toLowerCase() == 'storage') return 'cloud';
+    if (key.contains('wechat') || key.contains('feishu') || key.contains('dingtalk') || key.contains('telegram')) {
+      return 'message';
+    }
+    if (key.contains('mail') || key.contains('gmail')) return 'mail';
+    if (key.contains('github') || key.contains('mcp')) return 'code';
+    if (key.contains('home')) return 'house';
+    if (key.contains('map') || key.contains('amap')) return 'map';
+    if (key.contains('siyuan') || key.contains('notion') || key.contains('obsidian')) return 'book';
+    return null;
+  }
+
+  Future<void> refreshPlugins() => _syncPlugins();
+
   Future<void> _syncPlugins() async {
     try {
       final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/plugins');
@@ -2433,15 +2496,47 @@ class LiveBackendService extends ChangeNotifier {
           : (decoded is List ? decoded : const <dynamic>[]);
       final plugins = <PluginItem>[
         for (final p in list.whereType<Map>())
-          PluginItem(
-            id: (p['key'] ?? p['id'] ?? '').toString(),
-            name: LocalizedText.same((p['name'] ?? p['key'] ?? 'Plugin').toString()),
-            description: LocalizedText.same((p['description'] ?? '').toString()),
-            category: LocalizedText.same((p['category'] ?? 'Tools').toString()),
-            state: p['installed'] == true
-                ? (p['connected'] == true ? PluginConnectionState.connected : PluginConnectionState.installed)
-                : PluginConnectionState.notInstalled,
-          ),
+          () {
+            final key = (p['key'] ?? p['id'] ?? '').toString().trim();
+            final name = _parseLocalizedField(p['name'], key.isEmpty ? 'Plugin' : key);
+            final desc = _parseLocalizedField(p['description'], '');
+            final rawCat = p['category'] is Map
+                ? _parseLocalizedField(p['category'], 'Tools')
+                : _pluginCategoryLabel((p['category'] ?? '').toString());
+            final authorRaw = p['author'];
+            final publisher = authorRaw == null ? null : _parseLocalizedField(authorRaw, '');
+            final installed = p['installed'] == true;
+            final connected = p['connected'] == true;
+            final connStatus = (p['connectionStatus'] ?? '').toString().toLowerCase();
+            final authKind = (p['authKind'] ?? '').toString().toLowerCase();
+            final PluginConnectionState state;
+            if (!installed) {
+              state = PluginConnectionState.notInstalled;
+            } else if (connected || connStatus == 'ready') {
+              state = PluginConnectionState.connected;
+            } else if (connStatus == 'revoked' || connStatus == 'error') {
+              state = PluginConnectionState.expired;
+            } else if (authKind == 'qr' && (connStatus == 'needs_auth' || connStatus == 'disconnected')) {
+              state = PluginConnectionState.needsScan;
+            } else {
+              state = PluginConnectionState.installed;
+            }
+            final connCount = (p['connectionCount'] as num?)?.toInt() ?? (connected ? 1 : 0);
+            final toolCount = (p['toolCount'] as num?)?.toInt();
+            final hasStorage = p['hasStorage'] == true;
+            return PluginItem(
+              id: key,
+              name: name,
+              description: desc,
+              category: rawCat,
+              state: state,
+              accounts: connCount,
+              toolsCount: toolCount,
+              featured: p['featured'] == true,
+              publisher: publisher,
+              iconKey: _pluginIconKey(key, rawCat.en, hasStorage) ?? 'puzzle',
+            );
+          }(),
       ];
       controller.applyPlugins(plugins);
       controller.updateSettings(
@@ -2449,7 +2544,41 @@ class LiveBackendService extends ChangeNotifier {
           installedPlugins: plugins.where((p) => p.state != PluginConnectionState.notInstalled).length,
         ),
       );
-    } catch (_) {}
+    } catch (err) {
+      debugPrint('[LiveBackendService] _syncPlugins failed: $err');
+    }
+  }
+
+  /// Installs a built-in plugin by key via `POST /api/v0/plugins/install`.
+  Future<void> installPlugin(String pluginKey) async {
+    if (!controller.isLive) return;
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/plugins/install',
+      bodyJson: jsonEncode(<String, Object?>{'pluginKey': pluginKey}),
+    );
+    await _syncPlugins();
+  }
+
+  /// Uninstalls a plugin by key via `DELETE /api/v0/plugins/{key}`.
+  Future<void> uninstallPlugin(String pluginKey) async {
+    if (!controller.isLive) return;
+    await ffi.apiRequest(
+      method: 'DELETE',
+      apiPath: '/api/v0/plugins/${Uri.encodeComponent(pluginKey)}',
+    );
+    await _syncPlugins();
+  }
+
+  /// Installs a custom MCP server JSON payload via `POST /api/v0/plugins/custom-mcp`.
+  Future<void> installCustomMcp(String rawConfigJson) async {
+    if (!controller.isLive) return;
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/plugins/custom-mcp',
+      bodyJson: rawConfigJson,
+    );
+    await _syncPlugins();
   }
 
   Future<void> _syncRoutines() async {
@@ -2473,15 +2602,25 @@ class LiveBackendService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<Map<String, dynamic>?> fetchServerSettingsRaw() async {
+    if (!controller.isLive || controller.isEnterprise) return null;
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings');
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic> ? decoded : null;
+  }
+
+  Future<void> refreshServerSettings() => _syncServerSettings();
+
   Future<void> _syncServerSettings() async {
     if (controller.isEnterprise) return;
     try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings');
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map<String, dynamic>) return;
+      final decoded = await fetchServerSettingsRaw();
+      if (decoded == null) return;
       final inference = decoded['inference'] as Map<String, dynamic>?;
-      final defaultModel = (inference?['modelId'] ?? inference?['model'] ?? '').toString();
-      final quickModel = (inference?['quickModelId'] ?? inference?['fastModelId'] ?? '').toString();
+      final defaultProviderId = (inference?['providerId'] ?? '').toString().trim();
+      final defaultModel = (inference?['modelId'] ?? inference?['model'] ?? '').toString().trim();
+      final defaultReasoning = (inference?['reasoning'] ?? 'medium').toString().trim();
+      final quickModel = (inference?['quickModelId'] ?? inference?['fastModelId'] ?? '').toString().trim();
       final providersRaw = (decoded['providers'] as List? ?? const <dynamic>[]).whereType<Map<String, dynamic>>();
       final providers = <ModelProviderSummary>[
         for (final p in providersRaw)
@@ -2496,40 +2635,301 @@ class LiveBackendService extends ChangeNotifier {
       controller.applyProviders(providers);
       controller.updateSettings(
         (cur) => cur.copyWith(
+          defaultProviderId: defaultProviderId.isEmpty ? cur.defaultProviderId : defaultProviderId,
           defaultModel: defaultModel.isEmpty ? '未配置' : defaultModel,
-          quickModel: quickModel.isEmpty ? '—' : quickModel,
+          defaultReasoning: defaultReasoning.isEmpty ? 'medium' : defaultReasoning,
+          quickModel: quickModel,
         ),
       );
-    } catch (_) {}
+    } catch (err) {
+      debugPrint('[LiveBackendService] _syncServerSettings failed: $err');
+    }
+  }
+
+  /// Updates the default inference selection via `PATCH /api/v0/server-settings/inference`.
+  Future<void> patchInferenceSettings({
+    required String providerId,
+    required String modelId,
+    required String reasoning,
+  }) async {
+    if (!controller.isLive || controller.isEnterprise) return;
+    await ffi.apiRequest(
+      method: 'PATCH',
+      apiPath: '/api/v0/server-settings/inference',
+      bodyJson: jsonEncode(<String, Object?>{
+        'providerId': providerId,
+        'modelId': modelId,
+        'reasoning': reasoning,
+      }),
+    );
+    await _syncServerSettings();
+  }
+
+  /// Runs a real connectivity check via `POST /api/v0/server-settings/inference/test`.
+  Future<({bool ok, int? latencyMs, String message})> testInferenceConnection({
+    String? providerId,
+    String? modelId,
+    String? reasoning,
+  }) async {
+    final sw = Stopwatch()..start();
+    try {
+      final raw = await ffi.apiRequest(
+        method: 'POST',
+        apiPath: '/api/v0/server-settings/inference/test',
+        bodyJson: jsonEncode(<String, Object?>{
+          if (providerId != null && providerId.isNotEmpty) 'providerId': providerId,
+          if (modelId != null && modelId.isNotEmpty) 'modelId': modelId,
+          if (reasoning != null && reasoning.isNotEmpty) 'reasoning': reasoning,
+        }),
+      );
+      sw.stop();
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final ok = decoded['ok'] != false && decoded['level'] != 'fail';
+        final latency = (decoded['latencyMs'] as num?)?.toInt() ?? sw.elapsedMilliseconds;
+        final msg = (decoded['detail'] ?? decoded['message'] ?? '').toString().trim();
+        return (ok: ok, latencyMs: latency, message: msg);
+      }
+      return (ok: true, latencyMs: sw.elapsedMilliseconds, message: '');
+    } on ffi_err.MobileError catch (err) {
+      sw.stop();
+      final msg = err.userMessageZh.trim().isNotEmpty ? err.userMessageZh.trim() : err.userMessageEn.trim();
+      return (ok: false, latencyMs: sw.elapsedMilliseconds, message: msg.isNotEmpty ? msg : err.code);
+    } catch (err) {
+      sw.stop();
+      return (ok: false, latencyMs: sw.elapsedMilliseconds, message: err.toString());
+    }
+  }
+
+  /// Connects a preset or custom provider via `POST /api/v0/inference-providers`.
+  Future<void> addInferenceProvider({
+    String? presetId,
+    required String name,
+    String? apiFormat,
+    String? baseUrl,
+    String? apiKey,
+    bool noAuth = false,
+  }) async {
+    if (!controller.isLive || controller.isEnterprise) return;
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/inference-providers',
+      bodyJson: jsonEncode(<String, Object?>{
+        if (presetId != null && presetId.isNotEmpty) 'presetId': presetId,
+        'name': name,
+        if (apiFormat != null && apiFormat.isNotEmpty) 'apiFormat': apiFormat,
+        if (baseUrl != null && baseUrl.trim().isNotEmpty) 'baseUrl': baseUrl.trim(),
+        if (apiKey != null && apiKey.trim().isNotEmpty) 'apiKey': apiKey.trim(),
+        'noAuth': noAuth,
+      }),
+    );
+    await _syncServerSettings();
+  }
+
+  Future<Map<String, dynamic>?> fetchImageGenerationSettings() async {
+    if (!controller.isLive || controller.isEnterprise) return null;
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings/image-generation');
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) return null;
+    final model = decoded['model'];
+    final enabled = model is Map && (model['modelId']?.toString().isNotEmpty ?? false);
+    final label = model is Map ? (model['modelId']?.toString() ?? '') : '';
+    controller.updateSettings(
+      (cur) => cur.copyWith(
+        imageGenerationEnabled: enabled,
+        imageGenerationModelLabel: label.isEmpty ? null : label,
+        clearImageGenerationModelLabel: label.isEmpty,
+      ),
+    );
+    return decoded;
+  }
+
+  Future<Map<String, dynamic>?> putImageGenerationSettings({
+    Map<String, Object?>? model,
+    Map<String, Object?>? editModel,
+    int? maxCallsPerTurn,
+  }) async {
+    if (!controller.isLive || controller.isEnterprise) return null;
+    final raw = await ffi.apiRequest(
+      method: 'PUT',
+      apiPath: '/api/v0/server-settings/image-generation',
+      bodyJson: jsonEncode(<String, Object?>{
+        'model': model,
+        'editModel': editModel,
+        'maxCallsPerTurn': maxCallsPerTurn,
+      }),
+    );
+    await _syncImageGenSettings();
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic> ? decoded : null;
   }
 
   Future<void> _syncImageGenSettings() async {
     if (controller.isEnterprise) return;
     try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings/image-generation');
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map<String, dynamic>) return;
-      final enabled = decoded['model'] != null;
-      controller.updateSettings((cur) => cur.copyWith(imageGenerationEnabled: enabled));
+      await fetchImageGenerationSettings();
     } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> fetchVoiceSettings() async {
+    if (!controller.isLive || controller.isEnterprise) return null;
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings/voice');
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) return null;
+    final enabled = decoded['enabled'] == true;
+    final mode = (decoded['realtimeMode'] ?? 'auto').toString();
+    final provider = (decoded['defaultProvider'] ?? '').toString();
+    final label = !enabled ? null : (provider.isNotEmpty ? '$provider · $mode' : mode);
+    controller.updateSettings(
+      (cur) => cur.copyWith(realtimeVoiceEnabled: enabled, realtimeVoiceLabel: label),
+    );
+    return decoded;
+  }
+
+  Future<Map<String, dynamic>?> putVoiceSettings(Map<String, Object?> patch) async {
+    if (!controller.isLive || controller.isEnterprise) return null;
+    final raw = await ffi.apiRequest(
+      method: 'PUT',
+      apiPath: '/api/v0/server-settings/voice',
+      bodyJson: jsonEncode(patch),
+    );
+    await _syncVoiceSettings();
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic> ? decoded : null;
+  }
+
+  Future<void> _syncVoiceSettings() async {
+    if (controller.isEnterprise) return;
+    try {
+      await fetchVoiceSettings();
+    } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> fetchWebProviders() async {
+    if (!controller.isLive) return null;
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings/web-providers');
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) return null;
+    final searchOrder =
+        (decoded['search'] is Map ? (decoded['search']['providers'] as List?) : null) ?? const <dynamic>[];
+    final fetchOrder = (decoded['fetch'] is Map ? (decoded['fetch']['providers'] as List?) : null) ?? const <dynamic>[];
+    final searchConfigured = (decoded['searchProviders'] as List? ?? const <dynamic>[])
+        .whereType<Map>()
+        .where((e) => e['hasApiKey'] == true)
+        .map((e) => e['provider']?.toString() ?? '')
+        .where((s) => s.isNotEmpty);
+    final fetchConfigured = (decoded['fetchProviders'] as List? ?? const <dynamic>[])
+        .whereType<Map>()
+        .where((e) => e['hasApiKey'] == true)
+        .map((e) => e['provider']?.toString() ?? '')
+        .where((s) => s.isNotEmpty);
+    final unique = <String>{
+      ...searchOrder.map((e) => e.toString()).where((s) => s.isNotEmpty),
+      ...fetchOrder.map((e) => e.toString()).where((s) => s.isNotEmpty),
+      ...searchConfigured,
+      ...fetchConfigured,
+    };
+    controller.updateSettings((cur) => cur.copyWith(webSearchProviders: unique.length));
+    return decoded;
   }
 
   Future<void> _syncWebProviders() async {
     try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings/web-providers');
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map<String, dynamic>) return;
-      final searchProviders = (decoded['search'] is Map ? (decoded['search']['providers'] as List?) : null) ??
-          (decoded['searchProviders'] as List?) ??
-          const <dynamic>[];
-      final fetchProviders = (decoded['fetch'] is Map ? (decoded['fetch']['providers'] as List?) : null) ??
-          (decoded['fetchProviders'] as List?) ??
-          const <dynamic>[];
-      final unique = <String>{
-        ...searchProviders.map((e) => e.toString()),
-        ...fetchProviders.map((e) => e.toString()),
-      };
-      controller.updateSettings((cur) => cur.copyWith(webSearchProviders: unique.length));
+      await fetchWebProviders();
+    } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> fetchNotificationPreferences() async {
+    if (!controller.isLive) return null;
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/notification-preferences');
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) return null;
+    final smart = decoded['smartEnabled'] != false;
+    final level = (decoded['botMessageLevel'] ?? 'every_message').toString();
+    controller.updateSettings(
+      (cur) => cur.copyWith(botNotifications: smart, botMessageNotifyLevel: level),
+    );
+    return decoded;
+  }
+
+  Future<Map<String, dynamic>?> patchNotificationPreferences({
+    bool? smartEnabled,
+    String? botMessageLevel,
+  }) async {
+    if (!controller.isLive) return null;
+    final body = <String, Object?>{
+      if (smartEnabled != null) 'smartEnabled': smartEnabled,
+      if (botMessageLevel != null) 'botMessageLevel': botMessageLevel,
+    };
+    final raw = await ffi.apiRequest(
+      method: 'PATCH',
+      apiPath: '/api/v0/notification-preferences',
+      bodyJson: jsonEncode(body),
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is Map<String, dynamic>) {
+      controller.updateSettings(
+        (cur) => cur.copyWith(
+          botNotifications: decoded['smartEnabled'] != false,
+          botMessageNotifyLevel: (decoded['botMessageLevel'] ?? cur.botMessageNotifyLevel).toString(),
+        ),
+      );
+      return decoded;
+    }
+    return null;
+  }
+
+  Future<void> _syncNotificationPreferences() async {
+    try {
+      await fetchNotificationPreferences();
+    } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> fetchBrowserNetwork() async {
+    if (!controller.isLive) return null;
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings/browser-network');
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) return null;
+    final mode = (decoded['mode'] ?? 'auto').toString().toLowerCase();
+    final devices = (decoded['devices'] as List? ?? const <dynamic>[]).whereType<Map>();
+    final activeHost = devices.any((d) => d['working'] == true || d['connected'] == true);
+    final sharing = mode == 'host' || (mode == 'auto' && activeHost);
+    controller.updateSettings((cur) => cur.copyWith(networkSharing: sharing));
+    return decoded;
+  }
+
+  Future<Map<String, dynamic>?> patchBrowserNetwork({
+    String? mode,
+    int? expectedRevision,
+  }) async {
+    if (!controller.isLive) return null;
+    final raw = await ffi.apiRequest(
+      method: 'PATCH',
+      apiPath: '/api/v0/server-settings/browser-network',
+      bodyJson: jsonEncode(<String, Object?>{
+        if (mode != null) 'mode': mode,
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+      }),
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is Map<String, dynamic>) {
+      final updatedMode = (decoded['mode'] ?? 'auto').toString().toLowerCase();
+      controller.updateSettings((cur) => cur.copyWith(networkSharing: updatedMode != 'direct'));
+      return decoded;
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>?> probeBrowserNetworkEgress() async {
+    if (!controller.isLive) return null;
+    final raw = await ffi.apiRequest(method: 'POST', apiPath: '/api/v0/server-settings/browser-network/egress');
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic> ? decoded : null;
+  }
+
+  Future<void> _syncBrowserNetwork() async {
+    try {
+      await fetchBrowserNetwork();
     } catch (_) {}
   }
 
@@ -2538,19 +2938,64 @@ class LiveBackendService extends ChangeNotifier {
       final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/time-zone');
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) return;
-      final tz = (decoded['effectiveTimeZone'] ??
+      final tz = (decoded['timeZone'] ??
+              decoded['effectiveTimeZone'] ??
               decoded['overrideTimeZone'] ??
               decoded['detectedTimeZone'] ??
-              decoded['timeZone'] ??
               '')
-          .toString();
+          .toString()
+          .trim();
       if (tz.isNotEmpty) {
-        final short = tz.contains('/') ? tz.split('/').last : tz;
+        final short = tz.contains('/') ? tz.split('/').last.replaceAll('_', ' ') : tz;
         controller.updateSettings(
           (cur) => cur.copyWith(timeZoneId: tz, timeZoneLabel: LocalizedText.same(short)),
         );
       }
     } catch (_) {}
+  }
+
+  /// Persists the selected IANA timezone via `PATCH /api/v0/time-zone`.
+  Future<void> patchTimeZone(String overrideTimeZone, LocalizedText displayLabel) async {
+    controller.updateSettings((cur) => cur.copyWith(timeZoneId: overrideTimeZone, timeZoneLabel: displayLabel));
+    if (!controller.isLive) return;
+    final raw = await ffi.apiRequest(
+      method: 'PATCH',
+      apiPath: '/api/v0/time-zone',
+      bodyJson: jsonEncode(<String, Object?>{'overrideTimeZone': overrideTimeZone}),
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is Map<String, dynamic>) {
+      final confirmed = (decoded['timeZone'] ?? overrideTimeZone).toString().trim();
+      if (confirmed.isNotEmpty) {
+        controller.updateSettings(
+          (cur) => cur.copyWith(timeZoneId: confirmed, timeZoneLabel: displayLabel),
+        );
+      }
+    }
+  }
+
+  Future<Map<String, dynamic>?> fetchSystemUpdate() async {
+    if (!controller.isLive) return null;
+    try {
+      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/system/update');
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return null;
+      final current = (decoded['currentVersion'] ?? '').toString().trim();
+      final target = decoded['targetVersion']?.toString().trim();
+      final channel = decoded['updateChannel']?.toString().trim();
+      final hasUpdate = target != null && target.isNotEmpty && target != current;
+      controller.updateSettings(
+        (cur) => cur.copyWith(
+          serverVersion: current.isNotEmpty ? current : cur.serverVersion,
+          updateChannel: (channel == 'stable' || channel == 'beta') ? channel : cur.updateChannel,
+          serverUpdateVersion: hasUpdate ? target : null,
+          clearServerUpdateVersion: !hasUpdate,
+        ),
+      );
+      return decoded;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> _syncSystemVersion() async {
@@ -2569,6 +3014,7 @@ class LiveBackendService extends ChangeNotifier {
           ),
         );
       }
+      await fetchSystemUpdate();
     } catch (_) {}
   }
 
@@ -2582,34 +3028,167 @@ class LiveBackendService extends ChangeNotifier {
     final decoded = jsonDecode(raw);
     final confirmed = (decoded is Map && (decoded['updateChannel'] == 'beta' || decoded['updateChannel'] == 'stable'))
         ? decoded['updateChannel'].toString()
-        : channel;
+        : (decoded is Map && (decoded['channel'] == 'beta' || decoded['channel'] == 'stable')
+            ? decoded['channel'].toString()
+            : channel);
     controller.updateSettings((cur) => cur.copyWith(updateChannel: confirmed));
   }
 
+  Future<void> refreshTokenUsage() => _syncTokenUsage();
+
   Future<void> _syncTokenUsage() async {
     try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/workspace/token-usage');
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map) return;
-      final monthly = (decoded['monthTotalTokens'] as num?)?.toInt() ?? (decoded['totalTokens'] as num?)?.toInt();
-      final today = (decoded['todayTokens'] as num?)?.toInt();
-      final week = (decoded['weekTokens'] as num?)?.toInt();
-      final prev = (decoded['lastMonthTokens'] as num?)?.toInt();
-      final dailyRaw =
-          (decoded['dailyTotals'] as List? ?? const <dynamic>[]).whereType<num>().map((n) => n.toInt()).toList();
+      int? monthTotal;
+      int? todayTokens;
+      int? weekTokens;
+      List<int> dailyTotals = const <int>[];
+
+      final summaryRaw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/workspace/token-usage?window=30d');
+      final summaryDecoded = jsonDecode(summaryRaw);
+      if (summaryDecoded is Map) {
+        final rawTotal = summaryDecoded['totalTokens'] ?? summaryDecoded['monthTotalTokens'];
+        if (rawTotal is num) monthTotal = rawTotal.toInt();
+        final rawToday = summaryDecoded['todayTokens'];
+        if (rawToday is num) todayTokens = rawToday.toInt();
+        final rawWeek = summaryDecoded['weekTokens'];
+        if (rawWeek is num) weekTokens = rawWeek.toInt();
+      }
+
+      if (!controller.isEnterprise) {
+        final tzOffset = DateTime.now().timeZoneOffset.inMinutes;
+        final results = await Future.wait<String?>(<Future<String?>>[
+          ffi
+              .apiRequest(
+                method: 'GET',
+                apiPath: '/api/v0/workspace/token-usage/details?period=current_month&tzOffsetMinutes=$tzOffset',
+              )
+              .catchError((_) => ''),
+          ffi
+              .apiRequest(
+                method: 'GET',
+                apiPath: '/api/v0/workspace/token-usage/details?period=today&tzOffsetMinutes=$tzOffset',
+              )
+              .catchError((_) => ''),
+          ffi
+              .apiRequest(
+                method: 'GET',
+                apiPath: '/api/v0/workspace/token-usage/details?period=7d&tzOffsetMinutes=$tzOffset',
+              )
+              .catchError((_) => ''),
+        ]);
+
+        if (results[0] != null && results[0]!.isNotEmpty) {
+          final monthDetail = jsonDecode(results[0]!);
+          if (monthDetail is Map) {
+            final sum = monthDetail['summary'];
+            if (sum is Map && sum['totalTokens'] is num) {
+              monthTotal = (sum['totalTokens'] as num).toInt();
+            }
+            final buckets = (monthDetail['byPeriod'] as List? ?? const <dynamic>[]).whereType<Map>();
+            final parsedDaily = <int>[
+              for (final b in buckets) (b['totalTokens'] is num ? (b['totalTokens'] as num).toInt() : 0),
+            ];
+            if (parsedDaily.isNotEmpty) {
+              dailyTotals = parsedDaily;
+            }
+          }
+        }
+        if (results[1] != null && results[1]!.isNotEmpty) {
+          final todayDetail = jsonDecode(results[1]!);
+          if (todayDetail is Map && todayDetail['summary'] is Map) {
+            final t = todayDetail['summary']['totalTokens'];
+            if (t is num) todayTokens = t.toInt();
+          }
+        }
+        if (results[2] != null && results[2]!.isNotEmpty) {
+          final weekDetail = jsonDecode(results[2]!);
+          if (weekDetail is Map && weekDetail['summary'] is Map) {
+            final w = weekDetail['summary']['totalTokens'];
+            if (w is num) weekTokens = w.toInt();
+          }
+        }
+      }
+
       controller.applyTokenUsage(
         TokenUsageSummary(
-          monthTotal: monthly,
-          dailyTotals: dailyRaw,
-          today: today,
-          thisWeek: week,
-          lastMonth: prev,
+          monthTotal: monthTotal,
+          dailyTotals: dailyTotals,
+          today: todayTokens,
+          thisWeek: weekTokens,
+          lastMonth: null,
         ),
       );
       controller.updateSettings(
-        (cur) => cur.copyWith(tokenThisMonthLabel: _formatTokenCount(monthly)),
+        (cur) => cur.copyWith(tokenThisMonthLabel: _formatTokenCount(monthTotal)),
       );
-    } catch (_) {}
+    } catch (err) {
+      debugPrint('[LiveBackendService] _syncTokenUsage failed: $err');
+    }
+  }
+
+  /// Fetches real calendar ICS feeds (`GET /api/v0/calendar/feeds`).
+  Future<List<Map<String, dynamic>>> listCalendarFeeds() async {
+    if (!controller.isLive) return const <Map<String, dynamic>>[];
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/calendar/feeds');
+    final decoded = jsonDecode(raw);
+    final list = decoded is Map ? (decoded['feeds'] as List? ?? const <dynamic>[]) : const <dynamic>[];
+    return list.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList();
+  }
+
+  /// Creates a real read-only ICS feed (`POST /api/v0/calendar/feeds`).
+  Future<Map<String, dynamic>?> createCalendarFeed(String name) async {
+    if (!controller.isLive) return null;
+    final raw = await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/calendar/feeds',
+      bodyJson: jsonEncode(<String, Object?>{'name': name, 'includeLinks': true}),
+    );
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic> ? decoded : null;
+  }
+
+  /// Revokes a calendar ICS feed (`DELETE /api/v0/calendar/feeds/{id}`).
+  Future<void> deleteCalendarFeed(String feedId) async {
+    if (!controller.isLive) return;
+    await ffi.apiRequest(
+      method: 'DELETE',
+      apiPath: '/api/v0/calendar/feeds/${Uri.encodeComponent(feedId)}',
+    );
+  }
+
+  /// Fetches real CalDAV sync accounts (`GET /api/v0/calendar/sync-accounts`).
+  Future<List<Map<String, dynamic>>> listCalendarSyncAccounts() async {
+    if (!controller.isLive) return const <Map<String, dynamic>>[];
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/calendar/sync-accounts');
+    final decoded = jsonDecode(raw);
+    final list = decoded is Map ? (decoded['accounts'] as List? ?? const <dynamic>[]) : const <dynamic>[];
+    return list.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList();
+  }
+
+  /// Creates a real CalDAV sync account (`POST /api/v0/calendar/sync-accounts`).
+  Future<Map<String, dynamic>?> createCalendarSyncAccount({required String label, bool writable = true}) async {
+    if (!controller.isLive) return null;
+    final raw = await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/calendar/sync-accounts',
+      bodyJson: jsonEncode(<String, Object?>{
+        'label': label,
+        'includeTasks': true,
+        'writable': writable,
+        'includeLinks': true,
+      }),
+    );
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic> ? decoded : null;
+  }
+
+  /// Deletes a CalDAV sync account (`DELETE /api/v0/calendar/sync-accounts/{id}`).
+  Future<void> deleteCalendarSyncAccount(String accountId) async {
+    if (!controller.isLive) return;
+    await ffi.apiRequest(
+      method: 'DELETE',
+      apiPath: '/api/v0/calendar/sync-accounts/${Uri.encodeComponent(accountId)}',
+    );
   }
 
   static String _formatTokenCount(int? count) {

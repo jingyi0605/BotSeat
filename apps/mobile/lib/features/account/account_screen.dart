@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
@@ -9,8 +11,39 @@ import '../settings/shell_kit.dart';
 
 /// `/account` — saved personal & enterprise spaces, one-tap switch, exit
 /// enterprise with confirmation sheet, and fail-closed paused banner.
-class AccountScreen extends StatelessWidget {
+class AccountScreen extends StatefulWidget {
   const AccountScreen({super.key});
+
+  @override
+  State<AccountScreen> createState() => _AccountScreenState();
+}
+
+class _AccountScreenState extends State<AccountScreen> {
+  String? _switchingSpaceId;
+  String? _error;
+
+  Future<void> _switchToSpace(AppController controller, SavedSpace space) async {
+    if (_switchingSpaceId != null) return;
+    playHaptic(HapticEffect.mediumImpact);
+    final live = LiveBackendService.maybeOf(controller);
+    if (live != null && controller.isLive) {
+      setState(() {
+        _switchingSpaceId = space.id;
+        _error = null;
+      });
+      final ok = await live.switchSpace(space.id);
+      if (!mounted) return;
+      setState(() => _switchingSpaceId = null);
+      if (!ok) {
+        setState(() => _error = live.lastError ?? S.of(context).tr('切换空间失败，请重试', 'Failed to switch space'));
+        return;
+      }
+    } else {
+      controller.switchSpace(space.id);
+    }
+    if (!mounted) return;
+    Navigator.of(context).pushNamedAndRemoveUntil(AppRoutes.directory, (_) => false);
+  }
 
   Future<void> _confirmExitEnterprise(BuildContext context, AppController controller, SavedSpace space) async {
     final s = S.of(context);
@@ -51,7 +84,12 @@ class AccountScreen extends StatelessWidget {
                       label: s.tr('确认退出', 'Leave'),
                       expand: true,
                       onPressed: () {
-                        controller.removeSpace(space.id);
+                        final live = LiveBackendService.maybeOf(controller);
+                        if (controller.isLive && live != null) {
+                          live.signOutSpace(space.id, wipeLocal: true);
+                        } else {
+                          controller.removeSpace(space.id);
+                        }
                         Navigator.of(sheetCtx).pop();
                       },
                     ),
@@ -75,8 +113,10 @@ class AccountScreen extends StatelessWidget {
     final active = controller.activeSpace;
 
     return ShellPage(
+      key: const ValueKey<String>('account-screen'),
       title: s.tr('账号与空间', 'Account & Spaces'),
       children: <Widget>[
+        if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
         if (controller.enterpriseFailClosed)
           Container(
             key: const ValueKey<String>('enterprise-fail-closed-banner'),
@@ -113,7 +153,14 @@ class AccountScreen extends StatelessWidget {
                 const SizedBox(height: 10),
                 PrimaryActionPill(
                   label: s.tr('重新连接企业 Hub', 'Reconnect Enterprise Hub'),
-                  onPressed: () => controller.setEnterpriseFailClosed(false),
+                  onPressed: () {
+                    final live = LiveBackendService.maybeOf(controller);
+                    if (controller.isLive && live != null) {
+                      live.syncActiveSpace();
+                    } else {
+                      controller.setEnterpriseFailClosed(false);
+                    }
+                  },
                 ),
               ],
             ),
@@ -161,7 +208,9 @@ class AccountScreen extends StatelessWidget {
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
-                    if (space.id == active?.id)
+                    if (_switchingSpaceId == space.id)
+                      StatusPill(label: s.tr('切换中…', 'Switching…'), tone: StatusTone.neutral)
+                    else if (space.id == active?.id)
                       StatusPill(label: s.tr('当前', 'Active'), tone: StatusTone.success),
                     if (space.isEnterprise) ...<Widget>[
                       const SizedBox(width: 6),
@@ -177,12 +226,8 @@ class AccountScreen extends StatelessWidget {
                   ],
                 ),
                 onTap: () {
-                  final live = LiveBackendService.maybeOf(controller);
-                  if (live != null && controller.isLive) {
-                    live.switchSpace(space.id);
-                  } else {
-                    controller.switchSpace(space.id);
-                  }
+                  if (space.id == active?.id || _switchingSpaceId != null) return;
+                  unawaited(_switchToSpace(controller, space));
                 },
               ),
             GroupedRow(
@@ -195,7 +240,7 @@ class AccountScreen extends StatelessWidget {
             ),
           ],
         ),
-        if (controller.isEnterprise)
+        if (controller.isEnterprise && !controller.isLive)
           GroupedSection(
             header: s.tr('企业容灾模拟（调试）', 'ENTERPRISE GUARD'),
             children: <Widget>[

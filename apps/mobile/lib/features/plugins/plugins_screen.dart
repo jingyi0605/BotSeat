@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
 
@@ -27,6 +28,21 @@ class _PluginsScreenState extends State<PluginsScreen> {
 
   /// Null = "推荐 / Featured" (all categories).
   LocalizedText? _category;
+  bool _initialized = false;
+  final Set<String> _busyIds = <String>{};
+  String? _error;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_initialized) return;
+    _initialized = true;
+    final controller = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (controller.isLive && live != null) {
+      unawaited(live.refreshPlugins());
+    }
+  }
 
   @override
   void dispose() {
@@ -152,6 +168,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
             ],
           ),
         ),
+        if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
         if (featured.isNotEmpty) ...<Widget>[
           SectionHeader(title: s.tr('精选', 'Featured')),
           SizedBox(
@@ -201,16 +218,34 @@ class _PluginsScreenState extends State<PluginsScreen> {
     );
   }
 
-  void _primaryAction(BuildContext context, AppController controller, PluginItem p) {
+  Future<void> _primaryAction(BuildContext context, AppController controller, PluginItem p) async {
     switch (p.state) {
       case PluginConnectionState.notInstalled:
-        controller.setPluginState(p.id, PluginConnectionState.installed);
-        playHaptic(HapticEffect.success);
+        final live = LiveBackendService.maybeOf(controller);
+        if (controller.isLive && live != null) {
+          if (_busyIds.contains(p.id)) return;
+          setState(() {
+            _busyIds.add(p.id);
+            _error = null;
+          });
+          try {
+            await live.installPlugin(p.id);
+            playHaptic(HapticEffect.success);
+          } catch (err) {
+            if (mounted) setState(() => _error = err.toString());
+            playHaptic(HapticEffect.error);
+          } finally {
+            if (mounted) setState(() => _busyIds.remove(p.id));
+          }
+        } else {
+          controller.setPluginState(p.id, PluginConnectionState.installed);
+          playHaptic(HapticEffect.success);
+        }
       case PluginConnectionState.needsScan:
       case PluginConnectionState.expired:
       case PluginConnectionState.installed:
       case PluginConnectionState.connected:
-        _showDetail(context, p.id);
+        await _showDetail(context, p.id);
     }
   }
 
@@ -223,13 +258,15 @@ class _PluginsScreenState extends State<PluginsScreen> {
   }
 
   Future<void> _showCustomMcp(BuildContext context, AppController controller) async {
-    final created = await showLiquidGlassSheet<PluginItem>(
+    final created = await showLiquidGlassSheet<Object>(
       context: context,
       detents: const <double>[0.78, 0.94],
       builder: (sheetContext) => const CustomMcpSheet(),
     );
     if (created == null || !mounted) return;
-    controller.applyPlugins(<PluginItem>[...controller.plugins, created]);
+    if (!controller.isLive && created is PluginItem) {
+      controller.applyPlugins(<PluginItem>[...controller.plugins, created]);
+    }
     setState(() => _tab = PluginsTab.installed);
   }
 }
@@ -304,7 +341,8 @@ class PluginIconTile extends StatelessWidget {
       width: size,
       height: size,
       decoration: BoxDecoration(
-        gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: PluginVisuals.gradient(plugin)),
+        gradient: LinearGradient(
+            begin: Alignment.topLeft, end: Alignment.bottomRight, colors: PluginVisuals.gradient(plugin)),
         borderRadius: BorderRadius.circular(size * 0.26),
       ),
       child: Icon(PluginVisuals.icon(plugin), size: size * 0.5, color: const Color(0xFFFFFFFF)),
@@ -345,7 +383,8 @@ class PluginStateLine extends StatelessWidget {
             Container(width: 5.5, height: 5.5, decoration: BoxDecoration(color: dot, shape: BoxShape.circle)),
             const SizedBox(width: 5),
           ],
-          Flexible(child: Text(text, style: theme.typography.caption.copyWith(color: color, fontWeight: FontWeight.w500))),
+          Flexible(
+              child: Text(text, style: theme.typography.caption.copyWith(color: color, fontWeight: FontWeight.w500))),
         ],
       ),
     );
@@ -365,10 +404,10 @@ class PluginRow extends StatelessWidget {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
     final Widget trailing = switch (plugin.state) {
-      PluginConnectionState.notInstalled =>
-        InlineCapsuleButton(key: ValueKey<String>('plugin-install-${plugin.id}'), label: s.install, onPressed: onAction),
-      PluginConnectionState.needsScan =>
-        InlineCapsuleButton(key: ValueKey<String>('plugin-scan-${plugin.id}'), label: s.tr('扫码', 'Scan'), onPressed: onAction),
+      PluginConnectionState.notInstalled => InlineCapsuleButton(
+          key: ValueKey<String>('plugin-install-${plugin.id}'), label: s.install, onPressed: onAction),
+      PluginConnectionState.needsScan => InlineCapsuleButton(
+          key: ValueKey<String>('plugin-scan-${plugin.id}'), label: s.tr('扫码', 'Scan'), onPressed: onAction),
       _ => Icon(BotSeatIcons.chevronRight, size: 14, color: p.faint),
     };
     return Semantics(
@@ -391,7 +430,8 @@ class PluginRow extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(s.text(plugin.name), style: theme.typography.rowTitle),
-                    Text(s.text(plugin.description), style: theme.typography.secondary, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    Text(s.text(plugin.description),
+                        style: theme.typography.secondary, maxLines: 1, overflow: TextOverflow.ellipsis),
                     PluginStateLine(plugin: plugin),
                   ],
                 ),
@@ -427,7 +467,8 @@ class FeaturedPluginCard extends StatelessWidget {
         width: 270,
         padding: const EdgeInsets.all(14),
         decoration: BoxDecoration(
-          gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: PluginVisuals.gradient(plugin)),
+          gradient: LinearGradient(
+              begin: Alignment.topLeft, end: Alignment.bottomRight, colors: PluginVisuals.gradient(plugin)),
           borderRadius: BorderRadius.circular(BotSeatMetrics.cardRadius),
         ),
         child: Column(
@@ -446,7 +487,8 @@ class FeaturedPluginCard extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
-                      Text(s.text(plugin.name), style: theme.typography.rowTitle.copyWith(color: white, fontSize: 15.5)),
+                      Text(s.text(plugin.name),
+                          style: theme.typography.rowTitle.copyWith(color: white, fontSize: 15.5)),
                       Text(
                         s.text(plugin.description),
                         style: theme.typography.caption.copyWith(color: const Color(0xDBFFFFFF)),
@@ -499,6 +541,8 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
   bool _testing = false;
   String? _testResult;
   bool _showQr = false;
+  bool _busy = false;
+  String? _error;
   final Map<String, bool> _botAccess = <String, bool>{};
   Timer? _timer;
 
@@ -506,6 +550,39 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
   void dispose() {
     _timer?.cancel();
     super.dispose();
+  }
+
+  Future<void> _installLive(LiveBackendService live, String pluginKey) async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await live.installPlugin(pluginKey);
+      playHaptic(HapticEffect.success);
+    } catch (err) {
+      if (mounted) setState(() => _error = err.toString());
+      playHaptic(HapticEffect.error);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _uninstallLive(BuildContext context, LiveBackendService live, String pluginKey) async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await live.uninstallPlugin(pluginKey);
+      playHaptic(HapticEffect.success);
+      if (context.mounted) Navigator.of(context).pop();
+    } catch (err) {
+      if (mounted) setState(() => _error = err.toString());
+      playHaptic(HapticEffect.error);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   void _runToolTest() {
@@ -526,6 +603,7 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
   @override
   Widget build(BuildContext context) {
     final controller = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(controller);
     final s = S.of(context);
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
@@ -534,6 +612,63 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
       return ShellSheetBody(title: s.plugins, children: <Widget>[ShellNotice(message: s.unknown)]);
     }
     final installed = plugin.state != PluginConnectionState.notInstalled;
+
+    if (controller.isLive && live != null) {
+      final actions = <Widget>[
+        if (!installed)
+          PrimaryActionPill(
+            key: const ValueKey<String>('plugin-detail-install'),
+            label: _busy ? s.tr('安装中…', 'Installing…') : s.install,
+            expand: true,
+            onPressed: _busy ? null : () => unawaited(_installLive(live, plugin.id)),
+          )
+        else
+          PrimaryActionPill(
+            key: const ValueKey<String>('plugin-detail-uninstall'),
+            label: _busy ? s.tr('卸载中…', 'Removing…') : s.tr('卸载插件', 'Uninstall plugin'),
+            secondary: true,
+            expand: true,
+            onPressed: _busy ? null : () => unawaited(_uninstallLive(context, live, plugin.id)),
+          ),
+      ];
+      return ShellSheetBody(
+        title: s.text(plugin.name),
+        subtitle: plugin.publisher == null ? s.text(plugin.category) : s.text(plugin.publisher!),
+        leading: PluginIconTile(plugin: plugin, size: 38),
+        actions: actions,
+        children: <Widget>[
+          if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 2, 20, 4),
+            child: Text(s.text(plugin.description), style: theme.typography.body.copyWith(color: p.text2)),
+          ),
+          Padding(padding: const EdgeInsets.symmetric(horizontal: 20), child: PluginStateLine(plugin: plugin)),
+          GroupedSection(
+            header: s.tr('插件信息', 'Plugin info'),
+            children: <Widget>[
+              GroupedRow(title: s.tr('分类', 'Category'), value: s.text(plugin.category)),
+              GroupedRow(
+                title: s.tr('已连接账号', 'Connected accounts'),
+                value: '${plugin.accounts}',
+              ),
+              if (plugin.toolsCount != null)
+                GroupedRow(
+                  title: s.tr('提供工具数', 'Tools'),
+                  value: '${plugin.toolsCount}',
+                ),
+            ],
+          ),
+          if (installed && plugin.state != PluginConnectionState.connected)
+            ShellNotice(
+              message: s.tr(
+                '如需扫码配对、OAuth 授权或填写插件密钥，请在 BotSeat 桌面端或网页端插件中心完成连接，移动端会自动同步状态。',
+                'For QR pairing, OAuth authorization, or plugin credentials, complete setup in BotSeat Desktop/Web; mobile syncs automatically.',
+              ),
+            ),
+        ],
+      );
+    }
+
     final qr = PluginVisuals.isQrPairing(plugin) && plugin.state != PluginConnectionState.connected;
 
     final actions = <Widget>[];
@@ -549,7 +684,8 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
         key: const ValueKey<String>('plugin-detail-reauth'),
         label: s.tr('重新授权', 'Reauthorize'),
         expand: true,
-        onPressed: () => controller.setPluginState(plugin.id, PluginConnectionState.connected, accounts: plugin.accounts == 0 ? 1 : plugin.accounts),
+        onPressed: () => controller.setPluginState(plugin.id, PluginConnectionState.connected,
+            accounts: plugin.accounts == 0 ? 1 : plugin.accounts),
       ));
     } else if (plugin.state == PluginConnectionState.connected) {
       actions.add(PrimaryActionPill(
@@ -575,7 +711,8 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
         if (installed && qr)
           GroupedSection(
             header: s.tr('扫码连接', 'Scan to connect'),
-            footer: s.tr('用手机上的${s.text(plugin.name)}扫描二维码，确认后自动同步。', 'Scan with ${s.text(plugin.name)} on your phone; it syncs once confirmed.'),
+            footer: s.tr('用手机上的${s.text(plugin.name)}扫描二维码，确认后自动同步。',
+                'Scan with ${s.text(plugin.name)} on your phone; it syncs once confirmed.'),
             children: <Widget>[
               if (!_showQr)
                 GroupedRow(
@@ -594,7 +731,8 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
                       width: 168,
                       height: 168,
                       padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(color: const Color(0xFFFFFFFF), borderRadius: BorderRadius.circular(14)),
+                      decoration:
+                          BoxDecoration(color: const Color(0xFFFFFFFF), borderRadius: BorderRadius.circular(14)),
                       child: CustomPaint(painter: _QrPreviewPainter(seed: plugin.id.hashCode)),
                     ),
                   ),
@@ -604,7 +742,8 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
                   icon: BotSeatIcons.checkCircle,
                   title: s.tr('我已扫码，开始同步', 'Scanned — start syncing'),
                   onTap: () {
-                    controller.setPluginState(plugin.id, PluginConnectionState.connected, accounts: plugin.accounts + 1);
+                    controller.setPluginState(plugin.id, PluginConnectionState.connected,
+                        accounts: plugin.accounts + 1);
                     setState(() => _showQr = false);
                   },
                 ),
@@ -620,13 +759,16 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
                   key: ValueKey<String>('plugin-account-$i'),
                   icon: BotSeatIcons.person,
                   title: s.tr('账号 ${i + 1}', 'Account ${i + 1}'),
-                  subtitle: plugin.state == PluginConnectionState.expired ? s.tr('登录已过期', 'Sign-in expired') : s.tr('已授权', 'Authorized'),
+                  subtitle: plugin.state == PluginConnectionState.expired
+                      ? s.tr('登录已过期', 'Sign-in expired')
+                      : s.tr('已授权', 'Authorized'),
                 ),
               GroupedRow(
                 key: const ValueKey<String>('plugin-add-account'),
                 icon: BotSeatIcons.plus,
                 title: s.tr('添加账号（OAuth 授权）', 'Add account (OAuth)'),
-                onTap: () => controller.setPluginState(plugin.id, PluginConnectionState.connected, accounts: plugin.accounts + 1),
+                onTap: () => controller.setPluginState(plugin.id, PluginConnectionState.connected,
+                    accounts: plugin.accounts + 1),
               ),
             ],
           ),
@@ -641,7 +783,9 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> {
                 subtitle: _testing
                     ? s.tr('正在调用…', 'Calling…')
                     : _testResult == null
-                        ? (plugin.toolsCount == null ? null : s.tr('${plugin.toolsCount} 个工具', '${plugin.toolsCount} tools'))
+                        ? (plugin.toolsCount == null
+                            ? null
+                            : s.tr('${plugin.toolsCount} 个工具', '${plugin.toolsCount} tools'))
                         : s.tr('测试通过 · 返回正常', 'Passed · response OK'),
                 onTap: _testing ? null : _runToolTest,
               ),
@@ -745,6 +889,7 @@ class CustomMcpSheet extends StatefulWidget {
 
 class _CustomMcpSheetState extends State<CustomMcpSheet> {
   final TextEditingController _json = TextEditingController(text: CustomMcpSheet.template);
+  bool _submitting = false;
   String? _error;
 
   @override
@@ -753,12 +898,34 @@ class _CustomMcpSheetState extends State<CustomMcpSheet> {
     super.dispose();
   }
 
-  void _submit() {
+  Future<void> _submit() async {
+    if (_submitting) return;
     final s = S.of(context);
     final (name, error) = CustomMcpSheet.parse(_json.text, s);
     if (error != null || name == null) {
       setState(() => _error = error);
       playHaptic(HapticEffect.error);
+      return;
+    }
+    final controller = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (controller.isLive && live != null) {
+      setState(() {
+        _submitting = true;
+        _error = null;
+      });
+      try {
+        await live.installCustomMcp(_json.text.trim());
+        if (!mounted) return;
+        playHaptic(HapticEffect.success);
+        Navigator.of(context).pop(true);
+      } catch (err) {
+        if (!mounted) return;
+        setState(() => _error = err.toString());
+        playHaptic(HapticEffect.error);
+      } finally {
+        if (mounted) setState(() => _submitting = false);
+      }
       return;
     }
     playHaptic(HapticEffect.success);
@@ -778,13 +945,14 @@ class _CustomMcpSheetState extends State<CustomMcpSheet> {
     final s = S.of(context);
     return ShellSheetBody(
       title: s.tr('添加自定义 MCP', 'Add custom MCP'),
-      subtitle: s.tr('粘贴 mcpServers JSON 配置，支持 url（SSE / HTTP）或 command', 'Paste an mcpServers JSON config with url (SSE / HTTP) or command'),
+      subtitle: s.tr('粘贴 mcpServers JSON 配置，支持 url（SSE / HTTP）或 command',
+          'Paste an mcpServers JSON config with url (SSE / HTTP) or command'),
       actions: <Widget>[
         PrimaryActionPill(
           key: const ValueKey<String>('custom-mcp-submit'),
-          label: s.add,
+          label: _submitting ? s.tr('添加中…', 'Adding…') : s.add,
           expand: true,
-          onPressed: _submit,
+          onPressed: _submitting ? null : () => unawaited(_submit()),
         ),
       ],
       children: <Widget>[
