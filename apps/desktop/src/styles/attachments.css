@@ -131,7 +131,8 @@
   }
   .bs-attachment-remove:focus-visible,
   .bs-composer-image:hover .bs-attachment-remove,
-  .bs-composer-file:hover .bs-attachment-remove {
+  .bs-composer-file:hover .bs-attachment-remove,
+  .bs-quick-capture-file:hover .bs-attachment-remove {
     opacity: 1;
   }
   @media (hover: none) {
@@ -188,6 +189,46 @@
     padding: 8px;
     background: var(--attachment-card-bg);
     box-shadow: var(--attachment-card-shadow);
+  }
+
+  /* ----- Quick capture attachment tray ----------------------------------- */
+  .bs-quick-capture-attachments {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 6px 0 8px;
+    max-height: 184px;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .bs-quick-capture-attachments::-webkit-scrollbar {
+    display: none;
+  }
+  .bs-quick-capture-file {
+    position: relative;
+    display: flex;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 56px;
+    align-items: center;
+    gap: 8px;
+    border-radius: 10px;
+    padding: 8px 26px 8px 8px;
+    background: var(--attachment-card-bg);
+    box-shadow: var(--attachment-card-shadow);
+  }
+  .bs-quick-capture-file-name {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    color: var(--attachment-name);
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 17px;
   }
 
   /* ----- Message attachments --------------------------------------------- */

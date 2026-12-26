@@ -1,9 +1,15 @@
+// @ts-expect-error -- Node built-ins are provided by the Vitest runtime without @types/node
+import { readFileSync } from "node:fs";
+// @ts-expect-error -- Node built-ins are provided by the Vitest runtime without @types/node
+import { resolve } from "node:path";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { QuickCapture, captureDraft } from "../features/outcomes/QuickCapture";
 import { OutcomesView } from "../features/outcomes/OutcomesView";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import { HttpWorkspaceApi, type WorkspaceApi } from "../lib/api-client";
+
+declare const __dirname: string;
 
 async function fixture(anchor: HTMLElement | null = null) {
   const api = new DemoWorkspaceApi("personal");
@@ -129,6 +135,51 @@ describe("Quick capture", () => {
     expect(Number.parseFloat(dialog.style.width)).toBe(316);
     expect(Number.parseFloat(dialog.style.top)).toBe(52);
     expect(dialog.style.transformOrigin).toBe("top left");
+  });
+  it("renders thumbnails for images and typed file cards with 2-line wrapped names for attachments", async () => {
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const createSpy = vi.fn(() => "blob:quick-capture-img");
+    const revokeSpy = vi.fn();
+    URL.createObjectURL = createSpy;
+    URL.revokeObjectURL = revokeSpy;
+    try {
+      const { input } = await fixture();
+      const imageFile = new File([new Uint8Array([137, 80, 78, 71])], "preview.png", {
+        type: "image/png",
+      });
+      const pdfName = "20261226-very_long_requirements_specification_document_for_truncation_test.pdf";
+      const pdfFile = new File([new Uint8Array([37, 80, 68, 70])], pdfName, {
+        type: "application/pdf",
+      });
+      fireEvent.paste(input, { clipboardData: { files: [imageFile, pdfFile] } });
+
+      const tray = await screen.findByTestId("quick-capture-attachments");
+      const thumb = within(tray).getByRole("img", { name: "preview.png" });
+      expect(thumb).toHaveAttribute("src", "blob:quick-capture-img");
+      expect(createSpy).toHaveBeenCalledWith(imageFile);
+
+      const fileCard = tray.querySelector("[data-quick-capture-file]") as HTMLElement;
+      expect(fileCard).not.toBeNull();
+      expect(fileCard.querySelector('[data-variant="pdf"]')).not.toBeNull();
+      const nameEl = within(fileCard).getByText(pdfName);
+      expect(nameEl).toHaveClass("bs-quick-capture-file-name");
+
+      const attachmentsCss = readFileSync(
+        resolve(__dirname, "../styles/attachments.css"),
+        "utf8",
+      );
+      expect(attachmentsCss).toMatch(
+        /\.bs-quick-capture-file-name\s*\{[^}]*-webkit-line-clamp:\s*2;[^}]*overflow-wrap:\s*anywhere;/s,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Remove preview.png" }));
+      expect(screen.queryByRole("img", { name: "preview.png" })).toBeNull();
+      expect(revokeSpy).toHaveBeenCalledWith("blob:quick-capture-img");
+    } finally {
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+    }
   });
   it("routes explicit creation separately from triage", async () => {
     const fetchImpl = vi.fn(

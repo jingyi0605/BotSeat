@@ -1,8 +1,10 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowUp, Bot, Paperclip, Users, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { FileGlyph, fileGlyphVariant } from "../../components/ui/FileGlyph";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import { classifyAttachmentKind } from "../../lib/attachments";
 import type { Locale } from "../../lib/theme";
 import type { BotSummary } from "../../lib/types";
 
@@ -37,6 +39,75 @@ function computePopupLayout(anchor: HTMLElement | null): PopupLayout {
     top: 52,
     width,
   };
+}
+
+function useFileObjectUrl(file: File, enabled: boolean): string | null {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!enabled || typeof URL.createObjectURL !== "function") {
+      setUrl(null);
+      return;
+    }
+    let next: string;
+    try {
+      next = URL.createObjectURL(file);
+    } catch {
+      setUrl(null);
+      return;
+    }
+    setUrl(next);
+    return () => {
+      if (typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(next);
+      }
+    };
+  }, [file, enabled]);
+  return url;
+}
+
+function QuickCaptureAttachment({
+  file,
+  busy,
+  removeLabel,
+  onRemove,
+}: {
+  file: File;
+  busy: boolean;
+  removeLabel: string;
+  onRemove: () => void;
+}) {
+  const isImage = classifyAttachmentKind(file.name, file.type) === "image";
+  const previewUrl = useFileObjectUrl(file, isImage);
+
+  const removeButton = (
+    <button
+      type="button"
+      disabled={busy}
+      aria-label={removeLabel}
+      title={removeLabel}
+      onClick={onRemove}
+      className="bs-attachment-remove disabled:pointer-events-none disabled:opacity-40"
+    >
+      <X className="size-3" strokeWidth={2.4} />
+    </button>
+  );
+
+  if (isImage && previewUrl) {
+    return (
+      <div className="bs-composer-image" data-quick-capture-image="" title={file.name}>
+        <img src={previewUrl} alt={file.name} className="size-full object-cover" />
+        {removeButton}
+      </div>
+    );
+  }
+
+  return (
+    <div className="bs-quick-capture-file" data-quick-capture-file="" title={file.name}>
+      <FileGlyph variant={fileGlyphVariant(file.name, file.type)} />
+      <span className="bs-quick-capture-file-name min-w-0 flex-1">{file.name}</span>
+      {removeButton}
+    </div>
+  );
 }
 
 interface Props {
@@ -268,21 +339,25 @@ export function QuickCapture({
                     {b.name}
                   </label>
                 ))}
-            {files.map((file, i) => (
-              <button
-                key={i}
-                disabled={busy}
-                className="flex max-w-full items-center gap-1 text-xs"
-                aria-label={t("attachRemoveFile").replace("{name}", file.name)}
-                onClick={() => {
-                  changed();
-                  setFiles(files.filter((_, idx) => idx !== i));
-                }}
+            {files.length > 0 && (
+              <div
+                className="bs-quick-capture-attachments"
+                data-testid="quick-capture-attachments"
               >
-                <span className="truncate">{file.name}</span>
-                <X size={13} />
-              </button>
-            ))}
+                {files.map((file, i) => (
+                  <QuickCaptureAttachment
+                    key={`${file.name}-${file.size}-${file.lastModified}-${i}`}
+                    file={file}
+                    busy={busy}
+                    removeLabel={t("attachRemoveFile").replace("{name}", file.name)}
+                    onRemove={() => {
+                      changed();
+                      setFiles(files.filter((_, idx) => idx !== i));
+                    }}
+                  />
+                ))}
+              </div>
+            )}
             <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
               {!group && (
                 <>
