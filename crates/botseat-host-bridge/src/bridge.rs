@@ -97,8 +97,12 @@ impl HostBridgeDispatcher {
                 Ok(val) => {
                     let _ = receipts.mark_completed(&req.bot_id, &req.call_id, val.clone());
                 }
-                Err(_) => {
-                    let _ = receipts.mark_uncertain(&req.bot_id, &req.call_id);
+                Err(err) => {
+                    if is_preflight_no_side_effect_error(err) {
+                        let _ = receipts.abort_if_running(&req.bot_id, &req.call_id);
+                    } else {
+                        let _ = receipts.mark_uncertain(&req.bot_id, &req.call_id);
+                    }
                 }
             }
             return res;
@@ -115,4 +119,10 @@ impl HostBridgeDispatcher {
             "capabilities": caps,
         })
     }
+}
+
+/// Returns `true` only for deterministic pre-flight errors that guarantee no external side effect
+/// was initiated, so the running receipt may be safely aborted and retried with the same `call_id`.
+pub(crate) fn is_preflight_no_side_effect_error(err: &CoreError) -> bool {
+    botseat_core::host_bridge::is_preflight_no_side_effect_code(err.code())
 }

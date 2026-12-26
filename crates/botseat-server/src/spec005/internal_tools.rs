@@ -93,6 +93,22 @@ fn is_background_automation_origin(origin: Option<&str>) -> bool {
     )
 }
 
+/// Strict interactive-origin allowlist for `SendIMessage` (`M7`):
+/// only interactive foreground user turns (`user`, `group`) may initiate an outbound text.
+fn is_interactive_imessage_send_origin(origin: Option<&str>) -> bool {
+    matches!(origin, Some("user") | Some("group"))
+}
+
+/// Interactive-origin allowlist for macOS Messages/Contacts read tools (`M7`):
+/// allows user DM/group turns plus post-approval `imessage_send_settled` verification turns,
+/// rejecting all background/scheduled/webhook/automation/event/missing origins.
+fn is_allowed_imessage_read_origin(origin: Option<&str>) -> bool {
+    matches!(
+        origin,
+        Some("user") | Some("group") | Some("imessage_send_settled")
+    )
+}
+
 /// Atomically load (or initialize from live active count), evaluate, and persist
 /// `MemoryCurationGuardState` inside `runs.result_summary->'curationGuard'` under row lock (`P1-2`).
 async fn evaluate_curation_guardrail<F>(
@@ -186,15 +202,20 @@ pub async fn post_internal_tool_call(
         ));
     }
 
-    // Intentionally deferred features (`FP-093` iMessage / `FP-094` Contacts) return explicit unsupported.
+    // Intentionally deferred legacy aliases return explicit unsupported with replacement guidance.
     if botseat_core::tool_contracts::is_deferred_unsupported_tool(&req.tool_name) {
+        let detail = if req.tool_name == "ReadIMessages" {
+            "Tool 'ReadIMessages' is retired; use FindIMessageChats to locate conversations and ChatItems to read message history.".to_owned()
+        } else {
+            format!(
+                "Tool '{}' is unsupported in this BotSeat deployment.",
+                req.tool_name
+            )
+        };
         return Err(ApiError::custom(
             axum::http::StatusCode::NOT_IMPLEMENTED,
             "tool_unsupported",
-            format!(
-                "Tool '{}' is unsupported in this BotSeat deployment (macOS iMessage / Contacts bridge is deferred).",
-                req.tool_name
-            ),
+            detail,
             false,
         ));
     }
@@ -4054,6 +4075,21 @@ pub async fn post_internal_tool_call(
                             .unwrap_or("off")
                             .to_owned()
                     };
+                let messages = if is_ent
+                    || m.device_kind != botseat_core::enums::HostDeviceKind::Desktop
+                {
+                    if is_ent {
+                        "unavailable".to_owned()
+                    } else {
+                        "unsupported".to_owned()
+                    }
+                } else {
+                    caps.messages()
+                        .as_ref()
+                        .map(botseat_core::host_bridge::HostMessagesCapability::effective_status)
+                        .unwrap_or("unsupported")
+                        .to_owned()
+                };
                 let grants = repo.list_active_grants_for_machine(m.id).await?;
                 let has_history = repo.has_any_grant_for_machine(m.id).await?;
                 let matching =
@@ -4079,6 +4115,7 @@ pub async fn post_internal_tool_call(
                     "online": effective_online,
                     "connected": effective_online,
                     "screen": screen,
+                    "messages": messages,
                     "allowHostShell": matching(&|g| g.allow_host_shell),
                     "allowFileTransfer": matching(&|g| g.allow_file_transfer),
                     "allowBrowserEgress": matching(&|g| g.allow_browser_egress),
@@ -5164,6 +5201,75 @@ pub async fn post_internal_tool_call(
             let parsed: Value =
                 serde_json::from_slice(&relay_resp.body).unwrap_or_else(|_| json!({}));
             Ok(Json(json!({ "ok": true, "result": parsed })))
+        }
+
+        "FindIMessageChats"
+        | "ChatItems"
+        | "SearchIMessages"
+        | "IMessageActivity"
+        | "FetchIMessageAttachment"
+        | "CheckIMessagePermissions"
+        | "FindContacts" => {
+            if state.config.is_enterprise() || bot.space_type == SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_messages_forbidden",
+                    "Personal macOS Messages and Contacts tools are disabled in enterprise spaces.",
+                ));
+            }
+            if !is_allowed_imessage_read_origin(effective_origin.as_deref()) {
+                return Err(ApiError::forbidden(
+                    "imessage_background_forbidden",
+                    "Messages and Contacts tools are restricted to interactive user conversations and cannot run from background or automated triggers.",
+                ));
+            }
+            let explicit_mid = req
+                .arguments
+                .get("machineId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s.trim()).ok());
+            let machine = crate::host_bridge::messages_send::select_and_authorize_messages_machine(
+                &state,
+                &bot,
+                explicit_mid,
+                &req.tool_name,
+            )
+            .await?;
+            let call_id = format!("msg-{}", new_uuid_v7().simple());
+            let result = crate::host_bridge::messages_send::forward_messages_capability(
+                &state,
+                &machine,
+                bot.id,
+                &req.tool_name,
+                call_id,
+                req.arguments.clone(),
+                std::time::Duration::from_secs(60),
+            )
+            .await?;
+            Ok(Json(json!({ "ok": true, "result": result })))
+        }
+
+        "SendIMessage" => {
+            if state.config.is_enterprise() || bot.space_type == SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_messages_forbidden",
+                    "Personal macOS Messages delivery is disabled in enterprise spaces.",
+                ));
+            }
+            if !is_interactive_imessage_send_origin(effective_origin.as_deref()) {
+                return Err(ApiError::forbidden(
+                    "imessage_send_origin_forbidden",
+                    "SendIMessage is only permitted during interactive user conversations; automated, scheduled, webhook, and wake turns cannot send Messages directly.",
+                ));
+            }
+            let result = crate::host_bridge::messages_send::create_imessage_send(
+                &state,
+                &bot,
+                effective_channel_id,
+                req.run_id,
+                &req.arguments,
+            )
+            .await?;
+            Ok(Json(json!({ "ok": true, "result": result })))
         }
 
         "UpdateComputerNetworkPolicy" => {

@@ -956,6 +956,30 @@ impl JobHandler for BotWakeQueueHandler {
                         .await?;
                 }
             }
+            "imessage_send_settled" => {
+                let bot_id = job
+                    .payload
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let channel_id = job
+                    .payload
+                    .get("channelId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                if let (Some(bid), Some(cid)) = (bot_id, channel_id) {
+                    let _ = self
+                        .process_scoped_bot_turn(
+                            bid,
+                            cid,
+                            None,
+                            BotLeaseScope::Foreground.as_scope_key(),
+                            "imessage_send_settled",
+                            job.payload.clone(),
+                        )
+                        .await?;
+                }
+            }
             introduction::KIND_BOT_GREETING | introduction::KIND_BOT_A2A_REPLY => {
                 self.process_bot_introduction(kind, &job.payload).await?;
             }

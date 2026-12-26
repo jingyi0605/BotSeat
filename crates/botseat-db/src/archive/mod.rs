@@ -248,6 +248,20 @@ impl PortableArchive {
                 {
                     obj.remove("tsv");
                 }
+                // Spec 013.2 (`m6`): never serialize personal Messages auto-send flags or recipient
+                // allowlist PII into exported Portable Archive JSONL snapshots (import also resets).
+                if table == "host_machines"
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    obj.insert(
+                        "messages_send_without_asking".to_owned(),
+                        Value::Bool(false),
+                    );
+                    obj.insert(
+                        "messages_allowed_recipients".to_owned(),
+                        Value::Array(Vec::new()),
+                    );
+                }
                 let line = serde_json::to_string(&val)?;
                 buf.extend_from_slice(line.as_bytes());
                 buf.push(b'\n');
@@ -513,6 +527,19 @@ impl PortableArchive {
                     && matches!(table, "push_devices" | "host_machines")
                 {
                     row_obj.insert("auth_session_id".to_owned(), Value::Null);
+                }
+
+                // Spec 013.2: never carry over standing Messages auto-send or per-recipient allowlists
+                // across archive imports so the user must explicitly re-enable trust on the target host.
+                if table == "host_machines" {
+                    row_obj.insert(
+                        "messages_send_without_asking".to_owned(),
+                        Value::Bool(false),
+                    );
+                    row_obj.insert(
+                        "messages_allowed_recipients".to_owned(),
+                        Value::Array(Vec::new()),
+                    );
                 }
 
                 // Spec 010.5 (`FP-101`): Portable Archive never embeds live personal device-link

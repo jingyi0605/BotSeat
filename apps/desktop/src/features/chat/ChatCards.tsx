@@ -8,7 +8,9 @@ import {
   HelpCircle,
   KeyRound,
   MapPin,
+  MessageCircle,
   Monitor,
+  Paperclip,
   Pencil,
   RefreshCw,
   ShieldAlert,
@@ -40,6 +42,9 @@ export interface ChatCardRendererProps {
   onActOnExternalDraft?: (
     action: "save" | "send" | "cancel" | "refresh" | "approval",
     draft?: ExternalDraftContent,
+  ) => Promise<void>;
+  onActOnIMessageSend?: (
+    action: "send" | "allow" | "cancel" | "refresh",
   ) => Promise<void>;
   onActOnPluginWrite?: (
     action: "approve_once" | "approve_always" | "deny",
@@ -79,6 +84,7 @@ export function ChatCardRenderer({
   onDismissQuestion,
   onSubmitUserForm,
   onActOnExternalDraft,
+  onActOnIMessageSend,
   onActOnPluginWrite,
   onSubmitSecret,
   onRefreshCard,
@@ -150,6 +156,228 @@ export function ChatCardRenderer({
       setBusy(false);
     }
   };
+
+  if (card.kind === "imessage_send") {
+    const isZh = locale === "zh-CN";
+    const state = card.cardState;
+    const isPending = state === "pending";
+    const isSending = state === "sending";
+    const isSent = state === "sent";
+    const badgeTone = isSent
+      ? "success"
+      : state === "dismissed" || state === "unknown"
+        ? "neutral"
+        : state === "failed"
+          ? "danger"
+          : isSending
+            ? "info"
+            : "warning";
+    const badgeLabel = isPending
+      ? isZh
+        ? "待发送确认"
+        : "Pending approval"
+      : isSending
+        ? isZh
+          ? "发送中…"
+          : "Sending…"
+        : isSent
+          ? isZh
+            ? "已发送"
+            : "Sent"
+          : state === "dismissed"
+            ? isZh
+              ? "已丢弃"
+              : "Discarded"
+            : state === "failed"
+              ? isZh
+                ? "未发送"
+                : "Not sent"
+              : isZh
+                ? "结果未确认"
+                : "Unconfirmed";
+
+    const displayName = card.recipientName || card.recipientLabel;
+    const firstLine =
+      card.text
+        .split("\n")
+        .find((l) => l.trim())
+        ?.trim() ?? "";
+
+    if (!isPending && !isSending) {
+      return (
+        <Card
+          accentStripe={isSent ? "success" : state === "failed" ? "danger" : undefined}
+          className="p-4 space-y-2.5"
+          data-testid="card-imessage-send"
+          data-card-state={state}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-body-sm font-medium text-[var(--text-primary)]">
+              <MessageCircle className="w-4 h-4 text-emerald-500 shrink-0" strokeWidth={2.25} />
+              <span>{isZh ? "信息" : "Messages"}</span>
+            </div>
+            <Badge tone={badgeTone} dot={state !== "unknown"}>
+              {badgeLabel}
+            </Badge>
+          </div>
+          <div className="text-body-sm text-[var(--text-secondary)] truncate">
+            {state === "unknown"
+              ? isZh
+                ? `发送被中断——请在 ${card.machineLabel} 的「信息」应用中确认是否已发出`
+                : `Delivery status is unconfirmed — inspect the Messages app on ${card.machineLabel} before retrying`
+              : `${isSent ? (isZh ? "已发送给" : "Sent to") : isZh ? "收件人" : "To"} ${displayName}${
+                  firstLine ? ` — “${firstLine}”` : ""
+                }`}
+          </div>
+          {isSent && (card.allowedRecipient || card.sentUnder) ? (
+            <div className="text-caption text-[var(--text-tertiary)]">
+              {card.allowedRecipient
+                ? isZh
+                  ? `之后从此电脑发给 ${displayName} 的消息将不再询问`
+                  : `Later messages to ${displayName} from this Mac won't ask`
+                : isZh
+                  ? `已按 ${card.machineLabel} 上的免确认规则直接发送`
+                  : `Delivered automatically under the allowlist configured on ${card.machineLabel}`}
+            </div>
+          ) : null}
+          {state === "failed" && card.sendError ? (
+            <div
+              className="flex items-center gap-1.5 text-caption text-[var(--status-danger-fg)]"
+              role="alert"
+            >
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>{card.sendError}</span>
+            </div>
+          ) : null}
+          {state === "unknown" ? (
+            <div className="flex items-center gap-2 pt-1" data-testid="imessage-refresh-only-bar">
+              <Button
+                variant="secondary"
+                size="xs"
+                loading={busy}
+                disabled={disabled}
+                leftIcon={<RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />}
+                onClick={() => void runGuarded(async () => onActOnIMessageSend?.("refresh"))}
+              >
+                {isZh ? "刷新状态" : "Refresh status"}
+              </Button>
+            </div>
+          ) : null}
+        </Card>
+      );
+    }
+
+    return (
+      <Card
+        accentStripe="warning"
+        className="p-4 space-y-3"
+        data-testid="card-imessage-send"
+        data-card-state={state}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && !busy && !isSending && !disabled) {
+            void runGuarded(async () => onActOnIMessageSend?.("cancel"));
+          }
+        }}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <MessageCircle className="w-5 h-5 text-emerald-500 shrink-0" strokeWidth={2.25} />
+            <div className="text-h3 text-[var(--text-primary)] truncate">
+              {isZh ? "确认发送这条信息？" : "Send this message?"}
+            </div>
+          </div>
+          <Badge tone={badgeTone} dot>
+            {badgeLabel}
+          </Badge>
+        </div>
+
+        <div className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-3 text-body-sm space-y-2">
+          <div className="flex items-baseline gap-2">
+            <span className="text-[var(--text-tertiary)] shrink-0">{isZh ? "发给" : "To"}</span>
+            <span className="font-medium text-[var(--text-primary)]">{displayName}</span>
+            {card.recipientName && card.to ? (
+              <span className="text-caption text-[var(--text-secondary)] font-mono" dir="ltr">
+                {card.to}
+              </span>
+            ) : null}
+          </div>
+
+          {card.text ? (
+            <div
+              className="rounded-lg bg-emerald-500/12 border border-emerald-500/20 px-3 py-2 text-[var(--text-primary)] whitespace-pre-wrap"
+              dir="auto"
+            >
+              {card.text}
+            </div>
+          ) : null}
+
+          {card.attachments.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5 pt-0.5">
+              {card.attachments.map((att, i) => (
+                <span
+                  key={`${att.assetId || att.fileName}-${i}`}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-caption text-[var(--text-secondary)]"
+                >
+                  <Paperclip className="w-3 h-3 shrink-0" />
+                  <span className="truncate max-w-[180px]">{att.fileName}</span>
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          <div className="text-caption text-[var(--text-tertiary)]">
+            {isZh
+              ? `将通过 ${card.machineLabel} 发送`
+              : `Outbound delivery will run through ${card.machineLabel}`}
+          </div>
+        </div>
+
+        {(errorText || card.sendError) && (
+          <div
+            className="flex items-center gap-1.5 text-caption text-[var(--status-danger-fg)]"
+            role="alert"
+          >
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span>{errorText || card.sendError}</span>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="primary"
+            size="sm"
+            loading={busy || isSending}
+            disabled={disabled || isSending}
+            leftIcon={<Check strokeWidth={2} />}
+            onClick={() => void runGuarded(async () => onActOnIMessageSend?.("send"))}
+            data-testid="imessage-send-btn"
+          >
+            {isSending ? (isZh ? "发送中…" : "Sending…") : isZh ? "发送" : "Send"}
+          </Button>
+          {card.allowable && card.to ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={busy || isSending || disabled}
+              onClick={() => void runGuarded(async () => onActOnIMessageSend?.("allow"))}
+              data-testid="imessage-allow-btn"
+            >
+              {isZh ? `始终允许 ${displayName}` : `Always allow ${displayName}`}
+            </Button>
+          ) : null}
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={busy || isSending || disabled}
+            onClick={() => void runGuarded(async () => onActOnIMessageSend?.("cancel"))}
+            data-testid="imessage-cancel-btn"
+          >
+            {isZh ? "丢弃" : "Discard"}
+          </Button>
+        </div>
+      </Card>
+    );
+  }
 
   if (card.kind === "external_draft") {
     const state: ExternalDraftCardState =

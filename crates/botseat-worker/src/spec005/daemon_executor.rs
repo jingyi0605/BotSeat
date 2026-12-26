@@ -1064,6 +1064,208 @@ impl CustomToolHandler for ChannelSendToUserHandler {
             }
             return Ok(Some(ToolExecutionOutput::text(raw_text)));
         }
+        // `FetchIMessageAttachment` returns images inline as multimodal frames and saves non-image
+        // attachments into the active sandbox so large binary base64 blobs never bloat model context.
+        if tool_name == "FetchIMessageAttachment"
+            && self
+                .internal_descriptors
+                .iter()
+                .any(|t| t.name == "FetchIMessageAttachment")
+        {
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to invoke FetchIMessageAttachment",
+                ));
+            };
+            let raw_text = client
+                .call_tool(&self.internal_ctx, "FetchIMessageAttachment", args)
+                .await?;
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw_text)
+                && let Some(res_obj) = parsed.get_mut("result").and_then(Value::as_object_mut)
+            {
+                let mime = res_obj
+                    .get("mime")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream")
+                    .to_owned();
+                let b64 = res_obj
+                    .remove("bytesBase64")
+                    .and_then(|v| v.as_str().map(str::to_owned));
+                if let Some(data_b64) = b64.filter(|s| !s.is_empty()) {
+                    let normalized_mime = mime.trim().to_ascii_lowercase();
+                    let inline_mime = match normalized_mime.as_str() {
+                        "image/png" => Some("image/png"),
+                        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+                        "image/webp" => Some("image/webp"),
+                        "image/gif" => Some("image/gif"),
+                        _ => None,
+                    };
+                    if let Some(valid_mime) = inline_mime {
+                        let meta_text = serde_json::to_string(&parsed).unwrap_or(raw_text);
+                        return Ok(Some(ToolExecutionOutput::with_image(
+                            meta_text,
+                            botseat_messaging::gateway::MessageImage {
+                                mime_type: valid_mime.to_owned(),
+                                data_base64: data_b64,
+                            },
+                        )));
+                    }
+                    use base64::Engine as _;
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(data_b64.trim())
+                        .map_err(|e| {
+                            CoreError::unavailable(
+                                "attachment_decode_failed",
+                                format!("Invalid base64 attachment payload: {e}"),
+                            )
+                        })?;
+                    let raw_name = res_obj
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .unwrap_or("attachment.bin")
+                        .to_owned();
+                    res_obj.insert("byteSize".to_owned(), json!(decoded.len() as u64));
+                    if let Some(handle) = sandbox_handle {
+                        let safe_name: String = std::path::Path::new(&raw_name)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("attachment.bin")
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        let box_path = format!(
+                            "/home/box/sand-data/imessage-attachments/{}-{safe_name}",
+                            Uuid::now_v7().simple()
+                        );
+                        write_bytes_to_sandbox(
+                            sandbox,
+                            handle,
+                            &self.internal_ctx,
+                            &box_path,
+                            &decoded,
+                        )
+                        .await?;
+                        res_obj.insert("savedPath".to_owned(), json!(box_path));
+                        return Ok(Some(ToolExecutionOutput::text(
+                            serde_json::to_string(&parsed).unwrap_or(raw_text),
+                        )));
+                    }
+                    // No sandbox available: never dump raw binary base64 into model context.
+                    res_obj.insert("savedPath".to_owned(), Value::Null);
+                    res_obj.insert("error".to_owned(), json!("sandbox_required_for_attachment"));
+                    res_obj.insert(
+                        "message".to_owned(),
+                        json!(format!(
+                            "Attachment '{}' ({mime}, {} bytes) cannot be displayed inline and requires an active sandbox computer to save and inspect via ReadFile.",
+                            raw_name,
+                            decoded.len()
+                        )),
+                    );
+                    return Ok(Some(ToolExecutionOutput::text(
+                        serde_json::to_string(&parsed).unwrap_or_else(|_| {
+                            r#"{"ok":false,"error":"sandbox_required_for_attachment"}"#.to_owned()
+                        }),
+                    )));
+                }
+            }
+            return Ok(Some(ToolExecutionOutput::text(raw_text)));
+        }
+        // `SendIMessage` with `attachmentPaths` reads sandbox files before calling server so
+        // deliverables are frozen (SHA-256) prior to showing the owner's approval card.
+        if tool_name == "SendIMessage"
+            && let Some(handle) = sandbox_handle
+            && let Some(paths) = args
+                .get("attachmentPaths")
+                .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
+        {
+            if paths.len() > botseat_core::host_bridge::MESSAGES_SEND_MAX_FILES {
+                return Err(CoreError::validation(
+                    "imessage_send_invalid",
+                    format!(
+                        "Too many sandbox paths in attachmentPaths (maximum {}).",
+                        botseat_core::host_bridge::MESSAGES_SEND_MAX_FILES
+                    ),
+                ));
+            }
+            let mut staged = Vec::with_capacity(paths.len());
+            let mut total_bytes: usize = 0;
+            for p_val in paths {
+                let Some(box_path) = p_val.as_str().filter(|s| s.starts_with('/')) else {
+                    return Err(CoreError::validation(
+                        "imessage_send_invalid",
+                        "Each attachmentPath must be an absolute path inside the box",
+                    ));
+                };
+                let res = sandbox
+                    .fs_op(
+                        handle,
+                        &botseat_core::sandbox::SandboxFsOp::ReadFile {
+                            path: box_path.to_owned(),
+                        },
+                    )
+                    .await?;
+                if !res.ok {
+                    return Err(CoreError::not_found(
+                        "sandbox_read_failed",
+                        res.error.unwrap_or_else(|| {
+                            format!("Failed reading sandbox attachment '{box_path}'")
+                        }),
+                    ));
+                }
+                use base64::Engine as _;
+                let raw_bytes = if let Some(b64) = res.content_base64 {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64.trim())
+                        .map_err(|e| {
+                            CoreError::unavailable(
+                                "sandbox_read_failed",
+                                format!("Invalid base64 returned by sandbox ReadFile: {e}"),
+                            )
+                        })?
+                } else {
+                    res.content.unwrap_or_default().into_bytes()
+                };
+                total_bytes = total_bytes.saturating_add(raw_bytes.len());
+                if total_bytes > botseat_core::host_bridge::MESSAGES_SEND_MAX_BYTES {
+                    return Err(CoreError::validation(
+                        "imessage_attachments_too_large",
+                        "Combined sandbox attachments exceed the 25 MiB delivery ceiling.",
+                    ));
+                }
+                let file_name = std::path::Path::new(box_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("attachment.bin")
+                    .to_owned();
+                staged.push(json!({
+                    "fileName": file_name,
+                    "bytesBase64": base64::engine::general_purpose::STANDARD.encode(&raw_bytes),
+                }));
+            }
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to invoke SendIMessage",
+                ));
+            };
+            let mut forwarded = args.clone();
+            if let Some(obj) = forwarded.as_object_mut() {
+                obj.remove("attachmentPaths");
+                obj.insert("attachments".to_owned(), Value::Array(staged));
+            }
+            let out = client
+                .call_tool(&self.internal_ctx, "SendIMessage", &forwarded)
+                .await?;
+            return Ok(Some(ToolExecutionOutput::text(out)));
+        }
         // `CopyToBox` with an active sandbox pulls the staged host bytes from `botseat-server`
         // (up to 256 MiB), verifies SHA-256, and writes the file directly into the sandbox.
         if tool_name == "CopyToBox"
@@ -2171,6 +2373,30 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let live_has_sandbox = sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some();
         let live_supports_browser = live_has_sandbox && sandbox.supports_browser();
         let live_supports_screen = live_has_sandbox && sandbox.supports_screen();
+        // Spec 013.2 (`m7`): intentionally DB-only at Epoch freeze so brief Wi-Fi/relay reconnects
+        // never churn `FrozenToolPlan.has_messages` or bust the prompt prefix cache; authoritative
+        // live online status & `HostMachineGrant` enforcement still run at every tool invocation.
+        let live_has_messages = if existing_freeze.is_some() || internal_ctx.is_enterprise {
+            false
+        } else {
+            sqlx::query_scalar::<_, bool>(
+                r#"
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM host_machines
+                    WHERE owner_user_id = $1
+                      AND enabled = true
+                      AND device_kind = 'desktop'
+                      AND COALESCE((capabilities->'extensions'->'messages'->>'supported')::boolean, false) = true
+                      AND COALESCE((capabilities->'extensions'->'messages'->>'enabled')::boolean, false) = true
+                )
+                "#,
+            )
+            .bind(&bot.owner_user_id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(false)
+        };
 
         // Freeze or reuse the Epoch's deterministic tool plan so transient sandbox/capability
         // disconnects never mutate top-level `tools` mid-epoch.
@@ -2178,11 +2404,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .as_ref()
             .map(|pf| pf.tool_plan.clone())
             .unwrap_or_else(|| {
-                internal_ctx.to_frozen_tool_plan_with_caps(
+                internal_ctx.to_frozen_tool_plan_with_all_caps(
                     live_has_sandbox,
                     live_supports_browser,
                     live_supports_screen,
                     self.web_search.is_some(),
+                    live_has_messages,
                 )
             });
         let internal_plan =
@@ -2480,6 +2707,13 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         {
             tail_reminders.push(format!(
                 "<system_reminder>\n{one_shot_upd}\n</system_reminder>"
+            ));
+        }
+        if let Some(ref imessage_outcomes) = ambient.imessage_send_outcomes
+            && !imessage_outcomes.is_empty()
+        {
+            tail_reminders.push(format!(
+                "<system_reminder>\n{imessage_outcomes}\n</system_reminder>"
             ));
         }
 

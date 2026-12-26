@@ -110,28 +110,66 @@ function buildToolContracts(upstreamRev) {
   const rawRef = JSON.parse(readFileSync(refPath, "utf8"));
   const tools = {};
 
-  const DEFERRED_UNSUPPORTED_TOOLS = new Set([
-    "ChatItems",
-    "CheckIMessagePermissions",
-    "FetchIMessageAttachment",
-    "FindContacts",
-    "FindIMessageChats",
-    "IMessageActivity",
-    "ReadIMessages",
-    "SearchIMessages",
-    "SendIMessage",
-  ]);
+  const DEFERRED_UNSUPPORTED_TOOLS = new Set(["ReadIMessages"]);
 
   for (const [name, entry] of Object.entries(rawRef)) {
     // Skip legacy dynamic tool names that are replaced by FindTools/CallTool
     if (name === "GetDynamicTools" || name === "CallDynamicTool") continue;
-    // Skip intentionally deferred FP-093 (macOS iMessage) & FP-094 (macOS Contacts) tools
+    // Skip legacy unsupported alias tools
     if (DEFERRED_UNSUPPORTED_TOOLS.has(name)) continue;
     tools[name] = {
       name,
       description: normalizeModelVisibleText(entry.description || ""),
       inputSchema: normalizeDeep(entry.inputSchema || { type: "object", properties: {} }),
     };
+  }
+
+  // Spec 013.2: add optional `machineId` across all 8 macOS Messages/Contacts tools,
+  // expose `attachmentPaths` on `SendIMessage`, and align descriptions with BotSeat tool names.
+  const MESSAGES_AND_CONTACTS_TOOLS = [
+    "FindIMessageChats",
+    "ChatItems",
+    "SearchIMessages",
+    "IMessageActivity",
+    "FetchIMessageAttachment",
+    "CheckIMessagePermissions",
+    "FindContacts",
+    "SendIMessage",
+  ];
+  for (const toolName of MESSAGES_AND_CONTACTS_TOOLS) {
+    if (tools[toolName]?.inputSchema) {
+      if (!tools[toolName].inputSchema.properties) {
+        tools[toolName].inputSchema.properties = {};
+      }
+      tools[toolName].inputSchema.properties.machineId = {
+        type: "string",
+        description:
+          "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+      };
+    }
+  }
+  if (tools.FetchIMessageAttachment) {
+    tools.FetchIMessageAttachment.description =
+      "Fetch an attachment from a message in the owner's macOS Messages history. Inline images (PNG, JPEG, WebP, GIF; HEIC converted to JPEG) are returned for visual inspection; non-image files are saved to the active sandbox computer where you can inspect them with ReadFile. Fails for files over 100 MiB or attachments not yet downloaded locally.";
+  }
+  if (tools.CheckIMessagePermissions) {
+    tools.CheckIMessagePermissions.description =
+      "Check which macOS permissions are granted for the Messages and Contacts bridge without triggering system prompts: `fullDiskAccess` (reading history), `automation` (sending via Messages.app), and `contacts` (FindContacts). Call this after a `permission_denied` or `automation_denied` error to guide the owner to Settings -> Computer -> Messages. A declined approval card is not a permission error.";
+  }
+  if (tools.SendIMessage?.inputSchema?.properties) {
+    tools.SendIMessage.inputSchema.properties.attachmentPaths = {
+      type: "array",
+      minItems: 1,
+      maxItems: 10,
+      items: { type: "string", pattern: "^/" },
+      description:
+        "Optional list of 1-10 absolute sandbox file paths to attach (snapshotted before owner approval; max 25 MiB total).",
+    };
+    if (Array.isArray(tools.SendIMessage.inputSchema.required)) {
+      tools.SendIMessage.inputSchema.required = tools.SendIMessage.inputSchema.required.filter(
+        (k) => k !== "text"
+      );
+    }
   }
 
   // --- Product adaptations aligned with OutcomeGo/tool-contracts.ts & botseat-rs ---

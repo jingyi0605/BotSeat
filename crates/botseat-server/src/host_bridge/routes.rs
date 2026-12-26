@@ -17,10 +17,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use botseat_core::enums::HostDeviceKind;
 use botseat_core::host_bridge::{
     FileTransferCompleteResponse, FileTransferInitRequest, FileTransferInitResponse,
-    HostMachineCapabilities, HostMachineObserveItem, HostScreenCapability, HostScreenPermissions,
-    HostShellJobRequest, HostShellJobStatus, HostShellJobView, MAX_HOST_FILE_TRANSFER_BYTES,
-    MachineCleanupMode, SCREEN_STREAM_PROTOCOL, ScreenStreamMessage, validate_hardware_fingerprint,
-    validate_machine_label,
+    HostMachineCapabilities, HostMachineObserveItem, HostMessagesCapability, HostScreenCapability,
+    HostScreenPermissions, HostShellJobRequest, HostShellJobStatus, HostShellJobView,
+    MAX_HOST_FILE_TRANSFER_BYTES, MachineCleanupMode, SCREEN_STREAM_PROTOCOL, ScreenStreamMessage,
+    validate_hardware_fingerprint, validate_machine_label,
 };
 use botseat_core::models::HostMachine;
 use botseat_core::sha256_hex;
@@ -55,6 +55,10 @@ pub fn router() -> Router<AppState> {
             "/api/machines/{machine_id}",
             patch(patch_machine).delete(delete_machine),
         )
+        .route(
+            "/api/machines/{machine_id}/messages",
+            get(get_machine_messages_settings).patch(patch_machine_messages_settings),
+        )
         .route("/api/machines/cleanup", post(cleanup_machines))
         // Compatibility aliases matching OutcomeGo `/api/v0/server-settings/machines*`
         .route(
@@ -66,8 +70,17 @@ pub fn router() -> Router<AppState> {
             patch(patch_machine).delete(delete_machine),
         )
         .route(
+            "/api/server-settings/machines/{machine_id}/messages",
+            get(get_machine_messages_settings).patch(patch_machine_messages_settings),
+        )
+        .route(
             "/api/server-settings/machines/cleanup",
             post(cleanup_machines),
+        )
+        // `SendIMessage` approval card mutations (`FP-093`)
+        .route(
+            "/api/channel-messages/{message_id}/imessage-send",
+            post(crate::host_bridge::messages_send::post_mutate_imessage_send),
         )
         // Pure outbound machine relay channel (`FP-091`, device credential auth)
         .route("/api/machines/channel/connect", post(channel_connect))
@@ -177,6 +190,7 @@ pub struct HostMachinePublicView {
     pub online: bool,
     pub connected: bool,
     pub screen: String,
+    pub messages: String,
     pub capabilities: Value,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -208,6 +222,20 @@ fn build_public_machine_view(
             .to_owned()
     };
 
+    let messages = if is_enterprise {
+        caps.extensions.remove("messages");
+        caps.extensions.remove("contacts");
+        "unavailable".to_owned()
+    } else if m.device_kind != HostDeviceKind::Desktop {
+        "unsupported".to_owned()
+    } else {
+        caps.messages()
+            .as_ref()
+            .map(HostMessagesCapability::effective_status)
+            .unwrap_or("unsupported")
+            .to_owned()
+    };
+
     HostMachinePublicView {
         id: m.id,
         machine_id: m.machine_id,
@@ -220,6 +248,7 @@ fn build_public_machine_view(
         online: effective_online,
         connected: effective_online,
         screen,
+        messages,
         capabilities: serde_json::to_value(&caps).unwrap_or_else(|_| json!({})),
         last_seen_at: m.last_seen_at,
         created_at: m.created_at,
@@ -877,6 +906,8 @@ pub struct ChannelHeartbeatRequest {
     pub label: Option<String>,
     #[serde(default)]
     pub screen: Option<ScreenHeartbeatInput>,
+    #[serde(default)]
+    pub messages: Option<HostMessagesCapability>,
 }
 
 /// `POST /api/v0/machines/channel/heartbeat`
@@ -892,8 +923,12 @@ pub async fn channel_heartbeat(
         .touch_activity(machine.machine_id, conn_id)
         .await;
 
-    let updated_caps =
-        build_updated_capabilities(&machine, req.screen.as_ref(), state.config.is_enterprise());
+    let (updated_caps, messages_toggled) = build_updated_capabilities(
+        &machine,
+        req.screen.as_ref(),
+        req.messages.as_ref(),
+        state.config.is_enterprise(),
+    );
 
     if !state.config.is_enterprise()
         && let Some(ref scr) = req.screen
@@ -914,9 +949,13 @@ pub async fn channel_heartbeat(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let _ = HostMachineGrantsRepo::new(state.pool.clone())
+    let repo = HostMachineGrantsRepo::new(state.pool.clone());
+    let _ = repo
         .update_machine_heartbeat(machine.machine_id, label_ref, updated_caps.as_ref())
         .await;
+    if messages_toggled {
+        let _ = repo.clear_messages_send_rules(machine.machine_id).await;
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -930,6 +969,8 @@ pub struct ChannelPollRequest {
     pub label: Option<String>,
     #[serde(default)]
     pub screen: Option<ScreenHeartbeatInput>,
+    #[serde(default)]
+    pub messages: Option<HostMessagesCapability>,
     /// Optional bounded timeout override in ms (`100..=20_000`) for responsive clients/tests.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
@@ -944,8 +985,12 @@ pub async fn channel_poll(
     let (machine, conn_id) = authenticate_machine_channel(&state, &headers, true).await?;
     let cid = conn_id.expect("required");
 
-    let updated_caps =
-        build_updated_capabilities(&machine, req.screen.as_ref(), state.config.is_enterprise());
+    let (updated_caps, messages_toggled) = build_updated_capabilities(
+        &machine,
+        req.screen.as_ref(),
+        req.messages.as_ref(),
+        state.config.is_enterprise(),
+    );
     if !state.config.is_enterprise()
         && let Some(ref scr) = req.screen
         && !scr.enabled
@@ -965,9 +1010,13 @@ pub async fn channel_poll(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if label_ref.is_some() || updated_caps.is_some() {
-        let _ = HostMachineGrantsRepo::new(state.pool.clone())
+        let repo = HostMachineGrantsRepo::new(state.pool.clone());
+        let _ = repo
             .update_machine_heartbeat(machine.machine_id, label_ref, updated_caps.as_ref())
             .await;
+        if messages_toggled {
+            let _ = repo.clear_messages_send_rules(machine.machine_id).await;
+        }
     }
 
     let override_timeout = req
@@ -1610,6 +1659,15 @@ pub async fn internal_bridge_capabilities(
         return Err(ApiError::forbidden(
             "screen_space_unsupported",
             "Screen control of the user's computer is not available in an enterprise space.",
+        ));
+    }
+    if state.config.is_enterprise()
+        && (botseat_core::host_bridge::DESKTOP_MESSAGES_TOOLS.contains(&tool)
+            || tool == botseat_core::host_bridge::MESSAGES_SEND_FILES_TOOL)
+    {
+        return Err(ApiError::forbidden(
+            "enterprise_messages_forbidden",
+            "Personal macOS Messages and Contacts integration is not available in enterprise spaces.",
         ));
     }
 
@@ -2465,30 +2523,143 @@ pub async fn decide_host_action_approval(
 }
 
 // ---------------------------------------------------------------------------
+// Per-machine macOS Messages allowlist & auto-send settings (`FP-093`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchMachineMessagesRequest {
+    #[serde(default)]
+    pub send_without_asking: Option<bool>,
+    #[serde(default)]
+    pub remove_recipient: Option<String>,
+}
+
+/// `GET /api/v0/machines/{machine_id}/messages`
+pub async fn get_machine_messages_settings(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(machine_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    if state.config.is_enterprise() {
+        return Err(ApiError::forbidden(
+            "enterprise_messages_forbidden",
+            "Personal macOS Messages settings are not available in enterprise spaces.",
+        ));
+    }
+    let repo = HostMachineGrantsRepo::new(state.pool.clone());
+    let machine = repo
+        .get_host_machine_by_machine_id(machine_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("machine_not_found", "Computer not found"))?;
+    if machine.owner_user_id != auth.user_id {
+        return Err(ApiError::forbidden(
+            "machine_owner_forbidden",
+            "Computer does not belong to current user",
+        ));
+    }
+    let settings = repo
+        .get_messages_settings(machine.machine_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("machine_not_found", "Computer not found"))?;
+    Ok(Json(
+        serde_json::to_value(settings).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+/// `PATCH /api/v0/machines/{machine_id}/messages`
+pub async fn patch_machine_messages_settings(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(machine_id): Path<Uuid>,
+    Json(req): Json<PatchMachineMessagesRequest>,
+) -> ApiResult<Json<Value>> {
+    if state.config.is_enterprise() {
+        return Err(ApiError::forbidden(
+            "enterprise_messages_forbidden",
+            "Personal macOS Messages settings are not available in enterprise spaces.",
+        ));
+    }
+    let repo = HostMachineGrantsRepo::new(state.pool.clone());
+    let machine = repo
+        .get_host_machine_by_machine_id(machine_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("machine_not_found", "Computer not found"))?;
+    if machine.owner_user_id != auth.user_id {
+        return Err(ApiError::forbidden(
+            "machine_owner_forbidden",
+            "Computer does not belong to current user",
+        ));
+    }
+    let caps: HostMachineCapabilities =
+        serde_json::from_value(machine.capabilities.clone()).unwrap_or_default();
+    let msg_enabled = caps.messages().is_some_and(|m| m.supported && m.enabled);
+    if req.send_without_asking == Some(true) && !msg_enabled {
+        return Err(ApiError::conflict(
+            "messages_off",
+            "Enable Messages on this Mac before changing auto-send rules.",
+        ));
+    }
+    let updated = repo
+        .update_messages_settings(
+            machine.machine_id,
+            req.send_without_asking,
+            req.remove_recipient.as_deref(),
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("machine_not_found", "Computer not found"))?;
+    Ok(Json(
+        serde_json::to_value(updated).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
 fn build_updated_capabilities(
     machine: &HostMachine,
     screen_input: Option<&ScreenHeartbeatInput>,
+    messages_input: Option<&HostMessagesCapability>,
     is_enterprise: bool,
-) -> Option<Value> {
-    let scr = screen_input?;
-    if is_enterprise {
-        // Enterprise space strictly ignores `screen` heartbeat updates!
-        return None;
+) -> (Option<Value>, bool) {
+    if screen_input.is_none() && messages_input.is_none() {
+        return (None, false);
     }
     let mut caps: HostMachineCapabilities =
         serde_json::from_value(machine.capabilities.clone()).unwrap_or_default();
-    caps.screen = Some(HostScreenCapability {
-        enabled: scr.enabled,
-        permissions: HostScreenPermissions {
-            screen_recording: scr.screen_recording,
-            accessibility: scr.accessibility,
-        },
-        routes_ready: scr.routes_ready,
-    });
-    serde_json::to_value(&caps).ok()
+    let mut changed = false;
+    let mut messages_toggled = false;
+
+    if let Some(scr) = screen_input
+        && !is_enterprise
+    {
+        caps.screen = Some(HostScreenCapability {
+            enabled: scr.enabled,
+            permissions: HostScreenPermissions {
+                screen_recording: scr.screen_recording,
+                accessibility: scr.accessibility,
+            },
+            routes_ready: scr.routes_ready,
+        });
+        changed = true;
+    }
+
+    if let Some(msg) = messages_input
+        && !is_enterprise
+    {
+        let prev_enabled = caps.messages().map(|m| m.enabled);
+        if prev_enabled.is_some_and(|prev| prev != msg.enabled) {
+            messages_toggled = true;
+        }
+        caps.set_messages(msg.clone());
+        changed = true;
+    }
+
+    if !changed {
+        return (None, false);
+    }
+    (serde_json::to_value(&caps).ok(), messages_toggled)
 }
 
 fn generate_machine_credential() -> ApiResult<String> {

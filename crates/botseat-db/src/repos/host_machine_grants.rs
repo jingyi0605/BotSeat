@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, HashSet};
 
 use botseat_core::CoreError;
 use botseat_core::enums::{ApprovalKind, ApprovalStatus, HostDeviceKind};
-use botseat_core::host_bridge::MachineCleanupMode;
+use botseat_core::host_bridge::{
+    HostMachineCapabilities, MachineCleanupMode, MachineMessagesSettingsView,
+    MessagesAllowedRecipientView, normalize_messages_recipient_key,
+};
 use botseat_core::models::{ApprovalRequest, HostMachine, HostMachineGrant};
 use botseat_core::network_policy::BrowserNetworkSettings;
 use botseat_core::new_uuid_v7;
@@ -995,6 +998,29 @@ impl HostMachineGrantsRepo {
         row.as_ref().map(row_to_approval).transpose()
     }
 
+    pub async fn get_approval_by_id(
+        &self,
+        approval_id: Uuid,
+        owner_user_id: &str,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, owner_user_id, bot_id, run_id, channel_id, message_id,
+                   source_call_id, status, policy_version, read_lease_digest,
+                   request_payload, decision_payload, expires_at, decided_at, consumed_at,
+                   created_at, updated_at
+            FROM approval_requests
+            WHERE id = $1
+              AND owner_user_id = $2
+            "#,
+        )
+        .bind(approval_id)
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
     pub async fn get_host_action_approval(
         &self,
         approval_id: Uuid,
@@ -1083,6 +1109,197 @@ impl HostMachineGrantsRepo {
         .await?;
         Ok(exists)
     }
+
+    /// Read a host machine's Messages auto-send setting and allowed recipients list (`FP-093`).
+    pub async fn get_messages_settings(
+        &self,
+        machine_id: Uuid,
+    ) -> Result<Option<MachineMessagesSettingsView>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT capabilities, messages_send_without_asking, messages_allowed_recipients
+            FROM host_machines
+            WHERE machine_id = $1
+            "#,
+        )
+        .bind(machine_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let caps_json: Value = row.try_get("capabilities")?;
+        let caps: HostMachineCapabilities = serde_json::from_value(caps_json).unwrap_or_default();
+        let msg_cap = caps.messages().unwrap_or_default();
+        let send_without_asking: bool = row.try_get("messages_send_without_asking")?;
+        let raw_list: Value = row.try_get("messages_allowed_recipients")?;
+        let allowed_recipients: Vec<MessagesAllowedRecipientView> =
+            serde_json::from_value(raw_list).unwrap_or_default();
+
+        Ok(Some(MachineMessagesSettingsView {
+            machine_id,
+            messages_supported: msg_cap.supported,
+            messages_enabled: msg_cap.enabled,
+            send_without_asking,
+            allowed_recipients,
+        }))
+    }
+
+    /// Update `messages_send_without_asking` and/or remove an allowed recipient for `machine_id`.
+    pub async fn update_messages_settings(
+        &self,
+        machine_id: Uuid,
+        send_without_asking: Option<bool>,
+        remove_recipient: Option<&str>,
+    ) -> Result<Option<MachineMessagesSettingsView>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            r#"
+            SELECT messages_send_without_asking, messages_allowed_recipients
+            FROM host_machines
+            WHERE machine_id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(machine_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+
+        let mut flag: bool = row.try_get("messages_send_without_asking")?;
+        if let Some(next_flag) = send_without_asking {
+            flag = next_flag;
+        }
+        let raw_list: Value = row.try_get("messages_allowed_recipients")?;
+        let mut list: Vec<MessagesAllowedRecipientView> =
+            serde_json::from_value(raw_list).unwrap_or_default();
+        if let Some(raw_rec) = remove_recipient {
+            let norm = normalize_messages_recipient_key(raw_rec);
+            list.retain(|entry| entry.recipient != raw_rec && entry.recipient != norm);
+        }
+        let next_json = serde_json::to_value(&list).unwrap_or_else(|_| serde_json::json!([]));
+
+        sqlx::query(
+            r#"
+            UPDATE host_machines
+            SET messages_send_without_asking = $2,
+                messages_allowed_recipients = $3,
+                updated_at = now()
+            WHERE machine_id = $1
+            "#,
+        )
+        .bind(machine_id)
+        .bind(flag)
+        .bind(&next_json)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.get_messages_settings(machine_id).await
+    }
+
+    /// Return `true` when sending via `machine_id` (optionally to `recipient`) skips the approval card.
+    pub async fn is_messages_send_allowed(
+        &self,
+        machine_id: Uuid,
+        recipient: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT capabilities, messages_send_without_asking, messages_allowed_recipients
+            FROM host_machines
+            WHERE machine_id = $1 AND enabled = true
+            "#,
+        )
+        .bind(machine_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let caps_json: Value = row.try_get("capabilities")?;
+        let caps: HostMachineCapabilities = serde_json::from_value(caps_json).unwrap_or_default();
+        let msg_cap = caps.messages().unwrap_or_default();
+        if !msg_cap.supported || !msg_cap.enabled {
+            return Ok(false);
+        }
+        let send_without_asking: bool = row.try_get("messages_send_without_asking")?;
+        if send_without_asking {
+            return Ok(true);
+        }
+        let Some(rec) = recipient else {
+            return Ok(false);
+        };
+        let key = normalize_messages_recipient_key(rec);
+        let raw_list: Value = row.try_get("messages_allowed_recipients")?;
+        let list: Vec<MessagesAllowedRecipientView> =
+            serde_json::from_value(raw_list).unwrap_or_default();
+        Ok(list.iter().any(|entry| entry.recipient == key))
+    }
+
+    /// Upsert an allowed recipient handle for `machine_id`.
+    pub async fn allow_messages_recipient(
+        &self,
+        machine_id: Uuid,
+        recipient: &str,
+        recipient_name: Option<&str>,
+    ) -> Result<(), DbError> {
+        let key = normalize_messages_recipient_key(recipient);
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT messages_allowed_recipients FROM host_machines WHERE machine_id = $1 FOR UPDATE",
+        )
+        .bind(machine_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(());
+        };
+        let raw_list: Value = row.try_get("messages_allowed_recipients")?;
+        let mut list: Vec<MessagesAllowedRecipientView> =
+            serde_json::from_value(raw_list).unwrap_or_default();
+        if let Some(existing) = list.iter_mut().find(|e| e.recipient == key) {
+            if let Some(name) = recipient_name {
+                existing.recipient_name = Some(name.to_owned());
+            }
+        } else {
+            list.push(MessagesAllowedRecipientView {
+                recipient: key,
+                recipient_name: recipient_name.map(str::to_owned),
+            });
+        }
+        let next_json = serde_json::to_value(&list).unwrap_or_else(|_| serde_json::json!([]));
+        sqlx::query(
+            "UPDATE host_machines SET messages_allowed_recipients = $2, updated_at = now() WHERE machine_id = $1",
+        )
+        .bind(machine_id)
+        .bind(&next_json)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Clear all auto-send rules (`messages_send_without_asking = false` and all allowed recipients)
+    /// when a host flips its Messages toggle (`requirements.md` 需求 4.7).
+    pub async fn clear_messages_send_rules(&self, machine_id: Uuid) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE host_machines
+            SET messages_send_without_asking = false,
+                messages_allowed_recipients = '[]'::jsonb,
+                updated_at = now()
+            WHERE machine_id = $1
+            "#,
+        )
+        .bind(machine_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 pub fn has_real_hardware_fingerprint(fp: &str) -> bool {
@@ -1153,18 +1370,12 @@ fn row_to_grant(r: &sqlx::postgres::PgRow) -> Result<HostMachineGrant, DbError> 
 
 fn row_to_approval(r: &sqlx::postgres::PgRow) -> Result<ApprovalRequest, DbError> {
     let kind_str: String = r.try_get("kind")?;
-    let kind = match kind_str.as_str() {
-        "host_action" => ApprovalKind::HostAction,
-        "bitwarden_read" => ApprovalKind::BitwardenRead,
-        "computer_network_policy" => ApprovalKind::ComputerNetworkPolicy,
-        "external_draft" => ApprovalKind::ExternalDraft,
-        other => {
-            return Err(DbError::Core(CoreError::validation(
-                "corrupt_approval_kind",
-                format!("Unknown approval kind '{other}'"),
-            )));
-        }
-    };
+    let kind: ApprovalKind = kind_str.parse().map_err(|_| {
+        DbError::Core(CoreError::validation(
+            "corrupt_approval_kind",
+            format!("Unknown approval kind '{kind_str}'"),
+        ))
+    })?;
     let status_str: String = r.try_get("status")?;
     let status = match status_str.as_str() {
         "verification_pending" => ApprovalStatus::VerificationPending,

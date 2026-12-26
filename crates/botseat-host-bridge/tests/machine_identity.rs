@@ -191,13 +191,14 @@ fn action_receipts_enforce_three_state_idempotency_and_crash_recovery() {
 }
 
 #[tokio::test]
-async fn capabilities_extensibility_rejects_deferred_imessage_and_contacts() {
+async fn capabilities_extensibility_rejects_unregistered_tools_and_supports_messages_registration()
+{
     let dispatcher = Arc::new(HostBridgeDispatcher::new());
-    for deferred in ["SendIMessage", "ReadIMessages", "FindContacts"] {
+    for unregistered in ["SendIMessage", "ReadIMessages", "FindContacts"] {
         let err = dispatcher
             .dispatch_capability(
                 &CapabilityDispatchRequest {
-                    tool: deferred.to_owned(),
+                    tool: unregistered.to_owned(),
                     bot_id: "bot-1".to_owned(),
                     call_id: Uuid::now_v7().to_string(),
                     machine_id: None,
@@ -210,4 +211,33 @@ async fn capabilities_extensibility_rejects_deferred_imessage_and_contacts() {
             .unwrap_err();
         assert_eq!(err.code(), "capability_unsupported");
     }
+
+    // When a non-macOS host registers the handler, it reports explicit platform unsupported
+    let mut non_mac_dispatcher = HostBridgeDispatcher::new();
+    let non_mac_handler = Arc::new(botseat_host_bridge::MacMessagesCapabilityHandler::new(
+        botseat_host_bridge::MessagesBridgeConfig {
+            platform_supported: false,
+        },
+        true,
+        Arc::new(botseat_host_bridge::MessagesAccess::system_default(vec![])),
+        Arc::new(botseat_host_bridge::messages::MacMessages::system_default()),
+        Arc::new(botseat_host_bridge::messages::MacContacts::system_default()),
+        None,
+    ));
+    non_mac_handler.register_all(&mut non_mac_dispatcher);
+    let err = non_mac_dispatcher
+        .dispatch_capability(
+            &CapabilityDispatchRequest {
+                tool: "FindContacts".to_owned(),
+                bot_id: "bot-1".to_owned(),
+                call_id: Uuid::now_v7().to_string(),
+                machine_id: None,
+                arguments: json!({"query": "Alex"}),
+                idempotent_side_effect: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "messages_platform_unsupported");
 }

@@ -330,7 +330,7 @@ impl Spec011HandoverRepo {
         .await?
         .rows_affected();
 
-        // 7. Expire pending approval_requests (Bitwarden, network policy, external drafts, host)
+        // 7. Expire pending approval_requests (Bitwarden, network policy, external drafts, host, imessage)
         let expired_approvals = sqlx::query(
             r#"
             UPDATE approval_requests
@@ -345,6 +345,21 @@ impl Spec011HandoverRepo {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+
+        // 7b. Revoke bot-scoped host_machine_grants so a handed-over bot cannot access the previous owner's devices
+        sqlx::query(
+            r#"
+            UPDATE host_machine_grants
+            SET revoked_at = now(),
+                updated_at = now()
+            WHERE scope_type = 'bot'
+              AND scope_id = $1::text
+              AND revoked_at IS NULL
+            "#,
+        )
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await?;
 
         // 8. End active voice_sessions
         let ended_voice_sessions = sqlx::query(

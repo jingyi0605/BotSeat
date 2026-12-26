@@ -5,6 +5,7 @@
 pub mod browser_network_service;
 pub mod grants;
 pub mod host_jobs;
+pub mod messages_send;
 pub mod relay;
 pub mod routes;
 pub mod screen_stream;

@@ -39,6 +39,7 @@ import type {
   ActivityLogOp,
   ActivityLogTask,
   ActivityLogTaskDetail,
+  ActivityPendingApproval,
   ChannelActivityRun,
   ChatStopResult,
   ChannelDetailSnapshot,
@@ -401,6 +402,67 @@ export function mapMetadataToInteractiveCard(
     };
   }
 
+  if (metaType === "imessage-send") {
+    const rawIm = asOptionalRecord(meta.imessage);
+    const rawState = typeof meta.cardState === "string" ? meta.cardState : "pending";
+    const validStates: ReadonlySet<string> = new Set([
+      "pending",
+      "sending",
+      "sent",
+      "failed",
+      "unknown",
+      "dismissed",
+    ]);
+    const cardState = (validStates.has(rawState) ? rawState : "pending") as
+      | "pending"
+      | "sending"
+      | "sent"
+      | "failed"
+      | "unknown"
+      | "dismissed";
+    const to = typeof rawIm?.to === "string" ? rawIm.to : null;
+    const recipientName =
+      typeof rawIm?.recipientName === "string" && rawIm.recipientName
+        ? rawIm.recipientName
+        : null;
+    const recipientLabel =
+      typeof rawIm?.recipientLabel === "string" && rawIm.recipientLabel
+        ? rawIm.recipientLabel
+        : recipientName ?? to ?? "Group chat";
+    const rawAtts = Array.isArray(rawIm?.attachments) ? rawIm.attachments : [];
+    const attachments = rawAtts
+      .map((a) => asOptionalRecord(a))
+      .filter((a): a is Record<string, unknown> => Boolean(a))
+      .map((a) => ({
+        assetId: typeof a.assetId === "string" ? a.assetId : "",
+        fileName: typeof a.fileName === "string" ? a.fileName : "attachment",
+        byteSize: typeof a.byteSize === "number" ? a.byteSize : 0,
+      }));
+    return {
+      kind: "imessage_send",
+      cardId: messageId,
+      approvalId: typeof meta.approvalId === "string" ? meta.approvalId : null,
+      cardState,
+      text: typeof rawIm?.text === "string" ? rawIm.text : "",
+      to,
+      chatId: typeof rawIm?.chatId === "string" ? rawIm.chatId : null,
+      service: typeof rawIm?.service === "string" ? rawIm.service : null,
+      recipientName,
+      recipientLabel,
+      machineId: typeof rawIm?.machineId === "string" ? rawIm.machineId : null,
+      machineLabel:
+        typeof rawIm?.machineLabel === "string" && rawIm.machineLabel
+          ? rawIm.machineLabel
+          : "Mac",
+      allowable: rawIm?.allowable === true,
+      attachments,
+      allowedRecipient:
+        typeof meta.allowedRecipient === "string" ? meta.allowedRecipient : null,
+      sentUnder: meta.sentUnder === true,
+      sendError: typeof meta.sendError === "string" ? meta.sendError : null,
+    };
+  }
+
   if (metaType === "plugin-tool-write") {
     const rawState = typeof meta.cardState === "string" ? meta.cardState : "pending";
     const cardState =
@@ -520,6 +582,13 @@ export interface WorkspaceApi {
   getBotActivityTasks?(botId: string): Promise<ActivityLogTask[]>;
   /** Ordered steps (tool calls) of one run. */
   getActivityTaskDetail?(taskId: string): Promise<ActivityLogTaskDetail>;
+  /** Pending approval items for one bot (including `imessage_send`). */
+  getBotPendingApprovals?(botId: string): Promise<ActivityPendingApproval[]>;
+  /** Approve or reject an Activity Panel approval item. */
+  decideActivityApproval?(
+    approvalId: string,
+    action: "approve" | "reject",
+  ): Promise<{ id: string; status: string; kind?: string }>;
   search(query: string): Promise<SearchResponse>;
   pollEvents(after: string, waitMs?: number, signal?: AbortSignal): Promise<WireProductEvent[]>;
 
@@ -585,6 +654,16 @@ export interface WorkspaceApi {
     action: "save" | "send" | "cancel" | "refresh" | "approval",
     draft?: ExternalDraftContent,
   ): Promise<{ detail: ChannelDetailSnapshot; cardState?: ExternalDraftCardState }>;
+  actOnIMessageSend?(
+    channelId: string,
+    messageId: string,
+    action: "send" | "allow" | "cancel" | "refresh",
+  ): Promise<{ detail: ChannelDetailSnapshot; cardState?: string; sendError?: string | null }>;
+  getMachineMessagesSettings?(machineId: string): Promise<import("./types").MachineMessagesSettingsView>;
+  updateMachineMessagesSettings?(
+    machineId: string,
+    patch: { sendWithoutAsking?: boolean; removeRecipient?: string },
+  ): Promise<import("./types").MachineMessagesSettingsView>;
   submitChannelSecret(
     channelId: string,
     messageId: string,
@@ -1323,6 +1402,40 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.activityTasks("groups", channelId);
   }
 
+  async getBotPendingApprovals(botId: string): Promise<ActivityPendingApproval[]> {
+    const raw = await this.request<{ approvals?: unknown[] }>(
+      `/api/v0/activity/panel/bots/${encodeURIComponent(botId)}`,
+      { method: "GET" },
+    );
+    const list = Array.isArray(raw?.approvals) ? raw.approvals : [];
+    return list
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
+      .map((rec) => ({
+        id: String(rec.id ?? ""),
+        kind: String(rec.kind ?? ""),
+        status: String(rec.status ?? "pending"),
+        title: String(rec.title ?? "Approval required"),
+        preview: String(rec.preview ?? ""),
+        recipient: typeof rec.recipient === "string" ? rec.recipient : undefined,
+        detail: typeof rec.detail === "string" ? rec.detail : undefined,
+        bodyPreview: typeof rec.bodyPreview === "string" ? rec.bodyPreview : undefined,
+        messageId: typeof rec.messageId === "string" ? rec.messageId : undefined,
+        channelId: typeof rec.channelId === "string" ? rec.channelId : undefined,
+        createdAt: typeof rec.createdAt === "string" ? rec.createdAt : undefined,
+      }))
+      .filter((a) => a.id.length > 0);
+  }
+
+  async decideActivityApproval(
+    approvalId: string,
+    action: "approve" | "reject",
+  ): Promise<{ id: string; status: string; kind?: string }> {
+    return this.request<{ id: string; status: string; kind?: string }>(
+      `/api/v0/activity/panel/approvals/${encodeURIComponent(approvalId)}/${action}`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+  }
+
   private async activityTasks(scope: "bots" | "groups", id: string): Promise<ActivityLogTask[]> {
     const raw = await this.request<{ today?: unknown[]; earlier?: unknown[] }>(
       `/api/v0/activity/panel/${scope}/${encodeURIComponent(id)}`,
@@ -1879,6 +1992,47 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
     const detail = await this.getChannelDetail(channelId);
     return { detail, cardState: resp?.cardState };
+  }
+
+  async actOnIMessageSend(
+    channelId: string,
+    messageId: string,
+    action: "send" | "allow" | "cancel" | "refresh",
+  ): Promise<{ detail: ChannelDetailSnapshot; cardState?: string; sendError?: string | null }> {
+    const resp = await this.request<{
+      message?: { metadata?: Record<string, unknown> };
+    }>(`/api/v0/channel-messages/${encodeURIComponent(messageId)}/imessage-send`, {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+    const detail = await this.getChannelDetail(channelId);
+    const meta = resp?.message?.metadata;
+    return {
+      detail,
+      cardState: typeof meta?.cardState === "string" ? meta.cardState : undefined,
+      sendError: typeof meta?.sendError === "string" ? meta.sendError : null,
+    };
+  }
+
+  async getMachineMessagesSettings(
+    machineId: string,
+  ): Promise<import("./types").MachineMessagesSettingsView> {
+    return this.request<import("./types").MachineMessagesSettingsView>(
+      `/api/v0/machines/${encodeURIComponent(machineId)}/messages`,
+    );
+  }
+
+  async updateMachineMessagesSettings(
+    machineId: string,
+    patch: { sendWithoutAsking?: boolean; removeRecipient?: string },
+  ): Promise<import("./types").MachineMessagesSettingsView> {
+    return this.request<import("./types").MachineMessagesSettingsView>(
+      `/api/v0/machines/${encodeURIComponent(machineId)}/messages`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    );
   }
 
   async submitChannelSecret(

@@ -32,6 +32,8 @@ pub struct DesktopPrefs {
     #[serde(default)]
     pub host_screen_enabled: bool,
     #[serde(default)]
+    pub host_messages_enabled: bool,
+    #[serde(default)]
     pub local_computer_control: std::collections::BTreeMap<String, i64>,
 }
 
@@ -63,6 +65,7 @@ impl Default for DesktopPrefs {
             tray_close_notified: false,
             update_track: default_update_track(),
             host_screen_enabled: false,
+            host_messages_enabled: false,
             local_computer_control: Default::default(),
         }
     }
@@ -80,6 +83,7 @@ pub struct DesktopPrefsPatch {
     pub tray_close_notified: Option<bool>,
     pub update_track: Option<String>,
     pub host_screen_enabled: Option<bool>,
+    pub host_messages_enabled: Option<bool>,
     pub local_computer_control: Option<std::collections::BTreeMap<String, i64>>,
 }
 
@@ -154,6 +158,9 @@ impl PrefsStore {
         }
         if let Some(enabled) = patch.host_screen_enabled {
             guard.host_screen_enabled = enabled;
+        }
+        if let Some(enabled) = patch.host_messages_enabled {
+            guard.host_messages_enabled = enabled;
         }
         if let Some(scopes) = patch.local_computer_control {
             guard.local_computer_control = scopes;
