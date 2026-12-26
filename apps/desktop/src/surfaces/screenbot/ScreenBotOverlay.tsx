@@ -25,6 +25,7 @@ import {
 } from "./image-editor-engine";
 import { Mascot, type MascotHandle } from "./Mascot";
 import { ScreenBotImageEditor } from "./ScreenBotImageEditor";
+import { canDeriveShot, deriveShot, type ShotDerivativeBlobs } from "./shot-derivatives";
 import {
   clamp,
   easeInCubic,
@@ -109,7 +110,6 @@ const POSITION_KEY = "botseat:screenbot:position";
 const BOT_KEY = "botseat:screenbot:bot";
 const SENT_PILL_MS = 2_600;
 const SPARKS = 9;
-const THUMB_PIXELS = 312;
 const MAX_TEXT = 100_000;
 const INPUT_MIN = 22;
 const INPUT_MAX = 220;
@@ -201,56 +201,75 @@ const fitInside = (rect: Rect, scale: number, lift = 0): Rect => {
   };
 };
 
-const canvasBlob = (canvas: HTMLCanvasElement, type: string, quality?: number) =>
-  new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type, quality));
+let derivativeWorker: Worker | null | undefined;
+let derivativeRequestId = 0;
+
+/** One long-lived worker builds every shot's texture and thumbnail off the main thread. */
+function shotDerivativeWorker(): Worker | null {
+  if (derivativeWorker !== undefined) return derivativeWorker;
+  try {
+    derivativeWorker =
+      typeof Worker === "function"
+        ? new Worker(new URL("./shot-derivatives.worker.ts", import.meta.url), { type: "module" })
+        : null;
+  } catch {
+    derivativeWorker = null;
+  }
+  return derivativeWorker;
+}
+
+function deriveInWorker(dataUrl: string, pixelWidth: number): Promise<ShotDerivativeBlobs> {
+  const worker = shotDerivativeWorker();
+  if (!worker) return Promise.reject(new Error("ScreenBot derivative worker unavailable"));
+  const id = ++derivativeRequestId;
+  return new Promise((resolve, reject) => {
+    const finish = (result: ShotDerivativeBlobs | Error) => {
+      window.clearTimeout(timer);
+      worker.removeEventListener("message", onMessage);
+      worker.removeEventListener("error", onError);
+      if (result instanceof Error) reject(result);
+      else resolve(result);
+    };
+    const onMessage = ({ data }: MessageEvent) => {
+      if (data?.id !== id) return;
+      finish(
+        data.ok
+          ? { texture: data.texture ?? null, thumb: data.thumb ?? null }
+          : new Error("ScreenBot derivative worker failed"),
+      );
+    };
+    const onError = () => {
+      derivativeWorker = undefined;
+      worker.terminate();
+      finish(new Error("ScreenBot derivative worker crashed"));
+    };
+    const timer = window.setTimeout(() => finish(new Error("ScreenBot derivative timeout")), 10_000);
+    worker.addEventListener("message", onMessage);
+    worker.addEventListener("error", onError);
+    worker.postMessage({ id, dataUrl, pixelWidth });
+  });
+}
 
 async function makeShotDerivatives(
   dataUrl: string,
   width: number,
 ): Promise<{ texture: string; thumb: string }> {
-  if (
-    !dataUrl ||
-    typeof createImageBitmap !== "function" ||
-    typeof fetch !== "function" ||
-    typeof URL.createObjectURL !== "function"
-  ) {
-    return { texture: "", thumb: dataUrl };
-  }
+  if (!dataUrl || typeof URL.createObjectURL !== "function") return { texture: "", thumb: dataUrl };
+  let made: ShotDerivativeBlobs | null = null;
   try {
-    const blob = await (await fetch(dataUrl)).blob();
-    const [tiny, small] = await Promise.all([
-      createImageBitmap(blob, {
-        resizeWidth: Math.max(8, Math.round(width / 18)),
-        resizeQuality: "medium",
-      }),
-      createImageBitmap(blob, { resizeWidth: THUMB_PIXELS, resizeQuality: "high" }),
-    ]);
-    const glass = document.createElement("canvas");
-    glass.width = tiny.width;
-    glass.height = tiny.height;
-    const glassContext = glass.getContext("2d");
-    if (glassContext) {
-      glassContext.filter = "blur(2.2px) saturate(1.7)";
-      glassContext.drawImage(tiny, -6, -6, glass.width + 12, glass.height + 12);
-    }
-    const thumbCanvas = document.createElement("canvas");
-    thumbCanvas.width = small.width;
-    thumbCanvas.height = small.height;
-    thumbCanvas.getContext("2d")?.drawImage(small, 0, 0);
-    tiny.close();
-    small.close();
-    const [glassBlob, thumbBlob] = await Promise.all([
-      canvasBlob(glass, "image/png"),
-      canvasBlob(thumbCanvas, "image/jpeg", 0.92),
-    ]);
-    glass.width = glass.height = thumbCanvas.width = thumbCanvas.height = 0;
-    return {
-      texture: glassBlob ? URL.createObjectURL(glassBlob) : "",
-      thumb: thumbBlob ? URL.createObjectURL(thumbBlob) : dataUrl,
-    };
+    made = await deriveInWorker(dataUrl, width);
   } catch {
-    return { texture: "", thumb: dataUrl };
+    try {
+      if (canDeriveShot()) made = await deriveShot(dataUrl, width);
+    } catch {
+      made = null;
+    }
   }
+  if (!made) return { texture: "", thumb: dataUrl };
+  return {
+    texture: made.texture ? URL.createObjectURL(made.texture) : "",
+    thumb: made.thumb ? URL.createObjectURL(made.thumb) : dataUrl,
+  };
 }
 
 function buildLoadedShot(view: ScreenBotShotView): LoadedShot {
@@ -333,9 +352,16 @@ export function ScreenBotOverlay({
   const [editedExport, setEditedExport] = useState<ExportedEditedImage | null>(null);
 
   const phaseRef = useRef<Phase>(phase);
+  /** Texture/thumbnail that arrived mid-intro: committed to React state once the intro ends. */
+  const pendingReadyRef = useRef<LoadedShot | null>(null);
   const setPhase = useCallback((next: Phase) => {
     phaseRef.current = next;
     setPhaseState(next);
+    const pending = pendingReadyRef.current;
+    if (next !== "intro" && pending) {
+      pendingReadyRef.current = null;
+      if (loadedRef.current === pending) setLoaded(pending);
+    }
   }, []);
 
   const loadedRef = useRef<LoadedShot | null>(loaded);
@@ -369,7 +395,11 @@ export function ScreenBotOverlay({
   const gooFiltersRef = useRef<Array<SVGFilterElement | null>>([]);
   const gooMaskRef = useRef<SVGMaskElement>(null);
   const gooTintRef = useRef<SVGRectElement>(null);
-  const gooShadowRef = useRef<SVGGElement>(null);
+  const gooShadowLayerRef = useRef<HTMLDivElement>(null);
+  const gooShadowRef = useRef<HTMLDivElement>(null);
+  const gooShadowRectRef = useRef<HTMLElement>(null);
+  const gooShadowDropRef = useRef<HTMLElement>(null);
+  const gooImageRef = useRef<SVGImageElement>(null);
 
   const sceneRef = useRef<AbortController | null>(null);
   const growthRef = useRef<AbortController | null>(null);
@@ -527,8 +557,23 @@ export function ScreenBotOverlay({
   const placeGoo = (rect: Rect, drop: { x: number; y: number; r: number } | null, opacity = 1) => {
     const svg = gooRef.current;
     if (!svg) return;
-    svg.style.opacity = String(opacity);
+    setGooOpacity(opacity);
     const radius = Math.min(22, rect.height / 2, rect.width / 2);
+    // The shadow is the card's own `--shadow` on plain boxes: an SVG shadow filter
+    // (erode + wide blur) re-rendered every frame dropped this scene to ~5 fps.
+    const shadowRect = gooShadowRectRef.current;
+    if (shadowRect) {
+      shadowRect.style.transform = `translate(${rect.x.toFixed(2)}px, ${rect.y.toFixed(2)}px)`;
+      shadowRect.style.width = `${Math.max(0, rect.width).toFixed(2)}px`;
+      shadowRect.style.height = `${Math.max(0, rect.height).toFixed(2)}px`;
+      shadowRect.style.borderRadius = `${radius.toFixed(2)}px`;
+    }
+    const shadowDrop = gooShadowDropRef.current;
+    if (shadowDrop) {
+      const r = Math.max(0, drop?.r ?? 0);
+      shadowDrop.style.transform = `translate(${((drop?.x ?? 0) - r).toFixed(2)}px, ${((drop?.y ?? 0) - r).toFixed(2)}px)`;
+      shadowDrop.style.width = shadowDrop.style.height = `${(r * 2).toFixed(2)}px`;
+    }
     for (const shape of gooShapesRef.current) {
       if (!shape) continue;
       shape.setAttribute("x", rect.x.toFixed(2));
@@ -566,6 +611,12 @@ export function ScreenBotOverlay({
       element.setAttribute("width", region.width.toFixed(0));
       element.setAttribute("height", region.height.toFixed(0));
     }
+  };
+
+  const setGooOpacity = (opacity: number) => {
+    const value = String(opacity);
+    if (gooRef.current) gooRef.current.style.opacity = value;
+    if (gooShadowLayerRef.current) gooShadowLayerRef.current.style.opacity = value;
   };
 
   const naturalHeight = () => bodyRef.current?.offsetHeight ?? 0;
@@ -676,6 +727,25 @@ export function ScreenBotOverlay({
     });
   };
 
+  /**
+   * Shows a shot's texture and thumbnail without re-rendering the overlay, so an intro that is
+   * already playing never stalls on a React commit. The same values are committed later.
+   */
+  const applyDerivativesInPlace = (ready: LoadedShot) => {
+    if (ready.texture) {
+      gooImageRef.current?.setAttribute("href", ready.texture);
+      const glass = glassRef.current;
+      if (glass) {
+        glass.style.backgroundColor = "";
+        glass.style.backgroundImage = `url(${ready.texture})`;
+        glass.style.backgroundSize = `${window.innerWidth}px ${window.innerHeight}px`;
+      }
+    }
+    const thumb = thumbRef.current?.querySelector("img");
+    if (thumb && ready.thumb) thumb.src = ready.thumb;
+    syncGlass();
+  };
+
   const layoutCompose = () => {
     applyCardPosition();
     if (phaseRef.current === "compose") settlePerch();
@@ -738,7 +808,7 @@ export function ScreenBotOverlay({
       cardRef.current.style.transform = "";
     }
     setCardLayers(0, 0);
-    if (gooRef.current) gooRef.current.style.opacity = "0";
+    setGooOpacity(0);
     if (flyRef.current) flyRef.current.style.opacity = "0";
     if (flashRef.current) flashRef.current.style.opacity = "0";
   };
@@ -750,7 +820,7 @@ export function ScreenBotOverlay({
     }
     setCardLayers(1, 1);
     if (flyRef.current) flyRef.current.style.opacity = "0";
-    if (gooRef.current) gooRef.current.style.opacity = "0";
+    setGooOpacity(0);
     if (flashRef.current) flashRef.current.style.opacity = "0";
     setPhase("compose");
     settlePerch();
@@ -800,6 +870,11 @@ export function ScreenBotOverlay({
     let stretch = 0;
     let lastMs = 0;
     let inputCenter: { x: number; y: number } | null = null;
+    // The thumbnail's place in the card, measured once. Until the content fades in it sits
+    // 6px lower (`.screenbot-thumb` translateY), so that lift is computed, not re-measured.
+    let slotInCard: Rect | null = null;
+    const thumbLift = (ms: number) =>
+      (1 - smooth(window01(ms, T.content, T.content + 220))) * 6;
 
     const flyRect = (ms: number): { rect: Rect; radius: number; rotate: number } => {
       if (ms < T.fly) {
@@ -828,8 +903,25 @@ export function ScreenBotOverlay({
         const dt = ms - lastMs;
         lastMs = ms;
         if (ms >= T.goo - 30) {
-          target = cardRect();
-          slot = toRect(thumbRef.current!.getBoundingClientRect());
+          // `cardBoxRef` tracks the card without a layout read; reading rects every frame
+          // forced a synchronous layout in the middle of each frame.
+          target = { ...cardBoxRef.current };
+          if (!slotInCard) {
+            const box = toRect(thumbRef.current!.getBoundingClientRect());
+            slotInCard = {
+              x: box.x - target.x,
+              // The DOM still shows the previous frame's content fade.
+              y: box.y - target.y - thumbLift(ms - dt),
+              width: box.width,
+              height: box.height,
+            };
+          }
+          slot = {
+            x: target.x + slotInCard.x,
+            y: target.y + slotInCard.y + thumbLift(ms),
+            width: slotInCard.width,
+            height: slotInCard.height,
+          };
           perch = perchFor(target);
           grips = gripFor(target);
         }
@@ -1318,6 +1410,7 @@ export function ScreenBotOverlay({
     window.clearTimeout(sentTimerRef.current);
     window.clearTimeout(sentLeaveTimerRef.current);
     pendingDeliveryRef.current = null;
+    pendingReadyRef.current = null;
     endDrag();
     applyTheme(incoming.appearance);
 
@@ -1354,7 +1447,12 @@ export function ScreenBotOverlay({
       }
       const ready: LoadedShot = { ...next, texture: made.texture, thumb: made.thumb || next.url };
       loadedRef.current = ready;
-      setLoaded(ready);
+      if (phaseRef.current === "intro") {
+        applyDerivativesInPlace(ready);
+        pendingReadyRef.current = ready;
+      } else {
+        setLoaded(ready);
+      }
     });
   }, [setPhase]);
 
@@ -1707,18 +1805,32 @@ export function ScreenBotOverlay({
     handsRef.current.forEach((_, index) => placeHand(index, { x: -50, y: -50 }, 0));
     placeGoo({ x: 0, y: 0, width: 0, height: 0 }, null, 0);
     inputRef.current?.focus();
-    void invoke("screenbot_ready", { shotId: loaded.view.shotId }).catch(() => {});
-    void invoke("screenbot_focus").catch(() => {});
     const signal = startScene();
-    let started = false;
-    const frame = requestAnimationFrame(() =>
-      requestAnimationFrame(() => {
-        started = true;
-        void playIntro(signal);
-      }),
+    let frame = 0;
+    // Reveal only once the full-resolution screenshot is decoded (~0.1 s for a 5K shot), so
+    // the intro's first frames never wait on the decoder. Capped so a slow decode still reveals.
+    const flyImage = flyRef.current?.querySelector("img");
+    const decoded = flyImage?.decode ? flyImage.decode().catch(() => {}) : Promise.resolve();
+    void Promise.race([decoded, new Promise((resolve) => window.setTimeout(resolve, 300))]).then(
+      () => {
+        if (signal.aborted) return;
+        // Start the intro clock only once the host has shown the window, so the first
+        // composite of the full-screen screenshot happens before the animation, not in it.
+        const shown = invoke("screenbot_ready", { shotId: loaded.view.shotId }).catch(() => {});
+        void invoke("screenbot_focus").catch(() => {});
+        void shown.then(() => {
+          if (signal.aborted) return;
+          frame = requestAnimationFrame(() => {
+            frame = requestAnimationFrame(() => {
+              frame = 0;
+              if (!signal.aborted) void playIntro(signal);
+            });
+          });
+        });
+      },
     );
     return () => {
-      if (!started) cancelAnimationFrame(frame);
+      if (frame) cancelAnimationFrame(frame);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded?.view.shotId]);
@@ -1940,6 +2052,12 @@ export function ScreenBotOverlay({
         <Mascot ref={mascotRef} size={MASCOT} />
       </div>
 
+      <div ref={gooShadowLayerRef} className="screenbot-goo-shadow" aria-hidden="true">
+        <div ref={gooShadowRef}>
+          <i ref={gooShadowRectRef} />
+          <i ref={gooShadowDropRef} className="screenbot-goo-shadow-drop" />
+        </div>
+      </div>
       <svg
         ref={gooRef}
         className="screenbot-goo"
@@ -1958,35 +2076,6 @@ export function ScreenBotOverlay({
           >
             <feGaussianBlur in="SourceGraphic" stdDeviation="9" />
             <feColorMatrix values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 26 -12" />
-          </filter>
-          <filter
-            id="screenbot-goo-shadow"
-            ref={(el) => {
-              gooFiltersRef.current[1] = el;
-            }}
-            filterUnits="userSpaceOnUse"
-            colorInterpolationFilters="sRGB"
-          >
-            <feGaussianBlur in="SourceGraphic" stdDeviation="9" result="soft" />
-            <feColorMatrix
-              in="soft"
-              values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 26 -12"
-              result="shape"
-            />
-            <feMorphology in="shape" operator="erode" radius="14" result="farShape" />
-            <feGaussianBlur in="farShape" stdDeviation="32" result="farBlur" />
-            <feOffset in="farBlur" dy="26" result="farOffset" />
-            <feFlood className="screenbot-goo-shadow-far" result="farColor" />
-            <feComposite in="farColor" in2="farOffset" operator="in" result="far" />
-            <feMorphology in="shape" operator="erode" radius="8" result="nearShape" />
-            <feGaussianBlur in="nearShape" stdDeviation="11" result="nearBlur" />
-            <feOffset in="nearBlur" dy="10" result="nearOffset" />
-            <feFlood className="screenbot-goo-shadow-near" result="nearColor" />
-            <feComposite in="nearColor" in2="nearOffset" operator="in" result="near" />
-            <feMerge>
-              <feMergeNode in="far" />
-              <feMergeNode in="near" />
-            </feMerge>
           </filter>
           <mask
             ref={gooMaskRef}
@@ -2014,31 +2103,16 @@ export function ScreenBotOverlay({
             </g>
           </mask>
         </defs>
-        <g ref={gooShadowRef} filter="url(#screenbot-goo-shadow)">
-          <rect
-            ref={(el) => {
-              gooShapesRef.current[1] = el;
-            }}
-            fill="#fff"
-          />
-          <circle
-            ref={(el) => {
-              gooDropsRef.current[1] = el;
-            }}
-            fill="#fff"
-          />
-        </g>
         <g mask="url(#screenbot-goo-mask)">
-          {loaded?.texture && (
-            <image
-              href={loaded.texture}
-              x="0"
-              y="0"
-              width={stageWidth}
-              height={stageHeight}
-              preserveAspectRatio="none"
-            />
-          )}
+          <image
+            ref={gooImageRef}
+            href={loaded?.texture || undefined}
+            x="0"
+            y="0"
+            width={stageWidth}
+            height={stageHeight}
+            preserveAspectRatio="none"
+          />
           <rect ref={gooTintRef} className="screenbot-goo-tint" x="0" y="0" width="0" height="0" />
         </g>
       </svg>

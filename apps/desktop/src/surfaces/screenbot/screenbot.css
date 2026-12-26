@@ -17,8 +17,6 @@
   --rim: inset 0 0.5px 0 rgb(255 255 255 / 95%), inset 0 0 0 0.5px rgb(255 255 255 / 55%);
   --edge: 0 0 0 0.5px rgb(0 0 0 / 13%);
   --shadow: 0 26px 64px -14px rgb(0 0 0 / 34%), 0 10px 22px -8px rgb(0 0 0 / 16%);
-  --shadow-far: 0.34;
-  --shadow-near: 0.16;
   --menu-tint: rgb(248 248 250 / 82%);
   --mascot-body-top: #7c8bff;
   --mascot-body-bottom: #333c88;
@@ -41,8 +39,6 @@
     --rim: inset 0 0.5px 0 rgb(255 255 255 / 18%), inset 0 0 0 0.5px rgb(255 255 255 / 9%);
     --edge: 0 0 0 0.5px rgb(0 0 0 / 65%);
     --shadow: 0 26px 64px -14px rgb(0 0 0 / 62%), 0 10px 22px -8px rgb(0 0 0 / 42%);
-    --shadow-far: 0.62;
-    --shadow-near: 0.42;
     --menu-tint: rgb(40 40 44 / 84%);
     color-scheme: dark;
   }
@@ -63,8 +59,6 @@
   --rim: inset 0 0.5px 0 rgb(255 255 255 / 18%), inset 0 0 0 0.5px rgb(255 255 255 / 9%);
   --edge: 0 0 0 0.5px rgb(0 0 0 / 65%);
   --shadow: 0 26px 64px -14px rgb(0 0 0 / 62%), 0 10px 22px -8px rgb(0 0 0 / 42%);
-  --shadow-far: 0.62;
-  --shadow-near: 0.42;
   --menu-tint: rgb(40 40 44 / 84%);
   color-scheme: dark;
 }
@@ -238,8 +232,29 @@ body {
 }
 
 .screenbot-stage:is([data-phase="intro"], [data-phase="sending"], [data-phase="closing"])
-  .screenbot-goo {
+  :is(.screenbot-goo, .screenbot-goo-shadow) {
   will-change: opacity;
+}
+
+/* The goo's drop shadow: the card's own shadow on plain boxes that follow the goo shape. */
+.screenbot-goo-shadow {
+  position: absolute;
+  left: 0;
+  top: 0;
+  opacity: 0;
+}
+
+.screenbot-goo-shadow i {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  box-shadow: var(--shadow);
+}
+
+.screenbot-goo-shadow .screenbot-goo-shadow-drop {
+  border-radius: 50%;
 }
 
 .screenbot-goo-tint {
@@ -276,14 +291,6 @@ body {
     0 12px 26px -8px rgb(0 0 0 / 18%);
 }
 
-.screenbot-goo-shadow-far {
-  flood-color: #000;
-  flood-opacity: var(--shadow-far);
-}
-.screenbot-goo-shadow-near {
-  flood-color: #000;
-  flood-opacity: var(--shadow-near);
-}
 
 .screenbot-card-glass {
   position: absolute;
