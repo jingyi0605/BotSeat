@@ -42,6 +42,7 @@ import type {
   ChannelActivityRun,
   ChatStopResult,
   ChannelDetailSnapshot,
+  ChannelUnread,
   ChatInteractiveCard,
   ChatMessage,
   ClientBootstrapSnapshot,
@@ -508,6 +509,12 @@ export interface WorkspaceApi {
   login(username: string, password: string, action?: "login" | "setup"): Promise<LoginResponse>;
   signOut(): Promise<void>;
   getClientBootstrap(): Promise<ClientBootstrapSnapshot>;
+  getChannelUnread?(): Promise<Record<string, ChannelUnread> | undefined>;
+  markChannelRead?(
+    channelId: string,
+    throughSequence: string,
+    throughNotificationSequence: string,
+  ): Promise<void>;
   getActivityPanel(): Promise<ActivityPanelOverview>;
   /** Recent runs (tasks) of one bot for the activity log. */
   getBotActivityTasks?(botId: string): Promise<ActivityLogTask[]>;
@@ -1260,6 +1267,25 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async getClientBootstrap(): Promise<ClientBootstrapSnapshot> {
     return this.request<ClientBootstrapSnapshot>("/api/v0/client-bootstrap", { method: "GET" });
+  }
+
+  async getChannelUnread(): Promise<Record<string, ChannelUnread> | undefined> {
+    const state = await this.request<{ unreadByChannel?: Record<string, ChannelUnread> }>(
+      "/api/v0/notification-state?unreadOnly=true",
+      { cache: "no-store" },
+    );
+    return state.unreadByChannel;
+  }
+
+  async markChannelRead(
+    channelId: string,
+    throughSequence: string,
+    throughNotificationSequence: string,
+  ): Promise<void> {
+    await this.request(`/api/v0/channels/${encodeURIComponent(channelId)}/read`, {
+      method: "POST",
+      body: JSON.stringify({ throughSequence, throughNotificationSequence }),
+    });
   }
 
   async getActivityPanel(): Promise<ActivityPanelOverview> {

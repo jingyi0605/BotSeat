@@ -84,6 +84,7 @@ import type {
   BotSummary,
   ChannelActivityRun,
   ChannelDetailSnapshot,
+  ChannelUnread,
   ChatMessage,
   ComposerStorageConnection,
   DurableSendEntry,
@@ -246,6 +247,8 @@ export interface ChatViewProps {
   channelKind?: string | null;
   /** Increments whenever SSE/poll delivers a new event for this channel, triggering live refresh. */
   refreshSeq?: number;
+  unread?: ChannelUnread;
+  onChannelRead?: () => void;
   /** Increments when the user triggers the `stopActiveBranch` shortcut. */
   stopBranchSignal?: number;
   /** Increments when the user triggers the `dictation` shortcut to toggle voice note capture. */
@@ -298,6 +301,8 @@ export function ChatView({
   workspaceLoading = false,
   channelKind = null,
   refreshSeq = 0,
+  unread,
+  onChannelRead,
   stopBranchSignal = 0,
   dictationSignal = 0,
   fnDictation = null,
@@ -907,6 +912,64 @@ export function ChatView({
   // (streamed text grows every frame), and jump to the bottom after the user sends a message
   // or switches conversations.
   const stickToBottom = useStickToBottom();
+  // Acknowledge only a page that has reached the server's read boundary.
+  // Newer user messages can push the last unread reply off the history page.
+  const throughSequence = unread?.throughSequence;
+  const throughNotificationSequence = unread?.throughNotificationSequence;
+  const caughtUp = Boolean(
+    throughSequence && mainMessages.some(
+      (message) =>
+        message.channelId === channelId &&
+        message.sequence !== undefined &&
+        BigInt(message.sequence) >= BigInt(throughSequence),
+    ),
+  );
+  useEffect(() => {
+    if (
+      !api?.markChannelRead ||
+      !channelId ||
+      !caughtUp ||
+      !throughSequence ||
+      !throughNotificationSequence ||
+      stickToBottom.showScrollToBottom ||
+      enterprisePaused
+    ) return;
+    const markRead = api.markChannelRead.bind(api);
+    let sent = false;
+    let cancelled = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const acknowledge = () => {
+      if (sent || document.visibilityState !== "visible" || !document.hasFocus()) return;
+      sent = true;
+      clearTimeout(retry);
+      void markRead(channelId, throughSequence, throughNotificationSequence)
+        .then(() => onChannelRead?.())
+        .catch(() => {
+          if (cancelled) return;
+          sent = false;
+          retry = setTimeout(acknowledge, 5000);
+        });
+    };
+    acknowledge();
+    window.addEventListener("focus", acknowledge);
+    document.addEventListener("visibilitychange", acknowledge);
+    return () => {
+      cancelled = true;
+      clearTimeout(retry);
+      window.removeEventListener("focus", acknowledge);
+      document.removeEventListener("visibilitychange", acknowledge);
+    };
+  }, [
+    api,
+    channelId,
+    caughtUp,
+    throughSequence,
+    throughNotificationSequence,
+    stickToBottom.showScrollToBottom,
+    enterprisePaused,
+    onChannelRead,
+  ]);
+
   const scrollElementRef = useRef<HTMLDivElement | null>(null);
   const setScrollContainer = useCallback(
     (el: HTMLDivElement | null) => {

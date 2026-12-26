@@ -1016,6 +1016,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       })),
       getClientBootstrap: vi.fn(async () => bootstrap),
       getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      listOutcomes: vi.fn(async () => []),
       getSettingsWorkspace: vi.fn(async () => ({
         modelProviders: [],
         tokenUsage: { status: "ready" as const, periodLabel: "2026-12" },
@@ -1158,6 +1159,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
         return bootstrap;
       }),
       getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      listOutcomes: vi.fn(async () => []),
       getSettingsWorkspace: vi.fn(async () => null),
       getInferenceSettings: vi.fn(async () => ({
         inference: { providerId: "deepseek-api", modelId: "deepseek-chat", reasoning: "medium" },
@@ -1302,6 +1304,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       }),
       getClientBootstrap: vi.fn(async () => bootstrap),
       getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      listOutcomes: vi.fn(async () => []),
       getSettingsWorkspace: vi.fn(async () => null),
       getChannelDetail: vi.fn(async () => ({ channelId: "ent-chan-1", messages: [] })),
     } as unknown as WorkspaceApi;
@@ -1521,7 +1524,11 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
         space: { spaceKind: "personal" as const },
       })),
       getClientBootstrap,
+      getChannelUnread: vi.fn(async () => bootstrapCalls >= 3 ? {} : {
+        "chan-sync": { count: 4, throughSequence: "8", throughNotificationSequence: "7" },
+      }),
       getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      listOutcomes: vi.fn(async () => []),
       getSettingsWorkspace: vi.fn(async () => null),
       getInferenceSettings: vi.fn(async () => ({
         inference: { providerId: "deepseek-api", modelId: "deepseek-chat", reasoning: "medium" },
@@ -1584,6 +1591,10 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       expect(bannerSlot).toHaveAttribute("data-desktop-host", "true");
       expect(bannerSlot.querySelector('.bs-banner[data-variant="capsule"]')).not.toBeNull();
 
+      await waitFor(() => {
+        expect(view.container.querySelector(".bs-avatar-unread")).toHaveTextContent("4");
+      });
+
       // Nudge immediate reconnect once network recovers
       act(() => {
         window.dispatchEvent(new Event("online"));
@@ -1591,6 +1602,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
 
       await waitFor(() => {
         expect(screen.queryByText("与服务器的连接已断开")).not.toBeInTheDocument();
+        expect(view.container.querySelector(".bs-avatar-unread")).toBeNull();
         expect(screen.getAllByText("AfterReconnectBot").length).toBeGreaterThan(0);
       });
       expect(getChannelDetail.mock.calls.length).toBeGreaterThanOrEqual(2);
@@ -1698,6 +1710,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
         return bootstrap;
       }),
       getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      listOutcomes: vi.fn(async () => []),
       getSettingsWorkspace: vi.fn(async () => null),
       getInferenceSettings: vi.fn(async () => ({
         inference: { providerId: "deepseek-api", modelId: "deepseek-chat", reasoning: "medium" },
@@ -1873,6 +1886,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
         return makeBootstrap(bootstrapVersion === 1 ? "网页雪兔" : "恢复后的雪兔", String(bootstrapVersion));
       }),
       getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      listOutcomes: vi.fn(async () => []),
       getSettingsWorkspace: vi.fn(async () => null),
       getInferenceSettings: vi.fn(async () => ({
         inference: { providerId: "deepseek-api", modelId: "deepseek-chat", reasoning: "medium" },
@@ -2068,6 +2082,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       }),
       getClientBootstrap: vi.fn(async () => bootstrap),
       getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      listOutcomes: vi.fn(async () => []),
       getSettingsWorkspace: vi.fn(async () => null),
       getChannelDetail: vi.fn(async () => ({ channelId: "ent-web-chan-1", messages: [] })),
     } as unknown as WorkspaceApi;

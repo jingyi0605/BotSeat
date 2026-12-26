@@ -678,6 +678,8 @@ export function WorkspaceShell({
     searchHits,
     searching,
     unreadByChannel,
+    serverUnread,
+    refreshUnread,
     channelEventSeq,
     clearedChannelSeq,
     routineEventSeq,
@@ -2105,6 +2107,12 @@ export function WorkspaceShell({
             bridge={bridge}
             authScope={session?.authScope ?? "default"}
             channelId={selectedChannelId ?? selectedChannel?.id ?? null}
+            unread={
+              activeSection === "chat" && !settingsOpen && !pluginsOpen && !searchOpen && !previewDoc
+                ? serverUnread?.[selectedChannelId ?? selectedChannel?.id ?? ""]
+                : undefined
+            }
+            onChannelRead={refreshUnread}
             channelTitle={selectedBot?.name || selectedChannel?.name || t("navChat")}
             channelKind={
               snapshot?.channels.find(

@@ -85,6 +85,12 @@ export type InspectorTarget =
       updatedAt: string;
     };
 
+export interface ChannelUnread {
+  count: number;
+  throughSequence: string;
+  throughNotificationSequence: string;
+}
+
 export interface ChannelSummary {
   id: string;
   kind: string;
