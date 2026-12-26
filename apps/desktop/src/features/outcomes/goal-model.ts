@@ -67,7 +67,11 @@ export const kinds = {
   note: "goalNotes",
   explore_idea: "goalIdeas",
 } as const;
-export const tabs = ["goalOverview", "goalRecords", "goalNeedsMe", "goalCalendar"] as const;
+/** Sub-views of the "Goals" section, in display order. */
+export const goalSubTabs = ["goalOverview", "goalRecords", "goalNeedsMe", "goalNotes"] as const;
+/** Top-level sections, matching the mobile workspace: Goals, Calendar, Library. */
+export const sections = ["goGoals", "goalCalendar", "goLibraryTab"] as const;
+export type GoalSection = (typeof sections)[number];
 export { isPlanning };
 export { approvalTarget } from "../../lib/outcome-wire";
 /** Shared by list grouping, labels and the detail stage. A newer proposal counts even while
@@ -107,7 +111,7 @@ export function status(item: OutcomeRecord): AppMessageKey {
   return statuses[item.status] ?? "goalWaiting";
 }
 
-export type GoalTab = (typeof tabs)[number];
+export type GoalTab = (typeof goalSubTabs)[number] | "goalCalendar" | "library";
 export type RecordScope = "goalAll" | "goAllGoals" | "goAccepted" | "goalWork";
 export const isGoal = (o: OutcomeRecord) =>
   !o.raw || ["standard", "tracked", "scheduled_once"].includes(o.raw.kind);

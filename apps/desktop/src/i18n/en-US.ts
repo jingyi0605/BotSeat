@@ -171,6 +171,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   goalLater: "Planned",
   goalReady: "Ready",
   goalNotes: "Notes",
+  goLibraryTab: "Library",
   goalTodos: "To-dos",
   goalIdeas: "Ideas",
   goalTracked: "Tracked",

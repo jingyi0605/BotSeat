@@ -170,6 +170,7 @@ export const ZH_CN = {
   goalLater: "计划中",
   goalReady: "待开始",
   goalNotes: "笔记",
+  goLibraryTab: "资料库",
   goalTodos: "待办",
   goalIdeas: "想法",
   goalTracked: "跟踪中",

@@ -699,7 +699,7 @@ export function WorkspaceShell({
   const goalBadge = useGoalBadge(
     enterprisePaused ? null : api, session?.authScope, activeSection === "outcomes", goalRefresh + captureSeq,
   );
-  const [goalTarget, setGoalTarget] = useState<{id?:string|null; calendar?:boolean}>({});
+  const [goalTarget, setGoalTarget] = useState<{id?:string|null; calendar?:boolean; library?:boolean}>({});
   const [captureSaved, setCaptureSaved] = useState<string | null>(null);
   useEffect(() => {
     if (!captureSaved) return;
@@ -1797,7 +1797,8 @@ export function WorkspaceShell({
                 <DropdownMenuItem
                   icon={<FolderOpen strokeWidth={1.75} />}
                   onSelect={() => {
-                    setActiveSection("library");
+                    setGoalTarget({ library: true });
+                    setActiveSection("outcomes");
                     closeSidebarOnMobile();
                   }}
                 >
@@ -2180,7 +2181,7 @@ export function WorkspaceShell({
             )}
           />
         ) : activeSection === "outcomes" ? (
-          <OutcomesView preview={{ appearance, bridge, onPreviewAttachment: setPreviewDoc }} key={[session?.authScope,captureSeq,goalTarget.id,goalTarget.calendar].join(":")}
+          <OutcomesView preview={{ appearance, bridge, onPreviewAttachment: setPreviewDoc }} key={[session?.authScope,captureSeq,goalTarget.id,goalTarget.calendar,goalTarget.library].join(":")}
             refreshSeq={goalRefresh} onPendingChange={goalBadge.update}
             api={api} locale={locale} enterprisePaused={enterprisePaused} bots={snapshot?.bots}
             desktopHost={!!desktopHost} collapsed={!sidebarPresence.shown}
@@ -2196,28 +2197,29 @@ export function WorkspaceShell({
                 open: () => channel ? selectChannel(channel.id) : selectBot(bot.id),
               }];
             })}
-            initialTab={goalTarget.calendar ? "goalCalendar" : "goalOverview"}
+            initialTab={goalTarget.library ? "library" : goalTarget.calendar ? "goalCalendar" : "goalOverview"}
+            library={
+              <LibraryView
+                api={api}
+                bots={snapshot?.bots ?? []}
+                locale={locale}
+                accountName={accountDisplayName}
+                enterprisePaused={enterprisePaused}
+                refreshSeq={libraryRefreshSeq}
+                onPreviewDocument={setPreviewDoc}
+                onOpenOutcome={(id) => {setGoalTarget({id});setActiveSection("outcomes");}}
+                onOpenChannel={(channelId) => {
+                  selectChannel(channelId);
+                  setActiveSection("chat");
+                }}
+              />
+            }
             initialId={goalTarget.id} />
         ) : activeSection === "inbox" ? (
           <DecisionInboxView api={api} locale={locale} enterprisePaused={enterprisePaused}
             onOpenOutcome={(id) => {setGoalTarget({id});setActiveSection("outcomes");}} />
         ) : activeSection === "routines" ? (
           <RoutinesView bots={snapshot?.bots} api={api} locale={locale} enterprisePaused={enterprisePaused} />
-        ) : activeSection === "library" ? (
-          <LibraryView
-            api={api}
-            bots={snapshot?.bots ?? []}
-            locale={locale}
-            accountName={accountDisplayName}
-            enterprisePaused={enterprisePaused}
-            refreshSeq={libraryRefreshSeq}
-            onPreviewDocument={setPreviewDoc}
-            onOpenOutcome={(id) => {setGoalTarget({id});setActiveSection("outcomes");}}
-            onOpenChannel={(channelId) => {
-              selectChannel(channelId);
-              setActiveSection("chat");
-            }}
-          />
         ) : null}
       </section>
 
