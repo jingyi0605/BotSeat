@@ -479,6 +479,7 @@ class BotSeatTextInput extends StatelessWidget {
     required this.focusNode,
     this.style,
     this.autofocus = false,
+    this.readOnly = false,
     this.onChanged,
     this.onSubmitted,
     this.maxLines = 1,
@@ -492,6 +493,7 @@ class BotSeatTextInput extends StatelessWidget {
   final FocusNode focusNode;
   final TextStyle? style;
   final bool autofocus;
+  final bool readOnly;
   final ValueChanged<String>? onChanged;
   final ValueChanged<String>? onSubmitted;
   final int? maxLines;
@@ -511,6 +513,7 @@ class BotSeatTextInput extends StatelessWidget {
       backgroundCursorColor: theme.palette.muted,
       selectionColor: theme.palette.link.withValues(alpha: 0.25),
       autofocus: autofocus,
+      readOnly: readOnly,
       onChanged: onChanged,
       onSubmitted: onSubmitted,
       maxLines: obscureText ? 1 : maxLines,

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 
@@ -89,6 +90,10 @@ class ComposerAttachment {
     required this.id,
     required this.name,
     required this.kind,
+    this.mimeType = 'application/octet-stream',
+    this.byteSize = 0,
+    this.bytes,
+    this.sha256,
     this.sizeLabel,
     this.source,
   });
@@ -96,10 +101,234 @@ class ComposerAttachment {
   final String id;
   final String name;
   final ComposerAttachmentKind kind;
+  final String mimeType;
+  final int byteSize;
+  final Uint8List? bytes;
+
+  /// Populated for pre-uploaded assets (e.g. Cloud Drive imports via `/storage/import`)
+  /// or once a local asset is uploaded to `POST /api/v0/assets`.
+  final String? sha256;
   final String? sizeLabel;
 
   /// Cloud drive / plugin name for `Spec 017` imports.
   final String? source;
+
+  bool get isImage {
+    if (mimeType.toLowerCase().startsWith('image/')) return true;
+    final lower = name.toLowerCase();
+    return lower.endsWith('.png') ||
+        lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.gif') ||
+        lower.endsWith('.webp') ||
+        lower.endsWith('.heic') ||
+        lower.endsWith('.bmp');
+  }
+
+  ComposerAttachment copyWith({
+    String? sha256,
+    int? byteSize,
+    String? mimeType,
+    String? name,
+  }) =>
+      ComposerAttachment(
+        id: id,
+        name: name ?? this.name,
+        kind: kind,
+        mimeType: mimeType ?? this.mimeType,
+        byteSize: byteSize ?? this.byteSize,
+        bytes: bytes,
+        sha256: sha256 ?? this.sha256,
+        sizeLabel: sizeLabel,
+        source: source,
+      );
+}
+
+/// Capabilities declared by a connected cloud storage plugin (`GET /api/v0/plugins/composer`).
+@immutable
+class ComposerStorageCapabilities {
+  const ComposerStorageCapabilities({
+    this.search = false,
+    this.multiRoot = false,
+    this.thumbnails = false,
+    this.exportableDocs = false,
+  });
+
+  final bool search;
+  final bool multiRoot;
+  final bool thumbnails;
+  final bool exportableDocs;
+}
+
+/// A real connected cloud storage plugin returned by `GET /api/v0/plugins/composer`.
+@immutable
+class ComposerStorageConnection {
+  const ComposerStorageConnection({
+    required this.connectionId,
+    required this.pluginKey,
+    required this.pluginName,
+    this.accountLabel,
+    this.providerKind,
+    this.capabilities = const ComposerStorageCapabilities(),
+  });
+
+  final String connectionId;
+  final String pluginKey;
+  final LocalizedText pluginName;
+  final String? accountLabel;
+  final String? providerKind;
+  final ComposerStorageCapabilities capabilities;
+
+  String displayTitle(AppLocale locale) {
+    final name = pluginName.resolve(locale);
+    final acc = accountLabel?.trim() ?? '';
+    if (acc.isNotEmpty && acc != name && acc != pluginName.en && acc != pluginName.zh) {
+      return '$name · $acc';
+    }
+    return name;
+  }
+}
+
+/// Root folder / shared drive returned by `GET /api/v0/plugin-connections/{id}/storage/roots`.
+@immutable
+class StorageRootItem {
+  const StorageRootItem({required this.id, required this.name, this.kind});
+
+  final String id;
+  final String name;
+  final String? kind;
+}
+
+/// Alternative export format for cloud-native docs (e.g. Google Docs -> PDF/DOCX).
+@immutable
+class StorageExportFormat {
+  const StorageExportFormat({required this.mimeType, required this.label, this.extension});
+
+  final String mimeType;
+  final String label;
+  final String? extension;
+}
+
+/// File or directory entry returned by `GET /api/v0/plugin-connections/{id}/storage/entries`.
+@immutable
+class StorageEntryItem {
+  const StorageEntryItem({
+    required this.id,
+    required this.rootId,
+    required this.name,
+    required this.isDir,
+    this.path,
+    this.mimeType,
+    this.byteSize,
+    this.modifiedAt,
+    this.exportFormats = const <StorageExportFormat>[],
+  });
+
+  final String id;
+  final String rootId;
+  final String name;
+  final bool isDir;
+  final String? path;
+  final String? mimeType;
+  final int? byteSize;
+  final String? modifiedAt;
+  final List<StorageExportFormat> exportFormats;
+
+  bool get isVideo {
+    final m = (mimeType ?? '').toLowerCase();
+    if (m.startsWith('video/')) return true;
+    final lower = name.toLowerCase();
+    return lower.endsWith('.mp4') ||
+        lower.endsWith('.mov') ||
+        lower.endsWith('.webm') ||
+        lower.endsWith('.mkv') ||
+        lower.endsWith('.m4v');
+  }
+
+  bool get isOversize {
+    if (isDir || byteSize == null || byteSize! <= 0) return false;
+    final limit = isVideo ? 200 * 1024 * 1024 : 25 * 1024 * 1024;
+    return byteSize! > limit;
+  }
+}
+
+/// Paginated folder listing returned by `GET /api/v0/plugin-connections/{id}/storage/entries`.
+@immutable
+class StorageListPage {
+  const StorageListPage({
+    required this.rootId,
+    required this.parentId,
+    required this.entries,
+    this.nextCursor,
+    this.hasMore = false,
+  });
+
+  final String rootId;
+  final String parentId;
+  final List<StorageEntryItem> entries;
+  final String? nextCursor;
+  final bool hasMore;
+}
+
+/// Single selected item sent to `POST /api/v0/plugin-connections/{id}/storage/import`.
+@immutable
+class StorageImportRequestItem {
+  const StorageImportRequestItem({
+    required this.clientItemId,
+    required this.rootId,
+    required this.itemId,
+    required this.name,
+    this.exportMimeType,
+  });
+
+  final String clientItemId;
+  final String rootId;
+  final String itemId;
+  final String name;
+  final String? exportMimeType;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'clientItemId': clientItemId,
+        'rootId': rootId,
+        'itemId': itemId,
+        'name': name,
+        if (exportMimeType != null && exportMimeType!.isNotEmpty) 'exportMimeType': exportMimeType,
+      };
+}
+
+@immutable
+class StorageImportFailure {
+  const StorageImportFailure({required this.request, required this.error});
+
+  final StorageImportRequestItem request;
+  final String error;
+}
+
+@immutable
+class StorageImportBatchOutcome {
+  const StorageImportBatchOutcome({
+    required this.succeeded,
+    this.failed = const <StorageImportFailure>[],
+    this.authExpired = false,
+  });
+
+  final List<ComposerAttachment> succeeded;
+  final List<StorageImportFailure> failed;
+  final bool authExpired;
+}
+
+/// Recorded raw audio payload ready for `POST /api/v0/transcriptions`.
+@immutable
+class RecordedVoiceAudio {
+  const RecordedVoiceAudio({
+    required this.bytes,
+    required this.mimeType,
+    required this.durationMs,
+  });
+
+  final Uint8List bytes;
+  final String mimeType;
+  final int durationMs;
 }
 
 /// What the composer hands to the screen when the user taps send.
@@ -112,22 +341,54 @@ class ComposerSubmission {
   final List<ComposerAttachment> attachments;
 }
 
-/// Native capture / picker hooks. Defaults are simulated so previews and
-/// widget tests run without platform channels; Step 5 injects the real
-/// `image_picker` / camera / speech bridges.
+/// Native capture, picker, cloud-storage, and speech-to-text hooks.
+/// Live sessions inject real device + backend hooks via `buildLiveMediaHooks`;
+/// [ChatMediaHooks.simulated] is reserved for offline preview & widget tests.
 @immutable
 class ChatMediaHooks {
   const ChatMediaHooks({
+    this.isLive = false,
     this.pickPhotos,
     this.pickFiles,
     this.capturePhoto,
     this.transcribe,
+    this.startVoiceRecording,
+    this.readVoiceAmplitude,
+    this.stopVoiceRecording,
+    this.cancelVoiceRecording,
+    this.checkTranscriptionAvailable,
+    this.transcribeAudio,
+    this.listStorageConnections,
+    this.listStorageRoots,
+    this.listStorageEntries,
+    this.importStorageFiles,
   });
 
+  final bool isLive;
   final Future<List<ComposerAttachment>> Function()? pickPhotos;
   final Future<List<ComposerAttachment>> Function()? pickFiles;
   final Future<ComposerAttachment?> Function()? capturePhoto;
   final Future<String> Function(Duration recorded)? transcribe;
+  final Future<void> Function()? startVoiceRecording;
+  final Future<double> Function()? readVoiceAmplitude;
+  final Future<RecordedVoiceAudio?> Function()? stopVoiceRecording;
+  final Future<void> Function()? cancelVoiceRecording;
+  final Future<bool> Function()? checkTranscriptionAvailable;
+  final Future<String> Function(RecordedVoiceAudio audio, AppLocale locale)? transcribeAudio;
+  final Future<List<ComposerStorageConnection>> Function()? listStorageConnections;
+  final Future<List<StorageRootItem>> Function(String connectionId)? listStorageRoots;
+  final Future<StorageListPage> Function(
+    String connectionId, {
+    String? rootId,
+    String? parentId,
+    String? cursor,
+    String? query,
+  })? listStorageEntries;
+  final Future<StorageImportBatchOutcome> Function(
+    String connectionId,
+    List<StorageImportRequestItem> items,
+    String sourceLabel,
+  )? importStorageFiles;
 
   static const ChatMediaHooks simulated = ChatMediaHooks();
 
@@ -137,38 +398,155 @@ class ChatMediaHooks {
   Future<List<ComposerAttachment>> photos() async {
     final hook = pickPhotos;
     if (hook != null) return hook();
+    if (isLive) return const <ComposerAttachment>[];
     return <ComposerAttachment>[
-      ComposerAttachment(id: nextId('photo'), name: 'IMG_2041.HEIC', kind: ComposerAttachmentKind.photo, sizeLabel: '2.4 MB'),
+      ComposerAttachment(
+        id: nextId('photo'),
+        name: 'IMG_2041.HEIC',
+        kind: ComposerAttachmentKind.photo,
+        mimeType: 'image/heic',
+        sizeLabel: '2.4 MB',
+      ),
     ];
   }
 
   Future<List<ComposerAttachment>> files() async {
     final hook = pickFiles;
     if (hook != null) return hook();
+    if (isLive) return const <ComposerAttachment>[];
     return <ComposerAttachment>[
-      ComposerAttachment(id: nextId('file'), name: 'Q1-budget.xlsx', kind: ComposerAttachmentKind.file, sizeLabel: '96 KB'),
+      ComposerAttachment(
+        id: nextId('file'),
+        name: 'Q1-budget.xlsx',
+        kind: ComposerAttachmentKind.file,
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        sizeLabel: '96 KB',
+      ),
     ];
   }
 
   Future<ComposerAttachment?> capture() async {
     final hook = capturePhoto;
     if (hook != null) return hook();
-    return ComposerAttachment(id: nextId('camera'), name: 'Camera_0925.JPG', kind: ComposerAttachmentKind.camera, sizeLabel: '3.1 MB');
+    if (isLive) return null;
+    return ComposerAttachment(
+      id: nextId('camera'),
+      name: 'Camera_0925.JPG',
+      kind: ComposerAttachmentKind.camera,
+      mimeType: 'image/jpeg',
+      sizeLabel: '3.1 MB',
+    );
   }
 
-  Future<String> transcribeMemo(Duration recorded, AppLocale locale) async {
-    final hook = transcribe;
-    if (hook != null) return hook(recorded);
+  Future<bool> isTranscriptionAvailable() async {
+    final hook = checkTranscriptionAvailable;
+    if (hook != null) return hook();
+    return true;
+  }
+
+  Future<void> beginVoiceRecording() async {
+    final hook = startVoiceRecording;
+    if (hook != null) {
+      await hook();
+    }
+  }
+
+  Future<double> sampleVoiceAmplitude() async {
+    final hook = readVoiceAmplitude;
+    if (hook != null) {
+      return hook();
+    }
+    return 0.35;
+  }
+
+  Future<RecordedVoiceAudio?> finishVoiceRecording(Duration fallbackDuration) async {
+    final hook = stopVoiceRecording;
+    if (hook != null) {
+      return hook();
+    }
+    return RecordedVoiceAudio(
+      bytes: Uint8List(64),
+      mimeType: 'audio/wav',
+      durationMs: fallbackDuration.inMilliseconds,
+    );
+  }
+
+  Future<void> abortVoiceRecording() async {
+    final hook = cancelVoiceRecording;
+    if (hook != null) {
+      await hook();
+    }
+  }
+
+  Future<String> transcribeRecording(RecordedVoiceAudio audio, AppLocale locale) async {
+    final audioHook = transcribeAudio;
+    if (audioHook != null) return audioHook(audio, locale);
+    final legacyHook = transcribe;
+    if (legacyHook != null) return legacyHook(Duration(milliseconds: audio.durationMs));
+    if (isLive) {
+      throw StateError('Speech-to-text backend is not connected');
+    }
     return locale == AppLocale.zh
         ? '帮我把 Northstar 的报价发给财务确认，顺便问一下能不能按年付打九折。'
         : 'Send the Northstar quote to Finance for sign-off and ask whether annual billing gets 10% off.';
+  }
+
+  Future<List<ComposerStorageConnection>> storageConnections() async {
+    final hook = listStorageConnections;
+    if (hook != null) return hook();
+    return const <ComposerStorageConnection>[];
+  }
+
+  Future<List<StorageRootItem>> storageRoots(String connectionId) async {
+    final hook = listStorageRoots;
+    if (hook != null) return hook(connectionId);
+    return const <StorageRootItem>[];
+  }
+
+  Future<StorageListPage> storageEntries(
+    String connectionId, {
+    String? rootId,
+    String? parentId,
+    String? cursor,
+    String? query,
+  }) async {
+    final hook = listStorageEntries;
+    if (hook != null) {
+      return hook(
+        connectionId,
+        rootId: rootId,
+        parentId: parentId,
+        cursor: cursor,
+        query: query,
+      );
+    }
+    return StorageListPage(
+      rootId: rootId ?? 'root',
+      parentId: parentId ?? '/',
+      entries: const <StorageEntryItem>[],
+    );
+  }
+
+  Future<StorageImportBatchOutcome> importFromStorage(
+    String connectionId,
+    List<StorageImportRequestItem> items,
+    String sourceLabel,
+  ) async {
+    final hook = importStorageFiles;
+    if (hook != null) return hook(connectionId, items, sourceLabel);
+    return const StorageImportBatchOutcome(succeeded: <ComposerAttachment>[]);
   }
 }
 
 /// Simulated streaming generator for preview mode. Emits a reply chunk by
 /// chunk until [stop] is called or the text completes.
 class SimulatedStream {
-  SimulatedStream({required this.fullText, required this.onChunk, required this.onDone, this.tick = const Duration(milliseconds: 40), this.chunkSize = 6});
+  SimulatedStream(
+      {required this.fullText,
+      required this.onChunk,
+      required this.onDone,
+      this.tick = const Duration(milliseconds: 40),
+      this.chunkSize = 6});
 
   final String fullText;
   final ValueChanged<String> onChunk;
@@ -226,7 +604,12 @@ abstract final class ChatShowcase {
 
   static const String _e = 'conv-engineer';
   static const List<ChatMessage> _engineer = <ChatMessage>[
-    ChatMessage(id: 'e1', conversationId: _e, role: ChatRole.system, kind: ChatBlockKind.timeDivider, text: LocalizedText('今天 09:02', 'Today 09:02')),
+    ChatMessage(
+        id: 'e1',
+        conversationId: _e,
+        role: ChatRole.system,
+        kind: ChatBlockKind.timeDivider,
+        text: LocalizedText('今天 09:02', 'Today 09:02')),
     ChatMessage(
       id: 'e2',
       conversationId: _e,
@@ -287,7 +670,12 @@ abstract final class ChatShowcase {
 
   static const String _s = 'conv-sales';
   static const List<ChatMessage> _sales = <ChatMessage>[
-    ChatMessage(id: 's1', conversationId: _s, role: ChatRole.system, kind: ChatBlockKind.timeDivider, text: LocalizedText('周二 16:40', 'Tue 16:40')),
+    ChatMessage(
+        id: 's1',
+        conversationId: _s,
+        role: ChatRole.system,
+        kind: ChatBlockKind.timeDivider,
+        text: LocalizedText('周二 16:40', 'Tue 16:40')),
     ChatMessage(
       id: 's2',
       conversationId: _s,
@@ -301,14 +689,20 @@ abstract final class ChatShowcase {
         'subject_zh': 'Northstar 方案报价与 SSO 说明',
         'subject_en': 'Northstar quote and SSO details',
         'body_zh': '林经理您好：\n\n附上 Northstar 年度方案报价（含 SAML/OIDC），总价 144 美元/年。如需按年付折扣，我们可以周四电话沟通。\n\n祝好',
-        'body_en': 'Hi Lin,\n\nAttached is the Northstar annual quote (SAML/OIDC included) at \$144/year. Happy to discuss annual-billing discounts on Thursday.\n\nBest',
+        'body_en':
+            'Hi Lin,\n\nAttached is the Northstar annual quote (SAML/OIDC included) at \$144/year. Happy to discuss annual-billing discounts on Thursday.\n\nBest',
       },
     ),
   ];
 
   static const String _h = 'conv-home';
   static const List<ChatMessage> _home = <ChatMessage>[
-    ChatMessage(id: 'h1', conversationId: _h, role: ChatRole.system, kind: ChatBlockKind.timeDivider, text: LocalizedText('周一 18:20', 'Mon 18:20')),
+    ChatMessage(
+        id: 'h1',
+        conversationId: _h,
+        role: ChatRole.system,
+        kind: ChatBlockKind.timeDivider,
+        text: LocalizedText('周一 18:20', 'Mon 18:20')),
     ChatMessage(
       id: 'h2',
       conversationId: _h,
@@ -335,7 +729,12 @@ abstract final class ChatShowcase {
 
   static const String _f = 'conv-finance';
   static const List<ChatMessage> _finance = <ChatMessage>[
-    ChatMessage(id: 'f1', conversationId: _f, role: ChatRole.system, kind: ChatBlockKind.timeDivider, text: LocalizedText('周一 10:05', 'Mon 10:05')),
+    ChatMessage(
+        id: 'f1',
+        conversationId: _f,
+        role: ChatRole.system,
+        kind: ChatBlockKind.timeDivider,
+        text: LocalizedText('周一 10:05', 'Mon 10:05')),
     ChatMessage(
       id: 'f2',
       conversationId: _f,

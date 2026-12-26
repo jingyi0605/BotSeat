@@ -1,6 +1,7 @@
 import AVFoundation
 import Flutter
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 
 @main
@@ -8,6 +9,7 @@ import WebKit
   private let keychainBridge = KeychainBridge()
   private let migrationBridge = LegacyStoreMigrationBridge()
   private let hapticsBridge = HapticsBridge()
+  private let composerMediaBridge = ComposerMediaBridge()
 
   override func application(
     _ application: UIApplication,
@@ -39,6 +41,17 @@ import WebKit
     )
     thumbnailChannel.setMethodCallHandler { call, result in
       VideoThumbnailBridge.handle(call, result: result)
+    }
+    let composerMediaChannel = FlutterMethodChannel(
+      name: ComposerMediaBridge.channelName,
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    composerMediaChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self else {
+        result(FlutterError(code: "disposed", message: "AppDelegate released", details: nil))
+        return
+      }
+      self.composerMediaBridge.handle(call, result: result)
     }
     let channel = FlutterMethodChannel(
       name: "com.botseat.mobile/platform_security",
@@ -286,5 +299,188 @@ final class HtmlPreviewPlatformView: NSObject, FlutterPlatformView, WKScriptMess
       return "\(head)\(trimmed)\(script)"
     }
     return "<!doctype html><html><head><meta charset=\"utf-8\">\(head)</head><body>\(trimmed)\(script)</body></html>"
+  }
+}
+
+/// Native side of `com.botseat.mobile/composer_media`: system document picker + 16 kHz mono WAV recorder.
+final class ComposerMediaBridge: NSObject, UIDocumentPickerDelegate {
+  static let channelName = "com.botseat.mobile/composer_media"
+
+  private var pendingFileResult: FlutterResult?
+  private var pendingFileMaxBytes: Int = 25 * 1024 * 1024
+  private var recorder: AVAudioRecorder?
+  private var recordingUrl: URL?
+  private var recordStartedAt: Date?
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "pickFiles":
+      let args = call.arguments as? [String: Any]
+      let allowMultiple = (args?["allowMultiple"] as? Bool) ?? true
+      let maxBytes = min(max((args?["maxBytes"] as? Int) ?? (25 * 1024 * 1024), 1024), 50 * 1024 * 1024)
+      DispatchQueue.main.async {
+        self.presentDocumentPicker(allowMultiple: allowMultiple, maxBytes: maxBytes, result: result)
+      }
+    case "startRecording":
+      startRecording(result: result)
+    case "getAmplitude":
+      guard let rec = recorder, rec.isRecording else {
+        result(0.0)
+        return
+      }
+      rec.updateMeters()
+      let power = rec.averagePower(forChannel: 0)
+      let normalized = max(0.0, min(1.0, Double((power + 50.0) / 50.0)))
+      result(normalized)
+    case "stopRecording":
+      stopRecording(result: result)
+    case "cancelRecording":
+      cancelRecording()
+      result(true)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func topViewController() -> UIViewController? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let root = scenes.flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController
+    var current = root
+    while let presented = current?.presentedViewController {
+      current = presented
+    }
+    return current
+  }
+
+  private func presentDocumentPicker(allowMultiple: Bool, maxBytes: Int, result: @escaping FlutterResult) {
+    guard pendingFileResult == nil else {
+      result(FlutterError(code: "picker_busy", message: "File picker is already active", details: nil))
+      return
+    }
+    guard let presenter = topViewController() else {
+      result(FlutterError(code: "no_presenter", message: "Unable to present document picker", details: nil))
+      return
+    }
+    pendingFileResult = result
+    pendingFileMaxBytes = maxBytes
+    let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+    picker.allowsMultipleSelection = allowMultiple
+    picker.delegate = self
+    presenter.present(picker, animated: true)
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    let cb = pendingFileResult
+    pendingFileResult = nil
+    cb?([])
+  }
+
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    let cb = pendingFileResult
+    pendingFileResult = nil
+    let maxBytes = pendingFileMaxBytes
+    DispatchQueue.global(qos: .userInitiated).async {
+      var out: [[String: Any]] = []
+      for url in urls {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        do {
+          let data = try Data(contentsOf: url)
+          if data.count > maxBytes {
+            DispatchQueue.main.async {
+              cb?(FlutterError(code: "file_too_large", message: "\(url.lastPathComponent) exceeds size limit", details: nil))
+            }
+            return
+          }
+          let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+          out.append([
+            "name": url.lastPathComponent,
+            "mimeType": mime,
+            "byteSize": data.count,
+            "bytes": FlutterStandardTypedData(bytes: data),
+          ])
+        } catch {
+          DispatchQueue.main.async {
+            cb?(FlutterError(code: "file_read_failed", message: error.localizedDescription, details: nil))
+          }
+          return
+        }
+      }
+      DispatchQueue.main.async { cb?(out) }
+    }
+  }
+
+  private func startRecording(result: @escaping FlutterResult) {
+    let session = AVAudioSession.sharedInstance()
+    session.requestRecordPermission { [weak self] granted in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        guard granted else {
+          result(FlutterError(code: "permission_denied", message: "Microphone permission denied", details: nil))
+          return
+        }
+        self.cancelRecording()
+        do {
+          try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+          try session.setActive(true)
+          let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice_\(UUID().uuidString).wav")
+          let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatLinearPCM),
+            AVSampleRateKey: 16_000.0,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsFloatKey: false,
+          ]
+          let rec = try AVAudioRecorder(url: url, settings: settings)
+          rec.isMeteringEnabled = true
+          guard rec.record() else {
+            result(FlutterError(code: "audio_start_failed", message: "Failed to start audio recording", details: nil))
+            return
+          }
+          self.recorder = rec
+          self.recordingUrl = url
+          self.recordStartedAt = Date()
+          result(true)
+        } catch {
+          result(FlutterError(code: "audio_init_failed", message: error.localizedDescription, details: nil))
+        }
+      }
+    }
+  }
+
+  private func stopRecording(result: @escaping FlutterResult) {
+    guard let rec = recorder, let url = recordingUrl else {
+      result(FlutterError(code: "not_recording", message: "No active recording session", details: nil))
+      return
+    }
+    let durationMs = Int(max(0, Date().timeIntervalSince(recordStartedAt ?? Date()) * 1000))
+    rec.stop()
+    recorder = nil
+    recordingUrl = nil
+    recordStartedAt = nil
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    defer { try? FileManager.default.removeItem(at: url) }
+    do {
+      let data = try Data(contentsOf: url)
+      result([
+        "bytes": FlutterStandardTypedData(bytes: data),
+        "mimeType": "audio/wav",
+        "durationMs": durationMs,
+      ])
+    } catch {
+      result(FlutterError(code: "audio_read_failed", message: error.localizedDescription, details: nil))
+    }
+  }
+
+  private func cancelRecording() {
+    recorder?.stop()
+    recorder = nil
+    if let url = recordingUrl {
+      try? FileManager.default.removeItem(at: url)
+      recordingUrl = nil
+    }
+    recordStartedAt = nil
   }
 }

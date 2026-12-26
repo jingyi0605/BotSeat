@@ -10,6 +10,8 @@ import '../bridge/rust_loader.dart';
 import '../bridge/types.dart' as ffi_types;
 import '../design_system/design_system.dart';
 import '../features/auth/sign_in_screen.dart';
+import '../features/chat/chat_attachments.dart';
+import '../features/chat/chat_state.dart';
 import '../features/outcomes/goal_model.dart';
 import '../features/outcomes/outcomes_store.dart';
 import '../features/outbox/outbox_store.dart' as ui_outbox;
@@ -292,6 +294,17 @@ class LiveBackendService extends ChangeNotifier {
 
   Future<String> fetchBotActivity(String botId) =>
       ffi.apiRequest(method: 'GET', apiPath: '/api/v0/activity/panel/bots/${Uri.encodeComponent(botId)}');
+
+  /// Fetches live channel run activity (`GET /api/v0/channels/{id}/activity`)
+  /// matching desktop `ChatView` thinking/tool status polling.
+  Future<List<ChannelActivityRun>> fetchChannelActivity(String channelId) async {
+    if (!controller.isLive) return const <ChannelActivityRun>[];
+    final raw = await ffi.apiRequest(
+      method: 'GET',
+      apiPath: '/api/v0/channels/${Uri.encodeComponent(channelId)}/activity',
+    );
+    return parseChannelActivityRuns(jsonDecode(raw));
+  }
 
   Future<String> fetchActivityTaskDetailRaw(String taskId) =>
       ffi.apiRequest(method: 'GET', apiPath: '/api/v0/activity/panel/tasks/${Uri.encodeComponent(taskId)}');
@@ -954,22 +967,376 @@ class LiveBackendService extends ChangeNotifier {
     if (_activeChannelId == channelId) _activeChannelId = null;
   }
 
-  /// Sends a user message via Rust Core's durable UUIDv7 outbox & immediate POST.
+  /// Uploads a local file/photo via `POST /api/v0/assets` (Mode A JSON Base64 envelope)
+  /// and returns its content-addressed SHA-256 metadata.
+  Future<({String sha256, String fileName, String mimeType, int byteSize})> uploadAsset({
+    required String fileName,
+    required String mimeType,
+    required Uint8List bytes,
+  }) async {
+    final raw = await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/assets',
+      bodyJson: jsonEncode(<String, Object?>{
+        'fileName': fileName,
+        'mimeType': mimeType.isEmpty ? 'application/octet-stream' : mimeType,
+        'bytesBase64': base64Encode(bytes),
+      }),
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) {
+      throw StateError('Invalid asset upload response');
+    }
+    final sha = (decoded['sha256'] ?? '').toString().trim();
+    if (sha.isEmpty) {
+      throw StateError('Asset upload response missing sha256');
+    }
+    final resolvedName = (decoded['fileName'] ?? decoded['file_name'] ?? fileName).toString();
+    final resolvedMime = (decoded['mimeType'] ?? decoded['mime_type'] ?? mimeType).toString();
+    final resolvedSize = (decoded['byteSize'] ?? decoded['byte_size'] as num?) is num
+        ? ((decoded['byteSize'] ?? decoded['byte_size']) as num).toInt()
+        : bytes.length;
+    if (resolvedMime.toLowerCase().startsWith('image/')) {
+      controller.putAssetBytes(sha, bytes);
+    }
+    return (
+      sha256: sha,
+      fileName: resolvedName,
+      mimeType: resolvedMime,
+      byteSize: resolvedSize,
+    );
+  }
+
+  /// Checks whether speech-to-text transcription is enabled on the backend
+  /// (`GET /api/v0/server-settings/transcription`), matching desktop `ChatView`.
+  Future<bool> fetchTranscriptionAvailable() async {
+    if (!controller.isLive || controller.enterpriseFailClosed) return false;
+    try {
+      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings/transcription');
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return false;
+      return decoded['configured'] == true || decoded['enabled'] == true;
+    } catch (err) {
+      debugPrint('[LiveBackendService] fetchTranscriptionAvailable failed: $err');
+      return false;
+    }
+  }
+
+  /// Transcribes recorded audio bytes via `POST /api/v0/transcriptions`.
+  Future<String> transcribeAudio({
+    required Uint8List bytes,
+    String mimeType = 'audio/wav',
+    AppLocale locale = AppLocale.zh,
+  }) async {
+    try {
+      final raw = await ffi.apiUploadBytes(
+        method: 'POST',
+        apiPath: '/api/v0/transcriptions',
+        contentType: mimeType.isEmpty ? 'audio/wav' : mimeType,
+        body: bytes,
+      );
+      final decoded = jsonDecode(raw);
+      final text = decoded is Map ? (decoded['text'] ?? '').toString().trim() : '';
+      if (text.isEmpty) {
+        throw StateError(
+          locale == AppLocale.zh ? '未检测到有效语音内容' : 'No speech detected in audio recording',
+        );
+      }
+      return text;
+    } on ffi_err.MobileError catch (err) {
+      final msg = switch (err.code) {
+        'transcription_not_configured' =>
+          locale == AppLocale.zh ? '服务端尚未启用语音转文字，请先在语音设置中配置' : 'Speech-to-text is not configured on the server',
+        'no_speech' => locale == AppLocale.zh ? '未检测到有效语音内容' : 'No speech detected in recording',
+        'transcription_busy' => locale == AppLocale.zh ? '语音转写繁忙，请稍后重试' : 'Transcription is busy, please retry',
+        'audio_too_large' => locale == AppLocale.zh ? '录音文件过大，请缩短录音时长' : 'Audio recording exceeds size limit',
+        'transcription_timeout' => locale == AppLocale.zh ? '语音转写超时，请重试' : 'Transcription timed out, please retry',
+        _ => (locale == AppLocale.zh ? err.userMessageZh : err.userMessageEn).trim().isNotEmpty
+            ? (locale == AppLocale.zh ? err.userMessageZh : err.userMessageEn)
+            : err.toString(),
+      };
+      throw StateError(msg);
+    }
+  }
+
+  /// Fetches real connected cloud storage drives for the composer `+` menu
+  /// (`GET /api/v0/plugins/composer`), matching desktop `ChatView.tsx`.
+  Future<List<ComposerStorageConnection>> fetchComposerStorageConnections({String? botId}) async {
+    if (!controller.isLive) return const <ComposerStorageConnection>[];
+    final suffix = (botId != null && botId.isNotEmpty) ? '?botId=${Uri.encodeQueryComponent(botId)}' : '';
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/plugins/composer$suffix');
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return const <ComposerStorageConnection>[];
+    final list = (decoded['storageConnections'] as List? ?? const <dynamic>[]).whereType<Map>();
+    final out = <ComposerStorageConnection>[];
+    for (final item in list) {
+      final connectionId = (item['connectionId'] ?? '').toString().trim();
+      final pluginKey = (item['pluginKey'] ?? '').toString().trim();
+      if (connectionId.isEmpty || pluginKey.isEmpty) continue;
+      final rawName = item['pluginName'];
+      final LocalizedText pluginName;
+      if (rawName is Map) {
+        final zh = (rawName['zhCn'] ?? rawName['zh'] ?? rawName['en'] ?? pluginKey).toString();
+        final en = (rawName['en'] ?? rawName['zhCn'] ?? rawName['zh'] ?? pluginKey).toString();
+        pluginName = LocalizedText(zh, en);
+      } else if (rawName is String && rawName.trim().isNotEmpty) {
+        pluginName = LocalizedText.same(rawName.trim());
+      } else {
+        pluginName = LocalizedText.same(pluginKey);
+      }
+      final capsRaw = item['capabilities'] is Map ? item['capabilities'] as Map : const <dynamic, dynamic>{};
+      out.add(
+        ComposerStorageConnection(
+          connectionId: connectionId,
+          pluginKey: pluginKey,
+          pluginName: pluginName,
+          accountLabel: item['accountLabel']?.toString(),
+          providerKind: item['providerKind']?.toString(),
+          capabilities: ComposerStorageCapabilities(
+            search: capsRaw['search'] == true,
+            multiRoot: capsRaw['multiRoot'] == true,
+            thumbnails: capsRaw['thumbnails'] == true,
+            exportableDocs: capsRaw['exportableDocs'] == true,
+          ),
+        ),
+      );
+    }
+    return out;
+  }
+
+  /// Lists storage roots for a connected cloud storage plugin
+  /// (`GET /api/v0/plugin-connections/{id}/storage/roots`).
+  Future<List<StorageRootItem>> listStorageRoots(String connectionId) async {
+    if (!controller.isLive) return const <StorageRootItem>[];
+    final raw = await ffi.apiRequest(
+      method: 'GET',
+      apiPath: '/api/v0/plugin-connections/${Uri.encodeComponent(connectionId)}/storage/roots',
+    );
+    final decoded = jsonDecode(raw);
+    final list = decoded is Map
+        ? (decoded['roots'] as List? ?? const <dynamic>[])
+        : (decoded is List ? decoded : const <dynamic>[]);
+    final out = <StorageRootItem>[];
+    for (final item in list.whereType<Map>()) {
+      final id = (item['id'] ?? '').toString();
+      if (id.isEmpty) continue;
+      final name = (item['name'] ?? id).toString();
+      out.add(StorageRootItem(id: id, name: name, kind: item['kind']?.toString()));
+    }
+    return out;
+  }
+
+  /// Lists entries (folders & files) for a connected cloud storage plugin
+  /// (`GET /api/v0/plugin-connections/{id}/storage/entries`).
+  Future<StorageListPage> listStorageEntries(
+    String connectionId, {
+    String? rootId,
+    String? parentId,
+    String? cursor,
+    String? query,
+    int limit = 100,
+  }) async {
+    if (!controller.isLive) {
+      return StorageListPage(rootId: rootId ?? 'root', parentId: parentId ?? '/', entries: const <StorageEntryItem>[]);
+    }
+    final params = <String, String>{'limit': '$limit'};
+    if (rootId != null && rootId.isNotEmpty) params['rootId'] = rootId;
+    if (parentId != null && parentId.isNotEmpty) params['parentId'] = parentId;
+    if (cursor != null && cursor.isNotEmpty) params['cursor'] = cursor;
+    if (query != null && query.trim().isNotEmpty) params['query'] = query.trim();
+    final qs = Uri(queryParameters: params).query;
+    final raw = await ffi.apiRequest(
+      method: 'GET',
+      apiPath: '/api/v0/plugin-connections/${Uri.encodeComponent(connectionId)}/storage/entries?$qs',
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) {
+      return StorageListPage(rootId: rootId ?? 'root', parentId: parentId ?? '/', entries: const <StorageEntryItem>[]);
+    }
+    final resolvedRoot = (decoded['rootId'] ?? decoded['root_id'] ?? rootId ?? 'root').toString();
+    final resolvedParent = (decoded['parentId'] ?? decoded['parent_id'] ?? parentId ?? '/').toString();
+    final rawEntries = (decoded['entries'] as List? ?? const <dynamic>[]).whereType<Map>();
+    final entries = <StorageEntryItem>[];
+    for (final e in rawEntries) {
+      final id = (e['id'] ?? '').toString();
+      if (id.isEmpty) continue;
+      final isDir = e['isDir'] == true || e['is_dir'] == true || e['kind'] == 'folder' || e['kind'] == 'dir';
+      final rawSize = e['byteSize'] ?? e['byte_size'] ?? e['size'];
+      final byteSize = rawSize is num ? rawSize.toInt() : int.tryParse(rawSize?.toString() ?? '');
+      final rawExports = (e['exportFormats'] ?? e['export_formats'] as List? ?? const <dynamic>[]);
+      final exportFormats = <StorageExportFormat>[
+        if (rawExports is List)
+          for (final f in rawExports.whereType<Map>())
+            if ((f['mimeType'] ?? f['mime_type']) != null)
+              StorageExportFormat(
+                mimeType: (f['mimeType'] ?? f['mime_type']).toString(),
+                label: (f['label'] ?? f['extension'] ?? f['mimeType'] ?? '').toString(),
+                extension: f['extension']?.toString(),
+              ),
+      ];
+      entries.add(
+        StorageEntryItem(
+          id: id,
+          rootId: (e['rootId'] ?? e['root_id'] ?? resolvedRoot).toString(),
+          name: (e['name'] ?? id).toString(),
+          isDir: isDir,
+          path: e['path']?.toString(),
+          mimeType: (e['mimeType'] ?? e['mime_type'])?.toString(),
+          byteSize: byteSize,
+          modifiedAt: (e['modifiedAt'] ?? e['modified_at'])?.toString(),
+          exportFormats: exportFormats,
+        ),
+      );
+    }
+    final nextCursor = (decoded['nextCursor'] ?? decoded['next_cursor'])?.toString();
+    final hasMore =
+        decoded['hasMore'] == true || decoded['has_more'] == true || (nextCursor != null && nextCursor.isNotEmpty);
+    return StorageListPage(
+      rootId: resolvedRoot,
+      parentId: resolvedParent,
+      entries: entries,
+      nextCursor: (nextCursor != null && nextCursor.isNotEmpty) ? nextCursor : null,
+      hasMore: hasMore,
+    );
+  }
+
+  /// Imports selected remote cloud drive files into the server's `AssetStore`
+  /// (`POST /api/v0/plugin-connections/{id}/storage/import`), returning pre-uploaded attachments.
+  Future<StorageImportBatchOutcome> importStorageFiles(
+    String connectionId,
+    List<StorageImportRequestItem> items, {
+    required String sourceLabel,
+  }) async {
+    if (!controller.isLive || items.isEmpty) {
+      return const StorageImportBatchOutcome(succeeded: <ComposerAttachment>[]);
+    }
+    try {
+      final raw = await ffi.apiRequest(
+        method: 'POST',
+        apiPath: '/api/v0/plugin-connections/${Uri.encodeComponent(connectionId)}/storage/import',
+        bodyJson: jsonEncode(<String, Object?>{
+          'items': items.map((i) => i.toJson()).toList(),
+        }),
+      );
+      final decoded = jsonDecode(raw);
+      final results = decoded is Map
+          ? (decoded['results'] as List? ?? const <dynamic>[]).whereType<Map>()
+          : const Iterable<Map>.empty();
+      final byClientId = <String, StorageImportRequestItem>{
+        for (final it in items) it.clientItemId: it,
+      };
+      final succeeded = <ComposerAttachment>[];
+      final failed = <StorageImportFailure>[];
+      for (final r in results) {
+        final cid = (r['clientItemId'] ?? r['client_item_id'] ?? '').toString();
+        final req = byClientId[cid];
+        final ok = r['ok'] == true;
+        final asset = r['asset'];
+        if (ok && asset is Map) {
+          final sha = (asset['sha256'] ?? '').toString();
+          final fileName = (asset['fileName'] ?? asset['file_name'] ?? req?.name ?? 'file').toString();
+          final mimeType = (asset['mimeType'] ?? asset['mime_type'] ?? 'application/octet-stream').toString();
+          final rawSize = asset['byteSize'] ?? asset['byte_size'];
+          final byteSize = rawSize is num ? rawSize.toInt() : 0;
+          succeeded.add(
+            ComposerAttachment(
+              id: ChatMediaHooks.nextId('cloud'),
+              name: fileName,
+              kind: ComposerAttachmentKind.cloud,
+              mimeType: mimeType,
+              byteSize: byteSize,
+              sha256: sha.isNotEmpty ? sha : null,
+              sizeLabel: formatAttachmentSize(byteSize),
+              source: sourceLabel,
+            ),
+          );
+        } else if (req != null) {
+          final errMap = r['error'] is Map ? r['error'] as Map : const <dynamic, dynamic>{};
+          final errMsg = (errMap['message'] ?? errMap['code'] ?? 'Import failed').toString();
+          failed.add(StorageImportFailure(request: req, error: errMsg));
+        }
+      }
+      return StorageImportBatchOutcome(succeeded: succeeded, failed: failed);
+    } on ffi_err.MobileError catch (err) {
+      if (err.httpStatus == 424 || err.code == 'storage_auth_expired') {
+        return const StorageImportBatchOutcome(
+          succeeded: <ComposerAttachment>[],
+          authExpired: true,
+        );
+      }
+      rethrow;
+    }
+  }
+
+  /// Sends a user message via Rust Core's durable UUIDv7 outbox & immediate POST,
+  /// uploading any local binary attachments to `POST /api/v0/assets` first.
   Future<ffi_types.OutboxMessageEntry?> sendLiveMessage({
     required String channelId,
     required String text,
+    List<ComposerAttachment> attachments = const <ComposerAttachment>[],
     String? replyToMessageId,
+    Map<String, Object?>? replyTo,
     bool offlineOnly = false,
   }) async {
     final trimmed = text.trim();
-    if (trimmed.isEmpty) return null;
-    controller.sendMessage(channelId, trimmed);
+    if (trimmed.isEmpty && attachments.isEmpty) return null;
+
+    final resolvedRefs = <ffi_types.LocalAttachmentRef>[];
+    final optimisticAttachments = <Map<String, Object?>>[];
+
     try {
+      for (final att in attachments) {
+        String? sha = att.sha256;
+        String fileName = att.name;
+        String mimeType = att.mimeType;
+        int byteSize = att.byteSize;
+
+        if ((sha == null || sha.isEmpty) && att.bytes != null && att.bytes!.isNotEmpty && !offlineOnly) {
+          final uploaded = await uploadAsset(
+            fileName: att.name,
+            mimeType: att.mimeType,
+            bytes: att.bytes!,
+          );
+          sha = uploaded.sha256;
+          fileName = uploaded.fileName;
+          mimeType = uploaded.mimeType;
+          byteSize = uploaded.byteSize;
+        }
+
+        if (sha != null && sha.isNotEmpty) {
+          resolvedRefs.add(
+            ffi_types.LocalAttachmentRef(
+              sha256: sha,
+              fileName: fileName,
+              mimeType: mimeType,
+              byteSize: byteSize,
+            ),
+          );
+        }
+        optimisticAttachments.add(<String, Object?>{
+          'id': att.id,
+          'name': fileName,
+          'mimeType': mimeType,
+          'byteSize': byteSize,
+          if (sha != null && sha.isNotEmpty) 'sha256': sha,
+          if (sha != null && sha.isNotEmpty) 'url': '/api/v0/assets/$sha',
+          if (att.bytes != null) 'bytes': att.bytes,
+          if (att.source != null) 'source': att.source,
+        });
+      }
+
+      controller.sendMessage(
+        channelId,
+        trimmed,
+        attachments: optimisticAttachments,
+        replyTo: replyTo,
+      );
+
       final entry = await ffi.sendMessageOptimistic(
         req: ffi_types.SendMessageRequest(
           channelId: channelId,
           content: trimmed,
-          attachmentRefs: const <ffi_types.LocalAttachmentRef>[],
+          attachmentRefs: resolvedRefs,
           replyToMessageId: replyToMessageId,
         ),
         attemptImmediateSend: !offlineOnly,

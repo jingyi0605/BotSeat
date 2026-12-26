@@ -31,10 +31,16 @@ enum _BotLibrarySort { recent, name, type }
 /// 2. Pure cloud computer preview window (no title, status text, or buttons)
 /// 3. Activity / Library segmented tabs (with inline collapsible Run Log in Activity)
 class BotDetailsScreen extends StatefulWidget {
-  const BotDetailsScreen({super.key, required this.botId, this.initialTab});
+  const BotDetailsScreen({
+    super.key,
+    required this.botId,
+    this.initialTab,
+    this.initialRunLogOpen = false,
+  });
 
   final String botId;
   final String? initialTab;
+  final bool initialRunLogOpen;
 
   @override
   State<BotDetailsScreen> createState() => _BotDetailsScreenState();
@@ -42,7 +48,7 @@ class BotDetailsScreen extends StatefulWidget {
 
 class _BotDetailsScreenState extends State<BotDetailsScreen> {
   late _BotInfoTab _tab = widget.initialTab == 'library' ? _BotInfoTab.library : _BotInfoTab.activity;
-  bool _runLogOpen = false;
+  late bool _runLogOpen = widget.initialRunLogOpen;
   String _libraryQuery = '';
   _BotLibraryScope _libraryScope = _BotLibraryScope.all;
   _BotLibrarySort _librarySort = _BotLibrarySort.recent;
@@ -59,13 +65,20 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
   void initState() {
     super.initState();
     _watchActivity();
+    if (_runLogOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final live = LiveBackendService.maybeOf(AppScope.read(context));
+        if (live != null) unawaited(live.refreshBotActivity(widget.botId));
+      });
+    }
   }
 
   @override
   void didUpdateWidget(BotDetailsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.botId != widget.botId) {
-      _runLogOpen = false;
+      _runLogOpen = widget.initialRunLogOpen;
       _resetActivityTimers();
       _watchActivity();
     }
@@ -1050,9 +1063,8 @@ class _BotLibraryGridCard extends StatelessWidget {
     final asset = entry.previewAsset;
     final isImage = entry.kind == LibraryKind.image;
     final isVideo = entry.kind == LibraryKind.video;
-    final thumbCacheKey = asset == null
-        ? null
-        : (isVideo ? LiveBackendService.videoThumbnailCacheKey(asset.cacheKey) : asset.cacheKey);
+    final thumbCacheKey =
+        asset == null ? null : (isVideo ? LiveBackendService.videoThumbnailCacheKey(asset.cacheKey) : asset.cacheKey);
     final bytes = controller.assetBytesFor(thumbCacheKey);
     if (asset != null && bytes == null && controller.isLive) {
       final live = LiveBackendService.maybeOf(controller);

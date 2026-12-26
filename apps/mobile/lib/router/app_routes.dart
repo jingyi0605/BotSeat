@@ -74,8 +74,15 @@ abstract final class AppRoutes {
 
   static String chatPath(String id) => '/chat/${Uri.encodeComponent(id)}';
   static String conversationProfilePath(String id) => '/conversation/${Uri.encodeComponent(id)}/profile';
-  static String botDetailsPath(String id, {String? tab}) =>
-      '/bot/${Uri.encodeComponent(id)}/details${tab == null ? '' : '?tab=${Uri.encodeQueryComponent(tab)}'}';
+  static String botDetailsPath(String id, {String? tab, bool openRunLog = false}) {
+    final base = '/bot/${Uri.encodeComponent(id)}/details';
+    final query = <String, String>{
+      if (tab != null) 'tab': tab,
+      if (openRunLog) 'runLog': '1',
+    };
+    return query.isEmpty ? base : Uri(path: base, queryParameters: query).toString();
+  }
+
   static String botSettingsPath(String id) => '/bot/${Uri.encodeComponent(id)}/settings';
   static String botMemoryPath(String id) => '/bot/${Uri.encodeComponent(id)}/memory';
   static String botLibraryPath(String id) => '/bot/${Uri.encodeComponent(id)}/library';

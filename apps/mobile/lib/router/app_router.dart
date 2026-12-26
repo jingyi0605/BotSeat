@@ -81,8 +81,7 @@ abstract final class AppRouter {
           side: DrawerSide.outcomes,
           builder: (_) => OutcomesWorkspaceScreen(
             initialTab: OutcomesTabX.parse(match.query['tab']),
-            initialGoalsSegment:
-                match.query['tab'] == 'needs-me' ? GoalsSegment.needsMe : GoalsSegment.overview,
+            initialGoalsSegment: match.query['tab'] == 'needs-me' ? GoalsSegment.needsMe : GoalsSegment.overview,
             deepLinkOutcomeId: match.query['outcome'],
             deepLinkDecisionId: match.query['decision'],
           ),
@@ -188,6 +187,7 @@ abstract final class AppRouter {
           builder: (_) => BotDetailsScreen(
             botId: match.id ?? 'bot-researcher',
             initialTab: match.query['tab'],
+            initialRunLogOpen: match.query['runLog'] == '1',
           ),
         );
 

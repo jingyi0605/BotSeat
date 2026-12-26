@@ -1,14 +1,19 @@
 package com.botseat.android
 
+import android.content.Intent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    private var composerMediaBridge: ComposerMediaBridge? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val keystoreBridge = KeystoreBridge(applicationContext)
         val migrationBridge = LegacyStoreMigrationBridge(applicationContext)
+        val mediaBridge = ComposerMediaBridge(this)
+        composerMediaBridge = mediaBridge
 
         flutterEngine
             .platformViewsController
@@ -27,6 +32,11 @@ class MainActivity : FlutterActivity() {
             flutterEngine.dartExecutor.binaryMessenger,
             VideoThumbnailBridge.CHANNEL,
         ).setMethodCallHandler(VideoThumbnailBridge(applicationContext))
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            ComposerMediaBridge.CHANNEL,
+        ).setMethodCallHandler(mediaBridge)
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -60,6 +70,32 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (composerMediaBridge?.onActivityResult(requestCode, resultCode, data) == true) {
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (composerMediaBridge?.onRequestPermissionsResult(requestCode, permissions, grantResults) == true) {
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    override fun onDestroy() {
+        composerMediaBridge?.dispose()
+        composerMediaBridge = null
+        super.onDestroy()
     }
 
     companion object {

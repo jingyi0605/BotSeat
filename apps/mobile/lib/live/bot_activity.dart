@@ -292,3 +292,337 @@ ActivityRunDetail parseActivityTaskDetail(Map raw) {
     truncated: raw['truncated'] == true,
   );
 }
+
+// ---------------------------------------------------------------------------
+// Desktop-parity Channel Live Activity (`GET /api/v0/channels/{id}/activity`)
+// Mirrors `apps/desktop/src/features/chat/transcript.ts`.
+// ---------------------------------------------------------------------------
+
+/// Active runtime step inside a channel run (`kind` + optional `toolName`).
+class ChannelActivityItem {
+  const ChannelActivityItem({
+    required this.kind,
+    this.status,
+    this.toolName,
+    this.createdAt,
+  });
+
+  final String kind;
+  final String? status;
+  final String? toolName;
+  final String? createdAt;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ChannelActivityItem &&
+          other.kind == kind &&
+          other.status == status &&
+          other.toolName == toolName &&
+          other.createdAt == createdAt;
+
+  @override
+  int get hashCode => Object.hash(kind, status, toolName, createdAt);
+}
+
+/// Active run entry returned by `GET /api/v0/channels/{id}/activity`.
+class ChannelActivityRun {
+  const ChannelActivityRun({
+    required this.runId,
+    required this.botId,
+    required this.status,
+    this.origin,
+    this.routine = false,
+    this.channelId,
+    this.createdAt,
+    this.startedAt,
+    this.committed = false,
+    this.activity,
+  });
+
+  final String runId;
+  final String botId;
+  final String status;
+  final String? origin;
+  final bool routine;
+  final String? channelId;
+  final String? createdAt;
+  final String? startedAt;
+  final bool committed;
+  final ChannelActivityItem? activity;
+
+  bool get isActive => status == 'running' || status == 'queued';
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ChannelActivityRun &&
+          other.runId == runId &&
+          other.botId == botId &&
+          other.status == status &&
+          other.origin == origin &&
+          other.routine == routine &&
+          other.channelId == channelId &&
+          other.createdAt == createdAt &&
+          other.startedAt == startedAt &&
+          other.committed == committed &&
+          other.activity == activity;
+
+  @override
+  int get hashCode => Object.hash(
+        runId,
+        botId,
+        status,
+        origin,
+        routine,
+        channelId,
+        createdAt,
+        startedAt,
+        committed,
+        activity,
+      );
+}
+
+/// Parses `GET /api/v0/channels/{id}/activity` JSON into active [ChannelActivityRun] items.
+List<ChannelActivityRun> parseChannelActivityRuns(Object? decoded) {
+  final list = decoded is Map
+      ? (decoded['runs'] as List? ?? const <dynamic>[])
+      : (decoded is List ? decoded : const <dynamic>[]);
+  final out = <ChannelActivityRun>[];
+  for (final raw in list.whereType<Map>()) {
+    final runId = (raw['runId'] ?? raw['run_id'] ?? raw['id'] ?? '').toString().trim();
+    final botId = (raw['botId'] ?? raw['bot_id'] ?? '').toString().trim();
+    if (runId.isEmpty && botId.isEmpty) continue;
+    final status = (raw['status'] ?? 'running').toString();
+    final itemRaw = raw['activity'];
+    final item = itemRaw is Map
+        ? ChannelActivityItem(
+            kind: (itemRaw['kind'] ?? 'tool').toString(),
+            status: itemRaw['status']?.toString(),
+            toolName: (itemRaw['toolName'] ?? itemRaw['tool_name'])?.toString(),
+            createdAt: (itemRaw['createdAt'] ?? itemRaw['created_at'])?.toString(),
+          )
+        : null;
+    final run = ChannelActivityRun(
+      runId: runId,
+      botId: botId,
+      status: status,
+      origin: raw['origin']?.toString(),
+      routine: raw['routine'] == true,
+      channelId: (raw['channelId'] ?? raw['channel_id'])?.toString(),
+      createdAt: (raw['createdAt'] ?? raw['created_at'])?.toString(),
+      startedAt: (raw['startedAt'] ?? raw['started_at'])?.toString(),
+      committed: raw['committed'] == true,
+      activity: item,
+    );
+    if (run.isActive) out.add(run);
+  }
+  return out;
+}
+
+/// Canonical desktop thinking/tool activity keys (`transcript.ts:thinkingActivityKey`).
+enum ChannelActivityKey {
+  thinking,
+  typing,
+  working,
+  runningCommands,
+  draftingFile,
+  organizingContext,
+  readingFile,
+  searchingWeb,
+  readingWeb,
+  waitingCommand,
+  onComputer,
+  messagingAssistant,
+  waitingOtherBot,
+  generatingPhoto,
+}
+
+/// Projects only the active runtime item (never tool arguments or reasoning text).
+ChannelActivityKey thinkingActivityKey(ChannelActivityRun? run) {
+  final item = run?.activity;
+  if (item == null) return ChannelActivityKey.thinking;
+  switch (item.kind) {
+    case 'reasoning':
+      return ChannelActivityKey.thinking;
+    case 'command':
+      return ChannelActivityKey.runningCommands;
+    case 'file_change':
+      return ChannelActivityKey.draftingFile;
+    case 'compaction':
+      return ChannelActivityKey.organizingContext;
+    default:
+      break;
+  }
+  switch (item.toolName ?? '') {
+    case 'SendToUser':
+      return ChannelActivityKey.typing;
+    case 'read':
+    case 'Read':
+    case 'ReadFile':
+    case 'BoxRead':
+      return ChannelActivityKey.readingFile;
+    case 'WebSearch':
+    case 'web_search':
+      return ChannelActivityKey.searchingWeb;
+    case 'WebFetch':
+    case 'web_fetch':
+      return ChannelActivityKey.readingWeb;
+    case 'write':
+    case 'edit':
+    case 'Write':
+    case 'Edit':
+      return ChannelActivityKey.draftingFile;
+    case 'Shell':
+    case 'ExternalShell':
+    case 'bash':
+    case 'BoxShell':
+      return ChannelActivityKey.runningCommands;
+    case 'Await':
+    case 'AwaitProcess':
+      return ChannelActivityKey.waitingCommand;
+    case 'Computer':
+    case 'Screenshot':
+      return ChannelActivityKey.onComputer;
+    case 'SendToAgent':
+    case 'UpdateAgent':
+      return ChannelActivityKey.messagingAssistant;
+    case 'Task':
+    case 'CheckSubagent':
+      return ChannelActivityKey.waitingOtherBot;
+    case 'GenerateImage':
+      return ChannelActivityKey.generatingPhoto;
+    default:
+      return item.kind == 'agent_message' ? ChannelActivityKey.thinking : ChannelActivityKey.working;
+  }
+}
+
+/// Localized desktop activity caption for [key].
+String channelActivityLabel(ChannelActivityKey key, AppLocale locale) {
+  final text = switch (key) {
+    ChannelActivityKey.thinking => const LocalizedText('正在思考', 'Thinking'),
+    ChannelActivityKey.typing => const LocalizedText('正在输入', 'Typing'),
+    ChannelActivityKey.working => const LocalizedText('正在处理', 'Working'),
+    ChannelActivityKey.runningCommands => const LocalizedText('正在执行命令', 'Running commands'),
+    ChannelActivityKey.draftingFile => const LocalizedText('正在起草文件', 'Drafting the file'),
+    ChannelActivityKey.organizingContext => const LocalizedText('正在整理上下文', 'Organizing context'),
+    ChannelActivityKey.readingFile => const LocalizedText('正在读取文件', 'Reading file'),
+    ChannelActivityKey.searchingWeb => const LocalizedText('正在搜索网络', 'Searching the web'),
+    ChannelActivityKey.readingWeb => const LocalizedText('正在阅读网页', 'Reading the web'),
+    ChannelActivityKey.waitingCommand => const LocalizedText('正在等待命令完成', 'Waiting on a command'),
+    ChannelActivityKey.onComputer => const LocalizedText('正在电脑上操作', 'On its computer'),
+    ChannelActivityKey.messagingAssistant => const LocalizedText('正在联系其他助手', 'Messaging another assistant'),
+    ChannelActivityKey.waitingOtherBot => const LocalizedText('正在等待其他机器人', 'Waiting on another Bot'),
+    ChannelActivityKey.generatingPhoto => const LocalizedText('正在生成图片', 'Generating a photo'),
+  };
+  return text.resolve(locale);
+}
+
+/// Elapsed minute badge (`1m`, `1h 5m`) matching desktop `activityElapsedLabel`.
+String? activityElapsedLabel(DateTime since, DateTime now) {
+  final minutes = now.difference(since).inMinutes;
+  if (minutes < 1) return null;
+  if (minutes < 60) return '${minutes}m';
+  final hours = minutes ~/ 60;
+  final rem = minutes % 60;
+  return rem > 0 ? '${hours}h ${rem}m' : '${hours}h';
+}
+
+/// Aggregated multi-bot activity state for group chats (mirrors desktop `GroupActivity`).
+class GroupChatActivityState {
+  const GroupChatActivityState({
+    required this.workers,
+    required this.readers,
+    required this.typing,
+    required this.text,
+  });
+
+  final List<BotProfile> workers;
+  final List<BotProfile> readers;
+  final bool typing;
+  final String text;
+
+  bool get isActive => workers.isNotEmpty || readers.isNotEmpty;
+}
+
+String _formatGroupParticipantNames(List<String> names, AppLocale locale) {
+  final zh = locale == AppLocale.zh;
+  final displayed = names.length <= 3
+      ? names
+      : <String>[
+          ...names.take(2),
+          zh ? '另外 ${names.length - 2} 个' : '${names.length - 2} others',
+        ];
+  if (displayed.isEmpty) return zh ? '机器人' : 'Bot';
+  if (displayed.length == 1) return displayed.first;
+  final sep = zh ? '、' : ', ';
+  final head = displayed.sublist(0, displayed.length - 1).join(sep);
+  final last = displayed.last;
+  return zh ? '$head 和 $last' : '$head and $last';
+}
+
+/// Computes group chat workers / readers / status caption (`transcript.ts:groupChatActivity`).
+GroupChatActivityState computeGroupChatActivity(
+  List<ChannelActivityRun> runs,
+  Map<String, BotProfile> botsById,
+  AppLocale locale,
+) {
+  final participants = <String, ({BotProfile bot, String phase, ChannelActivityKey activity})>{};
+  for (final run in runs) {
+    if (!run.isActive) continue;
+    final bot = botsById[run.botId];
+    if (bot == null) continue;
+    final activity = thinkingActivityKey(run);
+    final phase = activity == ChannelActivityKey.typing
+        ? 'typing'
+        : (run.status == 'running' && !run.committed && activity == ChannelActivityKey.thinking)
+            ? 'reading'
+            : 'working';
+    final prev = participants[bot.id];
+    if (prev == null || prev.phase == 'reading' || phase == 'typing') {
+      participants[bot.id] = (bot: bot, phase: phase, activity: activity);
+    }
+  }
+  final values = participants.values.toList();
+  final workerEntries = values.where((v) => v.phase != 'reading').toList();
+  final readerEntries = values.where((v) => v.phase == 'reading').toList();
+  final workers = workerEntries.map((v) => v.bot).toList(growable: false);
+  final readers = readerEntries.map((v) => v.bot).toList(growable: false);
+  final typing = workerEntries.isNotEmpty && workerEntries.every((v) => v.phase == 'typing');
+
+  final singleWorkerActivity = workerEntries.length == 1 ? workerEntries.first.activity : null;
+  final toolCaption = (singleWorkerActivity != null &&
+          singleWorkerActivity != ChannelActivityKey.thinking &&
+          singleWorkerActivity != ChannelActivityKey.working &&
+          singleWorkerActivity != ChannelActivityKey.typing)
+      ? channelActivityLabel(singleWorkerActivity, locale)
+      : null;
+
+  final zh = locale == AppLocale.zh;
+  final workerNames = _formatGroupParticipantNames(
+    workers.map((b) => b.name.resolve(locale)).toList(growable: false),
+    locale,
+  );
+  final readerNames = _formatGroupParticipantNames(
+    readers.map((b) => b.name.resolve(locale)).toList(growable: false),
+    locale,
+  );
+  final working = toolCaption ??
+      (workers.isEmpty
+          ? ''
+          : (typing
+              ? (zh ? '$workerNames 正在输入' : '$workerNames typing')
+              : (zh ? '$workerNames 正在处理' : '$workerNames working')));
+  final reading = readers.isEmpty ? '' : (zh ? '$readerNames 正在阅读' : '$readerNames reading');
+  final parts = <String>[
+    if (working.isNotEmpty) working,
+    if (reading.isNotEmpty) reading,
+  ];
+  final caption = parts.join(' · ');
+  return GroupChatActivityState(
+    workers: workers,
+    readers: readers,
+    typing: typing,
+    text: caption.isEmpty ? '' : '$caption…',
+  );
+}

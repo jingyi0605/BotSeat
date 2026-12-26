@@ -1,4 +1,8 @@
+import 'dart:typed_data';
+
 import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/features/bot_details/bot_details_screen.dart';
+import 'package:botseat_mobile/features/bot_details/bot_run_detail_screen.dart';
 import 'package:botseat_mobile/features/chat/chat_screen.dart';
 import 'package:botseat_mobile/features/chat/chat_state.dart';
 import 'package:botseat_mobile/features/chat/rich_cards.dart';
@@ -7,6 +11,7 @@ import 'package:botseat_mobile/features/outbox/outbox_store.dart';
 import 'package:botseat_mobile/features/rich_media/document_viewer_screen.dart';
 import 'package:botseat_mobile/features/rich_media/media_models.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/bot_activity.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
@@ -14,8 +19,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import '../support/app_harness.dart';
 
-Finder get _composerInput =>
-    find.descendant(of: byKey('composer-text-input'), matching: find.byType(EditableText));
+Finder get _composerInput => find.descendant(of: byKey('composer-text-input'), matching: find.byType(EditableText));
 
 String _composerText(WidgetTester tester) => tester.widget<EditableText>(_composerInput).controller.text;
 
@@ -169,6 +173,84 @@ void main() {
       expect(tester.takeException(), isNull);
       await disposeApp(tester, controller);
     });
+
+    testWidgets('hides status in top capsule, renders dynamic status at bottom, and opens run log on tap',
+        (tester) async {
+      useViewport(tester);
+      final controller = makeController();
+      var pollCount = 0;
+      await pumpScreen(
+        tester,
+        controller,
+        ChatScreen(
+          conversationId: 'conv-researcher',
+          draftStore: ChatDraftStore(),
+          activityLoader: (_) async {
+            pollCount++;
+            return const <ChannelActivityRun>[
+              ChannelActivityRun(
+                runId: 'run-export-pdf',
+                botId: 'bot-researcher',
+                status: 'running',
+                channelId: 'conv-researcher',
+                activity: ChannelActivityItem(kind: 'tool', toolName: 'WebSearch'),
+              ),
+            ];
+          },
+        ),
+      );
+      await pumpFrames(tester, frames: 4);
+
+      expect(pollCount, greaterThan(0));
+      // Top capsule shows only the bot name without status subtitle ("在线" / "正在执行 ...").
+      final topPill = byKey('chat-title-pill');
+      expect(topPill, findsOneWidget);
+      expect(find.descendant(of: topPill, matching: find.textContaining('在线')), findsNothing);
+      expect(find.descendant(of: topPill, matching: find.textContaining('正在执行')), findsNothing);
+
+      // Dynamic desktop-parity status row renders at the bottom of the thread above the composer.
+      expect(byKey('bot-thinking-slot'), findsOneWidget);
+      expect(byKey('bot-thinking-open'), findsOneWidget);
+      expect(find.descendant(of: byKey('bot-thinking-slot'), matching: find.text('正在搜索网络')), findsOneWidget);
+      final slotBottom = tester.getBottomLeft(byKey('bot-thinking-slot')).dy;
+      final composerTop = tester.getTopLeft(byKey('chat-composer-surface')).dy;
+      expect(slotBottom, lessThanOrEqualTo(composerTop + 16));
+      expectGlassBudget(tester);
+
+      // Tapping the status component navigates directly to the run log detail screen.
+      await tapAndPump(tester, byKey('bot-thinking-open'), frames: 12);
+      expect(find.byType(BotRunDetailScreen), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+
+      // Fallback without runId opens BotDetailsScreen with Run Log expanded.
+      final c2 = makeController();
+      await pumpScreen(
+        tester,
+        c2,
+        ChatScreen(
+          conversationId: 'conv-researcher',
+          draftStore: ChatDraftStore(),
+          activityLoader: (_) async => const <ChannelActivityRun>[
+            ChannelActivityRun(
+              runId: '',
+              botId: 'bot-researcher',
+              status: 'running',
+              channelId: 'conv-researcher',
+              activity: ChannelActivityItem(kind: 'reasoning'),
+            ),
+          ],
+        ),
+      );
+      await pumpFrames(tester, frames: 4);
+      expect(find.descendant(of: byKey('bot-thinking-slot'), matching: find.text('正在思考')), findsOneWidget);
+      await tapAndPump(tester, byKey('bot-thinking-open'), frames: 12);
+      expect(find.byType(BotDetailsScreen), findsOneWidget);
+      expect(byKey('bot-details-run-log-card'), findsOneWidget);
+      expect(byKey('bot-details-run-run-export-pdf'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, c2);
+    });
   });
 
   group('ChatComposer', () {
@@ -227,34 +309,213 @@ void main() {
       await disposeApp(tester, controller);
     });
 
-    testWidgets('attachment menu adds a photo; voice memo transcribes into the composer', (tester) async {
+    testWidgets('plus button is contained inside the dialog box and hides mic when text is present', (tester) async {
       useViewport(tester);
       final controller = makeController();
       await pumpScreen(tester, controller, ChatScreen(conversationId: 'conv-researcher', draftStore: ChatDraftStore()));
 
+      // Requirement 5: `+` button is contained inside `chat-composer-surface`.
+      expect(
+        find.descendant(of: byKey('chat-composer-surface'), matching: byKey('composer-attach-btn')),
+        findsOneWidget,
+      );
+
+      // Requirement 4: mic button visible when empty, hidden when text is entered, restored when cleared.
+      expect(byKey('composer-mic-btn'), findsOneWidget);
+      await tester.enterText(_composerInput, '你好');
+      await tester.pump();
+      expect(byKey('composer-mic-btn'), findsNothing);
+      expect(byKey('composer-send-btn'), findsOneWidget);
+
+      await tester.enterText(_composerInput, '');
+      await tester.pump();
+      expect(byKey('composer-mic-btn'), findsOneWidget);
+      expect(byKey('composer-send-btn'), findsNothing);
+
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('composer automatically adjusts position for virtual keyboard insets', (tester) async {
+      useViewport(tester);
+      final controller = makeController();
+      await pumpScreen(tester, controller, ChatScreen(conversationId: 'conv-researcher', draftStore: ChatDraftStore()));
+
+      final restingBottom = tester.getBottomLeft(byKey('chat-composer-surface')).dy;
+
+      // Simulate virtual keyboard opening (320 logical px high).
+      tester.view.viewInsets = FakeViewPadding(
+        bottom: 320 * tester.view.devicePixelRatio,
+      );
+      await tester.pump();
+
+      final raisedBottom = tester.getBottomLeft(byKey('chat-composer-surface')).dy;
+      expect(restingBottom - raisedBottom, greaterThanOrEqualTo(280));
+      expect(raisedBottom, lessThanOrEqualTo(kIphoneProMax.height - 320));
+
+      // Closing keyboard returns composer back down.
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.pump();
+      final restoredBottom = tester.getBottomLeft(byKey('chat-composer-surface')).dy;
+      expect(restoredBottom, closeTo(restingBottom, 1.0));
+
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('attachment menu connects to real cloud storage hooks and imports selected files', (tester) async {
+      useViewport(tester);
+      final controller = makeController();
+      final hooks = ChatMediaHooks(
+        isLive: true,
+        pickPhotos: () async => <ComposerAttachment>[
+          ComposerAttachment(
+            id: 'p-1',
+            name: 'IMG_2041.HEIC',
+            kind: ComposerAttachmentKind.photo,
+            mimeType: 'image/heic',
+            byteSize: 2048,
+            bytes: Uint8List.fromList(const <int>[1, 2, 3, 4]),
+          ),
+        ],
+        listStorageConnections: () async => const <ComposerStorageConnection>[
+          ComposerStorageConnection(
+            connectionId: 'conn-drive-1',
+            pluginKey: 'google-drive',
+            pluginName: LocalizedText('Google 云端硬盘', 'Google Drive'),
+            accountLabel: 'alice@acme.com',
+            providerKind: 'google_drive',
+            capabilities: ComposerStorageCapabilities(search: true, multiRoot: false),
+          ),
+        ],
+        listStorageRoots: (_) async => const <StorageRootItem>[
+          StorageRootItem(id: 'my-drive', name: 'My Drive'),
+        ],
+        listStorageEntries: (_, {rootId, parentId, cursor, query}) async => const StorageListPage(
+          rootId: 'my-drive',
+          parentId: '/',
+          entries: <StorageEntryItem>[
+            StorageEntryItem(
+              id: 'file-q2',
+              rootId: 'my-drive',
+              name: 'Q2-Plan.pdf',
+              isDir: false,
+              mimeType: 'application/pdf',
+              byteSize: 42000,
+            ),
+          ],
+        ),
+        importStorageFiles: (_, items, sourceLabel) async => StorageImportBatchOutcome(
+          succeeded: <ComposerAttachment>[
+            for (final it in items)
+              ComposerAttachment(
+                id: 'imp-${it.itemId}',
+                name: it.name,
+                kind: ComposerAttachmentKind.cloud,
+                mimeType: 'application/pdf',
+                byteSize: 42000,
+                sha256: 'a' * 64,
+                source: sourceLabel,
+              ),
+          ],
+        ),
+      );
+      await pumpScreen(
+        tester,
+        controller,
+        ChatScreen(conversationId: 'conv-researcher', draftStore: ChatDraftStore(), mediaHooks: hooks),
+      );
+
+      // Open `+` direct menu (NOT a bottom drawer sheet) and verify local pickers + real connected cloud storage drive.
       await tapAndPump(tester, byKey('composer-attach-btn'), frames: 10);
-      for (final key in <String>['attach-photo', 'attach-camera', 'attach-file', 'attach-cloud']) {
+      expect(byKey('composer-attach-menu'), findsOneWidget);
+      expect(byKey('liquid-glass-sheet'), findsNothing);
+      for (final key in <String>['attach-photo', 'attach-camera', 'attach-file', 'attach-storage-conn-drive-1']) {
         expect(byKey(key), findsOneWidget, reason: key);
       }
       await tapAndPump(tester, byKey('attach-photo'), frames: 10);
       expect(byKey('attach-photo'), findsNothing);
       expect(find.text('IMG_2041.HEIC'), findsOneWidget);
       expect(byKey('composer-send-btn'), findsOneWidget);
-      await disposeApp(tester, controller);
 
-      final c2 = makeController();
-      await pumpScreen(tester, c2, ChatScreen(conversationId: 'conv-engineer', draftStore: ChatDraftStore()));
-      expect(byKey('composer-mic-btn'), findsOneWidget);
-      await tapAndPump(tester, byKey('composer-mic-btn'), frames: 10);
-      expect(byKey('voice-memo-transcribe'), findsOneWidget);
-      await tapAndPump(tester, byKey('voice-memo-transcribe'), frames: 4);
-      const transcript = '帮我把 Northstar 的报价发给财务确认，顺便问一下能不能按年付打九折。';
-      expect(find.text(transcript), findsOneWidget);
-      await tapAndPump(tester, byKey('voice-memo-insert'), frames: 10);
-      expect(byKey('voice-memo-insert'), findsNothing);
-      expect(_composerText(tester), transcript);
+      // Open `+` menu again and open the independent cloud drive modal (no drawer, no GroupedSection wrapper).
+      await tapAndPump(tester, byKey('composer-attach-btn'), frames: 10);
+      await tapAndPump(tester, byKey('attach-storage-conn-drive-1'), frames: 10);
+      expect(byKey('composer-storage-modal'), findsOneWidget);
+      expect(byKey('liquid-glass-sheet'), findsNothing);
+      expect(
+        find.descendant(of: byKey('composer-storage-modal'), matching: find.byType(GroupedSection)),
+        findsNothing,
+      );
+      expect(byKey('storage-entry-file-q2'), findsOneWidget);
+      await tapAndPump(tester, byKey('storage-entry-file-q2'), frames: 4);
+      await tapAndPump(tester, byKey('storage-picker-confirm'), frames: 10);
+      expect(byKey('composer-storage-modal'), findsNothing);
+      expect(find.text('Q2-Plan.pdf'), findsOneWidget);
+      expectGlassBudget(tester);
+
       expect(tester.takeException(), isNull);
-      await disposeApp(tester, c2);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('inline speech-to-text transcribes directly into text box and supports direct sending', (tester) async {
+      useViewport(tester);
+      final controller = makeController();
+      var transcribeCalls = 0;
+      final hooks = ChatMediaHooks(
+        isLive: true,
+        checkTranscriptionAvailable: () async => true,
+        startVoiceRecording: () async {},
+        readVoiceAmplitude: () async => 0.6,
+        stopVoiceRecording: () async => RecordedVoiceAudio(
+          bytes: Uint8List(128),
+          mimeType: 'audio/wav',
+          durationMs: 1200,
+        ),
+        cancelVoiceRecording: () async {},
+        transcribeAudio: (audio, locale) async {
+          transcribeCalls++;
+          return transcribeCalls == 1 ? '帮我把报价发给财务确认' : '直接发送这条语音消息';
+        },
+      );
+      await pumpScreen(
+        tester,
+        controller,
+        ChatScreen(conversationId: 'conv-engineer', draftStore: ChatDraftStore(), mediaHooks: hooks),
+      );
+
+      // 1) Transcribe directly into text box (no extra insert confirmation step).
+      expect(byKey('composer-mic-btn'), findsOneWidget);
+      await tapAndPump(tester, byKey('composer-mic-btn'), frames: 6);
+      expect(byKey('composer-voice-bar'), findsOneWidget);
+      expect(byKey('composer-voice-to-text-btn'), findsOneWidget);
+      expect(byKey('composer-voice-send-btn'), findsOneWidget);
+
+      await tapAndPump(tester, byKey('composer-voice-to-text-btn'), frames: 6);
+      expect(byKey('composer-voice-bar'), findsNothing);
+      expect(_composerText(tester), '帮我把报价发给财务确认');
+      // Text is now in the box -> mic button is hidden, send button is visible.
+      expect(byKey('composer-mic-btn'), findsNothing);
+      expect(byKey('composer-send-btn'), findsOneWidget);
+
+      // Clear text to test direct-send voice button.
+      await tester.enterText(_composerInput, '');
+      await tester.pump();
+      expect(byKey('composer-mic-btn'), findsOneWidget);
+
+      // 2) Record and tap direct-send -> transcribes and sends immediately.
+      final beforeCount = controller.messagesFor('conv-engineer').length;
+      await tapAndPump(tester, byKey('composer-mic-btn'), frames: 6);
+      await tapAndPump(tester, byKey('composer-voice-send-btn'), frames: 2);
+      expect(byKey('composer-voice-bar'), findsNothing);
+      expect(_composerText(tester), isEmpty);
+      expect(controller.messagesFor('conv-engineer').length, beforeCount + 1);
+      expect(controller.messagesFor('conv-engineer').last.text.zh, '直接发送这条语音消息');
+
+      // Drain simulated stream cleanly.
+      await pumpFrames(tester, frames: 60);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
     });
   });
 

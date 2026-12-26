@@ -204,6 +204,8 @@ class _LiquidGlassSheetState<T> extends State<_LiquidGlassSheet<T>> with SingleT
     final theme = BotSeatTheme.of(context);
     final route = widget.route;
     final safeBottom = MediaQuery.paddingOf(context).bottom;
+    final keyboardBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final sheetBottomPadding = math.max(keyboardBottom, safeBottom);
     final quality = route.capturedQuality;
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -236,7 +238,7 @@ class _LiquidGlassSheetState<T> extends State<_LiquidGlassSheet<T>> with SingleT
                   qualityOverride: quality?.quality,
                   debugLabel: 'liquid-glass-sheet',
                   child: Padding(
-                    padding: EdgeInsets.only(bottom: safeBottom),
+                    padding: EdgeInsets.only(bottom: sheetBottomPadding),
                     child: Column(
                       children: <Widget>[
                         if (route.showHandle)
@@ -267,7 +269,8 @@ class _LiquidGlassSheetState<T> extends State<_LiquidGlassSheet<T>> with SingleT
                 child: Opacity(opacity: raw.clamp(0.0, 1.0), child: sheet),
               );
             } else {
-              sheet = Transform.translate(offset: Offset(0, (1 - presentation) * (height + 24) + dragDown), child: sheet);
+              sheet =
+                  Transform.translate(offset: Offset(0, (1 - presentation) * (height + 24) + dragDown), child: sheet);
             }
             return Align(alignment: Alignment.bottomCenter, child: sheet);
           },

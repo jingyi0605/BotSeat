@@ -1,5 +1,9 @@
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/bot_activity.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
@@ -10,9 +14,11 @@ import '../outbox/outbox_store.dart';
 import '../rich_media/media_models.dart';
 import '../settings/shell_kit.dart';
 import 'activity_panel_sheet.dart';
+import 'bot_thinking_slot.dart';
 import 'chat_attachments.dart';
 import 'chat_composer.dart';
 import 'chat_state.dart';
+import 'composer_media_bridge.dart';
 import 'markdown_view.dart';
 import 'message_blocks.dart';
 import 'rich_cards.dart';
@@ -31,6 +37,8 @@ class ChatScreen extends StatefulWidget {
     this.outboxStore,
     this.offlineMode = false,
     this.initialReply,
+    this.mediaHooks,
+    this.activityLoader,
   });
 
   final String conversationId;
@@ -38,6 +46,10 @@ class ChatScreen extends StatefulWidget {
   final OutboxStore? outboxStore;
   final bool offlineMode;
   final ViewerReplyRequest? initialReply;
+  final ChatMediaHooks? mediaHooks;
+
+  /// Optional override for `GET /api/v0/channels/{id}/activity` (used by widget tests).
+  final Future<List<ChannelActivityRun>> Function(String channelId)? activityLoader;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -58,6 +70,29 @@ class _ChatScreenState extends State<ChatScreen> {
   String _streamingText = '';
   SimulatedStream? _simStream;
   LiveBackendService? _liveRef;
+  ChatMediaHooks? _cachedLiveHooks;
+  LiveBackendService? _cachedHooksLive;
+  String? _cachedHooksBotId;
+
+  // Live channel activity runs (`GET /api/v0/channels/{id}/activity`, desktop parity).
+  List<ChannelActivityRun> _activityRuns = const <ChannelActivityRun>[];
+  Timer? _activityTimer;
+  Timer? _activityFollowupTimer;
+  Timer? _awaitingReplyTimer;
+  bool _awaitingReply = false;
+  int _activityRequestId = 0;
+  int _previousActiveRuns = 0;
+
+  ChatMediaHooks _resolveMediaHooks(AppController controller, LiveBackendService? live, String? botId) {
+    if (widget.mediaHooks != null) return widget.mediaHooks!;
+    if (!controller.isLive || live == null) return ChatMediaHooks.simulated;
+    if (_cachedLiveHooks == null || !identical(_cachedHooksLive, live) || _cachedHooksBotId != botId) {
+      _cachedHooksLive = live;
+      _cachedHooksBotId = botId;
+      _cachedLiveHooks = ComposerMediaBridge.buildLiveHooks(live, botId: botId);
+    }
+    return _cachedLiveHooks!;
+  }
 
   @override
   void initState() {
@@ -81,6 +116,7 @@ class _ChatScreenState extends State<ChatScreen> {
         await live.loadChannelHistory(widget.conversationId);
         live.markChannelRead(widget.conversationId);
       }
+      _startActivityPolling();
       if (mounted) _scrollToBottom();
     });
   }
@@ -88,23 +124,113 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void didUpdateWidget(ChatScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.conversationId != widget.conversationId) {
+    if (oldWidget.conversationId != widget.conversationId || oldWidget.activityLoader != widget.activityLoader) {
       _followStream = true;
       _showScrollToBottom = false;
       _animatingToBottom = false;
+      _stopActivityPolling();
+      _activityRuns = const <ChannelActivityRun>[];
+      _previousActiveRuns = 0;
+      _awaitingReply = false;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _scrollToBottom();
+        if (!mounted) return;
+        _startActivityPolling();
+        _scrollToBottom();
       });
     }
   }
 
   @override
   void dispose() {
+    _stopActivityPolling();
     _liveRef?.clearActiveChannel(widget.conversationId);
     _simStream?.stop();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _stopActivityPolling() {
+    _activityRequestId++;
+    _activityTimer?.cancel();
+    _activityTimer = null;
+    _activityFollowupTimer?.cancel();
+    _activityFollowupTimer = null;
+    _awaitingReplyTimer?.cancel();
+    _awaitingReplyTimer = null;
+  }
+
+  void _startActivityPolling() {
+    if (!mounted) return;
+    final controller = AppScope.read(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (widget.activityLoader == null && (!controller.isLive || live == null)) {
+      return;
+    }
+    unawaited(_pollChannelActivity());
+  }
+
+  void _triggerImmediateActivityPoll() {
+    _activityTimer?.cancel();
+    _activityTimer = null;
+    _activityFollowupTimer?.cancel();
+    unawaited(_pollChannelActivity());
+    _activityFollowupTimer = Timer(const Duration(milliseconds: 250), () {
+      if (mounted) unawaited(_pollChannelActivity());
+    });
+  }
+
+  bool _sameActivityRuns(List<ChannelActivityRun> a, List<ChannelActivityRun> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  Future<void> _pollChannelActivity() async {
+    if (!mounted) return;
+    final controller = AppScope.read(context);
+    final live = LiveBackendService.maybeOf(controller);
+    final loader = widget.activityLoader ?? (controller.isLive && live != null ? live.fetchChannelActivity : null);
+    if (loader == null) return;
+
+    final reqId = ++_activityRequestId;
+    _activityTimer?.cancel();
+    _activityTimer = null;
+    final channelId = widget.conversationId;
+
+    try {
+      final fetched = await loader(channelId);
+      if (!mounted || reqId != _activityRequestId || channelId != widget.conversationId) return;
+      final active = fetched.where((r) => r.isActive).toList(growable: false);
+      final dropped = active.length < _previousActiveRuns;
+      _previousActiveRuns = active.length;
+      if (active.isNotEmpty && _awaitingReply) {
+        _awaitingReply = false;
+        _awaitingReplyTimer?.cancel();
+        _awaitingReplyTimer = null;
+      }
+      if (!_sameActivityRuns(_activityRuns, active)) {
+        setState(() => _activityRuns = active);
+      }
+      if (dropped && controller.isLive && live != null) {
+        unawaited(live.loadChannelHistory(channelId));
+      }
+    } catch (_) {
+      // Activity polling is best-effort; retain last known runs.
+    } finally {
+      if (mounted && reqId == _activityRequestId) {
+        final nextDelay = _previousActiveRuns > 0
+            ? const Duration(milliseconds: 800)
+            : (_awaitingReply ? const Duration(milliseconds: 300) : const Duration(milliseconds: 1500));
+        _activityTimer = Timer(nextDelay, () {
+          if (mounted && reqId == _activityRequestId) {
+            unawaited(_pollChannelActivity());
+          }
+        });
+      }
+    }
   }
 
   void _onScroll() {
@@ -150,10 +276,10 @@ class _ChatScreenState extends State<ChatScreen> {
     _animatingToBottom = true;
     _scrollController
         .animateTo(
-          0,
-          duration: const Duration(milliseconds: 260),
-          curve: Curves.easeOutCubic,
-        )
+      0,
+      duration: const Duration(milliseconds: 260),
+      curve: Curves.easeOutCubic,
+    )
         .whenComplete(() {
       _animatingToBottom = false;
       if (mounted) _onScroll();
@@ -212,7 +338,10 @@ class _ChatScreenState extends State<ChatScreen> {
         <String, Object?>{
           'id': a.id,
           'name': a.name,
-          'mimeType': a.kind == ComposerAttachmentKind.photo ? 'image/jpeg' : 'application/octet-stream',
+          'mimeType': a.mimeType,
+          'byteSize': a.byteSize,
+          if (a.sha256 != null) 'sha256': a.sha256,
+          if (a.bytes != null) 'bytes': a.bytes,
           if (a.source != null) 'source': a.source,
         },
     ];
@@ -229,12 +358,25 @@ class _ChatScreenState extends State<ChatScreen> {
         _quote = null;
         _followStream = true;
         _showScrollToBottom = false;
+        _awaitingReply = true;
       });
-      live.sendLiveMessage(
-        channelId: widget.conversationId,
-        text: payloadText,
-        replyToMessageId: submission.quote?.messageId,
-        offlineOnly: widget.offlineMode,
+      _awaitingReplyTimer?.cancel();
+      _awaitingReplyTimer = Timer(const Duration(seconds: 6), () {
+        if (mounted) _awaitingReply = false;
+      });
+      unawaited(
+        live
+            .sendLiveMessage(
+          channelId: widget.conversationId,
+          text: submission.text,
+          attachments: submission.attachments,
+          replyToMessageId: submission.quote?.messageId,
+          replyTo: outgoingReply,
+          offlineOnly: widget.offlineMode,
+        )
+            .whenComplete(() {
+          if (mounted) _triggerImmediateActivityPoll();
+        }),
       );
       WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
       return;
@@ -307,7 +449,9 @@ class _ChatScreenState extends State<ChatScreen> {
     final controller = AppScope.read(context);
     final live = LiveBackendService.maybeOf(controller);
     if (controller.isLive && live != null) {
-      live.stopGeneration(widget.conversationId);
+      unawaited(live.stopGeneration(widget.conversationId).whenComplete(() {
+        if (mounted) _triggerImmediateActivityPoll();
+      }));
     }
     _simStream?.stop();
     if (_streaming && _streamingText.isNotEmpty) {
@@ -316,6 +460,11 @@ class _ChatScreenState extends State<ChatScreen> {
     setState(() {
       _streaming = false;
       _streamingText = '';
+      _awaitingReply = false;
+      if (controller.isLive) {
+        _activityRuns = const <ChannelActivityRun>[];
+        _previousActiveRuns = 0;
+      }
     });
   }
 
@@ -347,6 +496,76 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  void _openRunLog({required String? botId, required String? runId}) {
+    if (botId == null || botId.isEmpty) return;
+    final cleanRunId = runId?.trim() ?? '';
+    if (cleanRunId.isNotEmpty) {
+      Navigator.of(context).pushNamed(AppRoutes.botRunDetailPath(botId, cleanRunId));
+    } else {
+      Navigator.of(context).pushNamed(AppRoutes.botDetailsPath(botId, tab: 'activity', openRunLog: true));
+    }
+  }
+
+  List<ChannelActivityRun> _resolveEffectiveActivityRuns(
+    AppController controller,
+    ConversationSummary? conv,
+    BotProfile? bot,
+  ) {
+    if (controller.isLive || widget.activityLoader != null) {
+      return _activityRuns;
+    }
+    if (_streaming && bot != null) {
+      final liveRun = controller.runLogsFor(bot.id).where((r) => r.isLive).firstOrNull;
+      return <ChannelActivityRun>[
+        ChannelActivityRun(
+          runId: liveRun?.id ?? '',
+          botId: bot.id,
+          status: 'running',
+          channelId: widget.conversationId,
+          activity: _streamingText.isEmpty
+              ? const ChannelActivityItem(kind: 'reasoning')
+              : const ChannelActivityItem(kind: 'tool', toolName: 'SendToUser'),
+        ),
+      ];
+    }
+    if (conv != null && conv.isGroup) {
+      final runs = <ChannelActivityRun>[];
+      for (final bid in conv.botIds) {
+        final liveRun = controller.runLogsFor(bid).where((r) => r.isLive).firstOrNull;
+        final tasks = controller.tasksFor(bid);
+        if (liveRun != null || tasks.isNotEmpty) {
+          final queued = liveRun != null ? liveRun.status == 'queued' : tasks.first.queued;
+          runs.add(ChannelActivityRun(
+            runId: liveRun?.id ?? tasks.first.id,
+            botId: bid,
+            status: queued ? 'queued' : 'running',
+            channelId: widget.conversationId,
+            committed: !queued,
+            activity: const ChannelActivityItem(kind: 'tool'),
+          ));
+        }
+      }
+      return runs;
+    }
+    if (bot != null) {
+      final liveRun = controller.runLogsFor(bot.id).where((r) => r.isLive).firstOrNull;
+      final tasks = controller.tasksFor(bot.id);
+      if (liveRun != null || tasks.isNotEmpty) {
+        final queued = liveRun != null ? liveRun.status == 'queued' : tasks.first.queued;
+        return <ChannelActivityRun>[
+          ChannelActivityRun(
+            runId: liveRun?.id ?? tasks.first.id,
+            botId: bot.id,
+            status: queued ? 'queued' : 'running',
+            channelId: widget.conversationId,
+            activity: const ChannelActivityItem(kind: 'tool'),
+          ),
+        ];
+      }
+    }
+    return const <ChannelActivityRun>[];
+  }
+
   @override
   Widget build(BuildContext context) {
     final controller = AppScope.of(context);
@@ -354,8 +573,24 @@ class _ChatScreenState extends State<ChatScreen> {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
     final safe = MediaQuery.paddingOf(context);
+    final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    final bottomClearance = math.max(keyboardInset, safe.bottom);
+    final live = LiveBackendService.maybeOf(controller);
     final conv = controller.conversationById(widget.conversationId);
     final bot = conv == null || conv.botIds.isEmpty ? null : controller.botById(conv.botIds.first);
+    final isGroupChat = conv?.isGroup ?? false;
+    final effectiveMediaHooks = _resolveMediaHooks(controller, live, bot?.id);
+    final botsById = <String, BotProfile>{for (final b in controller.bots) b.id: b};
+    final effectiveRuns = _resolveEffectiveActivityRuns(controller, conv, bot);
+    final primaryRun = effectiveRuns.where((r) => r.status == 'running').firstOrNull ?? effectiveRuns.firstOrNull;
+    final groupActivity = isGroupChat ? computeGroupChatActivity(effectiveRuns, botsById, s.locale) : null;
+    final wantsThinking = groupActivity != null ? groupActivity.isActive : primaryRun != null;
+    final showThinkingSlot = wantsThinking && !(_streaming && _streamingText.isNotEmpty && !isGroupChat);
+    final thinkingBotId = primaryRun?.botId.isNotEmpty == true ? primaryRun!.botId : bot?.id;
+    final thinkingBot = thinkingBotId == null ? bot : (botsById[thinkingBotId] ?? bot);
+    final thinkingText =
+        groupActivity != null ? groupActivity.text : channelActivityLabel(thinkingActivityKey(primaryRun), s.locale);
+
     final messages = <ChatMessage>[
       if (!controller.isLive) ...ChatShowcase.extraFor(widget.conversationId),
       ...controller.messagesFor(widget.conversationId),
@@ -369,16 +604,23 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
         const SizedBox(height: 10),
       ],
+      if (showThinkingSlot)
+        BotThinkingSlot(
+          text: thinkingText,
+          bot: thinkingBot,
+          avatarBytesResolver: controller.avatarBytesFor,
+          groupActivity: groupActivity,
+          openLabel: s.tr('查看运行日志', 'View run log'),
+          onOpen: thinkingBotId == null
+              ? null
+              : () => _openRunLog(
+                    botId: thinkingBotId,
+                    runId: primaryRun?.runId,
+                  ),
+        ),
     ];
     final reversedItems = threadItems.reversed.toList(growable: false);
-    final activeTasks = bot == null ? const <ActiveTask>[] : controller.tasksFor(bot.id);
     final title = conv?.title.resolve(s.locale) ?? bot?.name.resolve(s.locale) ?? s.tr('对话', 'Chat');
-    final working = activeTasks.isNotEmpty || (bot?.working ?? false);
-    final subtitle = activeTasks.isNotEmpty
-        ? s.tr('正在执行 ${activeTasks.length} 个任务', 'Running ${activeTasks.length} tasks')
-        : (conv?.isGroup ?? false
-            ? s.tr('${conv!.botIds.length} 个机器人', '${conv.botIds.length} bots')
-            : s.tr('在线', 'Online'));
 
     return GlassBudgetScope(
       child: ColoredBox(
@@ -393,11 +635,16 @@ class _ChatScreenState extends State<ChatScreen> {
                   key: const ValueKey<String>('chat-thread'),
                   controller: _scrollController,
                   reverse: true,
+                  keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                   padding: EdgeInsets.fromLTRB(
                     BotSeatMetrics.pagePaddingX + 2,
                     BotSeatMetrics.contentTop(safe) + 12,
                     BotSeatMetrics.pagePaddingX + 2,
-                    BotSeatMetrics.contentBottom(safe) + 32,
+                    bottomClearance +
+                        BotSeatMetrics.bottomBarSafeGap +
+                        BotSeatMetrics.bottomBarHeight +
+                        44 +
+                        (_quote != null ? 44 : 0),
                   ),
                   itemCount: reversedItems.length,
                   itemBuilder: (context, index) => reversedItems[index],
@@ -429,8 +676,8 @@ class _ChatScreenState extends State<ChatScreen> {
             Positioned(
               left: 0,
               right: 0,
-              bottom: 0,
-              height: safe.bottom + 6,
+              bottom: keyboardInset,
+              height: keyboardInset > 0 ? 6 : safe.bottom + 6,
               child: IgnorePointer(
                 child: DecoratedBox(
                   decoration: BoxDecoration(
@@ -471,20 +718,6 @@ class _ChatScreenState extends State<ChatScreen> {
                             size: 28,
                             imageBytes: controller.avatarBytesFor(bot.avatarUrl),
                           ),
-                    subtitle: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        if (working) ...<Widget>[
-                          Container(
-                            width: 5.5,
-                            height: 5.5,
-                            decoration: BoxDecoration(color: p.okBright, shape: BoxShape.circle),
-                          ),
-                          const SizedBox(width: 4),
-                        ],
-                        Flexible(child: Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis)),
-                      ],
-                    ),
                     onPressed: () => _openProfile(conv, bot),
                   ),
                 ),
@@ -505,11 +738,14 @@ class _ChatScreenState extends State<ChatScreen> {
               child: ChatComposer(
                 channelId: widget.conversationId,
                 placeholder: s.tr('询问 $title', 'Ask $title'),
-                streaming: _streaming,
+                streaming: _streaming || (controller.isLive && _activityRuns.isNotEmpty),
+                disabled: controller.enterpriseFailClosed,
                 onStopGeneration: _stopGeneration,
                 quote: _quote,
                 onClearQuote: () => setState(() => _quote = null),
                 draftStore: widget.draftStore,
+                mediaHooks: effectiveMediaHooks,
+                onManageStoragePlugins: () => Navigator.of(context).pushNamed(AppRoutes.plugins),
                 onSend: (sub) => _handleSend(controller, conv, sub),
                 // Shares the composer's backdrop group: steady state stays at
                 // 2/3 live glass slots, leaving one free for composer sheets.
@@ -760,7 +996,8 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   String _localized(ChatMessage msg, String key, S s) {
-    final value = msg.data['${key}_${s.locale == AppLocale.zh ? 'zh' : 'en'}'] ?? msg.data[s.locale == AppLocale.zh ? 'zh' : 'en'];
+    final value = msg.data['${key}_${s.locale == AppLocale.zh ? 'zh' : 'en'}'] ??
+        msg.data[s.locale == AppLocale.zh ? 'zh' : 'en'];
     return value is String ? value : '';
   }
 
@@ -1103,9 +1340,7 @@ class _BotBubble extends StatelessWidget {
     final content = AnimatedContainer(
       duration: const Duration(milliseconds: 140),
       width: double.infinity,
-      padding: selected
-          ? const EdgeInsets.fromLTRB(10, 8, 10, 8)
-          : const EdgeInsets.symmetric(vertical: 4),
+      padding: selected ? const EdgeInsets.fromLTRB(10, 8, 10, 8) : const EdgeInsets.symmetric(vertical: 4),
       decoration: BoxDecoration(
         color: selected ? selectedBg : const Color(0x00000000),
         borderRadius: BorderRadius.circular(12),
