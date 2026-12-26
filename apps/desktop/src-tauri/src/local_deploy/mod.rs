@@ -118,6 +118,57 @@ pub struct LocalDeployStartRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum SshAuthRequest {
+    Agent,
+    #[serde(rename_all = "camelCase")]
+    Key {
+        key_path: String,
+        #[serde(default)]
+        passphrase: Option<String>,
+    },
+    Password {
+        password: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshDiscoverRequest {
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub username: String,
+    pub auth: SshAuthRequest,
+    #[serde(default)]
+    pub remote_dir: Option<String>,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMigrateStartRequest {
+    pub engine: String,
+    pub api_port: u16,
+    pub sandbox_provider: String,
+    pub install_dir: Option<String>,
+    /// `"local"` or `"ssh"`
+    pub source_kind: String,
+    pub source_install_dir: Option<String>,
+    pub source_compose_project: Option<String>,
+    pub ssh: Option<SshDiscoverRequest>,
+    #[serde(default = "default_true")]
+    pub stop_source_services: bool,
+    #[serde(default = "default_true")]
+    pub copy_workspace: bool,
+    #[serde(default = "default_true")]
+    pub copy_agent_data: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalDeployProgressEvent {
     pub deploy_id: String,
@@ -1660,6 +1711,239 @@ pub async fn local_deploy_cancel(
         .await
 }
 
+fn validate_ssh_discover_request(
+    req: &SshDiscoverRequest,
+) -> DesktopResult<(Zeroizing<String>, Vec<Zeroizing<String>>)> {
+    let host = req.host.trim();
+    if host.is_empty()
+        || host.len() > 255
+        || host.starts_with('-')
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(DesktopError::invalid_input("Invalid SSH host address"));
+    }
+    let user = req.username.trim();
+    if user.is_empty()
+        || user.len() > 128
+        || user.starts_with('-')
+        || user.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(DesktopError::invalid_input("Invalid SSH username"));
+    }
+    if req.port == 0 {
+        return Err(DesktopError::invalid_input("Invalid SSH port"));
+    }
+
+    let mut secrets = Vec::new();
+    match &req.auth {
+        SshAuthRequest::Agent => {}
+        SshAuthRequest::Key {
+            key_path,
+            passphrase,
+        } => {
+            if key_path.trim().is_empty() {
+                return Err(DesktopError::invalid_input(
+                    "SSH private key path is required",
+                ));
+            }
+            if let Some(pp) = passphrase.as_deref().filter(|s| !s.is_empty()) {
+                secrets.push(Zeroizing::new(pp.to_string()));
+            }
+        }
+        SshAuthRequest::Password { password } => {
+            if password.is_empty() {
+                return Err(DesktopError::invalid_input("SSH password is required"));
+            }
+            secrets.push(Zeroizing::new(password.clone()));
+        }
+    }
+
+    let json_text = serde_json::to_string(req)
+        .map_err(|e| DesktopError::internal(format!("Failed to encode SSH payload: {e}")))?;
+    Ok((Zeroizing::new(json_text), secrets))
+}
+
+#[tauri::command]
+pub async fn local_migrate_discover_local(
+    window: WebviewWindow,
+    manager: State<'_, LocalDeployManager>,
+    source_dir: Option<String>,
+) -> DesktopResult<CliCommandOutcome> {
+    ensure_main_window(&window, "local_migrate_discover_local")?;
+    let mut args = vec!["migrate".to_string(), "discover".to_string()];
+    if let Some(dir) = source_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--source-dir".to_string());
+        args.push(dir.to_string());
+    }
+    manager
+        .run_cli(
+            &args,
+            None,
+            Vec::new(),
+            HashMap::new(),
+            Duration::from_secs(30),
+            None,
+            None,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn local_migrate_discover_ssh(
+    window: WebviewWindow,
+    manager: State<'_, LocalDeployManager>,
+    request: SshDiscoverRequest,
+) -> DesktopResult<CliCommandOutcome> {
+    ensure_main_window(&window, "local_migrate_discover_ssh")?;
+    let (stdin_json, secrets) = validate_ssh_discover_request(&request)?;
+    let args = vec![
+        "migrate".to_string(),
+        "discover".to_string(),
+        "--ssh-stdin".to_string(),
+    ];
+    manager
+        .run_cli(
+            &args,
+            Some(stdin_json),
+            secrets,
+            HashMap::new(),
+            Duration::from_secs(45),
+            None,
+            None,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn local_migrate_start(
+    window: WebviewWindow,
+    app: AppHandle,
+    manager: State<'_, LocalDeployManager>,
+    request: LocalMigrateStartRequest,
+) -> DesktopResult<CliCommandOutcome> {
+    ensure_main_window(&window, "local_migrate_start")?;
+    let _guard = manager.try_acquire_mutation_lock()?;
+
+    let engine = request.engine.trim().to_ascii_lowercase();
+    if !matches!(engine.as_str(), "auto" | "native" | "external" | "managed") {
+        return Err(DesktopError::invalid_input(
+            "Engine must be auto, native, external, or managed",
+        ));
+    }
+    let sandbox = validate_sandbox_provider(&request.sandbox_provider)?;
+    if request.api_port < 1024 {
+        return Err(DesktopError::invalid_input(
+            "API port must be between 1024 and 65535",
+        ));
+    }
+
+    let source_kind = request.source_kind.trim().to_ascii_lowercase();
+    if !matches!(source_kind.as_str(), "local" | "ssh") {
+        return Err(DesktopError::invalid_input(
+            "Migration sourceKind must be local or ssh",
+        ));
+    }
+
+    let mut secrets = Vec::new();
+    if source_kind == "ssh" {
+        let ssh = request
+            .ssh
+            .as_ref()
+            .ok_or_else(|| DesktopError::invalid_input("SSH details are required"))?;
+        let (_, ssh_secrets) = validate_ssh_discover_request(ssh)?;
+        secrets.extend(ssh_secrets);
+    } else if request
+        .source_install_dir
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+        && request
+            .source_compose_project
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        return Err(DesktopError::invalid_input(
+            "Select a local OutcomeGo instance before migrating",
+        ));
+    }
+
+    let target_dir = request
+        .install_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| canonical_cli_default_dir().to_string_lossy().into_owned());
+
+    #[cfg(target_os = "windows")]
+    write_installation_location(&manager.pointer_path(), &target_dir)?;
+
+    let stdin_json = Zeroizing::new(
+        serde_json::json!({
+            "schemaVersion": 1,
+            "migration": {
+                "sourceKind": source_kind,
+                "installDir": request.source_install_dir,
+                "composeProject": request.source_compose_project,
+                "ssh": request.ssh,
+                "stopSourceServices": request.stop_source_services,
+                "copyWorkspace": request.copy_workspace,
+                "copyAgentData": request.copy_agent_data,
+            }
+        })
+        .to_string(),
+    );
+
+    let args = vec![
+        "--dir".to_string(),
+        target_dir.clone(),
+        "bootstrap".to_string(),
+        "--json-progress".to_string(),
+        "--engine".to_string(),
+        engine.clone(),
+        "--api-port".to_string(),
+        request.api_port.to_string(),
+        "--sandbox".to_string(),
+        sandbox.clone(),
+    ];
+
+    let deploy_id = uuid::Uuid::new_v4().to_string();
+    let cancel_file = manager
+        .app_data_dir()
+        .join(format!("cancel-{deploy_id}.flag"));
+    let app_clone = app.clone();
+    let outcome = manager
+        .run_cli(
+            &args,
+            Some(stdin_json),
+            secrets,
+            HashMap::new(),
+            Duration::from_secs(1800),
+            Some((deploy_id, cancel_file)),
+            Some(Box::new(move |ev| emit_progress(&app_clone, ev))),
+        )
+        .await?;
+
+    if outcome.ok {
+        manager.save_meta(&LocalInstallMeta {
+            installed: true,
+            api_port: request.api_port,
+            sandbox_provider: sandbox,
+            engine,
+            install_dir: target_dir,
+            updated_at_ms: now_unix_ms(),
+        })?;
+        crate::tray::schedule_tray_refresh(app);
+    }
+
+    Ok(outcome)
+}
+
 #[tauri::command]
 pub async fn local_server_enable_wsl(
     window: WebviewWindow,
@@ -2412,5 +2696,60 @@ mod tests {
         // Missing or garbage fails safe (no silent overwrite)
         assert!(!cli_version_needs_reconcile(None, "0.2.0"));
         assert!(!cli_version_needs_reconcile(Some("garbage"), "0.2.0"));
+    }
+
+    #[test]
+    fn validates_ssh_discover_request_and_extracts_redaction_secrets() {
+        let valid_pw = SshDiscoverRequest {
+            host: "10.0.0.8".to_string(),
+            port: 2222,
+            username: "ubuntu".to_string(),
+            auth: SshAuthRequest::Password {
+                password: "SshSecretPassword!42".to_string(),
+            },
+            remote_dir: Some("/srv/outcomego".to_string()),
+        };
+        let (json_text, secrets) = validate_ssh_discover_request(&valid_pw).unwrap();
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0].as_str(), "SshSecretPassword!42");
+        let parsed: serde_json::Value = serde_json::from_str(json_text.as_str()).unwrap();
+        assert_eq!(parsed["host"], "10.0.0.8");
+        assert_eq!(parsed["port"], 2222);
+        assert_eq!(parsed["auth"]["kind"], "password");
+
+        let valid_key = SshDiscoverRequest {
+            host: "server.example.com".to_string(),
+            port: 22,
+            username: "root".to_string(),
+            auth: SshAuthRequest::Key {
+                key_path: "~/.ssh/id_ed25519".to_string(),
+                passphrase: Some("KeyPassphrase#9".to_string()),
+            },
+            remote_dir: None,
+        };
+        let (_, key_secrets) = validate_ssh_discover_request(&valid_key).unwrap();
+        assert_eq!(key_secrets.len(), 1);
+        assert_eq!(key_secrets[0].as_str(), "KeyPassphrase#9");
+
+        // Reject option injection in host / username and empty password
+        let bad_host = SshDiscoverRequest {
+            host: "-oProxyCommand=id".to_string(),
+            port: 22,
+            username: "ubuntu".to_string(),
+            auth: SshAuthRequest::Agent,
+            remote_dir: None,
+        };
+        assert!(validate_ssh_discover_request(&bad_host).is_err());
+
+        let empty_pw = SshDiscoverRequest {
+            host: "10.0.0.8".to_string(),
+            port: 22,
+            username: "ubuntu".to_string(),
+            auth: SshAuthRequest::Password {
+                password: String::new(),
+            },
+            remote_dir: None,
+        };
+        assert!(validate_ssh_discover_request(&empty_pw).is_err());
     }
 }
