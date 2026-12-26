@@ -148,6 +148,7 @@ import type {
   WebToolKind,
   WebToolStrategy,
   WireProductEvent,
+  UserProfileView,
   WorkspaceTokenUsageView,
 } from "./types";
 
@@ -5173,6 +5174,49 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     };
     this.demoBotOverrides.set(botId, updated);
     return structuredClone(updated);
+  }
+
+  private demoProfile: UserProfileView | null = null;
+
+  async getProfile(): Promise<UserProfileView> {
+    this.demoProfile ??= {
+      id: "demo-user",
+      username: "demo",
+      displayName: "Demo",
+      addressName: null,
+      hasAvatar: false,
+      avatarUrl: null,
+      editable: true,
+    };
+    return structuredClone(this.demoProfile);
+  }
+
+  async updateProfile(patch: {
+    displayName?: string;
+    addressName?: string;
+  }): Promise<UserProfileView> {
+    const prev = await this.getProfile();
+    this.demoProfile = {
+      ...prev,
+      ...(patch.displayName !== undefined ? { displayName: patch.displayName.trim() } : {}),
+      ...(patch.addressName !== undefined ? { addressName: patch.addressName.trim() || null } : {}),
+    };
+    return structuredClone(this.demoProfile);
+  }
+
+  async uploadProfileAvatar(bytes: Uint8Array, mimeType: string): Promise<UserProfileView> {
+    const prev = await this.getProfile();
+    const blob = new Blob([bytes as BlobPart], { type: mimeType || "image/png" });
+    const avatarUrl =
+      typeof URL.createObjectURL === "function" ? URL.createObjectURL(blob) : null;
+    this.demoProfile = { ...prev, hasAvatar: true, avatarUrl };
+    return structuredClone(this.demoProfile);
+  }
+
+  async deleteProfileAvatar(): Promise<UserProfileView> {
+    const prev = await this.getProfile();
+    this.demoProfile = { ...prev, hasAvatar: false, avatarUrl: null };
+    return structuredClone(this.demoProfile);
   }
 
   async uploadBotAvatar(botId: string): Promise<BotSummary | null> {

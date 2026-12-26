@@ -244,20 +244,33 @@ describe("Quick capture", () => {
 
 describe("Goal navigation", () => {
   it.each([
-    ["zh-CN", ["总览", "全部记录", "待我处理", "日历"]],
-    ["en-US", ["Overview", "All Records", "Needs me", "Calendar"]],
-  ] as const)("keeps only the four goal views in %s", async (locale, labels) => {
+    ["zh-CN", ["目标", "日历", "资料库"], ["总览", "全部记录", "待我处理", "笔记"]],
+    ["en-US", ["Goals", "Calendar", "Library"], ["Overview", "All Records", "Needs me", "Notes"]],
+  ] as const)("shows Goals / Calendar / Library on top and four goal views in %s", async (locale, top, sub) => {
     const api = new DemoWorkspaceApi("personal");
     vi.spyOn(api, "listOutcomes").mockResolvedValue([]);
-    render(<OutcomesView api={api} enterprisePaused={false} locale={locale} />);
-    const nav = within(screen.getByRole("navigation"));
-    const buttons = nav.getAllByRole("button");
-    expect(buttons.map((button) => button.textContent)).toEqual(labels);
-    for (const button of buttons) {
+    render(
+      <OutcomesView
+        api={api}
+        enterprisePaused={false}
+        locale={locale}
+        library={<p>library-body</p>}
+      />,
+    );
+    const topNav = within(screen.getAllByRole("navigation")[0]);
+    expect(topNav.getAllByRole("button").map((b) => b.textContent)).toEqual(top);
+    const subNav = within(screen.getAllByRole("navigation")[1]);
+    const subButtons = subNav.getAllByRole("button");
+    expect(subButtons.map((b) => b.textContent)).toEqual(sub);
+    for (const button of subButtons) {
       fireEvent.click(button);
       expect(button).toHaveAttribute("aria-pressed", "true");
     }
     await waitFor(() => expect(screen.getAllByRole("textbox")).toHaveLength(1));
+    fireEvent.click(topNav.getByRole("button", { name: top[1] }));
+    expect(screen.getAllByRole("navigation")).toHaveLength(1);
+    fireEvent.click(topNav.getByRole("button", { name: top[2] }));
+    expect(await screen.findByText("library-body")).toBeVisible();
   });
 });
 

@@ -85,7 +85,7 @@
         }
       ],
       "verified": false,
-      "notes": "Official snakers4 Silero VAD v5.1.2 ONNX model mounted read-only at /voice-models:ro."
+      "notes": "Official snakers4 Silero VAD v5.1.2 ONNX model stored under /voice-models."
     }
   ]
 }

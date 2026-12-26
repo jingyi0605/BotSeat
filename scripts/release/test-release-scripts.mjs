@@ -24,33 +24,30 @@ import {
 
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 
-test("renderReleaseCompose pins worker, computer, and voice-local digests and rejects missing/mutable tags", () => {
+test("renderReleaseCompose pins worker and computer digests and rejects missing/mutable tags", () => {
   const source = readFileSync(join(REPO_ROOT, "deploy/compose.yaml"), "utf8");
   const dWorker = `sha256:${"a".repeat(64)}`;
   const dComputer = `sha256:${"b".repeat(64)}`;
-  const dVoice = `sha256:${"c".repeat(64)}`;
 
   const rendered = renderReleaseCompose(source, {
     worker: dWorker,
     computer: dComputer,
-    "voice-local": dVoice,
   });
 
   assert.match(rendered, new RegExp(`botseat-worker@${dWorker}`));
   assert.match(rendered, new RegExp(`botseat-computer@${dComputer}`));
-  assert.match(rendered, new RegExp(`botseat-voice-local@${dVoice}`));
-  assert.doesNotMatch(rendered, /botseat-(?:worker|computer|voice-local):\$\{BOTSEAT_VERSION/);
+  assert.doesNotMatch(rendered, /botseat-voice-local/);
+  assert.doesNotMatch(rendered, /botseat-(?:worker|computer):\$\{BOTSEAT_VERSION/);
 
   assert.throws(
-    () => renderReleaseCompose(source, { worker: dWorker, computer: dComputer }),
-    /Missing digest for botseat-voice-local/
+    () => renderReleaseCompose(source, { worker: dWorker }),
+    /Missing digest for botseat-computer/
   );
   assert.throws(
     () =>
       renderReleaseCompose(source, {
         worker: "not-a-digest",
         computer: dComputer,
-        "voice-local": dVoice,
       }),
     /Invalid digest/
   );

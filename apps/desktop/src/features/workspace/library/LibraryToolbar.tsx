@@ -7,6 +7,7 @@ import {
   Grid2X2,
   List,
   Search,
+  X,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import {
@@ -22,7 +23,6 @@ import { cn } from "../../../lib/cn";
 import {
   LIBRARY_SORTS,
   type LibraryEntryBotView,
-  type LibraryScope,
   type LibrarySort,
   type LibraryTagFacetView,
 } from "../../../lib/types";
@@ -33,7 +33,6 @@ const MAX_VISIBLE_TAG_PILLS = 8;
 
 export interface LibraryToolbarProps {
   t: (key: AppMessageKey) => string;
-  scope: LibraryScope;
   query: string;
   facets: readonly LibraryTagFacetView[];
   selectedTags: readonly string[];
@@ -50,23 +49,6 @@ export interface LibraryToolbarProps {
   onBotChange: (botId: string) => void;
   onToggleHiddenBot: (botId: string) => void;
   onShowAllBots: () => void;
-}
-
-function resolveScopeHeading(scope: LibraryScope, t: (key: AppMessageKey) => string): string {
-  switch (scope) {
-    case "all":
-      return t("libraryScopeAll");
-    case "notes":
-      return t("libraryScopeNotes");
-    case "user_sent":
-      return t("libraryScopeUserSent");
-    case "bot_sent":
-      return t("libraryScopeBotSent");
-    case "archived":
-      return t("libraryScopeArchived");
-    case "trash":
-      return t("libraryScopeTrash");
-  }
 }
 
 function resolveSortCaption(sort: LibrarySort, t: (key: AppMessageKey) => string): string {
@@ -197,7 +179,6 @@ function BotFilterMenu({
 
 export function LibraryToolbar({
   t,
-  scope,
   query,
   facets,
   selectedTags,
@@ -243,26 +224,10 @@ export function LibraryToolbar({
 
   return (
     <header className="library-toolbar">
-      <div className="library-toolbar-main">
-        <div className="library-toolbar-title">
-          <h2>{resolveScopeHeading(scope, t)}</h2>
-          <span className="library-toolbar-count">{t("libraryDocTitle")}</span>
-        </div>
-        <label className="library-search">
-          <Search className="size-4 shrink-0" aria-hidden="true" />
-          <span className="sr-only">{t("librarySearchMaterials")}</span>
-          <input
-            value={query}
-            placeholder={t("librarySearchMaterials")}
-            onChange={(ev) => onQueryChange(ev.target.value)}
-          />
-        </label>
-      </div>
-
-      <div className="library-filter-row">
+      <div className="go-categories library-filter-row" hidden={!inlineFacets.length}>
         <button
           type="button"
-          className={cn("library-tag-pill", selectedTags.length === 0 && "is-selected")}
+          className="library-tag-pill"
           aria-pressed={selectedTags.length === 0}
           onClick={onClearFilters}
         >
@@ -275,7 +240,7 @@ export function LibraryToolbar({
             <button
               key={item.key}
               type="button"
-              className={cn("library-tag-pill", picked && "is-selected")}
+              className="library-tag-pill"
               aria-pressed={picked}
               onClick={() => onTagToggle(item.key)}
             >
@@ -319,8 +284,23 @@ export function LibraryToolbar({
               ))}
           </LibraryPopover>
         )}
+      </div>
 
-        <span className="library-filter-spacer" />
+      <div className="library-controls">
+        <div className="go-search">
+          <Search size={15} aria-hidden />
+          <input
+            value={query}
+            aria-label={t("librarySearchMaterials")}
+            placeholder={t("librarySearchMaterials")}
+            onChange={(ev) => onQueryChange(ev.target.value)}
+          />
+          {query && (
+            <button type="button" aria-label={t("close")} onClick={() => onQueryChange("")}>
+              <X size={14} aria-hidden />
+            </button>
+          )}
+        </div>
 
         <BotFilterMenu
           t={t}
@@ -359,7 +339,7 @@ export function LibraryToolbar({
           </DropdownMenuContent>
         </DropdownMenu>
 
-        <div className="library-view-toggle" role="group" aria-label={t("libraryViewModeAria")}>
+        <div className="go-toggle library-view-toggle" role="group" aria-label={t("libraryViewModeAria")}>
           <button
             type="button"
             aria-label={t("libraryListView")}

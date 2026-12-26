@@ -60,6 +60,17 @@ pub fn mount_routes(router: Router<AppState>) -> Router<AppState> {
             post(delivery::desktop_job).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         // 1.1 Bots, Templates, Identity, Memory, Snapshots, Curation & Skills (`FP-026`, `FP-027`, `FP-029`)
+        .route(
+            "/api/profile",
+            get(crate::profile::get_profile).patch(crate::profile::patch_profile),
+        )
+        .route(
+            "/api/profile/avatar",
+            get(crate::profile::get_profile_avatar)
+                .put(crate::profile::put_profile_avatar)
+                .delete(crate::profile::delete_profile_avatar)
+                .layer(DefaultBodyLimit::max(6 * 1024 * 1024)),
+        )
         .route("/api/bots", get(bots::list_bots).post(bots::create_bot))
         .route(
             "/api/bots/{id}",

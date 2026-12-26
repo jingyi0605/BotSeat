@@ -128,7 +128,7 @@ pub struct VoiceService {
 
 impl VoiceService {
     pub fn new(pool: PgPool, config: Arc<ServerConfig>, hub_client: Arc<HubModelClient>) -> Self {
-        let local_client = Arc::new(VoiceLocalClient::from_env());
+        let local_client = Arc::new(VoiceLocalClient::from_config(&config));
         let settings = Arc::new(VoiceSettingsService::new(
             pool.clone(),
             Arc::clone(&config),
@@ -231,8 +231,13 @@ impl VoiceService {
         false
     }
 
-    /// Spawn background 60-second sweeper reclaiming expired voice sessions & `voice-local` leases (`P1-3`).
+    /// Spawn background 60-second sweeper reclaiming expired voice sessions & `voice-local` leases (`P1-3`),
+    /// plus the dynamic `voice-local` idle reaper when managed local voice is active.
     pub fn spawn_expiry_sweeper(self: &Arc<Self>, shutdown: CancellationToken) {
+        let _ = self
+            .settings
+            .local_client()
+            .spawn_lifecycle_task(shutdown.clone());
         let svc = Arc::clone(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(EXPIRY_SWEEP_INTERVAL);
@@ -247,6 +252,11 @@ impl VoiceService {
                 }
             }
         });
+    }
+
+    /// Synchronously shut down the dynamic managed `voice-local` runtime (if started).
+    pub async fn shutdown(&self) {
+        self.settings.local_client().shutdown().await;
     }
 
     /// Reclaim all expired in-memory snapshots and expired DB `voice_sessions` immediately (`P1-3`).
@@ -431,7 +441,8 @@ impl VoiceService {
             ));
         }
         let stored = self.settings.load_stored().await?;
-        let plan = self.settings.resolve_effective_route(&stored);
+        let mut plan = self.settings.resolve_effective_route(&stored);
+        self.settings.prepare_managed_plan(&mut plan).await?;
         let cancel = self.probe_cancel.lock().await.child_token();
         run_voice_check(&plan, req, cancel).await
     }
@@ -458,7 +469,10 @@ impl VoiceService {
     /// when unified voice transcription is active.
     pub async fn check_stt_ready_for_notes(&self) -> ApiResult<bool> {
         let stored = self.settings.load_stored().await?;
-        let plan = self.settings.resolve_effective_route(&stored);
+        let mut plan = self.settings.resolve_effective_route(&stored);
+        if self.settings.prepare_managed_plan(&mut plan).await.is_err() {
+            return Ok(false);
+        }
         let Some(stt_cfg) = &plan.stt_stage else {
             return Ok(false);
         };
@@ -489,7 +503,8 @@ impl VoiceService {
                 "Enable transcription in Voice settings.",
             ));
         }
-        let plan = self.settings.resolve_effective_route(&stored);
+        let mut plan = self.settings.resolve_effective_route(&stored);
+        self.settings.prepare_managed_plan(&mut plan).await?;
         let Some(stt_cfg) = &plan.stt_stage else {
             return Err(ApiError::unavailable(
                 "transcription_not_configured",
@@ -873,7 +888,8 @@ impl VoiceService {
                     "Realtime voice is disabled in voice settings",
                 ));
             }
-            let plan = self.settings.resolve_effective_route(&stored);
+            let mut plan = self.settings.resolve_effective_route(&stored);
+            self.settings.prepare_managed_plan(&mut plan).await?;
 
             // Detect conflicting legacy `provider` override when explicit independent routing is set
             if let Some(legacy_prov) = req

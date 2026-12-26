@@ -1,5 +1,6 @@
 import { DocumentJobProvider } from "../features/chat/DesktopJobCard";
 import { BotAvatar, PrimaryBotCrownBadge } from "../components/brand/BotAvatar";
+import { UserAvatar } from "../components/brand/UserAvatar";
 import { robotLook } from "../components/brand/robotLooks";
 import {
   Suspense,
@@ -198,16 +199,6 @@ function formatMessagePreview(raw: string | null | undefined): string {
     .replace(/\|/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function accountInitials(name: string): string {
-  const cleaned = name.trim();
-  if (!cleaned) return "U";
-  const parts = cleaned.split(/\s+/);
-  if (parts.length >= 2) {
-    return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
-  }
-  return cleaned.slice(0, 2).toUpperCase();
 }
 
 interface SidebarRosterItem {
@@ -681,7 +672,7 @@ export function WorkspaceShell({
 }: WorkspaceShellProps) {
   const {
     api, bridge, session, enterprisePaused, setEnterprisePaused, signOut, switchServer, isHostedWeb,
-    enterDemoMode, busy,
+    enterDemoMode, busy, updateSessionUser,
   } = useAuth();
   const {
     snapshot,
@@ -729,7 +720,7 @@ export function WorkspaceShell({
   const goalBadge = useGoalBadge(
     enterprisePaused ? null : api, session?.authScope, activeSection === "outcomes", goalRefresh + captureSeq,
   );
-  const [goalTarget, setGoalTarget] = useState<{id?:string|null; calendar?:boolean}>({});
+  const [goalTarget, setGoalTarget] = useState<{id?:string|null; calendar?:boolean; library?:boolean}>({});
   const [captureSaved, setCaptureSaved] = useState<string | null>(null);
   useEffect(() => {
     if (!captureSaved) return;
@@ -1360,6 +1351,23 @@ export function WorkspaceShell({
     settings: t("navSettings"),
   };
 
+  // Pull the latest profile (name/avatar may have been changed from another client).
+  const profileUserId = session?.user?.id;
+  useEffect(() => {
+    if (isEnterprise || !profileUserId || session?.mode !== "live" || !api?.getProfile) return;
+    let active = true;
+    void api
+      .getProfile()
+      .then((p) => {
+        if (active) updateSessionUser({ displayName: p.displayName, avatarUrl: p.avatarUrl });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, isEnterprise, profileUserId, session?.mode]);
+
   const accountDisplayName = isEnterprise
     ? snapshot?.spaceContext.enterpriseName || session?.enterpriseName || t("enterpriseSpace")
     : session?.user?.displayName || session?.user?.username || t("personalSpace");
@@ -1767,7 +1775,11 @@ export function WorkspaceShell({
                     className="bs-sidebar-account-btn bs-touch-target"
                   >
                     <span className="bs-sidebar-account-avatar">
-                      <span>{accountInitials(accountDisplayName)}</span>
+                      <UserAvatar
+                        name={accountDisplayName}
+                        avatarUrl={isEnterprise ? null : session?.user?.avatarUrl}
+                        className="size-full"
+                      />
                       <span className="absolute -bottom-0.5 -right-0.5">
                         <StatusDot tone={enterprisePaused ? "danger" : "success"} />
                       </span>
@@ -1807,7 +1819,8 @@ export function WorkspaceShell({
                 <DropdownMenuItem
                   icon={<FolderOpen strokeWidth={1.75} />}
                   onSelect={() => {
-                    setActiveSection("library");
+                    setGoalTarget({ library: true });
+                    setActiveSection("outcomes");
                     closeSidebarOnMobile();
                   }}
                 >
@@ -2194,7 +2207,7 @@ export function WorkspaceShell({
         ) : activeSection === "outcomes" ? (
           <ChunkErrorBoundary locale={locale}>
             <Suspense fallback={null}>
-              <LazyOutcomesView preview={{ appearance, bridge, onPreviewAttachment: setPreviewDoc }} key={[session?.authScope,captureSeq,goalTarget.id,goalTarget.calendar].join(":")}
+              <LazyOutcomesView preview={{ appearance, bridge, onPreviewAttachment: setPreviewDoc }} key={[session?.authScope,captureSeq,goalTarget.id,goalTarget.calendar,goalTarget.library].join(":")}
                 refreshSeq={goalRefresh} onPendingChange={goalBadge.update}
                 api={api} locale={locale} enterprisePaused={enterprisePaused} bots={snapshot?.bots}
                 desktopHost={!!desktopHost} collapsed={!sidebarPresence.shown}
@@ -2210,7 +2223,25 @@ export function WorkspaceShell({
                     open: () => channel ? selectChannel(channel.id) : selectBot(bot.id),
                   }];
                 })}
-                initialTab={goalTarget.calendar ? "goalCalendar" : "goalOverview"}
+                initialTab={goalTarget.library ? "library" : goalTarget.calendar ? "goalCalendar" : "goalOverview"}
+                library={
+                  <Suspense fallback={null}>
+                    <LazyLibraryView
+                      api={api}
+                      bots={snapshot?.bots ?? []}
+                      locale={locale}
+                      accountName={accountDisplayName}
+                      enterprisePaused={enterprisePaused}
+                      refreshSeq={libraryRefreshSeq}
+                      onPreviewDocument={setPreviewDoc}
+                      onOpenOutcome={(id) => {setGoalTarget({id});setActiveSection("outcomes");}}
+                      onOpenChannel={(channelId) => {
+                        selectChannel(channelId);
+                        setActiveSection("chat");
+                      }}
+                    />
+                  </Suspense>
+                }
                 initialId={goalTarget.id} />
             </Suspense>
           </ChunkErrorBoundary>
@@ -2225,25 +2256,6 @@ export function WorkspaceShell({
           <ChunkErrorBoundary locale={locale}>
             <Suspense fallback={null}>
               <LazyRoutinesView bots={snapshot?.bots} api={api} locale={locale} enterprisePaused={enterprisePaused} />
-            </Suspense>
-          </ChunkErrorBoundary>
-        ) : activeSection === "library" ? (
-          <ChunkErrorBoundary locale={locale}>
-            <Suspense fallback={null}>
-              <LazyLibraryView
-                api={api}
-                bots={snapshot?.bots ?? []}
-                locale={locale}
-                accountName={accountDisplayName}
-                enterprisePaused={enterprisePaused}
-                refreshSeq={libraryRefreshSeq}
-                onPreviewDocument={setPreviewDoc}
-                onOpenOutcome={(id) => {setGoalTarget({id});setActiveSection("outcomes");}}
-                onOpenChannel={(channelId) => {
-                  selectChannel(channelId);
-                  setActiveSection("chat");
-                }}
-              />
             </Suspense>
           </ChunkErrorBoundary>
         ) : null}

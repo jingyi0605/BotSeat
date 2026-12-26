@@ -53,7 +53,6 @@ pub fn apply_access_mode_to_env(
     mode: &str,
     public_url: Option<&str>,
     public_domain: Option<&str>,
-    enable_voice_local: bool,
 ) -> CliResult<()> {
     let m = mode.trim().to_ascii_lowercase();
     if !VALID_ACCESS_MODES.contains(&m.as_str()) {
@@ -118,7 +117,7 @@ pub fn apply_access_mode_to_env(
 
     env.insert(
         "COMPOSE_PROFILES".to_owned(),
-        compose_profiles_for(sandbox_provider, enable_https, enable_voice_local),
+        compose_profiles_for(sandbox_provider, enable_https),
     );
     Ok(())
 }
@@ -130,7 +129,6 @@ struct WizardAnswers {
     public_domain: Option<String>,
     public_url: Option<String>,
     api_port: Option<u16>,
-    voice_local: bool,
 }
 
 fn read_wizard_answers(ctx: &CommandContext, advanced: bool) -> WizardAnswers {
@@ -193,17 +191,6 @@ fn read_wizard_answers(ctx: &CommandContext, advanced: bool) -> WizardAnswers {
             if lock.read_line(&mut buf).is_ok() {
                 collected.push(buf.trim().to_owned());
             }
-            buf.clear();
-            eprintln!(
-                "{}",
-                ctx.language.text(
-                    "Enable offline voice-local profile? [y/N]:",
-                    "是否启用个人离线语音容器 voice-local？[y/N]："
-                )
-            );
-            if lock.read_line(&mut buf).is_ok() {
-                collected.push(buf.trim().to_owned());
-            }
         }
         collected
     } else {
@@ -223,10 +210,6 @@ fn read_wizard_answers(ctx: &CommandContext, advanced: bool) -> WizardAnswers {
     if advanced {
         if let Some(port_s) = iter.next().filter(|s| !s.is_empty()) {
             ans.api_port = port_s.parse::<u16>().ok();
-        }
-        if let Some(vl) = iter.next() {
-            ans.voice_local =
-                matches!(vl.to_ascii_lowercase().as_str(), "y" | "yes" | "1" | "true");
         }
     }
     ans
@@ -570,7 +553,6 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
                 mode,
                 ans.public_url.as_deref(),
                 ans.public_domain.as_deref(),
-                ans.voice_local,
             )?;
         }
     }
@@ -754,19 +736,11 @@ pub async fn run_setup(ctx: &CommandContext, args: &SetupArgs) -> CliResult<Stri
             .get("BOTSEAT_SETUP_PUBLIC_DOMAIN")
             .map(String::as_str)
     });
-    let voice_local = ans.voice_local
-        || ctx.env.get("BOTSEAT_SETUP_VOICE_LOCAL").map(String::as_str) == Some("1");
     if let Some(port) = ans.api_port {
         env_map.insert("BOTSEAT_API_PORT".to_owned(), port.to_string());
     }
 
-    apply_access_mode_to_env(
-        &mut env_map,
-        &access_mode,
-        public_url,
-        public_domain,
-        voice_local,
-    )?;
+    apply_access_mode_to_env(&mut env_map, &access_mode, public_url, public_domain)?;
     let _ = SpaceEnvResolver::resolve(&ctx.env, &env_map)?;
     write_env_file(&ctx.paths.env_file(), &env_map)?;
 

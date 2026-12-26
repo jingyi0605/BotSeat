@@ -8,7 +8,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use botseat_core::bot::format_active_bots_prompt_data_block;
+use botseat_core::bot::{
+    format_active_bots_prompt_data_block, format_user_profile_prompt_data_block,
+};
 use botseat_core::enums::{ChannelKind, GroupMode};
 use botseat_core::group::{GroupTaskSnapshotItem, render_group_task_board_snapshot};
 use botseat_core::memory::{PromptMemoryRecord, render_ambient_memory_prompt};
@@ -26,6 +28,7 @@ use crate::spec005::skills_catalog::load_and_format_skills_catalog;
 pub struct AssembledPromptContext {
     pub instructions_update: Option<String>,
     pub imessage_send_outcomes: Option<String>,
+    pub user_profile_block: String,
     pub active_bots_block: String,
     pub skills_catalog: String,
     pub memory_data_block: String,
@@ -48,6 +51,9 @@ impl AssembledPromptContext {
             && !outcomes.is_empty()
         {
             parts.push(outcomes);
+        }
+        if !self.user_profile_block.is_empty() {
+            parts.push(&self.user_profile_block);
         }
         if !self.active_bots_block.is_empty() {
             parts.push(&self.active_bots_block);
@@ -83,6 +89,9 @@ impl AssembledPromptContext {
     /// which belongs in Layer 3 tail) plus the frozen `<dynamic_tool_catalog>` block.
     pub fn render_user_info_sections(&self, dynamic_tool_catalog: &str) -> String {
         let mut parts: Vec<&str> = Vec::new();
+        if !self.user_profile_block.is_empty() {
+            parts.push(&self.user_profile_block);
+        }
         if !self.active_bots_block.is_empty() {
             parts.push(&self.active_bots_block);
         }
@@ -124,6 +133,7 @@ impl AssembledPromptContext {
     ) -> BTreeMap<&'static str, String> {
         let mut out = BTreeMap::new();
         out.insert("bot_instructions", bot_instructions.to_owned());
+        out.insert("user_profile", self.user_profile_block.clone());
         out.insert("active_bots", self.active_bots_block.clone());
         out.insert("memory_private", self.memory_data_block.clone());
         out.insert(
@@ -230,6 +240,25 @@ impl PromptContextAssembler {
                 .list_active_bots_by_owner(&bot.owner_user_id)
                 .await?;
             format_active_bots_prompt_data_block(&active_bots, bot_id)
+        } else {
+            String::new()
+        };
+
+        // 2b. Owner profile: preferred form of address (falls back to display name)
+        let user_profile_block = if let Some(ref bot) = calling_bot {
+            let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT display_name, username, address_name FROM users WHERE id = $1",
+            )
+            .bind(&bot.owner_user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            match row {
+                Some((display, username, address)) => format_user_profile_prompt_data_block(
+                    display.as_deref().or(username.as_deref()),
+                    address.as_deref(),
+                ),
+                None => String::new(),
+            }
         } else {
             String::new()
         };
@@ -342,6 +371,7 @@ impl PromptContextAssembler {
         Ok(AssembledPromptContext {
             instructions_update,
             imessage_send_outcomes,
+            user_profile_block,
             active_bots_block,
             skills_catalog,
             memory_data_block,

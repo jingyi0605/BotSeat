@@ -4,14 +4,13 @@ import {
   useState,
   useRef,
   type ComponentProps,
+  type ReactNode,
 } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
   BookOpen,
   CalendarDays,
-  Inbox,
-  LayoutGrid,
-  ListChecks,
+  FolderOpen,
   Search,
   Target,
   X,
@@ -41,17 +40,26 @@ import {
   isPlanning,
   kinds,
   type RecordScope,
-  tabs,
+  goalSubTabs,
+  sections,
+  type GoalSection,
   type GoalTab,
 } from "./goal-model";
 import "./goals.css";
 
-const icons = {
-  goalOverview: LayoutGrid,
-  goalRecords: ListChecks,
-  goalNeedsMe: Inbox,
+const sectionIcons = {
+  goGoals: Target,
   goalCalendar: CalendarDays,
+  goLibraryTab: FolderOpen,
+} as const;
+const sectionTarget: Record<GoalSection, GoalTab> = {
+  goGoals: "goalOverview",
+  goalCalendar: "goalCalendar",
+  goLibraryTab: "library",
 };
+function sectionOf(tab: GoalTab): GoalSection {
+  return tab === "goalCalendar" ? "goalCalendar" : tab === "library" ? "goLibraryTab" : "goGoals";
+}
 export interface OutcomesViewProps {
   preview?: GoalPreview;
   api: WorkspaceApi | null;
@@ -64,7 +72,9 @@ export interface OutcomesViewProps {
   refreshSeq?: number;
   onPendingChange?: (counts: { goals: number; plugins?: number }) => void;
   initialId?: string | null;
-  initialTab?: "goalOverview" | "goalCalendar";
+  initialTab?: "goalOverview" | "goalCalendar" | "library";
+  /** Library workspace rendered under the "Library" top tab; the tab is hidden when absent. */
+  library?: ReactNode;
 }
 export function OutcomesView({
   preview,
@@ -79,12 +89,15 @@ export function OutcomesView({
   refreshSeq = 0,
   onPendingChange,
   initialTab = "goalOverview",
+  library,
 }: OutcomesViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const [rows, setRows] = useState<OutcomeRecord[]>([]);
   const [selected, setSelected] = useState(initialId);
   const [detail, setDetail] = useState<OutcomeRecord>();
-  const [tab, setTab] = useState<GoalTab>(initialTab);
+  const [tab, setTab] = useState<GoalTab>(
+    initialTab === "library" && !library ? "goalOverview" : initialTab,
+  );
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -149,6 +162,7 @@ export function OutcomesView({
             (o) =>
               isGoal(o) && (scope === "goAllGoals" || o.status === "accepted"),
           );
+  const notes = visible.filter((o) => o.raw?.kind === "note");
   const reload = useCallback(() => setRefresh((n) => n + 1), []);
   useEffect(() => {
     if (!api?.getOutcome) return;
@@ -357,6 +371,8 @@ export function OutcomesView({
       )}
     </>
   );
+  const section = sectionOf(tab);
+  const TitleIcon = sectionIcons[section];
   return (
     <div className="bs-goals" data-desktop-host={!!desktopHost}>
       <header
@@ -367,42 +383,33 @@ export function OutcomesView({
         data-scrolled={scrolled || undefined}
       >
         <h1 data-tauri-drag-region={drag}>
-          <Target size={17} strokeWidth={1.8} aria-hidden />
-          {t("navOutcomes")}
+          <TitleIcon size={17} strokeWidth={1.8} aria-hidden />
+          {section === "goGoals" ? t("navOutcomes") : t(section)}
         </h1>
         <nav
           aria-label={t("navOutcomes")}
           className="go-nav"
           data-tauri-drag-region={drag}
         >
-          {tabs.map((k) => {
-            const Icon = icons[k];
-            return (
-              <button
-                key={k}
-                onClick={() => navigate(k)}
-                aria-pressed={tab === k}
-              >
-                <Icon size={14} strokeWidth={1.8} />
-                {t(k)}
-              </button>
-            );
-          })}
+          {sections
+            .filter((k) => k !== "goLibraryTab" || library)
+            .map((k) => {
+              const Icon = sectionIcons[k];
+              return (
+                <button
+                  key={k}
+                  onClick={() => {
+                    if (sectionOf(tab) !== k) navigate(sectionTarget[k]);
+                  }}
+                  aria-pressed={sectionOf(tab) === k}
+                >
+                  <Icon size={14} strokeWidth={1.8} />
+                  {t(k)}
+                </button>
+              );
+            })}
         </nav>
-        <div className="go-header-end" data-tauri-drag-region={drag}>
-          <button
-            className="go-link go-guide-link"
-            aria-expanded={guide}
-            onClick={() => setGuide(!guide)}
-            title={t("goGuide")}
-          >
-            <BookOpen size={15} aria-hidden />
-            <span className="go-guide-label">{t("goGuide")}</span>
-            <span className="go-sr">
-              {t(guide ? "goCollapseGuide" : "goExpandGuide")}
-            </span>
-          </button>
-        </div>
+        <div className="go-header-end" data-tauri-drag-region={drag} />
       </header>
       <div
         className="go-scroll"
@@ -410,61 +417,104 @@ export function OutcomesView({
         onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 2)}
       >
         <div className="go-page">
-          {guide && <GuidePanel locale={locale} />}
-          {!id && alert}
-          {external.error && (
-            <p className="go-error" role="status">
-              {t("goExternalError")}
-            </p>
-          )}
-          {tab === "goalNeedsMe" && (
-            <div className="go-tools" data-view={tab}>
-              <Heading label={t("goAttention")} count={needsCount} />
-              {filters}
-            </div>
-          )}
-          {loading && tab !== "goalCalendar" ? (
-            <Spinner size={18} />
-          ) : tab === "goalOverview" ? (
-            <GoalDashboard
-              ctx={ctx}
-              groups={groups}
-              navigate={navigate}
-              activity={activity}
-              external={external}
-            />
-          ) : tab === "goalCalendar" ? (
-            <GoalCalendar
-              items={visible}
-              ctx={ctx}
-              tools={filters}
-              loading={loading}
-              api={api}
-            />
-          ) : tab === "goalNeedsMe" ? (
-            <section className="go-needs">
-              {groups.goalNeedsMe.length > 0 && (
-                <GoalRows items={groups.goalNeedsMe} ctx={ctx} />
+          {tab === "library" ? library : (
+            <>
+              {tab !== "goalCalendar" && (
+                <div className="go-subbar">
+                  <nav aria-label={t("goGoals")} className="go-subnav">
+                    {goalSubTabs.map((k) => (
+                      <button
+                        key={k}
+                        onClick={() => tab !== k && navigate(k)}
+                        aria-pressed={tab === k}
+                      >
+                        {t(k)}
+                        {k === "goalNeedsMe" && needsCount > 0 && (
+                          <span className="go-subnav-count" aria-hidden>{needsCount}</span>
+                        )}
+                      </button>
+                    ))}
+                  </nav>
+                  <button
+                    className="go-link go-guide-link"
+                    aria-expanded={guide}
+                    onClick={() => setGuide(!guide)}
+                    title={t("goGuide")}
+                  >
+                    <BookOpen size={15} aria-hidden />
+                    <span className="go-guide-label">{t("goGuide")}</span>
+                    <span className="go-sr">
+                      {t(guide ? "goCollapseGuide" : "goExpandGuide")}
+                    </span>
+                  </button>
+                </div>
               )}
-              <PluginCards
-                ctx={ctx}
-                activity={external}
-                items={external.attention}
-              />
-              {!needsCount && (
-                <p className="go-empty">
-                  {t(query || kind ? "goalEmpty" : "goNoAttention")}
+              {tab !== "goalCalendar" && guide && <GuidePanel locale={locale} />}
+              {!id && alert}
+              {external.error && (
+                <p className="go-error" role="status">
+                  {t("goExternalError")}
                 </p>
               )}
-            </section>
-          ) : (
-            <AllRecords
-              ctx={ctx}
-              items={records}
-              search={search}
-              scope={scope}
-              resetScope={() => setScope("goalAll")}
-            />
+              {tab === "goalNeedsMe" && (
+                <div className="go-tools" data-view={tab}>
+                  <Heading label={t("goAttention")} count={needsCount} />
+                  {filters}
+                </div>
+              )}
+              {loading && tab !== "goalCalendar" ? (
+                <Spinner size={18} />
+              ) : tab === "goalOverview" ? (
+                <GoalDashboard
+                  ctx={ctx}
+                  groups={groups}
+                  navigate={navigate}
+                  activity={activity}
+                  external={external}
+                />
+              ) : tab === "goalCalendar" ? (
+                <GoalCalendar
+                  items={visible}
+                  ctx={ctx}
+                  tools={filters}
+                  loading={loading}
+                  api={api}
+                />
+              ) : tab === "goalNeedsMe" ? (
+                <section className="go-needs">
+                  {groups.goalNeedsMe.length > 0 && (
+                    <GoalRows items={groups.goalNeedsMe} ctx={ctx} />
+                  )}
+                  <PluginCards
+                    ctx={ctx}
+                    activity={external}
+                    items={external.attention}
+                  />
+                  {!needsCount && (
+                    <p className="go-empty">
+                      {t(query || kind ? "goalEmpty" : "goNoAttention")}
+                    </p>
+                  )}
+                </section>
+              ) : tab === "goalNotes" ? (
+                <AllRecords
+                  ctx={ctx}
+                  items={notes}
+                  search={search}
+                  scope="goalAll"
+                  resetScope={() => setScope("goalAll")}
+                  fixedKind="note"
+                />
+              ) : (
+                <AllRecords
+                  ctx={ctx}
+                  items={records}
+                  search={search}
+                  scope={scope}
+                  resetScope={() => setScope("goalAll")}
+                />
+              )}
+            </>
           )}
         </div>
       </div>

@@ -8,6 +8,7 @@ import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
 
 import '../settings/shell_kit.dart';
+import 'profile_actions.dart';
 
 /// `/account` — saved personal & enterprise spaces, one-tap switch, exit
 /// enterprise with confirmation sheet, and fail-closed paused banner.
@@ -21,6 +22,21 @@ class AccountScreen extends StatefulWidget {
 class _AccountScreenState extends State<AccountScreen> {
   String? _switchingSpaceId;
   String? _error;
+
+  Future<void> _runProfile(Future<String?> Function(BuildContext) action) async {
+    final error = await action(context);
+    if (!mounted) return;
+    setState(() => _error = error);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(LiveBackendService.maybeOf(AppScope.read(context))?.refreshProfile());
+    });
+  }
 
   Future<void> _switchToSpace(AppController controller, SavedSpace space) async {
     if (_switchingSpaceId != null) return;
@@ -111,6 +127,9 @@ class _AccountScreenState extends State<AccountScreen> {
     final p = theme.palette;
     final user = controller.user;
     final active = controller.activeSpace;
+    // The account name is fixed; only display name + avatar are editable, and never in enterprise
+    // spaces where the Hub owns the identity.
+    final canEditProfile = user != null && !controller.isEnterprise;
 
     return ShellPage(
       key: const ValueKey<String>('account-screen'),
@@ -166,30 +185,58 @@ class _AccountScreenState extends State<AccountScreen> {
             ),
           ),
         GroupedSection(
-          header: s.tr('当前登录', 'ACTIVE ACCOUNT'),
+          header: s.tr('当前登录', 'SIGNED IN AS'),
           children: <Widget>[
             GroupedRow(
+              key: const ValueKey<String>('profile-name-row'),
               title: user?.displayName ?? s.tr('未登录', 'Signed out'),
               subtitle: user == null
                   ? s.tr('点击下方添加或登录空间', 'Add or sign in to a space below')
-                  : '@${user.username} · ${controller.serverUrl}',
-              leading: Container(
-                width: 40,
-                height: 40,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(color: p.primary, shape: BoxShape.circle),
-                child: Text(
-                  user?.initial ?? '?',
-                  style: theme.typography.rowTitle.copyWith(color: p.onPrimary),
-                ),
-              ),
-              trailing: active == null
-                  ? null
-                  : StatusPill(
-                      label: active.isEnterprise ? s.tr('企业空间', 'Enterprise') : s.tr('个人空间', 'Personal'),
-                      tone: active.isEnterprise ? StatusTone.pendingApproval : StatusTone.neutral,
+                  : '@${user.username}',
+              leading: canEditProfile
+                  ? GestureDetector(
+                      key: const ValueKey<String>('profile-avatar-row'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => unawaited(_runProfile(changeAvatar)),
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: <Widget>[
+                          UserAvatarCircle(
+                            initial: user.initial,
+                            imageBytes: controller.avatarBytesFor(user.avatarUrl),
+                          ),
+                          Positioned(
+                            right: -3,
+                            bottom: -3,
+                            child: Container(
+                              width: 18,
+                              height: 18,
+                              decoration: BoxDecoration(
+                                color: p.surface,
+                                shape: BoxShape.circle,
+                                border: Border.all(color: p.background, width: 1.5),
+                              ),
+                              child: Icon(BotSeatIcons.camera, size: 10, color: p.text),
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  : UserAvatarCircle(
+                      initial: user?.initial ?? '?',
+                      imageBytes: controller.avatarBytesFor(user?.avatarUrl),
                     ),
+              trailing: canEditProfile ? Icon(BotSeatIcons.pencil, size: 15, color: p.muted) : null,
+              onTap: canEditProfile ? () => unawaited(_runProfile(editDisplayName)) : null,
             ),
+            if (canEditProfile)
+              GroupedRow(
+                key: const ValueKey<String>('profile-address-row'),
+                title: s.tr('机器人称呼你', 'Bots call you'),
+                value: (user.addressName?.isNotEmpty ?? false) ? user.addressName : s.tr('未设置', 'Not set'),
+                showChevron: true,
+                onTap: () => unawaited(_runProfile(editAddressName)),
+              ),
           ],
         ),
         GroupedSection(

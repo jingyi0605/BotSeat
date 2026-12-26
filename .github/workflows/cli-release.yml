@@ -2,7 +2,7 @@ name: CLI & Container Release
 
 # Pushing a tag `v<version>` (matching Cargo.toml workspace.package.version) builds, verifies,
 # signs, and publishes all release artifacts to GHCR and GitHub Releases:
-#   - Multi-arch GHCR images (`botseat-worker`, `botseat-computer`, `botseat-voice-local`)
+#   - Multi-arch GHCR images (`botseat-worker`, `botseat-computer`)
 #   - Anonymous pull verification (`verify-images`, zero registry login)
 #   - Digest-pinned `compose.yaml`
 #   - Single-static `botseat` CLI binaries (5 targets)
@@ -136,21 +136,22 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        image: [worker, computer, voice-local]
+        image: [worker, computer]
         arch: [amd64, arm64]
         include:
           - { arch: amd64, runner: ubuntu-latest }
           - { arch: arm64, runner: ubuntu-24.04-arm }
           - { image: worker, context: ., file: docker/worker.Dockerfile }
           - { image: computer, context: ., file: docker/computer.Dockerfile }
-          - { image: voice-local, context: docker/voice-local, file: docker/voice-local/Dockerfile }
     steps:
       - uses: actions/checkout@v4
 
       - name: Free disk space for heavy image builds
         if: matrix.image == 'computer' || matrix.image == 'worker'
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          for unused_dir in /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/lib/android /usr/share/dotnet; do
+            sudo rm -rf "$unused_dir"
+          done
           df -h /
 
       - uses: docker/setup-buildx-action@v3
@@ -178,7 +179,7 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           outputs: type=image,name=${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }},mode=max
 
       - name: Build & smoke-test architecture image locally (dry run)
         if: needs.meta.outputs.publish != 'true'
@@ -192,7 +193,7 @@ jobs:
           tags: botseat-dryrun-${{ matrix.image }}:local
           load: true
           cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }},mode=max
 
       - name: Smoke-test dry-run image
         if: needs.meta.outputs.publish != 'true'
@@ -204,7 +205,10 @@ jobs:
           DIGEST: ${{ steps.build_push.outputs.digest }}
         run: |
           set -euo pipefail
-          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Invalid image digest: $DIGEST" >&2; exit 1; }
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            printf 'Unexpected image digest format: %s\n' "$DIGEST" >&2
+            exit 1
+          fi
           mkdir -p digests
           touch "digests/${DIGEST#sha256:}"
           echo "| ${{ matrix.image }} | ${{ matrix.arch }} | \`$DIGEST\` |" >> "$GITHUB_STEP_SUMMARY"
@@ -517,25 +521,25 @@ jobs:
             exit 0
           fi
           umask 077
-          signing_keychain="$RUNNER_TEMP/BotSeat-engine-signing.keychain-db"
-          signing_keychain_password="$(openssl rand -hex 32)"
-          signing_certificate="$RUNNER_TEMP/BotSeat-engine-signing.p12"
-          printf '%s' "$MACOS_CERTIFICATE_BASE64" | base64 --decode > "$signing_certificate"
-          security create-keychain -p "$signing_keychain_password" "$signing_keychain"
-          security set-keychain-settings -lut 21600 "$signing_keychain"
-          security unlock-keychain -p "$signing_keychain_password" "$signing_keychain"
-          security import "$signing_certificate" \
-            -k "$signing_keychain" \
+          kc_path="$RUNNER_TEMP/BotSeat-engine-signing.keychain-db"
+          kc_pass="$(openssl rand -hex 32)"
+          cert_p12="$RUNNER_TEMP/BotSeat-engine-signing.p12"
+          base64 --decode <<< "$MACOS_CERTIFICATE_BASE64" > "$cert_p12"
+          security create-keychain -p "$kc_pass" "$kc_path"
+          security set-keychain-settings -lut 21600 "$kc_path"
+          security unlock-keychain -p "$kc_pass" "$kc_path"
+          security import "$cert_p12" \
+            -k "$kc_path" \
             -P "$MACOS_CERTIFICATE_PASSWORD" \
             -T /usr/bin/codesign
           security set-key-partition-list \
             -S apple-tool:,apple:,codesign: \
             -s \
-            -k "$signing_keychain_password" \
-            "$signing_keychain"
-          existing_keychains="$(security list-keychains -d user | tr -d '"')"
-          security list-keychains -d user -s "$signing_keychain" $existing_keychains
-          echo "CSC_KEYCHAIN=$signing_keychain" >> "$GITHUB_ENV"
+            -k "$kc_pass" \
+            "$kc_path"
+          prior_keychains="$(security list-keychains -d user | tr -d '"')"
+          security list-keychains -d user -s "$kc_path" $prior_keychains
+          echo "CSC_KEYCHAIN=$kc_path" >> "$GITHUB_ENV"
       - name: Build and sign macOS managed Lima engine assets
         env:
           MACOS_SIGNING_IDENTITY: ${{ env.BOTSEAT_MACOS_ADHOC_SIGN == '1' && '-' || vars.MACOS_SIGNING_IDENTITY }}
@@ -828,7 +832,8 @@ jobs:
     needs: [meta, quality, images, build-cli, build-daemon, build-web, windows-engine, macos-engine, build-desktop, build-android]
     if: >-
       ${{ !cancelled()
-      && needs.meta.result == 'success' && needs.meta.outputs.publish == 'true'
+      && needs.meta.outputs.publish == 'true'
+      && needs.meta.result == 'success'
       && needs.quality.result == 'success'
       && needs.images.result == 'success'
       && needs.build-cli.result == 'success'
@@ -836,8 +841,8 @@ jobs:
       && needs.build-web.result == 'success'
       && needs.build-desktop.result == 'success'
       && needs.build-android.result == 'success'
-      && (vars.RELEASE_WINDOWS_ENGINE != 'true' || needs.windows-engine.result == 'success')
-      && (vars.RELEASE_MACOS_ENGINE != 'true' || needs.macos-engine.result == 'success') }}
+      && (needs.windows-engine.result == 'success' || vars.RELEASE_WINDOWS_ENGINE != 'true')
+      && (needs.macos-engine.result == 'success' || vars.RELEASE_MACOS_ENGINE != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -846,7 +851,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        image: [worker, computer, voice-local]
+        image: [worker, computer]
     env:
       IMAGE: ${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }}
       VERSION: ${{ needs.meta.outputs.version }}
@@ -866,16 +871,26 @@ jobs:
         working-directory: /tmp/digests
         run: |
           set -euo pipefail
-          [ "$(ls | wc -l)" -eq 2 ] || { echo "Expected 2 architecture digests, found: $(ls)" >&2; exit 1; }
-          docker buildx imagetools create -t "$IMAGE:$VERSION" $(printf "$IMAGE@sha256:%s " *)
+          refs=()
+          for sha in *; do
+            refs+=("${IMAGE}@sha256:${sha}")
+          done
+          if [ "${#refs[@]}" -ne 2 ]; then
+            printf 'Expected 2 architecture digests, found %d\n' "${#refs[@]}" >&2
+            exit 1
+          fi
+          docker buildx imagetools create --tag "${IMAGE}:${VERSION}" "${refs[@]}"
       - name: Record multi-arch index digest
         run: |
           set -euo pipefail
-          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
-          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Unexpected index digest: $digest" >&2; exit 1; }
+          index_digest=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${IMAGE}:${VERSION}" | jq --raw-output '.digest')
+          if [[ ! "$index_digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            printf 'Unexpected index digest format: %s\n' "$index_digest" >&2
+            exit 1
+          fi
           mkdir -p out
-          printf '%s\n' "$digest" > "out/botseat-${{ matrix.image }}.digest"
-          echo "$IMAGE@$digest"
+          printf '%s\n' "$index_digest" > "out/botseat-${{ matrix.image }}.digest"
+          echo "${IMAGE}@${index_digest}"
       - uses: actions/upload-artifact@v4
         with:
           name: image-digest-${{ matrix.image }}
@@ -897,7 +912,7 @@ jobs:
           pattern: image-digest-*
           path: digests
           merge-multiple: true
-      - name: Pull all 3 release images (anonymous first; fallback to GITHUB_TOKEN on private repos)
+      - name: Pull all 2 release images (anonymous first; fallback to GITHUB_TOKEN on private repos)
         env:
           PREFIX: ${{ needs.meta.outputs.image_prefix }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -905,7 +920,7 @@ jobs:
         run: |
           set -euo pipefail
           ANON_OK=true
-          for image in worker computer voice-local; do
+          for image in worker computer; do
             digest=$(cat "digests/botseat-$image.digest")
             if ! docker pull "$PREFIX/botseat-$image@$digest"; then
               ANON_OK=false
@@ -914,7 +929,7 @@ jobs:
           done
           if [ "$ANON_OK" != "true" ]; then
             echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-            for image in worker computer voice-local; do
+            for image in worker computer; do
               digest=$(cat "digests/botseat-$image.digest")
               docker pull "$PREFIX/botseat-$image@$digest"
             done
@@ -933,8 +948,8 @@ jobs:
       && needs.build-web.result == 'success'
       && needs.build-desktop.result == 'success'
       && needs.build-android.result == 'success'
-      && (vars.RELEASE_WINDOWS_ENGINE != 'true' || needs.windows-engine.result == 'success')
-      && (vars.RELEASE_MACOS_ENGINE != 'true' || needs.macos-engine.result == 'success')
+      && (needs.windows-engine.result == 'success' || vars.RELEASE_WINDOWS_ENGINE != 'true')
+      && (needs.macos-engine.result == 'success' || vars.RELEASE_MACOS_ENGINE != 'true')
       && (needs.meta.outputs.publish != 'true' || (needs.merge-images.result == 'success' && needs.verify-images.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30

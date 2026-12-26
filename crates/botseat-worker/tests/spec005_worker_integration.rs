@@ -707,6 +707,41 @@ async fn worker_p0_executor_port_uninjected_vs_injected_orphan_reenqueue_and_pro
             && ctx2.active_bots_block.contains("Chief")
             && !ctx2.active_bots_block.contains("Member")
     );
+
+    // `<user_profile>`: the display name, then the preferred form of address (which wins), reach the
+    // bot; edits show up on the next assembly. Never leaks the immutable account name.
+    sqlx::query(
+        "INSERT INTO users (id, username, display_name, account_source, is_shadow, created_at, updated_at)
+         VALUES ('local-owner', 'account-name', 'Display Name One', 'local', false, now(), now())
+         ON CONFLICT (id) DO UPDATE SET username = 'account-name', display_name = 'Display Name One', address_name = NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ctx3 = assembler.assemble(chief_id, Some(grp.id)).await.unwrap();
+    assert!(
+        ctx3.user_profile_block
+            .contains("Form of address: Display Name One")
+    );
+    assert!(!ctx3.user_profile_block.contains("account-name"));
+    sqlx::query("UPDATE users SET address_name = 'Sam' WHERE id = 'local-owner'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ctx4 = assembler.assemble(chief_id, Some(grp.id)).await.unwrap();
+    assert!(ctx4.user_profile_block.contains("Form of address: Sam"));
+    assert!(
+        ctx4.user_profile_block
+            .contains("Display name: Display Name One")
+    );
+    assert!(
+        ctx4.render_user_info_sections("")
+            .contains("<user_profile>")
+    );
+    assert!(
+        ctx4.dynamic_sections_map("", "")
+            .contains_key("user_profile")
+    );
 }
 
 /// Executor that dreams in review mode and proposes two new memory facts.

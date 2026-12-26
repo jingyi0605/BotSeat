@@ -432,6 +432,81 @@ class LiveBackendService extends ChangeNotifier {
     controller.removeBot(botId);
   }
 
+  /// Applies a `GET/PATCH /api/v0/profile` style response to the signed-in user and prefetches the photo.
+  void _applyProfileJson(Object? decoded) {
+    if (decoded is! Map) return;
+    final name = decoded['displayName']?.toString().trim() ?? '';
+    final avatar = decoded['avatarUrl']?.toString() ?? '';
+    final address = decoded['addressName']?.toString().trim() ?? '';
+    controller.updateUserProfile(
+      addressName: address.isEmpty ? null : address,
+      clearAddressName: address.isEmpty,
+      displayName: name.isEmpty ? null : name,
+      avatarUrl: avatar.isEmpty ? null : avatar,
+      clearAvatarUrl: avatar.isEmpty,
+    );
+    if (avatar.isNotEmpty && controller.avatarBytesFor(avatar) == null && _avatarInFlight.add(avatar)) {
+      unawaited(_fetchOneAvatar(avatar));
+    }
+  }
+
+  /// Refreshes the signed-in user's profile (`GET /api/v0/profile`).
+  Future<void> refreshProfile() async {
+    if (!controller.isLive || controller.isEnterprise) return;
+    try {
+      _applyProfileJson(jsonDecode(await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/profile')));
+    } catch (err) {
+      debugPrint('[LiveBackendService] refreshProfile skipped: $err');
+    }
+  }
+
+  /// Sets the display name and/or the bot form of address (`''` clears it) via `PATCH /api/v0/profile`.
+  Future<void> updateProfile({String? displayName, String? addressName}) async {
+    if (!controller.isLive) {
+      controller.updateUserProfile(
+        displayName: displayName,
+        addressName: (addressName == null || addressName.isEmpty) ? null : addressName,
+        clearAddressName: addressName != null && addressName.isEmpty,
+      );
+      return;
+    }
+    final raw = await ffi.apiRequest(
+      method: 'PATCH',
+      apiPath: '/api/v0/profile',
+      bodyJson: jsonEncode(<String, Object?>{
+        if (displayName != null) 'displayName': displayName,
+        if (addressName != null) 'addressName': addressName,
+      }),
+    );
+    _applyProfileJson(jsonDecode(raw));
+  }
+
+  /// Uploads the user's avatar via `PUT /api/v0/profile/avatar` (raw image bytes, 1 B..5 MiB).
+  Future<void> uploadProfileAvatar(Uint8List bytes, String mimeType) async {
+    if (!controller.isLive) return;
+    final raw = await ffi.apiUploadBytes(
+      method: 'PUT',
+      apiPath: '/api/v0/profile/avatar',
+      contentType: mimeType,
+      body: bytes,
+    );
+    final decoded = jsonDecode(raw);
+    // The new `?v=` URL is unique per image, so seed the cache with the bytes we just uploaded.
+    if (decoded is Map && decoded['avatarUrl'] != null) {
+      controller.putAvatarBytes(decoded['avatarUrl'].toString(), bytes);
+    }
+    _applyProfileJson(decoded);
+  }
+
+  /// Removes the user's avatar via `DELETE /api/v0/profile/avatar`.
+  Future<void> deleteProfileAvatar() async {
+    if (!controller.isLive) {
+      controller.updateUserProfile(clearAvatarUrl: true);
+      return;
+    }
+    _applyProfileJson(jsonDecode(await ffi.apiRequest(method: 'DELETE', apiPath: '/api/v0/profile/avatar')));
+  }
+
   /// Uploads a bot photo via `PUT /api/v0/bots/{id}/avatar` (raw image bytes, 1 B..5 MiB) through
   /// the Rust core's authenticated binary upload channel, then refreshes the cached avatar.
   Future<BotProfile?> uploadBotAvatar(String botId, Uint8List bytes, String mimeType) async {
@@ -1773,9 +1848,16 @@ class LiveBackendService extends ChangeNotifier {
     final workspace = root['workspace'] as Map<String, dynamic>? ?? const <String, dynamic>{};
     final uid = (workspace['userId'] ?? snap.userId).toString();
     final uname = (workspace['username'] ?? snap.username ?? uid).toString();
+    final profileName = workspace['displayName']?.toString().trim() ?? '';
+    final profileAvatar = workspace['avatarUrl']?.toString();
     if (uid.isNotEmpty) {
       controller.signIn(
-        user: AppUser(id: uid, displayName: uname, username: uname),
+        user: AppUser(
+          id: uid,
+          displayName: profileName.isNotEmpty ? profileName : uname,
+          username: uname,
+          avatarUrl: (profileAvatar != null && profileAvatar.isNotEmpty) ? profileAvatar : null,
+        ),
         serverUrl: controller.activeSpace?.serverUrl ?? controller.serverUrl,
         mode: ConnectionMode.liveBackend,
       );
@@ -1957,6 +2039,7 @@ class LiveBackendService extends ChangeNotifier {
   /// Fetches real uploaded avatar images for bots & channels using authenticated `apiGetBytes`.
   Future<void> _prefetchAvatars() async {
     final urls = <String>{
+      if (controller.user?.avatarUrl != null && controller.user!.avatarUrl!.isNotEmpty) controller.user!.avatarUrl!,
       for (final b in controller.bots)
         if (b.avatarUrl != null && b.avatarUrl!.isNotEmpty) b.avatarUrl!,
       for (final c in controller.conversations)

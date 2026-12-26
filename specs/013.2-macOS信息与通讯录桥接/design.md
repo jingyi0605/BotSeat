@@ -23,7 +23,7 @@
 ### 1.3 技术约束
 
 - **分层边界**：`botseat-core` 零 IO / 零平台 API，仅放置数据契约、校验函数、路径白名单与静态工具资产；平台调用集中在 `botseat-host-bridge::messages` 与 `apps/desktop/src-tauri/src/host_bridge`。
-- **数据库**：PG17 原生迁移 `crates/botseat-db/migrations/0010_imessage_bridge.sql`，测试一律通过 `bash scripts/test-db.sh` 运行于一次性临时容器。
+- **数据库**：PG17 原生迁移 `crates/botseat-db/migrations/0012_imessage_bridge.sql`，测试一律通过 `bash scripts/test-db.sh` 运行于一次性临时容器。
 - **提示词与工具架构**：严格遵守 `docs/开发规范/20261224-机器人提示词与工具注入架构及新增工具开发规范.md`，8 个新工具默认归入 Tier 3 `builtin`，由 `ToolContractRegistry::global()` 统一消费。
 - **隔离边界**：本分支禁止修改 `crates/botseat-server/src/plugins/lifecycle.rs` 与 `feature-parity-matrix.md`。
 
@@ -51,7 +51,7 @@ flowchart LR
 | `botseat-core::host_bridge::messages` | `MessagesSend` / 附件校验、收件人标签与 `allowable` 判定、权限与能力扩展结构 | 原始 JSON / 参数 | 强类型验证结果或 `CoreError` |
 | `botseat-core::host_bridge::machine_identity` | `HostMachineCapabilities.extensions` 读写辅助、`validate_host_bridge_path` 放行消息/通讯录桥接路径 | 方法 + 路径 / Capabilities JSONB | 白名单结果 / 规范化能力结构 |
 | `botseat-core::tool_contracts` | 嵌入 8 个工具静态契约、移出 `DEFERRED_UNSUPPORTED_TOOLS`、纳入 `IMPLEMENTED_BUILTIN_TOOLS` 与 `READ_ONLY_SAFE_TOOLS` | `assets/tool_contracts.json` | 全局确定性注册表 |
-| `botseat-db` (`0010_imessage_bridge.sql` + `HostMachineGrantsRepo`) | `approval_requests` 新增 `imessage_send` 类型、`host_machines.messages_send_without_asking` 与 `host_machines.messages_allowed_recipients` JSONB 列及 CRUD（保持 84 张物理表不变量） | `machine_id` / 收件人 / 设置补丁 | 白名单判定与设置视图 |
+| `botseat-db` (`0012_imessage_bridge.sql` + `HostMachineGrantsRepo`) | `approval_requests` 新增 `imessage_send` 类型、`host_machines.messages_send_without_asking` 与 `host_machines.messages_allowed_recipients` JSONB 列及 CRUD（保持 84 张物理表不变量） | `machine_id` / 收件人 / 设置补丁 | 白名单判定与设置视图 |
 | `botseat-host-bridge::messages` | 纯 Rust `typedstream`/`bplist00` 解码、跨版本只读 `chat.db` 查询、HEIC→JPEG、零弹窗权限探测、200 上限通讯录、AppleScript `argv` 发送与 `NativeActionReceipts` 幂等 | `CapabilityDispatchRequest` / HTTP 桥接请求 | 规范 JSON 结果或明确平台/权限错误 |
 | `botseat-server::host_bridge::messages_send` | 目标 Mac 选择与 `HostMachineGrant` 实时校验、附件冻结落盘（SHA-256）、审批卡片创建与重复确认、白名单自动发送、卡片状态机变更与 Activity Panel 审批闭环 | 工具调用 / 用户卡片操作 / 面板审批 | 卡片视图 / 工具回执 / 唤醒任务 |
 | `botseat-worker` (`internal_tool_bridge` + `daemon_executor`) | 挂载 8 个 Tier 3 `builtin` 工具；`FetchIMessageAttachment` 图片多模态回传与非图片落入沙箱；`SendIMessage` 沙箱 `attachmentPaths` 预读取与冻结上传 | 模型工具调用 | 多模态/结构化工具输出 |
@@ -103,7 +103,7 @@ flowchart LR
 | `permissions.automation` | `"granted" \| "denied" \| "notAsked" \| "unknown"` | 是 | Messages 自动化授权态 | 零弹窗探测 |
 | `permissions.contacts` | `"granted" \| "denied" \| "notAsked" \| "unknown"` | 是 | 通讯录授权态 | 零弹窗探测 |
 
-#### 3.2.2 PG17 表结构增量（`0010_imessage_bridge.sql`）
+#### 3.2.2 PG17 表结构增量（`0012_imessage_bridge.sql`）
 
 - 保持既有 84 张物理表不变量（零新增表、不破坏 Portable Archive 拓扑顺序）：
 - `host_machines` 新增列：

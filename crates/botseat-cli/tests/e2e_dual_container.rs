@@ -194,7 +194,8 @@ fn docker_compose_config_validates_personal_enterprise_and_profiles() {
     ent_svcs.sort();
     assert_eq!(ent_svcs, vec!["computer", "worker"]);
 
-    // 3. Explicit profiles (`COMPOSE_PROFILES=direct,https,voice-local`) enable `caddy` and `voice-local`.
+    // 3. Explicit profiles (`COMPOSE_PROFILES=direct,https,voice-local`) enable `caddy`
+    //    and safely ignore the legacy `voice-local` profile from older `.env` files.
     let mut prof_env = personal_env;
     prof_env.insert(
         "COMPOSE_PROFILES".to_owned(),
@@ -222,10 +223,7 @@ fn docker_compose_config_validates_personal_enterprise_and_profiles() {
         .filter(|s| !s.is_empty())
         .collect();
     prof_svcs.sort();
-    assert_eq!(
-        prof_svcs,
-        vec!["caddy", "computer", "voice-local", "worker"]
-    );
+    assert_eq!(prof_svcs, vec!["caddy", "computer", "worker"]);
 
     // 4. BYO Sandbox non-docker modes (`none` / cloud sandbox) with `COMPOSE_PROFILES=worker-only`
     //    MUST resolve strictly to `["worker"]` (ZERO `computer` service!).
@@ -347,7 +345,7 @@ fn real_docker_dual_container_stub_lifecycle_with_real_health_probe_and_zero_lef
       - botseat_worker_pg:/data/postgres
       - botseat_agent_data:/data/agent-data
       - botseat_workspace:/workspace:ro
-      - botseat_voice_models:/voice-models:ro
+      - botseat_voice_models:/voice-models
     depends_on:
       - computer
 

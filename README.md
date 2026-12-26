@@ -4,7 +4,7 @@ BotSeat 的 Rust 轻量化重写版本，面向自托管个人空间与企业 Hu
 
 ## 核心目标
 
-- **极简双容器与轻量化**：默认仅运行 `worker`（合并 Server + Worker + Migrate + 个人模式可选内嵌 PG17）与 `computer` 两个容器（`caddy` 公网 HTTPS 与 `voice-local` 离线语音按需可选），全面摆脱脚本运行时与 Electron 内存开销。
+- **极简双容器与轻量化**：默认仅运行 `worker`（合并 Server + Worker + Migrate + 个人模式可选内嵌 PG17，并支持按需动态启用个人离线语音 `voice-local`）与 `computer` 两个容器（`caddy` 公网 HTTPS 按需可选），全面摆脱脚本运行时与 Electron 内存开销。
 - **可验证交付**：内置目标规划、合同修订、交付依据分级评审、决策卡片收件箱与多 Bot 接力协同。
 - **全端液态玻璃体验**：桌面端基于 Tauri v2 + 原生 AppKit `NSGlassEffectView`（老系统自动降级 `NSVisualEffectView`）并同步输出托管 Web；移动端基于 Flutter Impeller + Rust Core 呈现双端一致的 iOS 26 液态玻璃质感。
 - **清晰边界与兼容演进**：遵循个人空间与企业 Hub 双仓协作规范，向前兼容现有 OutcomeGo Hub 与存量数据升级。

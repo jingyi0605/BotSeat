@@ -20,6 +20,7 @@ pub mod model_gateway;
 pub mod notifications;
 pub mod outcome;
 pub mod plugins;
+pub mod profile;
 pub mod router;
 pub mod runtime_ports;
 pub mod screen_vnc;

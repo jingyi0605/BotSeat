@@ -114,15 +114,19 @@ export function AllRecords({
   search,
   scope,
   resetScope,
+  fixedKind,
 }: {
   ctx: GoalContext;
   items: OutcomeRecord[];
   search: ReactNode;
   scope: RecordScope;
   resetScope: () => void;
+  /** Lock the list to one record kind (the Notes view) and hide the category chips. */
+  fixedKind?: keyof typeof categories;
 }) {
   const t = (key: AppMessageKey) => translate(ctx.locale, key);
-  const [category, setCategory] = useState("all");
+  const [pickedCategory, setCategory] = useState("all");
+  const category = fixedKind ?? pickedCategory;
   const [status, setStatus] = useState("");
   const visible = items.filter((item) => {
     const kind = item.raw?.kind ?? "standard";
@@ -130,9 +134,9 @@ export function AllRecords({
     return (category === "all" || category === type) && (!status || item.status === status);
   });
   return (
-    <section aria-label={t("goalRecords")} className="go-records">
+    <section aria-label={t(fixedKind ? categories[fixedKind] : "goalRecords")} className="go-records">
       <div className="go-tools">
-        <div className="go-categories" role="group" aria-label={t("goKind")}>
+        {!fixedKind && <div className="go-categories" role="group" aria-label={t("goKind")}>
           {Object.entries(categories).map(([key, label]) => (
             <button
               key={key}
@@ -150,7 +154,7 @@ export function AllRecords({
               {t(scope)} <X aria-hidden size={13} />
             </button>
           )}
-        </div>
+        </div>}
         {search}
         <Select
           className="go-select"

@@ -1,68 +1,74 @@
 name: Image Verification
 
-# Verify committed container images on native Linux amd64/arm64 runners without publishing a release.
+# Build and smoke-test release container images natively on Linux amd64/arm64 runners without publishing.
 on:
   workflow_dispatch:
     inputs:
       architecture:
-        description: Native Linux architecture to verify
+        description: Target Linux CPU architecture
         type: choice
         default: amd64
         options: [amd64, arm64, both]
       image:
-        description: Release image to verify
+        description: Container image to build and check
         type: choice
         default: all
-        options: [all, worker, computer, voice-local]
+        options: [all, worker, computer]
 
 permissions:
   contents: read
   packages: read
 
 concurrency:
-  group: verify-images-${{ github.ref }}-${{ inputs.architecture }}-${{ inputs.image }}
+  group: img-verify-${{ inputs.image }}-${{ inputs.architecture }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   images:
     name: Verify ${{ matrix.image }} (linux/${{ matrix.arch }})
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
-    timeout-minutes: 120
+    runs-on: ${{ matrix.arch == 'amd64' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(inputs.architecture == 'both' && '["amd64","arm64"]' || format('["{0}"]', inputs.architecture)) }}
-        image: ${{ fromJSON(inputs.image == 'all' && '["worker","computer","voice-local"]' || format('["{0}"]', inputs.image)) }}
+        image: ${{ inputs.image == 'all' && fromJSON('["worker","computer"]') || fromJSON(format('["{0}"]', inputs.image)) }}
+        arch: ${{ inputs.architecture == 'both' && fromJSON('["amd64","arm64"]') || fromJSON(format('["{0}"]', inputs.architecture)) }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free disk space for heavy image builds
+      - name: Reclaim runner disk space for large builds
         if: matrix.image == 'computer' || matrix.image == 'worker'
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        run: |
+          for unused_dir in /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/lib/android /usr/share/dotnet; do
+            sudo rm -rf "$unused_dir"
+          done
 
       - uses: docker/setup-buildx-action@v3
 
-      - name: Confirm the Docker daemon is native
+      - name: Verify native Docker daemon architecture
         env:
-          ARCH: ${{ matrix.arch }}
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
-          native=$(docker version --format '{{.Server.Arch}}')
-          [ "$native" = "$ARCH" ] || { echo "Expected a native $ARCH daemon, got $native" >&2; exit 1; }
+          daemon_arch=$(docker version --format '{{.Server.Arch}}')
+          if [ "$daemon_arch" != "$TARGET_ARCH" ]; then
+            printf 'Runner Docker daemon architecture mismatch: expected %s, found %s\n' "$TARGET_ARCH" "$daemon_arch" >&2
+            exit 1
+          fi
 
-      - name: Build on native runner
+      - name: Build image on native host
         uses: docker/build-push-action@v6
         with:
-          context: ${{ matrix.image == 'voice-local' && 'docker/voice-local' || '.' }}
-          file: ${{ matrix.image == 'voice-local' && 'docker/voice-local/Dockerfile' || format('docker/{0}.Dockerfile', matrix.image) }}
+          context: .
+          file: docker/${{ matrix.image }}.Dockerfile
           platforms: linux/${{ matrix.arch }}
           tags: botseat-verify-${{ matrix.image }}:local
           load: true
           provenance: false
           sbom: false
           cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }},mode=max
 
-      - name: Smoke-test image without starting services
+      - name: Run container smoke checks
         run: |
           bash scripts/release/smoke-image.sh "${{ matrix.image }}" "botseat-verify-${{ matrix.image }}:local"
           echo "Verified ${{ github.sha }}: ${{ matrix.image }} on native linux/${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"

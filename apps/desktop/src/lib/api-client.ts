@@ -186,6 +186,7 @@ import type {
   TranscriptionSettingsView,
   UploadedAssetMeta,
   UserFormFieldSpec,
+  UserProfileView,
   UserTimeZoneView,
   ScreenVncTicket,
   ScreenTakeoverInput,
@@ -1254,6 +1255,12 @@ export interface WorkspaceApi {
   // Spec 005.3 — Task Executor Profiles & Global Disabled Tools
   getTaskSettings?(): Promise<TaskConfiguration>;
   updateTaskSettings?(config: TaskConfiguration): Promise<TaskConfiguration>;
+
+  // User profile (display name + avatar)
+  getProfile?(): Promise<UserProfileView>;
+  updateProfile?(patch: { displayName?: string; addressName?: string }): Promise<UserProfileView>;
+  uploadProfileAvatar?(bytes: Uint8Array, mimeType: string): Promise<UserProfileView>;
+  deleteProfileAvatar?(): Promise<UserProfileView>;
 
   // Spec 005.1 — Bot & Group Inspector Settings, Identity History, Memory & Routines
   getBotDetail?(botId: string): Promise<BotSummary>;
@@ -4882,6 +4889,49 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return normalizeBotSummary(raw.bot);
   }
 
+  async getProfile(): Promise<UserProfileView> {
+    const raw = await this.request<Record<string, unknown>>("/api/v0/profile", { method: "GET" });
+    return normalizeUserProfile(raw);
+  }
+
+  async updateProfile(patch: {
+    displayName?: string;
+    addressName?: string;
+  }): Promise<UserProfileView> {
+    const raw = await this.request<Record<string, unknown>>("/api/v0/profile", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+    return normalizeUserProfile(raw);
+  }
+
+  async uploadProfileAvatar(bytes: Uint8Array, mimeType: string): Promise<UserProfileView> {
+    const res = await this.fetchImpl(`${this.baseUrl}/api/v0/profile/avatar`, {
+      method: "PUT",
+      credentials: "include",
+      headers: this.buildHeaders({ "Content-Type": mimeType || "image/png" }),
+      body: new Blob([bytes as BlobPart], { type: mimeType || "image/png" }),
+    });
+    if (res.status === 401) {
+      this.onUnauthorized?.();
+    }
+    if (!res.ok) {
+      throw new BotSeatApiError({
+        code: "avatar_upload_failed",
+        message: `HTTP ${res.status}`,
+        status: res.status,
+      });
+    }
+    return normalizeUserProfile((await res.json()) as Record<string, unknown>);
+  }
+
+  async deleteProfileAvatar(): Promise<UserProfileView> {
+    const raw = await this.request<Record<string, unknown>>("/api/v0/profile/avatar", {
+      method: "DELETE",
+    });
+    return normalizeUserProfile(raw);
+  }
+
   async uploadBotAvatar(
     botId: string,
     bytes: Uint8Array,
@@ -5303,6 +5353,24 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       };
     });
   }
+}
+
+function normalizeUserProfile(raw: Record<string, unknown>): UserProfileView {
+  const username = typeof raw.username === "string" ? raw.username : null;
+  const displayName =
+    typeof raw.displayName === "string" && raw.displayName.trim()
+      ? raw.displayName
+      : (username ?? "");
+  return {
+    id: String(raw.id ?? ""),
+    username,
+    displayName,
+    addressName:
+      typeof raw.addressName === "string" && raw.addressName.trim() ? raw.addressName : null,
+    hasAvatar: raw.hasAvatar === true,
+    avatarUrl: typeof raw.avatarUrl === "string" ? raw.avatarUrl : null,
+    editable: raw.editable !== false,
+  };
 }
 
 function normalizeBotSummary(raw: Record<string, unknown>): BotSummary {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for BotSeat `docker/voice-local` runtime, InferenceSlotGate, and safe archive extraction."""
+"""Unit tests for BotSeat embedded `voice-local` runtime, InferenceSlotGate, and safe archive extraction."""
 
 from __future__ import annotations
 

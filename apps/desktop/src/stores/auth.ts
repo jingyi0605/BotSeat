@@ -107,6 +107,8 @@ export interface AuthContextValue {
   resetToWelcome: () => void;
   setEnterprisePaused: (paused: boolean) => void;
   handleUnauthorized: () => void;
+  /** Merge profile edits (display name / avatar) into the active session and saved profile. */
+  updateSessionUser: (patch: Partial<UserSummary>) => void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -873,6 +875,24 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     await clearSessionInMemory(true);
   }, [api, bridge, clearSessionInMemory]);
 
+  const updateSessionUser = useCallback(
+    (patch: Partial<UserSummary>) => {
+      const current = sessionRef.current;
+      if (!current?.user) return;
+      const nextUser: UserSummary = { ...current.user, ...patch };
+      const next: ActiveSession = { ...current, user: nextUser };
+      sessionRef.current = next;
+      setSession(next);
+      if (current.mode === "live") {
+        const saved = bridge.readLastProfile();
+        if (saved && saved.mode === "live" && saved.user?.id === nextUser.id) {
+          bridge.writeLastProfile({ ...saved, user: nextUser });
+        }
+      }
+    },
+    [bridge],
+  );
+
   const switchServer = useCallback(() => {
     authGenRef.current += 1;
     tokenRef.current = null;
@@ -1020,6 +1040,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       resetToWelcome,
       setEnterprisePaused,
       handleUnauthorized,
+      updateSessionUser,
     }),
     [
       phase,
@@ -1042,6 +1063,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       switchServer,
       resetToWelcome,
       handleUnauthorized,
+      updateSessionUser,
     ],
   );
 

@@ -1,4 +1,4 @@
-//! Dual-container Compose orchestration (`worker` 60s + `computer` 30s; optional `caddy` / `voice-local`),
+//! Dual-container Compose orchestration (`worker` 60s + `computer` 30s; optional `caddy`),
 //! Linux `nsdelegate` 75% `mem_limit`/`memswap_limit` closure, `botseat_worker_pg` legacy volume guard,
 //! and YAML structural validation.
 
@@ -27,11 +27,12 @@ pub const FRESH_WORKER_PG_VOLUME: &str = "botseat_worker_pg";
 ///
 /// Key invariants:
 /// - Strictly 2 default core services: `worker` (`stop_grace_period: 60s`) + `computer` (`stop_grace_period: 30s`)
-/// - Optional on-demand profiles only: `caddy` (`profiles: ["https"]`) and `voice-local` (`profiles: ["voice-local"]`)
+/// - Optional on-demand profile only: `caddy` (`profiles: ["https"]`)
 /// - `computer` sets `mem_limit` == `memswap_limit` (75% cap, disables swap) for Linux `nsdelegate` closure
 /// - `BOTSEAT_API_PORT` (host) cleanly separated from `BOTSEAT_PORT` (container)
 /// - Uses fresh `botseat_worker_pg` (NEVER `botseat_postgres`), dual-mounted `botseat_agent_data`,
-///   and read-only `botseat_workspace:ro` + `botseat_voice_models:ro` on `worker`.
+///   read-only `botseat_workspace:ro`, and writable `botseat_voice_models:/voice-models` on `worker`
+///   (for dynamic on-demand `voice-local` runtime + models).
 pub fn generate_dual_container_compose(image_prefix: &str) -> String {
     let prefix = image_prefix.trim_end_matches('/');
     format!(
@@ -62,7 +63,7 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       BOTSEAT_COMPUTER_NAME: "${{BOTSEAT_COMPUTER_NAME:-}}"
       BOTSEAT_COMPUTER_VIEWER_PORT_BASE: "${{BOTSEAT_COMPUTER_VIEWER_PORT_BASE:-}}"
       BOTSEAT_VOICE_MODELS_DIR: "/voice-models"
-      BOTSEAT_VOICE_LOCAL_URL: "${{BOTSEAT_VOICE_LOCAL_URL:-http://voice-local:8795}}"
+      BOTSEAT_VOICE_LOCAL_URL: "${{BOTSEAT_VOICE_LOCAL_URL:-}}"
       BOTSEAT_VOICE_LOCAL_TOKEN: "${{BOTSEAT_VOICE_LOCAL_TOKEN:-}}"
       BOTSEAT_UPDATE_CHANNEL: "${{BOTSEAT_UPDATE_CHANNEL:-stable}}"
       BOTSEAT_HUB_URL: "${{BOTSEAT_HUB_URL:-}}"
@@ -70,13 +71,13 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       BOTSEAT_HUB_INSTANCE_TOKEN: "${{BOTSEAT_HUB_INSTANCE_TOKEN:-}}"
       HTTP_PROXY: "${{HTTP_PROXY:-}}"
       HTTPS_PROXY: "${{HTTPS_PROXY:-}}"
-      NO_PROXY: "${{NO_PROXY:-127.0.0.1,localhost,::1,worker,computer,voice-local}}"
+      NO_PROXY: "${{NO_PROXY:-127.0.0.1,localhost,::1,worker,computer}}"
     volumes:
       - botseat_worker_pg:/data/postgres
       - botseat_assets:/data/assets
       - botseat_agent_data:/data/agent-data
       - botseat_workspace:/workspace:ro
-      - botseat_voice_models:/voice-models:ro
+      - botseat_voice_models:/voice-models
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${{BOTSEAT_PORT:-8787}}/api/v0/health || exit 1"]
       interval: 10s
@@ -103,7 +104,7 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       BOTSEAT_VIEWER_PUBLIC_PORT_BASE: "${{BOTSEAT_VIEWER_PUBLIC_PORT_BASE:-6200}}"
       HTTP_PROXY: "${{HTTP_PROXY:-}}"
       HTTPS_PROXY: "${{HTTPS_PROXY:-}}"
-      NO_PROXY: "${{NO_PROXY:-127.0.0.1,localhost,::1,worker,computer,voice-local}}"
+      NO_PROXY: "${{NO_PROXY:-127.0.0.1,localhost,::1,worker,computer}}"
     volumes:
       - botseat_agent_data:/home/box/sand-data
       - botseat_workspace:/workspace
@@ -131,16 +132,6 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       - caddy_config:/config
     depends_on:
       - worker
-
-  voice-local:
-    image: {prefix}/botseat-voice-local:${{BOTSEAT_VERSION:-latest}}
-    profiles: ["voice-local"]
-    restart: unless-stopped
-    environment:
-      BOTSEAT_VOICE_LOCAL_TOKEN: "${{BOTSEAT_VOICE_LOCAL_TOKEN:-}}"
-      VOICE_MODELS_DIR: "/models"
-    volumes:
-      - botseat_voice_models:/models
 
 volumes:
   botseat_worker_pg:
@@ -205,7 +196,7 @@ pub fn validate_compose_yaml(yaml_text: &str) -> CliResult<()> {
             return Err(CliError::new(
                 DeployErrorCode::AssetVerificationFailed,
                 format!(
-                    "compose.yaml contains deprecated service `{forbidden}`; supported topology allows `worker` + optional `computer`/`caddy`/`voice-local`."
+                    "compose.yaml contains deprecated service `{forbidden}`; supported topology allows `worker` + optional `computer`/`caddy`."
                 ),
             ));
         }
@@ -285,9 +276,6 @@ pub fn expected_services(env: &BTreeMap<String, String>) -> Vec<String> {
         || env.get("BOTSEAT_ACCESS_MODE").map(String::as_str) == Some("https")
     {
         services.push("caddy".to_owned());
-    }
-    if profiles.contains(&"voice-local") {
-        services.push("voice-local".to_owned());
     }
     services
 }
@@ -559,7 +547,9 @@ mod tests {
         assert!(!yaml.contains("depends_on:\n      - computer"));
         assert!(yaml.contains("botseat_worker_pg:/data/postgres"));
         assert!(yaml.contains("botseat_workspace:/workspace:ro"));
-        assert!(yaml.contains("botseat_voice_models:/voice-models:ro"));
+        assert!(yaml.contains("botseat_voice_models:/voice-models"));
+        assert!(!yaml.contains("botseat_voice_models:/voice-models:ro"));
+        assert!(!yaml.contains("botseat-voice-local"));
         assert!(yaml.contains("mem_limit:"));
         assert!(yaml.contains("memswap_limit:"));
         assert!(!yaml.contains("botseat_postgres"));
@@ -579,12 +569,9 @@ mod tests {
 
             env.insert(
                 "COMPOSE_PROFILES".to_owned(),
-                "worker-only,https,voice-local".to_owned(),
+                "worker-only,https".to_owned(),
             );
-            assert_eq!(
-                expected_services(&env),
-                vec!["worker", "caddy", "voice-local"]
-            );
+            assert_eq!(expected_services(&env), vec!["worker", "caddy"]);
         }
     }
 
@@ -594,7 +581,7 @@ mod tests {
         validate_compose_yaml(deploy_compose).unwrap();
         assert!(deploy_compose.contains("botseat-worker:"));
         assert!(deploy_compose.contains("botseat-computer:"));
-        assert!(deploy_compose.contains("botseat-voice-local:"));
+        assert!(!deploy_compose.contains("botseat-voice-local:"));
         assert!(deploy_compose.contains("BOTSEAT_RELEASE_VERSION:"));
     }
 

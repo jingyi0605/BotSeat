@@ -616,15 +616,11 @@ class _DirectoryAccountCapsule extends StatelessWidget {
               child: Stack(
                 clipBehavior: Clip.none,
                 children: <Widget>[
-                  Container(
-                    width: 34,
-                    height: 34,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(color: p.primary, shape: BoxShape.circle),
-                    child: Text(
-                      user?.initial ?? '?',
-                      style: theme.typography.rowTitle.copyWith(color: p.onPrimary, fontSize: 13.5),
-                    ),
+                  UserAvatarCircle(
+                    initial: user?.initial ?? '?',
+                    imageBytes: controller.avatarBytesFor(user?.avatarUrl),
+                    size: 34,
+                    fontSize: 13.5,
                   ),
                   Positioned(
                     right: -1,

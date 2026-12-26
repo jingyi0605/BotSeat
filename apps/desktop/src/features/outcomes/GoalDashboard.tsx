@@ -429,24 +429,25 @@ export function GoalDashboard({
           navigate("goalRecords", "goAllGoals"),
         )}
       </div>
-      <section className="go-section go-attention">
-        <Heading label={t("goAttention")} count={attentionCount}>
-          {attentionCount > 5 && link(() => navigate("goalNeedsMe"))}
-        </Heading>
-        {attention.length > 0 && (
-          <GoalRows ctx={ctx} items={attention.slice(0, 5)} />
-        )}
-        <PluginCards
-          ctx={ctx}
-          activity={external}
-          items={external.attention.slice(0, Math.max(0, 5 - attention.length))}
-        />
-        {!attentionCount && empty("goNoAttention", CheckCheck, "success")}
-      </section>
       <div
         className="go-split"
+        data-clear={!attentionCount}
         data-dense={workCount >= 4 && upcoming.length > 0}
       >
+        <section className="go-section go-attention">
+          <Heading label={t("goAttention")} count={attentionCount}>
+            {attentionCount > 5 && link(() => navigate("goalNeedsMe"))}
+          </Heading>
+          {attention.length > 0 && (
+            <GoalRows ctx={ctx} items={attention.slice(0, 5)} />
+          )}
+          <PluginCards
+            ctx={ctx}
+            activity={external}
+            items={external.attention.slice(0, Math.max(0, 5 - attention.length))}
+          />
+          {!attentionCount && empty("goNoAttention", CheckCheck, "success")}
+        </section>
         <section ref={progress} className="go-section">
           <Heading label={t("goalWork")} count={workCount}>
             {mixed
@@ -493,7 +494,7 @@ export function GoalDashboard({
           />
           {!workCount && empty("goNoWork", CirclePlay)}
         </section>
-        <section className="go-section">
+        <section className="go-section go-upcoming">
           <Heading label={t("goUpcoming")} count={upcoming.length}>
             {upcoming.length > 5
               ? link(

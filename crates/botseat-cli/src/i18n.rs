@@ -173,7 +173,7 @@ STATUS, DIAGNOSTICS, UPDATE & MIGRATION:
 LIFECYCLE & OBSERVABILITY:
   start                     Start dual-container stack (worker + computer)
   stop                      Gracefully stop stack (worker 60s, computer 30s)
-  restart [service]         Restart stack or single allowed service (worker|computer|caddy|voice-local)
+  restart [service]         Restart stack or single allowed service (worker|computer|caddy)
   logs [service]            Stream or fetch redacted service logs (--json, --tail, -f)
   containers                List stack containers with deduplicated stats & disk usage
   uninstall                 Stop stack & preserve data by default (--purge removes all data)
@@ -222,7 +222,7 @@ Run `botseat help <command>` for detailed options."#,
 双容器生命周期与观测:
   start                     启动双容器核心栈（worker + computer）
   stop                      优雅停止栈（同步 60s/30s 宽限期），保留全部数据与配置
-  restart [service]         重启全栈或单个服务（worker|computer|caddy|voice-local）
+  restart [service]         重启全栈或单个服务（worker|computer|caddy）
   logs [service]            查看流式或脱敏 JSON 日志（--json, --tail, -f）
   containers                查看容器列表、实时资源统计与去重磁盘占用（--stats）
   uninstall                 默认停栈保数据，--purge 彻底清理卷、引擎与目录

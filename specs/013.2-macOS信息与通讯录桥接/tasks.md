@@ -65,14 +65,14 @@
 
 - [x] 1.3 新增 PG17 迁移与白名单仓库方法
   - 状态：DONE
-  - 这一步到底做什么：新增 `0010_imessage_bridge.sql` 扩展 `approval_requests.kind` 约束，并在 `host_machines` 上新增 `messages_send_without_asking` 与 `messages_allowed_recipients JSONB` 列（保持 84 张物理表不变量），在 `HostMachineGrantsRepo` 实现白名单查询、添加、删除与一键清空方法。
+  - 这一步到底做什么：新增 `0012_imessage_bridge.sql` 扩展 `approval_requests.kind` 约束，并在 `host_machines` 上新增 `messages_send_without_asking` 与 `messages_allowed_recipients JSONB` 列（保持 84 张物理表不变量），在 `HostMachineGrantsRepo` 实现白名单查询、添加、删除与一键清空方法。
   - 做完你能看到什么：临时 PG17 迁移顺利建表，白名单按机器隔离且支持级联清理。
   - 先依赖什么：1.1
   - 开始前先看：
     - `requirements.md` 需求 4、需求 6
     - `design.md` §3.2.2、§4.1
   - 主要改哪里：
-    - `crates/botseat-db/migrations/0010_imessage_bridge.sql`
+    - `crates/botseat-db/migrations/0012_imessage_bridge.sql`
     - `crates/botseat-db/src/repos/host_machine_grants.rs`
   - 这一步先不做什么：不触碰开发调试 `.env` 库。
   - 怎么算完成：
