@@ -1,14 +1,19 @@
 //! Full Axum HTTP/SSE router assembly with `/api/v0/*` -> `/api/*` normalization,
 //! unified authentication & enterprise capability gate, and optional static Web hosting.
 
+use std::time::Duration;
+
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
+use axum::http::HeaderValue;
 use axum::middleware;
 use axum::routing::{any, delete, get, patch, post, put};
+use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 use crate::activity::routes as activity_routes;
 use crate::assets::http as asset_http;
 use crate::auth::routes as auth_routes;
+use crate::auth_request::is_allowed_cors_origin;
 use crate::bootstrap;
 use crate::events::stream as event_stream;
 use crate::health;
@@ -259,6 +264,20 @@ pub fn build_api_router(state: AppState) -> Router {
     let router = crate::voice::mount_voice_routes(router);
     // Outcome delivery, decision inbox, human work, reviews, recovery & Materials Space (`Spec 006`)
     let router = outcome::mount_outcome_routes(router);
+    let cors_config = state.config.clone();
+    let cors_layer = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(
+            move |origin: &HeaderValue, _req_parts| {
+                origin
+                    .to_str()
+                    .is_ok_and(|raw| is_allowed_cors_origin(raw, &cors_config))
+            },
+        ))
+        .allow_methods(AllowMethods::mirror_request())
+        .allow_headers(AllowHeaders::mirror_request())
+        .allow_credentials(true)
+        .max_age(Duration::from_secs(600));
+
     library::mount_library_routes(router)
         .merge(crate::spec007::router())
         .merge(crate::host_bridge::router())
@@ -272,6 +291,10 @@ pub fn build_api_router(state: AppState) -> Router {
             state.clone(),
             crate::web_static::web_static_middleware,
         ))
+        // Outermost CORS layer handles preflight `OPTIONS` and credentialed responses for
+        // native desktop/mobile WebView origins (`http(s)://tauri.localhost`, `tauri://localhost`,
+        // `capacitor://localhost`) and configured `BOTSEAT_TRUSTED_ORIGINS`.
+        .layer(cors_layer)
         .with_state(state)
 }
 

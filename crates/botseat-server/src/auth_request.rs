@@ -167,6 +167,66 @@ pub fn resolve_request_origin(
     canonicalize_origin(scheme, host)
 }
 
+/// Returns `true` when `origin` belongs to a native desktop/mobile WebView runtime:
+/// `tauri://*`, `capacitor://*`, `http://tauri.localhost`, or `https://tauri.localhost`.
+pub fn is_native_app_origin(origin: &str) -> bool {
+    let Ok(parsed) = Url::parse(origin.trim()) else {
+        return false;
+    };
+    if matches!(parsed.scheme(), "tauri" | "capacitor") {
+        return true;
+    }
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("tauri.localhost"))
+        && parsed.port().is_none()
+}
+
+/// Returns `true` when `origin` is permitted for credentialed cross-origin API requests:
+/// native desktop/mobile WebView origins, configured `BOTSEAT_TRUSTED_ORIGINS`, or the
+/// canonical origin of `BOTSEAT_PUBLIC_URL`.
+pub fn is_allowed_cors_origin(origin: &str, config: &ServerConfig) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return false;
+    }
+    if is_native_app_origin(trimmed) {
+        return true;
+    }
+    if config
+        .trusted_origins
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(trimmed))
+    {
+        return true;
+    }
+    if let Some(pub_url) = config.public_url.as_deref()
+        && let Ok(parsed_pub) = Url::parse(pub_url.trim())
+        && let Some(pub_host) = parsed_pub.host_str()
+    {
+        let pub_host_port = match parsed_pub.port() {
+            Some(p) => format!("{pub_host}:{p}"),
+            None => pub_host.to_owned(),
+        };
+        if let Some(pub_origin) = canonicalize_origin(parsed_pub.scheme(), &pub_host_port)
+            && let Ok(parsed_origin) = Url::parse(trimmed)
+            && let Some(origin_host) = parsed_origin.host_str()
+        {
+            let origin_host_port = match parsed_origin.port() {
+                Some(p) => format!("{origin_host}:{p}"),
+                None => origin_host.to_owned(),
+            };
+            if let Some(norm) = canonicalize_origin(parsed_origin.scheme(), &origin_host_port)
+                && pub_origin.eq_ignore_ascii_case(&norm)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Validates browser `Origin` header on `POST /api/auth/login` against `effectiveOrigin`,
 /// configured `BOTSEAT_TRUSTED_ORIGINS`, `BOTSEAT_PUBLIC_URL`, and native desktop schemes.
 /// Cross-site requests are rejected with `403 Forbidden` (`invalid_origin`).
@@ -194,12 +254,12 @@ pub fn validate_effective_origin(
         return Ok(());
     }
 
-    let parsed = Url::parse(origin)
-        .map_err(|_| ApiError::forbidden("invalid_origin", "Malformed Origin header"))?;
-
-    if matches!(parsed.scheme(), "tauri" | "capacitor") {
+    if is_native_app_origin(origin) {
         return Ok(());
     }
+
+    let parsed = Url::parse(origin)
+        .map_err(|_| ApiError::forbidden("invalid_origin", "Malformed Origin header"))?;
 
     let Some(origin_host) = parsed.host_str() else {
         return Err(ApiError::forbidden("invalid_origin", "Origin missing host"));
@@ -408,5 +468,40 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn windows_and_macos_tauri_origins_allowed_for_login_and_cors() {
+        let cfg = ServerConfig::for_tests(PathBuf::from("/tmp"));
+        for origin in [
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://localhost",
+            "capacitor://localhost",
+        ] {
+            assert!(is_native_app_origin(origin), "expected native: {origin}");
+            assert!(
+                is_allowed_cors_origin(origin, &cfg),
+                "expected cors allowed: {origin}"
+            );
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_static("10.255.0.83:8985"));
+            h.insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+            assert!(
+                validate_effective_origin(&h, Some(IpAddr::from_str("10.255.0.85").unwrap()), &cfg)
+                    .is_ok(),
+                "expected login origin allowed: {origin}"
+            );
+        }
+
+        for rejected in [
+            "http://tauri.localhost:9999",
+            "https://evil-tauri.localhost",
+            "http://evil.example",
+            "null",
+        ] {
+            assert!(!is_native_app_origin(rejected));
+            assert!(!is_allowed_cors_origin(rejected, &cfg));
+        }
     }
 }

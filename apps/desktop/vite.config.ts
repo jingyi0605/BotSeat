@@ -8,6 +8,14 @@ export default defineConfig({
   worker: { format: "es" },
   server: {
     host: "0.0.0.0",
+    cors: {
+      origin: [
+        /^https?:\/\/(?:(?:[^:]+\.)?localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/,
+        /^tauri:\/\/localhost$/,
+        /^capacitor:\/\/localhost$/,
+      ],
+      credentials: true,
+    },
     proxy: process.env.VITE_DEV_API_PROXY
       ? {
           "/api": {
