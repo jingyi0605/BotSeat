@@ -1,3 +1,4 @@
+import { setMicrophoneScope } from "../lib/microphone";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { hostBridge } from "../lib/host-bridge";
 import { AccountPreferenceContext, readAppearance, saveAppearance } from "../lib/account-preferences";
@@ -121,6 +122,8 @@ function AccountApp() {
     }).catch(() => {});
     return () => { active = false; };
   }, [desktopHost, disableNativeGlass, initialized]);
+
+  useLayoutEffect(() => setMicrophoneScope(scope, desktopHost), [scope, desktopHost]);
 
   useLayoutEffect(() => {
     const apply = () => {

@@ -1,3 +1,4 @@
+import { preferredMicrophone } from "./microphone";
 import {
   Application,
   createDecoder,
@@ -79,7 +80,7 @@ export function formatVoiceMicrophoneError(
       : "Microphone recording is unavailable in this environment. You can still send text messages.";
   }
 
-  const errName = cause instanceof Error ? cause.name : "";
+  const errName = cause && typeof cause === "object" && "name" in cause ? cause.name : "";
   if (errName === "NotAllowedError" || errName === "SecurityError") {
     return isZh
       ? "未获得麦克风访问授权，请在浏览器和系统隐私设置中开启后重试。"
@@ -100,7 +101,9 @@ export async function openMicrophone(options?: {
   signal?: AbortSignal;
 }): Promise<{ stream: MediaStream; usedFallback: boolean }> {
   options?.signal?.throwIfAborted();
+  const deviceId = preferredMicrophone();
   const voiceConstraints: MediaTrackConstraints = {
+    ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
     channelCount: 1,
     echoCancellation: true,
     noiseSuppression: true,
@@ -112,10 +115,11 @@ export async function openMicrophone(options?: {
   try {
     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: voiceConstraints });
   } catch (err) {
-    const code = err instanceof Error ? err.name : "";
-    if (code === "NotAllowedError" || code === "SecurityError" || code === "NotFoundError") {
+    const code = err && typeof err === "object" && "name" in err ? err.name : "";
+    if (code === "NotAllowedError" || code === "SecurityError" || (code === "NotFoundError" && !deviceId)) {
       throw err;
     }
+    options?.signal?.throwIfAborted();
     usedFallback = true;
     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
   }

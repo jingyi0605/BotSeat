@@ -1,3 +1,4 @@
+import { openMicrophone } from "../../lib/live-voice-audio";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -147,7 +148,7 @@ export function ScreenBotOverlay({
     try {
       setErrorMsg(null);
       const format = detectPreferredAudioFormat();
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const { stream } = await openMicrophone();
       streamRef.current = stream;
       chunksRef.current = [];
       const recorder = format.mimeType

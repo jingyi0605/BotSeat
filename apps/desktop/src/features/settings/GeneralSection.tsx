@@ -39,8 +39,7 @@ import { LocationSharingRow } from "./LocationSharingRow";
 import { useOptionalWorkspace } from "../../stores/workspace";
 
 import { AccountPreferenceContext } from "../../lib/account-preferences";
-
-const MIC_STORAGE_KEY = "botseat:preferred-microphone";
+import { preferredMicrophone, selectMicrophone } from "../../lib/microphone";
 
 const COMMON_TIMEZONES = [
   "Asia/Shanghai",
@@ -205,13 +204,7 @@ export function GeneralSection({
 
   // Microphone
   const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
-  const [micSelected, setMicSelected] = useState<string>(() => {
-    try {
-      return localStorage.getItem(MIC_STORAGE_KEY) ?? "";
-    } catch {
-      return "";
-    }
-  });
+  const [micSelected, setMicSelected] = useState(preferredMicrophone);
   const [micPermission, setMicPermission] = useState<"granted" | "denied" | "prompt" | "unknown">(
     "unknown",
   );
@@ -248,11 +241,12 @@ export function GeneralSection({
       void navigator.mediaDevices
         .enumerateDevices()
         .then((list) => {
-          if (active) setMicDevices(list.filter((d) => d.kind === "audioinput"));
+          if (active) setMicDevices(list.filter((d) => d.kind === "audioinput" && d.deviceId));
         })
         .catch(() => {});
     };
     refreshDevices();
+    navigator.mediaDevices.addEventListener?.("devicechange", refreshDevices);
     if (navigator.permissions?.query) {
       void navigator.permissions
         .query({ name: "microphone" as PermissionName })
@@ -266,6 +260,7 @@ export function GeneralSection({
     }
     return () => {
       active = false;
+      navigator.mediaDevices.removeEventListener?.("devicechange", refreshDevices);
     };
   }, [micSupported]);
 
@@ -376,7 +371,7 @@ export function GeneralSection({
       stream.getTracks().forEach((tr) => tr.stop());
       setMicPermission("granted");
       const list = await navigator.mediaDevices.enumerateDevices();
-      setMicDevices(list.filter((d) => d.kind === "audioinput"));
+      setMicDevices(list.filter((d) => d.kind === "audioinput" && d.deviceId));
     } catch {
       setMicPermission("denied");
     }
@@ -1058,22 +1053,18 @@ export function GeneralSection({
             <Select
               aria-label={t("settingsMicTitle")}
               disabled={!micSupported}
-              value={micSelected || "system-default"}
+              value={micDevices.some((d) => d.deviceId === micSelected) ? micSelected : "system-default"}
               onValueChange={(val) => {
                 const next = val === "system-default" ? "" : val;
                 setMicSelected(next);
-                try {
-                  localStorage.setItem(MIC_STORAGE_KEY, next);
-                } catch {
-                  // ignore
-                }
+                selectMicrophone(next);
               }}
               className="w-[230px] max-w-full"
               align="end"
               options={[
                 { value: "system-default", label: t("settingsMicSystemDefault") },
                 ...micDevices.map((d, idx) => ({
-                  value: d.deviceId || `mic-${idx}`,
+                  value: d.deviceId,
                   label: d.label || `${t("settingsMicTitle")} ${idx + 1}`,
                 })),
               ]}
