@@ -16,6 +16,7 @@ use tauri::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::overlay_panel::build_overlay_panel_window;
 use crate::prefs::PrefsStore;
 use crate::window::{
     HOST_SCREEN_CONFIRM_LABEL, configure_overlay_panel_window, query_monitor_work_areas,
@@ -123,23 +124,25 @@ impl DesktopConfirmResponder {
         let x = primary.x as f64 + ((primary.width as f64 - CONFIRM_WIDTH) / 2.0).max(0.0);
         let y = primary.y as f64 + ((primary.height as f64 - CONFIRM_HEIGHT) / 2.0).max(0.0);
 
-        let win = WebviewWindowBuilder::new(
-            &self.app,
-            HOST_SCREEN_CONFIRM_LABEL,
-            WebviewUrl::App("screen-control-confirm.html".into()),
-        )
-        .title("BotSeat Action Confirmation")
-        .decorations(false)
-        .transparent(true)
-        .shadow(true)
-        .resizable(false)
-        .skip_taskbar(true)
-        .always_on_top(true)
-        .visible(false)
-        .focused(true)
-        .position(x, y)
-        .inner_size(CONFIRM_WIDTH, CONFIRM_HEIGHT)
-        .build()
+        let win = build_overlay_panel_window(&self.app, move |app| {
+            WebviewWindowBuilder::new(
+                app,
+                HOST_SCREEN_CONFIRM_LABEL,
+                WebviewUrl::App("screen-control-confirm.html".into()),
+            )
+            .title("BotSeat Action Confirmation")
+            .decorations(false)
+            .transparent(true)
+            .shadow(true)
+            .resizable(false)
+            .skip_taskbar(true)
+            .always_on_top(true)
+            .visible(false)
+            .focused(true)
+            .position(x, y)
+            .inner_size(CONFIRM_WIDTH, CONFIRM_HEIGHT)
+            .build()
+        })
         .map_err(|e| e.to_string())?;
 
         configure_overlay_panel_window(&win, true);

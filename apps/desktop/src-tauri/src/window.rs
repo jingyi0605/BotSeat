@@ -156,8 +156,11 @@ pub fn resolve_cursor_monitor(app: &AppHandle) -> DesktopResult<ResolvedMonitor>
     Err(DesktopError::internal("No active display monitor detected"))
 }
 
-/// Configures an overlay window on macOS as a genuine non-activating `NSPanel` visible across
-/// all Spaces and full-screen apps so clicking never pulls the `main` window to front.
+/// Configures an overlay window as a floating, non-activating panel visible across all Spaces and
+/// full-screen apps so clicking never pulls the `main` window to front. On macOS the window must
+/// have been created through [`crate::overlay_panel::build_overlay_panel_window`] so it is a real
+/// `NSPanel`; its class is never changed here (swapping the class of a live window breaks KVO and
+/// aborts the app when the window is destroyed). Keyboard focus follows Tao's `focusable` flag.
 /// Strictly dispatches all AppKit mutations onto the macOS main thread (`run_on_main_thread`).
 pub fn configure_overlay_panel_window(window: &WebviewWindow, focusable: bool) {
     let _ = window.set_always_on_top(true);
@@ -169,66 +172,42 @@ pub fn configure_overlay_panel_window(window: &WebviewWindow, focusable: bool) {
     {
         let win_clone = window.clone();
         let _ = window.run_on_main_thread(move || {
-            use objc2::ffi::object_setClass;
             use objc2::msg_send;
-            use objc2::runtime::{AnyClass, AnyObject};
+            use objc2::runtime::AnyObject;
 
-            if let Ok(raw) = win_clone.ns_window() {
-                let ns_win = raw as *mut AnyObject;
-                if !ns_win.is_null() {
-                    unsafe {
-                        // Promote to genuine NSPanel so NSWindowStyleMaskNonactivatingPanel takes effect.
-                        // A borderless NSPanel refuses to become the key window, so a focusable one
-                        // (text input, selection, buttons) uses a subclass that accepts key status.
-                        let panel_cls = if focusable {
-                            keyable_panel_class()
-                        } else {
-                            AnyClass::get(c"NSPanel")
-                        };
-                        if let Some(panel_cls) = panel_cls {
-                            let _ = object_setClass(ns_win, panel_cls as *const AnyClass);
-                        }
-                        // NSWindowCollectionBehaviorCanJoinAllSpaces (1<<0) |
-                        // NSWindowCollectionBehaviorStationary (1<<4) |
-                        // NSWindowCollectionBehaviorFullScreenAuxiliary (1<<8)
-                        let behavior: usize = (1 << 0) | (1 << 4) | (1 << 8);
-                        let _: () = msg_send![ns_win, setCollectionBehavior: behavior];
-                        let level: isize = 3; // NSFloatingWindowLevel
-                        let _: () = msg_send![ns_win, setLevel: level];
-                        let _: () = msg_send![ns_win, setHidesOnDeactivate: false];
-                        let _: () = msg_send![ns_win, setFloatingPanel: true];
-                        let _: () = msg_send![ns_win, setBecomesKeyOnlyIfNeeded: !focusable];
-                        let mask: usize = msg_send![ns_win, styleMask];
-                        let non_activating: usize = mask | (1 << 7); // NSWindowStyleMaskNonactivatingPanel
-                        let _: () = msg_send![ns_win, setStyleMask: non_activating];
-                    }
-                }
+            let Ok(raw) = win_clone.ns_window() else {
+                return;
+            };
+            let ns_win = raw as *mut AnyObject;
+            if ns_win.is_null() {
+                return;
+            }
+            unsafe {
+                // NSWindowCollectionBehaviorCanJoinAllSpaces (1<<0) |
+                // NSWindowCollectionBehaviorStationary (1<<4) |
+                // NSWindowCollectionBehaviorFullScreenAuxiliary (1<<8)
+                let behavior: usize = (1 << 0) | (1 << 4) | (1 << 8);
+                let _: () = msg_send![ns_win, setCollectionBehavior: behavior];
+                let level: isize = 3; // NSFloatingWindowLevel
+                let _: () = msg_send![ns_win, setLevel: level];
+                let _: () = msg_send![ns_win, setHidesOnDeactivate: false];
+            }
+            if !crate::overlay_panel::is_native_panel(ns_win) {
+                tracing::warn!(
+                    label = win_clone.label(),
+                    "Overlay window is not an NSPanel; it stays a regular floating window"
+                );
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![ns_win, setFloatingPanel: true];
+                let _: () = msg_send![ns_win, setBecomesKeyOnlyIfNeeded: !focusable];
+                let mask: usize = msg_send![ns_win, styleMask];
+                let non_activating: usize = mask | (1 << 7); // NSWindowStyleMaskNonactivatingPanel
+                let _: () = msg_send![ns_win, setStyleMask: non_activating];
             }
         });
     }
-}
-
-/// `NSPanel` subclass whose windows can become key even when borderless, so a floating panel can
-/// take keyboard focus without activating the app.
-#[cfg(target_os = "macos")]
-fn keyable_panel_class() -> Option<&'static objc2::runtime::AnyClass> {
-    use std::sync::OnceLock;
-
-    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-    use objc2::sel;
-
-    static CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
-    *CLASS.get_or_init(|| {
-        extern "C" fn yes(_this: &AnyObject, _cmd: Sel) -> Bool {
-            Bool::YES
-        }
-        let superclass = AnyClass::get(c"NSPanel")?;
-        let mut builder = ClassBuilder::new(c"BotSeatKeyablePanel", superclass)?;
-        unsafe {
-            builder.add_method(sel!(canBecomeKeyWindow), yes as extern "C" fn(_, _) -> Bool);
-        }
-        Some(builder.register())
-    })
 }
 
 /// Marks an overlay or confirmation window as capture-proof so screenshots sent to models

@@ -11,6 +11,7 @@ use tauri::{
     WebviewWindow, WebviewWindowBuilder,
 };
 
+use crate::overlay_panel::build_overlay_panel_window;
 use crate::prefs::PrefsStore;
 use crate::window::{
     DisplayRect, HOST_SCREEN_BORDER_LABEL, HOST_SCREEN_OVERLAY_LABEL,
@@ -194,23 +195,25 @@ impl ScreenControlOverlayManager {
         }
         let x = bounds.x as f64 + ((bounds.width as f64 - PILL_WIDTH) / 2.0).max(0.0);
         let y = bounds.y as f64 + PILL_TOP_MARGIN;
-        let win = WebviewWindowBuilder::new(
-            &self.app,
-            HOST_SCREEN_OVERLAY_LABEL,
-            WebviewUrl::App("screen-control-overlay.html".into()),
-        )
-        .title("BotSeat Screen Control")
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .resizable(false)
-        .skip_taskbar(true)
-        .always_on_top(true)
-        .visible(false)
-        .focused(false)
-        .position(x, y)
-        .inner_size(PILL_WIDTH, PILL_HEIGHT)
-        .build()
+        let win = build_overlay_panel_window(&self.app, move |app| {
+            WebviewWindowBuilder::new(
+                app,
+                HOST_SCREEN_OVERLAY_LABEL,
+                WebviewUrl::App("screen-control-overlay.html".into()),
+            )
+            .title("BotSeat Screen Control")
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .resizable(false)
+            .skip_taskbar(true)
+            .always_on_top(true)
+            .visible(false)
+            .focused(false)
+            .position(x, y)
+            .inner_size(PILL_WIDTH, PILL_HEIGHT)
+            .build()
+        })
         .map_err(|e| e.to_string())?;
 
         configure_overlay_panel_window(&win, false);
@@ -222,23 +225,25 @@ impl ScreenControlOverlayManager {
         if let Some(existing) = self.app.get_webview_window(HOST_SCREEN_BORDER_LABEL) {
             return Ok(existing);
         }
-        let win = WebviewWindowBuilder::new(
-            &self.app,
-            HOST_SCREEN_BORDER_LABEL,
-            WebviewUrl::App("screen-control-overlay.html?mode=border".into()),
-        )
-        .title("BotSeat Screen Control Border")
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .resizable(false)
-        .skip_taskbar(true)
-        .always_on_top(true)
-        .visible(false)
-        .focused(false)
-        .position(bounds.x as f64, bounds.y as f64)
-        .inner_size(bounds.width.max(320) as f64, bounds.height.max(240) as f64)
-        .build()
+        let win = build_overlay_panel_window(&self.app, move |app| {
+            WebviewWindowBuilder::new(
+                app,
+                HOST_SCREEN_BORDER_LABEL,
+                WebviewUrl::App("screen-control-overlay.html?mode=border".into()),
+            )
+            .title("BotSeat Screen Control Border")
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .resizable(false)
+            .skip_taskbar(true)
+            .always_on_top(true)
+            .visible(false)
+            .focused(false)
+            .position(bounds.x as f64, bounds.y as f64)
+            .inner_size(bounds.width.max(320) as f64, bounds.height.max(240) as f64)
+            .build()
+        })
         .map_err(|e| e.to_string())?;
 
         configure_overlay_panel_window(&win, false);

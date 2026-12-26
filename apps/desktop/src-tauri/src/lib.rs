@@ -17,6 +17,7 @@ pub mod location;
 pub mod migration;
 pub mod notifications;
 pub mod open_asset;
+pub mod overlay_panel;
 pub mod plugin_oauth;
 pub mod prefs;
 pub mod screenbot;

@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::durable_send::DurableSendStore;
 use crate::error::{DesktopError, DesktopResult};
+use crate::overlay_panel::build_overlay_panel_window;
 use crate::prefs::PrefsStore;
 use crate::screenbot::capture::DisplayRect;
 use crate::window::{
@@ -779,21 +780,24 @@ fn ensure_botdock_surface_window(
         return Ok(existing);
     }
     let url = format!("botdock.html?surface={surface_param}");
-    let win = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
-        .title("BotDock")
-        .inner_size(width, height)
-        .decorations(false)
-        .transparent(true)
-        // The page draws its own shadow; the system one traces the window's alpha as a black outline.
-        .shadow(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .visible(false)
-        .focused(false)
-        .accept_first_mouse(true)
-        .build()
-        .map_err(|e| DesktopError::internal(format!("Failed to create BotDock {label}: {e}")))?;
+    let window_label = label.to_string();
+    let win = build_overlay_panel_window(app, move |app| {
+        WebviewWindowBuilder::new(app, window_label, WebviewUrl::App(url.into()))
+            .title("BotDock")
+            .inner_size(width, height)
+            .decorations(false)
+            .transparent(true)
+            // The page draws its own shadow; the system one traces the window's alpha as a black outline.
+            .shadow(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .visible(false)
+            .focused(false)
+            .accept_first_mouse(true)
+            .build()
+    })
+    .map_err(|e| DesktopError::internal(format!("Failed to create BotDock {label}: {e}")))?;
 
     // No native glass backing: the windows are transparent and the page draws its own capsule/panel.
     // A window-sized backing would show as a stray translucent rectangle around the capsule.

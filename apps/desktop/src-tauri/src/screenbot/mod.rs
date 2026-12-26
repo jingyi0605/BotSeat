@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::durable_send::DurableSendStore;
 use crate::error::{DesktopError, DesktopResult};
+use crate::overlay_panel::build_overlay_panel_window;
 use crate::shortcuts::{ShortcutPlatform, ShortcutsStore};
 use crate::window::{
     DisplayRect, MAIN_WINDOW_LABEL, SCREENBOT_WINDOW_LABEL, configure_overlay_panel_window,
@@ -981,27 +982,9 @@ fn ensure_screenbot_window(
     app: &AppHandle,
     payload: &ScreenBotShotPayload,
 ) -> DesktopResult<WebviewWindow> {
-    let win = if let Some(existing) = app.get_webview_window(SCREENBOT_WINDOW_LABEL) {
-        existing
-    } else {
-        let built = WebviewWindowBuilder::new(
-            app,
-            SCREENBOT_WINDOW_LABEL,
-            WebviewUrl::App("screenbot.html".into()),
-        )
-        .title("ScreenBot")
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .visible(false)
-        .resizable(false)
-        .focused(false)
-        .accept_first_mouse(true)
-        .build()
-        .map_err(|e| DesktopError::internal(format!("Failed to create ScreenBot window: {e}")))?;
-        configure_overlay_panel_window(&built, true);
-        built
+    let win = match app.get_webview_window(SCREENBOT_WINDOW_LABEL) {
+        Some(existing) => existing,
+        None => build_screenbot_window(app)?,
     };
 
     let _ = win.set_position(Position::Logical(LogicalPosition::new(
@@ -1062,24 +1045,32 @@ fn prewarm_hidden_screenbot_window(app: &AppHandle) {
     if app.get_webview_window(SCREENBOT_WINDOW_LABEL).is_some() {
         return;
     }
-    if let Ok(built) = WebviewWindowBuilder::new(
-        app,
-        SCREENBOT_WINDOW_LABEL,
-        WebviewUrl::App("screenbot.html".into()),
-    )
-    .title("ScreenBot")
-    .decorations(false)
-    .transparent(true)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .visible(false)
-    .resizable(false)
-    .focused(false)
-    .accept_first_mouse(true)
-    .build()
-    {
-        configure_overlay_panel_window(&built, true);
+    if let Err(err) = build_screenbot_window(app) {
+        tracing::warn!("Failed to prewarm ScreenBot window: {err}");
     }
+}
+
+/// Creates the hidden `screenbot` overlay as a genuine focusable non-activating `NSPanel`.
+fn build_screenbot_window(app: &AppHandle) -> DesktopResult<WebviewWindow> {
+    let built = build_overlay_panel_window(app, |app| {
+        WebviewWindowBuilder::new(
+            app,
+            SCREENBOT_WINDOW_LABEL,
+            WebviewUrl::App("screenbot.html".into()),
+        )
+        .title("ScreenBot")
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible(false)
+        .resizable(false)
+        .focused(false)
+        .accept_first_mouse(true)
+        .build()
+    })?;
+    configure_overlay_panel_window(&built, true);
+    Ok(built)
 }
 
 /// Host-internal async capture trigger used by macOS CGEventTap/poll, Windows/Linux global
