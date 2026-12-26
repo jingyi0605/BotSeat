@@ -32,6 +32,7 @@ import type {
   SpaceKind,
 } from "./types";
 
+const SAVED_SPACES_KEY = "botseat:saved-spaces";
 const WEB_PROFILE_STORAGE_KEY = "botseat:last-connection-profile";
 const WEB_PREFS_STORAGE_KEY = "botseat:desktop-prefs";
 const WEB_SHORTCUTS_STORAGE_KEY = "botseat:keyboard-shortcuts";
@@ -205,6 +206,39 @@ export function normalizeServerOrigin(rawUrl: string): string {
 
 export function resolveApiBaseUrl(configuredServerUrl: string): string {
   return resolveRuntimeApiBaseUrl(configuredServerUrl);
+}
+
+// Only connection metadata belongs in the menu. Credentials stay in the native vault.
+export type SavedSpace = Pick<SavedConnectionProfile, "serverUrl" | "spaceKind" | "enterpriseId" | "enterpriseName"> & {
+  userId?: string;
+};
+
+export function rememberSpace(profile: SavedConnectionProfile): SavedSpace[] {
+  const current: SavedSpace = {
+    serverUrl: profile.serverUrl,
+    spaceKind: profile.spaceKind,
+    enterpriseId: profile.enterpriseId,
+    enterpriseName: profile.enterpriseName,
+    userId: profile.user?.id,
+  };
+  let saved: SavedSpace[] = [];
+  try {
+    const entries = JSON.parse(safeStorageGet(SAVED_SPACES_KEY) ?? "[]");
+    if (Array.isArray(entries)) {
+      saved = entries.filter((entry) =>
+        typeof entry?.serverUrl === "string" &&
+        /^https?:\/\//.test(entry.serverUrl) &&
+        (entry.spaceKind === "personal" || entry.spaceKind === "enterprise") &&
+        (!entry.enterpriseName || typeof entry.enterpriseName === "string") &&
+        normalizeServerOrigin(entry.serverUrl) !== current.serverUrl
+      );
+    }
+  } catch {
+    // Rebuild damaged history from the authenticated connection.
+  }
+  const spaces = [current, ...saved];
+  safeStorageSet(SAVED_SPACES_KEY, JSON.stringify(spaces));
+  return spaces;
 }
 
 function safeStorageGet(key: string): string | null {

@@ -47,6 +47,8 @@ export const EN_US: Record<AppMessageKey, string> = {
   switchServer: "Switch Server",
   demoBadge: "Demo Mode",
   switchSpace: "Switch space",
+  spaceSignInExpired: "Sign-in expired. Use Switch Server to sign in again.",
+  spaceSwitchFailed: "Could not verify this space. Please try again.",
   personalSpace: "Personal Space",
   enterpriseSpace: "Enterprise Space",
   connected: "Connected",

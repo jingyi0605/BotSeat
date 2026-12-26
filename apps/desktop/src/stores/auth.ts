@@ -15,8 +15,10 @@ import {
   buildAuthScope,
   hostBridge,
   normalizeServerOrigin,
+  rememberSpace,
   resolveApiBaseUrl,
   type HostBridge,
+  type SavedSpace,
 } from "../lib/host-bridge";
 import { clearWorkspaceCacheForScope } from "../lib/workspace-cache";
 import type {
@@ -103,6 +105,8 @@ export interface AuthContextValue {
   signIn: (username: string, password: string) => Promise<void>;
   enterDemoMode: (spaceKind: SpaceKind) => Promise<void>;
   signOut: () => Promise<void>;
+  savedSpaces: SavedSpace[];
+  switchSpace: (target: SavedSpace) => Promise<"expired" | "failed" | void>;
   switchServer: () => void;
   resetToWelcome: () => void;
   setEnterprisePaused: (paused: boolean) => void;
@@ -131,30 +135,34 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
   const [enterprisePaused, setEnterprisePaused] = useState(false);
   const [demoApis, setDemoApis] = useState<Partial<Record<SpaceKind, DemoWorkspaceApi>>>({});
 
-  const tokenRef = useRef<string | null>(null);
+  const [savedSpaces, setSavedSpaces] = useState<SavedSpace[]>([]);
   const sessionRef = useRef<ActiveSession | null>(null);
   const probedConfigRef = useRef<AuthConfigResponse | null>(null);
   const authGenRef = useRef(0);
   const restoreInFlightRef = useRef<Promise<void> | null>(null);
 
   sessionRef.current = session;
-  tokenRef.current = session?.token ?? null;
   probedConfigRef.current = probedConfig;
 
   const demoModeAvailable = isDemoModeAvailable();
 
   const makeLiveApi = useCallback(
-    (baseUrl: string, onUnauthorized: () => void): WorkspaceApi => {
-      if (createHttpApi) {
-        return createHttpApi(baseUrl, () => tokenRef.current, onUnauthorized);
-      }
-      return new HttpWorkspaceApi({
-        baseUrl,
-        getToken: () => tokenRef.current,
-        onUnauthorized,
-      });
+    (baseUrl: string, onUnauthorized: () => void, token: string | null = null): WorkspaceApi => {
+      // Each client stays bound to its own server's credential, including during a switch.
+      const getToken = () => token;
+      return createHttpApi
+        ? createHttpApi(baseUrl, getToken, onUnauthorized)
+        : new HttpWorkspaceApi({ baseUrl, getToken, onUnauthorized });
     },
     [createHttpApi],
+  );
+
+  const verifySession = useCallback(
+    async (serverUrl: string, token: string): Promise<UserSummary> => {
+      const { workspace } = await makeLiveApi(serverUrl, () => {}, token).getClientBootstrap();
+      return { id: workspace.userId, username: workspace.username };
+    },
+    [makeLiveApi],
   );
 
   const readStoredSessionToken = useCallback(
@@ -209,7 +217,8 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     async (clearStoredToken: boolean, options?: { preferCredentials?: boolean }) => {
       authGenRef.current += 1;
       const active = sessionRef.current;
-      tokenRef.current = null;
+      sessionRef.current = null;
+      setBusy(false);
       setEnterprisePaused(false);
       setSession(null);
       setDemoApis({});
@@ -242,24 +251,22 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     [bridge, clearStoredScopes],
   );
 
+  const scope = session?.authScope;
   const handleUnauthorized = useCallback(() => {
+    if (sessionRef.current?.authScope !== scope) return;
     setErrorCode("unauthorized");
     setErrorMessage(null);
     void clearSessionInMemory(true, { preferCredentials: true });
-  }, [clearSessionInMemory]);
+  }, [clearSessionInMemory, scope]);
 
+  // Profile edits must not recreate the client and restart the profile fetch.
+  const demoSpace = session?.mode === "demo" ? session.spaceKind : null;
+  const serverUrl = session?.serverUrl ?? probedServerUrl;
+  const token = session?.token ?? null;
   const api = useMemo<WorkspaceApi | null>(() => {
-    if (session?.mode === "demo") {
-      return demoApis[session.spaceKind] ?? null;
-    }
-    if (session) {
-      return makeLiveApi(session.serverUrl, handleUnauthorized);
-    }
-    if (probedServerUrl) {
-      return makeLiveApi(probedServerUrl, handleUnauthorized);
-    }
-    return null;
-  }, [session, demoApis, probedServerUrl, makeLiveApi, handleUnauthorized]);
+    if (demoSpace) return demoApis[demoSpace] ?? null;
+    return serverUrl ? makeLiveApi(serverUrl, handleUnauthorized, token) : null;
+  }, [demoSpace, demoApis, serverUrl, token, makeLiveApi, handleUnauthorized]);
 
   const activateAuthenticatedSession = useCallback(
     async (params: {
@@ -280,7 +287,6 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
 
       // Strict space isolation: clear any stale enterprise pause flag before entering new space
       setEnterprisePaused(false);
-      tokenRef.current = params.token;
 
       if (params.persistToken && params.mode === "live" && params.token) {
         try {
@@ -302,6 +308,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           authMode: params.config.mode,
           user: params.user,
         };
+        if (!bridge.isHostedWeb) setSavedSpaces(rememberSpace(profile));
         bridge.writeLastProfile(profile);
 
         setProbedConfig(params.config);
@@ -404,25 +411,20 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         if (gen !== authGenRef.current) return;
 
         if (storedToken) {
-          tokenRef.current = storedToken;
           try {
-            const snap = await probeApi.getClientBootstrap();
+            const user = await verifySession(resolvedUrl, storedToken);
             if (gen !== authGenRef.current) return;
             await activateAuthenticatedSession({
               mode: "live",
               serverUrl: resolvedUrl,
               config,
               token: storedToken,
-              user: {
-                id: snap.workspace.userId,
-                username: snap.workspace.username,
-              },
+              user,
               persistToken: false,
             });
             return;
           } catch (err) {
             if (gen !== authGenRef.current) return;
-            tokenRef.current = null;
             if (isAuthRejectionError(err)) {
               await clearStoredScopes([tokenScope]);
             } else {
@@ -469,6 +471,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       makeLiveApi,
       readStoredSessionToken,
       resolveServerUrl,
+      verifySession,
     ],
   );
 
@@ -592,25 +595,20 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
             return;
           }
 
-          tokenRef.current = stored.token;
           try {
-            const snap = await probeApi.getClientBootstrap();
+            const user = await verifySession(resolvedUrl, stored.token);
             if (gen !== authGenRef.current) return;
             await activateAuthenticatedSession({
               mode: "live",
               serverUrl: resolvedUrl,
               config,
               token: stored.token,
-              user: {
-                id: snap.workspace.userId,
-                username: snap.workspace.username,
-              },
+              user,
               persistToken: false,
             });
             return;
           } catch (err) {
             if (gen !== authGenRef.current) return;
-            tokenRef.current = null;
             if (isAuthRejectionError(err)) {
               const sessionScope = buildAuthScope({
                 spaceKind: config.space.spaceKind,
@@ -724,6 +722,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       makeLiveApi,
       readStoredSessionToken,
       resolveServerUrl,
+      verifySession,
     ],
   );
 
@@ -893,9 +892,53 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     [bridge],
   );
 
+  const switchSpace = useCallback<AuthContextValue["switchSpace"]>(async (target) => {
+    const active = sessionRef.current;
+    if (busy || bridge.isHostedWeb || active?.mode !== "live" || active.serverUrl === target.serverUrl) return;
+
+    const gen = ++authGenRef.current;
+    setBusy(true);
+    try {
+      const { serverUrl, spaceKind } = target;
+      const config = await makeLiveApi(serverUrl, () => {}).getAuthConfig();
+      if (gen !== authGenRef.current) return;
+      if (config.space.spaceKind !== spaceKind) return "failed";
+      if (spaceKind === "enterprise" && (config.space.enterpriseId ?? null) !== (target.enterpriseId ?? null)) {
+        return "failed";
+      }
+      if (config.ownerSetup) return "expired";
+
+      let token: string | null = null;
+      let user: UserSummary | null = null;
+      if (config.mode !== "disabled" || spaceKind === "enterprise") {
+        const stored = await readStoredSessionToken(target);
+        if (gen !== authGenRef.current) return;
+        if (!stored.token) return "expired";
+        token = stored.token;
+        try {
+          user = await verifySession(serverUrl, token);
+        } catch (err) {
+          if (gen !== authGenRef.current) return;
+          if (!isAuthRejectionError(err)) return "failed";
+          await clearStoredScopes([stored.scope]);
+          return "expired";
+        }
+      }
+      if (gen !== authGenRef.current) return;
+      await activateAuthenticatedSession({ mode: "live", serverUrl, config, token, user, persistToken: false });
+    } catch {
+      return "failed";
+    } finally {
+      if (gen === authGenRef.current) setBusy(false);
+    }
+  }, [
+    activateAuthenticatedSession, bridge.isHostedWeb, busy, clearStoredScopes,
+    makeLiveApi, readStoredSessionToken, verifySession,
+  ]);
+
   const switchServer = useCallback(() => {
     authGenRef.current += 1;
-    tokenRef.current = null;
+    sessionRef.current = null;
     setEnterprisePaused(false);
     setSession(null);
     setDemoApis({});
@@ -1036,6 +1079,8 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       signIn,
       enterDemoMode,
       signOut,
+      savedSpaces,
+      switchSpace,
       switchServer,
       resetToWelcome,
       setEnterprisePaused,
@@ -1060,6 +1105,8 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       signIn,
       enterDemoMode,
       signOut,
+      savedSpaces,
+      switchSpace,
       switchServer,
       resetToWelcome,
       handleUnauthorized,
@@ -1067,8 +1114,8 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     ],
   );
 
-  // Demo spaces share fixture IDs. Reset the workspace and its drafts on a switch.
-  const key = session?.mode === "demo" ? session.spaceKind : undefined;
+  // Reset all workspace state, including drafts, when moving between spaces.
+  const key = session?.authScope;
   return createElement(AuthContext.Provider, { value, key }, children);
 }
 

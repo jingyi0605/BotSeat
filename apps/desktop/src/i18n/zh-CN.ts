@@ -46,6 +46,8 @@ export const ZH_CN = {
   switchServer: "切换服务器",
   demoBadge: "Demo 模式",
   switchSpace: "切换空间",
+  spaceSignInExpired: "登录已过期，请通过“切换服务器”重新登录。",
+  spaceSwitchFailed: "无法验证该空间，请稍后重试。",
   personalSpace: "个人空间",
   enterpriseSpace: "企业空间",
   connected: "已连接",

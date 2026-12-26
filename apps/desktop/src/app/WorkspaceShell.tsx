@@ -34,8 +34,8 @@ import {
   Pin,
   PinOff,
   Plus,
-  RefreshCw,
   Search,
+  Server,
   Settings,
   Target,
   Trash2,
@@ -70,7 +70,7 @@ import {
 import { translate, type AppMessageKey } from "../i18n";
 import { ChatView } from "../features/chat/ChatView";
 import type { DeepLinkRouteEvent } from "../lib/host-bridge";
-import { usePersonalSpaceName } from "../lib/space-names";
+import { readPersonalSpaceName, usePersonalSpaceName } from "../lib/space-names";
 import { QuickCapture } from "../features/outcomes/QuickCapture";
 import { useGoalBadge } from "../features/outcomes/useGoalBadge";
 import { RichMarkdown } from "../features/preview/RichMarkdown";
@@ -653,6 +653,72 @@ function DesktopOverlayBridge({
   return null;
 }
 
+function AccountSpaceList({ locale }: { locale: Locale }) {
+  const { session, isHostedWeb, savedSpaces, switchSpace, enterDemoMode, busy } = useAuth();
+  const [error, setError] = useState<AppMessageKey | null>(null);
+  const t = (key: AppMessageKey) => translate(locale, key);
+  if (!session || (session.mode === "live" && isHostedWeb)) return null;
+
+  const spaces = session.mode === "demo"
+    ? (["personal", "enterprise"] as const).map((spaceKind) => ({
+        spaceKind,
+        current: session.spaceKind === spaceKind,
+        name: t(spaceKind === "personal" ? "personalSpace" : "enterpriseSpace"),
+        address: "",
+        select: () => enterDemoMode(spaceKind),
+      }))
+    : savedSpaces.map((space) => ({
+        spaceKind: space.spaceKind,
+        current: space.serverUrl === session.serverUrl,
+        name: space.spaceKind === "enterprise"
+          ? space.enterpriseName || t("enterpriseSpace")
+          : readPersonalSpaceName(space.serverUrl) || t("personalSpace"),
+        address: space.serverUrl,
+        select: () => switchSpace(space),
+      }));
+
+  return (
+    <>
+      <DropdownMenuSeparator />
+      <DropdownMenuLabel aria-live="polite">
+        {busy ? t("loading") : t("switchSpace")}
+      </DropdownMenuLabel>
+      {spaces.map(({ spaceKind, current, name, address, select }) => {
+        const Icon = spaceKind === "enterprise" ? Building2 : UserRound;
+        return (
+          <DropdownMenuItem
+            key={address || spaceKind}
+            icon={<Icon strokeWidth={1.75} />}
+            aria-current={current || undefined}
+            disabled={busy}
+            title={address || name}
+            className={address ? "min-h-11" : undefined}
+            onSelect={(event) => {
+              if (current) return;
+              event.preventDefault();
+              setError(null);
+              void select().then((result) => {
+                if (result) setError(result === "expired" ? "spaceSignInExpired" : "spaceSwitchFailed");
+              });
+            }}
+          >
+            <span className="flex items-center gap-2">
+              <span className="min-w-0 flex-1">
+                <span className="block truncate">{name}</span>
+                {address && (
+                  <span className="block truncate text-[11px] leading-3.5 text-[var(--text-tertiary)]">{address}</span>
+                )}
+              </span>
+              {current && <Check className="size-4 shrink-0 text-accent-text" aria-hidden="true" />}
+            </span>
+          </DropdownMenuItem>
+        );
+      })}
+      {error && <p role="alert" className="px-2 py-1 text-caption text-[var(--status-danger-fg)]">{t(error)}</p>}
+    </>
+  );
+}
+
 export function WorkspaceShell({
   locale,
   appearance,
@@ -667,7 +733,7 @@ export function WorkspaceShell({
 }: WorkspaceShellProps) {
   const {
     api, bridge, session, enterprisePaused, setEnterprisePaused, signOut, switchServer, isHostedWeb,
-    enterDemoMode, busy, updateSessionUser,
+    busy, updateSessionUser,
   } = useAuth();
   const {
     snapshot,
@@ -1787,89 +1853,75 @@ export function WorkspaceShell({
                     </span>
                   </button>
                 </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" side="top">
-                <DropdownMenuLabel>{accountDisplayName}</DropdownMenuLabel>
-                <DropdownMenuItem
-                  icon={<Settings strokeWidth={1.75} />}
-                  onSelect={() => {
-                    setDeepLinkSettingsTab(null);
-                    setDeepLinkSettingsPanel(null);
-                    setSettingsOpen(true);
-                    closeSidebarOnMobile();
-                  }}
-                >
-                  {t("navSettings")}
-                </DropdownMenuItem>
-                {isEnterprise && (
+                <DropdownMenuContent align="start" side="top" sideOffset={8} className="w-[264px] max-w-[calc(100vw-16px)]">
+                  <DropdownMenuLabel className="mb-1 flex items-center gap-2 rounded-lg bg-surface-subtle">
+                    <UserAvatar
+                      name={accountDisplayName}
+                      avatarUrl={isEnterprise ? null : session?.user?.avatarUrl}
+                      className="size-7 shrink-0 bg-surface-active text-[var(--text-primary)]"
+                    />
+                    <span className="min-w-0">
+                      <span className="block truncate text-[13px] text-[var(--text-primary)]">{accountDisplayName}</span>
+                      <span className="mt-0.5 block truncate font-normal">{accountSubtitle}</span>
+                    </span>
+                  </DropdownMenuLabel>
                   <DropdownMenuItem
-                    icon={<Building2 strokeWidth={1.75} />}
-                    data-testid="account-menu-enterprise"
+                    disabled={busy}
+                    icon={<Settings strokeWidth={1.75} />}
                     onSelect={() => {
-                      setEnterpriseCenterOpen(true);
+                      setDeepLinkSettingsTab(null);
+                      setDeepLinkSettingsPanel(null);
+                      setSettingsOpen(true);
                       closeSidebarOnMobile();
                     }}
                   >
-                    {entTranslate(locale, "centerTitle")}
-                    {enterpriseBadge > 0 ? ` · ${enterpriseBadge}` : ""}
+                    {t("navSettings")}
                   </DropdownMenuItem>
-                )}
-                {isEnterprise && session?.mode === "demo" && (
-                  <DropdownMenuItem
-                    icon={enterprisePaused ? <Wifi strokeWidth={1.75} /> : <WifiOff strokeWidth={1.75} />}
-                    onSelect={() => setEnterprisePaused(!enterprisePaused)}
-                  >
-                    {enterprisePaused
-                      ? t("enterpriseRestoreConnect")
-                      : t("enterpriseSimulateDisconnect")}
-                  </DropdownMenuItem>
-                )}
-                {session?.mode === "demo" && (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuLabel>{t("switchSpace")}</DropdownMenuLabel>
-                    {(["personal", "enterprise"] as const).map((space) => {
-                      const current = session.spaceKind === space;
-                      const Icon = space === "personal" ? UserRound : Building2;
-                      return (
-                        <DropdownMenuItem
-                          key={space}
-                          icon={<Icon strokeWidth={1.75} />}
-                          aria-current={current || undefined}
-                          disabled={busy}
-                          onSelect={() => {
-                            if (!current) void enterDemoMode(space);
-                          }}
-                        >
-                          <span className="flex items-center justify-between gap-2">
-                            {t(space === "personal" ? "personalSpace" : "enterpriseSpace")}
-                            {current && <Check size={15} strokeWidth={2} aria-hidden="true" />}
-                          </span>
-                        </DropdownMenuItem>
-                      );
-                    })}
-                  </>
-                )}
-                {!isHostedWeb && session?.mode === "live" && (
-                  <>
-                    <DropdownMenuSeparator />
+                  {isEnterprise && (
                     <DropdownMenuItem
-                      icon={<RefreshCw strokeWidth={1.75} />}
-                      onSelect={() => switchServer()}
+                      icon={<Building2 strokeWidth={1.75} />}
+                      disabled={busy}
+                      data-testid="account-menu-enterprise"
+                      onSelect={() => {
+                        setEnterpriseCenterOpen(true);
+                        closeSidebarOnMobile();
+                      }}
+                    >
+                      {entTranslate(locale, "centerTitle")}
+                      {enterpriseBadge > 0 ? ` · ${enterpriseBadge}` : ""}
+                    </DropdownMenuItem>
+                  )}
+                  {isEnterprise && session?.mode === "demo" && (
+                    <DropdownMenuItem
+                      icon={enterprisePaused ? <Wifi strokeWidth={1.75} /> : <WifiOff strokeWidth={1.75} />}
+                      onSelect={() => setEnterprisePaused(!enterprisePaused)}
+                    >
+                      {enterprisePaused
+                        ? t("enterpriseRestoreConnect")
+                        : t("enterpriseSimulateDisconnect")}
+                    </DropdownMenuItem>
+                  )}
+                  <AccountSpaceList locale={locale} />
+                  {!isHostedWeb && session?.mode === "live" && (
+                    <DropdownMenuItem
+                      icon={<Server strokeWidth={1.75} />}
+                      disabled={busy}
+                      onSelect={switchServer}
                     >
                       {t("switchServer")}
                     </DropdownMenuItem>
-                  </>
-                )}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  danger
-                  icon={<LogOut strokeWidth={1.75} />}
-                  onSelect={() => void signOut()}
-                >
-                  {t("signOut")}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+                  )}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    disabled={busy}
+                    danger
+                    icon={<LogOut strokeWidth={1.75} />}
+                    onSelect={() => void signOut()}
+                  >
+                    {t("signOut")}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
 
             <button
               type="button"

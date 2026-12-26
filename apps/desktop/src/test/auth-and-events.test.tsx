@@ -5,8 +5,10 @@ import { AuthGate } from "../app/AuthGate";
 import { TooltipProvider } from "../components/ui";
 import { APP_MESSAGES } from "../i18n";
 import { BotSeatApiError, HttpWorkspaceApi, type WorkspaceApi } from "../lib/api-client";
+import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import { EventStreamClient, parseSseChunk } from "../lib/event-stream";
-import { buildAuthScope, DEFAULT_HOST_PREFS, hostBridge, type HostBridge } from "../lib/host-bridge";
+import { buildAuthScope, DEFAULT_HOST_PREFS, hostBridge, rememberSpace, type HostBridge } from "../lib/host-bridge";
+import { writePersonalSpaceName } from "../lib/space-names";
 import {
   readCachedWorkspaceSnapshot,
   writeCachedWorkspaceSnapshot,
@@ -705,27 +707,129 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     fireEvent.click(demo);
 
     const switchSpace = async (from: string, to: string) => {
-      fireEvent.keyDown(screen.getByRole("button", { name: "设置" }), { key: "Enter" });
-      await screen.findByText("切换空间");
+      await openAccountMenu();
+      expect(screen.getByText("切换空间")).toBeVisible();
       expect(screen.getByRole("menuitem", { name: from, current: true })).toBeInTheDocument();
       fireEvent.click(screen.getByRole("menuitem", { name: to, current: false }));
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    };
+    const checkSettings = async (enterprise: boolean) => {
+      fireEvent.click(await openAccountMenu());
+      const dialog = await screen.findByTestId("settings-floating-modal");
+      if (enterprise) {
+        await screen.findByTestId("enterprise-readonly-usage");
+        expect(screen.queryByTestId("settings-tab-model")).toBeNull();
+      } else {
+        fireEvent.click(await screen.findByTestId("settings-tab-model"));
+        await screen.findByTestId("personal-model-editor");
+        expect(screen.queryByTestId("enterprise-readonly-usage")).toBeNull();
+      }
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
     };
 
-    fireEvent.click(await screen.findByText("jackson"));
+    await screen.findByText("jackson");
     expect(screen.queryByRole("radiogroup", { name: "Demo 模式" })).not.toBeInTheDocument();
-    await screen.findByTestId("personal-model-settings");
-
+    await checkSettings(false);
     await switchSpace("个人空间", "企业空间");
-    fireEvent.click(await screen.findByText("星河科技"));
-    await screen.findByTestId("enterprise-readonly-usage");
-    expect(screen.queryByTestId("personal-model-settings")).not.toBeInTheDocument();
-    expect(screen.getByText("未知")).toBeInTheDocument();
-
+    await screen.findByText("星河科技");
+    await checkSettings(true);
     await switchSpace("企业空间", "个人空间");
-    fireEvent.click(await screen.findByText("jackson"));
-    await screen.findByTestId("personal-model-settings");
-    expect(screen.queryByTestId("enterprise-readonly-usage")).not.toBeInTheDocument();
+    await screen.findByText("jackson");
+    await checkSettings(false);
     expect(writeLastProfile).not.toHaveBeenCalled();
+  });
+
+  it("verifies saved desktop spaces before switching and isolates credentials in both directions", async ({ onTestFinished }) => {
+    const home = "https://home.test";
+    const hub = "https://hub.test";
+    const personal = new DemoWorkspaceApi("personal");
+    const enterprise = new DemoWorkspaceApi("enterprise");
+    await personal.selectInferenceModel({ providerId: "demo", modelId: "demo-chat" });
+    const hubConfig = await enterprise.getAuthConfig();
+    const homeSpace = { serverUrl: home, spaceKind: "personal" as const };
+    const hubSpace = { serverUrl: hub, ...hubConfig.space };
+    const bridge = createFakeBridge({
+      readLastProfile: () => ({ ...homeSpace, connectToEnterprise: false, mode: "live" }),
+      writeLastProfile: vi.fn(),
+    });
+    const stream = vi.spyOn(EventStreamClient.prototype, "start").mockImplementation(() => {});
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    });
+    onTestFinished(() => {
+      stream.mockRestore();
+      vi.unstubAllGlobals();
+    });
+    rememberSpace({ ...hubSpace, connectToEnterprise: true, mode: "live" });
+    writePersonalSpaceName(home, "书房");
+    await bridge.writeAuthToken(buildAuthScope(homeSpace), "home-token");
+    await bridge.writeAuthToken(buildAuthScope(hubSpace), "hub-token");
+    const homeConfig = await personal.getAuthConfig();
+    vi.spyOn(personal, "getAuthConfig").mockResolvedValue({ ...homeConfig, mode: "required" });
+    vi.spyOn(enterprise, "getAuthConfig").mockRejectedValueOnce(new Error("offline"));
+    vi.spyOn(enterprise, "getClientBootstrap").mockRejectedValueOnce(
+      new BotSeatApiError({ code: "unauthorized", status: 401, message: "Expired" }),
+    );
+    const clients: { url: string; getToken: () => string | null; unauthorized: () => void }[] = [];
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={(url, getToken, unauthorized) => {
+          clients.push({ url, getToken, unauthorized });
+          return url === hub ? enterprise : personal;
+        }}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="liquid-glass"
+              desktopHost
+              onChangeLocale={vi.fn()}
+              onChangeAppearance={vi.fn()}
+              onChangeAccent={vi.fn()}
+              onToggleGlassDisabled={vi.fn()}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    await openAccountMenu();
+    const homeClient = clients.at(-1)!;
+    expect(homeClient.getToken()).toBe("home-token");
+    expect(screen.getByRole("menuitem", { name: /书房/, current: true })).toBeVisible();
+    const target = screen.getByRole("menuitem", { name: /星河科技/, current: false });
+    fireEvent.click(target);
+    expect(await screen.findByRole("alert")).toHaveTextContent("无法验证该空间");
+    expect(clients.at(-1)!.getToken()).toBeNull();
+    fireEvent.click(target);
+    expect(await screen.findByRole("alert")).toHaveTextContent("登录已过期");
+    expect(await bridge.readAuthToken(buildAuthScope(hubSpace))).toBeNull();
+    expect(await bridge.readAuthToken(buildAuthScope(homeSpace))).toBe("home-token");
+    expect(screen.getByRole("menuitem", { name: /书房/, current: true })).toBeVisible();
+
+    await bridge.writeAuthToken(buildAuthScope(hubSpace), "renewed-token");
+    fireEvent.click(target);
+    await waitFor(() => expect(target).not.toBeInTheDocument());
+    await openAccountMenu();
+    expect(screen.getByRole("menuitem", { name: /星河科技/, current: true })).toBeVisible();
+    expect(clients.at(-1)!.getToken()).toBe("renewed-token");
+    expect(homeClient.getToken()).toBe("home-token");
+    act(() => homeClient.unauthorized());
+    expect(screen.getByTestId("account-menu-enterprise")).toBeVisible();
+    const back = screen.getByRole("menuitem", { name: /书房/, current: false });
+    fireEvent.click(back);
+    await waitFor(() => expect(back).not.toBeInTheDocument());
+    await openAccountMenu();
+    expect(screen.getByRole("menuitem", { name: /书房/, current: true })).toBeVisible();
+    expect(screen.queryByTestId("account-menu-enterprise")).toBeNull();
+    expect(bridge.writeLastProfile).toHaveBeenLastCalledWith(expect.objectContaining(homeSpace));
+    expect(localStorage.getItem("botseat:saved-spaces")).not.toContain("token");
   });
 
   it("rechecks a hosted server before setup and handles a concurrent owner creation", async () => {
@@ -1968,6 +2072,9 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       const firstMount = renderWebApp();
       await screen.findByTestId("workspace-viewport");
       await screen.findByText("网页端断联刷新后仍可见的本地缓存消息");
+      await openAccountMenu();
+      expect(screen.queryByText("切换空间")).toBeNull();
+      expect(screen.queryByRole("menuitem", { name: "切换服务器" })).toBeNull();
       firstMount.unmount();
 
       // 2) Backend returns 500 and page reloads: stays in workspace with cached data + top banner (never SignInFlow)
