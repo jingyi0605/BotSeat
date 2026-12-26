@@ -19,7 +19,7 @@ use crate::notifications::routes as notif_routes;
 use crate::outcome;
 use crate::runtime_ports;
 use crate::search;
-use crate::settings::{features, location, sidebar, time_zone};
+use crate::settings::{features, location, preferences, sidebar, time_zone};
 use crate::state::AppState;
 use crate::stop::routes as stop_routes;
 use crate::version;
@@ -219,6 +219,10 @@ pub fn build_api_router(state: AppState) -> Router {
             post(stop_routes::stop_channel_round_handler),
         )
         .route("/api/bots/{id}/stop", post(stop_routes::stop_bot_handler))
+        .route(
+            "/api/user-preferences",
+            get(preferences::get).patch(preferences::patch),
+        )
         // System basic settings aggregation (`FP-025`)
         .route(
             "/api/time-zone",

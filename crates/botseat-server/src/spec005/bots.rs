@@ -2081,7 +2081,7 @@ pub async fn get_memory_curation(
     let _ = load_owned_bot(&state, &auth, bot_id).await?;
     let repo = Spec005MemoryRepo::new(state.pool.clone());
     let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
-    let tz = cal_repo.effective_owner_time_zone().await?;
+    let tz = cal_repo.effective_owner_time_zone(&auth.user_id).await?;
     let mut curation = repo.get_or_default_curation(bot_id).await?;
     if curation.enabled
         && curation.next_run_at.is_none()
@@ -2134,7 +2134,7 @@ pub async fn patch_memory_curation(
     };
     let repo = Spec005MemoryRepo::new(state.pool.clone());
     let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
-    let tz = cal_repo.effective_owner_time_zone().await?;
+    let tz = cal_repo.effective_owner_time_zone(&auth.user_id).await?;
     if let Some(mode) = apply_mode {
         Spec005DreamRepo::new(state.pool.clone())
             .set_apply_mode(bot_id, mode)
@@ -2178,7 +2178,7 @@ pub async fn run_memory_curation_now(
     let _ = load_owned_bot(&state, &auth, bot_id).await?;
     let repo = Spec005MemoryRepo::new(state.pool.clone());
     let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
-    let tz = cal_repo.effective_owner_time_zone().await?;
+    let tz = cal_repo.effective_owner_time_zone(&auth.user_id).await?;
     let run_id = new_uuid_v7();
     let lease_owner = format!("manual-api:{run_id}");
     let Some(_) = repo
@@ -2326,7 +2326,7 @@ pub async fn review_dream(
         )
         .await?;
     let tz = Spec005CalendarRepo::new(state.pool.clone())
-        .effective_owner_time_zone()
+        .effective_owner_time_zone(&auth.user_id)
         .await?;
     let curation = Spec005MemoryRepo::new(state.pool.clone())
         .get_or_default_curation(bot_id)

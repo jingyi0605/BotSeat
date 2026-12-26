@@ -216,7 +216,7 @@ impl Spec005RoutineRepo {
     }
 
     /// List all cron routines configured to follow the user's global timezone (`timezone_mode IN ('user', 'owner_tz')`).
-    pub async fn list_user_tz_cron_routines(&self) -> Result<Vec<Routine>, DbError> {
+    pub async fn list_user_tz_cron_routines(&self, user_id: &str) -> Result<Vec<Routine>, DbError> {
         let rows = sqlx::query(
             r#"
             SELECT id, bot_id, channel_id, executor_bot_id, slug, name, prompt, schedule_kind,
@@ -226,9 +226,11 @@ impl Spec005RoutineRepo {
             FROM routines
             WHERE schedule_kind = 'cron'
               AND timezone_mode IN ('user', 'owner_tz')
+              AND id IN (SELECT id FROM routine_owners WHERE owner_user_id = $1)
             ORDER BY created_at ASC
             "#,
         )
+        .bind(user_id)
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_routine).collect()

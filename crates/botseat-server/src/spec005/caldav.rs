@@ -861,7 +861,7 @@ async fn handle_put_resource(
 
     // Resolve `DTSTART`, `DTEND`, `DUE` using PG17 IANA timezone conversion
     let owner_tz = repo
-        .effective_owner_time_zone()
+        .effective_owner_time_zone(&account.owner_id)
         .await
         .unwrap_or_else(|_| "UTC".to_owned());
 

@@ -24,7 +24,6 @@ const MODEL_OVERRIDE_FIELDS: &[&str] = &[
 
 const ALLOWED_FEATURE_FIELDS: &[&str] = &[
     "outcomesEnabled",
-    "streamBotReplies",
     "plannerBotId",
     "reviewerBotId",
     "plannerModel",
@@ -63,20 +62,22 @@ pub fn sanitize_feature_settings_for_space(
 }
 
 /// Read `features.streamBotReplies` (defaults to `true` when unset).
-pub async fn is_stream_bot_replies_enabled(pool: &sqlx::PgPool) -> bool {
-    let repo = IdentityRepo::new(pool.clone());
-    match repo.get_setting(SettingsNamespace::Features).await {
-        Ok(Some(setting)) => setting
-            .value
-            .get("streamBotReplies")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        _ => true,
-    }
+pub async fn is_stream_bot_replies_enabled(pool: &sqlx::PgPool, user_id: &str) -> bool {
+    sqlx::query_scalar::<_, Value>("SELECT value FROM account_preferences WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v["streamBotReplies"].as_bool())
+        .unwrap_or(true)
 }
 
 /// `GET /api/v0/feature-settings`
-pub async fn get_feature_settings(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+pub async fn get_feature_settings(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
     let repo = IdentityRepo::new(state.pool.clone());
     let mut merged = default_feature_settings();
     if let Some(setting) = repo.get_setting(SettingsNamespace::Features).await?
@@ -86,6 +87,10 @@ pub async fn get_feature_settings(State(state): State<AppState>) -> ApiResult<Js
             merged.insert(k.clone(), v.clone());
         }
     }
+    merged.insert(
+        "streamBotReplies".into(),
+        json!(is_stream_bot_replies_enabled(&state.pool, &auth.user_id).await),
+    );
     Ok(Json(sanitize_feature_settings_for_space(
         merged,
         state.config.is_enterprise(),
@@ -163,11 +168,28 @@ pub async fn patch_feature_settings(
         }
     }
 
-    let to_save = Value::Object(merged.clone());
-    let _ = repo
-        .upsert_setting(SettingsNamespace::Features, &to_save)
-        .await?;
-
+    let stream = obj
+        .get("streamBotReplies")
+        .map(|v| {
+            v.as_bool()
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "Expected a boolean"))
+        })
+        .transpose()?;
+    if obj
+        .keys()
+        .any(|k| ALLOWED_FEATURE_FIELDS.contains(&k.as_str()))
+    {
+        repo.upsert_setting(SettingsNamespace::Features, &Value::Object(merged.clone()))
+            .await?;
+    }
+    if let Some(enabled) = stream {
+        super::preferences::merge(&state, &auth.user_id, json!({"streamBotReplies": enabled}))
+            .await?;
+    }
+    merged.insert(
+        "streamBotReplies".into(),
+        json!(is_stream_bot_replies_enabled(&state.pool, &auth.user_id).await),
+    );
     Ok(Json(sanitize_feature_settings_for_space(
         merged,
         state.config.is_enterprise(),

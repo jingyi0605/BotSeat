@@ -407,7 +407,7 @@ pub async fn build_panel_group_runs(
         return Err(ApiError::not_found("group_not_found", "Group not found"));
     }
     let known = load_known_secrets(&state.pool, &state.config.auth_secret).await;
-    let tz = load_user_timezone(&state.pool).await;
+    let tz = load_user_timezone(&state.pool, &auth.user_id).await;
     let runs = panel_runs(state, RunScope::Group(id, &auth.user_id), &tz, &known).await?;
     Ok(json!({"today": runs.today, "earlier": runs.earlier}))
 }
@@ -532,7 +532,7 @@ pub async fn build_panel_bot_detail(
     let bot_updated: DateTime<Utc> = bot_row.try_get("updated_at")?;
 
     let summary = summarize_bot(&state.pool, bot_id, &raw_name, bot_updated, &known).await?;
-    let user_tz = load_user_timezone(&state.pool).await;
+    let user_tz = load_user_timezone(&state.pool, &auth.user_id).await;
 
     // Scheduled routines for this bot
     let routine_rows = sqlx::query(
@@ -1059,14 +1059,14 @@ async fn resolve_approval_bot_id(pool: &PgPool, approval_id: Uuid) -> ApiResult<
     ))
 }
 
-async fn load_user_timezone(pool: &PgPool) -> String {
-    let val = sqlx::query_scalar::<_, Value>(
-        "SELECT value FROM system_settings WHERE namespace = 'user_time_zone'",
-    )
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
+async fn load_user_timezone(pool: &PgPool, user_id: &str) -> String {
+    let val =
+        sqlx::query_scalar::<_, Value>("SELECT value FROM account_preferences WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
 
     let tz_str = val.as_ref().and_then(|v| {
         v.get("overrideTimeZone")

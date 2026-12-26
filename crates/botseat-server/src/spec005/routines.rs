@@ -332,6 +332,7 @@ pub fn parse_routine_schedule_str(raw: &str) -> Result<ParsedRoutineSchedule, Ap
 /// Recompute the next future run timestamp (`> now`) for an existing routine (used on resume/update).
 pub async fn recompute_routine_next_run_at(
     pool: &sqlx::PgPool,
+    user_id: &str,
     routine: &botseat_core::models::Routine,
 ) -> Result<Option<chrono::DateTime<Utc>>, ApiError> {
     match routine.schedule_kind {
@@ -344,7 +345,7 @@ pub async fn recompute_routine_next_run_at(
                 .filter(|s| !s.is_empty())
             {
                 Some(t) => t.to_owned(),
-                None => cal_repo.effective_owner_time_zone().await?,
+                None => cal_repo.effective_owner_time_zone(user_id).await?,
             };
             let exprs: Vec<String> = routine
                 .trigger_config
@@ -423,7 +424,7 @@ async fn create_routine_common(
 
     let schedule_kind: RoutineScheduleKind = req.schedule_kind.parse()?;
     let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
-    let owner_tz = cal_repo.effective_owner_time_zone().await?;
+    let owner_tz = cal_repo.effective_owner_time_zone(&auth.user_id).await?;
     let effective_tz = match req
         .timezone
         .as_deref()
@@ -642,7 +643,7 @@ pub async fn patch_routine(
     }
 
     let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
-    let owner_tz = cal_repo.effective_owner_time_zone().await?;
+    let owner_tz = cal_repo.effective_owner_time_zone(&auth.user_id).await?;
 
     let validated_tz = match req
         .timezone
@@ -833,7 +834,7 @@ pub async fn resume_routine(
     Path(routine_id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     let existing = verify_routine_owner(&state, &auth, routine_id).await?;
-    let next_run = recompute_routine_next_run_at(&state.pool, &existing).await?;
+    let next_run = recompute_routine_next_run_at(&state.pool, &auth.user_id, &existing).await?;
     let repo = Spec005RoutineRepo::new(state.pool.clone());
     let updated = repo
         .set_routine_enabled_with_next_run(routine_id, true, Some(next_run))

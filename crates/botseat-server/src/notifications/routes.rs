@@ -287,6 +287,8 @@ pub async fn get_notification_preferences(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchNotificationPreferencesRequest {
+    pub desktop_enabled: Option<bool>,
+    pub only_when_unfocused: Option<bool>,
     pub smart_enabled: Option<bool>,
     pub bot_message_level: Option<String>,
 }
@@ -307,15 +309,13 @@ pub async fn patch_notification_preferences(
     }
 
     let mut tx = state.pool.begin().await?;
-    let current: Option<Value> = sqlx::query_scalar(
-        "SELECT value FROM system_settings WHERE namespace = 'notification_preferences' FOR UPDATE",
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
-
-    let mut map = current
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let mut map = serde_json::Map::new();
+    if let Some(enabled) = req.desktop_enabled {
+        map.insert("desktopEnabled".into(), Value::Bool(enabled));
+    }
+    if let Some(unfocused) = req.only_when_unfocused {
+        map.insert("onlyWhenUnfocused".into(), Value::Bool(unfocused));
+    }
     if let Some(smart) = req.smart_enabled {
         map.insert("smartEnabled".to_owned(), Value::Bool(smart));
     }
@@ -324,19 +324,7 @@ pub async fn patch_notification_preferences(
     }
     let updated_val = Value::Object(map);
 
-    sqlx::query(
-        r#"
-        INSERT INTO system_settings (namespace, value, version, updated_at)
-        VALUES ('notification_preferences', $1, 1, now())
-        ON CONFLICT (namespace) DO UPDATE SET
-            value = EXCLUDED.value,
-            version = system_settings.version + 1,
-            updated_at = now()
-        "#,
-    )
-    .bind(&updated_val)
-    .execute(&mut *tx)
-    .await?;
+    crate::settings::preferences::patch_in_tx(&mut tx, &auth.user_id, &updated_val).await?;
 
     EventLogRepo::append_in_tx(
         &mut tx,

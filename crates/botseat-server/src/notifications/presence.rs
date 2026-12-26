@@ -16,6 +16,8 @@ pub const PRESENCE_MAX_TTL_MS: i64 = 60_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationRouting {
+    pub desktop_enabled: bool,
+    pub only_when_unfocused: bool,
     pub smart_enabled: bool,
     pub bot_message_level: String,
     pub server_time: DateTime<Utc>,
@@ -30,6 +32,8 @@ pub struct NotificationRouting {
 impl NotificationRouting {
     pub fn default_at(now: DateTime<Utc>) -> Self {
         Self {
+            desktop_enabled: true,
+            only_when_unfocused: true,
             smart_enabled: true,
             bot_message_level: "every_message".to_owned(),
             server_time: now,
@@ -85,12 +89,14 @@ pub async fn compute_notification_routing_in_tx(
 ) -> Result<NotificationRouting, DbError> {
     let mut routing = NotificationRouting::default_at(now);
 
-    if let Some(val) = sqlx::query_scalar::<_, Value>(
-        "SELECT value FROM system_settings WHERE namespace = 'notification_preferences'",
-    )
-    .fetch_optional(&mut **tx)
-    .await?
+    if let Some(val) =
+        sqlx::query_scalar::<_, Value>("SELECT value FROM account_preferences WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(&mut **tx)
+            .await?
     {
+        routing.desktop_enabled = val["desktopEnabled"].as_bool().unwrap_or(true);
+        routing.only_when_unfocused = val["onlyWhenUnfocused"].as_bool().unwrap_or(true);
         if let Some(smart) = val.get("smartEnabled").and_then(Value::as_bool) {
             routing.smart_enabled = smart;
         }

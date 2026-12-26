@@ -362,10 +362,10 @@ impl CustomToolHandler for CurationMemoryToolHandler {
     }
 }
 
-pub(crate) async fn owner_today(pool: &PgPool) -> String {
+pub(crate) async fn owner_today(pool: &PgPool, user_id: &str) -> String {
     let cal = Spec005CalendarRepo::new(pool.clone());
     let now = Utc::now();
-    match cal.effective_owner_time_zone().await {
+    match cal.effective_owner_time_zone(user_id).await {
         Ok(tz) => match cal.utc_to_local_naive(now, &tz).await {
             Ok(local) => format!("{} ({tz})", local.format("%Y-%m-%d %A")),
             Err(_) => now.format("%Y-%m-%d").to_string(),
@@ -436,7 +436,7 @@ pub(crate) async fn run_dream_turn(
         run_id: req.run_id,
         bot_id: req.bot_id.to_string(),
         system_prompt: Some(build_dream_system_prompt(
-            &owner_today(pool).await,
+            &owner_today(pool, &bot.owner_user_id).await,
             write_budget,
             retire_budget,
         )),

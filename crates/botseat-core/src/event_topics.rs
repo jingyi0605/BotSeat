@@ -80,6 +80,7 @@ pub const REQUEST_PROGRESS: &str = "request.progress";
 pub const REQUEST_STOPPED: &str = "request.stopped";
 pub const RUNTIME_RECOVERED: &str = "runtime.recovered";
 pub const ADMIN_BROADCAST_QUEUED: &str = "admin.broadcast.queued";
+pub const SETTINGS_PREFERENCES_UPDATED: &str = "settings.preferences.updated";
 pub const SETTINGS_TIME_ZONE_UPDATED: &str = "settings.time_zone.updated";
 pub const SETTINGS_TASKS_UPDATED: &str = "settings.tasks.updated";
 
@@ -181,7 +182,7 @@ pub const OUTCOME_SCHEDULE_CHANGED: &str = "outcome.schedule.changed";
 pub const OUTCOME_CALENDAR_SYNC_WRITE: &str = "outcome.calendar_sync.write";
 pub const OUTCOME_OWNER_REASSIGNED: &str = "outcome.owner.reassigned";
 
-/// All 126 public stream topics (including `group_goal.*` and `snapshot.required`).
+/// All 128 public stream topics (including `group_goal.*` and `snapshot.required`).
 pub const ALL_PUBLIC_EVENT_TOPICS: &[&str] = &[
     // 1. Bot (17)
     BOT_CREATED,
@@ -253,6 +254,7 @@ pub const ALL_PUBLIC_EVENT_TOPICS: &[&str] = &[
     RUNTIME_RECOVERED,
     ADMIN_BROADCAST_QUEUED,
     SETTINGS_TIME_ZONE_UPDATED,
+    SETTINGS_PREFERENCES_UPDATED,
     SETTINGS_TASKS_UPDATED,
     SNAPSHOT_REQUIRED_TOPIC,
     // 6. Memory, Todos & Notifications (6)
@@ -369,7 +371,7 @@ mod tests {
 
         assert_eq!(public_set.len(), ALL_PUBLIC_EVENT_TOPICS.len());
         assert_eq!(internal_set.len(), ALL_INTERNAL_OUTCOME_TOPICS.len());
-        assert_eq!(ALL_PUBLIC_EVENT_TOPICS.len(), 127);
+        assert_eq!(ALL_PUBLIC_EVENT_TOPICS.len(), 128);
         assert_eq!(ALL_INTERNAL_OUTCOME_TOPICS.len(), 24);
 
         for topic in ALL_PUBLIC_EVENT_TOPICS {

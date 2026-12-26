@@ -146,8 +146,17 @@ pub fn parse_wait_ms(raw: Option<&str>) -> ApiResult<u64> {
     Ok(val)
 }
 
+fn visible_to(event: &ProductEvent, user_id: &str) -> bool {
+    use botseat_core::event_topics::*;
+    !matches!(
+        event.topic.as_str(),
+        SETTINGS_TIME_ZONE_UPDATED | SETTINGS_PREFERENCES_UPDATED | NOTIFICATION_PRESENCE_CHANGED
+    ) || event.entity_id.as_deref() == Some(user_id)
+}
+
 /// `GET /api/v0/events/poll?after=<seq>&waitMs=<0..=25000>`.
 pub async fn poll_events(
+    Extension(auth): Extension<AuthContext>,
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<EventPollQuery>,
@@ -177,15 +186,20 @@ pub async fn poll_events(
                 return Ok(Json(json!({ "events": [ev] })));
             }
             PublicEventWindow::Events {
-                events,
+                mut events,
                 scanned_through,
             } => {
+                let full_batch = events.len() == EVENT_BATCH_LIMIT as usize;
+                events.retain(|ev| visible_to(ev, &auth.user_id));
                 if !events.is_empty() {
                     let wire: Vec<WireProductEvent> = events.into_iter().map(Into::into).collect();
                     return Ok(Json(json!({ "events": wire })));
                 }
                 if scanned_through > cursor {
                     cursor = scanned_through;
+                    if full_batch {
+                        continue;
+                    }
                 }
             }
         }
@@ -204,6 +218,7 @@ pub async fn poll_events(
 }
 
 struct SseLoopState {
+    user_id: String,
     state: AppState,
     repo: EventLogRepo,
     cursor: i64,
@@ -231,6 +246,7 @@ pub async fn stream_events(
         .map(|sid| state.live_sessions.register_scoped(sid, shutdown.clone()));
 
     let init = SseLoopState {
+        user_id: auth.user_id,
         state,
         repo,
         cursor,
@@ -285,9 +301,11 @@ pub async fn stream_events(
                     return Some((Ok(Bytes::from(frame)), ctx));
                 }
                 Ok(PublicEventWindow::Events {
-                    events,
+                    mut events,
                     scanned_through,
                 }) => {
+                    let full_batch = events.len() == EVENT_BATCH_LIMIT as usize;
+                    events.retain(|ev| visible_to(ev, &ctx.user_id));
                     if !events.is_empty() {
                         let mut buf = String::with_capacity(events.len() * 256);
                         for ev in events {
@@ -302,6 +320,9 @@ pub async fn stream_events(
                     }
                     if scanned_through > ctx.cursor {
                         ctx.cursor = scanned_through;
+                        if full_batch {
+                            continue;
+                        }
                     }
                 }
                 Err(err) => {

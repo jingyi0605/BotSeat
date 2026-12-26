@@ -399,7 +399,7 @@ impl PushNotificationDispatcher {
     }
 }
 
-/// Compute `NotificationRouting` from `system_settings` (`notification_preferences`) and
+/// Compute `NotificationRouting` from per-account preferences and
 /// active per-client leases in `notification_presences`.
 pub async fn compute_notification_routing(
     pool: &PgPool,
@@ -408,11 +408,11 @@ pub async fn compute_notification_routing(
 ) -> Result<NotificationRouting, DbError> {
     let mut routing = NotificationRouting::default_at(now);
 
-    if let Some(val) = sqlx::query_scalar::<_, Value>(
-        "SELECT value FROM system_settings WHERE namespace = 'notification_preferences'",
-    )
-    .fetch_optional(pool)
-    .await?
+    if let Some(val) =
+        sqlx::query_scalar::<_, Value>("SELECT value FROM account_preferences WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?
     {
         if let Some(smart) = val.get("smartEnabled").and_then(Value::as_bool) {
             routing.smart_enabled = smart;

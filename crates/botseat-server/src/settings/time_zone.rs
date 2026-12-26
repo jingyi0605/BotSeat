@@ -1,14 +1,12 @@
-//! `GET` / `PATCH /api/v0/time-zone` backed by `system_settings` (`namespace = 'user_time_zone'`).
-
+//! Account time zones, including automatic detection and manual overrides.
+use crate::auth::AuthContext;
 use axum::Json;
-use axum::extract::State;
-use botseat_core::enums::SettingsNamespace;
+use axum::extract::{Extension, State};
 use botseat_core::event_topics;
 use botseat_core::models::NewEvent;
 use botseat_core::routine::{compute_next_cron_naive, validate_cron_schedules};
 use botseat_db::{
-    EventLogRepo, IdentityRepo, RoutineTimezoneRecalcUpdate, Spec005CalendarRepo,
-    Spec005RoutineRepo,
+    EventLogRepo, RoutineTimezoneRecalcUpdate, Spec005CalendarRepo, Spec005RoutineRepo,
 };
 use chrono::Utc;
 use serde::Deserialize;
@@ -88,10 +86,14 @@ async fn validate_iana_tz(pool: &PgPool, raw: &str) -> ApiResult<String> {
     Ok(trimmed.to_owned())
 }
 
-async fn recalculate_user_tz_routines(pool: &PgPool, next_tz: &str) -> ApiResult<usize> {
+async fn recalculate_user_tz_routines(
+    pool: &PgPool,
+    user_id: &str,
+    next_tz: &str,
+) -> ApiResult<usize> {
     let r_repo = Spec005RoutineRepo::new(pool.clone());
     let cal_repo = Spec005CalendarRepo::new(pool.clone());
-    let routines = r_repo.list_user_tz_cron_routines().await?;
+    let routines = r_repo.list_user_tz_cron_routines(user_id).await?;
     if routines.is_empty() {
         return Ok(0);
     }
@@ -161,24 +163,24 @@ async fn recalculate_user_tz_routines(pool: &PgPool, next_tz: &str) -> ApiResult
 }
 
 /// `GET /api/v0/time-zone`
-pub async fn get_time_zone(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let repo = IdentityRepo::new(state.pool.clone());
-    let setting = repo.get_setting(SettingsNamespace::UserTimeZone).await?;
-    Ok(Json(format_tz_view(setting.as_ref().map(|s| &s.value))))
+pub async fn get_time_zone(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(format_tz_view(Some(
+        &super::preferences::load(&state, &auth.user_id).await?,
+    ))))
 }
 
 /// `PATCH /api/v0/time-zone`
 pub async fn patch_time_zone(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(req): Json<PatchTimeZoneRequest>,
 ) -> ApiResult<Json<Value>> {
-    let repo = IdentityRepo::new(state.pool.clone());
-    let existing = repo.get_setting(SettingsNamespace::UserTimeZone).await?;
-    let (prev_detected, prev_override, prev_effective) =
-        resolve_tz_fields(existing.as_ref().map(|s| &s.value));
-    let mut map = existing
-        .and_then(|s| s.value.as_object().cloned())
-        .unwrap_or_default();
+    let existing = super::preferences::load(&state, &auth.user_id).await?;
+    let (prev_detected, prev_override, prev_effective) = resolve_tz_fields(Some(&existing));
+    let mut map = serde_json::Map::new();
 
     if let Some(detected) = req.detected_time_zone {
         let valid = validate_iana_tz(&state.pool, &detected).await?;
@@ -197,18 +199,15 @@ pub async fn patch_time_zone(
         }
     }
 
-    let val = Value::Object(map);
-    let saved = repo
-        .upsert_setting(SettingsNamespace::UserTimeZone, &val)
-        .await?;
-    let (next_detected, next_override, next_effective) = resolve_tz_fields(Some(&saved.value));
+    let saved = super::preferences::merge(&state, &auth.user_id, Value::Object(map)).await?;
+    let (next_detected, next_override, next_effective) = resolve_tz_fields(Some(&saved));
 
     let effective_changed = next_effective != prev_effective;
     let setting_changed =
         effective_changed || next_detected != prev_detected || next_override != prev_override;
 
     let recalculated_count = if effective_changed {
-        recalculate_user_tz_routines(&state.pool, &next_effective).await?
+        recalculate_user_tz_routines(&state.pool, &auth.user_id, &next_effective).await?
     } else {
         0
     };
@@ -217,7 +216,7 @@ pub async fn patch_time_zone(
         EventLogRepo::new(state.pool.clone())
             .append(&NewEvent {
                 topic: event_topics::SETTINGS_TIME_ZONE_UPDATED.to_owned(),
-                entity_id: Some("user_time_zone".to_owned()),
+                entity_id: Some(auth.user_id),
                 payload: json!({
                     "detectedTimeZone": next_detected,
                     "overrideTimeZone": next_override,
@@ -230,7 +229,7 @@ pub async fn patch_time_zone(
         state.wakeup.notify();
     }
 
-    Ok(Json(format_tz_view(Some(&saved.value))))
+    Ok(Json(format_tz_view(Some(&saved))))
 }
 
 #[cfg(test)]

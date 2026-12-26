@@ -8,7 +8,7 @@ use botseat_core::calendar::{
     CalDavWriteBackCommand, TimeItem, TimeItemKind, compute_resource_etag,
     render_single_component_ics, stable_ical_uid,
 };
-use botseat_core::enums::SettingsNamespace;
+
 use botseat_core::error::CoreError;
 use botseat_core::event_topics;
 use botseat_core::ids::new_uuid_v7;
@@ -22,7 +22,6 @@ use uuid::Uuid;
 
 use crate::error::DbError;
 use crate::events::EventLogRepo;
-use crate::repos::IdentityRepo;
 
 pub const MAX_CALDAV_SYNC_ACCOUNTS_PER_OWNER: i64 = 20;
 
@@ -62,10 +61,14 @@ impl Spec005CalendarRepo {
     // PG17 Native IANA Timezone Helpers (exact DST without external tzdata crate)
     // ------------------------------------------------------------------------
 
-    pub async fn effective_owner_time_zone(&self) -> Result<String, DbError> {
-        let repo = IdentityRepo::new(self.pool.clone());
-        let setting = repo.get_setting(SettingsNamespace::UserTimeZone).await?;
-        let val = setting.as_ref().map(|s| &s.value);
+    pub async fn effective_owner_time_zone(&self, user_id: &str) -> Result<String, DbError> {
+        let setting = sqlx::query_scalar::<_, Value>(
+            "SELECT value FROM account_preferences WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let val = setting.as_ref();
         let tz = val
             .and_then(|v| v.get("overrideTimeZone").and_then(Value::as_str))
             .filter(|s| !s.trim().is_empty())

@@ -1057,7 +1057,7 @@ pub async fn post_internal_tool_call(
                 None => {
                     let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
                     let tz_name = cal_repo
-                        .effective_owner_time_zone()
+                        .effective_owner_time_zone(&bot.owner_user_id)
                         .await
                         .unwrap_or_else(|_| "UTC".to_owned());
                     let offset_min: i32 = sqlx::query_scalar(
@@ -2599,7 +2599,9 @@ pub async fn post_internal_tool_call(
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
 
-                    let mut effective_tz = cal_repo.effective_owner_time_zone().await?;
+                    let mut effective_tz = cal_repo
+                        .effective_owner_time_zone(&bot.owner_user_id)
+                        .await?;
                     let mut timezone_mode = "user".to_owned();
 
                     let (schedule_kind, cron_expr, interval_secs, trigger_config, next_run_at) =
@@ -2804,7 +2806,11 @@ pub async fn post_internal_tool_call(
                                     .filter(|s| !s.is_empty())
                                 {
                                     Some(t) => t.to_owned(),
-                                    None => cal_repo.effective_owner_time_zone().await?,
+                                    None => {
+                                        cal_repo
+                                            .effective_owner_time_zone(&bot.owner_user_id)
+                                            .await?
+                                    }
                                 }
                             };
                         patch.schedule_kind = Some(parsed_sched.schedule_kind);
@@ -2938,6 +2944,7 @@ pub async fn post_internal_tool_call(
                     let existing = resolve_bot_routine(target).await?;
                     let next_run = crate::spec005::routines::recompute_routine_next_run_at(
                         &state.pool,
+                        &bot.owner_user_id,
                         &existing,
                     )
                     .await?;
@@ -3017,7 +3024,12 @@ pub async fn post_internal_tool_call(
                     "preview": Value::Null,
                 })));
             }
-            if !crate::settings::features::is_stream_bot_replies_enabled(&state.pool).await {
+            if !crate::settings::features::is_stream_bot_replies_enabled(
+                &state.pool,
+                &bot.owner_user_id,
+            )
+            .await
+            {
                 return Ok(Json(json!({
                     "ok": true,
                     "heldBack": true,

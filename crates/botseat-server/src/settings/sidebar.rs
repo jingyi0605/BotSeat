@@ -16,7 +16,7 @@ use crate::settings::features::{default_feature_settings, sanitize_feature_setti
 use crate::settings::sidebar_layout;
 use crate::state::AppState;
 
-async fn build_root_settings_view(state: &AppState) -> ApiResult<Value> {
+async fn build_root_settings_view(state: &AppState, user_id: &str) -> ApiResult<Value> {
     let repo = IdentityRepo::new(state.pool.clone());
     let sidebar_val = repo
         .get_setting(SettingsNamespace::Sidebar)
@@ -41,12 +41,21 @@ async fn build_root_settings_view(state: &AppState) -> ApiResult<Value> {
     let is_enterprise = state.config.is_enterprise();
     let mut sidebar_val = sidebar_val;
     WorkspaceModelGuard::sanitize_bot_view_for_space(&mut sidebar_val, is_enterprise);
+    let prefs = super::preferences::load(state, user_id).await?;
+    features.insert(
+        "streamBotReplies".into(),
+        json!(prefs["streamBotReplies"].as_bool().unwrap_or(true)),
+    );
     let features_view = sanitize_feature_settings_for_space(features, is_enterprise);
 
     let mut root = json!({
         "sidebar": sidebar_val,
         "activeAgentId": active_agent_id,
         "features": features_view,
+        "notifications": {
+            "enabled": prefs["desktopEnabled"].as_bool().unwrap_or(true),
+            "onlyWhenUnfocused": prefs["onlyWhenUnfocused"].as_bool().unwrap_or(true),
+        },
         "modelSettingsHidden": is_enterprise,
     });
 
@@ -63,8 +72,11 @@ async fn build_root_settings_view(state: &AppState) -> ApiResult<Value> {
 }
 
 /// `GET /api/v0/settings`
-pub async fn get_root_settings(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    Ok(Json(build_root_settings_view(&state).await?))
+pub async fn get_root_settings(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(build_root_settings_view(&state, &auth.user_id).await?))
 }
 
 /// `GET /api/v0/settings/sidebar` — the caller's versioned sidebar layout (pins + sections).
@@ -111,7 +123,7 @@ pub async fn patch_sidebar_settings(
         .upsert_setting(SettingsNamespace::Sidebar, &Value::Object(map))
         .await?;
 
-    Ok(Json(build_root_settings_view(&state).await?))
+    Ok(Json(build_root_settings_view(&state, &auth.user_id).await?))
 }
 
 /// `GET /api/v0/active-agent`

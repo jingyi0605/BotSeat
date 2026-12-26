@@ -3,6 +3,7 @@
 
 pub mod features;
 pub mod location;
+pub mod preferences;
 pub mod sidebar;
 pub mod sidebar_layout;
 pub mod time_zone;

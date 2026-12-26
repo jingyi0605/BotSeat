@@ -35,7 +35,6 @@ pub async fn dispatch_due_routines(pool: &PgPool) -> Result<usize, DbError> {
     let r_repo = Spec005RoutineRepo::new(pool.clone());
     let cal_repo = Spec005CalendarRepo::new(pool.clone());
     let due = r_repo.list_due_routines().await?;
-    let owner_tz = cal_repo.effective_owner_time_zone().await?;
 
     let mut triggered = 0usize;
     for routine in due {
@@ -66,6 +65,13 @@ pub async fn dispatch_due_routines(pool: &PgPool) -> Result<usize, DbError> {
                     .await?;
             }
             RoutineScheduleKind::Cron => {
+                let owner = sqlx::query_scalar::<_, String>(
+                    "SELECT owner_user_id FROM routine_owners WHERE id = $1",
+                )
+                .bind(routine.id)
+                .fetch_one(pool)
+                .await?;
+                let owner_tz = cal_repo.effective_owner_time_zone(&owner).await?;
                 let tz = if routine.timezone_mode == "fixed" {
                     routine.timezone.as_deref().unwrap_or(&owner_tz)
                 } else {

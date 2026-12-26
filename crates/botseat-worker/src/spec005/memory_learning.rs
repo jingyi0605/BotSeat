@@ -122,7 +122,7 @@ pub async fn run_turn_memory_extraction_with_provider(
         .collect();
     let exchange_text = format!("{}\n{}", req.user_message, req.assistant_message);
     let existing = gather_extraction_memories(&extraction_facts, &exchange_text);
-    let today = owner_today(&pool).await;
+    let today = owner_today(&pool, &req.owner_user_id).await;
     let user_prompt = build_extraction_user_prompt(
         &req.user_message,
         &req.assistant_message,

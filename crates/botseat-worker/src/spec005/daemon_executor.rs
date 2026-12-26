@@ -3043,7 +3043,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let now_utc = Utc::now();
         let cal_repo = Spec005CalendarRepo::new(self.pool.clone());
         let owner_tz = cal_repo
-            .effective_owner_time_zone()
+            .effective_owner_time_zone(&bot.owner_user_id)
             .await
             .unwrap_or_else(|_| "UTC".to_owned());
         let local_wall_clock = cal_repo

@@ -41,7 +41,7 @@ pub async fn run_due_memory_curations(
 ) -> Result<CurationPassSummary, DbError> {
     let mem_repo = Spec005MemoryRepo::new(pool.clone());
     let cal_repo = Spec005CalendarRepo::new(pool.clone());
-    let owner_tz = cal_repo.effective_owner_time_zone().await?;
+
     let due_bots = mem_repo.list_due_curations().await?;
 
     let mut summary = CurationPassSummary {
@@ -54,6 +54,11 @@ pub async fn run_due_memory_curations(
     };
 
     for bot_id in due_bots {
+        let owner = sqlx::query_scalar::<_, String>("SELECT owner_user_id FROM bots WHERE id = $1")
+            .bind(bot_id)
+            .fetch_one(pool)
+            .await?;
+        let owner_tz = cal_repo.effective_owner_time_zone(&owner).await?;
         let schedule_time = mem_repo
             .get_or_default_curation(bot_id)
             .await?
