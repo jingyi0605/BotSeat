@@ -1,5 +1,6 @@
 pub mod auth_store;
 pub mod botdock;
+pub mod chat_drafts;
 pub mod deep_link;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod document_job;
@@ -101,6 +102,7 @@ pub fn run() {
             let shortcuts_store = shortcuts::ShortcutsStore::from_app(app.handle());
             let notification_controller = notifications::NotificationController::default();
             let durable_send_store = durable_send::DurableSendStore::from_app(app.handle());
+            let chat_drafts_store = chat_drafts::ChatDraftsStore::from_app(app.handle());
             let screenbot_controller = screenbot::ScreenBotController::from_app(app.handle());
             let botdock_controller = botdock::BotDockController::from_app(app.handle());
             let local_deploy_manager = local_deploy::LocalDeployManager::from_app(app.handle());
@@ -126,6 +128,7 @@ pub fn run() {
             app.manage(shortcuts_store);
             app.manage(notification_controller);
             app.manage(durable_send_store);
+            app.manage(chat_drafts_store);
             app.manage(screenbot_controller);
             app.manage(botdock_controller);
             app.manage(local_deploy_manager);
@@ -224,6 +227,12 @@ pub fn run() {
             durable_send::durable_send_read_staged,
             durable_send::durable_send_discard_staged,
             durable_send::durable_send_prune_orphans,
+            chat_drafts::chat_drafts_read,
+            chat_drafts::chat_drafts_write,
+            chat_drafts::chat_draft_attachment_write,
+            chat_drafts::chat_draft_attachment_read,
+            chat_drafts::chat_draft_attachment_delete,
+            chat_drafts::chat_draft_attachment_prune,
             screenbot::screenbot_publish_roster,
             screenbot::screenbot_trigger_capture,
             screenbot::screenbot_recapture,
