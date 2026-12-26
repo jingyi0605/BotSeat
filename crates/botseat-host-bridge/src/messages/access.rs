@@ -10,11 +10,11 @@ use botseat_core::host_bridge::{HostMessagesPermissions, MessagesGrantState};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "macos")]
+use crate::messages::DEFAULT_NATIVE_CMD_TIMEOUT;
+#[cfg(target_os = "macos")]
 use crate::messages::contacts::MacContacts;
-use crate::messages::{
-    DEFAULT_NATIVE_CMD_TIMEOUT, NativeCommandRunner, SystemCommandRunner, sql_text,
-    sqlite_query_readonly,
-};
+use crate::messages::{NativeCommandRunner, SystemCommandRunner, sql_text, sqlite_query_readonly};
 
 struct CachedPerms {
     at: Instant,
@@ -87,7 +87,7 @@ impl MessagesAccess {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = cancel;
-            return None;
+            None
         }
         #[cfg(target_os = "macos")]
         {
@@ -140,11 +140,11 @@ impl MessagesAccess {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (max_age, cancel);
-            return HostMessagesPermissions {
+            HostMessagesPermissions {
                 full_disk_access: false,
                 automation: MessagesGrantState::Denied,
                 contacts: MessagesGrantState::Denied,
-            };
+            }
         }
 
         #[cfg(target_os = "macos")]
@@ -250,10 +250,10 @@ impl MessagesAccess {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (grant, cancel);
-            return Err(CoreError::forbidden(
+            Err(CoreError::forbidden(
                 "messages_platform_unsupported",
                 "Messages and Contacts integration is only available on macOS.",
-            ));
+            ))
         }
 
         #[cfg(target_os = "macos")]
