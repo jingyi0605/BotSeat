@@ -18,6 +18,7 @@ pub struct HostLocationFix {
     pub captured_at: String,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn validate_fix(
     latitude: f64,
     longitude: f64,

@@ -912,6 +912,7 @@ fn emit_progress(app: &AppHandle, event: LocalDeployProgressEvent) {
     let _ = app.emit_to(MAIN_WINDOW_LABEL, LOCAL_DEPLOY_PROGRESS_EVENT, event);
 }
 
+#[cfg(target_os = "macos")]
 fn desktop_autostart_plist_path() -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
     if home.trim().is_empty() {

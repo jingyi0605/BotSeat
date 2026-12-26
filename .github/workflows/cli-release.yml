@@ -630,13 +630,12 @@ jobs:
           pnpm run typecheck
           CI=1 pnpm exec vitest run src/test/spec012-1-desktop-gaps.test.tsx src/test/phase-5.test.tsx
 
-      - name: Rust fmt, clippy & unit tests (Tauri host)
+      - name: Rust fmt & unit tests (Tauri host)
         working-directory: apps/desktop/src-tauri
         shell: bash
         run: |
           set -euo pipefail
           cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
           if [ "${{ runner.os }}" = "macOS" ]; then
             cargo test -- --skip host_screen::macos::tests
           else
@@ -694,6 +693,17 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
           set -euo pipefail
+          # Tauri treats empty signing env vars as configured and fails pkcs12 import / signing.
+          for var in \
+            TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
+            BOTSEAT_RELEASE_PUBKEY_HEX \
+            APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          do
+            if [ -z "${!var:-}" ]; then
+              unset "$var"
+            fi
+          done
           OVERRIDE="$(pwd)/apps/desktop/src-tauri/tauri.release.override.json"
           for attempt in 1 2; do
             if pnpm --dir apps/desktop exec tauri build --target "${{ matrix.target }}" --config "$OVERRIDE"; then

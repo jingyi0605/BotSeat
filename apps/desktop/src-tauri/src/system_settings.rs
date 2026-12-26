@@ -61,10 +61,13 @@ fn open_os_url(url: &str) -> DesktopResult<()> {
     #[cfg(target_os = "windows")]
     let spawned = std::process::Command::new("explorer").arg(url).spawn();
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let spawned: std::io::Result<std::process::Child> = Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "system settings are not available on this platform",
-    ));
+    let spawned: std::io::Result<std::process::Child> = {
+        let _ = url;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "system settings are not available on this platform",
+        ))
+    };
     spawned.map(|_| ()).map_err(|e| {
         DesktopError::new(
             "UNAVAILABLE",

@@ -58,4 +58,4 @@ jobs:
         run: cargo test -p botseat-core --all-targets
 
       - name: Run ephemeral PG17 integration tests
-        run: bash scripts/test-db.sh -p botseat-db --all-targets
+        run: bash scripts/test-db.sh -p botseat-db --all-targets -- --test-threads=1
