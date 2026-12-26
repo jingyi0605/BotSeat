@@ -318,7 +318,20 @@ class AppController extends ChangeNotifier {
   void toggleConversationMute(String id) => _replaceConversation(id, (c) => c.copyWith(muted: !c.muted));
 
   void toggleBotPin(String botId) {
-    _bots = <BotProfile>[for (final b in _bots) b.id == botId ? b.copyWith(pinned: !b.pinned) : b];
+    final target = botById(botId);
+    final nextPinned = !(target?.pinned ?? false);
+    _bots = <BotProfile>[for (final b in _bots) b.id == botId ? b.copyWith(pinned: nextPinned) : b];
+    final serverPins = _serverPinnedIds;
+    if (serverPins != null && target != null) {
+      final idsToMatch = <String>{botId, if (target.dmChannelId != null) target.dmChannelId!};
+      if (nextPinned) {
+        if (!serverPins.any(idsToMatch.contains)) {
+          _serverPinnedIds = <String>[target.dmChannelId ?? botId, ...serverPins];
+        }
+      } else {
+        _serverPinnedIds = serverPins.where((id) => !idsToMatch.contains(id)).toList();
+      }
+    }
     notifyListeners();
   }
 

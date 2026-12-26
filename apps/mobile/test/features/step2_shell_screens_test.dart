@@ -4,6 +4,7 @@ import 'package:botseat_mobile/features/conversation/conversation_layout_store.d
 import 'package:botseat_mobile/features/outcomes/outcomes_workspace_screen.dart';
 import 'package:botseat_mobile/features/settings/model_settings_screen.dart';
 import 'package:botseat_mobile/features/settings/settings_screen.dart';
+import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
@@ -49,13 +50,14 @@ void main() {
       await disposeApp(tester, controller);
     });
 
-    testWidgets('renders 5 pinned bots and collapsible Work & Life groups', (tester) async {
+    testWidgets('renders 5 pinned bots without duplicating them in Work & Life groups', (tester) async {
       useViewport(tester, logical: kTallViewport);
       final controller = makeController();
       await pumpRoute(tester, controller, AppRoutes.directory);
 
       expect(controller.pinnedBots, hasLength(5));
       expect(_keyPrefix('pinned-'), findsNWidgets(5));
+      final pinnedBotIds = controller.pinnedBots.map((b) => b.id).toSet();
       for (final bot in controller.pinnedBots) {
         expect(byKey('pinned-${bot.id}'), findsOneWidget);
       }
@@ -64,18 +66,105 @@ void main() {
       expect(byKey('directory-section-life'), findsOneWidget);
       final work = controller.conversationsIn(ConversationSection.work);
       final life = controller.conversationsIn(ConversationSection.life);
-      expect(work, isNotEmpty);
-      expect(life, isNotEmpty);
+      final unpinnedWork =
+          work.where((c) => c.isGroup || c.botIds.isEmpty || !pinnedBotIds.contains(c.botIds.first)).toList();
+      final unpinnedLife =
+          life.where((c) => c.isGroup || c.botIds.isEmpty || !pinnedBotIds.contains(c.botIds.first)).toList();
+      expect(unpinnedWork, isNotEmpty);
+      expect(unpinnedLife, isNotEmpty);
+
       for (final c in <ConversationSummary>[...work, ...life]) {
-        expect(byKey('conv-row-${c.id}'), findsOneWidget, reason: c.id);
+        final isPinnedDm = !c.isGroup && c.botIds.isNotEmpty && pinnedBotIds.contains(c.botIds.first);
+        expect(byKey('conv-row-${c.id}'), isPinnedDm ? findsNothing : findsOneWidget, reason: c.id);
       }
 
-      // Collapsing Work hides only Work rows.
+      // Collapsing Work hides only unpinned Work rows.
       await tapAndPump(tester, byKey('directory-section-work'));
-      expect(byKey('conv-row-${work.first.id}'), findsNothing);
-      expect(byKey('conv-row-${life.first.id}'), findsOneWidget);
+      expect(byKey('conv-row-${unpinnedWork.first.id}'), findsNothing);
+      expect(byKey('conv-row-${unpinnedLife.first.id}'), findsOneWidget);
       await tapAndPump(tester, byKey('directory-section-work'));
-      expect(byKey('conv-row-${work.first.id}'), findsOneWidget);
+      expect(byKey('conv-row-${unpinnedWork.first.id}'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('server sidebar layout excludes pinned bots from sections and ungrouped list', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = AppController(seed: AppSeed.empty(), connectionMode: ConnectionMode.liveBackend);
+      controller.applyBots(const <BotProfile>[
+        BotProfile(
+          id: 'bot-xuetu',
+          name: LocalizedText.same('雪兔'),
+          avatar: BotAvatarSpec(BotAvatarColor.blue, BotAvatarShape.round),
+          description: LocalizedText.same('主助手'),
+          dmChannelId: 'ch-xuetu',
+        ),
+        BotProfile(
+          id: 'bot-xunfeng',
+          name: LocalizedText.same('寻风'),
+          avatar: BotAvatarSpec(BotAvatarColor.purple, BotAvatarShape.round),
+          description: LocalizedText.same('搜索'),
+          dmChannelId: 'ch-xunfeng',
+        ),
+        BotProfile(
+          id: 'bot-xiaozao',
+          name: LocalizedText.same('小灶'),
+          avatar: BotAvatarSpec(BotAvatarColor.green, BotAvatarShape.round),
+          description: LocalizedText.same('做饭'),
+          dmChannelId: 'ch-xiaozao',
+        ),
+        BotProfile(
+          id: 'bot-qinghe',
+          name: LocalizedText.same('青禾'),
+          avatar: BotAvatarSpec(BotAvatarColor.amber, BotAvatarShape.round),
+          description: LocalizedText.same('助手'),
+          dmChannelId: 'ch-qinghe',
+        ),
+      ]);
+      controller.applyConversations(const <ConversationSummary>[
+        ConversationSummary(
+          id: 'ch-xiaozao',
+          title: LocalizedText.same('小灶'),
+          botIds: <String>['bot-xiaozao'],
+          lastMessage: LocalizedText.same('hi'),
+          timeLabel: LocalizedText.same('12/23'),
+        ),
+        ConversationSummary(
+          id: 'ch-qinghe',
+          title: LocalizedText.same('青禾'),
+          botIds: <String>['bot-qinghe'],
+          lastMessage: LocalizedText.same('hi'),
+          timeLabel: LocalizedText.same('12/24'),
+        ),
+        ConversationSummary(
+          id: 'ch-xunfeng',
+          title: LocalizedText.same('寻风'),
+          botIds: <String>['bot-xunfeng'],
+          lastMessage: LocalizedText.same('hi'),
+          timeLabel: LocalizedText.same('12/23'),
+        ),
+        ConversationSummary(
+          id: 'ch-xuetu',
+          title: LocalizedText.same('雪兔'),
+          botIds: <String>['bot-xuetu'],
+          lastMessage: LocalizedText.same('hi'),
+          timeLabel: LocalizedText.same('12/22'),
+        ),
+      ]);
+      controller.applySidebarLayout(
+        pinnedIds: const <String>['ch-xuetu', 'ch-xunfeng'],
+        sections: const <SidebarSectionSpec>[SidebarSectionSpec(id: 'sec-life', name: '生活爱好')],
+        sectionByChannel: const <String, String>{'ch-xiaozao': 'sec-life'},
+      );
+
+      await pumpRoute(tester, controller, AppRoutes.directory);
+
+      expect(byKey('pinned-bot-xuetu'), findsOneWidget);
+      expect(byKey('pinned-bot-xunfeng'), findsOneWidget);
+      expect(byKey('conv-row-ch-xuetu'), findsNothing);
+      expect(byKey('conv-row-ch-xunfeng'), findsNothing);
+      expect(byKey('conv-row-ch-xiaozao'), findsOneWidget);
+      expect(byKey('conv-row-ch-qinghe'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await disposeApp(tester, controller);
     });

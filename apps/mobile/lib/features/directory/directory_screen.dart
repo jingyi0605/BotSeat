@@ -123,14 +123,28 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
     );
   }
 
+  bool _isPinnedConversation(
+    ConversationSummary c,
+    Set<String> pinnedBotIds,
+    Set<String> pinnedChannelIds,
+  ) {
+    if (c.isGroup) return false;
+    if (pinnedChannelIds.contains(c.id)) return true;
+    return c.botIds.isNotEmpty && pinnedBotIds.contains(c.botIds.first);
+  }
+
   List<Widget> _buildServerSections(
     BuildContext context,
     AppController controller,
     ConversationLayoutStore store,
   ) {
     final s = S.of(context);
-    final visible =
-        controller.conversations.where((c) => !c.hiddenFromSidebar && !store.isHidden(c.id)).toList(growable: false);
+    final pinned = controller.pinnedBots;
+    final pinnedBotIds = pinned.map((b) => b.id).toSet();
+    final pinnedChannelIds = pinned.map((b) => b.dmChannelId).whereType<String>().toSet();
+    final visible = controller.conversations
+        .where((c) => !c.hiddenFromSidebar && !store.isHidden(c.id) && !_isPinnedConversation(c, pinnedBotIds, pinnedChannelIds))
+        .toList(growable: false);
     if (visible.isEmpty) return const <Widget>[];
 
     final out = <Widget>[];
@@ -198,7 +212,13 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
     ConversationSection section,
   ) {
     final s = S.of(context);
-    final items = store.visibleIn(controller, section).where((c) => !c.hiddenFromSidebar).toList(growable: false);
+    final pinned = controller.pinnedBots;
+    final pinnedBotIds = pinned.map((b) => b.id).toSet();
+    final pinnedChannelIds = pinned.map((b) => b.dmChannelId).whereType<String>().toSet();
+    final items = store
+        .visibleIn(controller, section)
+        .where((c) => !c.hiddenFromSidebar && !_isPinnedConversation(c, pinnedBotIds, pinnedChannelIds))
+        .toList(growable: false);
     if (items.isEmpty) return const <Widget>[];
     final keyId = section.name;
     final collapsed = _collapsedSectionIds.contains(keyId);
