@@ -276,7 +276,7 @@ Size? planSingleImage(Size? natural, double available) {
   final naturalHeight = _hasValidSize(natural) ? natural!.height : _ImageRowMetrics.singleFallbackHeight;
   final aspect = naturalWidth / naturalHeight;
   final rawWidth = math.min(naturalWidth, math.min(maxWidth, aspect * _ImageRowMetrics.singleMaxHeight));
-  final width = math.max(1.0, rawWidth.roundToDouble());
+  final width = math.min(maxWidth, math.max(1.0, rawWidth.roundToDouble()));
   final rawHeight = rawWidth / aspect;
   final height = math.max(
     math.min(naturalHeight, _ImageRowMetrics.minHeight),

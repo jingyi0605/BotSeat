@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
+import 'package:botseat_mobile/features/chat/chat_attachments.dart';
 import 'package:botseat_mobile/features/chat/chat_screen.dart';
 import 'package:botseat_mobile/features/outcomes/library_tab.dart';
 import 'package:botseat_mobile/features/rich_media/document_decoder.dart';
@@ -41,6 +42,15 @@ class _Backend extends LiveBackendService {
 }
 
 void main() {
+  test('wide image and placeholder fit the captioned bubble on a 1080px, 420dpi phone', () {
+    const available = (1080 / (420 / 160) - 2 * 18) * 0.82 - 2 * 4;
+    for (final size in [null, const Size(1207, 475)]) {
+      final row = planImageRows([size], available).single;
+      expect(row.widths.single, lessThanOrEqualTo(available));
+      expect(row.widths.single, closeTo(299.851, 0.001));
+    }
+  });
+
   test('Word preview preserves split runs, headings and table cells in order', () {
     final doc = decodeDocument(DocumentPreviewData(
       id: 'word',
