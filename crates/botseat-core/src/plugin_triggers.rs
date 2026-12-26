@@ -426,7 +426,10 @@ pub fn matches_plugin_event_trigger(
 
     // Personal-account messaging plugins (WhatsApp, Signal, Slack) strictly require explicit
     // `plugin` and matching `accountKey` so events never leak across accounts or generic triggers.
-    if matches!(ev.plugin_key, "whatsapp" | "signal" | SLACK_STEALTH_PLUGIN_KEY) {
+    if matches!(
+        ev.plugin_key,
+        "whatsapp" | "signal" | SLACK_STEALTH_PLUGIN_KEY
+    ) {
         if trigger_plugin != Some(ev.plugin_key) {
             return false;
         }
