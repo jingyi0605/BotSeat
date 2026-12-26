@@ -51,6 +51,12 @@ class _PluginsScreenState extends State<PluginsScreen> {
   // Online marketplace state (Spec 010.6).
   List<OnlineMarketplaceApp>? _liveOnlineItems;
   String? _onlineNextCursor;
+
+  /// Query that produced [_onlineNextCursor]; "load more" always pages this query.
+  String _onlineActiveQuery = '';
+
+  /// Monotonic request id so a slower, older search never overwrites a newer one.
+  int _onlineRequestSeq = 0;
   bool _onlineHasMore = false;
   bool _onlineLoading = false;
   String? _onlineError;
@@ -164,6 +170,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
     String? cursor,
     bool append = false,
   }) async {
+    if (!mounted) return;
     final live = _connectedLive(controller);
     if (live == null) {
       setState(() {
@@ -173,14 +180,16 @@ class _PluginsScreenState extends State<PluginsScreen> {
       });
       return;
     }
+    final seq = ++_onlineRequestSeq;
     setState(() {
       _onlineLoading = true;
       _onlineError = null;
     });
     try {
       final page = await live.searchOnlineDirectory(query: query, cursor: cursor, limit: 24);
-      if (!mounted) return;
+      if (!mounted || seq != _onlineRequestSeq) return;
       setState(() {
+        _onlineActiveQuery = query?.trim() ?? '';
         if (append && _liveOnlineItems != null) {
           final seen = <String>{for (final x in _liveOnlineItems!) x.id};
           _liveOnlineItems = <OnlineMarketplaceApp>[
@@ -196,13 +205,13 @@ class _PluginsScreenState extends State<PluginsScreen> {
         _onlineFetchedOnce = true;
       });
     } catch (err) {
-      if (!mounted) return;
+      if (!mounted || seq != _onlineRequestSeq) return;
       setState(() {
         _onlineError = FfiSignInDelegate.formatMobileError(err);
         _onlineFetchedOnce = true;
       });
     } finally {
-      if (mounted) setState(() => _onlineLoading = false);
+      if (mounted && seq == _onlineRequestSeq) setState(() => _onlineLoading = false);
     }
   }
 
@@ -535,7 +544,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
                     : () => unawaited(
                           _loadOnlineMarket(
                             controller,
-                            query: _query.text,
+                            query: _onlineActiveQuery,
                             cursor: _onlineNextCursor,
                             append: true,
                           ),
@@ -1064,7 +1073,9 @@ class PluginRow extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(s.text(plugin.name), style: theme.typography.rowTitle),
-                    Text(s.text(plugin.description),
+                    Text(
+                        formatThirdPartyDescription(s.text(plugin.description),
+                            thirdParty: plugin.isThirdParty, s: s, author: plugin.author),
                         style: theme.typography.secondary, maxLines: 1, overflow: TextOverflow.ellipsis),
                     PluginStateLine(plugin: plugin),
                   ],
@@ -1491,7 +1502,11 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
       children: <Widget>[
         Padding(
           padding: const EdgeInsets.fromLTRB(20, 2, 20, 4),
-          child: Text(s.text(plugin.description), style: theme.typography.body.copyWith(color: p.text2)),
+          child: Text(
+            formatThirdPartyDescription(s.text(plugin.description),
+                thirdParty: plugin.isThirdParty, s: s, author: plugin.author),
+            style: theme.typography.body.copyWith(color: p.text2),
+          ),
         ),
         Padding(padding: const EdgeInsets.symmetric(horizontal: 20), child: PluginStateLine(plugin: plugin)),
         if (_error != null)
@@ -1814,11 +1829,14 @@ class _OnlineMarketplaceDetailSheetState extends State<OnlineMarketplaceDetailSh
     _syncControllers(_app);
   }
 
+  bool _detailRequested = false;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (_app.needsDetail && !_loadingDetail) {
-      unawaited(_resolveDetail());
+    if (_app.needsDetail && !_detailRequested) {
+      _detailRequested = true;
+      unawaited(Future<void>.microtask(_resolveDetail));
     }
   }
 
@@ -1832,7 +1850,8 @@ class _OnlineMarketplaceDetailSheetState extends State<OnlineMarketplaceDetailSh
   }
 
   Future<void> _resolveDetail() async {
-    final controller = AppScope.of(context);
+    if (!mounted) return;
+    final controller = AppScope.read(context);
     final live = _connectedLive(controller);
     if (live == null) {
       setState(() => _app = _app.copyWith(needsDetail: false));
@@ -1940,6 +1959,7 @@ class _OnlineMarketplaceDetailSheetState extends State<OnlineMarketplaceDetailSh
     final desc = formatThirdPartyDescription(rawDesc, thirdParty: _app.isThirdParty, s: s);
     final sourceLabel = PluginVisuals.onlineSourceLabel(_app.source, s);
     final canInstall = !_app.installed &&
+        !_app.needsDetail &&
         !_loadingDetail &&
         !_installing &&
         _app.installKind != 'unsupported' &&
@@ -1971,6 +1991,13 @@ class _OnlineMarketplaceDetailSheetState extends State<OnlineMarketplaceDetailSh
             key: const ValueKey<String>('online-detail-error'),
             tone: NoticeTone.danger,
             message: _error!,
+            action: _app.needsDetail && !_loadingDetail
+                ? InlineCapsuleButton(
+                    key: const ValueKey<String>('online-detail-retry'),
+                    label: s.retry,
+                    onPressed: () => unawaited(_resolveDetail()),
+                  )
+                : null,
           ),
         if (_app.installKind == 'unsupported' && !_loadingDetail)
           ShellNotice(
@@ -2138,6 +2165,37 @@ class _PluginSourceSettingsSheetState extends State<PluginSourceSettingsSheet> {
     }
   }
 
+  /// Saved Pipedream / Composio status (`GET /plugins/managed-catalog/config`); null until loaded.
+  Map<String, dynamic>? _catalogConfig;
+
+  Future<void> _loadCatalogConfig(AppController controller) async {
+    final live = _connectedLive(controller);
+    if (live == null || _catalogConfig != null) return;
+    try {
+      final cfg = await live.fetchManagedCatalogConfig();
+      if (mounted) setState(() => _catalogConfig = cfg);
+    } catch (err) {
+      debugPrint('[PluginSourceSettingsSheet] managed catalog config unavailable: $err');
+    }
+  }
+
+  /// Notice describing credentials already saved on the server for [provider].
+  Widget? _savedCredentialNotice(String provider, S s) {
+    final status = _catalogConfig?[provider];
+    if (status is! Map || status['configured'] != true) return null;
+    final detail = provider == 'pipedream'
+        ? (status['projectId']?.toString() ?? '')
+        : (status['mode']?.toString() ?? '');
+    return ShellNotice(
+      key: ValueKey<String>('managed-catalog-saved-$provider'),
+      tone: NoticeTone.info,
+      message: s.tr(
+        '服务端已保存凭据${detail.isEmpty ? '' : '（$detail）'}，留空即沿用',
+        'Credentials already saved on the server${detail.isEmpty ? '' : ' ($detail)'}; leave blank to reuse',
+      ),
+    );
+  }
+
   Future<void> _refreshSource(LiveBackendService live, PluginSourceSummary src, S s) => _runSourceAction(
         () => live.refreshPluginSource(src.id),
         successNotice: s.tr('已刷新插件源：${src.name}', 'Refreshed plugin source: ${src.name}'),
@@ -2145,6 +2203,7 @@ class _PluginSourceSettingsSheetState extends State<PluginSourceSettingsSheet> {
 
   /// Runs a live plugin-source mutation, surfacing failures inside the sheet.
   Future<void> _runSourceAction(Future<void> Function() action, {String? successNotice}) async {
+    if (_busy) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -2374,11 +2433,16 @@ class _PluginSourceSettingsSheetState extends State<PluginSourceSettingsSheet> {
                   key: ValueKey<String>('source-settings-tab-$keyId'),
                   label: label,
                   selected: _tab == tab,
-                  onTap: () => setState(() {
-                    _tab = tab;
-                    _error = null;
-                    _notice = null;
-                  }),
+                  onTap: () {
+                    setState(() {
+                      _tab = tab;
+                      _error = null;
+                      _notice = null;
+                    });
+                    if (tab == PluginSourceSettingsTab.pipedream || tab == PluginSourceSettingsTab.composio) {
+                      unawaited(_loadCatalogConfig(controller));
+                    }
+                  },
                 ),
                 const SizedBox(width: 6),
               ],
@@ -2421,32 +2485,36 @@ class _PluginSourceSettingsSheetState extends State<PluginSourceSettingsSheet> {
                         CapsuleToggle(
                           key: ValueKey<String>('plugin-source-toggle-${src.id}'),
                           value: src.enabled,
-                          onChanged: (v) {
-                            if (live != null) {
-                              unawaited(_runSourceAction(() => live.togglePluginSource(src, v)));
-                            } else {
-                              controller.updatePluginSource(src.copyWith(enabled: v));
-                            }
-                          },
+                          onChanged: _busy
+                              ? null
+                              : (v) {
+                                  if (live != null) {
+                                    unawaited(_runSourceAction(() => live.togglePluginSource(src, v)));
+                                  } else {
+                                    controller.updatePluginSource(src.copyWith(enabled: v));
+                                  }
+                                },
                         ),
                         if (live != null) ...<Widget>[
                           const SizedBox(width: 6),
                           GestureDetector(
                             key: ValueKey<String>('plugin-source-refresh-${src.id}'),
-                            onTap: () => unawaited(_refreshSource(live, src, s)),
+                            onTap: _busy ? null : () => unawaited(_refreshSource(live, src, s)),
                             child: Icon(BotSeatIcons.refresh, size: 16, color: BotSeatTheme.of(context).palette.muted),
                           ),
                         ],
                         const SizedBox(width: 6),
                         GestureDetector(
                           key: ValueKey<String>('plugin-source-delete-${src.id}'),
-                          onTap: () {
-                            if (live != null) {
-                              unawaited(_runSourceAction(() => live.deletePluginSource(src.id)));
-                            } else {
-                              controller.removePluginSource(src.id);
-                            }
-                          },
+                          onTap: _busy
+                              ? null
+                              : () {
+                                  if (live != null) {
+                                    unawaited(_runSourceAction(() => live.deletePluginSource(src.id)));
+                                  } else {
+                                    controller.removePluginSource(src.id);
+                                  }
+                                },
                           child: Icon(
                             BotSeatIcons.trash,
                             size: 16,
@@ -2520,6 +2588,7 @@ class _PluginSourceSettingsSheetState extends State<PluginSourceSettingsSheet> {
             ),
         ],
         if (_tab == PluginSourceSettingsTab.pipedream) ...<Widget>[
+          if (_savedCredentialNotice('pipedream', s) case final notice?) notice,
           ShellTextField(
             controller: _pdAppSlug,
             label: s.tr('应用 Slug *', 'App Slug *'),
@@ -2544,6 +2613,7 @@ class _PluginSourceSettingsSheetState extends State<PluginSourceSettingsSheet> {
           ),
         ],
         if (_tab == PluginSourceSettingsTab.composio) ...<Widget>[
+          if (_savedCredentialNotice('composio', s) case final notice?) notice,
           Padding(
             padding: const EdgeInsets.fromLTRB(BotSeatMetrics.pagePaddingX, 4, BotSeatMetrics.pagePaddingX, 6),
             child: GlassSegmentedControl<String>(
@@ -2672,7 +2742,7 @@ class _CustomMcpSheetState extends State<CustomMcpSheet> {
         await live.plugins.addCustomMcp(_json.text);
         if (!mounted) return;
         playHaptic(HapticEffect.success);
-        Navigator.of(context).pop(null);
+        Navigator.of(context).pop(true);
       } catch (err) {
         if (mounted) {
           setState(() {

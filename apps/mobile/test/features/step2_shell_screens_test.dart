@@ -522,6 +522,10 @@ void main() {
       expect(controller.plugins.any((p) => p.id == 'custom-mcp-ops-kb' && p.isThirdParty), isTrue);
       expect(byKey('plugin-row-custom-mcp-ops-kb'), findsOneWidget);
       expect(byKey('third-party-logo-badge-custom-mcp-ops-kb'), findsOneWidget);
+      expect(
+        find.descendant(of: byKey('plugin-row-custom-mcp-ops-kb'), matching: find.textContaining('第三方插件')),
+        findsOneWidget,
+      );
       expect(tester.takeException(), isNull);
       await disposeApp(tester, controller);
     });

@@ -3,8 +3,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../bridge/api.dart' as ffi;
-import '../l10n/app_strings.dart';
 import '../state/app_state.dart';
+import 'live_backend_service.dart';
 
 @immutable
 class PluginConnectionSummary {
@@ -289,21 +289,10 @@ class LivePluginsGateway {
         state = hasDeviceLink ? PluginConnectionState.needsScan : PluginConnectionState.installed;
       }
 
-      plugins.add(
-        PluginItem(
-          id: key,
-          name: LocalizedText.same((p['name'] ?? key).toString()),
-          description: LocalizedText.same((p['description'] ?? '').toString()),
-          category: LocalizedText.same((p['category'] ?? 'Tools').toString()),
-          state: state,
-          accounts: conns.length,
-          featured: p['featured'] == true,
-          toolsCount: (p['toolsCount'] as num?)?.toInt() ?? (p['toolCount'] as num?)?.toInt(),
-          publisher: p['publisher'] is String && (p['publisher'] as String).isNotEmpty
-              ? LocalizedText.same(p['publisher'] as String)
-              : null,
-        ),
-      );
+      // Card fields (localized names, category, third-party metadata) share the
+      // LiveBackendService parser; per-account connections refine the state when present.
+      final card = LiveBackendService.parsePluginCard(p);
+      plugins.add(conns.isEmpty ? card : card.copyWith(state: state, accounts: conns.length));
     }
 
     controller.applyPlugins(plugins);
@@ -598,11 +587,10 @@ class LivePluginsGateway {
 
   /// Registers a custom MCP server via `POST /api/v0/plugins/custom-mcp`.
   Future<void> addCustomMcp(String rawJson) async {
-    final parsed = jsonDecode(rawJson);
     await ffi.apiRequest(
       method: 'POST',
       apiPath: '/api/v0/plugins/custom-mcp',
-      bodyJson: jsonEncode(parsed),
+      bodyJson: jsonEncode(<String, Object?>{'rawJson': rawJson, 'confirmStdioExecution': true}),
     );
     await listPlugins();
   }

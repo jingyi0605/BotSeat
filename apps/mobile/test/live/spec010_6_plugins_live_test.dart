@@ -80,6 +80,16 @@ void main() {
     // ignore: avoid_print
     print('[E2E 010.6] Step 2 PASS: custom MCP imported as ${mcp.first.id} (source=${mcp.first.source})');
 
+    // 2b. Bottom-bar custom MCP path (`LivePluginsGateway.addCustomMcp`) and a gateway refresh
+    //     must keep third-party metadata produced by the shared card parser.
+    await live.plugins.addCustomMcp('{"mcpServers": {"e2e-gw-$runId": {"url": "https://mcp.example.com/sse"}}}');
+    final gw = controller.plugins.where((p) => p.id.contains('e2e-gw-$runId')).toList();
+    expect(gw, isNotEmpty, reason: 'plugins=${controller.plugins.map((p) => p.id).toList()}');
+    expect(gw.first.isThirdParty, isTrue);
+    expect(controller.plugins.firstWhere((p) => p.id == mcp.first.id).isThirdParty, isTrue);
+    // ignore: avoid_print
+    print('[E2E 010.6] Step 2b PASS: gateway custom MCP ${gw.first.id}; third-party flags survive gateway refresh');
+
     // 3. OpenAPI import (`specText` + typed auth).
     const spec = '''
 openapi: 3.0.3
@@ -125,8 +135,32 @@ paths:
     } on ffi_err.MobileError catch (err) {
       expect(err.httpStatus, 400, reason: 'code=${err.code} msg=${err.userMessageEn}');
     }
+    // Credentials entered in the sheet are saved before connecting (connect itself needs the real
+    // provider, so it may fail here), and the saved status is reported back for the sheet notice.
+    try {
+      await live.connectPipedream(
+        appSlug: 'slack',
+        projectId: 'proj_e2e_$runId',
+        clientId: 'client_e2e',
+        clientSecret: 'secret_e2e',
+      );
+    } on ffi_err.MobileError catch (err) {
+      expect(err.httpStatus, isNot(404), reason: 'code=${err.code}');
+    }
+    try {
+      await live.connectComposio(mode: 'personal_mcp', apiKey: 'comp_e2e_$runId');
+    } on ffi_err.MobileError catch (err) {
+      expect(err.httpStatus, isNot(404), reason: 'code=${err.code}');
+    }
+    final saved = await live.fetchManagedCatalogConfig();
+    expect((saved['pipedream'] as Map)['configured'], isTrue, reason: '$saved');
+    expect((saved['pipedream'] as Map)['projectId'], 'proj_e2e_$runId');
+    expect((saved['composio'] as Map)['configured'], isTrue, reason: '$saved');
+    expect(saved.toString().contains('secret_e2e') || saved.toString().contains('comp_e2e_$runId'), isFalse,
+        reason: 'config view must not echo secrets');
     // ignore: avoid_print
-    print('[E2E 010.6] Step 4 PASS: managed catalog config read, Pipedream/Composio routes validate credentials');
+    print('[E2E 010.6] Step 4 PASS: managed catalog config read, missing credentials rejected, '
+        'entered Pipedream/Composio credentials persisted');
 
     // 5. Online directory search, detail resolution and one-click install
     //    (public registries; network failures are reported, not hidden).

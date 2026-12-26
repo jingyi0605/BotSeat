@@ -2614,6 +2614,60 @@ class LiveBackendService extends ChangeNotifier {
     return null;
   }
 
+  /// Maps one `GET /api/v0/plugins` card to a [PluginItem] (shared with [LivePluginsGateway]).
+  static PluginItem parsePluginCard(Map<dynamic, dynamic> p) {
+    final key = (p['key'] ?? p['id'] ?? '').toString().trim();
+    final name = _parseLocalizedField(p['name'], key.isEmpty ? 'Plugin' : key);
+    final desc = _parseLocalizedField(p['description'], '');
+    final rawCat = p['category'] is Map
+        ? _parseLocalizedField(p['category'], 'Tools')
+        : _pluginCategoryLabel((p['category'] ?? '').toString());
+    final authorRaw = p['author'];
+    final publisher = authorRaw == null ? null : _parseLocalizedField(authorRaw, '');
+    final installed = p['installed'] == true;
+    final connected = p['connected'] == true;
+    final connStatus = (p['connectionStatus'] ?? '').toString().toLowerCase();
+    final authKind = (p['authKind'] ?? '').toString().toLowerCase();
+    final PluginConnectionState state;
+    if (!installed) {
+      state = PluginConnectionState.notInstalled;
+    } else if (connected || connStatus == 'ready') {
+      state = PluginConnectionState.connected;
+    } else if (connStatus == 'revoked' || connStatus == 'error') {
+      state = PluginConnectionState.expired;
+    } else if (authKind == 'qr' && (connStatus == 'needs_auth' || connStatus == 'disconnected')) {
+      state = PluginConnectionState.needsScan;
+    } else {
+      state = PluginConnectionState.installed;
+    }
+    final connCount = (p['connectionCount'] as num?)?.toInt() ?? (connected ? 1 : 0);
+    final toolCount = (p['toolCount'] as num?)?.toInt();
+    final hasStorage = p['hasStorage'] == true;
+    final source = (p['source'] ?? 'marketplace').toString();
+    final author = _parseAuthor(authorRaw);
+    final thirdParty = p['thirdParty'] is bool
+        ? p['thirdParty'] == true
+        : (source != 'marketplace' || (author != null && author.toLowerCase() != 'botseat'));
+    return PluginItem(
+      id: key,
+      name: name,
+      description: desc,
+      category: rawCat,
+      state: state,
+      accounts: connCount,
+      toolsCount: toolCount,
+      featured: p['featured'] == true,
+      publisher: publisher,
+      iconKey: _pluginIconKey(key, rawCat.en, hasStorage) ?? 'puzzle',
+      thirdParty: thirdParty,
+      author: author,
+      source: source,
+      logoUrl: p['logoUrl']?.toString(),
+      version: p['version']?.toString(),
+      authKind: p['authKind']?.toString(),
+    );
+  }
+
   Future<void> refreshPlugins() => _syncPlugins();
 
   Future<void> _syncPlugins() async {
@@ -2624,59 +2678,7 @@ class LiveBackendService extends ChangeNotifier {
           ? (decoded['plugins'] as List? ?? decoded['items'] as List? ?? const <dynamic>[])
           : (decoded is List ? decoded : const <dynamic>[]);
       final plugins = <PluginItem>[
-        for (final p in list.whereType<Map>())
-          () {
-            final key = (p['key'] ?? p['id'] ?? '').toString().trim();
-            final name = _parseLocalizedField(p['name'], key.isEmpty ? 'Plugin' : key);
-            final desc = _parseLocalizedField(p['description'], '');
-            final rawCat = p['category'] is Map
-                ? _parseLocalizedField(p['category'], 'Tools')
-                : _pluginCategoryLabel((p['category'] ?? '').toString());
-            final authorRaw = p['author'];
-            final publisher = authorRaw == null ? null : _parseLocalizedField(authorRaw, '');
-            final installed = p['installed'] == true;
-            final connected = p['connected'] == true;
-            final connStatus = (p['connectionStatus'] ?? '').toString().toLowerCase();
-            final authKind = (p['authKind'] ?? '').toString().toLowerCase();
-            final PluginConnectionState state;
-            if (!installed) {
-              state = PluginConnectionState.notInstalled;
-            } else if (connected || connStatus == 'ready') {
-              state = PluginConnectionState.connected;
-            } else if (connStatus == 'revoked' || connStatus == 'error') {
-              state = PluginConnectionState.expired;
-            } else if (authKind == 'qr' && (connStatus == 'needs_auth' || connStatus == 'disconnected')) {
-              state = PluginConnectionState.needsScan;
-            } else {
-              state = PluginConnectionState.installed;
-            }
-            final connCount = (p['connectionCount'] as num?)?.toInt() ?? (connected ? 1 : 0);
-            final toolCount = (p['toolCount'] as num?)?.toInt();
-            final hasStorage = p['hasStorage'] == true;
-            final source = (p['source'] ?? 'marketplace').toString();
-            final author = _parseAuthor(authorRaw);
-            final thirdParty = p['thirdParty'] is bool
-                ? p['thirdParty'] == true
-                : (source != 'marketplace' || (author != null && author.toLowerCase() != 'botseat'));
-            return PluginItem(
-              id: key,
-              name: name,
-              description: desc,
-              category: rawCat,
-              state: state,
-              accounts: connCount,
-              toolsCount: toolCount,
-              featured: p['featured'] == true,
-              publisher: publisher,
-              iconKey: _pluginIconKey(key, rawCat.en, hasStorage) ?? 'puzzle',
-              thirdParty: thirdParty,
-              author: author,
-              source: source,
-              logoUrl: p['logoUrl']?.toString(),
-              version: p['version']?.toString(),
-              authKind: p['authKind']?.toString(),
-            );
-          }(),
+        for (final p in list.whereType<Map>()) parsePluginCard(p),
       ];
       controller.applyPlugins(plugins);
       controller.updateSettings(
@@ -2950,6 +2952,13 @@ class LiveBackendService extends ChangeNotifier {
     String? clientSecret,
   }) async {
     String? opt(String? v) => (v == null || v.trim().isEmpty) ? null : v.trim();
+    // Persist owner credentials so later Pipedream apps (and the online market) reuse them.
+    final creds = <String, Object?>{
+      if (opt(projectId) != null) 'projectId': opt(projectId),
+      if (opt(clientId) != null) 'clientId': opt(clientId),
+      if (opt(clientSecret) != null) 'clientSecret': opt(clientSecret),
+    };
+    if (creds.isNotEmpty) await saveManagedCatalogConfig(<String, Object?>{'pipedream': creds});
     await ffi.apiRequest(
       method: 'POST',
       apiPath: '/api/v0/plugins/managed-catalog/pipedream/connect',
@@ -2965,6 +2974,12 @@ class LiveBackendService extends ChangeNotifier {
 
   /// Connects Composio (`POST /api/v0/plugins/managed-catalog/composio/connect`).
   Future<void> connectComposio({required String mode, String? apiKey, String? mcpUrl}) async {
+    // Persist the API key and mode so later Composio connects reuse them.
+    if (apiKey != null && apiKey.trim().isNotEmpty) {
+      await saveManagedCatalogConfig(<String, Object?>{
+        'composio': <String, Object?>{'mode': mode, 'apiKey': apiKey.trim()},
+      });
+    }
     await ffi.apiRequest(
       method: 'POST',
       apiPath: '/api/v0/plugins/managed-catalog/composio/connect',
