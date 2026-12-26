@@ -30,6 +30,7 @@ switch ($architecture) {
 
 $repository = if ($env:BOTSEAT_REPOSITORY) { $env:BOTSEAT_REPOSITORY } else { "jingyi0605/BotSeat" }
 $requestedVersion = if ($env:BOTSEAT_VERSION) { $env:BOTSEAT_VERSION } else { "latest" }
+$updateChannel = if ($env:BOTSEAT_UPDATE_CHANNEL) { $env:BOTSEAT_UPDATE_CHANNEL.ToLowerInvariant() } else { "stable" }
 $releaseBaseOverride = $env:BOTSEAT_RELEASE_BASE_URL
 
 if ($releaseBaseOverride) {
@@ -37,8 +38,26 @@ if ($releaseBaseOverride) {
   $releaseTag = if ($requestedVersion -eq "latest") { "custom" } elseif ($requestedVersion.StartsWith("v")) { $requestedVersion } else { "v$requestedVersion" }
 } else {
   if ($requestedVersion -eq "latest") {
-    try { $releaseTag = (Invoke-RestMethod "https://api.github.com/repos/$repository/releases/latest").tag_name }
-    catch { Fail "no public BotSeat release is available yet. Check your connection or set BOTSEAT_VERSION." }
+    if ($updateChannel -eq "beta") {
+      try {
+        $releases = Invoke-RestMethod "https://api.github.com/repos/$repository/releases?per_page=20"
+        $candidate = $releases | Where-Object { -not $_.draft -and $_.tag_name -match '^v[0-9]+\.[0-9]+\.[0-9]+' } | Select-Object -First 1
+        if (-not $candidate -or -not $candidate.tag_name) { Fail "no beta BotSeat release (vX.Y.Z*) was found on GitHub." }
+        $releaseTag = $candidate.tag_name
+      } catch {
+        Fail "could not look up beta BotSeat releases on GitHub. Check your connection or set BOTSEAT_VERSION."
+      }
+    } else {
+      try {
+        $latestTag = (Invoke-RestMethod "https://api.github.com/repos/$repository/releases/latest").tag_name
+        if (-not $latestTag -or $latestTag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+') {
+          Fail "latest GitHub release tag '$latestTag' is not a vX.Y.Z server release."
+        }
+        $releaseTag = $latestTag
+      } catch {
+        Fail "no public stable BotSeat release is available yet. Set BOTSEAT_UPDATE_CHANNEL=beta or BOTSEAT_VERSION=v0.1.0-beta.2 to install a beta release."
+      }
+    }
   } else {
     $releaseTag = if ($requestedVersion.StartsWith("v")) { $requestedVersion } else { "v$requestedVersion" }
   }

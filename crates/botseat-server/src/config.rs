@@ -68,6 +68,7 @@ pub struct ServerConfig {
     pub maximum_client_version_exclusive: String,
     pub recommended_client_version: String,
     pub default_update_channel: String,
+    pub update_state_dir: PathBuf,
     pub enterprise_policy_state: SpacePolicyState,
     pub extra_mandatory_client_capabilities: Vec<String>,
     pub cookie_secure: bool,
@@ -168,22 +169,32 @@ impl ServerConfig {
             .unwrap_or(false);
 
         let release_version = env_non_empty("BOTSEAT_RELEASE_VERSION")
+            .or_else(|| env_non_empty("BOTSEAT_VERSION"))
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+
+        let (default_min_client, default_max_client) =
+            default_compatibility_window(&release_version);
 
         let api_protocol_version =
             env_non_empty("BOTSEAT_API_PROTOCOL_VERSION").unwrap_or_else(|| "0".to_owned());
-        let minimum_client_version =
-            env_non_empty("BOTSEAT_MINIMUM_CLIENT_VERSION").unwrap_or_else(|| "0.1.0".to_owned());
+        let minimum_client_version = env_non_empty("BOTSEAT_MINIMUM_CLIENT_VERSION")
+            .or_else(|| env_non_empty("BOTSEAT_MIN_CLIENT_VERSION"))
+            .unwrap_or(default_min_client);
         let maximum_client_version_exclusive =
             env_non_empty("BOTSEAT_MAXIMUM_CLIENT_VERSION_EXCLUSIVE")
-                .unwrap_or_else(|| "2.0.0".to_owned());
+                .or_else(|| env_non_empty("BOTSEAT_MAX_CLIENT_VERSION_EXCLUSIVE"))
+                .unwrap_or(default_max_client);
         let recommended_client_version = env_non_empty("BOTSEAT_RECOMMENDED_CLIENT_VERSION")
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+            .unwrap_or_else(|| release_version.clone());
 
         let default_update_channel = std::env::var("BOTSEAT_UPDATE_CHANNEL")
             .ok()
             .filter(|s| matches!(s.as_str(), "stable" | "beta"))
             .unwrap_or_else(|| "stable".to_owned());
+
+        let update_state_dir = env_non_empty("BOTSEAT_UPDATE_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_parent.clone());
 
         let cookie_secure = std::env::var("BOTSEAT_COOKIE_SECURE")
             .ok()
@@ -231,6 +242,7 @@ impl ServerConfig {
             maximum_client_version_exclusive,
             recommended_client_version,
             default_update_channel,
+            update_state_dir,
             enterprise_policy_state,
             extra_mandatory_client_capabilities: Vec::new(),
             cookie_secure,
@@ -246,6 +258,10 @@ impl ServerConfig {
             .unwrap_or_else(|| asset_root.clone());
         let plugin_state_root = data_parent.join("plugin-state");
         let plugin_media_root = data_parent.join("plugin-media");
+        let release_version = env!("CARGO_PKG_VERSION").to_owned();
+        let (minimum_client_version, maximum_client_version_exclusive) =
+            default_compatibility_window(&release_version);
+        let update_state_dir = asset_root.join(".update-state");
         Self {
             host: "127.0.0.1".to_owned(),
             port: 0,
@@ -285,12 +301,13 @@ impl ServerConfig {
             plugin_media_root,
             web_root: None,
             location_enabled: true,
-            release_version: "0.1.0".to_owned(),
+            recommended_client_version: release_version.clone(),
+            release_version,
             api_protocol_version: "0".to_owned(),
-            minimum_client_version: "0.1.0".to_owned(),
-            maximum_client_version_exclusive: "2.0.0".to_owned(),
-            recommended_client_version: "0.1.0".to_owned(),
+            minimum_client_version,
+            maximum_client_version_exclusive,
             default_update_channel: "stable".to_owned(),
+            update_state_dir,
             enterprise_policy_state: SpacePolicyState::Active,
             extra_mandatory_client_capabilities: Vec::new(),
             cookie_secure: false,
@@ -358,6 +375,22 @@ impl ServerConfig {
             hub_instance_token: self.space_env.hub_instance_token.clone(),
             policy_ttl_ms: self.enterprise_plugin_policy_ttl_ms,
         }
+    }
+}
+
+/// Compute the default client compatibility window `[X.Y.0-0, X.(Y+1).0-0)` for a release.
+///
+/// Prereleases of a minor line sort below `X.Y.0` (`0.1.0-beta.1 < 0.1.0`), so the lower bound
+/// must be `X.Y.0-0` to avoid rejecting clients running prereleases of the same minor line.
+pub fn default_compatibility_window(release_version: &str) -> (String, String) {
+    let cleaned = release_version.trim().trim_start_matches(['v', 'V']);
+    if let Ok(parsed) = semver::Version::parse(cleaned) {
+        (
+            format!("{}.{}.0-0", parsed.major, parsed.minor),
+            format!("{}.{}.0-0", parsed.major, parsed.minor + 1),
+        )
+    } else {
+        (release_version.to_owned(), release_version.to_owned())
     }
 }
 

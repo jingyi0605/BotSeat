@@ -163,6 +163,20 @@ async fn health_chaos_version_update_auth_and_single_snapshot_bootstrap() {
     assert_eq!(ok_chan.status(), StatusCode::OK);
     assert_eq!(response_json(ok_chan).await["updateChannel"], "beta");
 
+    // Bring host UpdateAgent online via initial heartbeat before queuing update
+    let online_hb = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/internal/system/update-agent")
+                .header(header::AUTHORIZATION, "Bearer test-control-token-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({}).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(online_hb.status(), StatusCode::OK);
+
     let queued = app
         .send(
             Request::builder()

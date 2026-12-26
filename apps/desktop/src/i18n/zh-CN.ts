@@ -1752,6 +1752,17 @@ export const ZH_CN = {
   settingsUpdatesServerTriggerBtn: "触发服务端更新",
   settingsUpdatesServerAgentOnline: "更新代理在线",
   settingsUpdatesServerAgentOffline: "未检测到宿主更新代理",
+  settingsUpdatesServerUpToDate: "服务端已是最新版本",
+  settingsUpdatesServerTargetAvailable: "可更新至版本：",
+  settingsUpdatesServerBusyHint: "仍有机器人正在执行任务，完成后可开始更新：",
+  settingsUpdatesServerReconnecting: "服务端重启中，正在自动重连…",
+  settingsUpdatesServerSafeToClose: "现在可安全关闭桌面端，服务端更新将在后台继续执行。",
+  settingsUpdatesServerRollingBack: "健康验证失败，正在自动回滚至上一版本…",
+  settingsUpdatesStepPrepare: "准备",
+  settingsUpdatesStepDownload: "下载",
+  settingsUpdatesStepBackup: "备份",
+  settingsUpdatesStepRestart: "重启",
+  settingsUpdatesStepVerify: "验证",
 
   // Sidebar Footer Connect Apps & Inline @ Mention / Skill Picker
   connectAppsBtn: "连接应用",

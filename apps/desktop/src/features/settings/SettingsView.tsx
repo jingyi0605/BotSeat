@@ -359,7 +359,7 @@ export function SettingsView({
                   isHostedWeb={isHostedWeb}
                   isEnterprise={isEnterprise}
                   serverInstanceVersion={
-                    settings?.serverRuntime?.instanceVersion ?? "v0.1.0"
+                    settings?.serverRuntime?.instanceVersion ?? "v0.1.0-beta.2"
                   }
                   bridge={bridge}
                 />

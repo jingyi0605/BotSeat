@@ -1454,7 +1454,7 @@ export const hostBridge: HostBridge = {
       );
     }
     return {
-      currentVersion: "0.1.0",
+      currentVersion: "0.1.0-beta.2",
       track: "stable",
       configured: false,
       endpoint: null,
@@ -1475,7 +1475,7 @@ export const hostBridge: HostBridge = {
       return invoke<DesktopUpdateCheckView>("desktop_update_check", { trackOverride });
     }
     return {
-      currentVersion: "0.1.0",
+      currentVersion: "0.1.0-beta.2",
       track: trackOverride ?? "stable",
       available: false,
       notesTruncated: false,

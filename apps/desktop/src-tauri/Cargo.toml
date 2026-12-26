@@ -2,7 +2,7 @@
 
 [package]
 name = "botseat-desktop"
-version = "0.1.0"
+version = "0.1.0-beta.2"
 description = "BotSeat Lightweight Desktop Client (Tauri v2 + Liquid Glass)"
 authors = ["BotSeat Contributors"]
 edition = "2024"
@@ -31,6 +31,7 @@ tauri-plugin-global-shortcut = "2"
 tauri-plugin-updater = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 sha2 = "0.10"
 hex = "0.4"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }

@@ -24,7 +24,10 @@ use crate::control_api::ControlApiClient;
 use crate::engine::managed::ensure_managed_engine_assets;
 use crate::engine::{
     EngineState, default_memory_limits, default_worker_concurrency, detect_host_resources,
-    native::{ensure_native_postgres_ready, start_native_daemon, stop_native_daemon_only},
+    native::{
+        ensure_native_daemon_installed, ensure_native_postgres_ready, start_native_daemon,
+        stop_native_daemon_only,
+    },
     provider_for_kind, resolve_engine_provider_for_sandbox,
 };
 use crate::errors::{CliError, CliResult, DeployErrorCode};
@@ -364,49 +367,87 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
             resolved.db_mode.as_str().to_owned(),
         );
         apply_sandbox_provider_to_env(&mut env_map, sandbox_provider);
-        let _ =
-            ensure_native_postgres_ready(&ctx.paths, &mut env_map, &ctx.env, ctx.runner.as_ref())?;
-        write_env_file(&ctx.paths.env_file(), &env_map)?;
-
-        let mut manifest = prior_manifest.unwrap_or_else(|| {
-            InstallationManifest::new(
-                &version,
+        let force_daemon_dl = prior_manifest
+            .as_ref()
+            .is_some_and(|m| m.version != version);
+        let native_res: CliResult<()> = async {
+            let _ = ensure_native_daemon_installed(
+                &ctx.paths,
                 repo,
-                "native://local",
-                project_name,
-                provider.kind(),
+                &version,
+                release_base_override,
+                args.allow_unsigned,
+                force_daemon_dl,
+                &ctx.env,
             )
-        });
-        manifest.version = version.clone();
-        manifest.updated_at = chrono::Utc::now().to_rfc3339();
-        manifest.write(&ctx.paths.manifest_file())?;
+            .await?;
+            let _ = ensure_native_postgres_ready(
+                &ctx.paths,
+                &mut env_map,
+                &ctx.env,
+                ctx.runner.as_ref(),
+            )?;
+            write_env_file(&ctx.paths.env_file(), &env_map)?;
 
-        let _ = start_native_daemon(&ctx.paths, &env_map, &ctx.env)?;
-        let _ = crate::commands::autostart::apply_native_autostart(ctx, true);
+            let mut manifest = prior_manifest.clone().unwrap_or_else(|| {
+                InstallationManifest::new(
+                    &version,
+                    repo,
+                    "native://local",
+                    project_name,
+                    provider.kind(),
+                )
+            });
+            manifest.version = version.clone();
+            manifest.updated_at = chrono::Utc::now().to_rfc3339();
+            manifest.write(&ctx.paths.manifest_file())?;
 
-        let token = env_map
-            .get("BOTSEAT_CONTROL_TOKEN")
-            .cloned()
-            .unwrap_or_default();
-        let client = match &ctx.control_base_url_override {
-            Some(u) => ControlApiClient::with_base_url(u, token, Duration::from_secs(5))?,
-            None => ControlApiClient::new(initial_api_port, token, Duration::from_secs(5))?,
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Ok(h) = client.health().await
-                && h.status.eq_ignore_ascii_case("ready")
-            {
-                break;
+            let _ = start_native_daemon(&ctx.paths, &env_map, &ctx.env)?;
+            let _ = crate::commands::autostart::apply_native_autostart(ctx, true);
+
+            let token = env_map
+                .get("BOTSEAT_CONTROL_TOKEN")
+                .cloned()
+                .unwrap_or_default();
+            let client = match &ctx.control_base_url_override {
+                Some(u) => ControlApiClient::with_base_url(u, token, Duration::from_secs(5))?,
+                None => ControlApiClient::new(initial_api_port, token, Duration::from_secs(5))?,
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Ok(h) = client.health().await
+                    && h.status.eq_ignore_ascii_case("ready")
+                {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(CliError::new(
+                        DeployErrorCode::HealthTimeout,
+                        "Native BotSeat daemon started, but /api/v0/health did not become ready within 30s.",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(CliError::new(
-                    DeployErrorCode::HealthTimeout,
-                    "Native BotSeat daemon started, but /api/v0/health did not become ready within 30s.",
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            Ok(())
         }
+        .await;
+
+        if let Err(err) = native_res {
+            if let Some(b) = prior_env_bytes {
+                let _ = write_atomic_0600(&ctx.paths.env_file(), &b);
+            }
+            if let Some(b) = prior_manifest_bytes {
+                let _ = write_atomic_0600(&ctx.paths.manifest_file(), &b);
+            }
+            return Err(err);
+        }
+
+        crate::update::agent::install_update_agent_service(
+            &ctx.paths,
+            &ctx.env,
+            ctx.runner.as_ref(),
+            ctx.manage_os_services,
+        );
         return Ok(format!(
             "Installed BotSeat {version} natively (engine=native, sandbox={}, url=http://127.0.0.1:{initial_api_port}).",
             sandbox_provider.as_str()
@@ -658,6 +699,13 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         }
         return Err(err);
     }
+
+    crate::update::agent::install_update_agent_service(
+        &ctx.paths,
+        &ctx.env,
+        ctx.runner.as_ref(),
+        ctx.manage_os_services,
+    );
 
     Ok(format!(
         "Installed BotSeat {version} into {} (project `{project_name}`, engine `{}`, sandbox `{}`).",

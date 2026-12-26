@@ -140,6 +140,9 @@ impl AppState {
             Arc::clone(&host_bridge),
         ));
         voice.spawn_expiry_sweeper(shutdown.clone());
+        let update_state = Arc::new(UpdateOrchestrationState::with_state_dir(
+            config.update_state_dir.clone(),
+        ));
         Self {
             pool,
             config,
@@ -150,7 +153,7 @@ impl AppState {
             shadow_sessions: Arc::new(ShadowSessionCache::new()),
             live_sessions: Arc::new(LiveSessionRegistry::new()),
             bootstrap_flight: Arc::new(BootstrapSingleFlight::new()),
-            update_state: Arc::new(UpdateOrchestrationState::new()),
+            update_state,
             assets,
             computer,
             approval_ports: Arc::new(DefaultPanelApprovalPorts),

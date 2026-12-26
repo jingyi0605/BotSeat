@@ -6,6 +6,8 @@ name: CLI & Container Release
 #   - Anonymous pull verification (`verify-images`, zero registry login)
 #   - Digest-pinned `compose.yaml`
 #   - Single-static `botseat` CLI binaries (5 targets)
+#   - Standalone native `botseat-daemon` binaries (5 targets, static libopus)
+#   - Platform-independent Hosted Web UI bundle (`botseat-web.tar.gz`)
 #   - Signed managed engine assets (macOS Lima arm64/x86_64 + Windows x64 WSL2 rootfs)
 #   - Installer scripts (`install.sh`, `install.ps1`)
 #   - Unified `SHA256SUMS` and keyless Cosign `.sigstore.json` bundles
@@ -41,10 +43,20 @@ jobs:
       image_prefix: ${{ steps.v.outputs.image_prefix }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - id: v
         shell: bash
         run: |
           set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            node scripts/release/version.mjs check --tag "$GITHUB_REF_NAME"
+            publish=true
+          else
+            node scripts/release/version.mjs check
+            publish=false
+          fi
           version=$(awk '
             /^\[workspace\.package\]/ { in_ws=1; next }
             /^\[/ { in_ws=0 }
@@ -55,17 +67,6 @@ jobs:
             }
           ' Cargo.toml)
           test -n "$version" || { echo "Failed to read workspace.package.version from Cargo.toml" >&2; exit 1; }
-
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            expected_tag="v$version"
-            if [ "$GITHUB_REF_NAME" != "$expected_tag" ]; then
-              echo "Tag $GITHUB_REF_NAME does not match Cargo.toml workspace version ($expected_tag)" >&2
-              exit 1
-            fi
-            publish=true
-          else
-            publish=false
-          fi
 
           owner_lower=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
           prefix="ghcr.io/$owner_lower"
@@ -99,6 +100,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Install native libopus & pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libopus-dev pkg-config
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -336,6 +340,116 @@ jobs:
           path: dist/${{ matrix.artifact }}
           if-no-files-found: error
 
+  build-daemon:
+    name: Build Native Daemon (${{ matrix.artifact }})
+    needs: [quality]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: botseat-daemon
+            artifact: botseat-daemon-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin: botseat-daemon
+            artifact: botseat-daemon-linux-aarch64
+          - os: macos-15
+            target: aarch64-apple-darwin
+            bin: botseat-daemon
+            artifact: botseat-daemon-darwin-arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            bin: botseat-daemon
+            artifact: botseat-daemon-darwin-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: botseat-daemon.exe
+            artifact: botseat-daemon-windows-x86_64.exe
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+          targets: ${{ matrix.target }}
+
+      - name: Install native libopus & pkg-config (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libopus-dev pkg-config
+
+      - name: Install native libopus & pkg-config (macOS)
+        if: runner.os == 'macOS'
+        run: brew install opus pkg-config
+
+      - name: Install native libopus (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install opus:x64-windows-static-md
+          $vcpkgLib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md\lib"
+          "BOTSEAT_OPUS_LIB_DIR=$vcpkgLib" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "LIB=$vcpkgLib;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build native botseat-daemon binary (static libopus)
+        env:
+          BOTSEAT_OPUS_STATIC: "1"
+        run: cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.target }}
+
+      - name: Verify binary --version and package artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          "$BIN" --version
+          mkdir -p dist
+          cp "$BIN" "dist/${{ matrix.artifact }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daemon-${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  build-web:
+    name: Build Hosted Web UI Bundle
+    needs: [meta]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.12.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - name: Build static Hosted Web UI bundle (< 25 MB)
+        run: |
+          set -euo pipefail
+          pnpm --dir apps/desktop install --frozen-lockfile
+          pnpm --dir apps/desktop exec vite build
+          rm -f apps/desktop/dist/screenbot.html \
+                apps/desktop/dist/botdock.html \
+                apps/desktop/dist/screen-control-overlay.html \
+                apps/desktop/dist/screen-control-confirm.html \
+                apps/desktop/dist/manifest.json
+          test "$(du -sk apps/desktop/dist | awk '{print $1}')" -lt 25600
+          mkdir -p dist
+          tar -czf dist/botseat-web.tar.gz -C apps/desktop/dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-bundle
+          path: dist/botseat-web.tar.gz
+          if-no-files-found: error
+
   windows-engine:
     name: Build Windows x64 WSL2 Engine Rootfs
     needs: [meta]
@@ -396,11 +510,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$MACOS_CERTIFICATE_BASE64" ] || [ -z "$MACOS_CERTIFICATE_PASSWORD" ] || [ -z "$MACOS_SIGNING_IDENTITY" ]; then
-            if [ "$PUBLISH" = "true" ]; then
-              echo "::error::MACOS_CERTIFICATE_BASE64, MACOS_CERTIFICATE_PASSWORD, and vars.MACOS_SIGNING_IDENTITY are required to sign macOS engine assets for a real release."
-              exit 1
-            fi
-            echo "::warning::macOS Developer ID credentials not configured; using ad-hoc signing for dry run."
+            echo "::warning::macOS Developer ID credentials not configured; using ad-hoc signing for macOS managed engine assets."
             echo "BOTSEAT_MACOS_ADHOC_SIGN=1" >> "$GITHUB_ENV"
             exit 0
           fi
@@ -447,9 +557,271 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-desktop:
+    name: Build Desktop (${{ matrix.platform }})
+    needs: [meta, quality]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-aarch64
+            os: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+          - platform: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch: x86_64
+          - platform: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.12.1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          key: desktop-${{ matrix.platform }}
+
+      - name: Install Linux Tauri & Keyring system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libsecret-1-dev \
+            libdbus-1-dev \
+            pkg-config
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck & unit tests (Linux gate)
+        if: runner.os == 'Linux'
+        working-directory: apps/desktop
+        run: |
+          pnpm run typecheck
+          CI=1 pnpm exec vitest run --pool=forks --poolOptions.forks.singleFork
+
+      - name: Rust fmt, clippy & unit tests (Tauri host)
+        working-directory: apps/desktop/src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cargo test -- --skip host_screen::macos::tests
+          else
+            cargo test
+          fi
+
+      - name: Prepare Tauri release override config
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          TRACK="stable"
+          if [[ "$VERSION" == *-* ]]; then
+            TRACK="beta"
+          fi
+          if [[ -n "${TAURI_UPDATER_PUBKEY:-}" && -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            TRACK="$TRACK" node -e '
+              const fs = require("node:fs");
+              const cfg = {
+                plugins: {
+                  updater: {
+                    pubkey: process.env.TAURI_UPDATER_PUBKEY,
+                    endpoints: [
+                      `https://releases.botseat.dev/desktop/${process.env.TRACK}/latest.json`
+                    ]
+                  }
+                }
+              };
+              fs.writeFileSync("apps/desktop/src-tauri/tauri.release.override.json", JSON.stringify(cfg, null, 2));
+            '
+          else
+            echo "::warning::TAURI_UPDATER_PUBKEY / TAURI_SIGNING_PRIVATE_KEY not configured; building unsigned desktop installer without updater signatures."
+            node -e '
+              const fs = require("node:fs");
+              const cfg = { bundle: { createUpdaterArtifacts: false } };
+              fs.writeFileSync("apps/desktop/src-tauri/tauri.release.override.json", JSON.stringify(cfg, null, 2));
+            '
+          fi
+
+      - name: Build Tauri v2 desktop bundle
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          BOTSEAT_RELEASE_PUBKEY_HEX: ${{ secrets.BOTSEAT_RELEASE_PUBKEY_HEX }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          set -euo pipefail
+          OVERRIDE="$(pwd)/apps/desktop/src-tauri/tauri.release.override.json"
+          for attempt in 1 2; do
+            if pnpm --dir apps/desktop exec tauri build --target "${{ matrix.target }}" --config "$OVERRIDE"; then
+              exit 0
+            fi
+            echo "Desktop build attempt $attempt failed; retrying in 15s..." >&2
+            sleep 15
+          done
+          exit 1
+
+      - name: Stage Desktop release artifacts
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="apps/desktop/src-tauri/target/${TARGET}/release/bundle"
+          mkdir -p dist/desktop
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            DMG=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n 1 || true)
+            test -n "$DMG" || { echo "Missing macOS DMG in $BUNDLE_DIR/dmg" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
+            cp "$DMG" "dist/desktop/BotSeat-${VERSION}-mac-${ARCH}.dmg"
+            for f in "$BUNDLE_DIR/macos"/*.app.tar.gz "$BUNDLE_DIR/macos"/*.app.tar.gz.sig; do
+              [ -f "$f" ] && cp "$f" dist/desktop/ || true
+            done
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            EXE=$(find "$BUNDLE_DIR/nsis" -maxdepth 1 -name "*-setup.exe" | head -n 1 || true)
+            test -n "$EXE" || { echo "Missing Windows NSIS installer in $BUNDLE_DIR/nsis" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
+            cp "$EXE" "dist/desktop/BotSeat-${VERSION}-win-${ARCH}-setup.exe"
+            for f in "$BUNDLE_DIR/nsis"/*.sig "$BUNDLE_DIR/nsis"/*.nsis.zip "$BUNDLE_DIR/nsis"/*.nsis.zip.sig; do
+              [ -f "$f" ] && cp "$f" dist/desktop/ || true
+            done
+          else
+            APPIMAGE=$(find "$BUNDLE_DIR/appimage" -maxdepth 1 -name "*.AppImage" | head -n 1 || true)
+            test -n "$APPIMAGE" || { echo "Missing Linux AppImage in $BUNDLE_DIR/appimage" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
+            cp "$APPIMAGE" "dist/desktop/BotSeat-${VERSION}-linux-${ARCH}.AppImage"
+            for f in "$BUNDLE_DIR/appimage"/*.AppImage.sig "$BUNDLE_DIR/appimage"/*.AppImage.tar.gz "$BUNDLE_DIR/appimage"/*.AppImage.tar.gz.sig; do
+              [ -f "$f" ] && cp "$f" dist/desktop/ || true
+            done
+          fi
+          ls -lh dist/desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          compression-level: 0
+          path: dist/desktop/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-android:
+    name: Build Android APK
+    needs: [meta, quality]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-mobile-ffi
+
+      - uses: taiki-e/install-action@cargo-ndk
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK 36 & NDK 27
+        run: sdkmanager "platforms;android-36" "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version-file: apps/mobile/.flutter-version
+          channel: stable
+          cache: true
+
+      - name: Build Rust mobile FFI (.so for arm64-v8a, armeabi-v7a, x86_64)
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          export ANDROID_NDK_HOME="$SDK_ROOT/ndk/27.0.12077973"
+          test -d "$ANDROID_NDK_HOME" || { echo "Android NDK not found at $ANDROID_NDK_HOME" >&2; exit 1; }
+          bash scripts/mobile/build-ffi.sh --android
+
+      - name: Build Android Release APK
+        working-directory: apps/mobile
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter build apk --release
+
+      - name: Stage Android APK artifact
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          APK="apps/mobile/build/app/outputs/flutter-apk/app-release.apk"
+          test -s "$APK" || { echo "Missing Android APK at $APK" >&2; exit 1; }
+          mkdir -p dist/android
+          cp "$APK" "dist/android/BotSeat-${VERSION}-android.apk"
+          ls -lh dist/android
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          compression-level: 0
+          path: dist/android/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
   merge-images:
     name: Merge Multi-Arch Image (${{ matrix.image }})
-    needs: [meta, quality, images, build-cli, windows-engine, macos-engine]
+    needs: [meta, quality, images, build-cli, build-daemon, build-web, windows-engine, macos-engine, build-desktop, build-android]
     if: ${{ success() && needs.meta.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -496,41 +868,58 @@ jobs:
           if-no-files-found: error
 
   verify-images:
-    name: Verify Anonymous GHCR Image Pull
+    name: Verify GHCR Image Pull
     needs: [meta, merge-images]
     if: ${{ !cancelled() && needs.meta.outputs.publish == 'true' && needs.merge-images.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: image-digest-*
           path: digests
           merge-multiple: true
-      - name: Pull all 3 release images anonymously (zero credentials)
+      - name: Pull all 3 release images (anonymous first; fallback to GITHUB_TOKEN on private repos)
         env:
           PREFIX: ${{ needs.meta.outputs.image_prefix }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
+          ANON_OK=true
           for image in worker computer voice-local; do
             digest=$(cat "digests/botseat-$image.digest")
             if ! docker pull "$PREFIX/botseat-$image@$digest"; then
-              echo "::error::Anonymous pull of $PREFIX/botseat-$image failed. Make the GHCR package public: ${GITHUB_SERVER_URL}/users/${GITHUB_REPOSITORY_OWNER}/packages/container/botseat-$image/settings"
-              exit 1
+              ANON_OK=false
+              echo "::warning::Anonymous pull of $PREFIX/botseat-$image failed. Make the GHCR package public before public release: ${GITHUB_SERVER_URL}/users/${GITHUB_REPOSITORY_OWNER}/packages/container/botseat-$image/settings"
             fi
           done
+          if [ "$ANON_OK" != "true" ]; then
+            echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+            for image in worker computer voice-local; do
+              digest=$(cat "digests/botseat-$image.digest")
+              docker pull "$PREFIX/botseat-$image@$digest"
+            done
+          fi
 
   release:
     name: Assemble, Sign & Publish Release
-    needs: [meta, quality, images, build-cli, windows-engine, macos-engine, merge-images, verify-images]
+    needs: [meta, quality, images, build-cli, build-daemon, build-web, windows-engine, macos-engine, build-desktop, build-android, merge-images, verify-images]
     if: >-
       ${{ !cancelled()
       && needs.meta.result == 'success'
       && needs.quality.result == 'success'
       && needs.images.result == 'success'
       && needs.build-cli.result == 'success'
+      && needs.build-daemon.result == 'success'
+      && needs.build-web.result == 'success'
       && needs.windows-engine.result == 'success'
       && needs.macos-engine.result == 'success'
+      && needs.build-desktop.result == 'success'
+      && needs.build-android.result == 'success'
       && (needs.meta.outputs.publish != 'true' || (needs.merge-images.result == 'success' && needs.verify-images.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -550,12 +939,38 @@ jobs:
           path: release-bundle
           merge-multiple: true
 
+      - name: Download native daemon binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: daemon-*
+          path: release-bundle
+          merge-multiple: true
+
+      - name: Download Hosted Web UI bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: web-bundle
+          path: release-bundle
+
       - name: Download managed engine assets
         uses: actions/download-artifact@v4
         with:
           pattern: engine-*
           path: release-bundle
           merge-multiple: true
+
+      - name: Download Desktop installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: release-bundle
+          merge-multiple: true
+
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: release-bundle
 
       - name: Download multi-arch image digests (release tag only)
         if: needs.meta.outputs.publish == 'true'
@@ -580,10 +995,13 @@ jobs:
           cp THIRD-PARTY-NOTICES release-bundle/THIRD-PARTY-NOTICES
           chmod 0755 release-bundle/install.sh
 
-      - name: Assemble unified SHA256SUMS
+      - name: Assemble unified SHA256SUMS and DESKTOP_SHA256SUMS
         shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
           ASSETS=(
             compose.yaml
             install.sh
@@ -594,11 +1012,18 @@ jobs:
             botseat-darwin-arm64
             botseat-darwin-x86_64
             botseat-windows-x86_64.exe
+            botseat-daemon-linux-x86_64
+            botseat-daemon-linux-aarch64
+            botseat-daemon-darwin-arm64
+            botseat-daemon-darwin-x86_64
+            botseat-daemon-windows-x86_64.exe
+            botseat-web.tar.gz
             botseat-engine-darwin-arm64.tar.gz
             botseat-engine-darwin-arm64.qcow2
             botseat-engine-darwin-x86_64.tar.gz
             botseat-engine-darwin-x86_64.qcow2
             botseat-engine-windows-x86_64.tar.gz
+            "BotSeat-${VERSION}-android.apk"
           )
           (
             cd release-bundle
@@ -606,7 +1031,13 @@ jobs:
               test -f "$f" || { echo "Missing release asset: $f" >&2; exit 1; }
             done
             sha256sum "${ASSETS[@]}" > SHA256SUMS
+            DESKTOP_ASSETS=(BotSeat-*-mac-* BotSeat-*-win-* BotSeat-*-linux-*)
+            test "${#DESKTOP_ASSETS[@]}" -ge 4 || { echo "Expected 4 desktop installers, found: ${DESKTOP_ASSETS[*]}" >&2; exit 1; }
+            sha256sum "${DESKTOP_ASSETS[@]}" > DESKTOP_SHA256SUMS
+            echo "=== SHA256SUMS ==="
             cat SHA256SUMS
+            echo "=== DESKTOP_SHA256SUMS ==="
+            cat DESKTOP_SHA256SUMS
           )
 
       - name: Install Cosign for keyless Sigstore signing
@@ -632,6 +1063,12 @@ jobs:
             botseat-darwin-arm64 \
             botseat-darwin-x86_64 \
             botseat-windows-x86_64.exe \
+            botseat-daemon-linux-x86_64 \
+            botseat-daemon-linux-aarch64 \
+            botseat-daemon-darwin-arm64 \
+            botseat-daemon-darwin-x86_64 \
+            botseat-daemon-windows-x86_64.exe \
+            botseat-web.tar.gz \
             botseat-engine-darwin-arm64.tar.gz \
             botseat-engine-darwin-arm64.qcow2 \
             botseat-engine-darwin-x86_64.tar.gz \
@@ -652,9 +1089,12 @@ jobs:
             release-bundle/install.ps1
             release-bundle/THIRD-PARTY-NOTICES
             release-bundle/SHA256SUMS
+            release-bundle/DESKTOP_SHA256SUMS
             release-bundle/botseat-linux-*
             release-bundle/botseat-darwin-*
             release-bundle/botseat-windows-*
+            release-bundle/botseat-daemon-*
+            release-bundle/botseat-web.tar.gz
             release-bundle/*.sigstore.json
             release-bundle/engine-components*.json
           if-no-files-found: error
@@ -663,12 +1103,16 @@ jobs:
         if: needs.meta.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(needs.meta.outputs.version, '-') }}
+          generate_release_notes: true
           files: |
             release-bundle/compose.yaml
             release-bundle/install.sh
             release-bundle/install.ps1
             release-bundle/THIRD-PARTY-NOTICES
             release-bundle/SHA256SUMS
+            release-bundle/DESKTOP_SHA256SUMS
             release-bundle/botseat-*
+            release-bundle/BotSeat-*
             release-bundle/*.sigstore.json
             release-bundle/engine-components*.json

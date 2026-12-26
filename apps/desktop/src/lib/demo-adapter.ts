@@ -4674,10 +4674,10 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   async getSystemVersion(): Promise<SystemVersionView> {
     return {
       releaseVersion: this.settingsWorkspace.serverRuntime.instanceVersion,
-      apiProtocolVersion: "v0",
-      minimumClientVersion: "0.1.0",
-      maximumClientVersionExclusive: "1.0.0",
-      recommendedClientVersion: "0.1.0",
+      apiProtocolVersion: "0",
+      minimumClientVersion: "0.1.0-0",
+      maximumClientVersionExclusive: "0.2.0-0",
+      recommendedClientVersion: "0.1.0-beta.2",
       updateChannel: this.demoUpdateChannel,
       serverKind: this.spaceKind,
       instanceCapabilities: ["sse", "voice", "outcomes"],
@@ -4688,25 +4688,45 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     return {
       currentVersion: this.settingsWorkspace.serverRuntime.instanceVersion,
       agentAvailable: true,
+      updaterAvailable: true,
+      status: "ready",
+      targetVersion: null,
+      phase: null,
+      message: "Updates this connected server",
+      jobId: null,
+      safeToCloseDesktop: false,
       updateChannel: this.demoUpdateChannel,
       request: null,
     };
   }
 
-  async triggerSystemUpdate(): Promise<ServerUpdateView> {
+  async triggerSystemUpdate(targetVersion?: string): Promise<ServerUpdateView> {
+    const reqId = `upd-${Date.now().toString(36)}`;
     return {
       currentVersion: this.settingsWorkspace.serverRuntime.instanceVersion,
       agentAvailable: true,
+      updaterAvailable: true,
+      status: "updating",
+      targetVersion: targetVersion ?? null,
+      phase: "checking",
+      message: "Update requested. Waiting for the server updater…",
+      jobId: reqId,
+      safeToCloseDesktop: true,
       updateChannel: this.demoUpdateChannel,
       request: {
-        requestId: `upd-${Date.now().toString(36)}`,
+        requestId: reqId,
+        targetVersion: targetVersion ?? null,
         status: "queued",
-        phase: "pending",
-        message: "Update queued for host UpdateAgent",
+        phase: "checking",
+        message: "Update requested. Waiting for the server updater…",
         targetChannel: this.demoUpdateChannel,
         updatedAt: new Date().toISOString(),
       },
     };
+  }
+
+  async getBusyBots(): Promise<{ bots: [] }> {
+    return { bots: [] };
   }
 
   async getUpdateChannel(): Promise<{ channel: "stable" | "beta" }> {

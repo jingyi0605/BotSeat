@@ -578,9 +578,10 @@ class AppSettingsValues {
     this.imageGenerationEnabled = true,
     this.webSearchProviders = 3,
     this.tokenThisMonthLabel = '4.2M',
-    this.serverVersion = '0.9.2',
-    this.serverUpdateVersion = '0.9.3',
-    this.appVersion = '1.0.0 (68)',
+    this.serverVersion = '0.1.0-beta.2',
+    this.serverUpdateVersion = null,
+    this.updateChannel = 'stable',
+    this.appVersion = '0.1.0-beta.2 (68)',
     this.botNotifications = true,
     this.streamReplies = true,
     this.networkSharing = true,
@@ -599,7 +600,8 @@ class AppSettingsValues {
         tokenThisMonthLabel = '—',
         serverVersion = '—',
         serverUpdateVersion = null,
-        appVersion = '1.0.0 (68)',
+        updateChannel = 'stable',
+        appVersion = '0.1.0-beta.2 (68)',
         botNotifications = true,
         streamReplies = true,
         networkSharing = false,
@@ -615,6 +617,7 @@ class AppSettingsValues {
   final String tokenThisMonthLabel;
   final String serverVersion;
   final String? serverUpdateVersion;
+  final String updateChannel;
   final String appVersion;
   final bool botNotifications;
   final bool streamReplies;
@@ -632,6 +635,7 @@ class AppSettingsValues {
     String? tokenThisMonthLabel,
     String? serverVersion,
     String? serverUpdateVersion,
+    String? updateChannel,
     bool clearServerUpdateVersion = false,
     bool? botNotifications,
     bool? streamReplies,
@@ -649,6 +653,7 @@ class AppSettingsValues {
       tokenThisMonthLabel: tokenThisMonthLabel ?? this.tokenThisMonthLabel,
       serverVersion: serverVersion ?? this.serverVersion,
       serverUpdateVersion: clearServerUpdateVersion ? null : (serverUpdateVersion ?? this.serverUpdateVersion),
+      updateChannel: updateChannel ?? this.updateChannel,
       appVersion: appVersion,
       botNotifications: botNotifications ?? this.botNotifications,
       streamReplies: streamReplies ?? this.streamReplies,

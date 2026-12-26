@@ -110,6 +110,12 @@ pub async fn run_start(ctx: &CommandContext) -> CliResult<String> {
             manifest.updated_at = Utc::now().to_rfc3339();
             manifest.write(&ctx.paths.manifest_file())?;
         }
+        install_update_agent_service(
+            &ctx.paths,
+            &ctx.env,
+            ctx.runner.as_ref(),
+            ctx.manage_os_services,
+        );
         return Ok(format!(
             "BotSeat native service started (http://{bind_host}:{api_port})."
         ));

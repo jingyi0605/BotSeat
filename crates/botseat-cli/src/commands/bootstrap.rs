@@ -37,8 +37,8 @@ use crate::engine::managed::ensure_managed_engine_assets;
 use crate::engine::{
     EngineState, default_memory_limits, default_worker_concurrency, detect_host_resources,
     native::{
-        ensure_native_postgres_ready, run_native_owner_credentials, start_native_daemon,
-        stop_native_stack,
+        ensure_native_daemon_installed, ensure_native_postgres_ready, run_native_owner_credentials,
+        start_native_daemon, stop_native_stack,
     },
     resolve_engine_provider_for_sandbox,
 };
@@ -627,6 +627,9 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 if fresh_install {
                     created_files.push(ctx.paths.env_file());
                 }
+                let force_daemon_dl = existing_manifest
+                    .as_ref()
+                    .is_some_and(|m| m.version != version);
                 let mut manifest = existing_manifest.unwrap_or_else(|| {
                     InstallationManifest::new(
                         &version,
@@ -644,7 +647,7 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 }
                 emitter.emit_stage("database", "completed", "PostgreSQL 17 ready");
 
-                // Stage start: launch native botseat-daemon
+                // Stage start: ensure verified botseat-daemon is installed and launch it
                 current_stage = "start";
                 check_cancel(cancel_file.as_deref())?;
                 emitter.emit_stage(
@@ -655,6 +658,16 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                         sandbox_provider.as_str()
                     ),
                 );
+                let _ = ensure_native_daemon_installed(
+                    &ctx.paths,
+                    repo,
+                    &version,
+                    release_base_override,
+                    args.allow_unsigned,
+                    force_daemon_dl,
+                    &ctx.env,
+                )
+                .await?;
                 let _pid = start_native_daemon(&ctx.paths, &file_env, &ctx.env)?;
                 stack_started = true;
                 emitter.emit_stage("start", "completed", "Native botseat-daemon started");
@@ -723,6 +736,12 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 manifest.updated_at = Utc::now().to_rfc3339();
                 manifest.write(&ctx.paths.manifest_file())?;
                 let _ = crate::commands::autostart::apply_native_autostart(ctx, true);
+                crate::update::agent::install_update_agent_service(
+                    &ctx.paths,
+                    &ctx.env,
+                    ctx.runner.as_ref(),
+                    ctx.manage_os_services,
+                );
                 DeployState::remove_if_exists(&ctx.paths.deploy_state_file());
                 emitter.emit_stage("owner", "completed", "Owner account configured");
 
@@ -1114,6 +1133,12 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
             manifest.owner_username = Some(payload.owner.username.trim().to_owned());
             manifest.updated_at = Utc::now().to_rfc3339();
             manifest.write(&ctx.paths.manifest_file())?;
+            crate::update::agent::install_update_agent_service(
+                &ctx.paths,
+                &ctx.env,
+                ctx.runner.as_ref(),
+                ctx.manage_os_services,
+            );
             DeployState::remove_if_exists(&ctx.paths.deploy_state_file());
             emitter.emit_stage("owner", "completed", "Owner account configured");
 

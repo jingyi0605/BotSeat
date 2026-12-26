@@ -17,6 +17,12 @@ use crate::config::paths::InstallationPaths;
 use crate::engine::{EngineDetection, EngineProvider, EngineState, detect_host_resources};
 use crate::errors::{CliError, CliResult, DeployErrorCode};
 use crate::process::{CommandRunner, CommandSpec};
+use crate::release::verify::verify_binary_release;
+use crate::release::{
+    WEB_BUNDLE_ASSET_NAME, checksums_release_urls_with_base, daemon_binary_release_urls_with_base,
+    download_with_fallback, extract_web_bundle_to_dir, sums_contains_asset,
+    web_bundle_release_urls_with_base,
+};
 
 pub const DEFAULT_NATIVE_PG_PORT_START: u16 = 55432;
 pub const DEFAULT_NATIVE_PG_PORT_END: u16 = 55532;
@@ -122,8 +128,8 @@ impl EngineProvider for NativeEngine {
 
 /// Resolve the native `botseat-daemon` executable path:
 /// 1. Explicit `BOTSEAT_DAEMON_BIN` in process/CLI env
-/// 2. Sibling of the currently running `botseat` binary (`botseat-daemon[.exe]`)
-/// 3. `<install_dir>/runtime/bin/botseat-daemon[.exe]`
+/// 2. Managed `<install_dir>/runtime/bin/botseat-daemon[.exe]` (takes precedence once installed/upgraded)
+/// 3. Sibling of the currently running `botseat` binary (`botseat-daemon[.exe]`)
 /// 4. System `PATH`
 pub fn resolve_native_daemon_bin(
     paths: &InstallationPaths,
@@ -148,6 +154,11 @@ pub fn resolve_native_daemon_bin(
         }
     }
 
+    let managed = paths.native_daemon_bin();
+    if managed.is_file() {
+        return Some(managed);
+    }
+
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -157,12 +168,208 @@ pub fn resolve_native_daemon_bin(
         }
     }
 
-    let managed = paths.native_daemon_bin();
-    if managed.is_file() {
-        return Some(managed);
+    find_in_path(bin_name, env)
+}
+
+/// Set `0o755` executable permissions on Unix (no-op on Windows).
+pub fn set_executable_permissions(path: &Path) -> CliResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Ensure a verified `botseat-daemon` binary is present for native installations.
+/// If already resolved locally (`BOTSEAT_DAEMON_BIN`, `<install_dir>/runtime/bin/`, sibling, or `PATH`),
+/// returns immediately; otherwise downloads and verifies `botseat-daemon-<os>-<arch>[.exe]` (and
+/// optionally extracts `botseat-web.tar.gz` when listed in `SHA256SUMS`) from the release.
+pub async fn ensure_native_daemon_installed(
+    paths: &InstallationPaths,
+    repository: &str,
+    version: &str,
+    release_base_override: Option<&str>,
+    allow_unsigned: bool,
+    force_download: bool,
+    process_env: &BTreeMap<String, String>,
+) -> CliResult<PathBuf> {
+    if !force_download && let Some(existing) = resolve_native_daemon_bin(paths, process_env) {
+        return Ok(existing);
     }
 
-    find_in_path(bin_name, env)
+    ensure_dir_0700(&paths.native_bin_dir())?;
+    let (daemon_asset, daemon_urls, daemon_sig_urls) =
+        daemon_binary_release_urls_with_base(repository, version, release_base_override);
+    let daemon_bytes = download_with_fallback(&daemon_urls, Duration::from_secs(120)).await?;
+    let sums_urls = checksums_release_urls_with_base(repository, version, release_base_override);
+    let sums_text = String::from_utf8_lossy(
+        &download_with_fallback(&sums_urls, Duration::from_secs(20)).await?,
+    )
+    .into_owned();
+    let sig_bytes = if allow_unsigned {
+        None
+    } else {
+        Some(download_with_fallback(&daemon_sig_urls, Duration::from_secs(20)).await?)
+    };
+    verify_binary_release(
+        &daemon_asset,
+        &daemon_bytes,
+        &sums_text,
+        sig_bytes.as_deref(),
+        repository,
+        allow_unsigned,
+    )?;
+
+    let target_bin = paths.native_daemon_bin();
+    write_atomic_0600(&target_bin, &daemon_bytes)?;
+    set_executable_permissions(&target_bin)?;
+
+    // Optional Hosted Web UI bundle: install into `<install_dir>/runtime/web` when published.
+    if sums_contains_asset(&sums_text, WEB_BUNDLE_ASSET_NAME)
+        && !paths.native_web_dir().join("index.html").is_file()
+    {
+        let (web_asset, web_urls, web_sig_urls) =
+            web_bundle_release_urls_with_base(repository, version, release_base_override);
+        if let Ok(web_bytes) = download_with_fallback(&web_urls, Duration::from_secs(60)).await {
+            let web_sig = if allow_unsigned {
+                None
+            } else {
+                download_with_fallback(&web_sig_urls, Duration::from_secs(20))
+                    .await
+                    .ok()
+            };
+            if verify_binary_release(
+                &web_asset,
+                &web_bytes,
+                &sums_text,
+                web_sig.as_deref(),
+                repository,
+                allow_unsigned,
+            )
+            .is_ok()
+            {
+                let staging = paths.runtime_dir().join("web.next");
+                if extract_web_bundle_to_dir(&web_bytes, &staging).is_ok() {
+                    let _ = std::fs::remove_dir_all(paths.native_web_dir());
+                    let _ = std::fs::rename(&staging, paths.native_web_dir());
+                }
+            }
+        }
+    }
+
+    Ok(target_bin)
+}
+
+/// Create a pre-update SQL dump of the host-managed native PostgreSQL 17 cluster (`--clean --if-exists`).
+pub fn backup_native_postgres(
+    paths: &InstallationPaths,
+    file_env: &BTreeMap<String, String>,
+    process_env: &BTreeMap<String, String>,
+    runner: &dyn CommandRunner,
+) -> CliResult<Vec<u8>> {
+    let pg_bin = resolve_native_postgres_bin_dir(paths, process_env).ok_or_else(|| {
+        CliError::new(
+            DeployErrorCode::EngineUnavailable,
+            "Cannot back up native PostgreSQL 17: `pg_dump` not found in BOTSEAT_POSTGRES_BIN_DIR or system paths.",
+        )
+    })?;
+    let pg_dump = pg_bin.join(if cfg!(windows) {
+        "pg_dump.exe"
+    } else {
+        "pg_dump"
+    });
+    let pg_port = file_env
+        .get("BOTSEAT_NATIVE_PG_PORT")
+        .map(String::as_str)
+        .unwrap_or("55432");
+    let pg_password = file_env
+        .get("POSTGRES_PASSWORD")
+        .cloned()
+        .unwrap_or_default();
+
+    let out = runner.run(
+        &CommandSpec::new(pg_dump.display().to_string())
+            .args([
+                "-h",
+                "127.0.0.1",
+                "-p",
+                pg_port,
+                "-U",
+                NATIVE_PG_USER,
+                "-d",
+                NATIVE_PG_DB,
+                "--clean",
+                "--if-exists",
+            ])
+            .env("PGPASSWORD", pg_password)
+            .timeout(Some(Duration::from_secs(300))),
+    )?;
+    if !out.success() || out.stdout.trim().is_empty() {
+        return Err(CliError::unknown(format!(
+            "Pre-update native PG17 backup failed: {}",
+            out.stderr.trim()
+        )));
+    }
+    Ok(out.stdout.into_bytes())
+}
+
+/// Restore a pre-update SQL backup into the host-managed native PostgreSQL 17 cluster.
+pub fn restore_native_postgres(
+    paths: &InstallationPaths,
+    file_env: &BTreeMap<String, String>,
+    process_env: &BTreeMap<String, String>,
+    sql_bytes: Vec<u8>,
+    runner: &dyn CommandRunner,
+) -> CliResult<()> {
+    let pg_bin = resolve_native_postgres_bin_dir(paths, process_env).ok_or_else(|| {
+        CliError::new(
+            DeployErrorCode::EngineUnavailable,
+            "Cannot restore native PostgreSQL 17: `psql` not found in BOTSEAT_POSTGRES_BIN_DIR or system paths.",
+        )
+    })?;
+    let psql = pg_bin.join(if cfg!(windows) { "psql.exe" } else { "psql" });
+    let pg_port = file_env
+        .get("BOTSEAT_NATIVE_PG_PORT")
+        .map(String::as_str)
+        .unwrap_or("55432");
+    let pg_password = file_env
+        .get("POSTGRES_PASSWORD")
+        .cloned()
+        .unwrap_or_default();
+
+    let mut reset_and_sql =
+        b"DROP SCHEMA IF EXISTS public CASCADE;\nCREATE SCHEMA public;\n".to_vec();
+    reset_and_sql.extend_from_slice(&sql_bytes);
+
+    let mut spec = CommandSpec::new(psql.display().to_string())
+        .args([
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            pg_port,
+            "-U",
+            NATIVE_PG_USER,
+            "-d",
+            NATIVE_PG_DB,
+        ])
+        .env("PGPASSWORD", pg_password)
+        .timeout(Some(Duration::from_secs(300)));
+    spec.stdin = Some(reset_and_sql);
+    let out = runner.run(&spec)?;
+    if !out.success() {
+        return Err(CliError::unknown(format!(
+            "Native PG17 restore failed: {}",
+            out.stderr.trim()
+        )));
+    }
+    Ok(())
 }
 
 /// Resolve a native PostgreSQL 17 `bin` directory containing `initdb` and `pg_ctl`:
@@ -521,6 +728,34 @@ pub fn start_native_daemon(
     for (k, v) in file_env {
         cmd.env(k, v);
     }
+    if let Some(ver) = file_env.get("BOTSEAT_VERSION") {
+        cmd.env("BOTSEAT_RELEASE_VERSION", ver);
+    }
+    if !file_env.contains_key("BOTSEAT_WEB_ROOT")
+        && paths.native_web_dir().join("index.html").is_file()
+    {
+        cmd.env(
+            "BOTSEAT_WEB_ROOT",
+            paths.native_web_dir().display().to_string(),
+        );
+    }
+    #[cfg(unix)]
+    if !file_env.contains_key("BOTSEAT_PI_BRIDGE_DIR")
+        && file_env.get("BOTSEAT_SERVER_KIND").map(String::as_str)
+            != Some("enterprise_employee_instance")
+        && paths.native_pi_bridge_dir().join("index.ts").is_file()
+    {
+        cmd.env(
+            "BOTSEAT_PI_BRIDGE_DIR",
+            paths.native_pi_bridge_dir().display().to_string(),
+        );
+        if !file_env.contains_key("BOTSEAT_PI_BRIDGE_SOCKET") {
+            cmd.env(
+                "BOTSEAT_PI_BRIDGE_SOCKET",
+                paths.native_pi_bridge_socket().display().to_string(),
+            );
+        }
+    }
     cmd.env("BOTSEAT_SERVER_HOST", bind_host)
         .env("BOTSEAT_PORT", api_port)
         .env(
@@ -748,13 +983,19 @@ fn terminate_pid_gracefully(pid: u32, grace: Duration) {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = grace;
         let _ = StdCommand::new("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if !is_pid_alive(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 

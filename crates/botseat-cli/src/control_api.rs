@@ -48,6 +48,28 @@ pub struct BusyBotsResponse {
     pub busy_count: u64,
     #[serde(default)]
     pub busy_bot_ids: Vec<String>,
+    #[serde(default)]
+    pub busy_bot_names: Vec<String>,
+}
+
+/// Format an `OutcomeGo`-aligned user-facing message when bots are actively working during an update.
+pub fn format_update_busy_message(names: &[String]) -> String {
+    let known: Vec<&str> = names
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let subject = match known.len() {
+        0 => "An agent is still working".to_owned(),
+        1 => format!("{} is still working", known[0]),
+        _ => format!(
+            "{} and {} are still working",
+            known[..known.len() - 1].join(", "),
+            known[known.len() - 1]
+        ),
+    };
+    let pronoun = if known.len() > 1 { "they're" } else { "it's" };
+    format!("{subject}. Nothing changed; try again when {pronoun} done.")
 }
 
 /// Server update request polled by background `UpdateAgent`.
@@ -55,7 +77,12 @@ pub struct BusyBotsResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ServerUpdateRequest {
     pub request_id: String,
+    #[serde(default)]
     pub target_version: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub target_channel: Option<String>,
     #[serde(default)]
     pub allow_prerelease: bool,
     #[serde(default = "default_true")]
@@ -135,10 +162,34 @@ impl ControlApiClient {
     }
 
     /// `GET /api/v0/internal/busy-bots` for `--when-idle` upgrade gate.
+    /// Accepts both canonical `{ "bots": [{ "botId", "name", "runIds" }] }` and legacy
+    /// `{ "busyCount", "busyBotIds" }` payloads.
     pub async fn busy_bots(&self) -> CliResult<BusyBotsResponse> {
         let val = self
             .request_json(Method::GET, "/api/v0/internal/busy-bots", None)
             .await?;
+        if let Some(bots) = val.get("bots").and_then(Value::as_array) {
+            let mut ids = Vec::with_capacity(bots.len());
+            let mut names = Vec::with_capacity(bots.len());
+            for entry in bots {
+                if let Some(id) = entry
+                    .get("botId")
+                    .or_else(|| entry.get("bot_id"))
+                    .and_then(Value::as_str)
+                {
+                    ids.push(id.to_owned());
+                }
+                if let Some(name) = entry.get("name").and_then(Value::as_str) {
+                    names.push(name.to_owned());
+                }
+            }
+            return Ok(BusyBotsResponse {
+                busy_count: bots.len() as u64,
+                busy_bot_ids: ids,
+                busy_bot_names: names,
+            });
+        }
+
         let busy_count = val
             .get("busyCount")
             .or_else(|| val.get("busy_count"))
@@ -158,6 +209,7 @@ impl ControlApiClient {
         Ok(BusyBotsResponse {
             busy_count,
             busy_bot_ids,
+            busy_bot_names: Vec::new(),
         })
     }
 
@@ -284,5 +336,17 @@ mod tests {
         assert!(!serialized.contains("otherUsers"));
         assert_eq!(filtered.total_tokens, 12000);
         assert_eq!(filtered.space_mode, "enterprise");
+    }
+
+    #[test]
+    fn formats_busy_bots_messages_cleanly() {
+        assert_eq!(
+            format_update_busy_message(&["Scout".to_owned()]),
+            "Scout is still working. Nothing changed; try again when it's done."
+        );
+        assert_eq!(
+            format_update_busy_message(&["Scout".to_owned(), "Planner".to_owned()]),
+            "Scout and Planner are still working. Nothing changed; try again when they're done."
+        );
     }
 }

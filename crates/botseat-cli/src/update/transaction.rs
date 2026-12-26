@@ -20,7 +20,12 @@ use crate::config::atomic::{append_line_0600, ensure_dir_0700, write_atomic_0600
 use crate::config::env::{DbMode, SpaceEnvResolver, read_env_file, write_env_file};
 use crate::config::manifest::{DEFAULT_REPOSITORY, InstallationManifest};
 use crate::config::paths::InstallationPaths;
-use crate::control_api::ControlApiClient;
+use crate::control_api::{ControlApiClient, format_update_busy_message};
+use crate::engine::native::{
+    backup_native_postgres, ensure_native_postgres_ready, read_native_daemon_logs,
+    restore_native_postgres, set_executable_permissions, start_native_daemon,
+    stop_native_daemon_only,
+};
 use crate::engine::{EngineProvider, detect_host_resources, provider_for_kind};
 use crate::errors::{CliError, CliResult, DeployErrorCode};
 use crate::guards::lock::{OperationLockGuard, ensure_no_pending_engine_recovery};
@@ -35,8 +40,10 @@ use crate::release::image_pull::{
 };
 use crate::release::verify::{verify_binary_release, verify_compose_release};
 use crate::release::{
-    check_version_policy, checksums_release_urls, cli_binary_release_urls, download_with_fallback,
-    parse_semver_lenient,
+    WEB_BUNDLE_ASSET_NAME, check_version_policy, checksums_release_urls_with_base,
+    cli_binary_release_urls_with_base, daemon_binary_release_urls_with_base,
+    download_with_fallback, extract_web_bundle_to_dir, parse_semver_lenient,
+    resolve_latest_release_version, sums_contains_asset, web_bundle_release_urls_with_base,
 };
 use crate::update::cli_promote::maybe_promote_staged_cli;
 use crate::update::durable::{
@@ -44,6 +51,7 @@ use crate::update::durable::{
 };
 
 const MIN_UPDATE_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+const MIN_NATIVE_UPDATE_DISK_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 
 /// Result of executing or attaching to a durable update.
 #[derive(Debug, Clone)]
@@ -76,10 +84,30 @@ pub async fn run_update_frontend(
 
     let manifest = InstallationManifest::read(&paths.manifest_file())?;
     let from_version = manifest.version.clone();
-    let target_version = args
-        .version
+    let file_env_for_resolve = read_env_file(&paths.env_file()).unwrap_or_default();
+    let effective_channel = process_env
+        .get("BOTSEAT_UPDATE_CHANNEL")
+        .or_else(|| file_env_for_resolve.get("BOTSEAT_UPDATE_CHANNEL"))
+        .map(String::as_str)
+        .unwrap_or(if args.allow_prerelease {
+            "beta"
+        } else {
+            "stable"
+        });
+    let repo_for_resolve = args
+        .repository
         .clone()
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        .unwrap_or_else(|| manifest.repository.clone());
+    let target_version = match args.version.as_deref() {
+        Some(v) if v.trim().eq_ignore_ascii_case("latest") => {
+            let api_base = process_env
+                .get("BOTSEAT_GITHUB_API_BASE_URL")
+                .map(String::as_str);
+            resolve_latest_release_version(&repo_for_resolve, effective_channel, api_base).await?
+        }
+        Some(v) => v.to_owned(),
+        None => env!("CARGO_PKG_VERSION").to_owned(),
+    };
 
     // 1. Attach to an already running detached background worker.
     if let Some(existing) = PersistedUpdateState::read_optional(&paths.update_state_file())?
@@ -145,7 +173,11 @@ pub async fn run_update_frontend(
         ];
         if let Some(v) = &args.version {
             worker_args.push("--version".to_owned());
-            worker_args.push(v.clone());
+            if v.trim().eq_ignore_ascii_case("latest") {
+                worker_args.push(target_version.clone());
+            } else {
+                worker_args.push(v.clone());
+            }
         }
         if let Some(r) = &args.repository {
             worker_args.push("--repository".to_owned());
@@ -235,10 +267,6 @@ pub async fn run_update_worker(
 
     let mut manifest = InstallationManifest::read(&paths.manifest_file())?;
     let from_version = manifest.version.clone();
-    let target_version = args
-        .version
-        .clone()
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
     let _lock = OperationLockGuard::acquire(paths, "update")?;
 
@@ -254,7 +282,26 @@ pub async fn run_update_worker(
         .get("BOTSEAT_UPDATE_CHANNEL")
         .or_else(|| file_env.get("BOTSEAT_UPDATE_CHANNEL"))
         .map(String::as_str)
-        .unwrap_or("stable");
+        .unwrap_or(if args.allow_prerelease {
+            "beta"
+        } else {
+            "stable"
+        });
+
+    let repo_for_resolve = args
+        .repository
+        .clone()
+        .unwrap_or_else(|| manifest.repository.clone());
+    let target_version = match args.version.as_deref() {
+        Some(v) if v.trim().eq_ignore_ascii_case("latest") => {
+            let api_base = process_env
+                .get("BOTSEAT_GITHUB_API_BASE_URL")
+                .map(String::as_str);
+            resolve_latest_release_version(&repo_for_resolve, channel, api_base).await?
+        }
+        Some(v) => v.to_owned(),
+        None => env!("CARGO_PKG_VERSION").to_owned(),
+    };
 
     check_version_policy(
         &from_version,
@@ -277,7 +324,9 @@ pub async fn run_update_worker(
 
     let provider = provider_for_kind(manifest.engine.kind, paths);
     let project = ComposeProject::from_installation(paths, &manifest);
-    project.check_no_legacy_volume_conflict(provider.as_ref(), runner, &resolved)?;
+    if !manifest.engine.kind.is_native() {
+        project.check_no_legacy_volume_conflict(provider.as_ref(), runner, &resolved)?;
+    }
 
     // Ensure engine ready.
     provider.ensure_ready(runner)?;
@@ -321,6 +370,12 @@ pub async fn run_update_worker(
         repo
     };
 
+    let release_base_override = process_env
+        .get("BOTSEAT_RELEASE_BASE_URL")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     // Phase: CLI self-upgrade pre-staging when target > current CLI version and not yet staged.
     // Defaults to official `cli_binary_release_urls`; `BOTSEAT_CLI_UPDATE_URL` overrides for tests.
     // Skips network CLI download only for offline `file://` compose-only tests without `BOTSEAT_CLI_UPDATE_URL`.
@@ -329,10 +384,13 @@ pub async fn run_update_worker(
         .get("BOTSEAT_CLI_UPDATE_URL")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty());
-    let offline_compose_only = args
+    let offline_compose_only = (args
         .compose_url
         .as_deref()
         .is_some_and(|u| u.starts_with("file://"))
+        || process_env
+            .get("BOTSEAT_DAEMON_UPDATE_URL")
+            .is_some_and(|u| u.trim().starts_with("file://")))
         && explicit_cli_url.is_none();
     if !process_env.contains_key("BOTSEAT_CLI_UPDATE_SOURCE")
         && !offline_compose_only
@@ -345,10 +403,10 @@ pub async fn run_update_worker(
         journal.transition(
             UpdatePhase::UpdatingCli,
             UpdateJobStatus::Running,
-            format!("Downloading and verifying BotSeat CLI {target_version}"),
+            format!("Downloading and verifying BotSeat {target_version} command-line tools"),
         )?;
         let (asset_name, default_bin_urls, default_sig_urls) =
-            cli_binary_release_urls(&repo_eff, &target_version);
+            cli_binary_release_urls_with_base(&repo_eff, &target_version, release_base_override);
         let bin_urls: Vec<String> = match explicit_cli_url {
             Some(u) => vec![u.to_owned()],
             None => default_bin_urls,
@@ -360,7 +418,9 @@ pub async fn run_update_worker(
             })?;
         let sums_urls: Vec<String> = match &args.checksum_url {
             Some(u) => vec![u.clone()],
-            None => checksums_release_urls(&repo_eff, &target_version),
+            None => {
+                checksums_release_urls_with_base(&repo_eff, &target_version, release_base_override)
+            }
         };
         let sums_text = String::from_utf8_lossy(
             &download_with_fallback(&sums_urls, Duration::from_secs(20))
@@ -423,18 +483,36 @@ pub async fn run_update_worker(
         );
     }
 
+    // Native installation (`EngineKind::Native`): upgrade `botseat-daemon` (+ optional `botseat-web.tar.gz`)
+    // directly on the host with local PG17 backup/restore and automatic rollback, zero Docker/Compose.
+    if manifest.engine.kind.is_native() {
+        return run_native_update_worker(
+            paths,
+            args,
+            process_env,
+            runner,
+            &api_client,
+            &mut manifest,
+            &mut file_env,
+            &redactor,
+            &mut journal,
+            &repo_eff,
+            release_base_override,
+            &from_version,
+            &target_version,
+            when_idle,
+            staged_promote_env,
+            stream_to_stdout,
+        )
+        .await;
+    }
+
     // Phase: downloading + verifying compose release.
     journal.transition(
         UpdatePhase::Downloading,
         UpdateJobStatus::Running,
         format!("Downloading and verifying BotSeat {target_version} release"),
     )?;
-
-    let release_base_override = process_env
-        .get("BOTSEAT_RELEASE_BASE_URL")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
 
     let compose_urls = match &args.compose_url {
         Some(u) => vec![u.clone()],
@@ -1014,13 +1092,499 @@ pub async fn run_update_worker(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_native_update_worker(
+    paths: &InstallationPaths,
+    args: &UpdateArgs,
+    process_env: &BTreeMap<String, String>,
+    runner: &dyn CommandRunner,
+    api_client: &ControlApiClient,
+    manifest: &mut InstallationManifest,
+    file_env: &mut BTreeMap<String, String>,
+    redactor: &SensitiveRedactor,
+    journal: &mut UpdateJournal,
+    repo_eff: &str,
+    release_base_override: Option<&str>,
+    from_version: &str,
+    target_version: &str,
+    when_idle: bool,
+    staged_promote_env: Option<BTreeMap<String, String>>,
+    stream_to_stdout: bool,
+) -> CliResult<UpdateOutcome> {
+    // Phase: downloading & verifying native `botseat-daemon` (+ optional static Hosted Web UI).
+    journal.transition(
+        UpdatePhase::Downloading,
+        UpdateJobStatus::Running,
+        format!("Downloading and verifying native BotSeat {target_version} daemon"),
+    )?;
+
+    let (daemon_asset, default_daemon_urls, default_daemon_sig_urls) =
+        daemon_binary_release_urls_with_base(repo_eff, target_version, release_base_override);
+    let explicit_daemon_url = process_env
+        .get("BOTSEAT_DAEMON_UPDATE_URL")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let daemon_urls = match explicit_daemon_url {
+        Some(u) => vec![u.to_owned()],
+        None => default_daemon_urls,
+    };
+    let daemon_bytes = download_with_fallback(&daemon_urls, Duration::from_secs(120))
+        .await
+        .inspect_err(|e| {
+            let _ = journal.transition(UpdatePhase::Error, UpdateJobStatus::Error, &e.message);
+        })?;
+
+    let sums_bytes = match &args.checksum_url {
+        Some(u) => download_with_fallback(std::slice::from_ref(u), Duration::from_secs(20))
+            .await
+            .inspect_err(|e| {
+                let _ = journal.transition(UpdatePhase::Error, UpdateJobStatus::Error, &e.message);
+            })?,
+        None if args.allow_unsigned && explicit_daemon_url.is_some() => {
+            let digest = crate::release::verify::sha256_hex(&daemon_bytes);
+            format!("{digest}  {daemon_asset}\n").into_bytes()
+        }
+        None => download_with_fallback(
+            &checksums_release_urls_with_base(repo_eff, target_version, release_base_override),
+            Duration::from_secs(20),
+        )
+        .await
+        .inspect_err(|e| {
+            let _ = journal.transition(UpdatePhase::Error, UpdateJobStatus::Error, &e.message);
+        })?,
+    };
+    let sums_text = String::from_utf8_lossy(&sums_bytes).into_owned();
+
+    let daemon_sig_bytes = if args.allow_unsigned {
+        None
+    } else {
+        let sig_urls = match &args.signature_url {
+            Some(u) => vec![u.clone()],
+            None => default_daemon_sig_urls,
+        };
+        Some(
+            download_with_fallback(&sig_urls, Duration::from_secs(20))
+                .await
+                .inspect_err(|e| {
+                    let _ =
+                        journal.transition(UpdatePhase::Error, UpdateJobStatus::Error, &e.message);
+                })?,
+        )
+    };
+
+    verify_binary_release(
+        &daemon_asset,
+        &daemon_bytes,
+        &sums_text,
+        daemon_sig_bytes.as_deref(),
+        repo_eff,
+        args.allow_unsigned,
+    )
+    .inspect_err(|e| {
+        let _ = journal.transition(UpdatePhase::Error, UpdateJobStatus::Error, &e.message);
+    })?;
+
+    // Check minimum 512 MiB free disk space for native binary/web staging + backup.
+    let host = detect_host_resources(&paths.root);
+    if host.free_disk_bytes < MIN_NATIVE_UPDATE_DISK_BYTES {
+        let err = CliError::new(
+            DeployErrorCode::DiskSpaceLow,
+            format!(
+                "At least 512 MiB free disk space is required before updating natively (found {:.2} MiB).",
+                host.free_disk_bytes as f64 / (1024.0 * 1024.0)
+            ),
+        )
+        .with_action(
+            "free-disk",
+            Some("Free at least 512 MiB of disk space and retry.".to_owned()),
+        );
+        let _ = journal.transition(UpdatePhase::Error, UpdateJobStatus::Error, &err.message);
+        return Err(err);
+    }
+
+    ensure_dir_0700(&paths.native_bin_dir())?;
+    let daemon_target = paths.native_daemon_bin();
+    let daemon_next = paths.native_bin_dir().join(format!(
+        "{}.next",
+        daemon_target.file_name().unwrap().to_string_lossy()
+    ));
+    let daemon_prev = paths.native_bin_dir().join(format!(
+        "{}.prev",
+        daemon_target.file_name().unwrap().to_string_lossy()
+    ));
+
+    write_atomic_0600(&daemon_next, &daemon_bytes)?;
+    set_executable_permissions(&daemon_next)?;
+
+    // Optional static Hosted Web UI bundle (`botseat-web.tar.gz`) when listed in SHA256SUMS.
+    let web_dir = paths.native_web_dir();
+    let web_next = paths.runtime_dir().join("web.next");
+    let web_prev = paths.runtime_dir().join("web.prev");
+    let mut web_staged = false;
+    let explicit_web_url = process_env
+        .get("BOTSEAT_WEB_UPDATE_URL")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if explicit_web_url.is_some() || sums_contains_asset(&sums_text, WEB_BUNDLE_ASSET_NAME) {
+        let (web_asset, default_web_urls, default_web_sig_urls) =
+            web_bundle_release_urls_with_base(repo_eff, target_version, release_base_override);
+        let web_urls = match explicit_web_url {
+            Some(u) => vec![u.to_owned()],
+            None => default_web_urls,
+        };
+        let web_bytes = download_with_fallback(&web_urls, Duration::from_secs(60))
+            .await
+            .inspect_err(|e| {
+                let _ = std::fs::remove_file(&daemon_next);
+                let _ = journal.transition(UpdatePhase::Error, UpdateJobStatus::Error, &e.message);
+            })?;
+        let web_sig = if args.allow_unsigned {
+            None
+        } else {
+            Some(
+                download_with_fallback(&default_web_sig_urls, Duration::from_secs(20))
+                    .await
+                    .inspect_err(|e| {
+                        let _ = std::fs::remove_file(&daemon_next);
+                        let _ = journal.transition(
+                            UpdatePhase::Error,
+                            UpdateJobStatus::Error,
+                            &e.message,
+                        );
+                    })?,
+            )
+        };
+        verify_binary_release(
+            &web_asset,
+            &web_bytes,
+            &sums_text,
+            web_sig.as_deref(),
+            repo_eff,
+            args.allow_unsigned,
+        )
+        .inspect_err(|e| {
+            let _ = std::fs::remove_file(&daemon_next);
+            let _ = journal.transition(UpdatePhase::Error, UpdateJobStatus::Error, &e.message);
+        })?;
+        extract_web_bundle_to_dir(&web_bytes, &web_next).inspect_err(|e| {
+            let _ = std::fs::remove_file(&daemon_next);
+            let _ = std::fs::remove_dir_all(&web_next);
+            let _ = journal.transition(UpdatePhase::Error, UpdateJobStatus::Error, &e.message);
+        })?;
+        web_staged = true;
+    }
+
+    // Second `--when-idle` gate right before stopping the native daemon (zero side effects on busy).
+    if when_idle && let Err(err) = check_bots_idle(api_client).await {
+        let _ = std::fs::remove_file(&daemon_next);
+        let _ = std::fs::remove_dir_all(&web_next);
+        let _ = journal.transition(UpdatePhase::Error, UpdateJobStatus::Error, &err.message);
+        return Err(err);
+    }
+
+    let old_env_raw = std::fs::read(paths.env_file()).ok();
+    let old_env_map = file_env.clone();
+    let old_manifest = manifest.clone();
+    let is_managed_pg = file_env
+        .get("BOTSEAT_NATIVE_PG_MANAGED")
+        .map(String::as_str)
+        == Some("1");
+
+    // Phase: backing-up (host-managed PG17 online `pg_dump`; external DB skipped).
+    journal.transition(
+        UpdatePhase::BackingUp,
+        UpdateJobStatus::Running,
+        if is_managed_pg {
+            "Creating pre-update native PostgreSQL 17 backup"
+        } else {
+            "External database mode detected; skipping destructive local pg_dump"
+        },
+    )?;
+
+    let mut created_backup_file: Option<(String, PathBuf)> = None;
+    if is_managed_pg {
+        ensure_dir_0700(&paths.backups_dir())?;
+        let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
+        let short_id = &Uuid::new_v4().to_string()[..8];
+        let backup_name =
+            format!("postgres-{from_version}-before-{target_version}-{ts}-{short_id}.sql");
+        let backup_path = paths.backups_dir().join(&backup_name);
+
+        let dump_bytes =
+            backup_native_postgres(paths, file_env, process_env, runner).inspect_err(|e| {
+                let _ = std::fs::remove_file(&daemon_next);
+                let _ = std::fs::remove_dir_all(&web_next);
+                let _ = journal.transition(UpdatePhase::Error, UpdateJobStatus::Error, &e.message);
+            })?;
+        write_atomic_0600(&backup_path, &dump_bytes)?;
+        register_upgrade_backup(
+            paths,
+            &backup_name,
+            from_version,
+            target_version,
+            dump_bytes.len() as u64,
+        )?;
+        journal.set_backup_path(backup_path.display().to_string());
+        created_backup_file = Some((backup_name, backup_path));
+    }
+
+    // Phase: restarting native daemon with verified binary + updated `.env`.
+    journal.transition(
+        UpdatePhase::Restarting,
+        UpdateJobStatus::Running,
+        format!("Stopping native daemon, promoting BotSeat {target_version}, and restarting"),
+    )?;
+
+    let verify_timeout_ms: u64 = process_env
+        .get("BOTSEAT_UPDATE_VERIFY_TIMEOUT_MS")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30_000);
+
+    let mut had_previous_managed_daemon = false;
+    let mut swapped_web = false;
+
+    let apply_and_verify: CliResult<()> = async {
+        stop_native_daemon_only(paths)?;
+
+        if daemon_prev.is_file() {
+            let _ = std::fs::remove_file(&daemon_prev);
+        }
+        if daemon_target.is_file() {
+            std::fs::rename(&daemon_target, &daemon_prev)?;
+            had_previous_managed_daemon = true;
+        }
+        std::fs::rename(&daemon_next, &daemon_target)?;
+        set_executable_permissions(&daemon_target)?;
+
+        if web_staged {
+            if web_prev.exists() {
+                let _ = std::fs::remove_dir_all(&web_prev);
+            }
+            if web_dir.exists() {
+                std::fs::rename(&web_dir, &web_prev)?;
+            }
+            std::fs::rename(&web_next, &web_dir)?;
+            swapped_web = true;
+        }
+
+        file_env.insert("BOTSEAT_VERSION".to_owned(), target_version.to_owned());
+        file_env.remove("BOTSEAT_RELEASE_VERSION");
+        write_env_file(&paths.env_file(), file_env)?;
+
+        if is_managed_pg {
+            let _ = ensure_native_postgres_ready(paths, file_env, process_env, runner)?;
+        }
+        // Strip external `BOTSEAT_DAEMON_BIN` override so the newly promoted managed daemon
+        // in `<install_dir>/runtime/bin/botseat-daemon` is guaranteed to run and be health-checked.
+        let mut daemon_start_env = process_env.clone();
+        daemon_start_env.remove("BOTSEAT_DAEMON_BIN");
+        let _ = start_native_daemon(paths, file_env, &daemon_start_env)?;
+
+        journal.transition(
+            UpdatePhase::Verifying,
+            UpdateJobStatus::Running,
+            format!("Verifying native BotSeat {target_version} health endpoint"),
+        )?;
+        verify_updated_health(
+            api_client,
+            target_version,
+            Duration::from_millis(verify_timeout_ms),
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = apply_and_verify {
+        journal.transition(
+            UpdatePhase::RollingBack,
+            UpdateJobStatus::Running,
+            format!(
+                "Native update verification failed ({}); rolling back to {from_version}",
+                err.message
+            ),
+        )?;
+
+        let daemon_logs = read_native_daemon_logs(paths, 200).unwrap_or_default();
+        let diag_block = redactor.redact(&format!(
+            "=== NATIVE UPDATE ROLLBACK {} -> {} ===\nerror: {}\n--- daemon.log ---\n{}\n",
+            from_version, target_version, err.message, daemon_logs
+        ));
+        let _ = append_line_0600(&paths.update_log_file(), &diag_block);
+
+        let mut rollback_errors: Vec<String> = Vec::new();
+        if let Err(e) = stop_native_daemon_only(paths) {
+            rollback_errors.push(format!("stop failed native daemon: {e}"));
+        }
+
+        if had_previous_managed_daemon {
+            if daemon_target.is_file() {
+                let _ = std::fs::remove_file(&daemon_target);
+            }
+            if let Err(e) = std::fs::rename(&daemon_prev, &daemon_target) {
+                rollback_errors.push(format!("restore previous botseat-daemon: {e}"));
+            } else {
+                let _ = set_executable_permissions(&daemon_target);
+            }
+        } else if daemon_target.is_file() {
+            let _ = std::fs::remove_file(&daemon_target);
+        }
+        let _ = std::fs::remove_file(&daemon_next);
+
+        if swapped_web {
+            let _ = std::fs::remove_dir_all(&web_dir);
+            if web_prev.exists()
+                && let Err(e) = std::fs::rename(&web_prev, &web_dir)
+            {
+                rollback_errors.push(format!("restore previous web assets: {e}"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&web_next);
+
+        if let Some(bytes) = old_env_raw
+            && let Err(e) = write_atomic_0600(&paths.env_file(), &bytes)
+        {
+            rollback_errors.push(format!("restore .env: {e}"));
+        }
+        if let Err(e) = old_manifest.write(&paths.manifest_file()) {
+            rollback_errors.push(format!("restore installation.json: {e}"));
+        }
+
+        if is_managed_pg && let Some((_, backup_path)) = &created_backup_file {
+            match std::fs::read(backup_path) {
+                Ok(sql_bytes) => {
+                    if let Err(e) =
+                        restore_native_postgres(paths, &old_env_map, process_env, sql_bytes, runner)
+                    {
+                        rollback_errors.push(format!("native PG17 restore: {}", e.message));
+                    }
+                }
+                Err(e) => {
+                    rollback_errors.push(format!("read backup {}: {e}", backup_path.display()));
+                }
+            }
+        }
+
+        match start_native_daemon(paths, &old_env_map, process_env) {
+            Ok(_) => {
+                if let Err(he) = verify_updated_health(
+                    api_client,
+                    from_version,
+                    Duration::from_millis(verify_timeout_ms.min(5_000)),
+                )
+                .await
+                {
+                    rollback_errors.push(format!("restored daemon health check: {}", he.message));
+                }
+            }
+            Err(e) => rollback_errors.push(format!("restart previous daemon: {}", e.message)),
+        }
+
+        if !rollback_errors.is_empty() {
+            let backup_hint = created_backup_file
+                .as_ref()
+                .map(|(_, p)| p.display().to_string())
+                .unwrap_or_else(|| "none".to_owned());
+            let rb_summary = redactor.redact(&format!(
+                "ROLLBACK_FAILED after native update error ({}): {}. Manual recovery required; backup preserved at `{backup_hint}`; see `{}`.",
+                err.message,
+                rollback_errors.join("; "),
+                paths.update_log_file().display()
+            ));
+            let _ = append_line_0600(&paths.update_log_file(), &rb_summary);
+            let _ = journal.transition(UpdatePhase::Error, UpdateJobStatus::Error, &rb_summary);
+            return Err(CliError::new(DeployErrorCode::RollbackFailed, rb_summary));
+        }
+
+        if let Some(ref p_env) = staged_promote_env
+            && let Some(staged) = p_env.get("BOTSEAT_CLI_UPDATE_SOURCE")
+        {
+            let _ = std::fs::remove_file(staged);
+        }
+
+        let _ = journal.transition(
+            UpdatePhase::Error,
+            UpdateJobStatus::Error,
+            format!(
+                "Native update to {target_version} failed and cleanly rolled back to {from_version}. See {} for diagnostics.",
+                paths.update_log_file().display()
+            ),
+        );
+        return Err(err);
+    }
+
+    // Clean up `.prev` artifacts only after new daemon health is verified.
+    let _ = std::fs::remove_file(&daemon_prev);
+    let _ = std::fs::remove_dir_all(&web_prev);
+
+    manifest.version = target_version.to_owned();
+    manifest.updated_at = Utc::now().to_rfc3339();
+    manifest.write(&paths.manifest_file())?;
+
+    let effective_promote_env = staged_promote_env.as_ref().or_else(|| {
+        process_env
+            .contains_key("BOTSEAT_CLI_UPDATE_SOURCE")
+            .then_some(process_env)
+    });
+    if let Some(promote_env) = effective_promote_env {
+        journal.transition(
+            UpdatePhase::UpdatingCli,
+            UpdateJobStatus::Running,
+            "Promoting staged BotSeat CLI binary",
+        )?;
+        maybe_promote_staged_cli(promote_env).inspect_err(|e| {
+            let _ = journal.transition(UpdatePhase::Error, UpdateJobStatus::Error, &e.message);
+        })?;
+    }
+
+    if is_managed_pg {
+        let retention_count: usize = file_env
+            .get("BOTSEAT_BACKUP_RETENTION_COUNT")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_BACKUP_RETENTION_COUNT);
+        let active_name = created_backup_file.as_ref().map(|(n, _)| n.as_str());
+        let _ = retain_database_backups(paths, retention_count, active_name);
+    }
+
+    journal.transition(
+        UpdatePhase::Complete,
+        UpdateJobStatus::Complete,
+        format!("BotSeat updated natively from {from_version} to {target_version}"),
+    )?;
+
+    let output_lines = if args.json_progress {
+        journal.emitted_lines().to_vec()
+    } else {
+        vec![format!(
+            "Updated BotSeat natively from {from_version} to {target_version} (job {}).",
+            journal.state().job_id
+        )]
+    };
+
+    Ok(UpdateOutcome {
+        job_id: journal.state().job_id.clone(),
+        from_version: from_version.to_owned(),
+        target_version: target_version.to_owned(),
+        attached_existing: false,
+        output_lines,
+        already_streamed: stream_to_stdout && args.json_progress,
+    })
+}
+
 async fn check_bots_idle(api_client: &ControlApiClient) -> CliResult<()> {
     let resp = api_client.busy_bots().await?;
-    if resp.busy_count > 0 || !resp.busy_bot_ids.is_empty() {
-        return Err(CliError::busy(format!(
-            "Skipping update because {} bot(s) are currently busy (--when-idle).",
-            resp.busy_count.max(resp.busy_bot_ids.len() as u64)
-        )));
+    if resp.busy_count > 0 || !resp.busy_bot_ids.is_empty() || !resp.busy_bot_names.is_empty() {
+        let message = if !resp.busy_bot_names.is_empty() {
+            format_update_busy_message(&resp.busy_bot_names)
+        } else {
+            format!(
+                "Skipping update because {} bot(s) are currently busy (--when-idle).",
+                resp.busy_count.max(resp.busy_bot_ids.len() as u64)
+            )
+        };
+        return Err(CliError::busy(message));
     }
     Ok(())
 }

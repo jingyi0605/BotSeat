@@ -1,10 +1,12 @@
 //! Version declaration, server update orchestration, busy-bots queries, and internal
 //! collaboration endpoints (Spec 004 `FP-019` / `docs/api-contracts.md` §2).
 
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use botseat_core::enums::JobQueueName;
@@ -52,9 +54,14 @@ pub fn build_system_version(config: &ServerConfig, update_channel: &str) -> Syst
     }
 }
 
-/// In-memory coordination state between `/api/v0/system/update*` and the host `UpdateAgent`.
+const AGENT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATE_CHANNEL_FILE: &str = "update-channel.json";
+const SERVER_UPDATE_FILE: &str = "server-update.json";
+
+/// Durable coordination state between `/api/v0/system/update*` and the host `UpdateAgent`.
 #[derive(Debug, Default)]
 pub struct UpdateOrchestrationState {
+    state_dir: Option<PathBuf>,
     inner: Mutex<UpdateOrchestrationInner>,
 }
 
@@ -65,15 +72,25 @@ struct UpdateOrchestrationInner {
     current_request: Option<ServerUpdateRequest>,
 }
 
+fn default_when_idle() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerUpdateRequest {
     pub request_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
     pub status: String,
     pub phase: String,
     pub message: Option<String>,
     pub job_id: Option<String>,
     pub target_channel: String,
+    #[serde(default)]
+    pub allow_prerelease: bool,
+    #[serde(default = "default_when_idle")]
+    pub when_idle: bool,
     pub requested_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -83,13 +100,80 @@ pub struct ServerUpdateRequest {
 pub struct ServerUpdateView {
     pub current_version: String,
     pub agent_available: bool,
+    pub updater_available: bool,
+    pub status: String,
+    pub target_version: Option<String>,
+    pub phase: Option<String>,
+    pub message: String,
+    pub job_id: Option<String>,
+    pub safe_to_close_desktop: bool,
     pub update_channel: String,
     pub request: Option<ServerUpdateRequest>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedChannel {
+    channel: String,
+}
+
+fn write_json_atomic(dir: &Path, filename: &str, bytes: &[u8]) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let path = dir.join(filename);
+    let tmp = dir.join(format!("{filename}.tmp"));
+    if std::fs::write(&tmp, bytes).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = std::fs::rename(&tmp, &path);
+}
+
+fn parse_semver_lenient(raw: &str) -> Option<semver::Version> {
+    let cleaned = raw.trim().trim_start_matches(['v', 'V']);
+    semver::Version::parse(cleaned).ok()
+}
+
+fn normalize_semver(raw: &str) -> Option<(semver::Version, String)> {
+    let parsed = parse_semver_lenient(raw)?;
+    let normalized = if parsed.pre.is_empty() {
+        format!("{}.{}.{}", parsed.major, parsed.minor, parsed.patch)
+    } else {
+        format!(
+            "{}.{}.{}-{}",
+            parsed.major, parsed.minor, parsed.patch, parsed.pre
+        )
+    };
+    Some((parsed, normalized))
 }
 
 impl UpdateOrchestrationState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Initialize update state backed by `update-channel.json` and `server-update.json` in `dir`.
+    pub fn with_state_dir(dir: PathBuf) -> Self {
+        let mut inner = UpdateOrchestrationInner::default();
+        if let Ok(raw) = std::fs::read_to_string(dir.join(UPDATE_CHANNEL_FILE))
+            && let Ok(stored) = serde_json::from_str::<PersistedChannel>(&raw)
+            && matches!(stored.channel.as_str(), "stable" | "beta")
+        {
+            inner.channel_override = Some(stored.channel);
+        }
+        if let Ok(raw) = std::fs::read_to_string(dir.join(SERVER_UPDATE_FILE))
+            && let Ok(req) = serde_json::from_str::<Option<ServerUpdateRequest>>(&raw)
+        {
+            inner.current_request = req;
+        }
+        Self {
+            state_dir: Some(dir),
+            inner: Mutex::new(inner),
+        }
     }
 
     pub async fn effective_channel(&self, default_channel: &str) -> String {
@@ -102,79 +186,262 @@ impl UpdateOrchestrationState {
 
     pub async fn set_channel(&self, channel: String) {
         let mut guard = self.inner.lock().await;
-        guard.channel_override = Some(channel);
+        guard.channel_override = Some(channel.clone());
+        if let Some(dir) = &self.state_dir
+            && let Ok(bytes) = serde_json::to_vec(&PersistedChannel { channel })
+        {
+            write_json_atomic(dir, UPDATE_CHANNEL_FILE, &bytes);
+        }
+    }
+
+    fn persist_request(&self, req: &Option<ServerUpdateRequest>) {
+        if let Some(dir) = &self.state_dir
+            && let Ok(bytes) = serde_json::to_vec(req)
+        {
+            write_json_atomic(dir, SERVER_UPDATE_FILE, &bytes);
+        }
+    }
+
+    fn request_for_view(
+        request: Option<&ServerUpdateRequest>,
+        available: bool,
+        current_version: &str,
+    ) -> Option<ServerUpdateRequest> {
+        let req = request?;
+        if req.status == "error"
+            && let (Some(target_str), Some(cur_ver)) = (
+                req.target_version.as_deref(),
+                parse_semver_lenient(current_version),
+            )
+            && let Some(target_ver) = parse_semver_lenient(target_str)
+            && target_ver <= cur_ver
+        {
+            return None;
+        }
+        if req.status == "complete" && !available {
+            return None;
+        }
+        Some(req.clone())
+    }
+
+    fn build_view(guard: &UpdateOrchestrationInner, config: &ServerConfig) -> ServerUpdateView {
+        let available = guard
+            .agent_last_seen
+            .is_some_and(|ts| ts.elapsed() < AGENT_HEARTBEAT_TIMEOUT);
+        let update_channel = guard
+            .channel_override
+            .clone()
+            .unwrap_or_else(|| config.default_update_channel.clone());
+        let request = Self::request_for_view(
+            guard.current_request.as_ref(),
+            available,
+            &config.release_version,
+        );
+        let active = request
+            .as_ref()
+            .is_some_and(|r| matches!(r.status.as_str(), "queued" | "running"));
+        let status = if active {
+            "updating"
+        } else if request.as_ref().is_some_and(|r| r.status == "complete") {
+            "updated"
+        } else if request.as_ref().is_some_and(|r| r.status == "error") {
+            "error"
+        } else if available {
+            "ready"
+        } else {
+            "unavailable"
+        };
+        let message = if active {
+            if available {
+                request
+                    .as_ref()
+                    .and_then(|r| r.message.clone())
+                    .unwrap_or_else(|| "Updating server…".to_owned())
+            } else {
+                "Waiting for the server updater to reconnect…".to_owned()
+            }
+        } else {
+            request
+                .as_ref()
+                .and_then(|r| r.message.clone())
+                .unwrap_or_else(|| {
+                    if available {
+                        "Updates this connected server".to_owned()
+                    } else {
+                        "Run botseat start on the server to enable updates from the app.".to_owned()
+                    }
+                })
+        };
+        let target_version = request.as_ref().and_then(|r| r.target_version.clone());
+        let phase = request.as_ref().map(|r| r.phase.clone());
+        let job_id = request
+            .as_ref()
+            .map(|r| r.job_id.clone().unwrap_or_else(|| r.request_id.to_string()));
+        ServerUpdateView {
+            current_version: config.release_version.clone(),
+            agent_available: available,
+            updater_available: available,
+            status: status.to_owned(),
+            target_version,
+            phase,
+            message,
+            job_id,
+            safe_to_close_desktop: active,
+            update_channel,
+            request,
+        }
     }
 
     pub async fn view(&self, config: &ServerConfig) -> ServerUpdateView {
         let guard = self.inner.lock().await;
-        let agent_available = guard
-            .agent_last_seen
-            .is_some_and(|ts| ts.elapsed() < Duration::from_secs(15));
-        let update_channel = guard
-            .channel_override
-            .clone()
-            .unwrap_or_else(|| config.default_update_channel.clone());
-        ServerUpdateView {
-            current_version: config.release_version.clone(),
-            agent_available,
-            update_channel,
-            request: guard.current_request.clone(),
-        }
+        Self::build_view(&guard, config)
     }
 
-    pub async fn enqueue_request(&self, config: &ServerConfig) -> ServerUpdateView {
+    pub async fn enqueue_request(
+        &self,
+        config: &ServerConfig,
+        target_version: Option<String>,
+    ) -> ApiResult<ServerUpdateView> {
         let mut guard = self.inner.lock().await;
-        let now = Utc::now();
         let update_channel = guard
             .channel_override
             .clone()
             .unwrap_or_else(|| config.default_update_channel.clone());
+        let allow_prerelease = update_channel == "beta";
+
+        let normalized_target = if let Some(raw) = target_version {
+            let Some((parsed_target, normalized)) = normalize_semver(&raw) else {
+                return Err(ApiError::bad_request(
+                    "invalid_update_version",
+                    if allow_prerelease {
+                        "Choose a newer server release."
+                    } else {
+                        "Choose a newer stable server release."
+                    },
+                ));
+            };
+            if !parsed_target.pre.is_empty() && !allow_prerelease {
+                return Err(ApiError::bad_request(
+                    "invalid_update_version",
+                    "Choose a newer stable server release.",
+                ));
+            }
+            if let Some(current_ver) = parse_semver_lenient(&config.release_version)
+                && parsed_target <= current_ver
+            {
+                return Err(ApiError::bad_request(
+                    "invalid_update_version",
+                    if allow_prerelease {
+                        "Choose a newer server release."
+                    } else {
+                        "Choose a newer stable server release."
+                    },
+                ));
+            }
+
+            if let Some(existing) = guard.current_request.as_ref()
+                && matches!(existing.status.as_str(), "queued" | "running")
+            {
+                if existing.target_version.as_deref() != Some(normalized.as_str()) {
+                    return Err(ApiError::conflict(
+                        "update_in_progress",
+                        "A server update is already in progress.",
+                    ));
+                }
+                return Ok(Self::build_view(&guard, config));
+            }
+
+            let available = guard
+                .agent_last_seen
+                .is_some_and(|ts| ts.elapsed() < AGENT_HEARTBEAT_TIMEOUT);
+            if !available {
+                return Err(ApiError::unavailable(
+                    "updater_unavailable",
+                    "Run botseat start on the server to enable updates from the app.",
+                ));
+            }
+
+            Some(normalized)
+        } else {
+            if let Some(existing) = guard.current_request.as_ref()
+                && matches!(existing.status.as_str(), "queued" | "running")
+            {
+                return Ok(Self::build_view(&guard, config));
+            }
+            let available = guard
+                .agent_last_seen
+                .is_some_and(|ts| ts.elapsed() < AGENT_HEARTBEAT_TIMEOUT);
+            if !available {
+                return Err(ApiError::unavailable(
+                    "updater_unavailable",
+                    "Run botseat start on the server to enable updates from the app.",
+                ));
+            }
+            None
+        };
+
+        let now = Utc::now();
         let req = ServerUpdateRequest {
             request_id: new_uuid_v7(),
+            target_version: normalized_target,
             status: "queued".to_owned(),
-            phase: "pending".to_owned(),
-            message: Some("Update queued for host UpdateAgent".to_owned()),
+            phase: "checking".to_owned(),
+            message: Some("Update requested. Waiting for the server updater…".to_owned()),
             job_id: None,
-            target_channel: update_channel.clone(),
+            target_channel: update_channel,
+            allow_prerelease,
+            when_idle: true,
             requested_at: now,
             updated_at: now,
         };
-        guard.current_request = Some(req.clone());
-        let agent_available = guard
-            .agent_last_seen
-            .is_some_and(|ts| ts.elapsed() < Duration::from_secs(15));
-        ServerUpdateView {
-            current_version: config.release_version.clone(),
-            agent_available,
-            update_channel,
-            request: Some(req),
-        }
+        guard.current_request = Some(req);
+        self.persist_request(&guard.current_request);
+        Ok(Self::build_view(&guard, config))
     }
 
     pub async fn agent_heartbeat(
         &self,
         report: UpdateAgentHeartbeat,
-    ) -> Option<ServerUpdateRequest> {
+    ) -> ApiResult<Option<ServerUpdateRequest>> {
+        if let Some(ref status) = report.status
+            && !matches!(status.as_str(), "running" | "complete" | "error")
+        {
+            return Err(ApiError::bad_request(
+                "invalid_update_heartbeat",
+                "Invalid update progress status.",
+            ));
+        }
         let mut guard = self.inner.lock().await;
         guard.agent_last_seen = Some(Instant::now());
+        let mut changed = false;
         if let (Some(req_id), Some(cur)) = (report.request_id, guard.current_request.as_mut())
             && cur.request_id == req_id
+            && matches!(cur.status.as_str(), "queued" | "running")
         {
             if let Some(status) = report.status {
                 cur.status = status;
+                changed = true;
             }
             if let Some(phase) = report.phase {
-                cur.phase = phase;
+                cur.phase = phase.chars().take(80).collect();
+                changed = true;
             }
-            if report.message.is_some() {
-                cur.message = report.message;
+            if let Some(message) = report.message {
+                cur.message = Some(message.chars().take(1000).collect());
+                changed = true;
             }
             if report.job_id.is_some() {
                 cur.job_id = report.job_id;
+                changed = true;
             }
-            cur.updated_at = Utc::now();
+            if changed {
+                cur.updated_at = Utc::now();
+            }
         }
-        guard.current_request.clone()
+        if changed {
+            self.persist_request(&guard.current_request);
+        }
+        Ok(guard.current_request.clone())
     }
 }
 
@@ -193,9 +460,42 @@ pub async fn get_system_update(State(state): State<AppState>) -> Json<ServerUpda
 pub async fn post_system_update(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    body: Bytes,
 ) -> ApiResult<(StatusCode, Json<ServerUpdateView>)> {
     require_explicit_owner_bearer(&auth)?;
-    let view = state.update_state.enqueue_request(&state.config).await;
+    let target_version = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        let parsed: Value = serde_json::from_slice(&body).map_err(|_| {
+            ApiError::bad_request("invalid_update_request", "Invalid JSON request body.")
+        })?;
+        let Some(obj) = parsed.as_object() else {
+            return Err(ApiError::bad_request(
+                "invalid_update_request",
+                "Only targetVersion is accepted.",
+            ));
+        };
+        if obj.keys().any(|k| k != "targetVersion") {
+            return Err(ApiError::bad_request(
+                "invalid_update_request",
+                "Only targetVersion is accepted.",
+            ));
+        }
+        match obj.get("targetVersion") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(ApiError::bad_request(
+                    "invalid_update_version",
+                    "targetVersion must be a semantic version string.",
+                ));
+            }
+        }
+    };
+    let view = state
+        .update_state
+        .enqueue_request(&state.config, target_version)
+        .await?;
     Ok((StatusCode::ACCEPTED, Json(view)))
 }
 
@@ -251,9 +551,9 @@ pub struct UpdateAgentHeartbeat {
 pub async fn post_internal_update_agent(
     State(state): State<AppState>,
     Json(report): Json<UpdateAgentHeartbeat>,
-) -> Json<Value> {
-    let request = state.update_state.agent_heartbeat(report).await;
-    Json(json!({ "request": request }))
+) -> ApiResult<Json<Value>> {
+    let request = state.update_state.agent_heartbeat(report).await?;
+    Ok(Json(json!({ "request": request })))
 }
 
 /// `GET /api/v0/system/activity`.
@@ -1100,4 +1400,107 @@ pub async fn get_internal_machines_preferred(
         "channelId": query.channel_id,
         "machine": machine,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_compatibility_window;
+
+    #[test]
+    fn compatibility_window_includes_prereleases_of_current_minor_line() {
+        let (min, max) = default_compatibility_window("0.1.0-beta.1");
+        assert_eq!(min, "0.1.0-0");
+        assert_eq!(max, "0.2.0-0");
+        let cur = semver::Version::parse("0.1.0-beta.1").unwrap();
+        let min_v = semver::Version::parse(&min).unwrap();
+        let max_v = semver::Version::parse(&max).unwrap();
+        assert!(cur >= min_v && cur < max_v);
+    }
+
+    #[tokio::test]
+    async fn persists_channel_and_enforces_semver_target_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = ServerConfig::for_tests(tmp.path().to_path_buf());
+        cfg.release_version = "0.1.0-beta.1".to_owned();
+        let state_dir = tmp.path().join("state");
+
+        let state = UpdateOrchestrationState::with_state_dir(state_dir.clone());
+        assert_eq!(state.effective_channel("stable").await, "stable");
+
+        // Offline updater returns 503 when targetVersion is valid.
+        let offline = state
+            .enqueue_request(&cfg, Some("0.1.0".to_owned()))
+            .await
+            .unwrap_err();
+        assert_eq!(offline.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Bring agent online via heartbeat.
+        state
+            .agent_heartbeat(UpdateAgentHeartbeat {
+                request_id: None,
+                status: None,
+                phase: None,
+                message: None,
+                job_id: None,
+            })
+            .await
+            .unwrap();
+
+        // Stable channel rejects prerelease targetVersion.
+        let blocked = state
+            .enqueue_request(&cfg, Some("0.1.0-beta.2".to_owned()))
+            .await
+            .unwrap_err();
+        assert_eq!(blocked.status_code(), StatusCode::BAD_REQUEST);
+
+        // Switch to beta and verify persistence across restart.
+        state.set_channel("beta".to_owned()).await;
+        let reloaded = UpdateOrchestrationState::with_state_dir(state_dir.clone());
+        assert_eq!(reloaded.effective_channel("stable").await, "beta");
+
+        // Bring reloaded agent online.
+        reloaded
+            .agent_heartbeat(UpdateAgentHeartbeat {
+                request_id: None,
+                status: None,
+                phase: None,
+                message: None,
+                job_id: None,
+            })
+            .await
+            .unwrap();
+
+        // Same or older version rejected.
+        let same = reloaded
+            .enqueue_request(&cfg, Some("0.1.0-beta.1".to_owned()))
+            .await
+            .unwrap_err();
+        assert_eq!(same.status_code(), StatusCode::BAD_REQUEST);
+
+        // Newer beta version accepted on beta channel.
+        let view = reloaded
+            .enqueue_request(&cfg, Some("0.1.0-beta.2".to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(view.status, "updating");
+        assert!(view.safe_to_close_desktop);
+        assert_eq!(view.target_version.as_deref(), Some("0.1.0-beta.2"));
+        assert!(view.request.as_ref().unwrap().allow_prerelease);
+
+        // Idempotent duplicate target succeeds; conflicting target returns 409.
+        let dup = reloaded
+            .enqueue_request(&cfg, Some("0.1.0-beta.2".to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(
+            dup.request.as_ref().unwrap().request_id,
+            view.request.as_ref().unwrap().request_id
+        );
+        let conflict = reloaded
+            .enqueue_request(&cfg, Some("0.1.0-beta.3".to_owned()))
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.status_code(), StatusCode::CONFLICT);
+    }
 }

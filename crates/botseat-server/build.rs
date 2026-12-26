@@ -5,9 +5,34 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo:rerun-if-env-changed=BOTSEAT_OPUS_STATIC");
+    println!("cargo:rerun-if-env-changed=BOTSEAT_OPUS_LIB_DIR");
+
+    let static_opus = std::env::var("BOTSEAT_OPUS_STATIC")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+
+    if let Ok(lib_dir) = std::env::var("BOTSEAT_OPUS_LIB_DIR") {
+        let lib_dir = lib_dir.trim();
+        if !lib_dir.is_empty() {
+            println!("cargo:rustc-link-search=native={lib_dir}");
+            if static_opus {
+                println!("cargo:rustc-link-lib=static=opus");
+            } else {
+                println!("cargo:rustc-link-lib=opus");
+            }
+            return;
+        }
+    }
+
+    let mut args = vec!["--libs"];
+    if static_opus {
+        args.push("--static");
+    }
+    args.push("opus");
 
     let output = Command::new("pkg-config")
-        .args(["--libs", "opus"])
+        .args(&args)
         .output()
         .expect(
             "Failed to run `pkg-config --libs opus`. Native `libopus` is required to build botseat-server \
@@ -28,9 +53,15 @@ fn main() {
         if let Some(dir) = token.strip_prefix("-L") {
             println!("cargo:rustc-link-search=native={dir}");
         } else if let Some(lib) = token.strip_prefix("-l") {
-            println!("cargo:rustc-link-lib={lib}");
             if lib == "opus" {
+                if static_opus {
+                    println!("cargo:rustc-link-lib=static=opus");
+                } else {
+                    println!("cargo:rustc-link-lib=opus");
+                }
                 found_lib = true;
+            } else {
+                println!("cargo:rustc-link-lib={lib}");
             }
         }
     }

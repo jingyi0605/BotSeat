@@ -2532,15 +2532,34 @@ export interface SystemVersionView {
   instanceCapabilities: string[];
 }
 
+export interface BusyBotEntry {
+  botId: string;
+  name: string;
+  runIds: string[];
+}
+
+export interface BusyBotsView {
+  bots: BusyBotEntry[];
+}
+
 export interface ServerUpdateView {
   currentVersion: string;
   agentAvailable: boolean;
+  updaterAvailable?: boolean;
+  status?: "ready" | "updating" | "updated" | "unavailable" | "error" | string;
+  targetVersion?: string | null;
+  phase?: string | null;
+  message?: string | null;
+  jobId?: string | null;
+  safeToCloseDesktop?: boolean;
   updateChannel: "stable" | "beta" | string;
   request?: {
     requestId: string;
+    targetVersion?: string | null;
     status: string;
     phase: string;
     message?: string | null;
+    jobId?: string | null;
     targetChannel: string;
     updatedAt: string;
   } | null;

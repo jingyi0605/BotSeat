@@ -1403,12 +1403,31 @@ class LiveBackendService extends ChangeNotifier {
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) return;
       final release = (decoded['releaseVersion'] ?? decoded['version'] ?? '').toString();
-      if (release.isNotEmpty) {
+      final channel = decoded['updateChannel']?.toString();
+      if (release.isNotEmpty || (channel == 'stable' || channel == 'beta')) {
         controller.updateSettings(
-          (cur) => cur.copyWith(serverVersion: release, clearServerUpdateVersion: true),
+          (cur) => cur.copyWith(
+            serverVersion: release.isNotEmpty ? release : cur.serverVersion,
+            updateChannel: (channel == 'stable' || channel == 'beta') ? channel : cur.updateChannel,
+            clearServerUpdateVersion: true,
+          ),
         );
       }
     } catch (_) {}
+  }
+
+  Future<void> setUpdateChannel(String channel) async {
+    if (channel != 'stable' && channel != 'beta') return;
+    final raw = await ffi.apiRequest(
+      method: 'PUT',
+      apiPath: '/api/v0/system/update-channel',
+      bodyJson: jsonEncode(<String, dynamic>{'channel': channel}),
+    );
+    final decoded = jsonDecode(raw);
+    final confirmed = (decoded is Map && (decoded['updateChannel'] == 'beta' || decoded['updateChannel'] == 'stable'))
+        ? decoded['updateChannel'].toString()
+        : channel;
+    controller.updateSettings((cur) => cur.copyWith(updateChannel: confirmed));
   }
 
   Future<void> _syncTokenUsage() async {

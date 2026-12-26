@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-core"
-version = "0.1.0"
+version = "0.1.0-beta.2"
 dependencies = [
  "chrono",
  "hex",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-desktop"
-version = "0.1.0"
+version = "0.1.0-beta.2"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -379,6 +379,7 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "reqwest 0.12.28",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -405,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-host-bridge"
-version = "0.1.0"
+version = "0.1.0-beta.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -442,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-os-sandbox"
-version = "0.1.0"
+version = "0.1.0-beta.2"
 dependencies = [
  "botseat-core",
  "libc",

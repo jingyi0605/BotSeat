@@ -51,17 +51,49 @@ pub fn maybe_promote_staged_cli(env: &BTreeMap<String, String>) -> CliResult<boo
         std::fs::create_dir_all(parent)?;
     }
 
-    // Attempt atomic rename; fall back to copy+rename if across mount points.
+    // Attempt atomic rename; on Windows (where renaming over a running `.exe` fails with
+    // sharing violation) move the running executable aside to `*.old` first, then move
+    // the staged binary into place; fall back to copy+rename if across mount points.
     if std::fs::rename(&src_path, &dst_path).is_err() {
-        let tmp = dst_path.with_extension("promoting");
-        std::fs::copy(&src_path, &tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        let displaced = if dst_path.is_file() {
+            let old_path = PathBuf::from(format!("{}.old", dst_path.display()));
+            let _ = std::fs::remove_file(&old_path);
+            if std::fs::rename(&dst_path, &old_path).is_ok() {
+                Some(old_path)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if std::fs::rename(&src_path, &dst_path).is_err() {
+            let tmp = dst_path.with_extension("promoting");
+            if let Err(err) = std::fs::copy(&src_path, &tmp) {
+                if let Some(old) = displaced {
+                    let _ = std::fs::rename(old, &dst_path);
+                }
+                return Err(err.into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+            }
+            if let Err(err) = std::fs::rename(&tmp, &dst_path) {
+                let _ = std::fs::remove_file(&tmp);
+                if let Some(old) = displaced {
+                    let _ = std::fs::rename(old, &dst_path);
+                }
+                return Err(err.into());
+            }
+            let _ = std::fs::remove_file(&src_path);
         }
-        std::fs::rename(&tmp, &dst_path)?;
-        let _ = std::fs::remove_file(&src_path);
+
+        if let Some(old) = displaced {
+            // Best-effort cleanup (Windows removes it on next run if still held open by current exe).
+            let _ = std::fs::remove_file(old);
+        }
     }
 
     Ok(true)

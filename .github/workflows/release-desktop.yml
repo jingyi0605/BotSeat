@@ -48,6 +48,8 @@ jobs:
         run: |
           pnpm run typecheck
           CI=1 pnpm exec vitest run --pool=forks --poolOptions.forks.singleFork
+      - name: Verify synchronized repository versions
+        run: node scripts/release/version.mjs check
       - name: Build production frontend & enforce size/preload/dependency budgets
         run: |
           pnpm --dir apps/desktop run build
@@ -64,6 +66,9 @@ jobs:
       release_id: ${{ steps.release.outputs.release_id }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Resolve & validate release tag and track
         id: meta
         shell: bash
@@ -74,7 +79,7 @@ jobs:
             TRACK="${{ inputs.track }}"
           else
             TAG="${{ github.ref_name }}"
-            if [[ "$TAG" == *-* ]]; then
+            if [[ "${TAG#desktop-v}" == *-* ]]; then
               TRACK="beta"
             else
               TRACK="stable"
@@ -84,6 +89,7 @@ jobs:
             echo "FAIL: Invalid release tag '$TAG' (expected desktop-vX.Y.Z[-prerelease])" >&2
             exit 1
           fi
+          node scripts/release/version.mjs check --tag "$TAG" --tag-prefix "desktop-v"
           PRERELEASE="false"
           if [[ "$TRACK" == "beta" ]]; then
             PRERELEASE="true"

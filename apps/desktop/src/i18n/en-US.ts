@@ -1764,6 +1764,17 @@ export const EN_US: Record<AppMessageKey, string> = {
   settingsUpdatesServerTriggerBtn: "Update server",
   settingsUpdatesServerAgentOnline: "Update agent online",
   settingsUpdatesServerAgentOffline: "No host update agent detected",
+  settingsUpdatesServerUpToDate: "Server is up to date",
+  settingsUpdatesServerTargetAvailable: "Update available:",
+  settingsUpdatesServerBusyHint: "Agents are still working. Update will be available once they finish:",
+  settingsUpdatesServerReconnecting: "Reconnecting to server during restart…",
+  settingsUpdatesServerSafeToClose: "You can safely close the desktop app; the server update will continue in the background.",
+  settingsUpdatesServerRollingBack: "Verification failed — restoring the previous version…",
+  settingsUpdatesStepPrepare: "Prepare",
+  settingsUpdatesStepDownload: "Download",
+  settingsUpdatesStepBackup: "Back up",
+  settingsUpdatesStepRestart: "Restart",
+  settingsUpdatesStepVerify: "Verify",
 
   // Sidebar Footer Connect Apps & Inline @ Mention / Skill Picker
   connectAppsBtn: "Connect apps",

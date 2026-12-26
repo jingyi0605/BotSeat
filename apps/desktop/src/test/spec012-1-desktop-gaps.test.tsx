@@ -76,6 +76,13 @@ describe("Spec 012.1 — Version compatibility & VersionMismatchBanner", () => {
     ).toBe("compatible");
 
     expect(
+      botSeatCompatibility("0.1.0-beta.1", "0.1.0-beta.1", BOTSEAT_API_PROTOCOL_VERSION, {
+        minimumClientVersion: "0.1.0-0",
+        maximumClientVersionExclusive: "0.2.0-0",
+      }),
+    ).toBe("compatible");
+
+    expect(
       botSeatCompatibility("0.1.0", "0.1.2", BOTSEAT_API_PROTOCOL_VERSION, {
         minimumClientVersion: "0.1.0",
         maximumClientVersionExclusive: "2.0.0",

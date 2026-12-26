@@ -165,6 +165,18 @@ impl InstallationPaths {
         }
     }
 
+    pub fn native_web_dir(&self) -> PathBuf {
+        self.runtime_dir().join("web")
+    }
+
+    pub fn native_pi_bridge_dir(&self) -> PathBuf {
+        self.runtime_dir().join("pi-model-bridge")
+    }
+
+    pub fn native_pi_bridge_socket(&self) -> PathBuf {
+        self.native_run_dir().join("pi-bridge.sock")
+    }
+
     pub fn native_postgres_dir(&self) -> PathBuf {
         self.runtime_dir().join("postgres")
     }

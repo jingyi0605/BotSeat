@@ -121,21 +121,27 @@ function DesktopVersionMismatchBanner({
         if (!bridge.desktopUpdateCheck || !bridge.desktopUpdateInstall) {
           throw new Error(t("versionMismatchDesktopUpdaterUnavailable"));
         }
-        const check = await bridge.desktopUpdateCheck();
+        const preferredTrack =
+          sysVersion?.updateChannel === "beta" ? "beta" : "stable";
+        const check = await bridge.desktopUpdateCheck(preferredTrack);
+        if (check.failureKind) {
+          throw new Error(check.errorMessage || t("versionMismatchNoRelease"));
+        }
         if (!check.available) {
           throw new Error(t("versionMismatchNoRelease"));
         }
         if (bridge.desktopUpdateDownload) {
-          await bridge.desktopUpdateDownload();
+          await bridge.desktopUpdateDownload(preferredTrack);
         }
-        await bridge.desktopUpdateInstall();
+        await bridge.desktopUpdateInstall(preferredTrack);
         setFeedback({ kind: "info", text: t("versionMismatchUpdateStarted") });
       } else if (canUpdateServer) {
-        const next = await api.triggerSystemUpdate!();
+        const next = await api.triggerSystemUpdate!(clientVersion ?? undefined);
         setServerUpdate(next);
         setFeedback({ kind: "info", text: t("versionMismatchUpdateStarted") });
       } else {
-        const cmd = `botseat update --version ${clientVersion}`;
+        const prereleaseFlag = clientVersion?.includes("-") ? " --allow-prerelease" : "";
+        const cmd = `botseat update --version ${clientVersion}${prereleaseFlag}`;
         await navigator.clipboard?.writeText(cmd);
         setCopied(true);
         setFeedback({ kind: "info", text: t("versionMismatchCommandCopied") });

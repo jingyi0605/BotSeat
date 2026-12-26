@@ -1506,3 +1506,253 @@ async fn byo_sandbox_none_and_cloud_status_doctor_update_proxy_resources_and_pit
         "update in sandbox=none must NOT stop computer service before backup"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_update_happy_path_and_automatic_rollback() {
+    use botseat_cli::config::env::write_env_file;
+    use botseat_cli::config::manifest::{EngineKind, InstallationManifest};
+    use botseat_cli::config::paths::InstallationPaths;
+    use botseat_cli::engine::native::stop_native_daemon_only;
+    use botseat_cli::release::verify::sha256_hex;
+    use botseat_cli::release::{WEB_BUNDLE_ASSET_NAME, current_platform_daemon_asset_name};
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let install_dir = tmp.path().join("native-install");
+    let paths = InstallationPaths::new(install_dir.clone());
+    std::fs::create_dir_all(paths.native_bin_dir()).unwrap();
+    std::fs::create_dir_all(paths.native_web_dir()).unwrap();
+
+    let daemon_v1 = b"#!/bin/sh\n# BOTSEAT_DAEMON_V1\nsleep 30\n";
+    let daemon_v2 = b"#!/bin/sh\n# BOTSEAT_DAEMON_V2\nsleep 30\n";
+    let daemon_v3 = b"#!/bin/sh\n# BOTSEAT_DAEMON_V3\nsleep 30\n";
+
+    std::fs::write(paths.native_daemon_bin(), daemon_v1).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            paths.native_daemon_bin(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    std::fs::write(paths.native_web_dir().join("index.html"), "<h1>v1</h1>").unwrap();
+
+    let mut manifest = InstallationManifest::new(
+        "0.1.0-beta.1",
+        "jingyi0605/BotSeat",
+        "native://local",
+        "botseat",
+        EngineKind::Native,
+    );
+    manifest.owner_username = Some("admin".to_owned());
+    manifest.write(&paths.manifest_file()).unwrap();
+
+    let mut env_map = BTreeMap::new();
+    env_map.insert("BOTSEAT_VERSION".to_owned(), "0.1.0-beta.1".to_owned());
+    env_map.insert(
+        "BOTSEAT_RELEASE_VERSION".to_owned(),
+        "0.1.0-beta.1".to_owned(),
+    );
+    env_map.insert("BOTSEAT_API_PORT".to_owned(), "18789".to_owned());
+    env_map.insert(
+        "BOTSEAT_CONTROL_TOKEN".to_owned(),
+        "tok-native-123".to_owned(),
+    );
+    env_map.insert("BOTSEAT_DB_MODE".to_owned(), "external".to_owned());
+    env_map.insert(
+        "DATABASE_URL".to_owned(),
+        "postgres://botseat:secret@127.0.0.1:5432/botseat".to_owned(),
+    );
+    env_map.insert("BOTSEAT_UPDATE_CHANNEL".to_owned(), "beta".to_owned());
+    write_env_file(&paths.env_file(), &env_map).unwrap();
+
+    let make_web_tar = |html: &[u8]| -> Vec<u8> {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut gz);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(html.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "index.html", html)
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    };
+
+    let daemon_asset = current_platform_daemon_asset_name();
+    let release_v2 = tmp.path().join("rel-v2");
+    std::fs::create_dir_all(&release_v2).unwrap();
+    let web_v2 = make_web_tar(b"<h1>v2</h1>");
+    std::fs::write(release_v2.join(daemon_asset), daemon_v2).unwrap();
+    std::fs::write(release_v2.join(WEB_BUNDLE_ASSET_NAME), &web_v2).unwrap();
+    std::fs::write(
+        release_v2.join("SHA256SUMS"),
+        format!(
+            "{}  {}\n{}  {}\n",
+            sha256_hex(daemon_v2),
+            daemon_asset,
+            sha256_hex(&web_v2),
+            WEB_BUNDLE_ASSET_NAME
+        ),
+    )
+    .unwrap();
+
+    let health_ver = Arc::new(Mutex::new("0.1.0-beta.2".to_owned()));
+    let health_ver_srv = health_ver.clone();
+    let mock_url = spawn_mock_http(move |_method, path, _body| {
+        if path == "/api/v0/health" {
+            let v = health_ver_srv.lock().unwrap().clone();
+            return (
+                200,
+                serde_json::json!({ "status": "ready", "release": { "releaseVersion": v } })
+                    .to_string(),
+            );
+        }
+        if path == "/api/v0/internal/busy-bots" {
+            return (200, serde_json::json!({ "bots": [] }).to_string());
+        }
+        (404, "{}".to_owned())
+    })
+    .await;
+
+    let runner = Arc::new(MockCommandRunner::new());
+    let dir_s = install_dir.display().to_string();
+
+    // 1. Happy path: native update from 0.1.0-beta.1 -> 0.1.0-beta.2
+    let mut proc_env = BTreeMap::new();
+    proc_env.insert(
+        "BOTSEAT_RELEASE_BASE_URL".to_owned(),
+        format!("file://{}", release_v2.display()),
+    );
+    proc_env.insert(
+        "BOTSEAT_DAEMON_UPDATE_URL".to_owned(),
+        format!("file://{}", release_v2.join(daemon_asset).display()),
+    );
+    proc_env.insert(
+        "BOTSEAT_UPDATE_VERIFY_TIMEOUT_MS".to_owned(),
+        "2000".to_owned(),
+    );
+
+    let out = run_cli_async(
+        &argv(&[
+            "botseat",
+            "--dir",
+            &dir_s,
+            "update",
+            "--version",
+            "0.1.0-beta.2",
+            "--checksum-url",
+            &format!("file://{}", release_v2.join("SHA256SUMS").display()),
+            "--allow-prerelease",
+            "--allow-unsigned",
+            "--when-idle",
+            "--json-progress",
+        ]),
+        proc_env,
+        runner.clone(),
+        None,
+        false,
+        Some(mock_url.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(out.contains("\"phase\":\"complete\""));
+    assert_eq!(std::fs::read(paths.native_daemon_bin()).unwrap(), daemon_v2);
+    assert_eq!(
+        std::fs::read_to_string(paths.native_web_dir().join("index.html")).unwrap(),
+        "<h1>v2</h1>"
+    );
+    assert_eq!(
+        InstallationManifest::read(&paths.manifest_file())
+            .unwrap()
+            .version,
+        "0.1.0-beta.2"
+    );
+    assert!(
+        !runner.recorded().iter().any(|r| r.program == "docker"),
+        "native update must invoke ZERO docker commands"
+    );
+
+    // 2. Automatic rollback: attempt update to 0.1.0-beta.3 while health stays at 0.1.0-beta.2
+    let release_v3 = tmp.path().join("rel-v3");
+    std::fs::create_dir_all(&release_v3).unwrap();
+    let web_v3 = make_web_tar(b"<h1>v3-broken</h1>");
+    std::fs::write(release_v3.join(daemon_asset), daemon_v3).unwrap();
+    std::fs::write(release_v3.join(WEB_BUNDLE_ASSET_NAME), &web_v3).unwrap();
+    std::fs::write(
+        release_v3.join("SHA256SUMS"),
+        format!(
+            "{}  {}\n{}  {}\n",
+            sha256_hex(daemon_v3),
+            daemon_asset,
+            sha256_hex(&web_v3),
+            WEB_BUNDLE_ASSET_NAME
+        ),
+    )
+    .unwrap();
+
+    let mut proc_env_v3 = BTreeMap::new();
+    proc_env_v3.insert(
+        "BOTSEAT_RELEASE_BASE_URL".to_owned(),
+        format!("file://{}", release_v3.display()),
+    );
+    proc_env_v3.insert(
+        "BOTSEAT_DAEMON_UPDATE_URL".to_owned(),
+        format!("file://{}", release_v3.join(daemon_asset).display()),
+    );
+    proc_env_v3.insert(
+        "BOTSEAT_UPDATE_VERIFY_TIMEOUT_MS".to_owned(),
+        "500".to_owned(),
+    );
+
+    let err = run_cli_async(
+        &argv(&[
+            "botseat",
+            "--dir",
+            &dir_s,
+            "update",
+            "--version",
+            "0.1.0-beta.3",
+            "--checksum-url",
+            &format!("file://{}", release_v3.join("SHA256SUMS").display()),
+            "--allow-prerelease",
+            "--allow-unsigned",
+        ]),
+        proc_env_v3,
+        runner.clone(),
+        None,
+        false,
+        Some(mock_url),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.code,
+        botseat_cli::errors::DeployErrorCode::HealthTimeout
+    );
+
+    // Verify full atomic rollback restored daemon v2, web v2, .env, and manifest.
+    assert_eq!(std::fs::read(paths.native_daemon_bin()).unwrap(), daemon_v2);
+    assert_eq!(
+        std::fs::read_to_string(paths.native_web_dir().join("index.html")).unwrap(),
+        "<h1>v2</h1>"
+    );
+    assert_eq!(
+        InstallationManifest::read(&paths.manifest_file())
+            .unwrap()
+            .version,
+        "0.1.0-beta.2"
+    );
+    assert_eq!(
+        read_env_file(&paths.env_file()).unwrap()["BOTSEAT_VERSION"],
+        "0.1.0-beta.2"
+    );
+
+    let _ = stop_native_daemon_only(&paths);
+}

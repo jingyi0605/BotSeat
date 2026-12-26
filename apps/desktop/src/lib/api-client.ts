@@ -153,6 +153,7 @@ import type {
   SearchHit,
   SearchResponse,
   ServerRuntimeConfig,
+  BusyBotsView,
   ServerUpdateView,
   SettingsWorkspaceSnapshot,
   StartPluginOAuthRequest,
@@ -1032,7 +1033,8 @@ export interface WorkspaceApi {
   deleteCalendarSyncAccount?(id: string): Promise<void>;
   getSystemVersion?(): Promise<SystemVersionView>;
   getSystemUpdate?(): Promise<ServerUpdateView>;
-  triggerSystemUpdate?(): Promise<ServerUpdateView>;
+  triggerSystemUpdate?(targetVersion?: string): Promise<ServerUpdateView>;
+  getBusyBots?(): Promise<BusyBotsView>;
   getUpdateChannel?(): Promise<{ channel: "stable" | "beta" }>;
   putUpdateChannel?(channel: "stable" | "beta"): Promise<{ channel: "stable" | "beta" }>;
   getSystemActivity?(): Promise<SystemActivityView>;
@@ -3375,8 +3377,8 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         sandboxMode: raw?.serverRuntime?.sandboxMode ?? "docker",
         cloudDesktopResolution: raw?.serverRuntime?.cloudDesktopResolution ?? "1280x800",
         remoteAccessMode: raw?.serverRuntime?.remoteAccessMode ?? "local",
-        instanceVersion: raw?.serverRuntime?.instanceVersion ?? "v0.1.0",
-        desktopVersion: raw?.serverRuntime?.desktopVersion ?? "0.1.0",
+        instanceVersion: raw?.serverRuntime?.instanceVersion ?? "v0.1.0-beta.2",
+        desktopVersion: raw?.serverRuntime?.desktopVersion ?? "0.1.0-beta.2",
         updateTrack: raw?.serverRuntime?.updateTrack ?? "stable",
       },
       webProviders: Array.isArray(raw?.webProviders) ? raw.webProviders : [],
@@ -4167,8 +4169,15 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<ServerUpdateView>("/api/v0/system/update", { method: "GET" });
   }
 
-  async triggerSystemUpdate(): Promise<ServerUpdateView> {
-    return this.request<ServerUpdateView>("/api/v0/system/update", { method: "POST" });
+  async triggerSystemUpdate(targetVersion?: string): Promise<ServerUpdateView> {
+    return this.request<ServerUpdateView>("/api/v0/system/update", {
+      method: "POST",
+      ...(targetVersion ? { body: JSON.stringify({ targetVersion }) } : {}),
+    });
+  }
+
+  async getBusyBots(): Promise<BusyBotsView> {
+    return this.request<BusyBotsView>("/api/v0/system/busy-bots", { method: "GET" });
   }
 
   async getUpdateChannel(): Promise<{ channel: "stable" | "beta" }> {

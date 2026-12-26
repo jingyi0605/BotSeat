@@ -54,6 +54,7 @@ command_exists curl || fail "curl is required to download the BotSeat CLI."
 
 repository=$(printenv BOTSEAT_REPOSITORY 2>/dev/null || printf jingyi0605/BotSeat)
 cli_version=$(printenv BOTSEAT_VERSION 2>/dev/null || printf latest)
+update_channel=$(printenv BOTSEAT_UPDATE_CHANNEL 2>/dev/null || printf stable)
 release_base_override=$(printenv BOTSEAT_RELEASE_BASE_URL 2>/dev/null || true)
 
 if [ -n "$release_base_override" ]; then
@@ -68,11 +69,39 @@ if [ -n "$release_base_override" ]; then
   fi
 else
   if [ "$cli_version" = "latest" ]; then
-    release_json=$(curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 20 \
-      "https://api.github.com/repos/$repository/releases/latest") ||
-      fail "could not look up the latest BotSeat release on GitHub. Check your internet connection or set BOTSEAT_VERSION."
-    release_tag=$(printf '%s' "$release_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-    [ -n "$release_tag" ] || fail "the latest GitHub release did not include a tag."
+    if [ "$update_channel" = "beta" ]; then
+      release_json=$(curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 20 \
+        "https://api.github.com/repos/$repository/releases?per_page=20") ||
+        fail "could not look up beta BotSeat releases on GitHub. Check your internet connection or set BOTSEAT_VERSION."
+      if command_exists python3; then
+        release_tag=$(printf '%s' "$release_json" | python3 -c '
+import json, re, sys
+for r in json.load(sys.stdin):
+    tag = r.get("tag_name") or ""
+    if not r.get("draft") and re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+", tag):
+        print(tag)
+        break
+' 2>/dev/null || true)
+      elif command_exists jq; then
+        release_tag=$(printf '%s' "$release_json" | jq -r '[.[] | select(.draft != true and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+")))][0].tag_name // empty' 2>/dev/null || true)
+      elif command_exists node; then
+        release_tag=$(printf '%s' "$release_json" | node -e '
+const fs = require("node:fs");
+const list = JSON.parse(fs.readFileSync(0, "utf8"));
+const hit = list.find((r) => !r.draft && /^v\d+\.\d+\.\d+/.test(r.tag_name || ""));
+if (hit) console.log(hit.tag_name);
+' 2>/dev/null || true)
+      else
+        release_tag=$(printf '%s' "$release_json" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+[^"]*"' | head -n 1 | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+      fi
+      [ -n "$release_tag" ] || fail "no beta BotSeat release (vX.Y.Z*) was found on GitHub."
+    else
+      release_json=$(curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 20 \
+        "https://api.github.com/repos/$repository/releases/latest") ||
+        fail "could not look up the latest stable BotSeat release on GitHub. Set BOTSEAT_UPDATE_CHANNEL=beta or BOTSEAT_VERSION=v0.1.0-beta.2 to install a beta release."
+      release_tag=$(printf '%s' "$release_json" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+[^"]*"' | head -n 1 | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+      [ -n "$release_tag" ] || fail "the latest GitHub release did not include a valid vX.Y.Z tag."
+    fi
   else
     case "$cli_version" in
       v*) release_tag="$cli_version" ;;

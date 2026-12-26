@@ -13,6 +13,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { renderReleaseCompose } from "./render-release-compose.mjs";
+import { checkVersions, readRootVersion, setVersion } from "./version.mjs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import {
   componentIds,
   readEngineNotices,
@@ -201,11 +203,66 @@ test("install.sh downloads, verifies SHA256SUMS, installs CLI, updates PATH idem
   }
 });
 
-test("install.ps1 targets botseat-windows-x86_64.exe, verifies SHA256SUMS, and supports custom base URL", () => {
+test("install.ps1 targets botseat-windows-x86_64.exe, verifies SHA256SUMS, and supports custom base URL and beta channel", () => {
   const ps1 = readFileSync(join(REPO_ROOT, "scripts/release/install.ps1"), "utf8");
   assert.match(ps1, /botseat-windows-x86_64\.exe/);
   assert.match(ps1, /Get-FileHash -Algorithm SHA256/);
   assert.match(ps1, /SHA256SUMS/);
   assert.match(ps1, /BOTSEAT_RELEASE_BASE_URL/);
+  assert.match(ps1, /BOTSEAT_UPDATE_CHANNEL/);
   assert.match(ps1, /& \$installedBinary install @args/);
+});
+
+test("version.mjs check passes on repository and set/check catches drift", () => {
+  const version = readRootVersion(REPO_ROOT);
+  assert.match(version, /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/);
+  const ok = checkVersions({ root: REPO_ROOT, tag: `v${version}` });
+  assert.equal(ok.ok, true, `Expected all versions to agree: ${ok.problems.join("; ")}`);
+
+  const mismatch = checkVersions({ root: REPO_ROOT, tag: "v9.9.9" });
+  assert.equal(mismatch.ok, false);
+  assert.match(mismatch.problems[0], /does not match/);
+
+  // Round-trip setVersion + drift detection in an isolated fixture tree.
+  const tmp = mkdtempSync(join(tmpdir(), "botseat-version-test-"));
+  try {
+    const filesToCopy = [
+      "Cargo.toml",
+      "Cargo.lock",
+      "apps/desktop/package.json",
+      "apps/desktop/src-tauri/Cargo.toml",
+      "apps/desktop/src-tauri/Cargo.lock",
+      "apps/desktop/src-tauri/tauri.conf.json",
+      "services/pi-model-bridge/package.json",
+      "apps/mobile/pubspec.yaml",
+      "deploy/compose.yaml",
+      "crates/botseat-cli/src/compose/mod.rs",
+    ];
+    for (const rel of filesToCopy) {
+      const dst = join(tmp, rel);
+      mkdirSync(resolve(dst, ".."), { recursive: true });
+      writeFileSync(dst, readFileSync(join(REPO_ROOT, rel), "utf8"));
+    }
+
+    assert.equal(setVersion("0.2.0-beta.3", { root: tmp }), "0.2.0-beta.3");
+    assert.equal(checkVersions({ root: tmp, tag: "v0.2.0-beta.3" }).ok, true);
+    assert.equal(
+      checkVersions({ root: tmp, tag: "desktop-v0.2.0-beta.3", tagPrefix: "desktop-v" }).ok,
+      true
+    );
+    const pubspec = readFileSync(join(tmp, "apps/mobile/pubspec.yaml"), "utf8");
+    assert.match(pubspec, /^version:\s*0\.2\.0-beta\.3\+68$/m);
+
+    // Introduce drift in tauri.conf.json and verify checkVersions flags it.
+    const tauriPath = join(tmp, "apps/desktop/src-tauri/tauri.conf.json");
+    writeFileSync(
+      tauriPath,
+      readFileSync(tauriPath, "utf8").replace("0.2.0-beta.3", "0.1.0")
+    );
+    const drifted = checkVersions({ root: tmp });
+    assert.equal(drifted.ok, false);
+    assert.ok(drifted.problems.some((p) => p.includes("tauri.conf.json")));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

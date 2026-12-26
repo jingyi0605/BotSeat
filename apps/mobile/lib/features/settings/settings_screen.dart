@@ -833,6 +833,10 @@ class _ServerFeatureSheetState extends State<_ServerFeatureSheet> {
               GroupedRow(title: s.tr('当前应用版本', 'App version'), value: settings.appVersion),
               GroupedRow(title: s.tr('服务端版本', 'Server version'), value: settings.serverVersion),
               GroupedRow(
+                title: s.tr('更新通道', 'Update channel'),
+                value: settings.updateChannel == 'beta' ? s.tr('开发版 (Beta)', 'Beta') : s.tr('稳定版 (Stable)', 'Stable'),
+              ),
+              GroupedRow(
                 title: s.tr('可用更新', 'Available update'),
                 value: settings.serverUpdateVersion ?? s.tr('无', 'None'),
               ),
