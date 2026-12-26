@@ -452,6 +452,7 @@ jobs:
 
   windows-engine:
     name: Build Windows x64 WSL2 Engine Rootfs
+    if: vars.RELEASE_WINDOWS_ENGINE == 'true'
     needs: [meta]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -487,6 +488,7 @@ jobs:
 
   macos-engine:
     name: Build macOS Managed Lima Engine (${{ matrix.arch }})
+    if: vars.RELEASE_MACOS_ENGINE == 'true'
     needs: [meta]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
@@ -714,7 +716,7 @@ jobs:
           done
           exit 1
 
-      - name: Stage Desktop release artifacts
+      - name: Stage Desktop release artifacts (1 installer per platform)
         shell: bash
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -728,23 +730,14 @@ jobs:
             DMG=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n 1 || true)
             test -n "$DMG" || { echo "Missing macOS DMG in $BUNDLE_DIR/dmg" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
             cp "$DMG" "dist/desktop/BotSeat-${VERSION}-mac-${ARCH}.dmg"
-            for f in "$BUNDLE_DIR/macos"/*.app.tar.gz "$BUNDLE_DIR/macos"/*.app.tar.gz.sig; do
-              [ -f "$f" ] && cp "$f" dist/desktop/ || true
-            done
           elif [ "${{ runner.os }}" = "Windows" ]; then
             EXE=$(find "$BUNDLE_DIR/nsis" -maxdepth 1 -name "*-setup.exe" | head -n 1 || true)
             test -n "$EXE" || { echo "Missing Windows NSIS installer in $BUNDLE_DIR/nsis" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
             cp "$EXE" "dist/desktop/BotSeat-${VERSION}-win-${ARCH}-setup.exe"
-            for f in "$BUNDLE_DIR/nsis"/*.sig "$BUNDLE_DIR/nsis"/*.nsis.zip "$BUNDLE_DIR/nsis"/*.nsis.zip.sig; do
-              [ -f "$f" ] && cp "$f" dist/desktop/ || true
-            done
           else
             APPIMAGE=$(find "$BUNDLE_DIR/appimage" -maxdepth 1 -name "*.AppImage" | head -n 1 || true)
             test -n "$APPIMAGE" || { echo "Missing Linux AppImage in $BUNDLE_DIR/appimage" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
             cp "$APPIMAGE" "dist/desktop/BotSeat-${VERSION}-linux-${ARCH}.AppImage"
-            for f in "$BUNDLE_DIR/appimage"/*.AppImage.sig "$BUNDLE_DIR/appimage"/*.AppImage.tar.gz "$BUNDLE_DIR/appimage"/*.AppImage.tar.gz.sig; do
-              [ -f "$f" ] && cp "$f" dist/desktop/ || true
-            done
           fi
           ls -lh dist/desktop
 
@@ -833,7 +826,18 @@ jobs:
   merge-images:
     name: Merge Multi-Arch Image (${{ matrix.image }})
     needs: [meta, quality, images, build-cli, build-daemon, build-web, windows-engine, macos-engine, build-desktop, build-android]
-    if: ${{ success() && needs.meta.outputs.publish == 'true' }}
+    if: >-
+      ${{ !cancelled()
+      && needs.meta.result == 'success' && needs.meta.outputs.publish == 'true'
+      && needs.quality.result == 'success'
+      && needs.images.result == 'success'
+      && needs.build-cli.result == 'success'
+      && needs.build-daemon.result == 'success'
+      && needs.build-web.result == 'success'
+      && needs.build-desktop.result == 'success'
+      && needs.build-android.result == 'success'
+      && (vars.RELEASE_WINDOWS_ENGINE != 'true' || needs.windows-engine.result == 'success')
+      && (vars.RELEASE_MACOS_ENGINE != 'true' || needs.macos-engine.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -927,10 +931,10 @@ jobs:
       && needs.build-cli.result == 'success'
       && needs.build-daemon.result == 'success'
       && needs.build-web.result == 'success'
-      && needs.windows-engine.result == 'success'
-      && needs.macos-engine.result == 'success'
       && needs.build-desktop.result == 'success'
       && needs.build-android.result == 'success'
+      && (vars.RELEASE_WINDOWS_ENGINE != 'true' || needs.windows-engine.result == 'success')
+      && (vars.RELEASE_MACOS_ENGINE != 'true' || needs.macos-engine.result == 'success')
       && (needs.meta.outputs.publish != 'true' || (needs.merge-images.result == 'success' && needs.verify-images.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -963,7 +967,8 @@ jobs:
           name: web-bundle
           path: release-bundle
 
-      - name: Download managed engine assets
+      - name: Download managed engine assets (optional)
+        if: vars.RELEASE_WINDOWS_ENGINE == 'true' || vars.RELEASE_MACOS_ENGINE == 'true'
         uses: actions/download-artifact@v4
         with:
           pattern: engine-*
@@ -991,9 +996,10 @@ jobs:
           path: digests
           merge-multiple: true
 
-      - name: Render digest-pinned compose.yaml and copy installers & notices
+      - name: Render digest-pinned compose.yaml and copy installers
         env:
           PUBLISH: ${{ needs.meta.outputs.publish }}
+          INCLUDE_ENGINES: ${{ vars.RELEASE_WINDOWS_ENGINE == 'true' || vars.RELEASE_MACOS_ENGINE == 'true' }}
         run: |
           set -euo pipefail
           if [ "$PUBLISH" = "true" ]; then
@@ -1003,21 +1009,23 @@ jobs:
           fi
           cp scripts/release/install.sh release-bundle/install.sh
           cp scripts/release/install.ps1 release-bundle/install.ps1
-          cp THIRD-PARTY-NOTICES release-bundle/THIRD-PARTY-NOTICES
           chmod 0755 release-bundle/install.sh
+          if [ "$INCLUDE_ENGINES" = "true" ]; then
+            cp THIRD-PARTY-NOTICES release-bundle/THIRD-PARTY-NOTICES
+          fi
 
-      - name: Assemble unified SHA256SUMS and DESKTOP_SHA256SUMS
+      - name: Assemble unified SHA256SUMS
         shell: bash
         env:
           VERSION: ${{ needs.meta.outputs.version }}
+          RELEASE_WINDOWS_ENGINE: ${{ vars.RELEASE_WINDOWS_ENGINE }}
+          RELEASE_MACOS_ENGINE: ${{ vars.RELEASE_MACOS_ENGINE }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
           ASSETS=(
             compose.yaml
             install.sh
             install.ps1
-            THIRD-PARTY-NOTICES
             botseat-linux-x86_64
             botseat-linux-aarch64
             botseat-darwin-arm64
@@ -1029,26 +1037,33 @@ jobs:
             botseat-daemon-darwin-x86_64
             botseat-daemon-windows-x86_64.exe
             botseat-web.tar.gz
-            botseat-engine-darwin-arm64.tar.gz
-            botseat-engine-darwin-arm64.qcow2
-            botseat-engine-darwin-x86_64.tar.gz
-            botseat-engine-darwin-x86_64.qcow2
-            botseat-engine-windows-x86_64.tar.gz
+            "BotSeat-${VERSION}-mac-arm64.dmg"
+            "BotSeat-${VERSION}-mac-x86_64.dmg"
+            "BotSeat-${VERSION}-win-x86_64-setup.exe"
+            "BotSeat-${VERSION}-linux-x86_64.AppImage"
             "BotSeat-${VERSION}-android.apk"
           )
+          if [ "$RELEASE_WINDOWS_ENGINE" = "true" ]; then
+            ASSETS+=(botseat-engine-windows-x86_64.tar.gz)
+          fi
+          if [ "$RELEASE_MACOS_ENGINE" = "true" ]; then
+            ASSETS+=(
+              botseat-engine-darwin-arm64.tar.gz
+              botseat-engine-darwin-arm64.qcow2
+              botseat-engine-darwin-x86_64.tar.gz
+              botseat-engine-darwin-x86_64.qcow2
+            )
+          fi
+          if [ "$RELEASE_WINDOWS_ENGINE" = "true" ] || [ "$RELEASE_MACOS_ENGINE" = "true" ]; then
+            ASSETS+=(THIRD-PARTY-NOTICES)
+          fi
           (
             cd release-bundle
             for f in "${ASSETS[@]}"; do
               test -f "$f" || { echo "Missing release asset: $f" >&2; exit 1; }
             done
             sha256sum "${ASSETS[@]}" > SHA256SUMS
-            DESKTOP_ASSETS=(BotSeat-*-mac-* BotSeat-*-win-* BotSeat-*-linux-*)
-            test "${#DESKTOP_ASSETS[@]}" -ge 4 || { echo "Expected 4 desktop installers, found: ${DESKTOP_ASSETS[*]}" >&2; exit 1; }
-            sha256sum "${DESKTOP_ASSETS[@]}" > DESKTOP_SHA256SUMS
-            echo "=== SHA256SUMS ==="
             cat SHA256SUMS
-            echo "=== DESKTOP_SHA256SUMS ==="
-            cat DESKTOP_SHA256SUMS
           )
 
       - name: Install Cosign for keyless Sigstore signing
@@ -1060,37 +1075,44 @@ jobs:
       - name: Sign release assets with Sigstore OIDC bundles
         if: needs.meta.outputs.publish == 'true'
         shell: bash
+        env:
+          RELEASE_WINDOWS_ENGINE: ${{ vars.RELEASE_WINDOWS_ENGINE }}
+          RELEASE_MACOS_ENGINE: ${{ vars.RELEASE_MACOS_ENGINE }}
         run: |
           set -euo pipefail
           cd release-bundle
-          for asset in \
-            compose.yaml \
-            install.sh \
-            install.ps1 \
-            THIRD-PARTY-NOTICES \
-            SHA256SUMS \
-            botseat-linux-x86_64 \
-            botseat-linux-aarch64 \
-            botseat-darwin-arm64 \
-            botseat-darwin-x86_64 \
-            botseat-windows-x86_64.exe \
-            botseat-daemon-linux-x86_64 \
-            botseat-daemon-linux-aarch64 \
-            botseat-daemon-darwin-arm64 \
-            botseat-daemon-darwin-x86_64 \
-            botseat-daemon-windows-x86_64.exe \
-            botseat-web.tar.gz \
-            botseat-engine-darwin-arm64.tar.gz \
-            botseat-engine-darwin-arm64.qcow2 \
-            botseat-engine-darwin-x86_64.tar.gz \
-            botseat-engine-darwin-x86_64.qcow2 \
-            botseat-engine-windows-x86_64.tar.gz
-          do
+          SIGN_ASSETS=(
+            compose.yaml
+            SHA256SUMS
+            botseat-linux-x86_64
+            botseat-linux-aarch64
+            botseat-darwin-arm64
+            botseat-darwin-x86_64
+            botseat-windows-x86_64.exe
+            botseat-daemon-linux-x86_64
+            botseat-daemon-linux-aarch64
+            botseat-daemon-darwin-arm64
+            botseat-daemon-darwin-x86_64
+            botseat-daemon-windows-x86_64.exe
+            botseat-web.tar.gz
+          )
+          if [ "$RELEASE_WINDOWS_ENGINE" = "true" ]; then
+            SIGN_ASSETS+=(botseat-engine-windows-x86_64.tar.gz)
+          fi
+          if [ "$RELEASE_MACOS_ENGINE" = "true" ]; then
+            SIGN_ASSETS+=(
+              botseat-engine-darwin-arm64.tar.gz
+              botseat-engine-darwin-arm64.qcow2
+              botseat-engine-darwin-x86_64.tar.gz
+              botseat-engine-darwin-x86_64.qcow2
+            )
+          fi
+          for asset in "${SIGN_ASSETS[@]}"; do
             cosign sign-blob --yes --new-bundle-format=true --use-signing-config=false --bundle "${asset}.sigstore.json" "${asset}"
             jq -e '(.messageSignature.signature | type == "string" and length > 0) and (.verificationMaterial.tlogEntries[0].inclusionPromise.signedEntryTimestamp | type == "string" and length > 0)' "${asset}.sigstore.json" >/dev/null
           done
 
-      - name: Upload release bundle artifact (excluding huge engine binaries from duplicate dry-run upload)
+      - name: Upload release bundle artifact (dry-run summary)
         uses: actions/upload-artifact@v4
         with:
           name: botseat-release-bundle
@@ -1098,16 +1120,13 @@ jobs:
             release-bundle/compose.yaml
             release-bundle/install.sh
             release-bundle/install.ps1
-            release-bundle/THIRD-PARTY-NOTICES
             release-bundle/SHA256SUMS
-            release-bundle/DESKTOP_SHA256SUMS
             release-bundle/botseat-linux-*
             release-bundle/botseat-darwin-*
             release-bundle/botseat-windows-*
             release-bundle/botseat-daemon-*
             release-bundle/botseat-web.tar.gz
             release-bundle/*.sigstore.json
-            release-bundle/engine-components*.json
           if-no-files-found: error
 
       - name: Publish GitHub Release assets on version tags
@@ -1116,14 +1135,4 @@ jobs:
         with:
           prerelease: ${{ contains(needs.meta.outputs.version, '-') }}
           generate_release_notes: true
-          files: |
-            release-bundle/compose.yaml
-            release-bundle/install.sh
-            release-bundle/install.ps1
-            release-bundle/THIRD-PARTY-NOTICES
-            release-bundle/SHA256SUMS
-            release-bundle/DESKTOP_SHA256SUMS
-            release-bundle/botseat-*
-            release-bundle/BotSeat-*
-            release-bundle/*.sigstore.json
-            release-bundle/engine-components*.json
+          files: release-bundle/*
