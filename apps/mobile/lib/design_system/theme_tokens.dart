@@ -1,4 +1,15 @@
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/widgets.dart';
+
+/// Android vendor system fonts (MiSans etc.) render w600+ much heavier than PingFang on iOS, so on Android
+/// every weight from w600 up is shifted one step lighter (w600 -> w500, w700 -> w600). Other platforms keep
+/// the requested weight. Use this for any direct `fontWeight:` that is semibold or heavier.
+FontWeight uiWeight(FontWeight weight) {
+  if (defaultTargetPlatform == TargetPlatform.android && weight.value >= 600) {
+    return FontWeight.values[weight.value ~/ 100 - 2];
+  }
+  return weight;
+}
 
 /// Accent colors available to the user (design.md §3.2.5). Accents only tint
 /// small affordances: the active tab drop, toggles, focus rings and pulses.
@@ -160,8 +171,7 @@ class BotSeatPalette {
     toggleOff: Color(0xFF39393D),
   );
 
-  static BotSeatPalette of(Brightness brightness) =>
-      brightness == Brightness.dark ? dark : light;
+  static BotSeatPalette of(Brightness brightness) => brightness == Brightness.dark ? dark : light;
 
   /// Foreground / background pair for a status badge.
   StatusColors status(StatusTone tone) {
@@ -361,8 +371,8 @@ class GlassMaterialTokens {
     refractionStrength: 0.40,
     chromaticAberration: 0.12,
     specularAngle: -0.7854,
-    rimHighlightAlpha: 0.95,
-    shaderTint: Color(0x66FFFFFF),
+    rimHighlightAlpha: 0.7,
+    shaderTint: Color(0x4DFFFFFF),
     liquidSigma: 8,
     shaderTintStrong: Color(0xA3FFFFFF),
     nearShadow: BoxShadow(color: Color(0x08000000), blurRadius: 2, offset: Offset(0, 1)),
@@ -398,8 +408,7 @@ class GlassMaterialTokens {
     scrim: Color(0x66000000),
   );
 
-  static GlassMaterialTokens of(Brightness brightness) =>
-      brightness == Brightness.dark ? obsidian : ceramic;
+  static GlassMaterialTokens of(Brightness brightness) => brightness == Brightness.dark ? obsidian : ceramic;
 }
 
 /// High-density flagship geometry (design.md §3.2.5, glass.css).
@@ -438,8 +447,7 @@ abstract final class BotSeatMetrics {
   static const double sheetHandleHeight = 4.5;
 
   /// Content inset so the first row starts below the floating top bar.
-  static double contentTop(EdgeInsets safe) =>
-      safe.top + topBarSafeGap + topBarHeight + 8;
+  static double contentTop(EdgeInsets safe) => safe.top + topBarSafeGap + topBarHeight + 8;
 
   /// Content inset so the last row clears the floating bottom bar.
   static double contentBottom(EdgeInsets safe, {double barHeight = bottomBarHeight}) =>
@@ -506,11 +514,12 @@ class BotSeatTypography {
   static const double badgeSize = 11;
 
   factory BotSeatTypography.of(BotSeatPalette p) {
-    TextStyle base(double size, {FontWeight weight = FontWeight.w400, Color? color, double ls = 0, double height = 1.36}) {
+    TextStyle base(double size,
+        {FontWeight weight = FontWeight.w400, Color? color, double ls = 0, double height = 1.36}) {
       return TextStyle(
         inherit: false,
         fontSize: size,
-        fontWeight: weight,
+        fontWeight: uiWeight(weight),
         color: color ?? p.text,
         letterSpacing: ls,
         height: height,
@@ -577,8 +586,7 @@ class BotSeatTheme extends StatelessWidget {
   final Widget child;
 
   static BotSeatThemeData of(BuildContext context) {
-    return context.dependOnInheritedWidgetOfExactType<_BotSeatThemeInherited>()?.data ??
-        BotSeatThemeData.fallback;
+    return context.dependOnInheritedWidgetOfExactType<_BotSeatThemeInherited>()?.data ?? BotSeatThemeData.fallback;
   }
 
   static BotSeatThemeData? maybeOf(BuildContext context) {

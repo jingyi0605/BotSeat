@@ -99,7 +99,10 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
     final p = theme.palette;
     final safe = MediaQuery.paddingOf(context);
     final padding = EdgeInsets.fromLTRB(
-      16, BotSeatMetrics.contentTop(safe) + 8, 16, BotSeatMetrics.contentBottom(safe),
+      16,
+      BotSeatMetrics.contentTop(safe) + 8,
+      16,
+      BotSeatMetrics.contentBottom(safe),
     );
 
     return GlassBudgetScope(
@@ -118,10 +121,7 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
                           child: ListView(
                             padding: padding,
                             children: <Widget>[
-                              if (failed)
-                                _PreviewUnavailable(excerpt: doc.text)
-                              else
-                                _buildBody(context, doc),
+                              if (failed) _PreviewUnavailable(excerpt: doc.text) else _buildBody(context, doc),
                             ],
                           ),
                         ),
@@ -144,10 +144,10 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
                       decoration: BoxDecoration(color: doc.kind.badgeColor, borderRadius: BorderRadius.circular(4)),
                       child: Text(
                         doc.kind.badge,
-                        style: const TextStyle(
+                        style: TextStyle(
                           inherit: false,
                           fontSize: 9.5,
-                          fontWeight: FontWeight.w700,
+                          fontWeight: uiWeight(FontWeight.w700),
                           color: Color(0xFFFFFFFF),
                         ),
                       ),
@@ -191,7 +191,8 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
                           padding: const EdgeInsets.symmetric(horizontal: 6),
                           child: Text(
                             '${_pageIndex + 1}/${doc.pageCount}',
-                            style: theme.typography.caption.copyWith(color: p.text, fontWeight: FontWeight.w600),
+                            style:
+                                theme.typography.caption.copyWith(color: p.text, fontWeight: uiWeight(FontWeight.w600)),
                           ),
                         ),
                         GlassIconCapsuleButton(
@@ -280,7 +281,8 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
                       color: p.status(StatusTone.success).background,
                       borderRadius: BorderRadius.circular(8),
                     ),
-                    child: Text('+ ${sec.inserted!}', style: theme.typography.caption.copyWith(color: p.status(StatusTone.success).foreground)),
+                    child: Text('+ ${sec.inserted!}',
+                        style: theme.typography.caption.copyWith(color: p.status(StatusTone.success).foreground)),
                   ),
                 const SizedBox(height: 8),
               ],
@@ -331,7 +333,8 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
                                 child: Text(
                                   cell,
                                   style: r == 0
-                                      ? theme.typography.caption.copyWith(fontWeight: FontWeight.w700, color: p.text)
+                                      ? theme.typography.caption
+                                          .copyWith(fontWeight: uiWeight(FontWeight.w700), color: p.text)
                                       : theme.typography.caption.copyWith(color: p.text),
                                   maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
@@ -366,10 +369,10 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
                   children: <Widget>[
                     Text(
                       slide.title,
-                      style: const TextStyle(
+                      style: TextStyle(
                         inherit: false,
                         fontSize: 18,
-                        fontWeight: FontWeight.w700,
+                        fontWeight: uiWeight(FontWeight.w700),
                         color: Color(0xFFFFFFFF),
                       ),
                     ),
@@ -439,7 +442,8 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
                         width: 54,
                         height: 54,
                         decoration: const BoxDecoration(color: Color(0xA6000000), shape: BoxShape.circle),
-                        child: Icon(_playing ? BotSeatIcons.pause : BotSeatIcons.play, size: 26, color: const Color(0xFFFFFFFF)),
+                        child: Icon(_playing ? BotSeatIcons.pause : BotSeatIcons.play,
+                            size: 26, color: const Color(0xFFFFFFFF)),
                       ),
                     ),
                   ],
@@ -449,7 +453,8 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: <Widget>[
-                  Expanded(child: Text(doc.fileName, style: theme.typography.rowTitle, overflow: TextOverflow.ellipsis)),
+                  Expanded(
+                      child: Text(doc.fileName, style: theme.typography.rowTitle, overflow: TextOverflow.ellipsis)),
                   Text(formatDuration(doc.duration ?? const Duration(seconds: 94)), style: theme.typography.caption),
                 ],
               ),
@@ -479,7 +484,8 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Text(doc.fileName, style: theme.typography.rowTitle),
-                        Text(formatDuration(doc.duration ?? const Duration(minutes: 2, seconds: 15)), style: theme.typography.caption),
+                        Text(formatDuration(doc.duration ?? const Duration(minutes: 2, seconds: 15)),
+                            style: theme.typography.caption),
                       ],
                     ),
                   ),
@@ -550,7 +556,7 @@ class _DocumentViewerScreenState extends State<DocumentViewerScreen> {
                         child: Text(
                           cell,
                           style: i == 0
-                              ? theme.typography.caption.copyWith(fontWeight: FontWeight.w700, color: p.text)
+                              ? theme.typography.caption.copyWith(fontWeight: uiWeight(FontWeight.w700), color: p.text)
                               : theme.typography.caption.copyWith(color: p.text),
                         ),
                       ),

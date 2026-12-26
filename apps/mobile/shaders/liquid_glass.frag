@@ -63,7 +63,9 @@ void main() {
 
   // Strictly ascending smoothstep bounds (edge0 < edge1): 1.0 at the rim,
   // fading to 0.0 once we are uRimWidth pixels inside the glass.
-  float rimWidth = max(uRimWidth, 0.0001);
+  // Small controls (circular buttons): never let the rim band swallow most of the glass, otherwise the whole
+  // button reads as a heavy grey bevel.
+  float rimWidth = max(min(uRimWidth, minHalf * 0.4), 0.0001);
   float edgeFactor = 1.0 - smoothstep(0.0, rimWidth, -sdf);
 
   // Outward normal from the SDF gradient (central differences, 1 physical px).
@@ -106,7 +108,7 @@ void main() {
   float key = max(facing, 0.0);
   float bounce = max(-facing, 0.0) * mix(0.45, 0.32, uIsDark);
   float light = (0.18 + 0.82 * key + bounce);
-  float highlight = (rimLine * 0.9 + glow * mix(0.22, 0.12, uIsDark)) * light * uRimHighlightAlpha * boost;
+  float highlight = (rimLine * 0.9 + glow * mix(0.12, 0.08, uIsDark)) * light * uRimHighlightAlpha * boost;
   highlight = clamp(highlight, 0.0, 1.0);
   rgb = mix(rgb, vec3(1.0), highlight);
 

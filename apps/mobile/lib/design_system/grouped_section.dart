@@ -358,7 +358,8 @@ class _GlassSegmentedControlState<T> extends State<GlassSegmentedControl<T>> wit
                                   overflow: TextOverflow.ellipsis,
                                   style: theme.typography.secondary.copyWith(
                                     color: s.value == widget.selected ? p.text : p.text2,
-                                    fontWeight: s.value == widget.selected ? FontWeight.w600 : FontWeight.w500,
+                                    fontWeight:
+                                        s.value == widget.selected ? uiWeight(FontWeight.w600) : FontWeight.w500,
                                   ),
                                 ),
                               ),
@@ -556,7 +557,7 @@ class PrimaryActionPill extends StatelessWidget {
     final enabled = onPressed != null;
     final height = compact ? 30.0 : BotSeatMetrics.minTouchTarget;
     final textStyle = compact
-        ? theme.typography.secondary.copyWith(color: fg, fontWeight: FontWeight.w600)
+        ? theme.typography.secondary.copyWith(color: fg, fontWeight: uiWeight(FontWeight.w600))
         : theme.typography.button.copyWith(color: fg);
     final pill = Opacity(
       opacity: enabled ? 1 : 0.4,
@@ -588,7 +589,8 @@ class PrimaryActionPill extends StatelessWidget {
                 onPressed!();
               },
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: BotSeatMetrics.minTouchTarget, minWidth: BotSeatMetrics.minTouchTarget),
+          constraints:
+              const BoxConstraints(minHeight: BotSeatMetrics.minTouchTarget, minWidth: BotSeatMetrics.minTouchTarget),
           child: Center(widthFactor: expand ? null : 1, child: pill),
         ),
       ),
@@ -734,7 +736,8 @@ class SectionHeader extends StatelessWidget {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  Text(trailing!, style: theme.typography.secondary.copyWith(fontSize: 12, fontWeight: FontWeight.w500)),
+                  Text(trailing!,
+                      style: theme.typography.secondary.copyWith(fontSize: 12, fontWeight: FontWeight.w500)),
                   Icon(BotSeatIcons.chevronRight, size: 14, color: theme.palette.muted),
                 ],
               ),

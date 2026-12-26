@@ -9,7 +9,14 @@ import 'rich_content_blocks.dart';
 /// Block-level markdown node produced by [parseMarkdown].
 @immutable
 class MdBlock {
-  const MdBlock(this.type, {this.text = '', this.level = 0, this.items = const <String>[], this.rows = const <List<String>>[], this.lang = '', this.ordered = false, this.closed = true});
+  const MdBlock(this.type,
+      {this.text = '',
+      this.level = 0,
+      this.items = const <String>[],
+      this.rows = const <List<String>>[],
+      this.lang = '',
+      this.ordered = false,
+      this.closed = true});
 
   /// `h`, `p`, `code`, `list`, `quote`, `table`, `hr`, `math`.
   final String type;
@@ -167,7 +174,8 @@ List<MdBlock> parseMarkdown(String source) {
 /// Inline styled run.
 @immutable
 class _Run {
-  const _Run(this.text, {this.bold = false, this.italic = false, this.code = false, this.link = false, this.math = false});
+  const _Run(this.text,
+      {this.bold = false, this.italic = false, this.code = false, this.link = false, this.math = false});
   final String text;
   final bool bold;
   final bool italic;
@@ -176,7 +184,8 @@ class _Run {
   final bool math;
 }
 
-final RegExp _inline = RegExp(r'(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\[[^\]]+\]\([^)]+\)|\$[^$\n]+\$|\*[^*\n]+\*|_[^_\n]+_)');
+final RegExp _inline =
+    RegExp(r'(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\[[^\]]+\]\([^)]+\)|\$[^$\n]+\$|\*[^*\n]+\*|_[^_\n]+_)');
 
 List<_Run> _parseInline(String text) {
   final runs = <_Run>[];
@@ -215,7 +224,8 @@ List<InlineSpan> highlightSpans(String text, TextStyle style, String? highlight,
     final idx = lower.indexOf(needle, start);
     if (idx < 0) break;
     if (idx > start) spans.add(TextSpan(text: text.substring(start, idx), style: style));
-    spans.add(TextSpan(text: text.substring(idx, idx + needle.length), style: style.copyWith(backgroundColor: highlightColor)));
+    spans.add(TextSpan(
+        text: text.substring(idx, idx + needle.length), style: style.copyWith(backgroundColor: highlightColor)));
     start = idx + needle.length;
   }
   if (start < text.length) spans.add(TextSpan(text: text.substring(start), style: style));
@@ -254,7 +264,7 @@ TextSpan markdownInline(BuildContext context, String text, TextStyle base, {Stri
       continue;
     }
     var style = base;
-    if (r.bold) style = style.copyWith(fontWeight: FontWeight.w600);
+    if (r.bold) style = style.copyWith(fontWeight: uiWeight(FontWeight.w600));
     if (r.italic) style = style.copyWith(fontStyle: FontStyle.italic);
     if (r.link) style = style.copyWith(color: p.link);
     if (r.math) {
@@ -338,7 +348,7 @@ class MarkdownView extends StatelessWidget {
             markdownInline(
               context,
               b.text,
-              body.copyWith(fontSize: size, fontWeight: FontWeight.w600, letterSpacing: -0.25, height: 1.35),
+              body.copyWith(fontSize: size, fontWeight: uiWeight(FontWeight.w600), letterSpacing: -0.25, height: 1.35),
               highlight: highlight,
             ),
           ));
@@ -351,7 +361,9 @@ class MarkdownView extends StatelessWidget {
             width: double.infinity,
             padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
             decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(10)),
-            child: Text(b.text, textAlign: TextAlign.center, style: theme.typography.mono.copyWith(fontStyle: FontStyle.italic, fontSize: 14)),
+            child: Text(b.text,
+                textAlign: TextAlign.center,
+                style: theme.typography.mono.copyWith(fontStyle: FontStyle.italic, fontSize: 14)),
           ));
         case 'list':
           children.add(Column(
@@ -440,7 +452,7 @@ class MarkdownTable extends StatelessWidget {
                       child: Text.rich(markdownInline(
                         context,
                         c < rows[r].length ? rows[r][c] : '',
-                        r == 0 ? small.copyWith(fontWeight: FontWeight.w600, color: p.text2) : small,
+                        r == 0 ? small.copyWith(fontWeight: uiWeight(FontWeight.w600), color: p.text2) : small,
                         highlight: highlight,
                       )),
                     ),
@@ -492,7 +504,8 @@ class _CodeBlockCardState extends State<CodeBlockCard> {
             padding: const EdgeInsets.fromLTRB(11, 2, 2, 0),
             child: Row(
               children: <Widget>[
-                Expanded(child: Text(widget.language.isEmpty ? 'code' : widget.language, style: theme.typography.caption)),
+                Expanded(
+                    child: Text(widget.language.isEmpty ? 'code' : widget.language, style: theme.typography.caption)),
                 GestureDetector(
                   key: const ValueKey<String>('code-copy'),
                   behavior: HitTestBehavior.opaque,
@@ -506,7 +519,8 @@ class _CodeBlockCardState extends State<CodeBlockCard> {
                         children: <Widget>[
                           Icon(_copied ? BotSeatIcons.check : BotSeatIcons.copy, size: 14, color: p.muted),
                           const SizedBox(width: 4),
-                          Text(_copied ? context.tr('已复制', 'Copied') : context.strings.copy, style: theme.typography.caption),
+                          Text(_copied ? context.tr('已复制', 'Copied') : context.strings.copy,
+                              style: theme.typography.caption),
                         ],
                       ),
                     ),

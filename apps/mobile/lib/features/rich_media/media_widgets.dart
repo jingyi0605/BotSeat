@@ -41,10 +41,10 @@ class FileTypeIcon extends StatelessWidget {
         child: Text(
           kind.badge,
           maxLines: 1,
-          style: const TextStyle(
+          style: TextStyle(
             inherit: false,
             fontSize: 7.5,
-            fontWeight: FontWeight.w700,
+            fontWeight: uiWeight(FontWeight.w700),
             color: Color(0xFFFFFFFF),
             height: 1.1,
           ),
@@ -86,7 +86,8 @@ class MediaArtwork extends StatelessWidget {
     }
     return ClipRRect(
       borderRadius: borderRadius,
-      child: CustomPaint(painter: MediaArtworkPainter(item.colors, video: item.isVideo), child: const SizedBox.expand()),
+      child:
+          CustomPaint(painter: MediaArtworkPainter(item.colors, video: item.isVideo), child: const SizedBox.expand()),
     );
   }
 }
@@ -157,7 +158,28 @@ class MediaArtworkPainter extends CustomPainter {
     }
 
     canvas.drawPath(
-      poly(<double>[0, .567, .155, .453, .282, .527, .436, .377, .591, .51, .741, .413, .891, .497, 1, .453, 1, .68, 0, .68]),
+      poly(<double>[
+        0,
+        .567,
+        .155,
+        .453,
+        .282,
+        .527,
+        .436,
+        .377,
+        .591,
+        .51,
+        .741,
+        .413,
+        .891,
+        .497,
+        1,
+        .453,
+        1,
+        .68,
+        0,
+        .68
+      ]),
       Paint()..color = const Color(0xFF3B2F5E),
     );
     canvas.drawPath(
@@ -197,7 +219,8 @@ class MediaArtworkPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(MediaArtworkPainter oldDelegate) => !_listEq(oldDelegate.colors, colors) || oldDelegate.video != video;
+  bool shouldRepaint(MediaArtworkPainter oldDelegate) =>
+      !_listEq(oldDelegate.colors, colors) || oldDelegate.video != video;
 
   static bool _listEq(List<Color> a, List<Color> b) {
     if (a.length != b.length) return false;
@@ -211,7 +234,8 @@ class MediaArtworkPainter extends CustomPainter {
 /// Audio / voice-memo waveform bars. [progress] tints played bars; [phase]
 /// animates live recording.
 class WaveformPainter extends CustomPainter {
-  WaveformPainter({required this.color, required this.dimColor, this.progress = 1, this.phase, this.barCount = 48, this.seed = 7});
+  WaveformPainter(
+      {required this.color, required this.dimColor, this.progress = 1, this.phase, this.barCount = 48, this.seed = 7});
 
   final Color color;
   final Color dimColor;
@@ -243,7 +267,10 @@ class WaveformPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(WaveformPainter oldDelegate) =>
-      oldDelegate.progress != progress || oldDelegate.phase != phase || oldDelegate.color != color || oldDelegate.dimColor != dimColor;
+      oldDelegate.progress != progress ||
+      oldDelegate.phase != phase ||
+      oldDelegate.color != color ||
+      oldDelegate.dimColor != dimColor;
 }
 
 String formatDuration(Duration d) {

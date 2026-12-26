@@ -138,13 +138,15 @@ class _HtmlPreviewBlockState extends State<HtmlPreviewBlock> {
           children: <Widget>[
             Icon(BotSeatIcons.code, size: 15, color: p.muted),
             const SizedBox(width: 8),
-            Text(s.tr('正在生成 HTML 预览…', 'Rendering HTML preview…'), style: theme.typography.secondary.copyWith(color: p.muted)),
+            Text(s.tr('正在生成 HTML 预览…', 'Rendering HTML preview…'),
+                style: theme.typography.secondary.copyWith(color: p.muted)),
           ],
         ),
       );
     }
 
-    final targetHeight = _expanded ? _measuredHeight.clamp(160.0, 2400.0) : _measuredHeight.clamp(_minHeight, _collapsedCap);
+    final targetHeight =
+        _expanded ? _measuredHeight.clamp(160.0, 2400.0) : _measuredHeight.clamp(_minHeight, _collapsedCap);
     final canExpand = !widget.fullscreen && _measuredHeight > _collapsedCap + 20;
 
     return Container(
@@ -154,7 +156,10 @@ class _HtmlPreviewBlockState extends State<HtmlPreviewBlock> {
         borderRadius: BorderRadius.circular(14),
         border: Border.all(color: p.hairline, width: 0.8),
         boxShadow: <BoxShadow>[
-          BoxShadow(color: p.isDark ? const Color(0x28000000) : const Color(0x0A000000), blurRadius: 10, offset: const Offset(0, 2)),
+          BoxShadow(
+              color: p.isDark ? const Color(0x28000000) : const Color(0x0A000000),
+              blurRadius: 10,
+              offset: const Offset(0, 2)),
         ],
       ),
       clipBehavior: Clip.antiAlias,
@@ -173,7 +178,7 @@ class _HtmlPreviewBlockState extends State<HtmlPreviewBlock> {
                 const SizedBox(width: 6),
                 Text(
                   s.tr('HTML 预览', 'HTML Preview'),
-                  style: theme.typography.caption.copyWith(fontWeight: FontWeight.w600, color: p.text2),
+                  style: theme.typography.caption.copyWith(fontWeight: uiWeight(FontWeight.w600), color: p.text2),
                 ),
                 const Spacer(),
                 _ToolbarChip(
@@ -225,7 +230,7 @@ class _HtmlPreviewBlockState extends State<HtmlPreviewBlock> {
                 alignment: Alignment.center,
                 child: Text(
                   _expanded ? s.tr('收起预览', 'Collapse') : s.tr('展开完整预览', 'Expand preview'),
-                  style: theme.typography.caption.copyWith(color: p.link, fontWeight: FontWeight.w600),
+                  style: theme.typography.caption.copyWith(color: p.link, fontWeight: uiWeight(FontWeight.w600)),
                 ),
               ),
             ),
@@ -279,7 +284,8 @@ class _ToolbarChip extends StatelessWidget {
           borderRadius: BorderRadius.circular(8),
           border: Border.all(color: p.hairline, width: 0.7),
         ),
-        child: Text(label, style: theme.typography.caption.copyWith(fontSize: 11, color: p.text2, fontWeight: FontWeight.w500)),
+        child: Text(label,
+            style: theme.typography.caption.copyWith(fontSize: 11, color: p.text2, fontWeight: FontWeight.w500)),
       ),
     );
   }
@@ -364,7 +370,8 @@ class _FallbackHtmlView extends StatelessWidget {
   Widget build(BuildContext context) {
     final text = _htmlToReadableMarkdown(html);
     if (text.isEmpty) {
-      return Text(context.tr('（图形 HTML 内容）', '(Visual HTML content)'), style: BotSeatTheme.of(context).typography.secondary);
+      return Text(context.tr('（图形 HTML 内容）', '(Visual HTML content)'),
+          style: BotSeatTheme.of(context).typography.secondary);
     }
     return MarkdownView(data: text, enableRichBlocks: false);
   }

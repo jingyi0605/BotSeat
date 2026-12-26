@@ -307,7 +307,9 @@ class _SignInScreenState extends State<SignInScreen> {
           ? null
           : GlassTitlePill(
               leading: const BotAvatar(spec: BotAvatarSpec(BotAvatarColor.cyan, BotAvatarShape.visor), size: 26),
-              title: _step == SignInStep.aiSetup ? s.tr('初始设置', 'First-time setup') : s.tr('登录 BotSeat', 'Sign in to BotSeat'),
+              title: _step == SignInStep.aiSetup
+                  ? s.tr('初始设置', 'First-time setup')
+                  : s.tr('登录 BotSeat', 'Sign in to BotSeat'),
             ),
       child: AnimatedSwitcher(
         duration: reduce ? Duration.zero : const Duration(milliseconds: 380),
@@ -359,7 +361,8 @@ class _SignInScreenState extends State<SignInScreen> {
           child: Text(
             'BotSeat',
             textAlign: TextAlign.center,
-            style: t.largeTitle.copyWith(fontSize: 40, height: 1.1, letterSpacing: -1.3, fontWeight: FontWeight.w700),
+            style: t.largeTitle
+                .copyWith(fontSize: 40, height: 1.1, letterSpacing: -1.3, fontWeight: uiWeight(FontWeight.w700)),
           ),
         ),
         const SizedBox(height: 8),
@@ -370,13 +373,15 @@ class _SignInScreenState extends State<SignInScreen> {
               Text(
                 s.tr('专业的智能机器人矩阵', 'A professional AI bot matrix'),
                 textAlign: TextAlign.center,
-                style: t.body.copyWith(fontSize: 17, fontWeight: FontWeight.w600, letterSpacing: -0.2, color: p.text),
+                style: t.body
+                    .copyWith(fontSize: 17, fontWeight: uiWeight(FontWeight.w600), letterSpacing: -0.2, color: p.text),
               ),
               const SizedBox(height: 6),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 18),
                 child: Text(
-                  s.tr('你的机器人同事：会调研、写代码、管日程，随时在手机上协作。', 'Your bot coworkers research, code and plan — collaborate from your phone.'),
+                  s.tr('你的机器人同事：会调研、写代码、管日程，随时在手机上协作。',
+                      'Your bot coworkers research, code and plan — collaborate from your phone.'),
                   textAlign: TextAlign.center,
                   style: t.body.copyWith(fontSize: 14.5, height: 1.5, color: p.text2),
                 ),
@@ -414,7 +419,8 @@ class _SignInScreenState extends State<SignInScreen> {
         _Rise(
           delay: const Duration(milliseconds: 300),
           child: _Footnote(
-            s.tr('个人空间连接 BotSeat Server · 企业空间连接 BotSeat Hub', 'Personal spaces use BotSeat Server · enterprise spaces use BotSeat Hub'),
+            s.tr('个人空间连接 BotSeat Server · 企业空间连接 BotSeat Hub',
+                'Personal spaces use BotSeat Server · enterprise spaces use BotSeat Hub'),
           ),
         ),
       ],
@@ -434,7 +440,8 @@ class _SignInScreenState extends State<SignInScreen> {
         const SizedBox(height: 22),
         _EntryHeading(
           title: s.tr('连接服务器', 'Connect a server'),
-          subtitle: s.tr('输入你的 BotSeat 服务器地址；企业员工勾选“连接到企业”。', 'Enter your BotSeat server address; employees tick "Connect to enterprise".'),
+          subtitle: s.tr('输入你的 BotSeat 服务器地址；企业员工勾选“连接到企业”。',
+              'Enter your BotSeat server address; employees tick "Connect to enterprise".'),
         ),
         const SizedBox(height: 20),
         if (invite != null) ...<Widget>[
@@ -467,7 +474,8 @@ class _SignInScreenState extends State<SignInScreen> {
               key: const ValueKey<String>('sign-in-enterprise-check'),
               value: _enterprise,
               label: s.tr('连接到企业', 'Connect to enterprise'),
-              hint: s.tr('勾选后连接 BotSeat Hub，只能使用企业统一提供的模型', 'Connects to BotSeat Hub; only enterprise-provided models are used'),
+              hint: s.tr('勾选后连接 BotSeat Hub，只能使用企业统一提供的模型',
+                  'Connects to BotSeat Hub; only enterprise-provided models are used'),
               onChanged: (v) => setState(() => _enterprise = v),
             ),
             const SizedBox(height: 12),
@@ -521,8 +529,8 @@ class _SignInScreenState extends State<SignInScreen> {
         const SizedBox(height: 22),
         _EntryHeading(
           title: s.tr('登录账号', 'Sign in'),
-          subtitle:
-              s.tr('使用该${_enterprise ? '企业' : '服务器'}的账号登录。', 'Sign in with your account on this ${_enterprise ? 'enterprise' : 'server'}.'),
+          subtitle: s.tr('使用该${_enterprise ? '企业' : '服务器'}的账号登录。',
+              'Sign in with your account on this ${_enterprise ? 'enterprise' : 'server'}.'),
         ),
         const SizedBox(height: 20),
         _EntryPanel(
@@ -570,7 +578,8 @@ class _SignInScreenState extends State<SignInScreen> {
               const SizedBox(height: 12),
               _RouteHint(
                 enterprise: true,
-                text: s.tr('登录后自动加入企业（邀请码 ${invite.inviteCode}）', 'You join automatically after sign-in (code ${invite.inviteCode})'),
+                text: s.tr('登录后自动加入企业（邀请码 ${invite.inviteCode}）',
+                    'You join automatically after sign-in (code ${invite.inviteCode})'),
               ),
             ],
             if (_error != null)
@@ -687,7 +696,8 @@ class _SignInScreenState extends State<SignInScreen> {
                   ? null
                   : _FieldIconButton(
                       icon: _showApiKey ? _EntryIcons.eyeOff : _EntryIcons.eye,
-                      semanticLabel: _showApiKey ? s.tr('隐藏 API Key', 'Hide API key') : s.tr('显示 API Key', 'Show API key'),
+                      semanticLabel:
+                          _showApiKey ? s.tr('隐藏 API Key', 'Hide API key') : s.tr('显示 API Key', 'Show API key'),
                       onTap: () => setState(() => _showApiKey = !_showApiKey),
                     ),
             ),
@@ -739,7 +749,8 @@ class _SignInScreenState extends State<SignInScreen> {
           ],
         ),
         const SizedBox(height: 12),
-        _Footnote(s.tr('仅个人空间需要配置；企业空间由 Hub 统一提供模型。', 'Only personal spaces need this; enterprise spaces use Hub models.')),
+        _Footnote(
+            s.tr('仅个人空间需要配置；企业空间由 Hub 统一提供模型。', 'Only personal spaces need this; enterprise spaces use Hub models.')),
       ],
     );
   }
@@ -1112,7 +1123,8 @@ class _SeatMatrix extends StatefulWidget {
   static double get span => count * tile + (count - 1) * gap;
 
   /// Tile center in plane coordinates (origin = plane center).
-  static Offset plane(int row, int col) => Offset(-span / 2 + col * (tile + gap) + tile / 2, -span / 2 + row * (tile + gap) + tile / 2);
+  static Offset plane(int row, int col) =>
+      Offset(-span / 2 + col * (tile + gap) + tile / 2, -span / 2 + row * (tile + gap) + tile / 2);
 
   /// Matches `translate(center) · scale(1, tilt) · rotate(-π/4)`.
   static Offset project(Offset q) => center + Offset(diag * (q.dx + q.dy), tilt * diag * (q.dy - q.dx));
@@ -1337,7 +1349,8 @@ class _SeatFloorPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_SeatFloorPainter oldDelegate) => oldDelegate.t != t || oldDelegate.dark != dark || oldDelegate.ok != ok;
+  bool shouldRepaint(_SeatFloorPainter oldDelegate) =>
+      oldDelegate.t != t || oldDelegate.dark != dark || oldDelegate.ok != ok;
 }
 
 class _HeroChip extends StatelessWidget {
@@ -1364,7 +1377,8 @@ class _HeroChip extends StatelessWidget {
         children: <Widget>[
           Icon(icon, size: 14, color: p.muted),
           const SizedBox(width: 6),
-          Text(label, style: theme.typography.secondary.copyWith(fontSize: 12, fontWeight: FontWeight.w500, color: p.text2)),
+          Text(label,
+              style: theme.typography.secondary.copyWith(fontSize: 12, fontWeight: FontWeight.w500, color: p.text2)),
         ],
       ),
     );
@@ -1420,10 +1434,15 @@ class _EntryStepper extends StatelessWidget {
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: done || current ? p.primary : const Color(0x00000000),
-                border: done || current ? null : Border.all(color: p.text.withValues(alpha: p.isDark ? 0.22 : 0.18), width: 1.2),
+                border: done || current
+                    ? null
+                    : Border.all(color: p.text.withValues(alpha: p.isDark ? 0.22 : 0.18), width: 1.2),
                 boxShadow: current
                     ? <BoxShadow>[
-                        BoxShadow(color: _kIndigo.withValues(alpha: p.isDark ? 0.45 : 0.32), blurRadius: 12, offset: const Offset(0, 3))
+                        BoxShadow(
+                            color: _kIndigo.withValues(alpha: p.isDark ? 0.45 : 0.32),
+                            blurRadius: 12,
+                            offset: const Offset(0, 3))
                       ]
                     : const <BoxShadow>[],
               ),
@@ -1442,7 +1461,7 @@ class _EntryStepper extends StatelessWidget {
               labels[i],
               style: theme.typography.secondary.copyWith(
                 fontSize: 12.5,
-                fontWeight: current ? FontWeight.w600 : FontWeight.w500,
+                fontWeight: current ? uiWeight(FontWeight.w600) : FontWeight.w500,
                 color: current ? p.text : p.muted,
               ),
             ),
@@ -1451,7 +1470,8 @@ class _EntryStepper extends StatelessWidget {
       );
     }
     return Semantics(
-      label: s.tr('第 ${index + 1} 步，共 ${labels.length} 步：${labels[index]}', 'Step ${index + 1} of ${labels.length}: ${labels[index]}'),
+      label: s.tr('第 ${index + 1} 步，共 ${labels.length} 步：${labels[index]}',
+          'Step ${index + 1} of ${labels.length}: ${labels[index]}'),
       excludeSemantics: true,
       child: Padding(padding: const EdgeInsets.symmetric(horizontal: 4), child: Row(children: children)),
     );
@@ -1606,7 +1626,8 @@ class _EntryFieldState extends State<_EntryField> {
     final focused = _focus.hasFocus;
     final reduce = GlassQualityScope.reduceMotionOf(context);
     final style =
-        (widget.mono ? theme.typography.mono.copyWith(fontSize: 14) : theme.typography.body.copyWith(fontSize: 15)).copyWith(color: p.text);
+        (widget.mono ? theme.typography.mono.copyWith(fontSize: 14) : theme.typography.body.copyWith(fontSize: 15))
+            .copyWith(color: p.text);
     final Color rimColor = widget.invalid ? p.danger.withValues(alpha: 0.75) : (focused ? c.fieldRimFocus : c.fieldRim);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1626,7 +1647,9 @@ class _EntryFieldState extends State<_EntryField> {
               borderRadius: BorderRadius.circular(15),
               border: Border.all(color: rimColor),
               boxShadow: focused
-                  ? <BoxShadow>[BoxShadow(color: widget.invalid ? p.danger.withValues(alpha: 0.12) : c.fieldRing, spreadRadius: 4)]
+                  ? <BoxShadow>[
+                      BoxShadow(color: widget.invalid ? p.danger.withValues(alpha: 0.12) : c.fieldRing, spreadRadius: 4)
+                    ]
                   : const <BoxShadow>[],
             ),
             child: Row(
@@ -1732,7 +1755,10 @@ class _Orb extends StatelessWidget {
               ),
         boxShadow: muted
             ? null
-            : <BoxShadow>[BoxShadow(color: color.withValues(alpha: 0.35), blurRadius: 12, offset: const Offset(0, 5), spreadRadius: -4)],
+            : <BoxShadow>[
+                BoxShadow(
+                    color: color.withValues(alpha: 0.35), blurRadius: 12, offset: const Offset(0, 5), spreadRadius: -4)
+              ],
       ),
       child: Stack(
         children: <Widget>[
@@ -1744,7 +1770,8 @@ class _Orb extends StatelessWidget {
               height: size / 2,
               child: DecoratedBox(
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.vertical(top: Radius.circular(size * 0.3), bottom: Radius.circular(size * 0.2)),
+                  borderRadius:
+                      BorderRadius.vertical(top: Radius.circular(size * 0.3), bottom: Radius.circular(size * 0.2)),
                   gradient: const LinearGradient(
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
@@ -1755,7 +1782,9 @@ class _Orb extends StatelessWidget {
             ),
           Center(
             child: glyph != null
-                ? Text(glyph!, style: theme.typography.rowTitle.copyWith(fontSize: size * 0.44, color: fg, fontWeight: FontWeight.w700))
+                ? Text(glyph!,
+                    style: theme.typography.rowTitle
+                        .copyWith(fontSize: size * 0.44, color: fg, fontWeight: uiWeight(FontWeight.w700)))
                 : Icon(icon, size: size * 0.5, color: fg),
           ),
         ],
@@ -1767,7 +1796,8 @@ class _Orb extends StatelessWidget {
 /// "连接到企业" option row: orb + label + hint + capsule switch
 /// (desktop `.bs-entry-option-row`). The whole row is the hit target.
 class _EnterpriseOption extends StatelessWidget {
-  const _EnterpriseOption({super.key, required this.value, required this.label, required this.hint, required this.onChanged});
+  const _EnterpriseOption(
+      {super.key, required this.value, required this.label, required this.hint, required this.onChanged});
 
   final bool value;
   final String label;
@@ -1826,7 +1856,8 @@ class _EnterpriseOption extends StatelessWidget {
                 width: 46,
                 height: 28,
                 padding: const EdgeInsets.all(2),
-                decoration: BoxDecoration(color: value ? onColor : p.toggleOff, borderRadius: BorderRadius.circular(14)),
+                decoration:
+                    BoxDecoration(color: value ? onColor : p.toggleOff, borderRadius: BorderRadius.circular(14)),
                 child: AnimatedAlign(
                   duration: duration,
                   curve: Curves.easeOutBack,
@@ -1958,8 +1989,9 @@ class _ServerContext extends StatelessWidget {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
     final c = _EntryColors.of(p);
-    final tone =
-        enterprise ? p.status(StatusTone.pendingAcceptance) : StatusColors(p.text2, p.text.withValues(alpha: p.isDark ? 0.08 : 0.05));
+    final tone = enterprise
+        ? p.status(StatusTone.pendingAcceptance)
+        : StatusColors(p.text2, p.text.withValues(alpha: p.isDark ? 0.08 : 0.05));
     final name = enterpriseName;
     final badge = enterprise && name != null && name.isNotEmpty ? '$spaceLabel · $name' : spaceLabel;
     return Container(
@@ -1993,7 +2025,8 @@ class _ServerContext extends StatelessWidget {
                       Container(
                         width: 6,
                         height: 6,
-                        decoration: BoxDecoration(color: enterprise ? tone.foreground : p.okBright, shape: BoxShape.circle),
+                        decoration:
+                            BoxDecoration(color: enterprise ? tone.foreground : p.okBright, shape: BoxShape.circle),
                       ),
                       const SizedBox(width: 5),
                       Flexible(
@@ -2036,7 +2069,8 @@ class _ServerContext extends StatelessWidget {
                       widthFactor: 1,
                       child: Text(
                         changeLabel,
-                        style: theme.typography.secondary.copyWith(color: p.link, fontWeight: FontWeight.w600),
+                        style:
+                            theme.typography.secondary.copyWith(color: p.link, fontWeight: uiWeight(FontWeight.w600)),
                       ),
                     ),
                   ),
@@ -2105,7 +2139,9 @@ class _ProviderTile extends StatelessWidget {
                 width: selected ? 1.5 : 1,
               ),
               boxShadow: selected && !p.isDark
-                  ? const <BoxShadow>[BoxShadow(color: Color(0x14000000), blurRadius: 14, offset: Offset(0, 6), spreadRadius: -4)]
+                  ? const <BoxShadow>[
+                      BoxShadow(color: Color(0x14000000), blurRadius: 14, offset: Offset(0, 6), spreadRadius: -4)
+                    ]
                   : const <BoxShadow>[],
             ),
             child: Row(
@@ -2344,7 +2380,8 @@ class _Spinner extends StatefulWidget {
 }
 
 class _SpinnerState extends State<_Spinner> with SingleTickerProviderStateMixin {
-  late final AnimationController _controller = AnimationController(vsync: this, duration: const Duration(milliseconds: 850))..repeat();
+  late final AnimationController _controller =
+      AnimationController(vsync: this, duration: const Duration(milliseconds: 850))..repeat();
 
   @override
   void dispose() {

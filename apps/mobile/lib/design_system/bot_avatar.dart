@@ -265,7 +265,7 @@ class BotAvatar extends StatelessWidget {
           style: TextStyle(
             inherit: false,
             fontSize: math.max(12, (size * 0.52).roundToDouble()),
-            fontWeight: FontWeight.w600,
+            fontWeight: uiWeight(FontWeight.w600),
             color: const Color(0xFFFFFFFF),
             height: 1.0,
           ),

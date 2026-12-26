@@ -19,7 +19,8 @@ class ChatTimeDivider extends StatelessWidget {
     final theme = BotSeatTheme.of(context);
     return Padding(
       padding: const EdgeInsets.only(top: 2),
-      child: Center(child: Text(label, style: theme.typography.caption.copyWith(fontSize: 11, color: theme.palette.faint))),
+      child: Center(
+          child: Text(label, style: theme.typography.caption.copyWith(fontSize: 11, color: theme.palette.faint))),
     );
   }
 }
@@ -158,11 +159,8 @@ class UserMessageBubble extends StatelessWidget {
     const full = Radius.circular(19);
     const tail = Radius.circular(7);
     final topRight =
-        (groupPosition == MessageGroupPosition.middle || groupPosition == MessageGroupPosition.last)
-            ? tail
-            : full;
-    final bottomRight =
-        (groupPosition == MessageGroupPosition.last) ? full : tail;
+        (groupPosition == MessageGroupPosition.middle || groupPosition == MessageGroupPosition.last) ? tail : full;
+    final bottomRight = (groupPosition == MessageGroupPosition.last) ? full : tail;
     return BorderRadius.only(
       topLeft: full,
       topRight: topRight,
@@ -196,8 +194,13 @@ class UserMessageBubble extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text(quote!.author, style: theme.typography.caption.copyWith(color: fg.withValues(alpha: 0.8), fontWeight: FontWeight.w600)),
-                Text(quote!.excerpt, maxLines: 2, overflow: TextOverflow.ellipsis, style: theme.typography.caption.copyWith(color: fg.withValues(alpha: 0.7))),
+                Text(quote!.author,
+                    style: theme.typography.caption
+                        .copyWith(color: fg.withValues(alpha: 0.8), fontWeight: uiWeight(FontWeight.w600))),
+                Text(quote!.excerpt,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.typography.caption.copyWith(color: fg.withValues(alpha: 0.7))),
               ],
             ),
           ),
@@ -293,7 +296,11 @@ class UserMessageBubble extends StatelessWidget {
         return Row(
           key: const ValueKey<String>('user-status-read'),
           mainAxisSize: MainAxisSize.min,
-          children: <Widget>[Icon(BotSeatIcons.check, size: 11, color: p.muted), const SizedBox(width: 2), Text(context.tr('已读', 'Read'), style: style)],
+          children: <Widget>[
+            Icon(BotSeatIcons.check, size: 11, color: p.muted),
+            const SizedBox(width: 2),
+            Text(context.tr('已读', 'Read'), style: style)
+          ],
         );
       case UserMessageStatus.pending:
       case UserMessageStatus.sending:
@@ -303,7 +310,11 @@ class UserMessageBubble extends StatelessWidget {
           children: <Widget>[
             Icon(BotSeatIcons.clock, size: 11, color: p.muted),
             const SizedBox(width: 3),
-            Text(status == UserMessageStatus.sending ? context.tr('发送中…', 'Sending…') : context.tr('等待网络 · 已存入发件箱', 'Waiting for network · in outbox'), style: style),
+            Text(
+                status == UserMessageStatus.sending
+                    ? context.tr('发送中…', 'Sending…')
+                    : context.tr('等待网络 · 已存入发件箱', 'Waiting for network · in outbox'),
+                style: style),
           ],
         );
       case UserMessageStatus.failed:
@@ -343,7 +354,8 @@ class _ToolCallRowState extends State<ToolCallRow> {
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
-    final detail = widget.detail ?? context.tr('来源：northstar.io、acme.com、orbit.dev', 'Sources: northstar.io, acme.com, orbit.dev');
+    final detail =
+        widget.detail ?? context.tr('来源：northstar.io、acme.com、orbit.dev', 'Sources: northstar.io, acme.com, orbit.dev');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
@@ -362,7 +374,8 @@ class _ToolCallRowState extends State<ToolCallRow> {
                   height: 14,
                   child: Stack(
                     children: <Widget>[
-                      for (final (i, c) in const <Color>[Color(0xFF7D8798), Color(0xFFB0855A), Color(0xFF5B8F7B)].indexed)
+                      for (final (i, c)
+                          in const <Color>[Color(0xFF7D8798), Color(0xFFB0855A), Color(0xFF5B8F7B)].indexed)
                         Positioned(
                           left: i * 11.0,
                           child: Container(
@@ -371,7 +384,8 @@ class _ToolCallRowState extends State<ToolCallRow> {
                             decoration: BoxDecoration(
                               color: c,
                               borderRadius: BorderRadius.circular(4),
-                              border: Border.all(color: p.background, width: 1.5, strokeAlign: BorderSide.strokeAlignOutside),
+                              border: Border.all(
+                                  color: p.background, width: 1.5, strokeAlign: BorderSide.strokeAlignOutside),
                             ),
                           ),
                         ),
@@ -379,7 +393,11 @@ class _ToolCallRowState extends State<ToolCallRow> {
                   ),
                 ),
                 const SizedBox(width: 6),
-                Flexible(child: Text(widget.summary, style: theme.typography.caption.copyWith(fontSize: 12), maxLines: 1, overflow: TextOverflow.ellipsis)),
+                Flexible(
+                    child: Text(widget.summary,
+                        style: theme.typography.caption.copyWith(fontSize: 12),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis)),
                 const SizedBox(width: 2),
                 AnimatedRotation(
                   turns: _open ? 0.25 : 0,
@@ -422,7 +440,7 @@ class PresentationHeadline extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Text(title, style: theme.typography.rowTitle.copyWith(fontSize: 14.5, fontWeight: FontWeight.w700)),
+        Text(title, style: theme.typography.rowTitle.copyWith(fontSize: 14.5, fontWeight: uiWeight(FontWeight.w700))),
         if (body != null) ...<Widget>[
           const SizedBox(height: 6),
           Text(body!, style: theme.typography.body.copyWith(fontSize: 13.5, height: 1.45, color: theme.palette.text2)),
@@ -465,13 +483,21 @@ class MetricCardsGrid extends StatelessWidget {
                       ? Container(
                           key: ValueKey<String>('metric-card-${r + c}'),
                           padding: const EdgeInsets.fromLTRB(9, 7, 9, 7),
-                          decoration: BoxDecoration(color: p.card, borderRadius: BorderRadius.circular(12), boxShadow: <BoxShadow>[BoxShadow(color: p.hairline, spreadRadius: 0.5)]),
+                          decoration: BoxDecoration(
+                              color: p.card,
+                              borderRadius: BorderRadius.circular(12),
+                              boxShadow: <BoxShadow>[BoxShadow(color: p.hairline, spreadRadius: 0.5)]),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: <Widget>[
-                              Text(items[r + c].value, style: theme.typography.statNumber.copyWith(fontSize: 15.5, letterSpacing: -0.35, fontFeatures: const <FontFeature>[FontFeature.tabularFigures()])),
+                              Text(items[r + c].value,
+                                  style: theme.typography.statNumber.copyWith(
+                                      fontSize: 15.5,
+                                      letterSpacing: -0.35,
+                                      fontFeatures: const <FontFeature>[FontFeature.tabularFigures()])),
                               const SizedBox(height: 1),
-                              Text(items[r + c].label, style: theme.typography.caption.copyWith(fontSize: 10.5), maxLines: 2),
+                              Text(items[r + c].label,
+                                  style: theme.typography.caption.copyWith(fontSize: 10.5), maxLines: 2),
                             ],
                           ),
                         )
@@ -497,7 +523,8 @@ class ChartBar {
 
 /// Horizontal / vertical bar chart card drawn with a [CustomPainter].
 class BarChartCard extends StatelessWidget {
-  const BarChartCard({super.key, required this.title, required this.bars, this.unit, this.vertical = false, this.valuePrefix = r'$'});
+  const BarChartCard(
+      {super.key, required this.title, required this.bars, this.unit, this.vertical = false, this.valuePrefix = r'$'});
 
   final String title;
   final List<ChartBar> bars;
@@ -510,19 +537,28 @@ class BarChartCard extends StatelessWidget {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
     final labelStyle = theme.typography.caption.copyWith(fontSize: 11.5, color: p.text);
-    final numStyle = theme.typography.caption.copyWith(fontSize: 11.5, fontFeatures: const <FontFeature>[FontFeature.tabularFigures()]);
+    final numStyle = theme.typography.caption
+        .copyWith(fontSize: 11.5, fontFeatures: const <FontFeature>[FontFeature.tabularFigures()]);
     final maxV = bars.fold<double>(0, (m, b) => math.max(m, b.value));
     return Container(
       key: const ValueKey<String>('bar-chart-card'),
       padding: const EdgeInsets.fromLTRB(10, 9, 10, 8),
-      decoration: BoxDecoration(color: p.card, borderRadius: BorderRadius.circular(12), boxShadow: <BoxShadow>[BoxShadow(color: p.hairline, spreadRadius: 0.5)]),
+      decoration: BoxDecoration(
+          color: p.card,
+          borderRadius: BorderRadius.circular(12),
+          boxShadow: <BoxShadow>[BoxShadow(color: p.hairline, spreadRadius: 0.5)]),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Row(
             children: <Widget>[
-              Expanded(child: Text(title, style: theme.typography.caption.copyWith(fontSize: 11.5, fontWeight: FontWeight.w600, color: p.text2))),
-              if (unit != null) Text(unit!, style: theme.typography.caption.copyWith(fontSize: 11.5, fontWeight: FontWeight.w600)),
+              Expanded(
+                  child: Text(title,
+                      style: theme.typography.caption
+                          .copyWith(fontSize: 11.5, fontWeight: uiWeight(FontWeight.w600), color: p.text2))),
+              if (unit != null)
+                Text(unit!,
+                    style: theme.typography.caption.copyWith(fontSize: 11.5, fontWeight: uiWeight(FontWeight.w600))),
             ],
           ),
           const SizedBox(height: 7),
@@ -530,7 +566,8 @@ class BarChartCard extends StatelessWidget {
             SizedBox(
               height: 110,
               child: CustomPaint(
-                painter: BarChartPainter(bars: bars, maxValue: maxV, primary: p.primary, dim: p.faint, track: p.surface, vertical: true),
+                painter: BarChartPainter(
+                    bars: bars, maxValue: maxV, primary: p.primary, dim: p.faint, track: p.surface, vertical: true),
                 child: const SizedBox.expand(),
               ),
             )
@@ -540,18 +577,23 @@ class BarChartCard extends StatelessWidget {
                 padding: const EdgeInsets.only(bottom: 6),
                 child: Row(
                   children: <Widget>[
-                    SizedBox(width: 64, child: Text(b.label, style: labelStyle, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    SizedBox(
+                        width: 64,
+                        child: Text(b.label, style: labelStyle, maxLines: 1, overflow: TextOverflow.ellipsis)),
                     const SizedBox(width: 7),
                     Expanded(
                       child: SizedBox(
                         height: 8,
                         child: CustomPaint(
-                          painter: BarChartPainter(bars: <ChartBar>[b], maxValue: maxV, primary: p.primary, dim: p.faint, track: p.surface),
+                          painter: BarChartPainter(
+                              bars: <ChartBar>[b], maxValue: maxV, primary: p.primary, dim: p.faint, track: p.surface),
                         ),
                       ),
                     ),
                     const SizedBox(width: 7),
-                    SizedBox(width: 40, child: Text('$valuePrefix${_fmt(b.value)}', textAlign: TextAlign.right, style: numStyle)),
+                    SizedBox(
+                        width: 40,
+                        child: Text('$valuePrefix${_fmt(b.value)}', textAlign: TextAlign.right, style: numStyle)),
                   ],
                 ),
               ),
@@ -560,7 +602,10 @@ class BarChartCard extends StatelessWidget {
               padding: const EdgeInsets.only(top: 4),
               child: Row(
                 children: <Widget>[
-                  for (final b in bars) Expanded(child: Text('${b.label} ($valuePrefix${_fmt(b.value)})', textAlign: TextAlign.center, style: theme.typography.caption.copyWith(fontSize: 10.5))),
+                  for (final b in bars)
+                    Expanded(
+                        child: Text('${b.label} ($valuePrefix${_fmt(b.value)})',
+                            textAlign: TextAlign.center, style: theme.typography.caption.copyWith(fontSize: 10.5))),
                 ],
               ),
             ),
@@ -573,7 +618,13 @@ class BarChartCard extends StatelessWidget {
 }
 
 class BarChartPainter extends CustomPainter {
-  BarChartPainter({required this.bars, required this.maxValue, required this.primary, required this.dim, required this.track, this.vertical = false});
+  BarChartPainter(
+      {required this.bars,
+      required this.maxValue,
+      required this.primary,
+      required this.dim,
+      required this.track,
+      this.vertical = false});
 
   final List<ChartBar> bars;
   final double maxValue;
@@ -602,16 +653,25 @@ class BarChartPainter extends CustomPainter {
       final h = size.height * (b.value / maxValue);
       final x = i * slot + (slot - barW) / 2;
       canvas.drawRRect(
-        RRect.fromRectAndCorners(Rect.fromLTWH(x, size.height - h, barW, h), topLeft: const Radius.circular(4), topRight: const Radius.circular(4)),
+        RRect.fromRectAndCorners(Rect.fromLTWH(x, size.height - h, barW, h),
+            topLeft: const Radius.circular(4), topRight: const Radius.circular(4)),
         Paint()..color = b.highlight ? primary : dim,
       );
     }
-    canvas.drawLine(Offset(0, size.height), Offset(size.width, size.height), Paint()..color = track..strokeWidth = 1);
+    canvas.drawLine(
+        Offset(0, size.height),
+        Offset(size.width, size.height),
+        Paint()
+          ..color = track
+          ..strokeWidth = 1);
   }
 
   @override
   bool shouldRepaint(BarChartPainter oldDelegate) =>
-      oldDelegate.maxValue != maxValue || oldDelegate.primary != primary || oldDelegate.bars != bars || oldDelegate.vertical != vertical;
+      oldDelegate.maxValue != maxValue ||
+      oldDelegate.primary != primary ||
+      oldDelegate.bars != bars ||
+      oldDelegate.vertical != vertical;
 }
 
 /// `Spec 018` generated document attachment card. Tap → `/document-viewer`.
@@ -636,7 +696,10 @@ class AttachmentFileCard extends StatelessWidget {
         onTap: onTap,
         child: Container(
           padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
-          decoration: BoxDecoration(color: p.card, borderRadius: BorderRadius.circular(13), boxShadow: <BoxShadow>[BoxShadow(color: p.hairline, spreadRadius: 0.5)]),
+          decoration: BoxDecoration(
+              color: p.card,
+              borderRadius: BorderRadius.circular(13),
+              boxShadow: <BoxShadow>[BoxShadow(color: p.hairline, spreadRadius: 0.5)]),
           child: Row(
             children: <Widget>[
               FileTypeIcon(kind: kind),
@@ -645,7 +708,10 @@ class AttachmentFileCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Text(fileName, maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.typography.rowTitle.copyWith(fontSize: 13.5)),
+                    Text(fileName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.typography.rowTitle.copyWith(fontSize: 13.5)),
                     Text(meta, maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.typography.caption),
                   ],
                 ),
@@ -673,7 +739,10 @@ class ImageThumbnailStrip extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        if (title != null) Padding(padding: const EdgeInsets.only(bottom: 6), child: Text(title!, style: theme.typography.secondary.copyWith(color: theme.palette.text2))),
+        if (title != null)
+          Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(title!, style: theme.typography.secondary.copyWith(color: theme.palette.text2))),
         Row(
           children: <Widget>[
             for (var i = 0; i < items.length; i++) ...<Widget>[

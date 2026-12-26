@@ -64,9 +64,7 @@ class _FeatureScaffoldState extends State<FeatureScaffold> {
     final safe = MediaQuery.paddingOf(context);
     final hasBottom = widget.bottomBar != null;
     final top = BotSeatMetrics.contentTop(safe) + widget.contentTopOffset;
-    final bottom = hasBottom
-        ? BotSeatMetrics.contentBottom(safe, barHeight: widget.bottomBarHeight)
-        : safe.bottom + 28;
+    final bottom = hasBottom ? BotSeatMetrics.contentBottom(safe, barHeight: widget.bottomBarHeight) : safe.bottom + 28;
     Widget body = Stack(
       children: <Widget>[
         Positioned.fill(child: ColoredBox(color: widget.grouped ? p.settingsBackground : p.background)),
@@ -215,7 +213,8 @@ class DividedColumn extends StatelessWidget {
 
 /// Section header (glass.css `.h-sec`) with optional count and "more" link.
 class FeatureSectionHeader extends StatelessWidget {
-  const FeatureSectionHeader({super.key, required this.title, this.count, this.more, this.onMore, this.topPadding = 14});
+  const FeatureSectionHeader(
+      {super.key, required this.title, this.count, this.more, this.onMore, this.topPadding = 14});
 
   final String title;
   final String? count;
@@ -266,7 +265,14 @@ class FeatureSectionHeader extends StatelessWidget {
 
 /// Small rounded capsule button used inline in rows (glass.css `.btn.sm`).
 class InlinePill extends StatelessWidget {
-  const InlinePill({super.key, required this.label, this.onTap, this.primary = false, this.outlined = false, this.icon, this.danger = false});
+  const InlinePill(
+      {super.key,
+      required this.label,
+      this.onTap,
+      this.primary = false,
+      this.outlined = false,
+      this.icon,
+      this.danger = false});
 
   final String label;
   final VoidCallback? onTap;
@@ -312,7 +318,9 @@ class InlinePill extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
                     if (icon != null) ...<Widget>[Icon(icon, size: 13, color: fg), const SizedBox(width: 3)],
-                    Text(label, style: theme.typography.caption.copyWith(color: fg, fontWeight: FontWeight.w600, height: 1.1)),
+                    Text(label,
+                        style: theme.typography.caption
+                            .copyWith(color: fg, fontWeight: uiWeight(FontWeight.w600), height: 1.1)),
                   ],
                 ),
               ),
@@ -478,13 +486,15 @@ class NoticeBanner extends StatelessWidget {
             Icon(error ? BotSeatIcons.info : BotSeatIcons.checkCircle, size: 16, color: colors.foreground),
             const SizedBox(width: 8),
             Expanded(
-              child: Text(message, style: theme.typography.secondary.copyWith(color: colors.foreground, fontWeight: FontWeight.w500)),
+              child: Text(message,
+                  style: theme.typography.secondary.copyWith(color: colors.foreground, fontWeight: FontWeight.w500)),
             ),
             if (onClose != null)
               GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: onClose,
-                child: SizedBox.square(dimension: 28, child: Icon(BotSeatIcons.close, size: 14, color: colors.foreground)),
+                child:
+                    SizedBox.square(dimension: 28, child: Icon(BotSeatIcons.close, size: 14, color: colors.foreground)),
               ),
           ],
         ),
@@ -657,7 +667,13 @@ class _TextAreaBoxState extends State<TextAreaBox> {
 /// Option entry for [showOptionSheet].
 @immutable
 class SheetOption<T> {
-  const SheetOption({required this.value, required this.label, this.subtitle, this.icon, this.destructive = false, this.selected = false});
+  const SheetOption(
+      {required this.value,
+      required this.label,
+      this.subtitle,
+      this.icon,
+      this.destructive = false,
+      this.selected = false});
 
   final T value;
   final String label;
@@ -754,7 +770,8 @@ Future<bool> showConfirmSheet(
               ),
             ),
             const SizedBox(height: 6),
-            PrimaryActionPill(label: s.cancel, secondary: true, expand: true, onPressed: () => Navigator.of(sheetContext).pop(false)),
+            PrimaryActionPill(
+                label: s.cancel, secondary: true, expand: true, onPressed: () => Navigator.of(sheetContext).pop(false)),
           ],
         ),
       );
@@ -782,7 +799,8 @@ class SheetTitle extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text(title, style: theme.typography.rowTitle.copyWith(fontSize: 17, fontWeight: FontWeight.w700)),
+                Text(title,
+                    style: theme.typography.rowTitle.copyWith(fontSize: 17, fontWeight: uiWeight(FontWeight.w700))),
                 if (message != null) ...<Widget>[
                   const SizedBox(height: 3),
                   Text(message!, style: theme.typography.secondary),
@@ -868,7 +886,20 @@ String weekdayLabel(DateTime d, AppLocale locale) {
 
 String hhmm(DateTime d) => '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
 
-const List<String> _monthsEn = <String>['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const List<String> _monthsEn = <String>[
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec'
+];
 
 String monthNameEn(int month) => _monthsEn[month - 1];
 

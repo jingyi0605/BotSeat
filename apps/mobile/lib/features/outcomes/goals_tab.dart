@@ -13,7 +13,8 @@ enum GoalsSegment { overview, all, needsMe }
 
 /// Goals tab (mockup `08-goals.html`): overview / all records / needs-me.
 class GoalsTab extends StatefulWidget {
-  const GoalsTab({super.key, required this.bottomBar, required this.onOpenTab, this.initialSegment = GoalsSegment.overview});
+  const GoalsTab(
+      {super.key, required this.bottomBar, required this.onOpenTab, this.initialSegment = GoalsSegment.overview});
 
   final Widget bottomBar;
   final ValueChanged<OutcomesTab> onOpenTab;
@@ -73,7 +74,11 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
       context,
       title: s.text(todo.title),
       options: <SheetOption<String>>[
-        SheetOption<String>(value: 'convert', label: s.tr('转为目标', 'Convert to goal'), icon: BotSeatIcons.target, subtitle: s.tr('由机器人规划并执行', 'Let a bot plan and run it')),
+        SheetOption<String>(
+            value: 'convert',
+            label: s.tr('转为目标', 'Convert to goal'),
+            icon: BotSeatIcons.target,
+            subtitle: s.tr('由机器人规划并执行', 'Let a bot plan and run it')),
         SheetOption<String>(value: 'done', label: s.tr('标记完成', 'Mark done'), icon: BotSeatIcons.checkCircle),
       ],
     );
@@ -169,9 +174,19 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
         padding: const EdgeInsets.fromLTRB(BotSeatMetrics.cardInset, 4, BotSeatMetrics.cardInset, 0),
         child: Row(
           children: <Widget>[
-            Expanded(child: StatTile(key: const ValueKey<String>('stat-needs-me'), value: '$needs', label: s.needsMe, hot: true, onTap: () => setState(() => _segment = GoalsSegment.needsMe))),
+            Expanded(
+                child: StatTile(
+                    key: const ValueKey<String>('stat-needs-me'),
+                    value: '$needs',
+                    label: s.needsMe,
+                    hot: true,
+                    onTap: () => setState(() => _segment = GoalsSegment.needsMe))),
             const SizedBox(width: 7),
-            Expanded(child: StatTile(value: '${stats.inProgress}', label: s.inProgress, onTap: () => setState(() => _segment = GoalsSegment.all))),
+            Expanded(
+                child: StatTile(
+                    value: '${stats.inProgress}',
+                    label: s.inProgress,
+                    onTap: () => setState(() => _segment = GoalsSegment.all))),
             const SizedBox(width: 7),
             Expanded(child: StatTile(value: '${stats.dueThisWeek}', label: s.tr('本周到期', 'Due this week'))),
             const SizedBox(width: 7),
@@ -188,7 +203,8 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
       FeatureCard(
         child: DividedColumn(
           children: <Widget>[
-            for (final o in app.outcomes) _ActiveOutcomeRow(summary: o, onTap: () => _push(OutcomeDetailScreen(outcomeId: o.id))),
+            for (final o in app.outcomes)
+              _ActiveOutcomeRow(summary: o, onTap: () => _push(OutcomeDetailScreen(outcomeId: o.id))),
           ],
         ),
       ),
@@ -204,7 +220,10 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
     if (items.isEmpty && todos.isEmpty) {
       return <Widget>[
         if (header) FeatureSectionHeader(title: s.needsMe),
-        EmptyStateCard(icon: BotSeatIcons.checkCircle, title: s.tr('全部处理完了', 'All caught up'), message: s.tr('需要你处理的事项会出现在这里', 'Items that need you will show up here')),
+        EmptyStateCard(
+            icon: BotSeatIcons.checkCircle,
+            title: s.tr('全部处理完了', 'All caught up'),
+            message: s.tr('需要你处理的事项会出现在这里', 'Items that need you will show up here')),
       ];
     }
     return <Widget>[
@@ -212,7 +231,9 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
       FeatureCard(
         child: DividedColumn(
           children: <Widget>[
-            for (final n in items) _NeedsMeRow(item: n, bot: n.botId == null ? null : app.botById(n.botId!), onAction: () => _openNeedsMe(store, n)),
+            for (final n in items)
+              _NeedsMeRow(
+                  item: n, bot: n.botId == null ? null : app.botById(n.botId!), onAction: () => _openNeedsMe(store, n)),
             for (final t in todos)
               _TodoRow(
                 todo: t,
@@ -240,7 +261,9 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
       if (_botFilter != null && o.botId != _botFilter) return false;
       return _matches(s.text(o.title));
     }).toList();
-    final botName = _botFilter == null ? s.tr('全部机器人', 'All bots') : s.text(app.botById(_botFilter!)?.name ?? const LocalizedText.same('?'));
+    final botName = _botFilter == null
+        ? s.tr('全部机器人', 'All bots')
+        : s.text(app.botById(_botFilter!)?.name ?? const LocalizedText.same('?'));
     return <Widget>[
       ChipRow(
         children: <Widget>[
@@ -256,13 +279,21 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                 title: s.tr('按机器人筛选', 'Filter by bot'),
                 options: <SheetOption<String>>[
                   SheetOption<String>(value: '', label: s.tr('全部机器人', 'All bots'), selected: _botFilter == null),
-                  for (final b in app.bots) SheetOption<String>(value: b.id, label: s.text(b.name), selected: _botFilter == b.id),
+                  for (final b in app.bots)
+                    SheetOption<String>(value: b.id, label: s.text(b.name), selected: _botFilter == b.id),
                 ],
               );
               if (choice != null && mounted) setState(() => _botFilter = choice.isEmpty ? null : choice);
             },
           ),
-          for (final phase in <OutcomePhase?>[null, OutcomePhase.running, OutcomePhase.awaitingApproval, OutcomePhase.awaitingAcceptance, OutcomePhase.planning, OutcomePhase.accepted])
+          for (final phase in <OutcomePhase?>[
+            null,
+            OutcomePhase.running,
+            OutcomePhase.awaitingApproval,
+            OutcomePhase.awaitingAcceptance,
+            OutcomePhase.planning,
+            OutcomePhase.accepted
+          ])
             ChipPill(
               label: phase == null ? s.all : s.text(phase.label),
               selected: _phaseFilter == phase,
@@ -310,9 +341,12 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                   children: <Widget>[
                     Icon(BotSeatIcons.puzzle, size: 18, color: p.muted),
                     const SizedBox(width: 9),
-                    Expanded(child: Text(s.tr('关联插件会话', 'Linked plugin work'), style: theme.typography.rowTitle.copyWith(fontSize: 13.5))),
+                    Expanded(
+                        child: Text(s.tr('关联插件会话', 'Linked plugin work'),
+                            style: theme.typography.rowTitle.copyWith(fontSize: 13.5))),
                     if (pending > 0) ...<Widget>[CountBadge(count: pending), const SizedBox(width: 6)],
-                    Icon(_pluginWorkExpanded ? BotSeatIcons.chevronDown : BotSeatIcons.chevronRight, size: 16, color: p.muted),
+                    Icon(_pluginWorkExpanded ? BotSeatIcons.chevronDown : BotSeatIcons.chevronRight,
+                        size: 16, color: p.muted),
                   ],
                 ),
               ),
@@ -329,7 +363,11 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                         children: <Widget>[
                           StatusPill(label: s.text(w.plugin), tone: StatusTone.neutral),
                           const SizedBox(width: 6),
-                          Expanded(child: Text(s.text(w.title), style: theme.typography.body.copyWith(fontSize: 13.5, fontWeight: FontWeight.w500), maxLines: 1, overflow: TextOverflow.ellipsis)),
+                          Expanded(
+                              child: Text(s.text(w.title),
+                                  style: theme.typography.body.copyWith(fontSize: 13.5, fontWeight: FontWeight.w500),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis)),
                         ],
                       ),
                       const SizedBox(height: 4),
@@ -341,11 +379,14 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                             key: ValueKey<String>('plugin-history-${w.id}'),
                             label: _historyOpen.contains(w.id) ? s.tr('收起历史', 'Hide history') : s.tr('历史', 'History'),
                             outlined: true,
-                            onTap: () => setState(() => _historyOpen.contains(w.id) ? _historyOpen.remove(w.id) : _historyOpen.add(w.id)),
+                            onTap: () => setState(
+                                () => _historyOpen.contains(w.id) ? _historyOpen.remove(w.id) : _historyOpen.add(w.id)),
                           ),
                           const SizedBox(width: 6),
                           if (w.acknowledged)
-                            StatusPill(label: s.tr('已确认 r${w.revision}', 'Acknowledged r${w.revision}'), tone: StatusTone.success)
+                            StatusPill(
+                                label: s.tr('已确认 r${w.revision}', 'Acknowledged r${w.revision}'),
+                                tone: StatusTone.success)
                           else
                             InlinePill(
                               key: ValueKey<String>('plugin-ack-${w.id}'),
@@ -353,7 +394,8 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                               primary: true,
                               onTap: () {
                                 store.acknowledgePluginWork(w.id);
-                                showNotice(s.tr('已确认 ${s.text(w.plugin)} r${w.revision}', 'Acknowledged ${s.text(w.plugin)} r${w.revision}'));
+                                showNotice(s.tr('已确认 ${s.text(w.plugin)} r${w.revision}',
+                                    'Acknowledged ${s.text(w.plugin)} r${w.revision}'));
                               },
                             ),
                         ],
@@ -388,7 +430,10 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
     final routines = app.routines.where((r) => r.enabled && r.nextRun != null).take(3).toList();
     if (routines.isEmpty) return const <Widget>[];
     return <Widget>[
-      FeatureSectionHeader(title: s.tr('近期安排', 'Coming up'), more: s.routines, onMore: () => Navigator.of(context).pushNamed(AppRoutes.routines)),
+      FeatureSectionHeader(
+          title: s.tr('近期安排', 'Coming up'),
+          more: s.routines,
+          onMore: () => Navigator.of(context).pushNamed(AppRoutes.routines)),
       FeatureCard(
         child: DividedColumn(
           children: <Widget>[
@@ -403,7 +448,8 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
-                          Text(s.text(r.title), style: theme.typography.body.copyWith(fontSize: 13.5, fontWeight: FontWeight.w500)),
+                          Text(s.text(r.title),
+                              style: theme.typography.body.copyWith(fontSize: 13.5, fontWeight: FontWeight.w500)),
                           Text(
                             '${s.text(r.nextRun!)} · ${s.text(app.botById(r.botId)?.name ?? const LocalizedText.same(''))} · ${s.routines}',
                             style: theme.typography.caption,
@@ -442,7 +488,8 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
               Expanded(
                 child: Text(
                   s.tr('企业协作 · ${app.enterpriseName ?? ''}', 'Enterprise collaboration · ${app.enterpriseName ?? ''}'),
-                  style: theme.typography.secondary.copyWith(color: theme.palette.text, fontWeight: FontWeight.w600),
+                  style: theme.typography.secondary
+                      .copyWith(color: theme.palette.text, fontWeight: uiWeight(FontWeight.w600)),
                 ),
               ),
               if (pending > 0) ...<Widget>[CountBadge(count: pending), const SizedBox(width: 4)],
@@ -504,7 +551,8 @@ class _NeedsMeRow extends StatelessWidget {
                     ],
                   ),
                   const SizedBox(height: 2),
-                  Text(s.text(item.meta), style: theme.typography.caption, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  Text(s.text(item.meta),
+                      style: theme.typography.caption, maxLines: 1, overflow: TextOverflow.ellipsis),
                 ],
               ),
             ),
@@ -583,7 +631,10 @@ class _TodoRow extends StatelessWidget {
                     StatusPill(label: s.todo, tone: StatusTone.todo),
                     const SizedBox(width: 6),
                     Expanded(
-                      child: Text(s.text(todo.title), maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.typography.rowTitle.copyWith(fontSize: 13.5)),
+                      child: Text(s.text(todo.title),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.typography.rowTitle.copyWith(fontSize: 13.5)),
                     ),
                   ],
                 ),
@@ -646,8 +697,12 @@ class _ActiveOutcomeRow extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
-                      Text(s.text(summary.title), maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.typography.rowTitle.copyWith(fontSize: 13.5)),
-                      Text(s.text(summary.status), maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.typography.caption),
+                      Text(s.text(summary.title),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.typography.rowTitle.copyWith(fontSize: 13.5)),
+                      Text(s.text(summary.status),
+                          maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.typography.caption),
                     ],
                   ),
                 ),
@@ -687,7 +742,10 @@ class _RecordRow extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  Text(s.text(record.title), maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.typography.rowTitle.copyWith(fontSize: 13.5)),
+                  Text(s.text(record.title),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.typography.rowTitle.copyWith(fontSize: 13.5)),
                   const SizedBox(height: 2),
                   Text(
                     '${s.text(bot?.name ?? const LocalizedText.same(''))} · ${record.stepsDone}/${record.stepsTotal} · ${shortDate(record.due, s.locale)}',

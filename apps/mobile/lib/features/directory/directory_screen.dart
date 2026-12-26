@@ -129,9 +129,8 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
     ConversationLayoutStore store,
   ) {
     final s = S.of(context);
-    final visible = controller.conversations
-        .where((c) => !c.hiddenFromSidebar && !store.isHidden(c.id))
-        .toList(growable: false);
+    final visible =
+        controller.conversations.where((c) => !c.hiddenFromSidebar && !store.isHidden(c.id)).toList(growable: false);
     if (visible.isEmpty) return const <Widget>[];
 
     final out = <Widget>[];
@@ -150,7 +149,8 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
           title: sec.name,
           count: items.length,
           collapsed: collapsed,
-          onTap: () => setState(() => collapsed ? _collapsedSectionIds.remove(sec.id) : _collapsedSectionIds.add(sec.id)),
+          onTap: () =>
+              setState(() => collapsed ? _collapsedSectionIds.remove(sec.id) : _collapsedSectionIds.add(sec.id)),
         ),
         if (!collapsed)
           for (final c in items)
@@ -401,13 +401,13 @@ class PendingCountCapsule extends StatelessWidget {
               decoration: BoxDecoration(color: theme.palette.notification, borderRadius: BorderRadius.circular(13)),
               child: Text(
                 count > 99 ? '99+' : '$count',
-                style: theme.typography.badge.copyWith(fontSize: 12.5, fontWeight: FontWeight.w700),
+                style: theme.typography.badge.copyWith(fontSize: 12.5, fontWeight: uiWeight(FontWeight.w700)),
               ),
             ),
             const SizedBox(width: 7),
             Text(
               s.tr('项待处理', 'pending'),
-              style: theme.typography.rowTitle.copyWith(fontSize: 14, fontWeight: FontWeight.w600),
+              style: theme.typography.rowTitle.copyWith(fontSize: 14, fontWeight: uiWeight(FontWeight.w600)),
             ),
             const SizedBox(width: 2),
             Icon(BotSeatIcons.chevronRight, size: 15, color: theme.palette.muted),
@@ -499,7 +499,8 @@ class ActiveTasksSheet extends StatelessWidget {
         if (tasks.isEmpty)
           Padding(
             padding: const EdgeInsets.all(24),
-            child: Text(s.tr('当前没有正在执行的任务', 'No tasks are running'), style: theme.typography.secondary, textAlign: TextAlign.center),
+            child: Text(s.tr('当前没有正在执行的任务', 'No tasks are running'),
+                style: theme.typography.secondary, textAlign: TextAlign.center),
           ),
         if (tasks.isNotEmpty)
           GroupedSection(
@@ -570,7 +571,8 @@ class _SectionTitle extends StatelessWidget {
 }
 
 class _CollapsibleHeader extends StatelessWidget {
-  const _CollapsibleHeader({super.key, required this.title, required this.count, required this.collapsed, required this.onTap});
+  const _CollapsibleHeader(
+      {super.key, required this.title, required this.count, required this.collapsed, required this.onTap});
 
   final String title;
   final int count;
@@ -733,7 +735,8 @@ class _ConversationRowState extends State<ConversationRow> {
     final working = !c.isGroup && (firstBot?.working ?? false);
     final previewStyle = t.secondary.copyWith(fontSize: 13, color: c.typing ? p.text2 : p.muted);
     final row = Padding(
-      padding: const EdgeInsets.symmetric(horizontal: BotSeatMetrics.pagePaddingX, vertical: BotSeatMetrics.rowVerticalPadding),
+      padding: const EdgeInsets.symmetric(
+          horizontal: BotSeatMetrics.pagePaddingX, vertical: BotSeatMetrics.rowVerticalPadding),
       child: Row(
         children: <Widget>[
           _ConversationAvatar(conversation: c, controller: widget.controller, showState: working),
@@ -748,7 +751,8 @@ class _ConversationRowState extends State<ConversationRow> {
                       child: Row(
                         children: <Widget>[
                           Flexible(
-                            child: Text(s.text(c.title), style: t.rowTitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+                            child:
+                                Text(s.text(c.title), style: t.rowTitle, maxLines: 1, overflow: TextOverflow.ellipsis),
                           ),
                           if (c.tag != null) ...<Widget>[const SizedBox(width: 6), StatusPill(label: s.text(c.tag!))],
                           if (c.isGroup && c.subtitle != null) ...<Widget>[
@@ -767,7 +771,8 @@ class _ConversationRowState extends State<ConversationRow> {
                   children: <Widget>[
                     if (c.typing) ...<Widget>[const TypingDots(), const SizedBox(width: 6)],
                     Expanded(
-                      child: Text(s.text(c.lastMessage), style: previewStyle, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      child: Text(s.text(c.lastMessage),
+                          style: previewStyle, maxLines: 1, overflow: TextOverflow.ellipsis),
                     ),
                     if (c.unread > 0) ...<Widget>[const SizedBox(width: 6), CountBadge(count: c.unread)],
                     if (c.muted) ...<Widget>[
@@ -810,7 +815,11 @@ class _ConversationRowState extends State<ConversationRow> {
 }
 
 class _ConversationAvatar extends StatelessWidget {
-  const _ConversationAvatar({required this.conversation, required this.controller, this.size = BotSeatMetrics.listAvatar, this.showState = false});
+  const _ConversationAvatar(
+      {required this.conversation,
+      required this.controller,
+      this.size = BotSeatMetrics.listAvatar,
+      this.showState = false});
 
   final ConversationSummary conversation;
   final AppController controller;

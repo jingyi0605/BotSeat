@@ -120,7 +120,8 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
     final s = S.of(context);
     final human = store.humanActionForEvent(e.id);
     if (human != null) {
-      Navigator.of(context).push(SpatialDepthPageRoute<void>(builder: (_) => HumanActionScreen(humanActionId: human.id)));
+      Navigator.of(context)
+          .push(SpatialDepthPageRoute<void>(builder: (_) => HumanActionScreen(humanActionId: human.id)));
       return;
     }
     if (e.kind == CalendarEventKind.routine) {
@@ -155,8 +156,12 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
             key: const ValueKey<String>('calendar-disabled'),
             icon: BotSeatIcons.calendar,
             title: s.tr('服务器未启用日历', 'Calendar is not enabled on this server'),
-            message: s.tr('目标与资料库仍可正常使用；管理员开启后这里会显示日程。', 'Goals and Library still work; the schedule appears once an admin enables it.'),
-            action: PrimaryActionPill(label: s.tr('返回目标', 'Back to Goals'), compact: true, onPressed: () => widget.onOpenTab(OutcomesTab.goals)),
+            message: s.tr('目标与资料库仍可正常使用；管理员开启后这里会显示日程。',
+                'Goals and Library still work; the schedule appears once an admin enables it.'),
+            action: PrimaryActionPill(
+                label: s.tr('返回目标', 'Back to Goals'),
+                compact: true,
+                onPressed: () => widget.onOpenTab(OutcomesTab.goals)),
           ),
         ],
       );
@@ -183,7 +188,9 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
         children: <Widget>[
           ChipPill(
             key: const ValueKey<String>('calendar-bot-filter'),
-            label: _botFilter == null ? s.tr('全部机器人', 'All bots') : s.text(app.botById(_botFilter!)?.name ?? const LocalizedText.same('?')),
+            label: _botFilter == null
+                ? s.tr('全部机器人', 'All bots')
+                : s.text(app.botById(_botFilter!)?.name ?? const LocalizedText.same('?')),
             icon: BotSeatIcons.chevronDown,
             outlined: true,
             selected: _botFilter != null,
@@ -193,7 +200,8 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
                 title: s.tr('按机器人筛选', 'Filter by bot'),
                 options: <SheetOption<String>>[
                   SheetOption<String>(value: '', label: s.tr('全部机器人', 'All bots'), selected: _botFilter == null),
-                  for (final b in app.bots) SheetOption<String>(value: b.id, label: s.text(b.name), selected: _botFilter == b.id),
+                  for (final b in app.bots)
+                    SheetOption<String>(value: b.id, label: s.text(b.name), selected: _botFilter == b.id),
                 ],
               );
               if (choice != null && mounted) setState(() => _botFilter = choice.isEmpty ? null : choice);
@@ -211,10 +219,13 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
                 title: s.tr('日程类型', 'Event type'),
                 options: <SheetOption<int>>[
                   SheetOption<int>(value: -1, label: s.all, selected: _kindFilter == null),
-                  for (final k in CalendarEventKind.values) SheetOption<int>(value: k.index, label: _kindLabel(k, s), selected: _kindFilter == k),
+                  for (final k in CalendarEventKind.values)
+                    SheetOption<int>(value: k.index, label: _kindLabel(k, s), selected: _kindFilter == k),
                 ],
               );
-              if (choice != null && mounted) setState(() => _kindFilter = choice < 0 ? null : CalendarEventKind.values[choice]);
+              if (choice != null && mounted) {
+                setState(() => _kindFilter = choice < 0 ? null : CalendarEventKind.values[choice]);
+              }
             },
           ),
           ChipPill(
@@ -250,7 +261,8 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
         children.add(_Legend(kindLabel: (k) => _kindLabel(k, s)));
         children.addAll(_dayAgenda(store, selected, events));
       case CalendarViewMode.week:
-        children.add(_WeekStrip(today: today, selected: selected, events: events, onSelect: (d) => setState(() => _selected = d)));
+        children.add(_WeekStrip(
+            today: today, selected: selected, events: events, onSelect: (d) => setState(() => _selected = d)));
         children.addAll(_dayAgenda(store, selected, events));
       case CalendarViewMode.day:
         children.add(Padding(
@@ -298,7 +310,8 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
         onPressed: () => _pickMonth(store),
       ),
       trailing: <Widget>[
-        GlassTextCapsuleButton(key: const ValueKey<String>('calendar-today'), label: s.today, onPressed: () => _goToday(store)),
+        GlassTextCapsuleButton(
+            key: const ValueKey<String>('calendar-today'), label: s.today, onPressed: () => _goToday(store)),
         GlassIconCapsuleButton(
           key: const ValueKey<String>('calendar-settings-button'),
           icon: BotSeatIcons.gear,
@@ -333,7 +346,9 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
       if (items.isEmpty)
         EmptyStateCard(icon: BotSeatIcons.calendar, title: s.tr('当天没有安排', 'Nothing scheduled'))
       else
-        for (final e in items) _EventRow(event: e, kindLabel: _kindLabel(e.kind, s), tone: _kindTone(e.kind), onTap: () => _openEvent(store, e)),
+        for (final e in items)
+          _EventRow(
+              event: e, kindLabel: _kindLabel(e.kind, s), tone: _kindTone(e.kind), onTap: () => _openEvent(store, e)),
     ];
   }
 
@@ -354,7 +369,8 @@ class _CalendarTabState extends State<CalendarTab> with NoticeState<CalendarTab>
           ),
         ));
       }
-      out.add(_EventRow(event: e, kindLabel: _kindLabel(e.kind, s), tone: _kindTone(e.kind), onTap: () => _openEvent(store, e)));
+      out.add(_EventRow(
+          event: e, kindLabel: _kindLabel(e.kind, s), tone: _kindTone(e.kind), onTap: () => _openEvent(store, e)));
     }
     if (out.isEmpty) out.add(EmptyStateCard(icon: BotSeatIcons.calendar, title: s.tr('没有匹配的日程', 'No matching events')));
     return out;
@@ -398,7 +414,7 @@ class _OverdueChip extends StatelessWidget {
                 label,
                 style: theme.typography.secondary.copyWith(
                   color: selected ? const Color(0xFFFFFFFF) : c.foreground,
-                  fontWeight: FontWeight.w600,
+                  fontWeight: uiWeight(FontWeight.w600),
                 ),
               ),
             ),
@@ -437,9 +453,8 @@ class _MonthGrid extends StatelessWidget {
     final start = DateTime(first.year, first.month, first.day - (first.weekday - 1));
     final daysInMonth = DateTime(month.year, month.month + 1, 0).day;
     final cells = ((first.weekday - 1 + daysInMonth) / 7).ceil() * 7;
-    final weekdays = s.isZh
-        ? const <String>['一', '二', '三', '四', '五', '六', '日']
-        : const <String>['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+    final weekdays =
+        s.isZh ? const <String>['一', '二', '三', '四', '五', '六', '日'] : const <String>['M', 'T', 'W', 'T', 'F', 'S', 'S'];
     return GestureDetector(
       // Horizontal swipe on the grid flips months.
       onHorizontalDragEnd: (d) {
@@ -457,7 +472,9 @@ class _MonthGrid extends StatelessWidget {
                 for (var i = 0; i < 7; i++)
                   Expanded(
                     child: Center(
-                      child: Text(weekdays[i], style: theme.typography.caption.copyWith(fontWeight: FontWeight.w600, color: i >= 5 ? p.faint : p.muted)),
+                      child: Text(weekdays[i],
+                          style: theme.typography.caption
+                              .copyWith(fontWeight: uiWeight(FontWeight.w600), color: i >= 5 ? p.faint : p.muted)),
                     ),
                   ),
               ],
@@ -541,7 +558,10 @@ class _DayCell extends StatelessWidget {
                 ),
                 child: Text(
                   '${day.day}',
-                  style: theme.typography.body.copyWith(fontSize: 14, color: color, fontWeight: selected || today ? FontWeight.w700 : FontWeight.w500),
+                  style: theme.typography.body.copyWith(
+                      fontSize: 14,
+                      color: color,
+                      fontWeight: selected || today ? uiWeight(FontWeight.w700) : FontWeight.w500),
                 ),
               ),
               const SizedBox(height: 3),
@@ -551,7 +571,10 @@ class _DayCell extends StatelessWidget {
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: <Widget>[
                     for (final k in kinds.take(3)) ...<Widget>[
-                      Container(width: 5, height: 5, decoration: BoxDecoration(color: p.calendarKind(k), shape: BoxShape.circle)),
+                      Container(
+                          width: 5,
+                          height: 5,
+                          decoration: BoxDecoration(color: p.calendarKind(k), shape: BoxShape.circle)),
                       const SizedBox(width: 2),
                     ],
                   ],
@@ -587,14 +610,18 @@ class _WeekStrip extends StatelessWidget {
             Expanded(
               child: Column(
                 children: <Widget>[
-                  Text(weekdayLabel(DateTime(monday.year, monday.month, monday.day + i), s.locale), style: theme.typography.caption),
+                  Text(weekdayLabel(DateTime(monday.year, monday.month, monday.day + i), s.locale),
+                      style: theme.typography.caption),
                   _DayCell(
                     day: DateTime(monday.year, monday.month, monday.day + i),
                     inMonth: true,
                     weekend: i >= 5,
                     today: sameDay(DateTime(monday.year, monday.month, monday.day + i), today),
                     selected: sameDay(DateTime(monday.year, monday.month, monday.day + i), selected),
-                    kinds: events.where((e) => sameDay(e.date, DateTime(monday.year, monday.month, monday.day + i))).map((e) => e.kind).toList(),
+                    kinds: events
+                        .where((e) => sameDay(e.date, DateTime(monday.year, monday.month, monday.day + i)))
+                        .map((e) => e.kind)
+                        .toList(),
                     onTap: onSelect,
                   ),
                 ],
@@ -624,7 +651,10 @@ class _Legend extends StatelessWidget {
             Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                Container(width: 7, height: 7, decoration: BoxDecoration(color: theme.palette.calendarKind(k), shape: BoxShape.circle)),
+                Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(color: theme.palette.calendarKind(k), shape: BoxShape.circle)),
                 const SizedBox(width: 4),
                 Text(kindLabel(k), style: theme.typography.caption),
               ],
@@ -661,7 +691,9 @@ class _EventRow extends StatelessWidget {
               width: 44,
               child: Padding(
                 padding: const EdgeInsets.only(top: 9),
-                child: Text(event.timeLabel ?? s.tr('全天', 'All day'), style: theme.typography.caption.copyWith(fontWeight: FontWeight.w600, color: event.overdue ? p.danger : p.muted)),
+                child: Text(event.timeLabel ?? s.tr('全天', 'All day'),
+                    style: theme.typography.caption
+                        .copyWith(fontWeight: uiWeight(FontWeight.w600), color: event.overdue ? p.danger : p.muted)),
               ),
             ),
             Expanded(
@@ -675,14 +707,20 @@ class _EventRow extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Text(s.text(event.title), style: theme.typography.body.copyWith(fontSize: 13.5, fontWeight: FontWeight.w600)),
+                    Text(s.text(event.title),
+                        style: theme.typography.body.copyWith(fontSize: 13.5, fontWeight: uiWeight(FontWeight.w600))),
                     const SizedBox(height: 3),
                     Row(
                       children: <Widget>[
                         StatusPill(label: kindLabel, tone: tone),
                         const SizedBox(width: 6),
-                        if (event.overdue) ...<Widget>[StatusPill(label: s.overdue, tone: StatusTone.overdue), const SizedBox(width: 6)],
-                        Expanded(child: Text(s.text(event.meta), style: theme.typography.caption, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                        if (event.overdue) ...<Widget>[
+                          StatusPill(label: s.overdue, tone: StatusTone.overdue),
+                          const SizedBox(width: 6)
+                        ],
+                        Expanded(
+                            child: Text(s.text(event.meta),
+                                style: theme.typography.caption, maxLines: 1, overflow: TextOverflow.ellipsis)),
                       ],
                     ),
                   ],

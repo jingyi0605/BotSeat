@@ -220,7 +220,10 @@ class RichChartBlock extends StatelessWidget {
     final series = (spec['series'] as List? ?? const <dynamic>[]).whereType<Map>().toList();
     if (cats.isNotEmpty && series.isNotEmpty) {
       final vals = (series.first['values'] as List? ?? const <dynamic>[]).map(_asDouble).toList();
-      final hl = (series.first['highlightIndexes'] as List? ?? const <dynamic>[]).whereType<num>().map((e) => e.toInt()).toSet();
+      final hl = (series.first['highlightIndexes'] as List? ?? const <dynamic>[])
+          .whereType<num>()
+          .map((e) => e.toInt())
+          .toSet();
       for (var i = 0; i < math.min(cats.length, vals.length); i++) {
         if (vals[i] != null) {
           out.add(_ChartPoint(cats[i], vals[i]!, highlight: hl.contains(i)));
@@ -255,7 +258,7 @@ class RichChartBlock extends StatelessWidget {
                         pts[i].label,
                         style: theme.typography.secondary.copyWith(
                           color: pts[i].highlight ? p.text : p.text2,
-                          fontWeight: pts[i].highlight ? FontWeight.w600 : FontWeight.w500,
+                          fontWeight: pts[i].highlight ? uiWeight(FontWeight.w600) : FontWeight.w500,
                         ),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -266,7 +269,7 @@ class RichChartBlock extends StatelessWidget {
                       _formatNumber(pts[i].value, unit: unit),
                       style: theme.typography.mono.copyWith(
                         fontSize: 12,
-                        fontWeight: pts[i].highlight ? FontWeight.w700 : FontWeight.w500,
+                        fontWeight: pts[i].highlight ? uiWeight(FontWeight.w700) : FontWeight.w500,
                         color: pts[i].highlight ? palette.first : p.text2,
                       ),
                     ),
@@ -317,7 +320,7 @@ class RichChartBlock extends StatelessWidget {
 
     if (cats.isNotEmpty && rawSeries.isNotEmpty) {
       labels = cats;
-      seriesList = < _ChartSeries>[
+      seriesList = <_ChartSeries>[
         for (var i = 0; i < rawSeries.length; i++)
           _ChartSeries(
             name: (rawSeries[i]['name'] ?? 'S${i + 1}').toString(),
@@ -333,7 +336,10 @@ class RichChartBlock extends StatelessWidget {
       final pts = _extractPoints(spec);
       if (pts.isEmpty) return null;
       labels = pts.map((e) => e.label).toList();
-      final hl = <int>{for (var i = 0; i < pts.length; i++) if (pts[i].highlight) i};
+      final hl = <int>{
+        for (var i = 0; i < pts.length; i++)
+          if (pts[i].highlight) i
+      };
       seriesList = <_ChartSeries>[
         _ChartSeries(
           name: spec['title']?.toString() ?? '',
@@ -542,7 +548,8 @@ class RichChartBlock extends StatelessWidget {
                         Flexible(
                           child: Text(
                             pts[i].label,
-                            style: theme.typography.secondary.copyWith(color: theme.palette.text, fontWeight: FontWeight.w500),
+                            style: theme.typography.secondary
+                                .copyWith(color: theme.palette.text, fontWeight: FontWeight.w500),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -550,7 +557,8 @@ class RichChartBlock extends StatelessWidget {
                         const SizedBox(width: 6),
                         Text(
                           _formatNumber(pts[i].value, unit: unit),
-                          style: theme.typography.mono.copyWith(fontSize: 12, fontWeight: FontWeight.w600, color: theme.palette.text),
+                          style: theme.typography.mono
+                              .copyWith(fontSize: 12, fontWeight: uiWeight(FontWeight.w600), color: theme.palette.text),
                         ),
                       ],
                     ),
@@ -671,7 +679,8 @@ class RichStatTiles extends StatelessWidget {
                         Flexible(
                           child: Text(
                             item['value']?.toString() ?? '—',
-                            style: theme.typography.body.copyWith(fontSize: 18, fontWeight: FontWeight.w700, letterSpacing: -0.4),
+                            style: theme.typography.body
+                                .copyWith(fontSize: 18, fontWeight: uiWeight(FontWeight.w700), letterSpacing: -0.4),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -693,7 +702,7 @@ class RichStatTiles extends StatelessWidget {
                             : item['delta'].toString(),
                         style: theme.typography.caption.copyWith(
                           fontSize: 11,
-                          fontWeight: FontWeight.w600,
+                          fontWeight: uiWeight(FontWeight.w600),
                           color: _deltaColor(theme, item['deltaTone']?.toString(), item['delta']),
                         ),
                       ),
@@ -784,7 +793,8 @@ class RichDataTableBlock extends StatelessWidget {
                         child: Text(
                           (col['label'] ?? col['key'] ?? '').toString(),
                           textAlign: _colAlign(col),
-                          style: theme.typography.caption.copyWith(fontWeight: FontWeight.w600, color: p.text2),
+                          style:
+                              theme.typography.caption.copyWith(fontWeight: uiWeight(FontWeight.w600), color: p.text2),
                         ),
                       ),
                   ],
@@ -881,9 +891,12 @@ class RichDataTableBlock extends StatelessWidget {
 
     if (type == 'delta') {
       final numVal = _asDouble(value);
-      final text = numVal != null && numVal > 0 ? '+${_formatNumber(numVal, unit: col['unit']?.toString())}' : value.toString();
+      final text =
+          numVal != null && numVal > 0 ? '+${_formatNumber(numVal, unit: col['unit']?.toString())}' : value.toString();
       final color = _deltaColor(theme, null, numVal ?? value);
-      return Text(text, textAlign: align, style: theme.typography.mono.copyWith(fontSize: 12.5, fontWeight: FontWeight.w600, color: color));
+      return Text(text,
+          textAlign: align,
+          style: theme.typography.mono.copyWith(fontSize: 12.5, fontWeight: uiWeight(FontWeight.w600), color: color));
     }
 
     if (type == 'currency') {
@@ -895,7 +908,9 @@ class RichDataTableBlock extends StatelessWidget {
 
     if (type == 'percent') {
       final numVal = _asDouble(value);
-      final formatted = numVal != null ? _formatNumber(numVal <= 1 && numVal >= -1 ? numVal * 100 : numVal, unit: '%') : value.toString();
+      final formatted = numVal != null
+          ? _formatNumber(numVal <= 1 && numVal >= -1 ? numVal * 100 : numVal, unit: '%')
+          : value.toString();
       return Text(formatted, textAlign: align, style: theme.typography.mono.copyWith(fontSize: 12.5, color: p.text));
     }
 
@@ -935,7 +950,9 @@ class RichPresentationView extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         if (title != null && title.isNotEmpty) ...<Widget>[
-          Text(title, style: theme.typography.body.copyWith(fontSize: 17, fontWeight: FontWeight.w700, letterSpacing: -0.3)),
+          Text(title,
+              style: theme.typography.body
+                  .copyWith(fontSize: 17, fontWeight: uiWeight(FontWeight.w700), letterSpacing: -0.3)),
           const SizedBox(height: 10),
         ],
         for (var i = 0; i < blocks.length; i++) ...<Widget>[
@@ -977,7 +994,10 @@ class RichPresentationView extends StatelessWidget {
         return RichStatTiles(items: items);
       case 'place_map':
         final ids = (block['placeIds'] as List? ?? const <dynamic>[]).map((e) => e.toString()).toList();
-        final resolved = <Map<String, dynamic>>[for (final id in ids) if (places.containsKey(id)) places[id]!];
+        final resolved = <Map<String, dynamic>>[
+          for (final id in ids)
+            if (places.containsKey(id)) places[id]!
+        ];
         return _RichCardFrame(
           title: block['title']?.toString() ?? context.tr('地点清单', 'Places'),
           child: Column(
@@ -995,7 +1015,8 @@ class RichPresentationView extends StatelessWidget {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
-                            Text('${i + 1}. ${resolved[i]['name'] ?? ''}', style: theme.typography.rowTitle.copyWith(fontSize: 13.5)),
+                            Text('${i + 1}. ${resolved[i]['name'] ?? ''}',
+                                style: theme.typography.rowTitle.copyWith(fontSize: 13.5)),
                             if ((resolved[i]['notes'] ?? resolved[i]['address'] ?? '').toString().isNotEmpty)
                               Text(
                                 (resolved[i]['notes'] ?? resolved[i]['address']).toString(),
@@ -1027,16 +1048,21 @@ class RichPresentationView extends StatelessWidget {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
-                            Text('${i + 1}. ${items[i]['title'] ?? ''}', style: theme.typography.rowTitle.copyWith(fontSize: 13.5)),
+                            Text('${i + 1}. ${items[i]['title'] ?? ''}',
+                                style: theme.typography.rowTitle.copyWith(fontSize: 13.5)),
                             if ((items[i]['subtitle'] ?? '').toString().isNotEmpty)
-                              Text(items[i]['subtitle'].toString(), style: theme.typography.caption.copyWith(color: p.text2)),
+                              Text(items[i]['subtitle'].toString(),
+                                  style: theme.typography.caption.copyWith(color: p.text2)),
                             if ((items[i]['description'] ?? '').toString().isNotEmpty)
-                              Text(items[i]['description'].toString(), style: theme.typography.caption.copyWith(color: p.muted)),
+                              Text(items[i]['description'].toString(),
+                                  style: theme.typography.caption.copyWith(color: p.muted)),
                           ],
                         ),
                       ),
                       if (items[i]['rating'] is num)
-                        StatusPill(label: '★ ${(items[i]['rating'] as num).toStringAsFixed(1)}', tone: StatusTone.pendingApproval),
+                        StatusPill(
+                            label: '★ ${(items[i]['rating'] as num).toStringAsFixed(1)}',
+                            tone: StatusTone.pendingApproval),
                     ],
                   ),
                 ),
@@ -1080,7 +1106,10 @@ class _RichCardFrame extends StatelessWidget {
         borderRadius: BorderRadius.circular(14),
         border: Border.all(color: p.hairline, width: 0.8),
         boxShadow: <BoxShadow>[
-          BoxShadow(color: p.isDark ? const Color(0x28000000) : const Color(0x0A000000), blurRadius: 10, offset: const Offset(0, 2)),
+          BoxShadow(
+              color: p.isDark ? const Color(0x28000000) : const Color(0x0A000000),
+              blurRadius: 10,
+              offset: const Offset(0, 2)),
         ],
       ),
       clipBehavior: Clip.antiAlias,
@@ -1099,7 +1128,9 @@ class _RichCardFrame extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         if (title != null && title!.isNotEmpty)
-                          Text(title!, style: theme.typography.rowTitle.copyWith(fontSize: 13.5, fontWeight: FontWeight.w600)),
+                          Text(title!,
+                              style: theme.typography.rowTitle
+                                  .copyWith(fontSize: 13.5, fontWeight: uiWeight(FontWeight.w600))),
                         if (subtitle != null && subtitle!.isNotEmpty)
                           Padding(
                             padding: const EdgeInsets.only(top: 2),
@@ -1155,7 +1186,8 @@ class _ChartPoint {
 }
 
 class _ChartSeries {
-  const _ChartSeries({required this.name, required this.values, required this.color, this.highlightIndexes = const <int>{}});
+  const _ChartSeries(
+      {required this.name, required this.values, required this.color, this.highlightIndexes = const <int>{}});
   final String name;
   final List<double> values;
   final Color color;
@@ -1190,7 +1222,8 @@ class _LegendRow extends StatelessWidget {
   }
 }
 
-void _paintText(Canvas canvas, String text, Offset center, TextStyle style, {double maxWidth = 80, TextAlign align = TextAlign.center}) {
+void _paintText(Canvas canvas, String text, Offset center, TextStyle style,
+    {double maxWidth = 80, TextAlign align = TextAlign.center}) {
   final tp = TextPainter(
     text: TextSpan(text: text, style: style),
     textDirection: TextDirection.ltr,
@@ -1246,12 +1279,15 @@ class _VerticalBarPainter extends CustomPainter {
     }
     if (maxVal <= 0) maxVal = 1;
 
-    final gridPaint = Paint()..color = palette.separator.withValues(alpha: 0.55)..strokeWidth = 0.6;
+    final gridPaint = Paint()
+      ..color = palette.separator.withValues(alpha: 0.55)
+      ..strokeWidth = 0.6;
     final labelStyle = TextStyle(color: palette.muted, fontSize: 10);
     for (var g = 0; g <= 3; g++) {
       final y = plot.bottom - (plot.height * g / 3);
       canvas.drawLine(Offset(plot.left, y), Offset(plot.right, y), gridPaint);
-      _paintText(canvas, _formatNumber(maxVal * g / 3), Offset(plot.left - 5, y), labelStyle, maxWidth: 34, align: TextAlign.right);
+      _paintText(canvas, _formatNumber(maxVal * g / 3), Offset(plot.left - 5, y), labelStyle,
+          maxWidth: 34, align: TextAlign.right);
     }
 
     final groupWidth = plot.width / labels.length;
@@ -1299,7 +1335,7 @@ class _VerticalBarPainter extends CustomPainter {
               canvas,
               _formatNumber(v, unit: unit == '%' ? '%' : null),
               Offset(x + bw / 2, plot.bottom - h - 8),
-              TextStyle(color: palette.text2, fontSize: 9.5, fontWeight: FontWeight.w600),
+              TextStyle(color: palette.text2, fontSize: 9.5, fontWeight: uiWeight(FontWeight.w600)),
               maxWidth: groupWidth,
             );
           }
@@ -1356,7 +1392,9 @@ class _LineAreaPainter extends CustomPainter {
     if (minVal > 0) minVal = 0;
     if (maxVal == minVal) maxVal = minVal + 1;
 
-    final gridPaint = Paint()..color = palette.separator.withValues(alpha: 0.55)..strokeWidth = 0.6;
+    final gridPaint = Paint()
+      ..color = palette.separator.withValues(alpha: 0.55)
+      ..strokeWidth = 0.6;
     final labelStyle = TextStyle(color: palette.muted, fontSize: 10);
     for (var g = 0; g <= 3; g++) {
       final y = plot.bottom - (plot.height * g / 3);
@@ -1463,7 +1501,7 @@ class _PiePainter extends CustomPainter {
           canvas,
           centerText!,
           size.center(Offset.zero),
-          TextStyle(color: textColor, fontSize: 12.5, fontWeight: FontWeight.w700),
+          TextStyle(color: textColor, fontSize: 12.5, fontWeight: uiWeight(FontWeight.w700)),
           maxWidth: rect.width * 0.54,
         );
       }
@@ -1515,7 +1553,7 @@ class _GaugePainter extends CustomPainter {
       canvas,
       valueText,
       Offset(center.dx, center.dy - 4),
-      TextStyle(color: palette.text, fontSize: 22, fontWeight: FontWeight.w700),
+      TextStyle(color: palette.text, fontSize: 22, fontWeight: uiWeight(FontWeight.w700)),
       maxWidth: radius * 1.5,
     );
     if (label != null && label!.isNotEmpty) {
@@ -1567,7 +1605,9 @@ class _ScatterPainter extends CustomPainter {
     if (maxX == minX) maxX += 1;
     if (maxY == minY) maxY += 1;
 
-    final grid = Paint()..color = palette.separator.withValues(alpha: 0.5)..strokeWidth = 0.6;
+    final grid = Paint()
+      ..color = palette.separator.withValues(alpha: 0.5)
+      ..strokeWidth = 0.6;
     canvas.drawRect(plot, grid..style = PaintingStyle.stroke);
     for (final pt in points) {
       final px = plot.left + ((pt.x - minX) / (maxX - minX)) * plot.width;
@@ -1602,7 +1642,10 @@ class _RadarPainter extends CustomPainter {
     final radius = math.min(size.width, size.height) / 2 - 26;
     if (radius <= 10) return;
 
-    final web = Paint()..color = palette.separator.withValues(alpha: 0.6)..style = PaintingStyle.stroke..strokeWidth = 0.7;
+    final web = Paint()
+      ..color = palette.separator.withValues(alpha: 0.6)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 0.7;
     for (var ring = 1; ring <= 3; ring++) {
       final r = radius * ring / 3;
       final path = Path();
@@ -1641,7 +1684,12 @@ class _RadarPainter extends CustomPainter {
       }
       path.close();
       canvas.drawPath(path, Paint()..color = s.color.withValues(alpha: 0.22));
-      canvas.drawPath(path, Paint()..color = s.color..style = PaintingStyle.stroke..strokeWidth = 1.8);
+      canvas.drawPath(
+          path,
+          Paint()
+            ..color = s.color
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.8);
     }
   }
 

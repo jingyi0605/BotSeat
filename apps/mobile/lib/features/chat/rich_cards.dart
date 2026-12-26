@@ -8,7 +8,11 @@ import 'chat_state.dart';
 /// Shared surface for interactive rich message cards (mockup `.bub.bot.q`):
 /// static surface fill, never live glass.
 class RichCardShell extends StatelessWidget {
-  const RichCardShell({super.key, required this.child, this.widthFactor = 0.94, this.padding = const EdgeInsets.fromLTRB(12, 11, 12, 11)});
+  const RichCardShell(
+      {super.key,
+      required this.child,
+      this.widthFactor = 0.94,
+      this.padding = const EdgeInsets.fromLTRB(12, 11, 12, 11)});
 
   final Widget child;
   final double widthFactor;
@@ -61,7 +65,9 @@ class _CardHeader extends StatelessWidget {
           child: Icon(icon, size: 15, color: c.foreground),
         ),
         const SizedBox(width: 8),
-        Expanded(child: Text(title, style: theme.typography.rowTitle.copyWith(fontSize: 14), maxLines: 2, overflow: TextOverflow.ellipsis)),
+        Expanded(
+            child: Text(title,
+                style: theme.typography.rowTitle.copyWith(fontSize: 14), maxLines: 2, overflow: TextOverflow.ellipsis)),
         if (tag != null) StatusPill(label: tag!, tone: tone),
       ],
     );
@@ -158,7 +164,10 @@ class _SubmittedRow extends StatelessWidget {
       children: <Widget>[
         Icon(icon, size: 15, color: theme.palette.ok),
         const SizedBox(width: 5),
-        Expanded(child: Text(label, style: theme.typography.secondary.copyWith(color: theme.palette.ok, fontWeight: FontWeight.w600))),
+        Expanded(
+            child: Text(label,
+                style: theme.typography.secondary
+                    .copyWith(color: theme.palette.ok, fontWeight: uiWeight(FontWeight.w600)))),
       ],
     );
   }
@@ -287,7 +296,8 @@ class _QuestionCardState extends State<QuestionCard> {
                 Expanded(
                   child: Text(widget.hint ?? '', style: theme.typography.caption.copyWith(fontSize: 11.5)),
                 ),
-                PrimaryActionPill(key: const ValueKey<String>('question-submit'), label: s.submit, compact: true, onPressed: _submit),
+                PrimaryActionPill(
+                    key: const ValueKey<String>('question-submit'), label: s.submit, compact: true, onPressed: _submit),
               ],
             ),
           ],
@@ -336,7 +346,8 @@ class _OptionRow extends StatelessWidget {
                 decoration: BoxDecoration(
                   shape: multi ? BoxShape.rectangle : BoxShape.circle,
                   borderRadius: multi ? BorderRadius.circular(4) : null,
-                  border: Border.all(color: selected ? p.onPrimary : p.faint, width: selected ? (multi ? 1.5 : 4.5) : 1.5),
+                  border:
+                      Border.all(color: selected ? p.onPrimary : p.faint, width: selected ? (multi ? 1.5 : 4.5) : 1.5),
                 ),
                 child: multi && selected ? Icon(BotSeatIcons.check, size: 11, color: p.onPrimary) : null,
               ),
@@ -358,7 +369,12 @@ enum FormFieldType { text, number, select, toggle }
 
 @immutable
 class FormFieldSpec {
-  const FormFieldSpec({required this.key, required this.label, this.type = FormFieldType.text, this.required = false, this.options = const <String>[]});
+  const FormFieldSpec(
+      {required this.key,
+      required this.label,
+      this.type = FormFieldType.text,
+      this.required = false,
+      this.options = const <String>[]});
 
   final String key;
   final String label;
@@ -453,15 +469,22 @@ class _UserFormCardState extends State<UserFormCard> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          _CardHeader(icon: BotSeatIcons.list, title: widget.title, tag: context.tr('表单', 'Form'), tone: StatusTone.pendingApproval),
+          _CardHeader(
+              icon: BotSeatIcons.list,
+              title: widget.title,
+              tag: context.tr('表单', 'Form'),
+              tone: StatusTone.pendingApproval),
           const SizedBox(height: 10),
           if (_submitted)
-            _SubmittedRow(label: context.tr('已提交 ${widget.fields.length} 项信息', 'Submitted ${widget.fields.length} fields'))
+            _SubmittedRow(
+                label: context.tr('已提交 ${widget.fields.length} 项信息', 'Submitted ${widget.fields.length} fields'))
           else ...<Widget>[
             for (final f in widget.fields) ...<Widget>[
               Row(
                 children: <Widget>[
-                  Text(f.label, style: theme.typography.secondary.copyWith(fontWeight: FontWeight.w600, color: p.text2)),
+                  Text(f.label,
+                      style:
+                          theme.typography.secondary.copyWith(fontWeight: uiWeight(FontWeight.w600), color: p.text2)),
                   if (f.required) Text(' *', style: theme.typography.secondary.copyWith(color: p.danger)),
                 ],
               ),
@@ -482,7 +505,11 @@ class _UserFormCardState extends State<UserFormCard> {
             ],
             Align(
               alignment: Alignment.centerRight,
-              child: PrimaryActionPill(key: const ValueKey<String>('form-submit'), label: context.strings.submit, compact: true, onPressed: _submit),
+              child: PrimaryActionPill(
+                  key: const ValueKey<String>('form-submit'),
+                  label: context.strings.submit,
+                  compact: true,
+                  onPressed: _submit),
             ),
           ],
         ],
@@ -501,7 +528,9 @@ class _UserFormCardState extends State<UserFormCard> {
           focusNode: _focus[f.key]!,
           placeholder: f.label,
           error: _errors.contains(f.key),
-          keyboardType: f.type == FormFieldType.number ? const TextInputType.numberWithOptions(decimal: true) : TextInputType.text,
+          keyboardType: f.type == FormFieldType.number
+              ? const TextInputType.numberWithOptions(decimal: true)
+              : TextInputType.text,
         );
       case FormFieldType.select:
         return Wrap(
@@ -554,7 +583,8 @@ class SecretFieldSpec {
 /// wiped from the controllers. They are NEVER written to drafts or logs —
 /// only the field KEYS are logged.
 class SecretCredentialCard extends StatefulWidget {
-  const SecretCredentialCard({super.key, required this.title, required this.fields, required this.onSubmit, this.log, this.onCancel});
+  const SecretCredentialCard(
+      {super.key, required this.title, required this.fields, required this.onSubmit, this.log, this.onCancel});
 
   final String title;
   final List<SecretFieldSpec> fields;
@@ -569,7 +599,9 @@ class SecretCredentialCard extends StatefulWidget {
 }
 
 class _SecretCredentialCardState extends State<SecretCredentialCard> {
-  late final List<TextEditingController> _controllers = <TextEditingController>[for (final _ in widget.fields) TextEditingController()];
+  late final List<TextEditingController> _controllers = <TextEditingController>[
+    for (final _ in widget.fields) TextEditingController()
+  ];
   late final List<FocusNode> _focus = <FocusNode>[for (final _ in widget.fields) FocusNode()];
   bool _submitted = false;
   bool _cancelled = false;
@@ -631,7 +663,11 @@ class _SecretCredentialCardState extends State<SecretCredentialCard> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          _CardHeader(icon: BotSeatIcons.key, title: widget.title, tag: context.tr('安全输入', 'Secure'), tone: StatusTone.pendingDecision),
+          _CardHeader(
+              icon: BotSeatIcons.key,
+              title: widget.title,
+              tag: context.tr('安全输入', 'Secure'),
+              tone: StatusTone.pendingDecision),
           const SizedBox(height: 8),
           Container(
             key: const ValueKey<String>('secrets-notice'),
@@ -658,13 +694,16 @@ class _SecretCredentialCardState extends State<SecretCredentialCard> {
           if (_submitted)
             _SubmittedRow(
               icon: BotSeatIcons.lock,
-              label: context.tr('已安全提交 ${widget.fields.length} 项凭据', '${widget.fields.length} credentials submitted securely'),
+              label: context.tr(
+                  '已安全提交 ${widget.fields.length} 项凭据', '${widget.fields.length} credentials submitted securely'),
             )
           else if (_cancelled)
-            Text(context.tr('已取消，机器人不会获得凭据', 'Cancelled — the bot will not receive credentials'), style: theme.typography.secondary)
+            Text(context.tr('已取消，机器人不会获得凭据', 'Cancelled — the bot will not receive credentials'),
+                style: theme.typography.secondary)
           else ...<Widget>[
             for (var i = 0; i < widget.fields.length; i++) ...<Widget>[
-              Text(widget.fields[i].label, style: theme.typography.secondary.copyWith(fontWeight: FontWeight.w600, color: p.text2)),
+              Text(widget.fields[i].label,
+                  style: theme.typography.secondary.copyWith(fontWeight: uiWeight(FontWeight.w600), color: p.text2)),
               const SizedBox(height: 5),
               GestureDetector(
                 behavior: HitTestBehavior.opaque,
@@ -708,7 +747,11 @@ class _SecretCredentialCardState extends State<SecretCredentialCard> {
                       setState(() => _cancelled = true);
                       widget.onCancel?.call();
                     },
-                    child: SizedBox(height: 44, child: Align(alignment: Alignment.centerLeft, child: Text(context.strings.cancel, style: theme.typography.secondary))),
+                    child: SizedBox(
+                        height: 44,
+                        child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(context.strings.cancel, style: theme.typography.secondary))),
                   ),
                 ),
                 PrimaryActionPill(
@@ -791,7 +834,10 @@ class _DraftReviewCardState extends State<DraftReviewCard> {
           Container(
             width: double.infinity,
             padding: const EdgeInsets.all(11),
-            decoration: BoxDecoration(color: p.card, borderRadius: BorderRadius.circular(12), boxShadow: <BoxShadow>[BoxShadow(color: p.hairline, spreadRadius: 0.5)]),
+            decoration: BoxDecoration(
+                color: p.card,
+                borderRadius: BorderRadius.circular(12),
+                boxShadow: <BoxShadow>[BoxShadow(color: p.hairline, spreadRadius: 0.5)]),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
@@ -802,9 +848,13 @@ class _DraftReviewCardState extends State<DraftReviewCard> {
                 const SizedBox(height: 2),
                 Text.rich(TextSpan(children: <InlineSpan>[
                   TextSpan(text: context.tr('主题  ', 'Subject  '), style: small),
-                  TextSpan(text: widget.subject, style: small.copyWith(color: p.text, fontWeight: FontWeight.w600)),
+                  TextSpan(
+                      text: widget.subject,
+                      style: small.copyWith(color: p.text, fontWeight: uiWeight(FontWeight.w600))),
                 ])),
-                Padding(padding: const EdgeInsets.symmetric(vertical: 7), child: Container(height: 0.5, color: p.separator)),
+                Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 7),
+                    child: Container(height: 0.5, color: p.separator)),
                 if (_editing)
                   BotSeatTextInput(
                     key: const ValueKey<String>('draft-review-editor'),
@@ -815,14 +865,18 @@ class _DraftReviewCardState extends State<DraftReviewCard> {
                     style: theme.typography.body.copyWith(fontSize: 13.5),
                   )
                 else
-                  Text(_body.text, style: theme.typography.body.copyWith(fontSize: 13.5, color: p.text2), maxLines: 8, overflow: TextOverflow.ellipsis),
+                  Text(_body.text,
+                      style: theme.typography.body.copyWith(fontSize: 13.5, color: p.text2),
+                      maxLines: 8,
+                      overflow: TextOverflow.ellipsis),
               ],
             ),
           ),
           const SizedBox(height: 8),
           switch (_state) {
             DraftReviewState.approved => _SubmittedRow(label: context.tr('已批准发送', 'Approved to send')),
-            DraftReviewState.rejected => Text(context.tr('已退回，机器人不会发送', 'Rejected — will not be sent'), style: small.copyWith(color: p.danger)),
+            DraftReviewState.rejected =>
+              Text(context.tr('已退回，机器人不会发送', 'Rejected — will not be sent'), style: small.copyWith(color: p.danger)),
             DraftReviewState.pending => Row(
                 children: <Widget>[
                   PrimaryActionPill(
@@ -877,7 +931,8 @@ enum TakeoverState { waiting, inControl, done }
 /// The bot paused on a login page in its cloud computer and needs the user
 /// to take over the screen (Spec screen-control endpoints).
 class ScreenTakeoverCard extends StatefulWidget {
-  const ScreenTakeoverCard({super.key, required this.title, required this.site, required this.detail, this.onTakeover, this.onDone});
+  const ScreenTakeoverCard(
+      {super.key, required this.title, required this.site, required this.detail, this.onTakeover, this.onDone});
 
   final String title;
   final String site;
@@ -912,7 +967,9 @@ class _ScreenTakeoverCardState extends State<ScreenTakeoverCard> {
           Container(
             height: 92,
             width: double.infinity,
-            decoration: BoxDecoration(color: p.isDark ? const Color(0xFF0E0E10) : const Color(0xFF1C1C1E), borderRadius: BorderRadius.circular(12)),
+            decoration: BoxDecoration(
+                color: p.isDark ? const Color(0xFF0E0E10) : const Color(0xFF1C1C1E),
+                borderRadius: BorderRadius.circular(12)),
             child: Stack(
               children: <Widget>[
                 Positioned(
@@ -932,13 +989,15 @@ class _ScreenTakeoverCardState extends State<ScreenTakeoverCard> {
                         const SizedBox(height: 5),
                         Container(height: 8, color: const Color(0xFFD1D1D6)),
                         const SizedBox(height: 6),
-                        Container(height: 12, decoration: BoxDecoration(color: const Color(0xFF016CEC), borderRadius: BorderRadius.circular(3))),
+                        Container(
+                            height: 12,
+                            decoration:
+                                BoxDecoration(color: const Color(0xFF016CEC), borderRadius: BorderRadius.circular(3))),
                       ],
                     ),
                   ),
                 ),
-                if (_state == TakeoverState.waiting)
-                  const Positioned(right: 10, top: 9, child: _LiveDot()),
+                if (_state == TakeoverState.waiting) const Positioned(right: 10, top: 9, child: _LiveDot()),
               ],
             ),
           ),
@@ -990,9 +1049,12 @@ class _LiveDot extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        Container(width: 6, height: 6, decoration: const BoxDecoration(color: Color(0xFFFF453A), shape: BoxShape.circle)),
+        Container(
+            width: 6, height: 6, decoration: const BoxDecoration(color: Color(0xFFFF453A), shape: BoxShape.circle)),
         const SizedBox(width: 4),
-        const Text('LIVE', style: TextStyle(inherit: false, fontSize: 9.5, fontWeight: FontWeight.w700, color: Color(0xCCFFFFFF))),
+        Text('LIVE',
+            style: TextStyle(
+                inherit: false, fontSize: 9.5, fontWeight: uiWeight(FontWeight.w700), color: Color(0xCCFFFFFF))),
       ],
     );
   }
@@ -1027,7 +1089,8 @@ class MediaMapCard extends StatelessWidget {
             onTap: onOpenMap,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(14),
-              child: SizedBox(height: 132, width: double.infinity, child: CustomPaint(painter: MapTilePainter(dark: p.isDark))),
+              child: SizedBox(
+                  height: 132, width: double.infinity, child: CustomPaint(painter: MapTilePainter(dark: p.isDark))),
             ),
           ),
           Padding(
@@ -1043,7 +1106,9 @@ class MediaMapCard extends StatelessWidget {
                       Text(address, style: theme.typography.secondary, maxLines: 2, overflow: TextOverflow.ellipsis),
                       if (eta != null) ...<Widget>[
                         const SizedBox(height: 2),
-                        Text(eta!, style: theme.typography.caption.copyWith(color: p.ok, fontWeight: FontWeight.w600)),
+                        Text(eta!,
+                            style:
+                                theme.typography.caption.copyWith(color: p.ok, fontWeight: uiWeight(FontWeight.w600))),
                       ],
                     ],
                   ),
@@ -1075,7 +1140,8 @@ class MapTilePainter extends CustomPainter {
     final w = size.width, h = size.height;
     canvas.drawRect(Offset.zero & size, Paint()..color = dark ? const Color(0xFF26282B) : const Color(0xFFEDEAE3));
     final park = Paint()..color = dark ? const Color(0xFF2D3B30) : const Color(0xFFCFE6C4);
-    canvas.drawRRect(RRect.fromRectAndRadius(Rect.fromLTWH(w * 0.08, h * 0.1, w * 0.26, h * 0.36), const Radius.circular(8)), park);
+    canvas.drawRRect(
+        RRect.fromRectAndRadius(Rect.fromLTWH(w * 0.08, h * 0.1, w * 0.26, h * 0.36), const Radius.circular(8)), park);
     final water = Path()
       ..moveTo(0, h * 0.82)
       ..quadraticBezierTo(w * 0.4, h * 0.7, w, h * 0.9)
