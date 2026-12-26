@@ -6,7 +6,7 @@ import { hostBridge } from "../../lib/host-bridge";
 import { ProviderLink } from "./ProviderLink";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { InferenceProviderView, ProviderAuthSession } from "../../lib/types";
-import { KeyInput, OfferLimits } from "./ProviderForm";
+import { KeyInput, OfferLimits } from "./ProviderFields";
 import { keyLinks, setupError, sourceFor, type ModelSource, type Offer, type Translate } from "./providers";
 
 interface Props {
@@ -30,6 +30,10 @@ export function ProviderAuth({ api, t, provider, offer, onBack, onReady }: Props
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [copied, setCopied] = useState(false);
+  const template = provider.presetId ?? provider.id;
+  const creating = provider.configured === false;
+  const start = (method: ProviderAuthSession["method"]) =>
+    creating ? api.startProviderAuth(template, method, true) : api.startProviderAuth(provider.id, method);
   const oauth = provider.authKind === "oauth";
   const current = useRef<ProviderAuthSession | undefined>(undefined);
   const submitting = useRef(false);
@@ -41,9 +45,10 @@ export function ProviderAuth({ api, t, provider, offer, onBack, onReady }: Props
     if (active && pending(active)) void api.cancelProviderAuth(active.sessionId).catch(() => {});
   }
 
-  async function loadModels() {
-    const view = await api.getInferenceSettings(provider.id);
-    if (alive.current) onReady(sourceFor(view, provider, offer?.model));
+  async function loadModels(id = provider.id) {
+    const view = await api.getInferenceSettings(id);
+    const saved = view.providers.find((p) => p.id === id) ?? { ...provider, id };
+    if (alive.current) onReady(sourceFor(view, saved, offer?.model));
   }
 
   async function receive(next: ProviderAuthSession) {
@@ -52,7 +57,7 @@ export function ProviderAuth({ api, t, provider, offer, onBack, onReady }: Props
     setSession(next);
     if (next.status === "connected") {
       setBusy(true);
-      await loadModels();
+      await loadModels(creating ? next.providerId : provider.id);
     } else if (!pending(next)) {
       setError(next.error || t("aiAuthFailed"));
     }
@@ -68,7 +73,7 @@ export function ProviderAuth({ api, t, provider, offer, onBack, onReady }: Props
     alive.current = true;
     // Defer creation until the mount survives StrictMode's initial cleanup.
     const timer = window.setTimeout(() => {
-      if (!reuse && oauth) void api.startProviderAuth(provider.id, "oauth").then(receive).catch(fail);
+      if (!reuse && oauth) void start("oauth").then(receive).catch(fail);
     }, 0);
     return () => {
       alive.current = false;
@@ -110,11 +115,13 @@ export function ProviderAuth({ api, t, provider, offer, onBack, onReady }: Props
     setError("");
     try {
       if (reuse) return await loadModels();
-      const active = oauth ? session : await api.startProviderAuth(provider.id, "api_key");
+      const active = oauth ? session : await start("api_key");
       if (!active) return;
       current.current = active;
       if (!alive.current) return cancel();
-      const next = await api.respondProviderAuth(active.sessionId, response);
+      const next = creating
+        ? await api.respondProviderAuth(active.sessionId, response, provider.displayName)
+        : await api.respondProviderAuth(active.sessionId, response);
       setValue("");
       await receive(next);
     } catch (err) {
@@ -240,9 +247,9 @@ export function ProviderAuth({ api, t, provider, offer, onBack, onReady }: Props
         </>
       ) : (
         <>
-          {provider.id === "opencode" && <p className="bs-ai-note">{t("aiZenKey")}</p>}
+          {template === "opencode" && <p className="bs-ai-note">{t("aiZenKey")}</p>}
           <fieldset disabled={busy}>
-            <KeyInput t={t} url={keyLinks[provider.id]} value={value} onChange={setValue} />
+            <KeyInput t={t} url={keyLinks[template]} value={value} onChange={setValue} />
           </fieldset>
         </>
       )}

@@ -2013,6 +2013,8 @@ export interface ProviderAuthSession {
 }
 
 export interface InferenceProviderView {
+  presetId?: string | null;
+  configured?: boolean;
   id: string;
   displayName: string;
   apiFormat: string;
@@ -2048,6 +2050,7 @@ export interface InferenceSettingsView {
 }
 
 export interface ConnectInferenceProviderInput {
+  providerId?: string;
   presetId?: string;
   name?: string;
   apiFormat?: InferenceApiFormat;

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Select, type SelectOption } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
+import { profileLabel } from "../onboarding/providers";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import type { BotModelOverride, InferenceSettingsView } from "../../lib/types";
@@ -107,7 +108,7 @@ export function BotModelOverrideSelect({
       { value: DEFAULT_VALUE, label: t("botSettingsModelUseGlobal") },
       ...providers.map((p) => ({
         value: p.id,
-        label: p.displayName || p.id,
+        label: profileLabel(p, providers) || p.id,
         keywords: p.id,
       })),
     ],

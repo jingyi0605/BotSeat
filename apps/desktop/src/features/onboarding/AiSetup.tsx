@@ -12,6 +12,8 @@ import { ProviderForm } from "./ProviderForm";
 import { ProviderAuth } from "./ProviderAuth";
 import { ModelCheck } from "./ModelCheck";
 import {
+  draftFor,
+  profileLabel,
   families,
   offers,
   sourceFor,
@@ -27,7 +29,7 @@ type Page =
   | { kind: "custom"; draft?: ModelSource["draft"] }
   | { kind: "method"; family: ProviderFamily }
   | { kind: "auth"; provider: InferenceProviderView; offer?: Offer }
-  | { kind: "offer"; preset: InferenceProviderPreset; offer: Offer }
+  | { kind: "offer"; draft?: ModelSource["draft"]; preset: InferenceProviderPreset; offer: Offer }
   | { kind: "terms"; provider: InferenceProviderView }
   | { kind: "model"; source: ModelSource };
 
@@ -142,7 +144,7 @@ export function AiSetup({ api, locale, stepper, onFinish }: SetupProps) {
   const home = () => setPage({ kind: "home" });
   const find = (id: string) => providers.find((p) => p.id === id);
   const connect = (provider: InferenceProviderView, offer?: Offer) => {
-    if (provider.id === "opencode") {
+    if ((provider.presetId ?? provider.id) === "opencode") {
       setAccepted(false);
       setPage({ kind: "terms", provider });
     } else setPage({ kind: "auth", provider, offer });
@@ -202,14 +204,15 @@ export function AiSetup({ api, locale, stepper, onFinish }: SetupProps) {
       );
     if (page.kind === "model") {
       const provider = find(page.source.id);
-      const offer = offers.find((o) => o.id === page.source.id && o.model === page.source.pinned);
+      const template = page.source.draft?.presetId ?? provider?.presetId ?? page.source.id;
+      const offer = offers.find((o) => o.id === template && o.model === page.source.pinned);
       const reconnect = () => {
         if (provider && !provider.isCustom) {
           connect({ ...provider, connected: false }, offer);
           return;
         }
-        const preset = presets.find((p) => p.id === page.source.id);
-        if (preset && offer) setPage({ kind: "offer", preset, offer });
+        const preset = presets.find((p) => p.id === template);
+        if (preset && offer) setPage({ kind: "offer", preset, offer, draft: page.source.draft });
         else setPage({ kind: "custom", draft: page.source.draft });
       };
       return (
@@ -344,7 +347,8 @@ export function AiSetup({ api, locale, stepper, onFinish }: SetupProps) {
           api={api}
           t={t}
           presets={presets}
-          draft={page.kind === "custom" ? page.draft : undefined}
+          providers={providers}
+          draft={page.draft}
           fixed={page.kind === "offer" ? page : undefined}
           onClose={home}
           onReady={check}
@@ -357,12 +361,14 @@ export function AiSetup({ api, locale, stepper, onFinish }: SetupProps) {
             {more.map((p) => (
               <Choice
                 key={p.id}
-                title={p.displayName}
+                title={profileLabel(p, providers)}
                 icon={<ProviderIcon icon={p.icon} />}
                 detail={
                   p.connected ? t("aiConnected") : p.authKind === "oauth" ? t("aiSubscription") : t("aiKey")
                 }
-                onClick={() => (p.isCustom && !p.connected ? setPage({ kind: "custom" }) : connect(p))}
+                onClick={() =>
+                  p.isCustom && !p.connected ? setPage({ kind: "custom", draft: draftFor(p) }) : connect(p)
+                }
               />
             ))}
           </div>

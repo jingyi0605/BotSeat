@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Plus, Trash2, X } from "lucide-react";
 import { Badge, Banner, Button, Select, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
+import { profileLabel } from "../onboarding/providers";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import type {
@@ -482,7 +483,7 @@ export function TasksSection({
                       }}
                       options={providers.map((p) => ({
                         value: p.id,
-                        label: p.displayName || p.id,
+                        label: profileLabel(p, providers) || p.id,
                       }))}
                     />
                   ) : (

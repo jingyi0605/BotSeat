@@ -103,6 +103,24 @@ export function setupError(error: unknown, t: Translate) {
   return error instanceof Error ? error.message : t("error");
 }
 
+export function draftFor(provider: InferenceProviderView): ModelSource["draft"] {
+  return {
+    providerId: provider.id,
+    name: provider.displayName,
+    baseUrl: provider.baseUrl,
+    presetId: provider.presetId ?? (provider.isCustom ? undefined : provider.id),
+    apiFormat: protocols.find((p) => p.format === provider.apiFormat)?.format,
+  };
+}
+
+export function profileLabel(provider: InferenceProviderView, providers: InferenceProviderView[]) {
+  if (provider.configured === false) return provider.displayName;
+  const duplicate = providers.some(
+    (p) => p.id !== provider.id && p.displayName === provider.displayName && p.configured !== false,
+  );
+  return duplicate ? `${provider.displayName} · ${provider.id.slice(-8)}` : provider.displayName;
+}
+
 export function sourceFor(
   view: InferenceSettingsView,
   provider: InferenceProviderView,
@@ -114,17 +132,14 @@ export function sourceFor(
     displayName: provider.displayName,
     icon: provider.icon,
     pinned,
-    draft: provider.isCustom
-      ? {
-          name: provider.displayName,
-          baseUrl: provider.baseUrl,
-          presetId: provider.id,
-          apiFormat: protocols.find((p) => p.format === provider.apiFormat)?.format,
-        }
-      : undefined,
+    draft: provider.isCustom ? draftFor(provider) : undefined,
     saved,
     models: view.models,
     recommended: provider.recommendedModels,
-    autoTest: !!(saved || pinned || (!provider.isCustom && provider.id !== "opencode")),
+    autoTest: !!(
+      saved ||
+      pinned ||
+      (!provider.isCustom && (provider.presetId ?? provider.id) !== "opencode")
+    ),
   };
 }

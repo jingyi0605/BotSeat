@@ -63,7 +63,7 @@ function pickSelect(label: string, optionName: string | RegExp) {
 
 async function choosePreset() {
   fireEvent.click(await screen.findByText("自定义服务"));
-  pickSelect("服务商", preset.name);
+  pickSelect("服务商模板", preset.name);
 }
 
 function makeApi(overrides: Partial<WorkspaceApi> = {}): WorkspaceApi {
@@ -270,8 +270,47 @@ describe("First-run onboarding", () => {
     fireEvent.click(screen.getByRole("button", { name: "连接" }));
     fireEvent.click(await screen.findByRole("button", { name: "测试连接" }));
     fireEvent.click(await screen.findByRole("button", { name: "重新连接" }));
-    expect(screen.getByLabelText("服务商")).toHaveTextContent(preset.name);
+    expect(screen.getByLabelText("服务商模板")).toHaveTextContent(preset.name);
     expect(screen.getByPlaceholderText("粘贴你的 API Key")).toHaveValue("");
+  });
+
+  it("reconnects the saved profile using its template and its own ID", async () => {
+    const id = "studio-profile";
+    const api = makeApi({
+      getInferenceSettings: async () => ({
+        ...settings,
+        providers: [
+          {
+            ...provider,
+            id,
+            presetId: preset.id,
+            isCustom: true,
+            connected: true,
+            displayName: "Studio",
+            apiFormat: "anthropic-messages",
+            baseUrl: "https://studio.example",
+          },
+        ],
+        inference: { providerId: id, modelId: "model-b", reasoning: "medium" },
+        modelProviderId: id,
+      }),
+      testInference: vi.fn(async (sel) => ({ ...sel, ok: false, rejected: true })),
+    });
+    renderFlow(api);
+    fireEvent.click(await screen.findByRole("button", { name: "重新连接" }));
+    expect(screen.getByLabelText("服务商模板")).toHaveTextContent(preset.name);
+    expect(screen.getByLabelText("接口地址")).toHaveValue("https://studio.example");
+    fireEvent.change(screen.getByPlaceholderText("粘贴你的 API Key"), { target: { value: "new-key" } });
+    fireEvent.click(screen.getByRole("button", { name: "连接" }));
+    expect(api.connectInferenceProvider).toHaveBeenCalledWith(
+      expect.objectContaining({
+        providerId: id,
+        presetId: preset.id,
+        name: "Studio",
+        apiFormat: "anthropic-messages",
+      }),
+    );
+    await screen.findByText(/已发现 2 个模型/);
   });
 
   it("sends noAuth for an empty optional key and accepts a manually entered model", async () => {
@@ -331,7 +370,7 @@ describe("First-run onboarding", () => {
     pickSelect("接口协议", "Anthropic Messages");
     expect(screen.getByLabelText("接口地址")).toHaveValue(preset.endpoints.anthropicMessages);
     fireEvent.change(screen.getByPlaceholderText("粘贴你的 API Key"), { target: { value: "never-send" } });
-    pickSelect("服务商", "Ollama");
+    pickSelect("服务商模板", "Ollama");
     expect(screen.queryByPlaceholderText("粘贴你的 API Key")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "连接" }));
     await screen.findByText(/已发现 2 个模型/);
@@ -463,6 +502,44 @@ describe("First-run onboarding", () => {
     fireEvent.click(entries[0]);
     expect(screen.getByRole("button", { name: /使用订阅登录/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /使用 API Key.*Anthropic/ })).toBeInTheDocument();
+  });
+
+  it("uses the authenticated profile ID when adding another subscription from a template", async () => {
+    const id = "codex-office";
+    const api = makeApi({
+      getInferenceSettings: vi.fn(async () => ({
+        ...settings,
+        providers: [
+          { ...provider, configured: false, presetId: provider.id },
+          { ...provider, configured: true, connected: true, presetId: provider.id, id: "codex-home" },
+        ],
+      })),
+      respondProviderAuth: vi.fn<WorkspaceApi["respondProviderAuth"]>(async () => ({
+        ...session,
+        method: "oauth",
+        status: "connected",
+        providerId: id,
+      })),
+    });
+    renderFlow(api);
+    fireEvent.click(await screen.findByText("自定义服务"));
+    fireEvent.click(screen.getByLabelText("服务商模板"));
+    const codex = screen.getByRole("option", { name: /Codex.*使用订阅登录/ });
+    expect(within(codex).getByText("Codex").parentElement).toHaveClass("flex", "items-center");
+    expect(codex.querySelector("[style*='mask']")).toBeInTheDocument();
+    fireEvent.click(codex);
+    fireEvent.change(screen.getByLabelText("服务名称"), { target: { value: "Office" } });
+    fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    fireEvent.change(await screen.findByLabelText("回调地址或授权码"), { target: { value: "fixture" } });
+    fireEvent.click(screen.getByRole("button", { name: "连接" }));
+    await screen.findByText(/模型响应正常/);
+    expect(api.startProviderAuth).toHaveBeenCalledWith(provider.id, "oauth", true);
+    expect(api.respondProviderAuth).toHaveBeenCalledWith("s1", "fixture", "Office");
+    expect(api.getInferenceSettings).toHaveBeenCalledWith(id);
+    expect(api.selectInferenceModel).toHaveBeenCalledWith(
+      expect.objectContaining({ providerId: id }),
+      expect.any(AbortSignal),
+    );
   });
 
   it("cancels an unfinished subscription session on back", async () => {

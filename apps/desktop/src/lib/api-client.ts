@@ -1087,9 +1087,9 @@ export interface WorkspaceApi {
   listInferencePresets(): Promise<InferenceProviderPreset[]>;
   getInferenceSettings(providerId?: string): Promise<InferenceSettingsView>;
   connectInferenceProvider(input: ConnectInferenceProviderInput): Promise<ConnectedInferenceProvider>;
-  startProviderAuth(providerId: string, method: ProviderAuthSession["method"]): Promise<ProviderAuthSession>;
+  startProviderAuth(providerId: string, method: ProviderAuthSession["method"], createProfile?: boolean): Promise<ProviderAuthSession>;
   getProviderAuth(sessionId: string): Promise<ProviderAuthSession>;
-  respondProviderAuth(sessionId: string, value: string): Promise<ProviderAuthSession>;
+  respondProviderAuth(sessionId: string, value: string, profileName?: string): Promise<ProviderAuthSession>;
   cancelProviderAuth(sessionId: string): Promise<void>;
   selectInferenceModel(selection: InferenceSelection, signal?: AbortSignal): Promise<InferenceSelection>;
   testInference(selection: { providerId: string; modelId: string }, signal?: AbortSignal): Promise<InferenceTestResult>;
@@ -3917,10 +3917,10 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     };
   }
 
-  async startProviderAuth(providerId: string, method: ProviderAuthSession["method"]) {
+  async startProviderAuth(providerId: string, method: ProviderAuthSession["method"], createProfile?: boolean) {
     return this.request<ProviderAuthSession>(
       this.inferenceProviderEndpoint(providerId, "auth-sessions"),
-      { method: "POST", body: JSON.stringify({ method }) },
+      { method: "POST", body: JSON.stringify({ method, createProfile }) },
     );
   }
 
@@ -3932,10 +3932,10 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<ProviderAuthSession>(this.authSessionPath(sessionId), { method: "GET" });
   }
 
-  async respondProviderAuth(sessionId: string, value: string) {
+  async respondProviderAuth(sessionId: string, value: string, profileName?: string) {
     return this.request<ProviderAuthSession>(`${this.authSessionPath(sessionId)}/respond`, {
       method: "POST",
-      body: JSON.stringify({ value, discoverModels: true }),
+      body: JSON.stringify({ value, discoverModels: true, profileName }),
     });
   }
 

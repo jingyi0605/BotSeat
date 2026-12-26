@@ -6,6 +6,8 @@ import { cn } from "../../lib/cn";
 export interface SelectOption {
   value: string;
   label: string;
+  /** Decorative icon shown in the menu and on the selected value. */
+  icon?: React.ReactNode;
   /** Optional group heading rendered with `.bs-menu-label`. */
   group?: string;
   /** Optional muted secondary text (e.g. raw model ID when different from label). */
@@ -29,6 +31,8 @@ export interface SelectProps {
   variant?: "default" | "inspector";
   className?: string;
   contentClassName?: string;
+  /** Keep secondary text on the same line as the option label. */
+  inlineDescription?: boolean;
   /** Show a search input inside the liquid glass menu. */
   searchable?: boolean;
   searchPlaceholder?: string;
@@ -36,6 +40,14 @@ export interface SelectProps {
   align?: "start" | "center" | "end";
   /** Render the popup inside a Portal (default true) so it escapes overflow clipping. */
   portal?: boolean;
+}
+
+function OptionIcon({ icon }: { icon: React.ReactNode }) {
+  return icon ? (
+    <span aria-hidden="true" className="flex size-4 shrink-0 [&>*]:size-full">
+      {icon}
+    </span>
+  ) : null;
 }
 
 /**
@@ -56,6 +68,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
     variant = "default",
     className,
     contentClassName,
+    inlineDescription = false,
     searchable = false,
     searchPlaceholder = "Search...",
     emptyText = "No matches",
@@ -261,16 +274,27 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
                     onClick={() => commit(option)}
                     className={cn(
                       "bs-menu-item w-full justify-between text-left cursor-pointer",
-                      option.description ? "h-auto min-h-[30px] py-1.5" : undefined,
+                      option.description && !inlineDescription ? "h-auto min-h-[30px] py-1.5" : undefined,
                       isSelected
                         ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium"
                         : "hover:bg-[var(--menu-item-highlight)]",
                     )}
                   >
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate">{option.label}</span>
+                    <OptionIcon icon={option.icon} />
+                    <span className={cn("min-w-0 flex-1", inlineDescription && "flex items-center gap-3")}>
+                      <span className="block truncate" title={inlineDescription ? option.label : undefined}>
+                        {option.label}
+                      </span>
                       {option.description ? (
-                        <span className="block truncate font-mono text-[10.5px] leading-tight text-[var(--text-tertiary)]">
+                        <span
+                          title={inlineDescription ? option.description : undefined}
+                          className={cn(
+                            "block truncate leading-tight text-[var(--text-tertiary)]",
+                            inlineDescription
+                              ? "ml-auto max-w-[55%] shrink-0 text-[11.5px]"
+                              : "font-mono text-[10.5px]",
+                          )}
+                        >
                           {option.description}
                         </span>
                       ) : null}
@@ -307,7 +331,14 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
             className,
           )}
         >
-          <span className={cn("min-w-0 truncate", !selected && "text-[var(--text-tertiary)]")}>
+          <OptionIcon icon={selected?.icon} />
+          <span
+            className={cn(
+              "min-w-0 truncate",
+              selected?.icon && "flex-1",
+              !selected && "text-[var(--text-tertiary)]",
+            )}
+          >
             {selected?.label ?? (value || placeholder)}
           </span>
           <ChevronDown

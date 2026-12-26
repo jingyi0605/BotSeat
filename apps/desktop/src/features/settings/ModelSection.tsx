@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { BarChart3, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { Badge, Button, Input, Modal, Select, Switch } from "../../components/ui";
+import { Badge, Button, Modal, Select, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -10,12 +10,18 @@ import type {
   ImageGenerationSettingsView,
   ImageModelRef,
   InferenceSettingsView,
+  InferenceProviderPreset,
+  InferenceProviderView,
   ModelProviderItem,
   PersonalTokenUsageDetailsView,
   PersonalUsagePeriod,
   SettingsWorkspaceSnapshot,
   WorkspaceTokenUsageView,
 } from "../../lib/types";
+import { ProviderForm } from "../onboarding/ProviderForm";
+import { ProviderIcon } from "../onboarding/ProviderIcon";
+import { ProviderAuth } from "../onboarding/ProviderAuth";
+import { draftFor, profileLabel, type ModelSource } from "../onboarding/providers";
 import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow } from "./SettingsUi";
 import {
   TokenUsageDetailsModal,
@@ -27,6 +33,10 @@ import {
 
 const CONTEXT_PRESETS = [64_000, 128_000, 200_000, 256_000, 512_000] as const;
 const COMPACTION_PRESETS = [60, 70, 75, 80, 85, 90, 95] as const;
+
+function defaultReasoning(levels?: string[]) {
+  return !levels || levels.includes("medium") ? "medium" : levels[0] ?? "off";
+}
 
 function modelOverrideToText(val: FeatureModelOverride | string | null | undefined): string {
   if (!val) return "";
@@ -184,20 +194,18 @@ export function ModelSection({
 
   // Primary Inference Settings
   const [infView, setInfView] = useState<InferenceSettingsView | null>(null);
-  const [selectedProviderId, setSelectedProviderId] = useState("");
+  const selectedProviderId = infView?.modelProviderId ?? "";
   const [selectedModelId, setSelectedModelId] = useState("");
   const [reasoning, setReasoning] = useState("medium");
   const [contextWindowLimit, setContextWindowLimit] = useState<string>("");
-  const [compactionPercent, setCompactionPercent] = useState<string>("80");
+  const [compactionPercent, setCompactionPercent] = useState<string>("90");
   const [infBusy, setInfBusy] = useState<"save" | "test" | null>(null);
   const [infFeedback, setInfFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
-  // Add Custom Model Modal
-  const [addModelOpen, setAddModelOpen] = useState(false);
-  const [newProviderName, setNewProviderName] = useState("");
-  const [newProviderUrl, setNewProviderUrl] = useState("https://api.openai.com/v1");
-  const [newProviderModel, setNewProviderModel] = useState("gpt-5.2");
-  const [newProviderApiKey, setNewProviderApiKey] = useState("");
+  const [presets, setPresets] = useState<InferenceProviderPreset[]>([]);
+  const [dialog, setDialog] = useState<"new" | InferenceProviderView | null>(null);
+  const [providerQuery, setProviderQuery] = useState<{ id?: string; modelId?: string }>({});
+  const [loadingProvider, setLoadingProvider] = useState(true);
 
   // Specialized Models (Utility & Routine)
   const [features, setFeatures] = useState<FeatureSettingsView | null>(null);
@@ -240,27 +248,12 @@ export function ModelSection({
     if (!api) return;
     let active = true;
     const loadAll = async () => {
-      const [inf, feat, img] = await Promise.all([
-        api.getInferenceSettings().catch(() => null),
-        api.getFeatureSettings?.().catch(() => null) ?? Promise.resolve(null),
-        api.getImageGenerationSettings?.().catch(() => null) ?? Promise.resolve(null),
+      const [feat, img] = await Promise.all([
+        api.getFeatureSettings?.().catch(() => null),
+        api.getImageGenerationSettings?.().catch(() => null),
       ]);
       if (!active) return;
-      if (inf) {
-        setInfView(inf);
-        const curProvider = inf.inference?.providerId ?? inf.providers[0]?.id ?? "";
-        setSelectedProviderId(curProvider);
-        setSelectedModelId(inf.inference?.modelId ?? inf.models[0]?.id ?? "");
-        setReasoning(inf.inference?.reasoning ?? "medium");
-        setContextWindowLimit(
-          inf.inference?.contextWindowLimit ? String(inf.inference.contextWindowLimit) : "",
-        );
-        setCompactionPercent(
-          inf.inference?.compactionThresholdPercent
-            ? String(inf.inference.compactionThresholdPercent)
-            : "80",
-        );
-      }
+
       if (feat) {
         setFeatures(feat);
         setUtilityDraft(modelOverrideToText(feat.utilityModel));
@@ -276,11 +269,60 @@ export function ModelSection({
         setMaxCallsDraft(img.maxCallsPerTurn != null ? String(img.maxCallsPerTurn) : "");
       }
     };
+    void Promise.resolve(api.listInferencePresets?.()).then((list) => {
+      if (active && list) setPresets(list);
+    }).catch(() => {
+      if (active) setInfFeedback({ ok: false, text: t("aiCatalogError") });
+    });
     void loadAll();
     return () => {
       active = false;
     };
   }, [api]);
+
+  useEffect(() => {
+    if (!api) return;
+    let stale = false;
+    setLoadingProvider(true);
+    setInfFeedback(null);
+    void api.getInferenceSettings(providerQuery.id).then((view) => {
+      if (stale) return;
+      const id = providerQuery.id ?? view.inference?.providerId ?? "";
+      const provider = view.providers.find((p) => p.id === id);
+      const saved = view.inference?.providerId === id ? view.inference : null;
+      const recommended = provider?.recommendedModels?.find((m) => view.models.some((v) => v.id === m));
+      const picked = view.models.find((m) => m.id === providerQuery.modelId);
+      const modelId = saved?.modelId ?? picked?.id ?? recommended ?? view.models[0]?.id ?? "";
+      const levels = view.models.find((m) => m.id === modelId)?.reasoningLevels;
+      setInfView({ ...view, modelProviderId: id });
+      setSelectedModelId(modelId);
+      setReasoning(saved?.reasoning ?? defaultReasoning(levels));
+      setContextWindowLimit(saved?.contextWindowLimit?.toString() ?? "");
+      setCompactionPercent(saved?.compactionThresholdPercent?.toString() ?? "90");
+    }).catch((err) => {
+      if (!stale) setInfFeedback({ ok: false, text: err instanceof Error ? err.message : t("aiCatalogError") });
+    }).finally(() => {
+      if (!stale) setLoadingProvider(false);
+    });
+    return () => { stale = true; };
+  }, [api, providerQuery]);
+
+  const connected = (source: ModelSource) => {
+    setDialog(null);
+    setProviderQuery({ id: source.id, modelId: source.recommended?.find((id) => source.models.some((m) => m.id === id)) });
+  };
+
+  const disconnect = async (id: string) => {
+    if (!api?.disconnectInferenceProvider) return;
+    setLoadingProvider(true);
+    try {
+      await api.disconnectInferenceProvider(id);
+      setProviderQuery({});
+    } catch (err) {
+      setLoadingProvider(false);
+      setInfFeedback({ ok: false, text: err instanceof Error ? err.message : t("settingsSaveFailed") });
+    }
+  };
 
   const handleApplyInference = async () => {
     if (!api || !selectedProviderId || !selectedModelId.trim()) return;
@@ -289,13 +331,14 @@ export function ModelSection({
     try {
       const ctxVal = contextWindowLimit.trim() ? Number(contextWindowLimit.trim()) : null;
       const cmpVal = compactionPercent.trim() ? Number(compactionPercent.trim()) : null;
-      await api.selectInferenceModel({
+      const inference = await api.selectInferenceModel({
         providerId: selectedProviderId,
         modelId: selectedModelId.trim(),
         reasoning,
         contextWindowLimit: Number.isFinite(ctxVal) && ctxVal ? ctxVal : null,
         compactionThresholdPercent: Number.isFinite(cmpVal) && cmpVal ? cmpVal : null,
       });
+      setInfView((view) => view && { ...view, inference });
       setInfFeedback({ ok: true, text: t("settingsSavedFeedback") });
     } catch (err) {
       setInfFeedback({ ok: false, text: err instanceof Error ? err.message : t("settingsSaveFailed") });
@@ -324,35 +367,6 @@ export function ModelSection({
     } finally {
       setInfBusy(null);
     }
-  };
-
-  const handleAddCustomModel = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!api || !newProviderName.trim()) return;
-    const next = await api.saveModelProvider({
-      id: `mp-custom-${Date.now()}`,
-      name: newProviderName.trim(),
-      presetKey: "custom",
-      baseUrl: newProviderUrl.trim(),
-      defaultModel: newProviderModel.trim(),
-      thinkingLevel: "medium",
-      enabled: true,
-      lastTestedStatus: null,
-    });
-    onSettingsChange(next);
-    if (newProviderApiKey.trim()) {
-      await api
-        .connectInferenceProvider({
-          name: newProviderName.trim(),
-          baseUrl: newProviderUrl.trim(),
-          apiFormat: "openai-completions",
-          apiKey: newProviderApiKey.trim(),
-        })
-        .catch(() => {});
-    }
-    setNewProviderName("");
-    setNewProviderApiKey("");
-    setAddModelOpen(false);
   };
 
   const handleSaveSpecialized = async () => {
@@ -428,12 +442,14 @@ export function ModelSection({
   const providerNames = useMemo(() => {
     const map: Record<string, string> = {};
     for (const p of infView?.providers ?? []) {
-      map[p.id] = p.displayName || p.id;
+      map[p.id] = profileLabel(p, infView?.providers ?? []) || p.id;
     }
     return map;
   }, [infView?.providers]);
 
-  const activeProvider = infView?.providers.find((p) => p.id === selectedProviderId);
+  const profiles = (infView?.providers ?? []).filter((p) => p.configured ?? (p.connected || p.isCustom));
+  const levels = infView?.models.find((m) => m.id === selectedModelId)?.reasoningLevels;
+  const activeProvider = profiles.find((p) => p.id === selectedProviderId);
 
   return (
     <div data-testid="personal-model-editor">
@@ -555,22 +571,20 @@ export function ModelSection({
               <Select
                 aria-label={t("settingsModelProviderRowTitle")}
                 value={selectedProviderId}
-                onValueChange={(id) => {
-                  setSelectedProviderId(id);
-                  void api?.getInferenceSettings(id).then((next) => {
-                    setInfView(next);
-                    if (next.models[0]) setSelectedModelId(next.models[0].id);
-                  });
-                }}
+                disabled={loadingProvider || !!infBusy}
+                onValueChange={(id) => setProviderQuery({ id: id || undefined })}
                 className="w-[200px]"
-                searchable={(infView?.providers ?? []).length > 8}
-                searchPlaceholder={t("aiSearch")}
+                inlineDescription
+                searchable={profiles.length > 8}
+                searchPlaceholder={t("aiProviderSearch")}
                 emptyText={t("aiNoMatches")}
                 options={[
-                  { value: "", label: t("onbProviderLabel") },
-                  ...(infView?.providers ?? []).map((p) => ({
+                  ...(!selectedProviderId ? [{ value: "", label: t("onbProviderLabel"), disabled: true }] : []),
+                  ...profiles.map((p) => ({
                     value: p.id,
-                    label: p.displayName,
+                    label: providerNames[p.id],
+                    icon: <ProviderIcon icon={p.icon} />,
+                    description: p.baseUrl,
                     keywords: p.id,
                   })),
                 ]}
@@ -579,7 +593,8 @@ export function ModelSection({
                 variant="secondary"
                 size="xs"
                 leftIcon={<Plus strokeWidth={1.75} />}
-                onClick={() => setAddModelOpen(true)}
+                disabled={loadingProvider || !!infBusy}
+                onClick={() => setDialog("new")}
               >
                 {t("settingsModelAddBtn")}
               </Button>
@@ -595,28 +610,32 @@ export function ModelSection({
               : t("settingsModelDisconnected")
           }
           control={
-            activeProvider?.connected ? (
+            activeProvider && (
               <div className="flex items-center gap-2">
-                <Badge tone="success" size="sm" dot>
-                  {t("settingsModelConnected")}
-                </Badge>
+                {activeProvider.connected && (
+                  <Badge tone="success" size="sm" dot>
+                    {t("settingsModelConnected")}
+                  </Badge>
+                )}
                 <Button
-                  variant="secondary"
+                  variant={activeProvider.connected ? "secondary" : "primary"}
                   size="xs"
-                  onClick={() => {
-                    if (!api?.disconnectInferenceProvider) return;
-                    void api.disconnectInferenceProvider(activeProvider.id).then(() =>
-                      api.getInferenceSettings().then(setInfView),
-                    );
-                  }}
+                  disabled={loadingProvider || !!infBusy}
+                  onClick={() => setDialog(activeProvider)}
                 >
-                  {t("settingsModelDisconnectBtn")}
+                  {t("aiReconnect")}
                 </Button>
+                {activeProvider.connected && (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    disabled={loadingProvider || !!infBusy}
+                    onClick={() => void disconnect(activeProvider.id)}
+                  >
+                    {t("settingsModelDisconnectBtn")}
+                  </Button>
+                )}
               </div>
-            ) : (
-              <Button variant="primary" size="xs" onClick={() => setAddModelOpen(true)}>
-                {t("settingsModelConnectKeyBtn")}
-              </Button>
             )
           }
         />
@@ -631,7 +650,11 @@ export function ModelSection({
               <Select
                 aria-label={t("settingsModelModelRowTitle")}
                 value={selectedModelId}
-                onValueChange={setSelectedModelId}
+                onValueChange={(id) => {
+                  setSelectedModelId(id);
+                  setReasoning(defaultReasoning(infView.models.find((m) => m.id === id)?.reasoningLevels));
+                  setInfFeedback(null);
+                }}
                 className="w-[220px]"
                 searchable
                 searchPlaceholder={t("aiSearch")}
@@ -668,11 +691,13 @@ export function ModelSection({
               className="w-[140px]"
               options={[
                 { value: "off", label: "Off" },
+                { value: "minimal", label: "Minimal" },
                 { value: "low", label: "Low" },
                 { value: "medium", label: "Medium" },
                 { value: "high", label: "High" },
                 { value: "xhigh", label: "Extra high" },
-              ]}
+                { value: "max", label: "Max" },
+              ].filter((o) => !levels || (levels.length ? levels.includes(o.value) : o.value === "off"))}
             />
           }
         />
@@ -771,7 +796,7 @@ export function ModelSection({
                 {infFeedback.text}
               </span>
             ) : infView?.inference?.modelId ? (
-              `${t("settingsModelInUsePrefix")} ${infView.inference.providerId} · ${infView.inference.modelId}`
+              `${t("settingsModelInUsePrefix")} ${providerNames[infView.inference.providerId] ?? infView.inference.providerId} · ${infView.inference.modelId}`
             ) : (
               t("settingsModelNoSelection")
             )}
@@ -781,7 +806,7 @@ export function ModelSection({
               variant="secondary"
               size="xs"
               loading={infBusy === "test"}
-              disabled={!selectedProviderId || !selectedModelId.trim()}
+              disabled={loadingProvider || !!infBusy || !activeProvider?.connected || !selectedModelId.trim()}
               onClick={() => void handleTestInference()}
             >
               {t("settingsTestBtn")}
@@ -790,7 +815,7 @@ export function ModelSection({
               variant="primary"
               size="xs"
               loading={infBusy === "save"}
-              disabled={!selectedProviderId || !selectedModelId.trim()}
+              disabled={loadingProvider || !!infBusy || !activeProvider?.connected || !selectedModelId.trim()}
               onClick={() => void handleApplyInference()}
             >
               {t("settingsApplyBtn")}
@@ -799,7 +824,7 @@ export function ModelSection({
         </div>
       </SettingsGroup>
 
-      {/* Configured Model Providers List (preserves Spec 012 provider test/toggle/add workflow) */}
+      {/* Existing workspace provider records retain their test and toggle controls. */}
       {Array.isArray(settings?.modelProviders) && settings.modelProviders.length > 0 ? (
         <>
           <SectionLabel>{t("settingsModelCustomProvidersTitle")}</SectionLabel>
@@ -1049,55 +1074,27 @@ export function ModelSection({
         providerNames={providerNames}
       />
 
-      {/* Add Custom Model Provider Modal */}
-      <Modal
-        open={addModelOpen}
-        onOpenChange={setAddModelOpen}
-        title={t("settingsModelAddBtn")}
-        size="md"
-        footer={
-          <>
-            <Button variant="secondary" size="sm" onClick={() => setAddModelOpen(false)}>
-              {t("cancel")}
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={!newProviderName.trim()}
-              onClick={() => void handleAddCustomModel({ preventDefault() {} } as FormEvent)}
-            >
-              {t("settingsModelSaveBtn")}
-            </Button>
-          </>
-        }
-      >
-        <form onSubmit={(e) => void handleAddCustomModel(e)} className="space-y-3">
-          <Input
-            label={t("settingsModelNameLabel")}
-            placeholder={t("settingsModelNamePlaceholder")}
-            value={newProviderName}
-            onChange={(e) => setNewProviderName(e.target.value)}
-            required
+      {api && dialog && (dialog !== "new" && dialog.authKind === "oauth" ? (
+        <Modal open title={t("aiReconnect")} onOpenChange={() => setDialog(null)}>
+          <ProviderAuth
+            api={api}
+            t={t}
+            provider={{ ...dialog, connected: false }}
+            onBack={() => setDialog(null)}
+            onReady={connected}
           />
-          <Input
-            label="Base URL"
-            value={newProviderUrl}
-            onChange={(e) => setNewProviderUrl(e.target.value)}
-          />
-          <Input
-            label={t("settingsModelDefaultLabel")}
-            value={newProviderModel}
-            onChange={(e) => setNewProviderModel(e.target.value)}
-          />
-          <Input
-            label={t("onbApiKeyLabel")}
-            type="password"
-            placeholder={t("onbApiKeyPlaceholder")}
-            value={newProviderApiKey}
-            onChange={(e) => setNewProviderApiKey(e.target.value)}
-          />
-        </form>
-      </Modal>
+        </Modal>
+      ) : (
+        <ProviderForm
+          api={api}
+          t={t}
+          presets={presets}
+          providers={infView?.providers ?? []}
+          draft={dialog === "new" ? undefined : draftFor(dialog)}
+          onClose={() => setDialog(null)}
+          onReady={connected}
+        />
+      ))}
     </div>
   );
 }

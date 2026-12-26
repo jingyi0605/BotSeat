@@ -3733,21 +3733,40 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     ];
   }
 
-  async getInferenceSettings(): Promise<InferenceSettingsView> {
+  private demoProfiles = new Map<string, InferenceSettingsView["providers"][number]>();
+  private demoProfileSeq = 0;
+
+  async getInferenceSettings(providerId?: string): Promise<InferenceSettingsView> {
     this.assertPersonalModelSurface();
-    return { inference: this.demoInference, providers: [], models: [], modelProviderId: "" };
+    const id = providerId ?? this.demoInference?.providerId ?? "";
+    return {
+      inference: this.demoInference,
+      providers: [...this.demoProfiles.values()],
+      models: this.demoProfiles.has(id) ? [{ id: "demo-chat", name: "Demo Chat" }] : [],
+      modelProviderId: id,
+    };
   }
 
   async connectInferenceProvider(
     input: ConnectInferenceProviderInput,
   ): Promise<ConnectedInferenceProvider> {
     this.assertPersonalModelSurface();
-    const id = input.presetId ?? "custom-demo";
-    return {
-      id,
-      displayName: input.name ?? id,
-      models: [{ id: "demo-chat", name: "Demo Chat" }],
-    };
+    const id = input.providerId ?? `demo-profile-${++this.demoProfileSeq}`;
+    const displayName = input.name ?? id;
+    const preset = (await this.listInferencePresets()).find((p) => p.id === input.presetId);
+    this.demoProfiles.set(id, {
+      id, displayName,
+      presetId: input.presetId,
+      apiFormat: input.apiFormat ?? "openai-completions",
+      baseUrl: input.baseUrl ?? "",
+      icon: preset?.icon ?? "generic-openai-chat",
+      authKind: input.noAuth ? "none" : "api_key",
+      configured: true,
+      isCustom: true,
+      enabled: true,
+      connected: true,
+    });
+    return { id, displayName, models: (await this.getInferenceSettings(id)).models };
   }
 
   // The offline workspace never starts real provider authorization.
@@ -4374,8 +4393,10 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     };
   }
 
-  async disconnectInferenceProvider(): Promise<void> {
+  async disconnectInferenceProvider(id: string): Promise<void> {
     this.assertPersonalModelSurface();
+    if (this.demoInference?.providerId === id) throw new Error("Provider in use");
+    this.demoProfiles.delete(id);
   }
 
   async removeCustomInferenceProvider(): Promise<void> {
