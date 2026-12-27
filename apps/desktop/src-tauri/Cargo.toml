@@ -60,6 +60,7 @@ libc = "0.2"
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSProcessInfo", "NSGeometry", "NSArray", "NSObject", "NSValue"] }
+objc2-core-foundation = { version = "0.3", features = ["CFRunLoop", "block2"] }
 objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSVisualEffectView", "NSAppearance", "NSColor", "NSWorkspace", "NSRunningApplication", "NSResponder", "NSPasteboard"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

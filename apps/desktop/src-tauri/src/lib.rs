@@ -24,6 +24,7 @@ pub mod screenbot;
 pub mod shortcuts;
 pub mod system_settings;
 pub mod tailscale;
+pub mod traffic_lights;
 pub mod tray;
 pub mod updater;
 pub mod webview_frame_rate;
@@ -120,6 +121,16 @@ pub fn run() {
                     tracing::warn!("Initial native glass setup fell back cleanly: {err}");
                 }
                 webview_frame_rate::unlock_native_refresh_rate(&main_win);
+                if let Some(position) = app
+                    .config()
+                    .app
+                    .windows
+                    .iter()
+                    .find(|w| w.label == window::MAIN_WINDOW_LABEL)
+                    .and_then(|w| w.traffic_light_position.as_ref())
+                {
+                    traffic_lights::keep_traffic_lights_inset(&main_win, position.x, position.y);
+                }
                 // Honor `--minimized` autostart launch flag cleanly
                 if std::env::args().any(|a| a == "--minimized") {
                     let _ = main_win.hide();
