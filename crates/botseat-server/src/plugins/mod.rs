@@ -733,6 +733,31 @@ pub async fn save_owner_tool_permission(
     Ok(())
 }
 
+/// Clear every per-owner tool approval and loading-mode override so all plugin tools
+/// fall back to the smart defaults (read = allow, write = ask, loading = auto). The
+/// collapse threshold is kept.
+pub async fn reset_owner_tool_overrides(pool: &PgPool, owner_user_id: &str) -> ApiResult<()> {
+    let (mut cfg, _) = load_owner_tool_catalog_state(pool, owner_user_id).await?;
+    if !cfg.pin_overrides.is_empty() {
+        cfg.pin_overrides.clear();
+        save_owner_lazy_catalog_config(pool, owner_user_id, &cfg).await?;
+    }
+    sqlx::query(
+        r#"
+        UPDATE system_settings
+        SET value = jsonb_set(value, ARRAY['owners', $2::text, 'permissions'], '{}'::jsonb, false),
+            updated_at = now()
+        WHERE namespace = $1
+          AND jsonb_typeof(value->'owners'->$2::text->'permissions') = 'object'
+        "#,
+    )
+    .bind(SettingsNamespace::ToolCatalog.as_str())
+    .bind(owner_user_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Encrypted persisted managed-catalog platform credentials per owner (`system_settings('tool_catalog')`).
 #[derive(Debug, Clone, Default)]
 pub struct SavedManagedCatalogCreds {
@@ -1326,6 +1351,10 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/plugins/tool-catalog/permission",
             put(webhooks_and_catalog::set_tool_permission_override),
+        )
+        .route(
+            "/api/plugins/tool-catalog/reset",
+            post(webhooks_and_catalog::reset_tool_catalog_overrides),
         )
         .route(
             "/api/plugins/tool-catalog/threshold",

@@ -1032,6 +1032,54 @@ async fn lifecycle_custom_mcp_host_gate_and_platform_leverage_e2e() {
             .as_str()
             .is_some_and(|s| !s.is_empty())
     );
+    // Spec 005.4 smart mode: customized flags follow stored overrides, and reset clears
+    // them while keeping the collapse threshold.
+    let openapi_id = openapi_tool["name"].as_str().unwrap().to_owned();
+    let find_tool = |center: &Value| {
+        center["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == openapi_id.as_str())
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(openapi_tool["approvalCustomized"], false);
+    assert_eq!(openapi_tool["catalogModeCustomized"], false);
+    for (path, mode) in [
+        ("/api/v0/plugins/tool-catalog/permission", "block"),
+        ("/api/v0/plugins/tool-catalog/pin", "pin"),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            Method::PUT,
+            path,
+            &cookie,
+            Some(json!({"toolId": openapi_id, "mode": mode})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (_, center) = send_json(&app, Method::GET, "/api/v0/plugins", &cookie, None).await;
+    let customized = find_tool(&center);
+    assert_eq!(customized["approval"], "block");
+    assert_eq!(customized["approvalCustomized"], true);
+    assert_eq!(customized["catalogModeCustomized"], true);
+    let (st_reset, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/tool-catalog/reset",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_reset, StatusCode::OK);
+    let (_, center) = send_json(&app, Method::GET, "/api/v0/plugins", &cookie, None).await;
+    let reset = find_tool(&center);
+    assert_eq!(reset["approvalCustomized"], false);
+    assert_eq!(reset["catalogModeCustomized"], false);
+    assert_eq!(reset["catalogMode"], "auto");
+    assert_eq!(center["lazyThreshold"], 12);
     assert!(
         tools.iter().any(|t| t["source"] == "Pipedream"),
         "GET /api/v0/plugins must expose discovered Pipedream tools for Settings -> Tools"

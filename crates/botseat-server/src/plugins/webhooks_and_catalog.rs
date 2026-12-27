@@ -1397,6 +1397,19 @@ pub async fn set_tool_permission_override(
     })))
 }
 
+/// `POST /api/plugins/tool-catalog/reset` — return every plugin tool to the smart defaults
+/// (Spec 005.4 smart mode).
+pub async fn reset_tool_catalog_overrides(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ConfigureConnection)?;
+    super::reset_owner_tool_overrides(&state.pool, &auth.user_id).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCatalogThresholdRequest {

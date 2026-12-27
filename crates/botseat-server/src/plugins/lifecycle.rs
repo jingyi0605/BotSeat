@@ -170,7 +170,8 @@ pub async fn list_plugins(
                 ToolPinMode::Pin => "pin",
                 ToolPinMode::Lazy => "lazy",
             };
-            let approval = match perm_gate.mode_of(&tool_id, &tool.name) {
+            let approval_mode = perm_gate.mode_of(&tool_id, &tool.name);
+            let approval = match approval_mode {
                 ToolPermissionMode::Allow => "allow",
                 ToolPermissionMode::Ask => "ask",
                 ToolPermissionMode::Block => "block",
@@ -195,6 +196,10 @@ pub async fn list_plugins(
                 "access": if read_only { "read" } else { "write" },
                 "catalogMode": catalog_mode,
                 "approval": approval,
+                // Smart mode (Spec 005.4) treats a tool as customized only when the owner
+                // stored a non-default choice.
+                "approvalCustomized": approval_mode != ToolPermissionMode::Default,
+                "catalogModeCustomized": pin_mode != ToolPinMode::Auto,
                 "pluginKey": conn.plugin_key,
                 "toolName": tool.name,
                 "pluginName": plugin_names.get(&conn.plugin_key),
