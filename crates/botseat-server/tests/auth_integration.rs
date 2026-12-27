@@ -959,6 +959,190 @@ async fn remote_setup_imports_outcomego_then_signs_in_with_original_password() {
     assert_eq!(login.status(), StatusCode::OK);
 }
 
+#[tokio::test]
+async fn owner_replaces_initialized_server_with_outcomego_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = botseat_server::ServerConfig::for_tests(tmp.path().join("assets"));
+    let app = TestApp::with_config(cfg, tmp).await;
+    let root = app._tmp_dir.path().to_owned();
+    let created = app
+        .send(
+            local_request("/api/auth/setup")
+                .method(Method::POST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username":"bob","password":"bob-pass-12345"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let bearer = format!(
+        "Bearer {}",
+        response_json(created).await["token"].as_str().unwrap()
+    );
+    // Previous server files: workspace and a content-addressed asset shard are replaced, while
+    // non-shard entries in the asset root (auth secret, caches) must survive.
+    std::fs::create_dir_all(root.join("os-sandbox/bot-old")).unwrap();
+    std::fs::write(root.join("os-sandbox/bot-old/old.txt"), "old").unwrap();
+    std::fs::create_dir_all(root.join("assets/ab")).unwrap();
+    std::fs::write(root.join("assets/ab/abcdef"), "old asset").unwrap();
+    std::fs::write(root.join("assets/.keep-secret"), "secret").unwrap();
+
+    let prepare = |auth: Option<&str>| {
+        let mut req = Request::post("/api/v0/system/outcomego-import/prepare")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(auth) = auth {
+            req = req.header(header::AUTHORIZATION, auth);
+        }
+        req.body(Body::from(json!({"copyWorkspace":true}).to_string()))
+            .unwrap()
+    };
+    assert_eq!(
+        app.send(prepare(None)).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    // Initialized servers keep rejecting the anonymous setup path.
+    assert_eq!(
+        app.send(remote_setup_request(
+            "/api/auth/setup/prepare",
+            json!({"copyWorkspace":true})
+        ))
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+
+    let source = common::create_isolated_test_pool().await;
+    sqlx::raw_sql(r#"CREATE TABLE botseat_user (id text PRIMARY KEY, name text, email text, username text, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now());
+        CREATE TABLE botseat_account (id text PRIMARY KEY, "userId" text, password text);
+        INSERT INTO botseat_user(id,name,email,username) VALUES ('owner-id','Alice','alice@example.com','alice');"#).execute(&source).await.unwrap();
+    sqlx::query("INSERT INTO botseat_account VALUES ('a','owner-id',$1)")
+        .bind(hash_password_legacy_scrypt("OldSecretPass123!").unwrap())
+        .execute(&source)
+        .await
+        .unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    let workspace = stage.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("notes.txt"), "my workspace").unwrap();
+    let users = || async {
+        sqlx::query_scalar::<_, String>("SELECT username FROM users ORDER BY username")
+            .fetch_all(&app.pool)
+            .await
+            .unwrap()
+    };
+
+    for case in ["tampered", "success"] {
+        let grant = response_json(app.send(prepare(Some(&bearer))).await).await;
+        let ticket = grant["ticket"].as_str().unwrap().to_owned();
+        let archive = stage.path().join(format!("archive-{case}"));
+        botseat_db::archive::legacy_v1::export_for_transfer(
+            &source,
+            &archive,
+            &botseat_db::ExportOptions {
+                auth_secret: b"source-only-secret-012345678901234".to_vec(),
+                control_token: None,
+                asset_root: None,
+                agent_data_root: None,
+                pi_agent_dir: None,
+                workspace_root: Some(workspace.clone()),
+                companion_volumes: vec![],
+            },
+            ticket.as_bytes(),
+        )
+        .await
+        .unwrap();
+        if case == "tampered" {
+            std::fs::write(workspace.join("notes.txt"), "changed").unwrap();
+        }
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append_dir_all("archive", &archive).unwrap();
+        tar.append_dir_all("workspace", &workspace).unwrap();
+        let result = app
+            .send(
+                Request::post("/api/auth/setup/import")
+                    .header(header::AUTHORIZATION, format!("Bearer {ticket}"))
+                    .body(Body::from(tar.into_inner().unwrap()))
+                    .unwrap(),
+            )
+            .await;
+        let status = result.status();
+        let body = response_json(result).await;
+        if case == "tampered" {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(users().await, ["bob"]);
+            assert!(root.join("os-sandbox/bot-old/old.txt").exists());
+            assert!(root.join("assets/ab/abcdef").exists());
+            std::fs::write(workspace.join("notes.txt"), "my workspace").unwrap();
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["username"], "alice");
+        assert_eq!(body["migrationSummary"]["workspaceFilesCopied"], 1);
+    }
+
+    assert_eq!(users().await, ["alice"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("os-sandbox/notes.txt")).unwrap(),
+        "my workspace"
+    );
+    assert!(!root.join("os-sandbox/bot-old").exists());
+    assert!(!root.join("assets/ab").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("assets/.keep-secret")).unwrap(),
+        "secret"
+    );
+    // Previous files are deleted in the background once the import commits.
+    let leftovers = || {
+        ["os-sandbox", "assets"].iter().any(|dir| {
+            std::fs::read_dir(root.join(dir)).unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".outcomego-replaced-")
+            })
+        })
+    };
+    for _ in 0..50 {
+        if !leftovers() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!leftovers());
+    // The previous owner's session no longer exists; the OutcomeGo account signs in.
+    let bootstrap = app
+        .send(
+            Request::get("/api/v0/client-bootstrap")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bootstrap.status(), StatusCode::UNAUTHORIZED);
+    let login = app
+        .send(remote_setup_request(
+            "/api/auth/login",
+            json!({"username":"alice","password":"OldSecretPass123!"}),
+        ))
+        .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let alice = format!(
+        "Bearer {}",
+        response_json(login).await["token"].as_str().unwrap()
+    );
+    assert_eq!(
+        app.send(prepare(Some(&alice))).await.status(),
+        StatusCode::OK
+    );
+    let enterprise = TestApp::new_enterprise("corp", None).await;
+    assert_ne!(
+        enterprise.send(prepare(Some(&bearer))).await.status(),
+        StatusCode::OK
+    );
+}
+
 /// Run via scripts/test-db.sh after building the CLI. The source fixture is disposable too.
 #[tokio::test]
 #[ignore = "needs a built BotSeat CLI, Docker and a loopback HTTP listener"]
@@ -1145,6 +1329,48 @@ async fn live_outcomego_push() {
         .await
         .unwrap();
     assert!(login.status().is_success());
+
+    // Settings import: the signed-in owner replaces the now-initialized server's data.
+    let alice = login.json::<serde_json::Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(app._tmp_dir.path().join("os-sandbox/stale.txt"), "old").unwrap();
+    let grant = client
+        .post(format!("{url}/api/system/outcomego-import/prepare"))
+        .bearer_auth(&alice)
+        .json(&json!({"copyWorkspace":true}))
+        .send()
+        .await
+        .unwrap();
+    let status = grant.status();
+    let grant = grant.json::<serde_json::Value>().await.unwrap();
+    assert!(status.is_success(), "{status} {grant}");
+    let ticket = grant["ticket"].as_str().unwrap().to_owned();
+    let payload = json!({"targetUrl":url,"uploadTicket":ticket,"migration":migration});
+    let stdout = run(&["push"], &payload, true).await;
+    assert!(!stdout.contains(&ticket));
+    let last: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(last["result"]["username"], "alice");
+    assert!(!app._tmp_dir.path().join("os-sandbox/stale.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(app._tmp_dir.path().join("os-sandbox/test.txt")).unwrap(),
+        "live\n"
+    );
+    let stale = client
+        .get(format!("{url}/api/client-bootstrap"))
+        .bearer_auth(&alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let relogin = client
+        .post(format!("{url}/api/auth/login"))
+        .json(&json!({"username":"alice","password":"OldSecretPass123!"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(relogin.status().is_success());
     task.abort();
 
     // Recreate the synthetic source without a published port to exercise bridge recovery.

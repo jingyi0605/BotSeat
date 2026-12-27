@@ -521,13 +521,34 @@ fn unpack_tar_gz_to_dir(src_file: &Path, dst_dir: &Path) -> CliResult<()> {
 struct PushRequest {
     target_url: String,
     setup_code: Option<String>,
+    /// Ticket already issued to the signed-in owner (replace import from Settings).
+    upload_ticket: Option<String>,
     migration: MigrationSourceRequest,
 }
 
+/// Plain HTTP is acceptable for loopback and private-network (LAN, link-local, CGNAT) servers.
+fn is_private_host(host: url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(d) => d == "localhost",
+        url::Host::Ipv4(ip) => {
+            let [a, b, ..] = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || (a == 100 && (64..128).contains(&b))
+        }
+        url::Host::Ipv6(ip) => {
+            let first = ip.segments()[0];
+            ip.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 fn setup_url(raw: &str) -> CliResult<String> {
-    let invalid = || CliError::invalid_input("Use HTTPS or a loopback HTTP server for migration");
+    let invalid =
+        || CliError::invalid_input("Use HTTPS, or HTTP on a loopback or LAN server, for migration");
     let url = url::Url::parse(raw).map_err(|_| invalid())?;
-    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    let local = url.host().is_some_and(is_private_host);
     if !(url.scheme() == "https" || (local && url.scheme() == "http"))
         || url.host().is_none()
         || !url.username().is_empty()
@@ -558,6 +579,7 @@ async fn setup_response(res: reqwest::Result<reqwest::Response>) -> CliResult<se
             Some("migration_storage") => {
                 "migration_storage: Check destination permissions and file conflicts"
             }
+            Some("server_busy") => "server_busy: Stop running bots on the destination and retry",
             Some("owner_already_exists") => {
                 "owner_already_exists: The destination was already initialized"
             }
@@ -587,9 +609,12 @@ async fn push(ctx: &CommandContext) -> CliResult<String> {
         .build()
         .map_err(|_| CliError::unknown("Unable to build migration client"))?;
     // Authenticate before taking the source offline. Never send SSH material to the destination.
-    let grant = setup_response(client.post(format!("{endpoint}/prepare"))
-        .json(&serde_json::json!({"setupCode":input.setup_code,"copyWorkspace":req.copy_workspace}))
-        .send().await).await?;
+    let grant = match &input.upload_ticket {
+        Some(ticket) => serde_json::json!({ "ticket": ticket }),
+        None => setup_response(client.post(format!("{endpoint}/prepare"))
+            .json(&serde_json::json!({"setupCode":input.setup_code,"copyWorkspace":req.copy_workspace}))
+            .send().await).await?,
+    };
     let ticket = grant["ticket"]
         .as_str()
         .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -681,9 +706,20 @@ fn migration_destination_preserves_base_path_and_rejects_insecure_remote_targets
         setup_url("https://example.org/seat/").unwrap(),
         "https://example.org/seat/api/auth/setup"
     );
-    assert!(setup_url("http://127.0.0.1:8787").is_ok());
+    for url in [
+        "http://127.0.0.1:8787",
+        "http://localhost:8787",
+        "http://10.255.0.45:18787",
+        "http://192.168.1.20",
+        "http://172.16.0.2",
+        "http://100.101.1.2",
+        "http://[fd00::1]:8787",
+    ] {
+        assert!(setup_url(url).is_ok(), "{url}");
+    }
     for url in [
         "http://remote.example",
+        "http://8.8.8.8",
         "https://user:pwd@host",
         "http://localhost.example",
         "https://host?secret",
