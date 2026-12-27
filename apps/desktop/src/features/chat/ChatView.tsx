@@ -1980,10 +1980,11 @@ export function ChatView({
   };
 
   // Live previews and the persisted messages that take them over share this bubble content.
-  const renderStreamContent = (text: string, live: boolean) => (
+  const renderStreamContent = (text: string, live: boolean, awaitingFinal = false) => (
     <SmoothStreamContent
       text={text}
       live={live}
+      awaitingFinal={awaitingFinal}
       render={(content, streaming) =>
         renderMarkdown(content, false, { richBlocks: true, streaming })
       }
@@ -2659,7 +2660,11 @@ export function ChatView({
                       className="bs-chat-bot-message"
                       bubble={
                         <>
-                          {renderStreamContent(preview.text, !preview.awaitingDelivery)}
+                          {renderStreamContent(
+                            preview.text,
+                            !preview.awaitingDelivery,
+                            Boolean(preview.awaitingDelivery),
+                          )}
                           {null}
                         </>
                       }

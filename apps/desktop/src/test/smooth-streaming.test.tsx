@@ -2,6 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { MarkdownText, TooltipProvider } from "../components/ui";
 import { ChatView } from "../features/chat/ChatView";
+import { SmoothStreamContent } from "../features/chat/SmoothStreamContent";
 import { RichMarkdown } from "../features/preview/RichMarkdown";
 import type { WorkspaceApi } from "../lib/api-client";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
@@ -208,6 +209,43 @@ describe("Spec 016.1 — streaming Markdown keeps DOM stable", () => {
     const { container } = render(<MarkdownText content="Final reply" />);
     expect(container.querySelector(".bs-stream-word")).toBeNull();
     expect(screen.getByText("Final reply")).toBeInTheDocument();
+  });
+
+  it("keeps unclosed html-preview in loading skeleton instead of flashing HTML code while awaiting delivery", async () => {
+    const unclosedHtml =
+      "上证指数 K 线：\n```html-preview\n<!DOCTYPE html><html><body><canvas id=\"k\"></canvas>";
+    const renderRich = (content: string, streaming: boolean) => (
+      <RichMarkdown
+        content={content}
+        locale="zh-CN"
+        appearance="light"
+        richBlocks
+        streaming={streaming}
+      />
+    );
+    const { rerender } = render(
+      <SmoothStreamContent text={unclosedHtml} live render={renderRich} />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("rich-block-skeleton")).toHaveAttribute(
+        "data-block-kind",
+        "html-preview",
+      );
+    });
+    expect(screen.queryByTestId("rich-shiki-block")).toBeNull();
+    expect(screen.queryByText(/<!DOCTYPE html>/)).toBeNull();
+
+    // When `delivered` arrives before history replaces the preview, `live` flips to false
+    // while `awaitingFinal` remains true: unclosed html-preview must stay in loading skeleton.
+    rerender(
+      <SmoothStreamContent text={unclosedHtml} live={false} awaitingFinal render={renderRich} />,
+    );
+    expect(screen.getByTestId("rich-block-skeleton")).toHaveAttribute(
+      "data-block-kind",
+      "html-preview",
+    );
+    expect(screen.queryByTestId("rich-shiki-block")).toBeNull();
+    expect(screen.queryByText(/<!DOCTYPE html>/)).toBeNull();
   });
 });
 

@@ -58,6 +58,12 @@ export interface SmoothStreamContentProps {
   text: string;
   /** True while the reply may still grow; false once it is final (delivered or persisted). */
   live: boolean;
+  /**
+   * True while a delivered live preview is still waiting for the persisted message to take over.
+   * Keeps unclosed rich fences (such as `html-preview`) in their loading skeleton instead of
+   * flashing raw source code if the final coalesced preview snapshot lacked the closing fence.
+   */
+  awaitingFinal?: boolean;
   /** Renders Markdown; `streaming` stays true until the reveal has settled on the final text. */
   render: (content: string, streaming: boolean) => ReactNode;
 }
@@ -67,9 +73,14 @@ export interface SmoothStreamContentProps {
  * preview and then its persisted message, so the reveal finishes in place, rich blocks keep their
  * DOM, and the hand-off from preview to final message is invisible.
  */
-export function SmoothStreamContent({ text, live, render }: SmoothStreamContentProps) {
+export function SmoothStreamContent({
+  text,
+  live,
+  awaitingFinal = false,
+  render,
+}: SmoothStreamContentProps) {
   const { text: shown, caughtUp } = useSmoothStreamText(text, live);
-  const streaming = live || !caughtUp;
+  const streaming = live || awaitingFinal || !caughtUp;
   const content = useMemo(
     () => (streaming ? healStreamingMarkdown(shown) : text),
     [streaming, shown, text],
