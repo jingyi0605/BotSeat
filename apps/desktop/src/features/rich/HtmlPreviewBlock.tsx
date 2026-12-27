@@ -1,12 +1,13 @@
 import * as React from "react";
 import {
+  AlertCircle,
   Check,
   Code2,
   Copy,
   ExternalLink,
   FolderPlus,
+  Loader2,
   Maximize2,
-  Minimize2,
   ChevronDown,
   ChevronUp,
 } from "lucide-react";
@@ -241,31 +242,48 @@ const HtmlPreviewBlockInner: React.FC<HtmlPreviewBlockProps> = ({
     }
   }, [pendingLink]);
 
+  const expandLabel = expanded
+    ? translateRich(locale, "richHtmlCollapse")
+    : translateRich(locale, "richHtmlExpand");
+  const fullscreenLabel = translateRich(locale, "richHtmlFullscreen");
+  const saveLabel =
+    saveState === "saving"
+      ? translateRich(locale, "richHtmlSaving")
+      : saveState === "saved"
+        ? translateRich(locale, "richHtmlSaved")
+        : saveState === "error"
+          ? translateRich(locale, "richHtmlSaveFailed")
+          : translateRich(locale, "richHtmlSaveToLibrary");
+  const sourceLabel = showSource
+    ? translateRich(locale, "richHideSource")
+    : translateRich(locale, "richViewSource");
+  const copyLabel = copied
+    ? translateRich(locale, "richCopied")
+    : translateRich(locale, "richCopySource");
+
   return (
     <section
       className="bs-rich-card bs-html-card"
       data-testid="rich-html-preview-block"
+      data-fullscreen={fullscreen ? "true" : undefined}
       aria-label={translateRich(locale, "richHtmlTitle")}
     >
       <div className="bs-html-toolbar" role="toolbar" aria-label={translateRich(locale, "richHtmlTitle")}>
-        <span className="bs-html-toolbar-title">{translateRich(locale, "richHtmlTitle")}</span>
         <div className="bs-html-toolbar-actions">
           {needsExpandToggle && !showSource && !shellUnavailable && (
             <button
               type="button"
               className="bs-html-tool-btn"
+              title={expandLabel}
+              aria-label={expandLabel}
+              aria-expanded={expanded}
               onClick={() => setExpanded((v) => !v)}
+              data-testid="html-toggle-expand-btn"
             >
               {expanded ? (
-                <>
-                  <ChevronUp className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  <span>{translateRich(locale, "richHtmlCollapse")}</span>
-                </>
+                <ChevronUp strokeWidth={1.75} />
               ) : (
-                <>
-                  <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  <span>{translateRich(locale, "richHtmlExpand")}</span>
-                </>
+                <ChevronDown strokeWidth={1.75} />
               )}
             </button>
           )}
@@ -273,35 +291,56 @@ const HtmlPreviewBlockInner: React.FC<HtmlPreviewBlockProps> = ({
             <button
               type="button"
               className="bs-html-tool-btn"
+              title={fullscreenLabel}
+              aria-label={fullscreenLabel}
               onClick={handleOpenFullscreen}
+              data-testid="html-fullscreen-btn"
             >
-              <Maximize2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-              <span>{translateRich(locale, "richHtmlFullscreen")}</span>
+              <Maximize2 strokeWidth={1.75} />
             </button>
           )}
           {api?.saveHtmlToLibrary && (
             <button
               type="button"
               className="bs-html-tool-btn"
+              title={saveLabel}
+              aria-label={saveLabel}
               disabled={saveState === "saving"}
+              data-state={saveState}
               onClick={() => void handleSaveToLibrary()}
               data-testid="html-save-to-library-btn"
             >
-              <FolderPlus className="w-3.5 h-3.5" strokeWidth={1.75} />
-              <span>
-                {saveState === "saving"
-                  ? translateRich(locale, "richHtmlSaving")
-                  : saveState === "saved"
-                    ? translateRich(locale, "richHtmlSaved")
-                    : saveState === "error"
-                      ? translateRich(locale, "richHtmlSaveFailed")
-                      : translateRich(locale, "richHtmlSaveToLibrary")}
-              </span>
+              {saveState === "saving" ? (
+                <Loader2 className="animate-spin" strokeWidth={1.75} />
+              ) : saveState === "saved" ? (
+                <Check strokeWidth={2} />
+              ) : saveState === "error" ? (
+                <AlertCircle strokeWidth={1.75} />
+              ) : (
+                <FolderPlus strokeWidth={1.75} />
+              )}
+            </button>
+          )}
+          {(showSource || shellUnavailable) && (
+            <button
+              type="button"
+              className="bs-html-tool-btn"
+              title={copyLabel}
+              aria-label={copyLabel}
+              data-copied={copied ? "true" : undefined}
+              onClick={handleCopy}
+              data-testid="html-copy-source-btn"
+            >
+              {copied ? <Check strokeWidth={2} /> : <Copy strokeWidth={1.75} />}
             </button>
           )}
           <button
             type="button"
             className="bs-html-tool-btn"
+            title={sourceLabel}
+            aria-label={sourceLabel}
+            aria-pressed={showSource}
+            data-active={showSource ? "true" : undefined}
             onClick={() => {
               const nextShowSource = !showSource;
               if (!nextShowSource) {
@@ -313,17 +352,7 @@ const HtmlPreviewBlockInner: React.FC<HtmlPreviewBlockProps> = ({
             }}
             data-testid="html-toggle-source-btn"
           >
-            {showSource ? (
-              <>
-                <Minimize2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                <span>{translateRich(locale, "richHideSource")}</span>
-              </>
-            ) : (
-              <>
-                <Code2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                <span>{translateRich(locale, "richViewSource")}</span>
-              </>
-            )}
+            <Code2 strokeWidth={1.75} />
           </button>
         </div>
       </div>
@@ -335,20 +364,6 @@ const HtmlPreviewBlockInner: React.FC<HtmlPreviewBlockProps> = ({
               <span>{translateRich(locale, "richHtmlShellUnavailable")}</span>
             </div>
           )}
-          <div className="bs-html-source-actions">
-            <button type="button" className="bs-html-tool-btn" onClick={handleCopy}>
-              {copied ? (
-                <Check className="w-3.5 h-3.5" strokeWidth={2} />
-              ) : (
-                <Copy className="w-3.5 h-3.5" strokeWidth={1.75} />
-              )}
-              <span>
-                {copied
-                  ? translateRich(locale, "richCopied")
-                  : translateRich(locale, "richCopySource")}
-              </span>
-            </button>
-          </div>
           <pre className="bs-rich-fallback-code">
             <code>{html}</code>
           </pre>
@@ -356,6 +371,7 @@ const HtmlPreviewBlockInner: React.FC<HtmlPreviewBlockProps> = ({
       ) : (
         <div
           className="bs-html-frame-wrap"
+          data-collapsed={needsExpandToggle && !expanded ? "true" : undefined}
           style={{
             height: `${visibleHeight}px`,
             overflowY: contentHeight >= EXPANDED_MAX_HEIGHT || (expanded && contentHeight > EXPANDED_MAX_HEIGHT) ? "auto" : "hidden",
@@ -396,7 +412,7 @@ const HtmlPreviewBlockInner: React.FC<HtmlPreviewBlockProps> = ({
             </button>
             <button
               type="button"
-              className="bs-html-tool-btn"
+              className="bs-html-link-dismiss-btn"
               onClick={() => setPendingLink(null)}
               data-testid="html-external-link-dismiss"
             >

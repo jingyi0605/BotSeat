@@ -32,6 +32,12 @@ describe("Spec 016 Task 4.2 — HtmlPreviewBlock, external link confirmation, fu
       />,
     );
 
+    // Toolbar omits visible "HTML 预览" text and uses minimalist icon-only buttons
+    expect(screen.queryByText("HTML 预览")).toBeNull();
+    expect(screen.queryByText("放大预览")).toBeNull();
+    expect(screen.queryByText("保存到资料空间")).toBeNull();
+    expect(screen.queryByText("查看源码")).toBeNull();
+
     const iframe = screen.getByTestId("html-preview-iframe") as HTMLIFrameElement;
     expect(iframe.getAttribute("src")).toBe("http://10.255.0.45:8787/api/v0/html-shell");
     expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
@@ -64,7 +70,7 @@ describe("Spec 016 Task 4.2 — HtmlPreviewBlock, external link confirmation, fu
       "*",
     );
 
-    // Real bs-height > 480 reveals expand button and clamps at 4000px
+    // Real bs-height > 480 reveals icon-only expand button and clamps at 4000px
     window.dispatchEvent(
       new MessageEvent("message", {
         data: { type: "bs-height", height: 9000 },
@@ -72,8 +78,9 @@ describe("Spec 016 Task 4.2 — HtmlPreviewBlock, external link confirmation, fu
       }),
     );
     await waitFor(() => {
-      expect(screen.getByText("展开")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "展开" })).toBeInTheDocument();
     });
+    expect(screen.queryByText("展开")).toBeNull();
 
     // Real bs-link with non-http scheme is ignored
     window.dispatchEvent(
@@ -107,15 +114,16 @@ describe("Spec 016 Task 4.2 — HtmlPreviewBlock, external link confirmation, fu
       expect(saveHtmlToLibrary).toHaveBeenCalledWith(expect.stringMatching(/\.html$/), sampleHtml);
     });
 
-    // Fullscreen button passes htmlSource target
-    fireEvent.click(screen.getByText("放大预览"));
+    // Fullscreen icon button passes htmlSource target
+    fireEvent.click(screen.getByRole("button", { name: "放大预览" }));
     expect(onOpenFullscreen).toHaveBeenCalledWith(
       expect.objectContaining({ mimeType: "text/html", htmlSource: sampleHtml }),
     );
 
-    // Toggle source view
+    // Toggle source view and verify copy icon button appears in the toolbar
     fireEvent.click(screen.getByTestId("html-toggle-source-btn"));
     expect(screen.getByTestId("html-source-view")).toBeInTheDocument();
+    expect(screen.getByTestId("html-copy-source-btn")).toBeInTheDocument();
   });
 
   it("never executes ordinary ```html blocks or html-preview when richBlocks=false", async () => {
