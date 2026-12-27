@@ -62,30 +62,30 @@ export function normalizeStackState(raw: unknown): LocalServicePhase {
   return "unreachable";
 }
 
-export const PHASE_LABEL_KEY: Record<LocalServicePhase, AppMessageKey> = {
-  checking: "localServicesStateChecking",
+/** Phases in which the Settings → Server page shows the local service section. */
+export type LocalDeploymentPhase = Exclude<
+  LocalServicePhase,
+  "checking" | "not-installed" | "port-mismatch"
+>;
+
+export const PHASE_LABEL_KEY: Record<LocalDeploymentPhase, AppMessageKey> = {
   running: "localServicesStateRunning",
   starting: "localServicesStateStarting",
   updating: "localServicesStateUpdating",
   unhealthy: "localServicesStateUnhealthy",
   stopped: "localServicesStateStopped",
-  "not-installed": "localServicesStateNotInstalled",
   unreachable: "localServicesStateUnreachable",
   "cli-missing": "localServicesStateUnreachable",
-  "port-mismatch": "localServicesStateNotConnected",
 };
 
-export const PHASE_DESC_KEY: Record<LocalServicePhase, AppMessageKey | null> = {
-  checking: null,
+export const PHASE_DESC_KEY: Record<LocalDeploymentPhase, AppMessageKey> = {
   running: "localServicesDescRunning",
   starting: "localServicesDescStarting",
   updating: "localServicesDescUpdating",
   unhealthy: "localServicesDescUnhealthy",
   stopped: "localServicesDescStopped",
-  "not-installed": "localServicesDescNotInstalled",
   unreachable: "localServicesDescUnreachable",
   "cli-missing": "localServicesDescCliMissing",
-  "port-mismatch": "localServicesDescPortMismatch",
 };
 
 export function phaseTone(phase: LocalServicePhase): "success" | "warning" | "danger" | "neutral" {
@@ -122,7 +122,7 @@ export function isManagedPhase(phase: LocalServicePhase): boolean {
  * "can't read the status" and a missing CLI (both repairable from the section). Not installed,
  * port mismatch and the initial check are not a local deployment (yet).
  */
-export function isLocalDeploymentPhase(phase: LocalServicePhase): boolean {
+export function isLocalDeploymentPhase(phase: LocalServicePhase): phase is LocalDeploymentPhase {
   return isManagedPhase(phase) || phase === "cli-missing";
 }
 

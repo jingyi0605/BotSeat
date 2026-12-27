@@ -67,6 +67,8 @@ export interface LocalServicesPanelProps {
   bridge?: HostBridge;
   /** Opens the local deploy wizard. */
   onDeploy?: () => void;
+  /** Called after a successful uninstall (the section then hides itself). */
+  onUninstalled?: (purge: boolean) => void;
 }
 
 interface ContainerMetricItem {
@@ -100,6 +102,7 @@ export function LocalServicesPanel({
   initialPanel = null,
   bridge = hostBridge,
   onDeploy,
+  onUninstalled,
 }: LocalServicesPanelProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const tv = (key: AppMessageKey, vars: Record<string, string | number>) =>
@@ -235,32 +238,48 @@ export function LocalServicesPanel({
     }
   }, [bridge, serverUrl]);
 
-  // Visibility-aware polling (10s when visible, paused when the window is hidden).
+  // Remote servers never touch the local bridge.
   useEffect(() => {
-    void refreshAll();
     if (!loopback) return;
+    void refreshAll();
+  }, [refreshAll, loopback]);
+
+  // Visibility-aware polling (10s when visible, paused when the window is hidden). Stops once it is
+  // clear this is not a local deployment; deploying or switching servers remounts the page anyway.
+  const keepPolling = loopback && phase !== "not-installed" && phase !== "port-mismatch";
+  useEffect(() => {
+    if (!keepPolling) return;
     const timer = window.setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       void refreshAll();
     }, 10_000);
     return () => window.clearInterval(timer);
-  }, [refreshAll, loopback]);
+  }, [refreshAll, keepPolling]);
 
-  const runAction = async (key: string, action: () => Promise<CliCommandOutcome | null>) => {
+  /** Runs a CLI action and refreshes; resolves to whether the command succeeded. */
+  const runAction = async (
+    key: string,
+    action: () => Promise<CliCommandOutcome | null>,
+  ): Promise<boolean> => {
     setBusy(key);
     setError(null);
     setFeedback(null);
+    let ok = false;
     try {
       const res = await action();
       const failure = outcomeError(res);
       if (failure) setError(failure);
-      else if (res) setFeedback(t("localServicesActionDone"));
+      else if (res) {
+        ok = true;
+        setFeedback(t("localServicesActionDone"));
+      }
       await refreshAll();
     } catch (err) {
       setError(formatDesktopError(err));
     } finally {
       setBusy(null);
     }
+    return ok;
   };
 
   const runLifecycle = (action: "start" | "stop" | "restart") =>
@@ -277,10 +296,12 @@ export function LocalServicesPanel({
 
   const handleUninstall = async (purge: boolean) => {
     // Keep the confirmation open until the command finishes so its loading state is visible.
-    await runAction(purge ? "purge" : "keep-data", async () =>
+    const ok = await runAction(purge ? "purge" : "keep-data", async () =>
       bridge.localServerUninstall ? bridge.localServerUninstall(serverUrl, purge) : null,
     );
     setConfirm(null);
+    // The section hides itself once nothing is installed, so the page shows the confirmation.
+    if (ok) onUninstalled?.(purge);
   };
 
   const handleExportDiagnostics = async () => {
@@ -307,6 +328,9 @@ export function LocalServicesPanel({
   const tone = phaseTone(phase);
   const descKey = PHASE_DESC_KEY[phase];
   const managed = manageable && isManagedPhase(phase);
+  // Only an unmanaged, unreadable install makes "Retry" the primary button; a managed stack keeps
+  // Start/Stop there, so the menu's refresh stays available.
+  const primaryIsRetry = !managed && phase === "unreachable";
   const isBusy = busy !== null;
   const running = phase === "running" || phase === "starting" || phase === "unhealthy";
 
@@ -319,7 +343,7 @@ export function LocalServicesPanel({
     (svc) => metricsByService.get(svc)?.state === "running",
   ).length;
 
-  const description: string | null = descKey ? t(descKey) : null;
+  const description = t(descKey);
   const disk = formatBytesShort(totalDiskBytes);
   const statusTip = [
     disk ? tv("localServicesDiskUsage", { size: disk }) : null,
@@ -354,7 +378,7 @@ export function LocalServicesPanel({
         {t("localServicesStartBtn")}
       </Button>
     );
-  } else if (phase === "unreachable") {
+  } else if (primaryIsRetry) {
     primaryControl = (
       <Button
         variant="secondary"
@@ -387,7 +411,7 @@ export function LocalServicesPanel({
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-[200px]">
         {/* Never repeat the primary button's action in the menu. */}
-        {phase !== "unreachable" ? (
+        {!primaryIsRetry ? (
           <DropdownMenuItem
             icon={<RefreshCw strokeWidth={1.75} />}
             disabled={refreshing}

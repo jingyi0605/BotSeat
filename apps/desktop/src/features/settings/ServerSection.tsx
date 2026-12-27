@@ -45,6 +45,16 @@ const SANDBOX_LABEL: Record<SandboxMode, AppMessageKey | string> = {
 type ConnectionState = "checking" | "ok" | "degraded" | "error" | "unknown";
 type LoadState = "loading" | "ready" | "error";
 
+/** Bridge addresses must be absolute http(s) URLs. */
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 function errorMessage(err: unknown): string {
   return describeHostError(err).message || String(err);
 }
@@ -109,6 +119,7 @@ export function ServerSection({
   const [manualBridgeBusy, setManualBridgeBusy] = useState(false);
   const [manualBridgeError, setManualBridgeError] = useState<string | null>(null);
   const [manualBridgeSaved, setManualBridgeSaved] = useState(false);
+  const [uninstalled, setUninstalled] = useState<"keep-data" | "purge" | null>(null);
 
   const checkConnection = useCallback(async () => {
     if (!api?.getSystemVersion) {
@@ -211,6 +222,13 @@ export function ServerSection({
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, [checkConnection]);
+
+  // "Added." is a transient confirmation shown after the form collapses.
+  useEffect(() => {
+    if (!manualBridgeSaved) return;
+    const timer = window.setTimeout(() => setManualBridgeSaved(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, [manualBridgeSaved]);
 
   const runMachineAction = (action: () => Promise<unknown>) => {
     setMachinesBusy(true);
@@ -358,14 +376,39 @@ export function ServerSection({
             />
           </div>
         ) : (
-          <LocalServicesPanel
-            serverUrl={serverUrl}
-            isEnterprise={isEnterprise}
-            locale={locale}
-            initialPanel={initialPanel}
-            bridge={bridge}
-            onDeploy={() => setDeployOpen(true)}
-          />
+          <>
+            {uninstalled ? (
+              <Banner
+                tone="success"
+                data-testid="settings-server-uninstalled"
+                heading={
+                  uninstalled === "purge"
+                    ? t("settingsServerUninstalledPurge")
+                    : t("settingsServerUninstalledKeepData")
+                }
+                action={
+                  onSwitchServer ? (
+                    <Button variant="secondary" size="xs" onClick={onSwitchServer}>
+                      {t("switchServer")}
+                    </Button>
+                  ) : undefined
+                }
+                onDismiss={() => setUninstalled(null)}
+                dismissLabel={t("close")}
+              >
+                {t("settingsServerUninstalledHint")}
+              </Banner>
+            ) : null}
+            <LocalServicesPanel
+              serverUrl={serverUrl}
+              isEnterprise={isEnterprise}
+              locale={locale}
+              initialPanel={initialPanel}
+              bridge={bridge}
+              onDeploy={() => setDeployOpen(true)}
+              onUninstalled={(purge) => setUninstalled(purge ? "purge" : "keep-data")}
+            />
+          </>
         )
       ) : null}
 
@@ -577,20 +620,21 @@ export function ServerSection({
                   <span role="alert" className="text-[var(--status-danger-fg)]">
                     {manualBridgeError}
                   </span>
-                ) : manualBridgeSaved ? (
-                  <span role="status" className="text-[var(--status-success-fg)]">
-                    {t("settingsServerManualAdded")}
-                  </span>
                 ) : undefined
               }
               control={
                 <form
+                  noValidate
                   className="flex items-center gap-1.5"
                   data-testid="settings-server-manual-form"
                   onSubmit={(e) => {
                     e.preventDefault();
                     const trimmed = manualBridgeDraft.trim();
                     if (!trimmed || !api?.registerManualMachine || manualBridgeBusy) return;
+                    if (!isHttpUrl(trimmed)) {
+                      setManualBridgeError(t("settingsServerManualBridgeInvalid"));
+                      return;
+                    }
                     setManualBridgeBusy(true);
                     setManualBridgeError(null);
                     setManualBridgeSaved(false);
@@ -598,6 +642,7 @@ export function ServerSection({
                       .registerManualMachine(trimmed)
                       .then(() => {
                         setManualBridgeDraft("");
+                        setManualBridgeOpen(false);
                         setManualBridgeSaved(true);
                         return loadMachines();
                       })
@@ -643,6 +688,11 @@ export function ServerSection({
                 </form>
               }
             />
+          ) : null}
+          {manualBridgeSaved && !manualBridgeOpen ? (
+            <div role="status" className="py-2.5 text-[12px] text-[var(--status-success-fg)]">
+              {t("settingsServerManualAdded")}
+            </div>
           ) : null}
           {machinesError && machinesState !== "error" ? (
             <div className="pb-3">

@@ -15,6 +15,7 @@ import proxySectionRaw from "../features/settings/ProxySection.tsx?raw";
 import { RemoteAccessSection } from "../features/settings/RemoteAccessSection";
 import remoteAccessRaw from "../features/settings/RemoteAccessSection.tsx?raw";
 import { ResourcesSection } from "../features/settings/ResourcesSection";
+import { ServerSection } from "../features/settings/ServerSection";
 import resourcesSectionRaw from "../features/settings/ResourcesSection.tsx?raw";
 import { UpdatesSection } from "../features/settings/UpdatesSection";
 import updatesSectionRaw from "../features/settings/UpdatesSection.tsx?raw";
@@ -577,6 +578,106 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     expect(screen.queryByRole("menuitem", { name: /刷新状态/ })).toBeNull();
   });
 
+  it("keeps a manual refresh in the menu when a managed stack's status can't be read", async () => {
+    const bridge = createMockBridge({
+      localServerStatus: vi.fn().mockRejectedValue({
+        code: "CLI_TIMEOUT",
+        message: "status timed out",
+      }),
+    });
+    render(
+      <LocalServicesPanel
+        serverUrl="http://127.0.0.1:8787"
+        isEnterprise={false}
+        locale="zh-CN"
+        bridge={bridge}
+        onDeploy={vi.fn()}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("local-services-status")).toHaveTextContent("无法获取状态"),
+    );
+    // Managed: Start stays the primary button, so refreshing lives in the menu.
+    expect(screen.getByRole("button", { name: "启动" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
+    openMoreMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: /刷新状态/ }));
+    await waitFor(() => expect(bridge.localServerStatus).toHaveBeenCalledTimes(2));
+  });
+
+  it("stops polling once this is clearly not a local deployment", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const bridge = createMockBridge();
+      render(
+        <LocalServicesPanel
+          serverUrl="http://127.0.0.1:5175"
+          isEnterprise={false}
+          locale="en-US"
+          bridge={bridge}
+        />,
+      );
+      await waitFor(() => expect(bridge.localDeployStatus).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect(bridge.localDeployStatus).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("confirms a successful uninstall at page level and points to Switch Server", async () => {
+    let installed = true;
+    const deployStatus = {
+      cliAvailable: true,
+      cliPath: "/Users/test/.local/bin/botseat",
+      apiPort: 8787,
+      sandboxProvider: "docker",
+      engine: "auto",
+      installDir: "/Users/test/.botseat",
+      drives: [],
+      busy: false,
+      expectedCoreServices: ["worker"],
+      hasPendingResume: false,
+    };
+    const bridge = createMockBridge({
+      localDeployStatus: vi.fn().mockImplementation(async () => ({ ...deployStatus, installed })),
+      localServerUninstall: vi.fn().mockImplementation(async () => {
+        installed = false;
+        return { ok: true, exitCode: 0, stdout: "{}", stderr: "" };
+      }),
+    });
+    const onSwitchServer = vi.fn();
+    render(
+      <ServerSection
+        api={new DemoWorkspaceApi("personal")}
+        bridge={bridge}
+        locale="en-US"
+        isEnterprise={false}
+        isHostedWeb={false}
+        serverUrl="http://127.0.0.1:8787"
+        settings={null}
+        onSettingsChange={() => {}}
+        onNavigateTab={() => {}}
+        onSwitchServer={onSwitchServer}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("local-services-status")).toHaveTextContent("Running"),
+    );
+    openMoreMenu();
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: /Remove service \(keep data\)/i }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Remove service" }));
+
+    const notice = await screen.findByTestId("settings-server-uninstalled");
+    expect(notice).toHaveTextContent("BotSeat was removed from this computer. Your data was kept.");
+    await waitFor(() => expect(screen.queryByTestId("local-services-panel")).toBeNull());
+    const switchButtons = screen.getAllByRole("button", { name: "Switch Server" });
+    fireEvent.click(switchButtons[switchButtons.length - 1]);
+    expect(onSwitchServer).toHaveBeenCalled();
+  });
+
   it("shows the local service section only for a BotSeat deployed on this computer", async () => {
     // Installed, and connected to its own loopback address and port: shown.
     const installed = createMockBridge();
@@ -654,6 +755,7 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
       />,
     );
     expect(fourth.container.innerHTML).toBe("");
+    expect(remote.localDeployStatus).not.toHaveBeenCalled();
     expect(remote.localServerStatus).not.toHaveBeenCalled();
   });
 

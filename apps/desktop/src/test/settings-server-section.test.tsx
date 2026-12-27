@@ -115,13 +115,27 @@ describe("Settings → Server", () => {
     expect(within(devices).queryByLabelText("Computer bridge address")).toBeNull();
     fireEvent.click(within(devices).getByRole("button", { name: "Add manually" }));
     const input = within(devices).getByLabelText("Computer bridge address");
+
+    // Invalid addresses are rejected inline, without calling the server.
+    fireEvent.change(input, { target: { value: "lab.local:9100" } });
+    fireEvent.click(within(devices).getByRole("button", { name: "Add" }));
+    expect(
+      await within(devices).findByText("Enter a full address starting with http:// or https://."),
+    ).toBeTruthy();
+    fireEvent.change(input, { target: { value: "ftp://lab.local" } });
+    fireEvent.click(within(devices).getByRole("button", { name: "Add" }));
+    expect(within(devices).getByRole("alert")).toBeTruthy();
+    expect(register).not.toHaveBeenCalled();
+
     fireEvent.change(input, { target: { value: "http://lab.local:9100" } });
     fireEvent.click(within(devices).getByRole("button", { name: "Add" }));
     expect(await within(devices).findByText("bridge unreachable")).toBeTruthy();
 
     fireEvent.click(within(devices).getByRole("button", { name: "Add" }));
     await waitFor(() => expect(register).toHaveBeenCalledTimes(2));
+    // Success collapses the form and shows a transient confirmation.
     expect(await within(devices).findByText("Added.")).toBeTruthy();
+    expect(within(devices).queryByLabelText("Computer bridge address")).toBeNull();
     expect(await within(devices).findByText("lab.local:9100")).toBeTruthy();
   });
 
