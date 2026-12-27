@@ -306,7 +306,8 @@ jobs:
           retention-days: 1
 
   # Consolidated CLI + Native Daemon build per platform (shares main-branch Rust caches;
-  # splits darwin arm64/x86_64 across macos-26 & macos-15 to eliminate serial 4-target builds).
+  # assigns darwin-arm64 to macos-26 and darwin-x86_64 to macos-15-intel so all 3 macOS
+  # release jobs run on separate runner pools without ARM64 slot contention).
   build-native:
     name: Build CLI & Daemon (${{ matrix.platform }})
     needs: [meta]
@@ -323,7 +324,6 @@ jobs:
             daemon_bin: botseat-daemon
             cli_artifact: botseat-linux-x86_64
             daemon_artifact: botseat-daemon-linux-x86_64
-            cross_darwin_x64: false
           - platform: linux-aarch64
             os: ubuntu-24.04-arm
             cli_target: aarch64-unknown-linux-musl
@@ -333,7 +333,6 @@ jobs:
             daemon_bin: botseat-daemon
             cli_artifact: botseat-linux-aarch64
             daemon_artifact: botseat-daemon-linux-aarch64
-            cross_darwin_x64: false
           - platform: darwin-arm64
             os: macos-26
             cli_target: aarch64-apple-darwin
@@ -343,9 +342,8 @@ jobs:
             daemon_bin: botseat-daemon
             cli_artifact: botseat-darwin-arm64
             daemon_artifact: botseat-daemon-darwin-arm64
-            cross_darwin_x64: false
           - platform: darwin-x86_64
-            os: macos-15
+            os: macos-15-intel
             cli_target: x86_64-apple-darwin
             daemon_target: x86_64-apple-darwin
             rust_targets: x86_64-apple-darwin
@@ -353,7 +351,6 @@ jobs:
             daemon_bin: botseat-daemon
             cli_artifact: botseat-darwin-x86_64
             daemon_artifact: botseat-daemon-darwin-x86_64
-            cross_darwin_x64: true
           - platform: windows-x86_64
             os: windows-latest
             cli_target: x86_64-pc-windows-msvc
@@ -363,7 +360,6 @@ jobs:
             daemon_bin: botseat-daemon.exe
             cli_artifact: botseat-windows-x86_64.exe
             daemon_artifact: botseat-daemon-windows-x86_64.exe
-            cross_darwin_x64: false
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -386,35 +382,10 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools libopus-dev pkg-config
 
-      - name: Install native libopus & pkg-config (macOS arm64)
-        if: runner.os == 'macOS' && !matrix.cross_darwin_x64
+      - name: Install native libopus & pkg-config (macOS)
+        if: runner.os == 'macOS'
         shell: bash
         run: brew install opus pkg-config
-
-      - name: Cross-build static x86_64 libopus (macOS x86_64 on Apple Silicon)
-        if: matrix.cross_darwin_x64
-        shell: bash
-        run: |
-          set -euo pipefail
-          brew install pkg-config
-          command -v cmake >/dev/null 2>&1 || brew install cmake
-          brew fetch --build-from-source opus
-          OPUS_TARBALL=$(brew --cache --build-from-source opus)
-          rm -rf /tmp/opus-src /tmp/opus-x86_64-build /tmp/opus-x86_64-install
-          mkdir -p /tmp/opus-src /tmp/opus-x86_64-build /tmp/opus-x86_64-install
-          tar -xf "$OPUS_TARBALL" -C /tmp/opus-src --strip-components=1
-          cmake -S /tmp/opus-src -B /tmp/opus-x86_64-build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DOPUS_BUILD_TESTING=OFF \
-            -DOPUS_BUILD_PROGRAMS=OFF \
-            -DCMAKE_INSTALL_PREFIX=/tmp/opus-x86_64-install
-          cmake --build /tmp/opus-x86_64-build --parallel
-          cmake --install /tmp/opus-x86_64-build
-          lipo -info /tmp/opus-x86_64-install/lib/libopus.a
-          lipo -archs /tmp/opus-x86_64-install/lib/libopus.a | grep -qw x86_64
 
       - name: Install native libopus (Windows)
         if: runner.os == 'Windows'
@@ -448,23 +419,19 @@ jobs:
             echo "CLI binary exceeds 15 MiB limit!" >&2
             exit 1
           fi
-          if [ "${{ matrix.cross_darwin_x64 }}" = "true" ]; then
-            lipo -archs "$BIN" | grep -qw x86_64
-          else
-            "$BIN" --version
-            python3 - "$BIN" <<'PY'
-            import subprocess, time, sys
-            bin_path = sys.argv[1]
-            times = []
-            for _ in range(5):
-                t0 = time.perf_counter()
-                subprocess.run([bin_path, "--version"], check=True, stdout=subprocess.DEVNULL)
-                times.append((time.perf_counter() - t0) * 1000.0)
-            median = sorted(times)[len(times)//2]
-            print(f"Cold start timings (ms): {times}, median={median:.2f}ms")
-            assert median < 20.0, f"Cold start too slow: {median:.2f}ms"
-            PY
-          fi
+          "$BIN" --version
+          python3 - "$BIN" <<'PY'
+          import subprocess, time, sys
+          bin_path = sys.argv[1]
+          times = []
+          for _ in range(5):
+              t0 = time.perf_counter()
+              subprocess.run([bin_path, "--version"], check=True, stdout=subprocess.DEVNULL)
+              times.append((time.perf_counter() - t0) * 1000.0)
+          median = sorted(times)[len(times)//2]
+          print(f"Cold start timings (ms): {times}, median={median:.2f}ms")
+          assert median < 20.0, f"Cold start too slow: {median:.2f}ms"
+          PY
 
       - name: Verify CLI size <= 15 MiB and cold start < 50 ms (Windows)
         if: runner.os == 'Windows'
@@ -499,14 +466,7 @@ jobs:
           BOTSEAT_OPUS_STATIC: "1"
           CARGO_PROFILE_RELEASE_LTO: "false"
         shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ matrix.cross_darwin_x64 }}" = "true" ]; then
-            BOTSEAT_OPUS_LIB_DIR=/tmp/opus-x86_64-install/lib \
-              cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.daemon_target }}
-          else
-            cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.daemon_target }}
-          fi
+        run: cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.daemon_target }}
 
       - name: Verify daemon and package CLI + daemon artifacts
         shell: bash
@@ -514,11 +474,7 @@ jobs:
           set -euo pipefail
           CLI_BIN="target/${{ matrix.cli_target }}/release/${{ matrix.cli_bin }}"
           DAEMON_BIN="target/${{ matrix.daemon_target }}/release/${{ matrix.daemon_bin }}"
-          if [ "${{ matrix.cross_darwin_x64 }}" = "true" ]; then
-            lipo -archs "$DAEMON_BIN" | grep -qw x86_64
-          else
-            "$DAEMON_BIN" --version
-          fi
+          "$DAEMON_BIN" --version
           mkdir -p dist
           cp "$CLI_BIN" "dist/${{ matrix.cli_artifact }}"
           cp "$DAEMON_BIN" "dist/${{ matrix.daemon_artifact }}"

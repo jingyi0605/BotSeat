@@ -46,31 +46,26 @@ jobs:
             cli_target: x86_64-unknown-linux-musl
             daemon_target: x86_64-unknown-linux-gnu
             rust_targets: x86_64-unknown-linux-musl,x86_64-unknown-linux-gnu
-            cross_darwin_x64: false
           - platform: linux-aarch64
             os: ubuntu-24.04-arm
             cli_target: aarch64-unknown-linux-musl
             daemon_target: aarch64-unknown-linux-gnu
             rust_targets: aarch64-unknown-linux-musl,aarch64-unknown-linux-gnu
-            cross_darwin_x64: false
           - platform: darwin-arm64
             os: macos-26
             cli_target: aarch64-apple-darwin
             daemon_target: aarch64-apple-darwin
             rust_targets: aarch64-apple-darwin
-            cross_darwin_x64: false
           - platform: darwin-x86_64
-            os: macos-15
+            os: macos-15-intel
             cli_target: x86_64-apple-darwin
             daemon_target: x86_64-apple-darwin
             rust_targets: x86_64-apple-darwin
-            cross_darwin_x64: true
           - platform: windows-x86_64
             os: windows-latest
             cli_target: x86_64-pc-windows-msvc
             daemon_target: x86_64-pc-windows-msvc
             rust_targets: x86_64-pc-windows-msvc
-            cross_darwin_x64: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -90,33 +85,10 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools libopus-dev pkg-config
 
-      - name: Install native libopus & pkg-config (macOS arm64)
-        if: runner.os == 'macOS' && !matrix.cross_darwin_x64
+      - name: Install native libopus & pkg-config (macOS)
+        if: runner.os == 'macOS'
         shell: bash
         run: brew install opus pkg-config
-
-      - name: Cross-build static x86_64 libopus (macOS x86_64 on Apple Silicon)
-        if: matrix.cross_darwin_x64
-        shell: bash
-        run: |
-          set -euo pipefail
-          brew install pkg-config
-          command -v cmake >/dev/null 2>&1 || brew install cmake
-          brew fetch --build-from-source opus
-          OPUS_TARBALL=$(brew --cache --build-from-source opus)
-          rm -rf /tmp/opus-src /tmp/opus-x86_64-build /tmp/opus-x86_64-install
-          mkdir -p /tmp/opus-src /tmp/opus-x86_64-build /tmp/opus-x86_64-install
-          tar -xf "$OPUS_TARBALL" -C /tmp/opus-src --strip-components=1
-          cmake -S /tmp/opus-src -B /tmp/opus-x86_64-build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DOPUS_BUILD_TESTING=OFF \
-            -DOPUS_BUILD_PROGRAMS=OFF \
-            -DCMAKE_INSTALL_PREFIX=/tmp/opus-x86_64-install
-          cmake --build /tmp/opus-x86_64-build --parallel
-          cmake --install /tmp/opus-x86_64-build
 
       - name: Install native libopus (Windows)
         if: runner.os == 'Windows'
@@ -143,14 +115,7 @@ jobs:
           BOTSEAT_OPUS_STATIC: "1"
           CARGO_PROFILE_RELEASE_LTO: "false"
         shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ matrix.cross_darwin_x64 }}" = "true" ]; then
-            BOTSEAT_OPUS_LIB_DIR=/tmp/opus-x86_64-install/lib \
-              cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.daemon_target }}
-          else
-            cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.daemon_target }}
-          fi
+        run: cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.daemon_target }}
 
   warm-desktop:
     name: Warm Desktop Cache (${{ matrix.platform }})
