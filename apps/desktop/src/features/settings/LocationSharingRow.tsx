@@ -4,6 +4,7 @@ import { Button, Switch } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { HostBridge } from "../../lib/host-bridge";
+import { detectShortcutPlatform } from "../../lib/shortcuts";
 import type { Locale } from "../../lib/theme";
 import type { UserLocationStateView } from "../../lib/types";
 import {
@@ -111,7 +112,8 @@ export function LocationSharingRow({
     } catch (err) {
       if (err instanceof LocationCaptureError && err.code === "permission_denied") {
         setPermissionDenied(true);
-        setErrorMessage(t("settingsLocationPermissionDenied"));
+        const windows = !isHostedWeb && detectShortcutPlatform() === "windows";
+        setErrorMessage(t(windows ? "settingsLocationWindowsDenied" : "settingsLocationPermissionDenied"));
       } else if (isLocationRevisionConflict(err)) {
         setErrorMessage(t("settingsLocationRevisionConflict"));
         await loadState();

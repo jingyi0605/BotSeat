@@ -1,10 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isTauriDesktop } from "./glass";
+import { detectShortcutPlatform } from "./shortcuts";
 
 export type MicrophonePermission = PermissionState | "unknown";
 
 export function usesMacMicrophonePermission(): boolean {
-  return isTauriDesktop() && /Mac/i.test(navigator.platform);
+  return isTauriDesktop() && detectShortcutPlatform() === "macos";
 }
 
 export function macMicrophonePermission(request: boolean): Promise<MicrophonePermission> {

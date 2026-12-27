@@ -416,6 +416,26 @@ describe("Spec 012.1 — LocationSharingRow", () => {
     await screen.findByText(GAPS_ZH_CN.settingsLocationServerDisabledDesc);
   });
 
+  it("opens Windows location privacy settings after a denial", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    try {
+      const api = {
+        getLocationState: vi.fn().mockResolvedValue({ sharing: { enabled: true }, location: null }),
+        putUserLocation: vi.fn(),
+      } as unknown as WorkspaceApi;
+      const bridge = makeMockBridge({
+        hostLocationFix: vi.fn().mockRejectedValue({ code: "PERMISSION_DENIED" }),
+      });
+      render(<LocationSharingRow api={api} bridge={bridge} locale="en-US" isHostedWeb={false} />);
+      fireEvent.click(await screen.findByText(GAPS_EN_US.settingsLocationUpdateNow));
+      await screen.findByText(GAPS_EN_US.settingsLocationWindowsDenied);
+      fireEvent.click(screen.getByText(GAPS_EN_US.settingsLocationOpenSystemSettings));
+      expect(bridge.openSystemSettings).toHaveBeenCalledWith("location");
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
   it("toggles sharing with expectedRevision and updates location", async () => {
     const rev1 = "01950000-0000-7000-8000-000000000001";
     const rev2 = "01950000-0000-7000-8000-000000000002";

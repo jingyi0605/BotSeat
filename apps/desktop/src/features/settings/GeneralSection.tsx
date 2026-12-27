@@ -21,6 +21,7 @@ import { Badge, Button, SegmentedControl, Select, Switch } from "../../component
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { AccessibilityStatusView, HostBridge } from "../../lib/host-bridge";
+import { detectShortcutPlatform } from "../../lib/shortcuts";
 import { SPACE_NAME_MAX_LENGTH, usePersonalSpaceName } from "../../lib/space-names";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../../lib/theme";
 import type {
@@ -124,6 +125,14 @@ export function GeneralSection({
 }: GeneralSectionProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
 
+  const platform = detectShortcutPlatform();
+  const isMacHost = !isHostedWeb && platform === "macos";
+  const isWindowsHost = !isHostedWeb && platform === "windows";
+  const backgroundTitle = isWindowsHost ? t("settingsWindowBackground") : t("glassLiquid");
+  const backgroundEffect = isWindowsHost
+    ? glassBackend === "mica" ? "Mica" : t("settingsBackgroundAuto")
+    : t("glassLiquid");
+
   const [endpointVisible, setEndpointVisible] = useState(false);
   const [accountCopied, setAccountCopied] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
@@ -185,7 +194,7 @@ export function GeneralSection({
   const [axStatus, setAxStatus] = useState<AccessibilityStatusView | null>(null);
   const [axRequesting, setAxRequesting] = useState(false);
   useEffect(() => {
-    if (isHostedWeb || !bridge.accessibilityStatus) return;
+    if (!isMacHost || !bridge.accessibilityStatus) return;
     let alive = true;
     const refresh = () => {
       void bridge
@@ -202,7 +211,7 @@ export function GeneralSection({
       alive = false;
       window.removeEventListener("focus", refresh);
     };
-  }, [bridge, isHostedWeb]);
+  }, [bridge, isMacHost]);
 
   // Microphone
   const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
@@ -896,44 +905,36 @@ export function GeneralSection({
                 />
               }
             />
-            <SettingsRow
-              title={t("settingsBotDockAccessibilityTitle")}
-              description={t("settingsBotDockAccessibilityDesc")}
-              control={
-                <div className="flex items-center gap-2" data-testid="botdock-accessibility">
-                  <Badge
-                    tone={axStatus && (axStatus.trusted || !axStatus.required) ? "success" : "neutral"}
-                    size="sm"
-                    dot
-                  >
-                    {!axStatus
-                      ? t("settingsAxChecking")
-                      : !axStatus.required
-                        ? t("settingsAxNotRequired")
-                        : axStatus.trusted
-                          ? t("settingsAxGranted")
-                          : t("settingsAxNotGranted")}
-                  </Badge>
-                  {axStatus?.required && !axStatus.trusted ? (
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      loading={axRequesting}
-                      onClick={() => {
-                        setAxRequesting(true);
-                        void bridge
-                          .requestAccessibility?.()
-                          .then((next) => setAxStatus(next))
-                          .catch(() => undefined)
-                          .finally(() => setAxRequesting(false));
-                      }}
-                    >
-                      {t("settingsEnableBtn")}
-                    </Button>
-                  ) : null}
-                </div>
-              }
-            />
+            {isMacHost && axStatus?.required ? (
+              <SettingsRow
+                title={t("settingsBotDockAccessibilityTitle")}
+                description={t("settingsBotDockAccessibilityDesc")}
+                control={
+                  <div className="flex items-center gap-2" data-testid="botdock-accessibility">
+                    <Badge tone={axStatus.trusted ? "success" : "neutral"} size="sm" dot>
+                      {axStatus.trusted ? t("settingsAxGranted") : t("settingsAxNotGranted")}
+                    </Badge>
+                    {!axStatus.trusted ? (
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        loading={axRequesting}
+                        onClick={() => {
+                          setAxRequesting(true);
+                          void bridge
+                            .requestAccessibility?.()
+                            .then((next) => setAxStatus(next))
+                            .catch(() => undefined)
+                            .finally(() => setAxRequesting(false));
+                        }}
+                      >
+                        {t("settingsEnableBtn")}
+                      </Button>
+                    ) : null}
+                  </div>
+                }
+              />
+            ) : null}
           </>
         ) : null}
       </SettingsGroup>
@@ -1007,15 +1008,15 @@ export function GeneralSection({
         />
         {!isHostedWeb ? (
           <SettingsRow
-            title={`${t("glassLiquid")} (${glassBackend})`}
+            title={isWindowsHost ? backgroundTitle : `${backgroundTitle} (${glassBackend})`}
             control={
               <SegmentedControl<"liquid" | "solid">
-                ariaLabel={t("glassLiquid")}
+                ariaLabel={backgroundTitle}
                 size="xs"
                 value={glassDisabled ? "solid" : "liquid"}
                 onChange={(m) => onToggleGlassDisabled(m === "solid")}
                 options={[
-                  { value: "liquid", label: t("glassLiquid"), icon: <Droplets strokeWidth={1.75} /> },
+                  { value: "liquid", label: backgroundEffect, icon: <Droplets strokeWidth={1.75} /> },
                   { value: "solid", label: t("glassSolid"), icon: <Square strokeWidth={1.75} /> },
                 ]}
               />
@@ -1089,7 +1090,7 @@ export function GeneralSection({
         {!isHostedWeb ? (
           <SettingsRow
             title={t("settingsMicSystemSettingsBtn")}
-            description={t("settingsMicSystemSettingsDesc")}
+            description={t(isWindowsHost ? "settingsMicWindowsDesc" : "settingsMicSystemSettingsDesc")}
             control={
               <Button
                 variant="secondary"

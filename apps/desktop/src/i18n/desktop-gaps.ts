@@ -8,6 +8,10 @@ export const GAPS_ZH_CN = {
   settingsAxGranted: "已授权",
   settingsAxNotGranted: "未授权",
   settingsAxNotRequired: "本平台无需授权",
+  settingsWindowBackground: "窗口背景",
+  settingsBackgroundAuto: "自动",
+  settingsMicWindowsDesc: "在 Windows 麦克风设置中开启麦克风访问权限，并允许桌面应用访问麦克风。",
+  settingsLocationWindowsDenied: "定位权限被拒绝。请在 Windows 位置设置中开启定位服务并允许应用访问位置。",
   // Microphone settings
   settingsMicSystemSettingsDesc: "麦克风被拒绝后，可在系统隐私设置中重新允许 BotSeat 使用麦克风。",
   // Standalone Fn dictation
@@ -151,6 +155,10 @@ export const GAPS_EN_US: Record<GapsMessageKey, string> = {
   settingsAxGranted: "Allowed",
   settingsAxNotGranted: "Not allowed",
   settingsAxNotRequired: "Not required on this platform",
+  settingsWindowBackground: "Window background",
+  settingsBackgroundAuto: "Automatic",
+  settingsMicWindowsDesc: "In Windows microphone settings, turn on microphone access and allow desktop apps to use your microphone.",
+  settingsLocationWindowsDenied: "Location access was denied. In Windows location settings, turn on location services and allow apps to access your location.",
   settingsMicSystemSettingsDesc:
     "If microphone access was denied, allow BotSeat again in your system privacy settings.",
   settingsFnDictationOn: "Fn dictation on",

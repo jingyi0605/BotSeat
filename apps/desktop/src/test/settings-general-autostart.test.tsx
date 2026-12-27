@@ -1,11 +1,15 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui";
 import { GeneralSection } from "../features/settings/GeneralSection";
 import { DEFAULT_HOST_PREFS, type HostBridge } from "../lib/host-bridge";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 
-function renderGeneral(bridgeOverrides: Partial<HostBridge>, isHostedWeb = false) {
+function renderGeneral(
+  bridgeOverrides: Partial<HostBridge>,
+  isHostedWeb = false,
+  glassBackend: "liquid-glass" | "mica" = "liquid-glass",
+) {
   const bridge = {
     isDesktop: !isHostedWeb,
     isHostedWeb,
@@ -22,7 +26,7 @@ function renderGeneral(bridgeOverrides: Partial<HostBridge>, isHostedWeb = false
         appearance="light"
         accent="black"
         glassDisabled={false}
-        glassBackend="liquid-glass"
+        glassBackend={glassBackend}
         isEnterprise={false}
         isHostedWeb={isHostedWeb}
         // A remote server: the desktop preference must not depend on a local deployment.
@@ -83,5 +87,30 @@ describe("Settings → General: start the BotSeat client at login", () => {
     await screen.findAllByText("系统与麦克风");
     expect(get).not.toHaveBeenCalled();
     expect(screen.queryByRole("switch", { name: "登录系统后自动启动 BotSeat 客户端" })).toBeNull();
+  });
+});
+
+describe("Settings → General platform controls", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("keeps BotDock, Mica and microphone settings on Windows without probing Accessibility", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    const accessibilityStatus = vi.fn().mockResolvedValue({ required: false, trusted: true });
+    const openSystemSettings = vi.fn().mockResolvedValue(undefined);
+    renderGeneral({ accessibilityStatus, openSystemSettings }, false, "mica");
+    expect(await screen.findByRole("switch", { name: "启用桌面悬浮 BotDock" })).toBeInTheDocument();
+    expect(screen.getByText("Mica")).toBeInTheDocument();
+    expect(screen.queryByText(/液态玻璃|辅助功能/)).toBeNull();
+    fireEvent.focus(window);
+    expect(accessibilityStatus).not.toHaveBeenCalled();
+    const row = screen.getByText(/Windows 麦克风设置/).closest(".bs-settings-row")!;
+    fireEvent.click(within(row as HTMLElement).getByRole("button", { name: "打开" }));
+    expect(openSystemSettings).toHaveBeenCalledWith("microphone");
+  });
+
+  it("retains the Accessibility grant on Mac desktops", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    renderGeneral({ accessibilityStatus: vi.fn().mockResolvedValue({ required: true, trusted: true }) });
+    expect(await screen.findByTestId("botdock-accessibility")).toHaveTextContent("已授权");
   });
 });
