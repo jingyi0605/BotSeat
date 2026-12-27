@@ -183,6 +183,23 @@ test("install.sh downloads, verifies SHA256SUMS, installs CLI, updates PATH idem
     const zshrcAfter = readFileSync(join(homeDir, ".zshrc"), "utf8");
     assert.equal(zshrcAfter, zshrc, "PATH update in .zshrc must be idempotent");
 
+    // Chinese language env renders localized installer status and forwards BOTSEAT_LANGUAGE.
+    const runZh = await runAsync("sh", [installSh], {
+      env: {
+        ...process.env,
+        HOME: homeDir,
+        SHELL: "/bin/zsh",
+        BOTSEAT_LANGUAGE: "zh-CN",
+        BOTSEAT_BIN_DIR: binDir,
+        BOTSEAT_RELEASE_BASE_URL: baseUrl,
+        BOTSEAT_SKIP_INSTALL: "1",
+      },
+    });
+    assert.equal(runZh.status, 0);
+    assert.match(runZh.stdout, /正在下载 CLI/);
+    assert.match(runZh.stdout, /下载校验通过/);
+    assert.match(runZh.stdout, /CLI 已安装/);
+
     // Checksum mismatch must fail closed.
     serveBadHash = true;
     const runBad = await runAsync("sh", [installSh], {
@@ -208,6 +225,9 @@ test("install.ps1 targets botseat-windows-x86_64.exe, verifies SHA256SUMS, and s
   assert.match(ps1, /SHA256SUMS/);
   assert.match(ps1, /BOTSEAT_RELEASE_BASE_URL/);
   assert.match(ps1, /BOTSEAT_UPDATE_CHANNEL/);
+  assert.match(ps1, /BOTSEAT_LANGUAGE/);
+  assert.match(ps1, /Select language \/ 选择语言/);
+  assert.match(ps1, /releases\.atom/);
   assert.match(ps1, /& \$installedBinary install @args/);
 });
 

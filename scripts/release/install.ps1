@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 # Ensure TLS 1.2 on Windows PowerShell 5.1 (.NET Framework 4.x) before calling GitHub HTTPS endpoints.
 if ($PSVersionTable.PSEdition -ne "Core") {
@@ -21,6 +21,25 @@ Write-Step "BOTSEAT" "/ install"
 Write-Host "  Windows"
 Write-Host ""
 
+$hasLanguageArg = ($args | Where-Object { $_ -eq "--language" -or $_ -like "--language=*" }).Count -gt 0
+if (-not $env:BOTSEAT_LANGUAGE -and -not $hasLanguageArg -and $env:BOTSEAT_SKIP_INSTALL -ne "1" -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
+  Write-Host "Select language / 选择语言:"
+  Write-Host "  1) English (default)"
+  Write-Host "  2) 简体中文"
+  $langChoice = (Read-Host "Choice / 请选择 [1]").Trim().ToLowerInvariant()
+  if ($langChoice -in @("2", "zh", "zh-cn", "zh_cn", "cn", "chinese")) {
+    $env:BOTSEAT_LANGUAGE = "zh-CN"
+  } else {
+    $env:BOTSEAT_LANGUAGE = "en"
+  }
+  Write-Host ""
+}
+
+$isZh = $env:BOTSEAT_LANGUAGE -and ($env:BOTSEAT_LANGUAGE.ToLowerInvariant().StartsWith("zh"))
+function Msg([string]$En, [string]$Zh) {
+  if ($isZh) { return $Zh } else { return $En }
+}
+
 $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
 switch ($architecture) {
   "x64" { $assetName = "botseat-windows-x86_64.exe" }
@@ -39,23 +58,47 @@ if ($releaseBaseOverride) {
 } else {
   if ($requestedVersion -eq "latest") {
     if ($updateChannel -eq "beta") {
+      $releaseTag = $null
       try {
-        $releases = Invoke-RestMethod "https://api.github.com/repos/$repository/releases?per_page=20"
-        $candidate = $releases | Where-Object { -not $_.draft -and $_.tag_name -match '^v[0-9]+\.[0-9]+\.[0-9]+' } | Select-Object -First 1
-        if (-not $candidate -or -not $candidate.tag_name) { Fail "no beta BotSeat release (vX.Y.Z*) was found on GitHub." }
-        $releaseTag = $candidate.tag_name
+        $atom = (Invoke-WebRequest "https://github.com/$repository/releases.atom" -UseBasicParsing).Content
+        $m = [regex]::Match($atom, '/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+[^"<]*)')
+        if ($m.Success) { $releaseTag = $m.Groups[1].Value }
       } catch {
-        Fail "could not look up beta BotSeat releases on GitHub. Check your connection or set BOTSEAT_VERSION."
+        $releaseTag = $null
+      }
+      if (-not $releaseTag) {
+        try {
+          $releases = Invoke-RestMethod "https://api.github.com/repos/$repository/releases?per_page=20"
+          $candidate = $releases | Where-Object { -not $_.draft -and $_.tag_name -match '^v[0-9]+\.[0-9]+\.[0-9]+' } | Select-Object -First 1
+          if (-not $candidate -or -not $candidate.tag_name) { Fail (Msg "no beta BotSeat release (vX.Y.Z*) was found on GitHub." "GitHub 上未找到已发布的 beta 版本（vX.Y.Z*）。") }
+          $releaseTag = $candidate.tag_name
+        } catch {
+          Fail (Msg "could not look up beta BotSeat releases on GitHub. Check your connection or set BOTSEAT_VERSION." "无法从 GitHub 查询 beta 版本，请检查网络或显式设置 BOTSEAT_VERSION。")
+        }
       }
     } else {
+      $releaseTag = $null
       try {
-        $latestTag = (Invoke-RestMethod "https://api.github.com/repos/$repository/releases/latest").tag_name
-        if (-not $latestTag -or $latestTag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+') {
-          Fail "latest GitHub release tag '$latestTag' is not a vX.Y.Z server release."
+        $resp = Invoke-WebRequest "https://github.com/$repository/releases/latest" -UseBasicParsing -MaximumRedirection 0 -ErrorAction SilentlyContinue
+        $loc = $resp.Headers["Location"]
+        if ($loc -match '/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+[^/?#]*)') {
+          $releaseTag = $Matches[1]
+        } elseif ($loc -match '/releases/?$') {
+          Fail (Msg "no public stable BotSeat release is available yet. Set BOTSEAT_UPDATE_CHANNEL=beta or BOTSEAT_VERSION to install a prerelease." "当前尚无已发布的正式版（stable）。预发布版请设置 BOTSEAT_UPDATE_CHANNEL=beta 或显式指定 BOTSEAT_VERSION。")
         }
-        $releaseTag = $latestTag
       } catch {
-        Fail "no public stable BotSeat release is available yet. Set BOTSEAT_UPDATE_CHANNEL=beta or BOTSEAT_VERSION=v0.1.0-beta.2 to install a beta release."
+        $releaseTag = $null
+      }
+      if (-not $releaseTag) {
+        try {
+          $latestTag = (Invoke-RestMethod "https://api.github.com/repos/$repository/releases/latest").tag_name
+          if (-not $latestTag -or $latestTag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+') {
+            Fail "latest GitHub release tag '$latestTag' is not a vX.Y.Z server release."
+          }
+          $releaseTag = $latestTag
+        } catch {
+          Fail (Msg "no public stable BotSeat release is available yet. Set BOTSEAT_UPDATE_CHANNEL=beta or BOTSEAT_VERSION to install a prerelease." "当前尚无已发布的正式版（stable）。预发布版请设置 BOTSEAT_UPDATE_CHANNEL=beta 或显式指定 BOTSEAT_VERSION。")
+        }
       }
     }
   } else {
@@ -74,7 +117,7 @@ $installedBinary = Join-Path $binDirectory "botseat.exe"
 $installerProgressPreference = $ProgressPreference
 $ProgressPreference = "SilentlyContinue"
 try {
-  Write-Step ([char]0x25C7) "Downloading CLI $releaseTag$([char]0x2026)"
+  Write-Step ([char]0x25C7) (Msg "Downloading CLI $releaseTag$([char]0x2026)" "正在下载 CLI $releaseTag$([char]0x2026)")
   Invoke-WebRequest "$releaseBase/$assetName" -UseBasicParsing -OutFile $binaryPath
   Invoke-WebRequest "$releaseBase/SHA256SUMS" -UseBasicParsing -OutFile $checksumsPath
   $checksumLine = Get-Content $checksumsPath | Where-Object {
@@ -85,11 +128,11 @@ try {
   $expectedChecksum = ($checksumLine.Trim() -split "\s+")[0].ToLowerInvariant()
   $actualChecksum = (Get-FileHash -Algorithm SHA256 $binaryPath).Hash.ToLowerInvariant()
   if ($actualChecksum -ne $expectedChecksum) { Fail "the BotSeat CLI checksum did not match." }
-  Write-Step ([char]0x2713) "Download verified" "Green"
+  Write-Step ([char]0x2713) (Msg "Download verified" "下载校验通过") "Green"
 
   New-Item -ItemType Directory -Force -Path $binDirectory | Out-Null
   Copy-Item -Force $binaryPath $installedBinary
-  Write-Step ([char]0x2713) "CLI installed" "Green"
+  Write-Step ([char]0x2713) (Msg "CLI installed" "CLI 已安装") "Green"
   Write-Host "    $installedBinary"
 
   if ($env:BOTSEAT_NO_MODIFY_PATH -ne "1") {
@@ -98,7 +141,7 @@ try {
     if (-not (($userPath -split ";") -contains $binDirectory)) {
       $newPath = if ($userPath) { "$($userPath.TrimEnd(";"));$binDirectory" } else { $binDirectory }
       [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-      Write-Host "  Added $binDirectory to your PATH."
+      Write-Host "  $(Msg "Added $binDirectory to your PATH." "已将 $binDirectory 添加到用户 PATH。")"
     }
     if (-not (($env:Path -split ";") -contains $binDirectory)) {
       $env:Path = if ($env:Path) { "$($env:Path.TrimEnd(";"));$binDirectory" } else { $binDirectory }
@@ -110,7 +153,7 @@ try {
   }
 
   Write-Host ""
-  Write-Step "SERVER" "SETUP"
+  Write-Step (Msg "SERVER" "服务") (Msg "SETUP" "配置")
   Write-Host ""
   & $installedBinary install @args
   if ($LASTEXITCODE -ne 0) {

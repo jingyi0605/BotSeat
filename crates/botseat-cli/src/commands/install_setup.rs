@@ -5,12 +5,17 @@
 //!   restarting stack after `setup` changes, and waiting for `/api/v0/health` after `install` (P1-6).
 
 use std::collections::BTreeMap;
-use std::io::BufRead;
+use std::io::{BufRead, Write};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::process::Command as StdCommand;
 use std::time::Duration;
 
 use crate::args::{InstallArgs, SetupArgs};
 use crate::commands::CommandContext;
 use crate::compose::ComposeProject;
+use crate::compose::ports::{
+    DEFAULT_VIEWER_PORT_END, DEFAULT_VIEWER_PORT_START, is_port_free, validate_api_port,
+};
 use crate::config::atomic::{ensure_dir_0700, write_atomic_0600};
 use crate::config::env::{
     REQUIRED_SECRET_KEYS, SandboxProviderKind, SpaceEnvResolver, apply_sandbox_provider_to_env,
@@ -32,6 +37,7 @@ use crate::engine::{
 };
 use crate::errors::{CliError, CliResult, DeployErrorCode};
 use crate::guards::lock::{OperationLockGuard, ensure_no_pending_engine_recovery};
+use crate::i18n::Language;
 use crate::release::assets::EngineAssetConfig;
 use crate::release::image_pull::{
     DEFAULT_IMAGE_MIRRORS, select_fastest_image_prefix, write_compose_image_override,
@@ -42,12 +48,24 @@ use crate::release::{
     signature_release_urls_with_base,
 };
 
-/// Supported 6 remote access modes (Spec 003 Requirement 9.1).
-pub const VALID_ACCESS_MODES: &[&str] =
-    &["local", "private", "tailscale", "https", "proxy", "http"];
+/// Supported access modes (`local` and `lan` for interactive HTTP setup, plus legacy/advanced
+/// non-interactive modes kept for backward compatibility).
+pub const VALID_ACCESS_MODES: &[&str] = &[
+    "local",
+    "lan",
+    "private",
+    "tailscale",
+    "https",
+    "proxy",
+    "http",
+];
 
 /// Apply remote access mode settings to `.env`, enforcing loopback bind hosts and HTTPS public URL
 /// for `https`, `proxy`, and `tailscale` modes.
+///
+/// In `lan`/`private`/`http` HTTP modes, `worker` listens on `0.0.0.0`, while `computer` viewer
+/// ports stay bound to `127.0.0.1` because `worker` proxies VNC WebSockets over the internal
+/// Docker network; this prevents unnecessary host `6200-6299` port conflicts.
 pub fn apply_access_mode_to_env(
     env: &mut BTreeMap<String, String>,
     mode: &str,
@@ -76,11 +94,17 @@ pub fn apply_access_mode_to_env(
             env.remove("BOTSEAT_PUBLIC_URL");
             env.remove("BOTSEAT_PUBLIC_DOMAIN");
         }
-        "private" | "http" => {
+        "lan" | "private" | "http" => {
             env.insert("BOTSEAT_BIND_HOST".to_owned(), "0.0.0.0".to_owned());
-            env.insert("BOTSEAT_VIEWER_BIND_HOST".to_owned(), "0.0.0.0".to_owned());
-            if let Some(u) = public_url {
+            env.insert(
+                "BOTSEAT_VIEWER_BIND_HOST".to_owned(),
+                "127.0.0.1".to_owned(),
+            );
+            env.remove("BOTSEAT_PUBLIC_DOMAIN");
+            if let Some(u) = public_url.map(str::trim).filter(|s| !s.is_empty()) {
                 env.insert("BOTSEAT_PUBLIC_URL".to_owned(), u.to_owned());
+            } else {
+                env.remove("BOTSEAT_PUBLIC_URL");
             }
         }
         "https" | "proxy" | "tailscale" => {
@@ -125,94 +149,531 @@ pub fn apply_access_mode_to_env(
 /// Interactive wizard answers collected from TTY / stdin lines.
 #[derive(Debug, Default)]
 struct WizardAnswers {
+    language: Option<Language>,
     access_mode: Option<String>,
     public_domain: Option<String>,
     public_url: Option<String>,
     api_port: Option<u16>,
 }
 
-fn read_wizard_answers(ctx: &CommandContext, advanced: bool) -> WizardAnswers {
-    // Support scripted/TTY line-by-line wizard answers from stdin_data (in tests) or interactive TTY.
-    let mut lines: Vec<String> = if let Some(raw) = &ctx.stdin_data {
-        String::from_utf8_lossy(raw)
-            .lines()
-            .map(|l| l.trim().to_owned())
-            .collect()
-    } else if ctx.is_tty {
-        let mut collected = Vec::new();
-        let stdin = std::io::stdin();
-        let mut lock = stdin.lock();
-        let mut buf = String::new();
-        eprintln!(
-            "{}",
-            ctx.language.text(
-                "Select remote access mode [local/private/tailscale/https/proxy/http] (default: local):",
-                "选择远程访问模式 [local/private/tailscale/https/proxy/http]（默认 local）："
-            )
-        );
-        if lock.read_line(&mut buf).is_ok() {
-            collected.push(buf.trim().to_owned());
+/// Build an HTTP public URL from a selected IP/hostname and listen port.
+pub fn format_http_public_url(host: &str, port: u16) -> String {
+    let trimmed = host
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    // Strip any accidental `:port` suffix on IPv4/hostname while leaving bracketed IPv6 intact.
+    let host_only = if trimmed.starts_with('[') {
+        trimmed
+            .split(']')
+            .next()
+            .map(|s| format!("{s}]"))
+            .unwrap_or_else(|| trimmed.to_owned())
+    } else if trimmed.parse::<IpAddr>().is_ok() {
+        if trimmed.contains(':') {
+            format!("[{trimmed}]")
+        } else {
+            trimmed.to_owned()
         }
-        if matches!(collected.first().map(String::as_str), Some("https")) {
-            buf.clear();
-            eprintln!(
-                "{}",
-                ctx.language.text(
-                    "Enter public HTTPS domain (e.g. botseat.example.com):",
-                    "请输入公网 HTTPS 域名（如 botseat.example.com）："
-                )
-            );
-            if lock.read_line(&mut buf).is_ok() {
-                collected.push(buf.trim().to_owned());
-            }
-        } else if matches!(
-            collected.first().map(String::as_str),
-            Some("proxy" | "http")
-        ) {
-            buf.clear();
-            eprintln!(
-                "{}",
-                ctx.language
-                    .text("Enter public URL:", "请输入公开访问地址：")
-            );
-            if lock.read_line(&mut buf).is_ok() {
-                collected.push(buf.trim().to_owned());
-            }
-        }
-        if advanced {
-            buf.clear();
-            eprintln!(
-                "{}",
-                ctx.language.text(
-                    "API host port (default 8787):",
-                    "宿主机 API 端口（默认 8787）："
-                )
-            );
-            if lock.read_line(&mut buf).is_ok() {
-                collected.push(buf.trim().to_owned());
-            }
-        }
-        collected
     } else {
-        Vec::new()
+        trimmed.split(':').next().unwrap_or(trimmed).to_owned()
+    };
+    if port == 80 {
+        format!("http://{host_only}")
+    } else {
+        format!("http://{host_only}:{port}")
+    }
+}
+
+fn parse_language_choice(raw: &str) -> Language {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "2" | "zh" | "zh-cn" | "zh_cn" | "cn" | "chinese" => Language::ZhCn,
+        _ => Language::En,
+    }
+}
+
+fn parse_access_scope_choice(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "1" | "local" => Some("local"),
+        "2" | "lan" | "private" | "http" => Some("lan"),
+        _ => None,
+    }
+}
+
+fn is_virtual_interface_name(iface: &str) -> bool {
+    let lower = iface.trim().to_ascii_lowercase();
+    lower == "lo"
+        || lower.starts_with("lo")
+        || lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("veth")
+        || lower.starts_with("virbr")
+        || lower.starts_with("cni")
+        || lower.starts_with("flannel")
+        || lower.starts_with("podman")
+        || lower.starts_with("kube")
+        || lower.starts_with("calico")
+        || lower.starts_with("cilium")
+        || lower.starts_with("utun")
+        || lower.starts_with("awdl")
+        || lower.starts_with("llw")
+        || lower.starts_with("bridge")
+}
+
+/// Detect non-loopback LAN IPv4 addresses on this machine, placing the primary outbound IP first
+/// and filtering out Docker/container virtual bridge interfaces.
+pub fn detect_lan_ipv4_candidates() -> Vec<String> {
+    let mut ips: Vec<String> = Vec::new();
+    let mut push_unique = |ip: Ipv4Addr| {
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
+            return;
+        }
+        let s = ip.to_string();
+        if !ips.contains(&s) {
+            ips.push(s);
+        }
     };
 
+    for target in ["8.8.8.8:80", "1.1.1.1:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && let IpAddr::V4(v4) = local.ip()
+        {
+            push_unique(v4);
+            break;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Ok(out) = StdCommand::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut parts = line.split_whitespace();
+            let _idx = parts.next();
+            let Some(iface) = parts.next() else {
+                continue;
+            };
+            if is_virtual_interface_name(iface) {
+                continue;
+            }
+            let Some(inet_kw) = parts.next() else {
+                continue;
+            };
+            if inet_kw != "inet" {
+                continue;
+            }
+            if let Some(cidr) = parts.next()
+                && let Some(ip_str) = cidr.split('/').next()
+                && let Ok(v4) = ip_str.parse::<Ipv4Addr>()
+            {
+                push_unique(v4);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = StdCommand::new("ifconfig").output()
+        && out.status.success()
+    {
+        let mut current_iface = String::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if !line.starts_with('\t') && !line.starts_with(' ') {
+                if let Some((name, _)) = line.split_once(':') {
+                    current_iface = name.trim().to_owned();
+                }
+            } else if !is_virtual_interface_name(&current_iface) {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("inet ")
+                    && let Some(ip_str) = rest.split_whitespace().next()
+                    && let Ok(v4) = ip_str.parse::<Ipv4Addr>()
+                {
+                    push_unique(v4);
+                }
+            }
+        }
+    }
+
+    ips
+}
+
+fn suggest_free_http_port(
+    bind_host: &str,
+    preferred: u16,
+    allow_existing_port: Option<u16>,
+    check_viewer_range: bool,
+) -> u16 {
+    let mut candidates = vec![preferred, 18787, 28787, 8788, 8789];
+    candidates.extend(8791..=8899);
+    for port in candidates {
+        if check_viewer_range
+            && validate_api_port(port, DEFAULT_VIEWER_PORT_START, DEFAULT_VIEWER_PORT_END).is_err()
+        {
+            continue;
+        }
+        if allow_existing_port == Some(port) || is_port_free(bind_host, port) {
+            return port;
+        }
+    }
+    preferred
+}
+
+fn prompt_line<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, prompt: &str) -> String {
+    let _ = write!(writer, "{prompt}");
+    let _ = writer.flush();
+    let mut buf = String::new();
+    let _ = reader.read_line(&mut buf);
+    buf.trim().to_owned()
+}
+
+fn parse_scripted_wizard_lines(mut lines: Vec<String>, advanced: bool) -> WizardAnswers {
     let mut ans = WizardAnswers::default();
     let mut iter = lines.drain(..);
-    if let Some(mode) = iter.next().filter(|s| !s.is_empty()) {
-        if mode == "https" {
-            ans.public_domain = iter.next().filter(|s| !s.is_empty());
-        } else if mode == "proxy" || mode == "http" {
-            ans.public_url = iter.next().filter(|s| !s.is_empty());
-        }
-        ans.access_mode = Some(mode);
-    }
-    if advanced {
-        if let Some(port_s) = iter.next().filter(|s| !s.is_empty()) {
-            ans.api_port = port_s.parse::<u16>().ok();
+    if let Some(raw_mode) = iter.next().filter(|s| !s.is_empty()) {
+        let normalized = raw_mode.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "1" | "local" => {
+                ans.access_mode = Some("local".to_owned());
+                if let Some(port_s) = iter.next().filter(|s| !s.is_empty()) {
+                    ans.api_port = port_s.parse::<u16>().ok();
+                }
+            }
+            "2" | "lan" => {
+                ans.access_mode = Some("lan".to_owned());
+                let host = iter.next().filter(|s| !s.is_empty());
+                let port = iter
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| s.parse::<u16>().ok());
+                ans.api_port = port;
+                if let Some(h) = host {
+                    ans.public_url = Some(format_http_public_url(&h, port.unwrap_or(8787)));
+                }
+            }
+            "https" => {
+                ans.public_domain = iter.next().filter(|s| !s.is_empty());
+                ans.access_mode = Some("https".to_owned());
+                if advanced && let Some(port_s) = iter.next().filter(|s| !s.is_empty()) {
+                    ans.api_port = port_s.parse::<u16>().ok();
+                }
+            }
+            "proxy" | "http" => {
+                ans.public_url = iter.next().filter(|s| !s.is_empty());
+                ans.access_mode = Some(normalized);
+                if advanced && let Some(port_s) = iter.next().filter(|s| !s.is_empty()) {
+                    ans.api_port = port_s.parse::<u16>().ok();
+                }
+            }
+            other => {
+                ans.access_mode = Some(other.to_owned());
+                if advanced && let Some(port_s) = iter.next().filter(|s| !s.is_empty()) {
+                    ans.api_port = port_s.parse::<u16>().ok();
+                }
+            }
         }
     }
     ans
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_wizard_answers_from_io<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    initial_language: Language,
+    ask_language: bool,
+    lan_ips: &[String],
+    default_port: u16,
+    allow_existing_port: Option<u16>,
+    check_viewer_range: bool,
+) -> WizardAnswers {
+    let mut ans = WizardAnswers::default();
+
+    // Step 1: Language selection (default English; 2 = Simplified Chinese).
+    let lang = if ask_language {
+        let _ = writeln!(writer, "Select language / 选择语言:");
+        let _ = writeln!(writer, "  1) English (default)");
+        let _ = writeln!(writer, "  2) 简体中文");
+        let choice = prompt_line(reader, writer, "Choice / 请选择 [1]: ");
+        let picked = parse_language_choice(&choice);
+        ans.language = Some(picked);
+        let _ = writeln!(writer);
+        picked
+    } else {
+        initial_language
+    };
+
+    // Step 2: Simplified access mode list (`local` / `lan`, HTTP only).
+    let mode = loop {
+        let _ = writeln!(
+            writer,
+            "{}",
+            lang.text("Select access mode:", "请选择访问模式：")
+        );
+        let _ = writeln!(
+            writer,
+            "{}",
+            lang.text(
+                "  1) local - Local machine only (127.0.0.1, HTTP) [default]",
+                "  1) local - 仅本机访问（127.0.0.1，HTTP）[默认]"
+            )
+        );
+        let _ = writeln!(
+            writer,
+            "{}",
+            lang.text(
+                "  2) lan   - Local network / LAN (0.0.0.0, HTTP)",
+                "  2) lan   - 局域网访问（0.0.0.0，HTTP）"
+            )
+        );
+        let input = prompt_line(reader, writer, lang.text("Choice [1]: ", "请选择 [1]: "));
+        if let Some(selected) = parse_access_scope_choice(&input) {
+            break selected.to_owned();
+        }
+        let _ = writeln!(
+            writer,
+            "{}",
+            lang.text(
+                "Invalid choice. Please enter 1 (local) or 2 (lan).",
+                "无效选项，请输入 1（local）或 2（lan）。"
+            )
+        );
+    };
+    let _ = writeln!(writer);
+
+    // Step 3 (LAN only): Select LAN IP from detected list or enter custom IP/hostname.
+    let selected_host = if mode == "lan" {
+        let host = if !lan_ips.is_empty() {
+            let custom_idx = lan_ips.len() + 1;
+            loop {
+                let _ = writeln!(
+                    writer,
+                    "{}",
+                    lang.text("Select LAN IP address:", "请选择局域网 IP 地址：")
+                );
+                for (i, ip) in lan_ips.iter().enumerate() {
+                    let suffix = if i == 0 {
+                        lang.text(" [default]", " [默认]")
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(writer, "  {}) {ip}{suffix}", i + 1);
+                }
+                let _ = writeln!(
+                    writer,
+                    "  {}) {}",
+                    custom_idx,
+                    lang.text("Enter custom IP or hostname", "手动输入其他 IP 或主机名")
+                );
+                let input = prompt_line(reader, writer, lang.text("Choice [1]: ", "请选择 [1]: "));
+                if input.is_empty() {
+                    break lan_ips[0].clone();
+                }
+                if let Ok(idx) = input.parse::<usize>() {
+                    if idx >= 1 && idx <= lan_ips.len() {
+                        break lan_ips[idx - 1].clone();
+                    }
+                    if idx == custom_idx {
+                        let custom = prompt_line(
+                            reader,
+                            writer,
+                            lang.text("Enter IP address or hostname: ", "请输入 IP 地址或主机名："),
+                        );
+                        if !custom.is_empty() {
+                            break custom;
+                        }
+                        continue;
+                    }
+                } else {
+                    // Allow direct IP/hostname entry as a convenience.
+                    break input;
+                }
+                let _ = writeln!(
+                    writer,
+                    "{}",
+                    lang.text(
+                        "Invalid choice. Please select a number from the list.",
+                        "无效选项，请输入列表中的编号。"
+                    )
+                );
+            }
+        } else {
+            loop {
+                let custom = prompt_line(
+                    reader,
+                    writer,
+                    lang.text(
+                        "Enter LAN IP address or hostname: ",
+                        "请输入局域网 IP 地址或主机名：",
+                    ),
+                );
+                if !custom.is_empty() {
+                    break custom;
+                }
+            }
+        };
+        let _ = writeln!(writer);
+        Some(host)
+    } else {
+        None
+    };
+
+    // Step 4: HTTP port selection with automatic occupancy check & suggestion.
+    let bind_host = if mode == "lan" {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
+    let suggested_port = suggest_free_http_port(
+        bind_host,
+        default_port,
+        allow_existing_port,
+        check_viewer_range,
+    );
+    if suggested_port != default_port {
+        let _ = writeln!(
+            writer,
+            "{}",
+            match lang {
+                Language::En => format!(
+                    "Port {default_port} is already in use; suggesting free port {suggested_port}."
+                ),
+                Language::ZhCn =>
+                    format!("端口 {default_port} 已被占用，已自动推荐空闲端口 {suggested_port}。"),
+            }
+        );
+    }
+    let port = loop {
+        let prompt = match lang {
+            Language::En => format!("Enter HTTP port [{suggested_port}]: "),
+            Language::ZhCn => format!("请输入 HTTP 监听端口 [{suggested_port}]: "),
+        };
+        let input = prompt_line(reader, writer, &prompt);
+        let candidate = if input.is_empty() {
+            suggested_port
+        } else {
+            match input.parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => {
+                    let _ = writeln!(
+                        writer,
+                        "{}",
+                        lang.text(
+                            "Invalid port. Please enter a number between 1 and 65535.",
+                            "无效端口，请输入 1 到 65535 之间的数字。"
+                        )
+                    );
+                    continue;
+                }
+            }
+        };
+        if check_viewer_range
+            && validate_api_port(
+                candidate,
+                DEFAULT_VIEWER_PORT_START,
+                DEFAULT_VIEWER_PORT_END,
+            )
+            .is_err()
+        {
+            let _ = writeln!(
+                writer,
+                "{}",
+                match lang {
+                    Language::En => format!(
+                        "Port {candidate} overlaps internal viewer range ({DEFAULT_VIEWER_PORT_START}-{DEFAULT_VIEWER_PORT_END}); please choose another port."
+                    ),
+                    Language::ZhCn => format!(
+                        "端口 {candidate} 与内部沙箱预览端口段（{DEFAULT_VIEWER_PORT_START}-{DEFAULT_VIEWER_PORT_END}）冲突，请更换其他端口。"
+                    ),
+                }
+            );
+            continue;
+        }
+        if allow_existing_port != Some(candidate) && !is_port_free(bind_host, candidate) {
+            let _ = writeln!(
+                writer,
+                "{}",
+                match lang {
+                    Language::En => format!(
+                        "Port {candidate} on {bind_host} is already in use; please choose another port."
+                    ),
+                    Language::ZhCn =>
+                        format!("{bind_host}:{candidate} 端口已被占用，请更换其他端口。"),
+                }
+            );
+            continue;
+        }
+        break candidate;
+    };
+
+    // Step 5: Auto-generate public URL & display summary.
+    let display_url = if let Some(ref host) = selected_host {
+        let url = format_http_public_url(host, port);
+        ans.public_url = Some(url.clone());
+        url
+    } else {
+        format_http_public_url("127.0.0.1", port)
+    };
+    let _ = writeln!(writer);
+    let _ = writeln!(
+        writer,
+        "  {} {display_url}",
+        lang.text("Access URL:", "访问地址：")
+    );
+    let _ = writeln!(
+        writer,
+        "  {}",
+        lang.text(
+            "Note: BotSeat listens over HTTP. For HTTPS access, configure nginx or Caddy in front as a reverse proxy.",
+            "提示：BotSeat 默认使用 HTTP 监听；如需 HTTPS 访问，请在前端自行配置 nginx 或 Caddy 反向代理。"
+        )
+    );
+    let _ = writeln!(writer);
+
+    ans.access_mode = Some(mode);
+    ans.api_port = Some(port);
+    ans
+}
+
+fn read_wizard_answers(
+    ctx: &CommandContext,
+    advanced: bool,
+    default_port: u16,
+    allow_existing_port: Option<u16>,
+    check_viewer_range: bool,
+) -> WizardAnswers {
+    if let Some(raw) = &ctx.stdin_data {
+        let lines: Vec<String> = String::from_utf8_lossy(raw)
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .collect();
+        return parse_scripted_wizard_lines(lines, advanced);
+    }
+
+    if ctx.is_tty {
+        let ask_language =
+            !ctx.env.contains_key("BOTSEAT_LANGUAGE") && ctx.language == Language::En;
+        let lan_ips = detect_lan_ipv4_candidates();
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let stderr = std::io::stderr();
+        let mut writer = stderr.lock();
+        return read_wizard_answers_from_io(
+            &mut reader,
+            &mut writer,
+            ctx.language,
+            ask_language,
+            &lan_ips,
+            default_port,
+            allow_existing_port,
+            check_viewer_range,
+        );
+    }
+
+    WizardAnswers::default()
 }
 
 pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<String> {
@@ -244,10 +705,26 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
     let prior_manifest_bytes = std::fs::read(ctx.paths.manifest_file()).ok();
     let prior_env_map = read_env_file(&ctx.paths.env_file()).unwrap_or_default();
 
+    let sandbox_provider: SandboxProviderKind = args
+        .sandbox
+        .map(Into::into)
+        .unwrap_or_else(|| resolved_sandbox_provider(&prior_env_map));
+
+    let prior_port = prior_env_map
+        .get("BOTSEAT_API_PORT")
+        .and_then(|s| s.parse::<u16>().ok());
+    let default_wizard_port = args.api_port.or(prior_port).unwrap_or(8787);
+
     // P1-6: Collect interactive wizard answers up front so a custom API port is forwarded
     // before the managed Lima VM configuration is written.
     let wizard_answers = if !args.no_setup {
-        Some(read_wizard_answers(ctx, args.advanced))
+        Some(read_wizard_answers(
+            ctx,
+            args.advanced,
+            default_wizard_port,
+            prior_port,
+            sandbox_provider.requires_local_computer_container(),
+        ))
     } else {
         None
     };
@@ -267,17 +744,8 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
     let initial_api_port = args
         .api_port
         .or_else(|| wizard_answers.as_ref().and_then(|a| a.api_port))
-        .or_else(|| {
-            prior_env_map
-                .get("BOTSEAT_API_PORT")
-                .and_then(|s| s.parse::<u16>().ok())
-        })
+        .or(prior_port)
         .unwrap_or(8787);
-
-    let sandbox_provider: SandboxProviderKind = args
-        .sandbox
-        .map(Into::into)
-        .unwrap_or_else(|| resolved_sandbox_provider(&prior_env_map));
 
     let provider = resolve_engine_provider_for_sandbox(
         args.engine,
@@ -350,6 +818,26 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
             resolved.db_mode.as_str().to_owned(),
         );
         apply_sandbox_provider_to_env(&mut env_map, sandbox_provider);
+        if let Some(ans) = &wizard_answers {
+            if let Some(lang) = ans.language {
+                env_map.insert("BOTSEAT_LANGUAGE".to_owned(), lang.as_str().to_owned());
+            }
+            if let Some(port) = ans.api_port {
+                env_map.insert("BOTSEAT_API_PORT".to_owned(), port.to_string());
+            }
+            if let Some(mode) = &ans.access_mode {
+                apply_access_mode_to_env(
+                    &mut env_map,
+                    mode,
+                    ans.public_url.as_deref(),
+                    ans.public_domain.as_deref(),
+                )?;
+            }
+        }
+        let native_access_url = env_map
+            .get("BOTSEAT_PUBLIC_URL")
+            .cloned()
+            .unwrap_or_else(|| format_http_public_url("127.0.0.1", initial_api_port));
         let force_daemon_dl = prior_manifest
             .as_ref()
             .is_some_and(|m| m.version != version);
@@ -433,7 +921,7 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
             ctx.manage_os_services,
         );
         return Ok(format!(
-            "Installed BotSeat {version} natively (engine=native, sandbox={}, url=http://127.0.0.1:{initial_api_port}).",
+            "Installed BotSeat {version} natively (engine=native, sandbox={}, url={native_access_url}).",
             sandbox_provider.as_str()
         ));
     }
@@ -545,6 +1033,9 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
 
     // P1-6: Apply interactive wizard answers collected earlier.
     if let Some(ans) = &wizard_answers {
+        if let Some(lang) = ans.language {
+            env_map.insert("BOTSEAT_LANGUAGE".to_owned(), lang.as_str().to_owned());
+        }
         if let Some(port) = ans.api_port {
             env_map.insert("BOTSEAT_API_PORT".to_owned(), port.to_string());
         }
@@ -691,8 +1182,17 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         ctx.manage_os_services,
     );
 
+    let effective_port: u16 = env_map
+        .get("BOTSEAT_API_PORT")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(initial_api_port);
+    let access_url = env_map
+        .get("BOTSEAT_PUBLIC_URL")
+        .cloned()
+        .unwrap_or_else(|| format_http_public_url("127.0.0.1", effective_port));
+
     Ok(format!(
-        "Installed BotSeat {version} into {} (project `{project_name}`, engine `{}`, sandbox `{}`).",
+        "Installed BotSeat {version} into {} (project `{project_name}`, engine `{}`, sandbox `{}`, url `{access_url}`).",
         ctx.paths.root.display(),
         provider.kind().as_str(),
         sandbox_provider.as_str()
@@ -722,7 +1222,19 @@ pub async fn run_setup(ctx: &CommandContext, args: &SetupArgs) -> CliResult<Stri
         apply_sandbox_provider_to_env(&mut env_map, sandbox_provider);
     }
 
-    let ans = read_wizard_answers(ctx, args.advanced);
+    let current_port = env_map
+        .get("BOTSEAT_API_PORT")
+        .and_then(|s| s.parse::<u16>().ok());
+    let ans = read_wizard_answers(
+        ctx,
+        args.advanced,
+        current_port.unwrap_or(8787),
+        current_port,
+        resolved_sandbox_provider(&env_map).requires_local_computer_container(),
+    );
+    if let Some(lang) = ans.language {
+        env_map.insert("BOTSEAT_LANGUAGE".to_owned(), lang.as_str().to_owned());
+    }
     let access_mode = ans
         .access_mode
         .or_else(|| ctx.env.get("BOTSEAT_SETUP_ACCESS_MODE").cloned())
@@ -785,12 +1297,163 @@ pub async fn run_setup(ctx: &CommandContext, args: &SetupArgs) -> CliResult<Stri
         }
     }
 
+    let final_port: u16 = env_map
+        .get("BOTSEAT_API_PORT")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8787);
+    let final_url = env_map
+        .get("BOTSEAT_PUBLIC_URL")
+        .cloned()
+        .unwrap_or_else(|| format_http_public_url("127.0.0.1", final_port));
+
     Ok(format!(
-        "BotSeat setup updated and applied (accessMode={access_mode}, sandbox={}, profiles={}).",
+        "BotSeat setup updated and applied (accessMode={access_mode}, sandbox={}, profiles={}, url={final_url}).",
         resolved_sandbox_provider(&env_map).as_str(),
         env_map
             .get("COMPOSE_PROFILES")
             .map(String::as_str)
             .unwrap_or("direct")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn format_http_public_url_handles_ipv4_ipv6_port_80_and_scheme_cleanup() {
+        assert_eq!(
+            format_http_public_url("10.255.0.45", 18787),
+            "http://10.255.0.45:18787"
+        );
+        assert_eq!(
+            format_http_public_url("http://10.255.0.45:9999/", 18787),
+            "http://10.255.0.45:18787"
+        );
+        assert_eq!(
+            format_http_public_url("10.255.0.45", 80),
+            "http://10.255.0.45"
+        );
+        assert_eq!(format_http_public_url("::1", 8787), "http://[::1]:8787");
+    }
+
+    #[test]
+    fn lan_mode_binds_api_to_all_interfaces_and_keeps_viewer_loopback() {
+        let mut env = BTreeMap::new();
+        apply_access_mode_to_env(&mut env, "lan", Some("http://10.255.0.45:18787"), None).unwrap();
+        assert_eq!(env["BOTSEAT_ACCESS_MODE"], "lan");
+        assert_eq!(env["BOTSEAT_BIND_HOST"], "0.0.0.0");
+        assert_eq!(env["BOTSEAT_VIEWER_BIND_HOST"], "127.0.0.1");
+        assert_eq!(env["BOTSEAT_PUBLIC_URL"], "http://10.255.0.45:18787");
+        assert_eq!(env["COMPOSE_PROFILES"], "direct");
+        assert!(!env.contains_key("BOTSEAT_PUBLIC_DOMAIN"));
+    }
+
+    #[test]
+    fn interactive_wizard_selects_chinese_lan_ip_port_and_auto_generates_public_url() {
+        // Choose: 2 (简体中文), 2 (lan), 1 (10.255.0.45), 18787 (port).
+        let input = b"2\n2\n1\n18787\n";
+        let mut reader = Cursor::new(&input[..]);
+        let mut out = Vec::new();
+        let lan_ips = vec!["10.255.0.45".to_owned(), "192.168.1.20".to_owned()];
+
+        let ans = read_wizard_answers_from_io(
+            &mut reader,
+            &mut out,
+            Language::En,
+            true,
+            &lan_ips,
+            8787,
+            Some(18787),
+            true,
+        );
+        let text = String::from_utf8(out).unwrap();
+
+        assert_eq!(ans.language, Some(Language::ZhCn));
+        assert_eq!(ans.access_mode.as_deref(), Some("lan"));
+        assert_eq!(ans.api_port, Some(18787));
+        assert_eq!(ans.public_url.as_deref(), Some("http://10.255.0.45:18787"));
+        assert!(text.contains("Select language / 选择语言:"));
+        assert!(text.contains("请选择访问模式："));
+        assert!(text.contains("请选择局域网 IP 地址："));
+        assert!(text.contains("访问地址： http://10.255.0.45:18787"));
+        assert!(text.contains("nginx 或 Caddy"));
+    }
+
+    #[test]
+    fn interactive_wizard_defaults_to_english_local_and_rejects_viewer_range_port() {
+        // Default language (Enter -> En), default mode (Enter -> local), invalid 6250 then valid 18789.
+        let input = b"\n\n6250\n18789\n";
+        let mut reader = Cursor::new(&input[..]);
+        let mut out = Vec::new();
+
+        let ans = read_wizard_answers_from_io(
+            &mut reader,
+            &mut out,
+            Language::En,
+            true,
+            &["10.255.0.45".to_owned()],
+            8787,
+            Some(18789),
+            true,
+        );
+        let text = String::from_utf8(out).unwrap();
+
+        assert_eq!(ans.language, Some(Language::En));
+        assert_eq!(ans.access_mode.as_deref(), Some("local"));
+        assert_eq!(ans.api_port, Some(18789));
+        assert!(ans.public_url.is_none());
+        assert!(text.contains("overlaps internal viewer range"));
+        assert!(text.contains("Access URL: http://127.0.0.1:18789"));
+    }
+
+    #[test]
+    fn interactive_wizard_supports_custom_lan_host_option() {
+        // Skip language (already chosen in install.sh), choose 2 (lan), choose 2 (custom host),
+        // enter custom host, enter custom port.
+        let input = b"2\n2\n192.168.50.8\n18788\n";
+        let mut reader = Cursor::new(&input[..]);
+        let mut out = Vec::new();
+
+        let ans = read_wizard_answers_from_io(
+            &mut reader,
+            &mut out,
+            Language::En,
+            false,
+            &["10.255.0.45".to_owned()],
+            8787,
+            Some(18788),
+            true,
+        );
+
+        assert!(ans.language.is_none());
+        assert_eq!(ans.access_mode.as_deref(), Some("lan"));
+        assert_eq!(ans.api_port, Some(18788));
+        assert_eq!(ans.public_url.as_deref(), Some("http://192.168.50.8:18788"));
+    }
+
+    #[test]
+    fn scripted_wizard_preserves_legacy_https_and_supports_new_lan_shorthand() {
+        let legacy = parse_scripted_wizard_lines(
+            vec![
+                "https".to_owned(),
+                "botseat.example.com".to_owned(),
+                "9443".to_owned(),
+            ],
+            true,
+        );
+        assert_eq!(legacy.access_mode.as_deref(), Some("https"));
+        assert_eq!(legacy.public_domain.as_deref(), Some("botseat.example.com"));
+        assert_eq!(legacy.api_port, Some(9443));
+
+        let lan = parse_scripted_wizard_lines(
+            vec!["2".to_owned(), "10.255.0.45".to_owned(), "18787".to_owned()],
+            false,
+        );
+        assert_eq!(lan.access_mode.as_deref(), Some("lan"));
+        assert_eq!(lan.api_port, Some(18787));
+        assert_eq!(lan.public_url.as_deref(), Some("http://10.255.0.45:18787"));
+    }
 }
