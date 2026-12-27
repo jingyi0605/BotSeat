@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui";
 import { KeyboardSection } from "../features/settings/KeyboardSection";
 import { translate } from "../i18n";
@@ -54,6 +54,57 @@ const baseStatus: ScreenBotShortcutStatusView = {
 };
 
 describe("KeyboardSection — minimalist ScreenBot shortcut layout", () => {
+  beforeEach(() => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  });
+  afterEach(() => {
+    delete document.documentElement.dataset.platform;
+    vi.restoreAllMocks();
+  });
+
+  it("uses Windows accelerators without offering Mac-only listeners or permissions", async () => {
+    // The entry page still carries this placeholder before host initialization.
+    document.documentElement.dataset.platform = "macos";
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    const bridge = makeBridge();
+    render(
+      <TooltipProvider>
+        <KeyboardSection
+          bridge={bridge}
+          locale="en-US"
+          shortcuts={{ ...baseShortcuts, screenbotShortcut: "Ctrl+Shift+2" }}
+          screenbotStatus={{
+            ...baseStatus,
+            shortcut: { kind: "accelerator", accelerator: "Ctrl+Shift+3" },
+            displayLabel: "Ctrl+Shift+3",
+            mode: "shortcut",
+            watchFn: true,
+          }}
+          onShortcutsUpdate={vi.fn()}
+          onScreenbotStatusUpdate={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    const panel = screen.getByTestId("settings-keyboard-panel");
+    expect(panel).not.toHaveTextContent(/Double |Command|Option|Fn|Input Monitoring|CmdOrCtrl/);
+    expect(panel).toHaveTextContent("Ctrl+K");
+    expect(panel).toHaveTextContent("Ctrl+Shift+3");
+    fireEvent.click(screen.getAllByRole("button", { name: "Reset" })[0]);
+    await vi.waitFor(() => expect(bridge.setShortcut).toHaveBeenCalledWith("screenbot", "Ctrl+Shift+2"));
+    expect(bridge.setScreenBotShortcut).toHaveBeenCalledWith(
+      { kind: "accelerator", accelerator: "Ctrl+Shift+2" }, false,
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "Record" })[0]);
+    fireEvent.keyDown(window, { key: "8", ctrlKey: true, shiftKey: true });
+    await vi.waitFor(() =>
+      expect(bridge.setShortcut).toHaveBeenLastCalledWith("screenbot", "Ctrl+Shift+8"),
+    );
+    expect(bridge.setScreenBotShortcut).toHaveBeenLastCalledWith(
+      { kind: "accelerator", accelerator: "Ctrl+Shift+8" }, false,
+    );
+    expect(bridge.requestInputMonitoring).not.toHaveBeenCalled();
+  });
+
   it("collapses ScreenBot shortcut descriptions into tips icons and shows details on focus", async () => {
     const bridge = makeBridge();
     render(

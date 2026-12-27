@@ -27,12 +27,14 @@ export const DEFAULT_IN_APP_SHORTCUTS: Record<string, string> = {
 };
 
 export function detectShortcutPlatform(): ShortcutPlatform {
-  if (typeof navigator === "undefined") {
-    return "macos";
-  }
-  const ua = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`.toLowerCase();
-  if (ua.includes("mac")) return "macos";
-  if (ua.includes("win")) return "windows";
+  if (typeof navigator === "undefined") return "linux";
+  // Entry pages initially mark the document as macOS, before the host reports its capabilities.
+  const platform = navigator.platform ?? "";
+  if (/^Win/i.test(platform)) return "windows";
+  if (/^Mac/i.test(platform)) return "macos";
+  const ua = navigator.userAgent ?? "";
+  if (/Windows/i.test(ua)) return "windows";
+  if (/Mac/i.test(ua)) return "macos";
   return "linux";
 }
 

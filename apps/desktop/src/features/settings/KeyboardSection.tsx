@@ -10,6 +10,7 @@ import {
 import {
   DEFAULT_IN_APP_SHORTCUTS,
   detectShortcutPlatform,
+  formatBindingForDisplay,
   formatKeyboardEventToBinding,
   type KeyboardShortcutsView,
 } from "../../lib/shortcuts";
@@ -53,8 +54,10 @@ export function KeyboardSection({
   const [shortcutError, setShortcutError] = useState<string | null>(null);
   const fnDictationOn = shortcuts?.bindings.dictation === "Fn";
 
-  const defaultScreenbotKey =
-    detectShortcutPlatform() === "macos" ? "DoubleCommand" : "Ctrl+Shift+2";
+  const platform = detectShortcutPlatform();
+  const isMac = platform === "macos";
+  const watchFn = isMac && Boolean(screenbotStatus?.watchFn);
+  const defaultScreenbotKey = isMac ? "DoubleCommand" : "Ctrl+Shift+2";
 
   useEffect(() => {
     if (!recordingAction) return;
@@ -67,13 +70,13 @@ export function KeyboardSection({
         void bridge.setShortcutRecording(false);
         return;
       }
-      const combo = formatKeyboardEventToBinding(event);
+      const combo = formatKeyboardEventToBinding(event, platform);
       if (!combo) return;
       if (recordingAction === "screenbot" && bridge.setScreenBotShortcut) {
         void bridge
           .setScreenBotShortcut(
             { kind: "accelerator", accelerator: combo },
-            screenbotStatus?.watchFn ?? false,
+            watchFn,
           )
           .then(async (nextStatus) => {
             onScreenbotStatusUpdate(nextStatus);
@@ -110,15 +113,23 @@ export function KeyboardSection({
     onShortcutsUpdate,
     onScreenbotStatusUpdate,
     onRecordingChange,
-    screenbotStatus,
+    platform,
+    watchFn,
   ]);
 
   if (!shortcuts) return null;
 
-  const screenbotModeLabel = screenbotStatus?.mode
-    ? screenbotStatus.mode === "tap"
+  const screenbotKey = screenbotStatus?.displayLabel ?? shortcuts.screenbotShortcut;
+  const unsupportedChord = !isMac && (screenbotStatus
+    ? screenbotStatus.shortcut.kind === "chord"
+    : screenbotKey.startsWith("Double"));
+  const screenbotLabel = unsupportedChord
+    ? t("settingsShortcutUnbound")
+    : formatBindingForDisplay(screenbotKey, platform);
+  const screenbotModeLabel = screenbotStatus?.mode && !unsupportedChord
+    ? isMac && screenbotStatus.mode === "tap"
       ? t("screenbotModeTap")
-      : screenbotStatus.mode === "poll"
+      : isMac && screenbotStatus.mode === "poll"
         ? t("screenbotModePoll")
         : t("screenbotModeShortcut")
     : null;
@@ -150,9 +161,7 @@ export function KeyboardSection({
           control={
             <div className="flex flex-wrap items-center gap-2">
               <kbd className="bs-kbd">
-                {recordingAction === "screenbot"
-                  ? t("settingsShortcutRecording")
-                  : (screenbotStatus?.displayLabel ?? shortcuts.screenbotShortcut)}
+                {recordingAction === "screenbot" ? t("settingsShortcutRecording") : screenbotLabel}
               </kbd>
               <Button
                 variant={recordingAction === "screenbot" ? "primary" : "secondary"}
@@ -172,13 +181,12 @@ export function KeyboardSection({
                 size="xs"
                 onClick={() => {
                   setShortcutError(null);
-                  const defaultPayload =
-                    detectShortcutPlatform() === "macos"
-                      ? ({ kind: "chord", modifier: "command" } as const)
-                      : ({ kind: "accelerator", accelerator: "Ctrl+Shift+2" } as const);
+                  const defaultPayload = isMac
+                    ? ({ kind: "chord", modifier: "command" } as const)
+                    : ({ kind: "accelerator", accelerator: defaultScreenbotKey } as const);
                   if (bridge.setScreenBotShortcut) {
                     void bridge
-                      .setScreenBotShortcut(defaultPayload, screenbotStatus?.watchFn ?? false)
+                      .setScreenBotShortcut(defaultPayload, watchFn)
                       .then(async (nextStatus) => {
                         onScreenbotStatusUpdate(nextStatus);
                         const nextShortcuts = await bridge.setShortcut(
@@ -222,7 +230,7 @@ export function KeyboardSection({
           }
         />
 
-        {screenbotStatus ? (
+        {isMac && screenbotStatus ? (
           <>
             <div className="border-t border-[var(--border-hairline)] py-3">
               <div className="flex flex-wrap gap-1.5">
@@ -336,7 +344,8 @@ export function KeyboardSection({
         {Object.keys(DEFAULT_IN_APP_SHORTCUTS).map((action) => {
           const isRecording = recordingAction === action;
           const label = SHORTCUT_LABEL_KEYS[action] ? t(SHORTCUT_LABEL_KEYS[action]) : action;
-          const binding = shortcuts.bindings[action] ?? t("settingsShortcutUnbound");
+          const raw = shortcuts.bindings[action];
+          const binding = !isMac && raw === "Fn" ? "" : formatBindingForDisplay(raw, platform);
           return (
             <SettingsRow
               key={action}
@@ -344,7 +353,7 @@ export function KeyboardSection({
               control={
                 <div className="flex items-center gap-2">
                   <kbd className="bs-kbd">
-                    {isRecording ? t("settingsShortcutRecording") : binding}
+                    {isRecording ? t("settingsShortcutRecording") : binding || t("settingsShortcutUnbound")}
                   </kbd>
                   <Button
                     variant={isRecording ? "primary" : "secondary"}
@@ -380,7 +389,7 @@ export function KeyboardSection({
           );
         })}
 
-        {detectShortcutPlatform() === "macos" ? (
+        {isMac ? (
           <SettingsRow
             title={t("settingsKeyboardFnDictationTitle")}
             description={
