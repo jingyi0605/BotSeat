@@ -1218,7 +1218,7 @@ jobs:
               "${target}.sigstore.json" >/dev/null
           done
 
-      - name: Write structured release notes with top Client Downloads table
+      - name: Write structured release notes with bottom platform downloads
         if: needs.meta.outputs.publish == 'true'
         shell: bash
         env:
@@ -1227,16 +1227,6 @@ jobs:
         run: |
           set -euo pipefail
           cat > release-notes.md <<EOF
-          ## Client Downloads / 客户端下载
-
-          | Platform | Architecture / Format | Download |
-          |---|---|---|
-          | **macOS** | Apple Silicon (M1–M4) | [\`BotSeat-${VERSION}-mac-arm64.dmg\`](${DL_BASE}/BotSeat-${VERSION}-mac-arm64.dmg) |
-          | **macOS** | Intel (x86_64) | [\`BotSeat-${VERSION}-mac-x86_64.dmg\`](${DL_BASE}/BotSeat-${VERSION}-mac-x86_64.dmg) |
-          | **Windows** | x64 Installer | [\`BotSeat-${VERSION}-win-x86_64-setup.exe\`](${DL_BASE}/BotSeat-${VERSION}-win-x86_64-setup.exe) |
-          | **Linux** | x86_64 AppImage | [\`BotSeat-${VERSION}-linux-x86_64.AppImage\`](${DL_BASE}/BotSeat-${VERSION}-linux-x86_64.AppImage) |
-          | **Android** | Universal APK | [\`BotSeat-${VERSION}-android.apk\`](${DL_BASE}/BotSeat-${VERSION}-android.apk) |
-
           ## Server & CLI Quick Install / 服务端一键安装
 
           \`\`\`sh
@@ -1248,6 +1238,29 @@ jobs:
           \`\`\`powershell
           irm ${DL_BASE}/install.ps1 | iex
           \`\`\`
+
+          ## Client Downloads / 客户端下载
+
+          | Platform | Architecture / Format | Download |
+          |---|---|---|
+          | **macOS** | Apple Silicon (M1–M4) | [\`BotSeat-${VERSION}-mac-arm64.dmg\`](${DL_BASE}/BotSeat-${VERSION}-mac-arm64.dmg) |
+          | **macOS** | Intel (x86_64) | [\`BotSeat-${VERSION}-mac-x86_64.dmg\`](${DL_BASE}/BotSeat-${VERSION}-mac-x86_64.dmg) |
+          | **Windows** | x64 Installer | [\`BotSeat-${VERSION}-win-x86_64-setup.exe\`](${DL_BASE}/BotSeat-${VERSION}-win-x86_64-setup.exe) |
+          | **Linux** | x86_64 AppImage | [\`BotSeat-${VERSION}-linux-x86_64.AppImage\`](${DL_BASE}/BotSeat-${VERSION}-linux-x86_64.AppImage) |
+          | **Android** | Universal APK | [\`BotSeat-${VERSION}-android.apk\`](${DL_BASE}/BotSeat-${VERSION}-android.apk) |
+
+          ## CLI, Native Daemon & Server Downloads / 各平台 CLI、原生服务端与部署文件下载
+
+          | Platform / Architecture | CLI | Native Daemon |
+          |---|---|---|
+          | **Linux x86_64** | [\`botseat-linux-x86_64\`](${DL_BASE}/botseat-linux-x86_64) | [\`botseat-daemon-linux-x86_64\`](${DL_BASE}/botseat-daemon-linux-x86_64) |
+          | **Linux arm64 (aarch64)** | [\`botseat-linux-aarch64\`](${DL_BASE}/botseat-linux-aarch64) | [\`botseat-daemon-linux-aarch64\`](${DL_BASE}/botseat-daemon-linux-aarch64) |
+          | **macOS Apple Silicon (arm64)** | [\`botseat-darwin-arm64\`](${DL_BASE}/botseat-darwin-arm64) | [\`botseat-daemon-darwin-arm64\`](${DL_BASE}/botseat-daemon-darwin-arm64) |
+          | **macOS Intel (x86_64)** | [\`botseat-darwin-x86_64\`](${DL_BASE}/botseat-darwin-x86_64) | [\`botseat-daemon-darwin-x86_64\`](${DL_BASE}/botseat-daemon-darwin-x86_64) |
+          | **Windows x64** | [\`botseat-windows-x86_64.exe\`](${DL_BASE}/botseat-windows-x86_64.exe) | [\`botseat-daemon-windows-x86_64.exe\`](${DL_BASE}/botseat-daemon-windows-x86_64.exe) |
+
+          - **Hosted Web UI**: [\`botseat-web.tar.gz\`](${DL_BASE}/botseat-web.tar.gz)
+          - **Server Compose & Installers**: [\`compose.yaml\`](${DL_BASE}/compose.yaml) · [\`install.sh\`](${DL_BASE}/install.sh) · [\`install.ps1\`](${DL_BASE}/install.ps1)
 
           > **Verification**: Every release asset is covered by [\`SHA256SUMS\`](${DL_BASE}/SHA256SUMS), signed via keyless Sigstore OIDC ([\`SHA256SUMS.sigstore.json\`](${DL_BASE}/SHA256SUMS.sigstore.json)); \`compose.yaml\` and CLI binaries also carry per-asset \`*.sigstore.json\` bundles for older CLI upgrade compatibility. Unchanged container images may reuse an earlier immutable GHCR digest pinned in \`compose.yaml\`.
           EOF
