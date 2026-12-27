@@ -1,6 +1,6 @@
 # 任务文档 - OutcomeGo 实例迁移与初始化引导
 
-状态：DONE
+状态：IN_PROGRESS
 
 ## 阶段 1：`botseat-db` 旧库导出/导入完整性与格式修复
 
@@ -120,7 +120,7 @@
 
 - [x] 3.2 桌面端初始化界面接入“从已有 OutcomeGo 实例迁移”向导与中英文 i18n
   - 状态：DONE
-  - 这一步到底做什么：在 `host-bridge.ts` 封装迁移 IPC，在 `SignInFlow.tsx` 入口与新建 `OutcomeGoMigrateWizard.tsx` 中提供本机实例自动发现卡片、远端 SSH 主机表单（支持默认密钥/密钥文件/密码）、目标模式配置、迁移进度条与结果报告，并补齐中英文文案。
+  - 这一步到底做什么：在 `host-bridge.ts` 封装迁移 IPC，在 `SignInFlow.tsx` 初始化步骤与新建 `OutcomeGoMigrateWizard.tsx` 中提供本机实例自动发现卡片、远端 SSH 主机表单（支持默认密钥/密钥文件/密码）、目标模式配置、迁移进度条与结果报告，并补齐中英文文案。
   - 做完你能看到什么：首次启动桌面端时可直接选择“从已有 OutcomeGo 实例迁移”，支持本机自动发现与 SSH 在线拉取，完成后点击“前往登录”用原账号密码直接登录。
   - 先依赖什么：3.1
   - 开始前先看：
@@ -186,3 +186,25 @@
     - 独立 Agent 复核报告与复测日志。
   - 对应需求：`requirements.md` 全部需求
   - 对应设计：`design.md` 全文
+
+## 阶段 5：统一初始化与远程目标
+
+对应 [需求 6、7](requirements.md) 和 [设计 §7](design.md#7-统一初始化与远程目标)。
+
+- [x] 5.1 服务端一次性授权、空库互斥与归档恢复
+  - 状态：DONE
+  - 验证：一次性 PG17 上验证授权、重放、并发、文件恢复、旧账号登录和拒绝覆盖。
+- [x] 5.2 CLI 与桌面宿主传输
+  - 状态：DONE
+  - 验证：两类来源共用导出，验证目标预检、票据、进度与本机安装隔离。
+- [x] 5.3 双语桌面初始化向导
+  - 状态：DONE
+  - 验证：欢迎页、部署、远程创建、迁移登录、旧服务和企业回归。
+- [ ] 5.4 真实业务验收与独立复核
+  - 状态：IN_PROGRESS
+  - 验证：临时 PG17 与桌面业务链路、四种组合、工程检查及最多两轮独立复核。
+  - 首轮复核整改：扫描结果失效与来源复核、暂停失败处理、本机与远程事务内恢复、目录回滚、同一目标并发初始化、附属文件摘要校验。
+  - 实测：`BOTSEAT_TEST_SETUP_CLI="$PWD/target/debug/botseat" bash scripts/test-db.sh -p botseat-server --test auth_integration -- --include-ignored`。使用一次性 Docker PG17 源与目标，在默认本机来源及设置 `BOTSEAT_TEST_SOURCE_SSH_PORT`、`BOTSEAT_TEST_SOURCE_SSH_KEY` 的隔离回环 SSH 来源上分别执行 `migrate pull` 与 `migrate push`，验证冲突回滚、重试、工作区内容及远程原密码登录。桌面交互与宿主命令另行测试。
+  - 第二轮复核整改：修复 Docker 卷解包和提交失败后的清理、导入已提交后启动失败的配置保留、源端 PostgreSQL 停止提示。两轮复核均已执行，第二轮提出的整改项已复测，尚未获得独立验收通过结论。
+  - 复测：`cargo test -p botseat-cli --lib docker_publication -- --ignored` 在临时卷中验证部分解包失败、提交前回滚、重试和已有文件保护。上述 PG17 测试另以不可执行的临时守护进程文件模拟启动失败，验证本机与 SSH 来源均保留安装清单、原用户名、配置、工作区及可重试启动路径。
+  - 桌面端 6 组 95 项测试、Tauri 本机部署 11 项测试、TypeScript 类型检查、Rust 格式、Clippy、依赖检查与相关 CLI、PG17 回归通过。未在打包桌面应用内完成真实跨机点选验收，保留本项待验收。

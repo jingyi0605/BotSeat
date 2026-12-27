@@ -1,6 +1,6 @@
 # 设计文档 - OutcomeGo 实例迁移与初始化引导
 
-状态：DONE
+状态：IN_PROGRESS
 
 ## 1. 概述
 
@@ -18,6 +18,8 @@
 - `requirements.md` 需求 4（REQ-020-4）：远端 SSH 主机在线发现与拉取迁移
 - `requirements.md` 需求 5（REQ-020-5）：CLI 初始化迁移编排与原账号保留
 - `requirements.md` 需求 6（REQ-020-6）：桌面端初始化向导集成
+
+- [需求 7](requirements.md)（REQ-020-7）：统一初始化与远程目标，对应 §7 与 [阶段 5](tasks.md)。
 
 ### 1.3 技术约束
 
@@ -37,7 +39,7 @@ Desktop SignInFlow / MigrateWizard (React)
         │  Tauri IPC (stdin JSON, zero secret argv)
         ▼
 apps/desktop/src-tauri/src/local_deploy/ (Tauri Host)
-        │  spawn `botseat migrate discover` / `botseat bootstrap --json-progress`
+        │  spawn `botseat migrate discover` / `botseat bootstrap --json-progress` / `botseat migrate push`
         ▼
 crates/botseat-cli/src/commands/migrate*.rs + bootstrap.rs
         ├── SourceTransport::LocalDocker   (本机 fs + docker CLI)
@@ -47,7 +49,7 @@ crates/botseat-cli/src/commands/migrate*.rs + bootstrap.rs
 crates/botseat-db/src/archive/{mod.rs, legacy_v1.rs, legacy_crypto.rs, legacy_providers.rs}
                 │
                 ▼  (原子导入 + 两级资产落盘 + 工作区/agent-data 恢复)
-BotSeat Target (Native PG17 + os-sandbox  OR  Docker worker + computer)
+BotSeat 目标（新建本机服务，或通过 /api/auth/setup/import 初始化已连接的个人服务）
 ```
 
 ### 2.2 模块职责
@@ -59,7 +61,8 @@ BotSeat Target (Native PG17 + os-sandbox  OR  Docker worker + computer)
 | `crates/botseat-db/src/archive/legacy_v1.rs` | 119 表 → 84 表导出转换、资产全量扫描、camelCase settings 对齐、可空外键修复、`TD-002-1` 与 `0002`～`0013` 补齐 | 源 PG17 `PgPool`、`ExportOptions` | `Portable Archive v1` 目录与导出摘要 |
 | `crates/botseat-db/src/archive/mod.rs` | 资产两级分片落盘（`<sha[0..2]>/<sha256>`）、原子导入、导入后回填 `is_primary` | 归档目录、`ImportOptions` | `ImportSummary` |
 | `crates/botseat-cli/src/migrate_source/` | 本机/SSH 统一发现、SSH AskPass 封装、OutcomeGo PG 临时回环桥接、Docker 卷流式提取 | `LocalSourceSpec` / `SshSourceSpec` | 发现清单、PG 回环地址、本地暂存文件与卷数据 |
-| `crates/botseat-cli/src/commands/{migrate.rs,bootstrap.rs}` | `migrate discover`、`migrate pull` 及 `bootstrap` 迁移模式编排 | CLI 参数 + stdin JSON | NDJSON 进度流与最终摘要 |
+| `crates/botseat-cli/src/commands/{migrate.rs,bootstrap.rs}` | `migrate discover`、`migrate pull`、`migrate push` 及 `bootstrap` 迁移模式编排 | CLI 参数 + stdin JSON | NDJSON 进度流与最终摘要 |
+| `crates/botseat-server/src/auth/setup.rs` | 初始化授权、归档校验、用户表互斥与恢复 | 一次性初始化码或上传票据、归档 | 票据或迁移摘要与用户名 |
 | `apps/desktop/src-tauri/src/local_deploy/mod.rs` | 暴露发现与迁移 IPC 命令、管理进度流与取消句柄 | 前端请求 | 发现结果 / 进度事件 / 执行结果 |
 | `apps/desktop/src/features/settings/OutcomeGoMigrateWizard.tsx` | 初始化界面迁移向导（本机发现卡片 + SSH 表单 + 进度条 + 迁移报告） | 用户交互 | 迁移完成并跳转原账号登录 |
 
@@ -159,9 +162,12 @@ pub struct ExportOptions {
    - `BootstrapStdinPayload` 中 `owner` 变为可选，新增可选 `migration: BootstrapMigrationInput`（`sourceKind: "local" | "ssh"`、目标实例标识、SSH 凭据、`stopSourceServices: bool`）；
    - 当 `migration` 存在时：允许省略 `owner`，在目标数据库就绪后执行迁移导入并跳过 `owner-credentials setup`，最终 `result` 事件返回 `migrated: true`、`ownerUsername`、`migrationSummary`（`tablesImported`、`totalRecords`、`assetsImported`、`providersImported`、`workspaceFilesCopied`、`warnings`、`reauthNotice`）。
 
+4. **`botseat migrate push`**
+   - 通过 stdin 读取 `{ targetUrl, setupCode?, migration }`，先获目标授权，再导出与上传。返回已连接的 `url`、`username` 和 `migrationSummary`。详见 §7。
+
 ### 3.6 Tauri IPC 接口契约
 
-覆盖需求：REQ-020-6
+覆盖需求：REQ-020-6、REQ-020-7
 
 - `local_migrate_discover_local(custom_dir?: string)` → `DiscoverOutcomeGoResponse`
 - `local_migrate_discover_ssh(req: SshDiscoverRequest)` → `DiscoverOutcomeGoResponse`
@@ -187,13 +193,13 @@ pub struct ExportOptions {
 | 阶段 | 含义 | 失败策略 |
 | --- | --- | --- |
 | `detect` | 检测宿主环境、端口、引擎与迁移源有效性 | 直接返回可读错误，不改任何文件 |
-| `source_prepare` | 校验源实例、（可选）暂停源端写入并建立 PG17 桥接/SSH 隧道 | 清理临时隧道/容器，源端不变 |
+| `source_prepare` | 校验源实例、（可选）暂停源端写入并建立 PG17 桥接/SSH 隧道 | 清理临时隧道与容器，提示手动恢复已停止的服务 |
 | `export_db` | 导出 119 表 JSONL、解密重加密配置、提取模型服务商与资产清单 | 清理暂存目录与桥接 |
 | `pull_files` | 拉取资产、工作区与 `agent-data` 文件（含 SHA-256 校验） | 清理暂存目录与桥接 |
 | `engine` / `configure` / `database` | 准备目标 BotSeat 运行时（Native 或 Docker）与全新 PG17 | 按原有回滚逻辑恢复配置 |
 | `import_db` | 单事务原子导入 PG17 并回填 `is_primary` 等字段 | PG17 事务回滚，零脏数据 |
-| `restore_files` | 资产两级落盘、恢复工作区与 `agent-data` | 清理目标目录 |
-| `start` / `health` | 启动 BotSeat 并等待 `/api/v0/health` 就绪 | 停止新栈，源端完好 |
+| `restore_files` | 资产两级落盘、恢复工作区与 `agent-data` | 仅清理本次新建的文件与目录 |
+| `start` / `health` | 启动 BotSeat 并等待 `/api/v0/health` 就绪 | 提交前按原流程回滚，已提交迁移则保留目标配置并提示重试启动 |
 
 ---
 
@@ -228,3 +234,16 @@ pub struct ExportOptions {
 4. **全量工程门禁与独立 Agent 复核**：
    - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo deny check`；
    - 独立复核 Agent 全量走查（最多 2 轮整改闭环）。
+
+## 7. 统一初始化与远程目标
+
+对应 [需求 6、7](requirements.md) 与 [任务 5.1～5.4](tasks.md)。
+
+- `SignInFlow` 在本机部署与可初始化的个人服务中复用初始化选择，默认全新创建。目标绑定已探测地址，切换地址清空授权信息。迁移时隐藏新账号表单，已有服务不显示安装参数。旧版服务未声明 `setupVersion: 1` 时保持原行为。
+- 在目标主机执行 `curl -X POST http://127.0.0.1:8787/api/auth/setup/code`（按实际端口调整，容器内执行）。仅直接回环、无浏览器来源请求可签发，15 分钟内有效，重新签发使前码失效。远程创建管理员通过 `POST /api/auth/setup` 的 `setupCode` 授权，本机创建保持兼容。
+- 桌面通过 stdin 将目标、初始化码和来源交给 `botseat migrate push`。CLI 在暂停源端前调用 `POST /api/auth/setup/prepare`，使用初始化码换取一次上传票据（有效期 1 小时）。CLI 用票据作为临时归档密钥，复用本机或 SSH 导出，通过 `POST /api/auth/setup/import` 上传 tar，禁止重定向。上传不传源端密钥、数据库地址或 SSH 凭据。
+- 目标只接收普通文件及目录，校验路径、清单与内容摘要。持有与首位管理员创建相同的用户表锁，再检查目标为空。恢复资产、工作区和机器人文件，成功后提交数据库并返回原用户名；错误回滚，不覆盖目标已有文件。工作区须可写，容器使用只读挂载时应在迁移前调整挂载或取消复制工作区。远程路径不写本机安装记录。
+- 每次扫描绑定当前连接参数，切换来源或修改连接信息后废弃旧结果。CLI 重新发现并严格匹配来源。优先使用已发布的 PostgreSQL 端口或 SSH 可达的容器地址。无法直连时仅允许在开启暂停后停止运行中的数据库并使用临时桥接。列举、停止失败均中止，停掉的源服务须手动重启。
+- 工作区与机器人文件分别使用 `workspace_digest` 和 `companion_volumes[agent-data].sha256` 记录目录树摘要。上传后先验证，再以 `RestoredFiles` 独占创建目标文件，事务提交前失败按逆序清理新增目录。新建 Docker 目标先检查卷为空，使用禁止覆盖的模式解包。通过 `DockerRestore` 保留本次暂存文件的清理清单，解包出错或事务未提交时删除清单内的文件，按倒序移除空目录。进入导入阶段后不再提供取消，服务端独立执行最终提交，避免连接断开中断提交。
+- 本机部署先准备运行时，将迁移账号写入安装清单后再提交。提交后启动失败或取消时，保留密钥、配置与安装记录，通过 `botseat --dir "<安装目录>" start` 重试启动，无需重做迁移。进度流以 `source_stopped` 报告停掉的源服务（含桥接时停掉的 PostgreSQL），成功和失败页面均保留手动恢复提示。
+- 回归覆盖旧服务器、企业、已初始化服务、错误码与重放、归档损坏、目标冲突、旧账号登录和源端凭据隔离。
