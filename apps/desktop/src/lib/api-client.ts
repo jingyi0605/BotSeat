@@ -1100,6 +1100,8 @@ export interface WorkspaceApi {
   saveModelProvider(provider: ModelProviderItem): Promise<SettingsWorkspaceSnapshot>;
   testModelProvider(providerId: string): Promise<SettingsWorkspaceSnapshot>;
   updateServerRuntime(patch: Partial<ServerRuntimeConfig>): Promise<SettingsWorkspaceSnapshot>;
+  /** Owner-only one-time ticket for an OutcomeGo import that replaces all server data. */
+  prepareOutcomeGoReplace?(input: { copyWorkspace: boolean }): Promise<{ ticket: string }>;
   updateWebProvider(providerId: string, enabled: boolean): Promise<SettingsWorkspaceSnapshot>;
   updateNotificationPrefs(
     patch: Partial<SettingsWorkspaceSnapshot["notifications"]>,
@@ -3975,6 +3977,13 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<SettingsWorkspaceSnapshot>("/api/v0/settings/server-runtime", {
       method: "PATCH",
       body: JSON.stringify(patch),
+    });
+  }
+
+  async prepareOutcomeGoReplace(input: { copyWorkspace: boolean }): Promise<{ ticket: string }> {
+    return this.request<{ ticket: string }>("/api/v0/system/outcomego-import/prepare", {
+      method: "POST",
+      body: JSON.stringify(input),
     });
   }
 

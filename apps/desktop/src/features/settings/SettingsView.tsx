@@ -335,6 +335,7 @@ export function SettingsView({
                   onSettingsChange={setSettings}
                   onNavigateTab={selectTab}
                   onSwitchServer={onSwitchServer}
+                  onSignOut={onSignOut}
                 />
               ) : null}
 

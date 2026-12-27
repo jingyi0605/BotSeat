@@ -317,4 +317,61 @@ describe("OutcomeGoMigrateWizard", () => {
     expect(stages.isConnected).toBe(true);
     expect(screen.getByTestId("migrate-instance-list")).toBeInTheDocument();
   });
+
+  it("replace mode requires typed confirmation and sends the owner ticket to the current server", async () => {
+    const bridge = createMockBridge();
+    const prepareReplace = vi.fn().mockResolvedValue("a".repeat(32));
+    const onMigratedConnect = vi.fn();
+    render(
+      <OutcomeGoMigrateWizard
+        locale="zh-CN"
+        bridge={bridge}
+        embedded
+        targetUrl="http://10.255.0.45:18787"
+        prepareReplace={prepareReplace}
+        onMigratedConnect={onMigratedConnect}
+      />,
+    );
+    await screen.findByTestId("migrate-instance-botseat");
+    expect(screen.getByTestId("migrate-replace-warning")).toBeInTheDocument();
+    expect(screen.queryByLabelText(/初始化码/)).not.toBeInTheDocument();
+    const start = screen.getByRole("button", { name: "清除并导入" });
+    expect(start).toBeDisabled();
+    fireEvent.change(screen.getByTestId("migrate-replace-confirm"), { target: { value: "替" } });
+    expect(start).toBeDisabled();
+    fireEvent.change(screen.getByTestId("migrate-replace-confirm"), { target: { value: "替换" } });
+    expect(start).toBeEnabled();
+    fireEvent.click(start);
+
+    await screen.findByTestId("migrate-complete-card");
+    expect(prepareReplace).toHaveBeenCalledWith(true);
+    const request = vi.mocked(bridge.localMigrateStart!).mock.calls[0][0];
+    expect(request).toMatchObject({
+      targetUrl: "http://10.255.0.45:18787",
+      uploadTicket: "a".repeat(32),
+      setupCode: undefined,
+    });
+    expect(request).not.toHaveProperty("installDir");
+    fireEvent.click(screen.getByRole("button", { name: "使用原账号登录" }));
+    expect(onMigratedConnect).toHaveBeenCalledWith("http://10.255.0.45:18787", "jackson");
+  });
+
+  it("replace mode surfaces a refused owner ticket without starting the migration", async () => {
+    const bridge = createMockBridge();
+    const prepareReplace = vi.fn().mockRejectedValue(new Error("owner_required"));
+    render(
+      <OutcomeGoMigrateWizard
+        locale="en-US"
+        bridge={bridge}
+        embedded
+        targetUrl="https://seat.example"
+        prepareReplace={prepareReplace}
+      />,
+    );
+    await screen.findByTestId("migrate-instance-botseat");
+    fireEvent.change(screen.getByTestId("migrate-replace-confirm"), { target: { value: "REPLACE" } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete and import" }));
+    await screen.findByText(/owner_required/);
+    expect(bridge.localMigrateStart).not.toHaveBeenCalled();
+  });
 });

@@ -503,7 +503,7 @@ export interface MigrationPullSummary {
 }
 
 export type LocalMigrateStartRequest = (
-  | { targetUrl: string; setupCode?: string }
+  | { targetUrl: string; setupCode?: string; uploadTicket?: string }
   | { engine: string; apiPort: number; sandboxProvider: string; installDir?: string }
 ) & {
   sourceKind: "local" | "ssh";

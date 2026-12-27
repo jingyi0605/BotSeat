@@ -111,6 +111,11 @@ export interface AuthContextValue {
   resetToWelcome: () => void;
   setEnterprisePaused: (paused: boolean) => void;
   handleUnauthorized: () => void;
+  /**
+   * Defer automatic sign-out on 401 while an action that intentionally invalidates the session
+   * (replacing server data) still needs to show its result.
+   */
+  holdUnauthorized: (hold: boolean) => void;
   /** Merge profile edits (display name / avatar) into the active session and saved profile. */
   updateSessionUser: (patch: Partial<UserSummary>) => void;
 }
@@ -256,7 +261,12 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
   );
 
   const scope = session?.authScope;
+  const unauthorizedHeldRef = useRef(false);
+  const holdUnauthorized = useCallback((hold: boolean) => {
+    unauthorizedHeldRef.current = hold;
+  }, []);
   const handleUnauthorized = useCallback(() => {
+    if (unauthorizedHeldRef.current) return;
     if (!scope || sessionRef.current?.authScope !== scope) return;
     void endSession("unauthorized");
   }, [endSession, scope]);
@@ -1083,6 +1093,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       resetToWelcome,
       setEnterprisePaused,
       handleUnauthorized,
+      holdUnauthorized,
       updateSessionUser,
     }),
     [
@@ -1108,6 +1119,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       switchServer,
       resetToWelcome,
       handleUnauthorized,
+      holdUnauthorized,
       updateSessionUser,
     ],
   );

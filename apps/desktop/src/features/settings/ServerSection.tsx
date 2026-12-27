@@ -18,6 +18,7 @@ import { OutcomeGoMigrateWizard } from "./OutcomeGoMigrateWizard";
 import { LocalDeployWizard } from "./LocalDeployWizard";
 import { LocalServicesPanel } from "./LocalServicesPanel";
 import { describeHostError } from "./localServiceState";
+import { useOptionalAuth } from "../../stores/auth";
 import { ServerActivityRow } from "./ServerActivityRow";
 import type { SettingsTabId } from "./settingsNavigation";
 import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow, StatusLabel } from "./SettingsUi";
@@ -74,6 +75,8 @@ export interface ServerSectionProps {
   onSettingsChange: (next: SettingsWorkspaceSnapshot) => void;
   onNavigateTab: (tab: SettingsTabId) => void;
   onSwitchServer?: () => void;
+  /** Ends the current session, e.g. after an OutcomeGo import replaced all server data. */
+  onSignOut?: () => void;
 }
 
 export function ServerSection({
@@ -88,6 +91,7 @@ export function ServerSection({
   onSettingsChange,
   onNavigateTab,
   onSwitchServer,
+  onSignOut,
 }: ServerSectionProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const tv = (key: AppMessageKey, vars: Record<string, string | number>) =>
@@ -117,6 +121,22 @@ export function ServerSection({
   const [manualBridgeError, setManualBridgeError] = useState<string | null>(null);
   const [manualBridgeSaved, setManualBridgeSaved] = useState(false);
   const [uninstalled, setUninstalled] = useState<"keep-data" | "purge" | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
+  const holdUnauthorized = useOptionalAuth()?.holdUnauthorized;
+  const prepareOutcomeGoReplace = api?.prepareOutcomeGoReplace?.bind(api);
+  const canImportOutcomeGo =
+    bridge.isDesktop &&
+    !isHostedWeb &&
+    !isEnterprise &&
+    Boolean(serverUrl && prepareOutcomeGoReplace && bridge.localMigrateStart);
+
+  // Replacing server data revokes this session; keep the dialog up to show the result.
+  useEffect(() => {
+    if (!importOpen) return;
+    holdUnauthorized?.(true);
+    return () => holdUnauthorized?.(false);
+  }, [holdUnauthorized, importOpen]);
 
   const checkConnection = useCallback(async () => {
     if (!api?.getSystemVersion) {
@@ -329,6 +349,22 @@ export function ServerSection({
                     label: sandboxLabel(mode),
                   }))}
                 />
+              }
+            />
+          ) : null}
+          {canImportOutcomeGo ? (
+            <SettingsRow
+              title={t("settingsServerImportOutcomeGoLabel")}
+              description={t("settingsServerImportOutcomeGoDesc")}
+              control={
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  data-testid="settings-server-import-outcomego"
+                  onClick={() => setImportOpen(true)}
+                >
+                  {t("settingsServerImportOutcomeGoBtn")}
+                </Button>
               }
             />
           ) : null}
@@ -699,6 +735,40 @@ export function ServerSection({
           {t("settingsServerDeviceDeleteDesc")}
         </p>
       </Modal>
+
+      {canImportOutcomeGo && prepareOutcomeGoReplace ? (
+        <Modal
+          open={importOpen}
+          onOpenChange={(open) => {
+            if (!open && !importBusy) setImportOpen(false);
+          }}
+          title={t("settingsServerImportOutcomeGoLabel")}
+          size="lg"
+          hideClose={importBusy}
+          closeLabel={t("close")}
+        >
+          <OutcomeGoMigrateWizard
+            locale={locale}
+            bridge={bridge}
+            embedded
+            targetUrl={serverUrl}
+            prepareReplace={async (copyWorkspace) => {
+              // Running bots would hold locks on and write into data that is about to be replaced.
+              const busy = await api?.getBusyBots?.().catch(() => null);
+              for (const bot of busy?.bots ?? []) {
+                await api?.stopBot?.(bot.botId);
+              }
+              return (await prepareOutcomeGoReplace({ copyWorkspace })).ticket;
+            }}
+            onBusyChange={setImportBusy}
+            onMigratedConnect={() => {
+              setImportOpen(false);
+              holdUnauthorized?.(false);
+              onSignOut?.();
+            }}
+          />
+        </Modal>
+      ) : null}
     </div>
   );
 }
