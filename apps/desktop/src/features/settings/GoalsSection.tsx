@@ -1,5 +1,4 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { CalendarSubscriptions } from "../../components/CalendarSubscriptions";
 import { Plus, Trash2 } from "lucide-react";
 import { Badge, Button, Select, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
@@ -13,7 +12,6 @@ import type {
   TaskPolicyValue,
 } from "../../lib/types";
 import { TASK_POLICY_FIELDS, type TaskPolicyFieldSpec, type TaskPolicyGroupKey } from "./goalPolicyMeta";
-import { ExternalCalendarOverlayRow } from "./ExternalCalendarOverlayRow";
 import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow } from "./SettingsUi";
 
 function overrideToString(val: FeatureModelOverride | string | null | undefined): string {
@@ -532,13 +530,6 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
               </div>
             </form>
           ) : null}
-        </SettingsGroup>
-
-        {/* 5. Calendar (iCal Feeds, CalDAV Sync Accounts & External Google Calendar Overlay) */}
-        <SectionLabel>{t("settingsGoalsGroupCalendar")}</SectionLabel>
-        {api && <CalendarSubscriptions api={api} locale={locale} disabled={disabled} />}
-        <SettingsGroup>
-          <ExternalCalendarOverlayRow api={api} locale={locale} disabled={disabled} />
         </SettingsGroup>
       </fieldset>
     </div>

@@ -1,6 +1,8 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { OutcomesView } from "../features/outcomes/OutcomesView";
+import { GoalsSection } from "../features/settings/GoalsSection";
+import { TooltipProvider } from "../components/ui";
 import { CalendarSubscriptions } from "../components/CalendarSubscriptions";
 import { HttpWorkspaceApi } from "../lib/api-client";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
@@ -63,6 +65,24 @@ describe("Goal connections", () => {
     expect(button("Tomorrow")).toBeDisabled();
     expect(button("Custom")).toBeEnabled();
   });
+  it("keeps calendar controls and requests out of general goal settings", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const feeds = vi.spyOn(api, "listCalendarFeeds");
+    const accounts = vi.spyOn(api, "listCalendarSyncAccounts");
+    const plugins = vi.spyOn(api, "getPluginManagement");
+    render(
+      <TooltipProvider>
+        <GoalsSection api={api} locale="en-US" isEnterprise={false} bots={[]} />
+      </TooltipProvider>,
+    );
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Enable goal management for bots" })).toBeEnabled());
+    expect(screen.getByText("Auto-accept rules")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Subscription name")).toBeNull();
+    expect(screen.queryByText("External Google Calendar overlay")).toBeNull();
+    expect(feeds).not.toHaveBeenCalled();
+    expect(accounts).not.toHaveBeenCalled();
+    expect(plugins).not.toHaveBeenCalled();
+  });
   it("opens subscriptions inside the calendar, reveals the issued link once and confirms changes", async () => {
     const feed = { id: "first", name: "Travel", created_at: new Date().toISOString() };
     let exists = false;
@@ -70,6 +90,7 @@ describe("Goal connections", () => {
     const api = http(async (url, init) => {
       const path = new URL(String(url)).pathname;
       if (path.endsWith("/sync-accounts")) return Response.json({ accounts: [] });
+      if (path.endsWith("/plugin-management")) return Response.json({ connections: [] });
       if (path.includes("/outcomes")) return Response.json({ items: [] });
       if (!init?.method) return Response.json({ feeds: exists ? [feed] : [] });
       writes.push(init.method + " " + path);
@@ -79,10 +100,13 @@ describe("Goal connections", () => {
     render(
       <OutcomesView initialTab="goalCalendar" api={api} locale="en-US" enterprisePaused={false} />,
     );
-    const trigger = button("Calendar subscriptions");
+    const trigger = button("Calendar settings");
     fireEvent.click(trigger);
-    const dialog = screen.getByRole("dialog", { name: "Calendar subscriptions" });
+    const dialog = screen.getByRole("dialog", { name: "Calendar settings" });
     expect(dialog).toHaveClass("bs-dialog", "go-modal");
+    expect(within(dialog).getByText("iCal subscription feeds")).toBeInTheDocument();
+    expect(within(dialog).getByText("CalDAV sync accounts")).toBeInTheDocument();
+    expect(within(dialog).getByLabelText("External Google Calendar overlay")).toHaveTextContent("Off");
     await typeName();
     fireEvent.click(button("New feed"));
     const url = baseUrl + "/calendar/feed/example.ics";

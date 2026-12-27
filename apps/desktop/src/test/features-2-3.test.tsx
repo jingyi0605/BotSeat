@@ -230,10 +230,11 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     await screen.findByTestId("settings-computer-panel");
     expect(screen.getAllByText("本地尚未实现").length).toBeGreaterThan(0);
 
-    // Goals tab mounts 26 policy fields + external calendar unimplemented annotation
+    // Calendar controls live in the Calendar tab's settings dialog.
     fireEvent.click(screen.getByTestId("settings-tab-goals"));
-    await screen.findByTestId("settings-goals-panel");
-    expect(screen.getAllByText("本地尚未实现").length).toBeGreaterThan(0);
+    const goals = await screen.findByTestId("settings-goals-panel");
+    expect(goals).toHaveTextContent("自动采纳规则");
+    expect(goals).not.toHaveTextContent(/日历|CalDAV|iCal/);
 
     // Providers tab mounts Search & Fetch overview
     fireEvent.click(screen.getByTestId("settings-tab-providers"));

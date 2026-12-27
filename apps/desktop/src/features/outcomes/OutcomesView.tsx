@@ -16,7 +16,6 @@ import {
   Target,
   X,
 } from "lucide-react";
-import { SubscriptionDialog } from "../../components/CalendarSubscriptions";
 import { Button, Select, Spinner } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
@@ -32,6 +31,7 @@ import {
 } from "./GoalDashboard";
 import { PluginCards, usePluginActivity } from "./PluginActivity";
 import { AllRecords } from "./AllRecords";
+import { CalendarSettingsDialog } from "./CalendarSettingsDialog";
 import { GoalCalendar } from "./GoalCalendar";
 import { GoalRichContext, type GoalPreview } from "./GoalRichText";
 import { Detail, goalStage } from "./GoalDetail";
@@ -377,8 +377,8 @@ export function OutcomesView({
         ]}
         onValueChange={setKind}
       />
-      {tab === "goalCalendar" && api?.listCalendarFeeds && (
-        <SubscriptionDialog
+      {tab === "goalCalendar" && api && (
+        <CalendarSettingsDialog
           api={api}
           locale={locale}
           disabled={enterprisePaused}

@@ -62,7 +62,7 @@ export function GoalCalendar({
   ctx: GoalContext;
   tools?: ReactNode;
   loading?: boolean;
-  /** Enables the read-only Google Calendar overlay (Settings > Goals). */
+  /** Enables the read-only Google Calendar overlay. */
   api?: WorkspaceApi | null;
 }) {
   const { locale, now, open } = ctx;

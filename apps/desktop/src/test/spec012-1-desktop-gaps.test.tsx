@@ -20,13 +20,11 @@ import {
 } from "../features/chat/MessageReactions";
 import { ServerActivityRow } from "../features/settings/ServerActivityRow";
 import { LocationSharingRow } from "../features/settings/LocationSharingRow";
-import { ExternalCalendarOverlayRow } from "../features/settings/ExternalCalendarOverlayRow";
+import { OutcomesView } from "../features/outcomes/OutcomesView";
+import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import { createPluginTemplate } from "../features/plugins/PluginStudio";
 import { catalogEntries } from "../features/plugins/PluginSourcesPanel";
-import {
-  EXTERNAL_CALENDAR_STORAGE_KEY,
-  readExternalCalendarSelection,
-} from "../features/outcomes/external-calendar";
+import { readExternalCalendarSelection } from "../features/outcomes/external-calendar";
 import { BotSeatApiError, type WorkspaceApi } from "../lib/api-client";
 import type { HostBridge } from "../lib/host-bridge";
 import type { ChatMessage } from "../lib/types";
@@ -508,8 +506,9 @@ describe("Spec 012.1 — ExternalCalendarOverlayRow", () => {
     });
   });
 
-  it("loads ready google-calendar connections and persists primary calendar selection", async () => {
-    const api = {
+  it("applies the primary calendar and persists overlay changes from Calendar settings", async () => {
+    const api = Object.assign(new DemoWorkspaceApi("personal"), {
+      listExternalCalendarEvents: vi.fn().mockResolvedValue({ items: [] }),
       getPluginManagement: vi.fn().mockResolvedValue({
         installations: [],
         connections: [
@@ -533,14 +532,17 @@ describe("Spec 012.1 — ExternalCalendarOverlayRow", () => {
           { id: "work@example.com", name: "Work", primary: false },
         ],
       }),
-    } as unknown as WorkspaceApi;
-
-    localStorage.setItem(
-      EXTERNAL_CALENDAR_STORAGE_KEY,
-      JSON.stringify({ connectionId: "conn-gcal-1", calendarId: "", busyOnly: false }),
+    });
+    render(
+      <OutcomesView initialTab="goalCalendar" api={api} locale="en-US" enterprisePaused={false} />,
     );
-
-    render(<ExternalCalendarOverlayRow api={api} locale="en-US" />);
+    const trigger = screen.getByRole("button", { name: "Calendar settings" });
+    expect(api.getPluginManagement).not.toHaveBeenCalled();
+    fireEvent.click(trigger);
+    const account = screen.getByRole("combobox", { name: "External Google Calendar overlay" });
+    await waitFor(() => expect(account).toBeEnabled());
+    fireEvent.click(account);
+    fireEvent.click(await screen.findByRole("option", { name: "Alice Google" }));
     await waitFor(() => {
       expect(api.listExternalCalendars).toHaveBeenCalledWith("conn-gcal-1");
       expect(readExternalCalendarSelection()).toEqual({
@@ -549,6 +551,17 @@ describe("Spec 012.1 — ExternalCalendarOverlayRow", () => {
         busyOnly: false,
       });
     });
+    fireEvent.click(screen.getByRole("combobox", { name: "Calendar to overlay" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Work" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Show as busy only" }));
+    await waitFor(() => expect(api.listExternalCalendarEvents).toHaveBeenLastCalledWith(
+      expect.objectContaining({ connectionId: "conn-gcal-1", calendarId: "work@example.com", busyOnly: true }),
+    ));
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(trigger).toHaveFocus());
+    fireEvent.click(trigger);
+    await waitFor(() => expect(screen.getByLabelText("Calendar to overlay")).toHaveTextContent("Work"));
+    expect(screen.getByRole("switch", { name: "Show as busy only" })).toBeChecked();
   });
 });
 

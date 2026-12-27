@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Select, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
@@ -8,17 +8,36 @@ import {
   readExternalCalendarSelection,
   saveExternalCalendarSelection,
   type ExternalCalendarSelection,
-} from "../outcomes/external-calendar";
-import { SettingsRow } from "./SettingsUi";
+} from "./external-calendar";
 
 const NONE_VALUE = "__none__";
+
+function OverlayRow({
+  title,
+  description,
+  control,
+}: {
+  title: string;
+  description: string;
+  control: ReactNode;
+}) {
+  return (
+    <div className="bs-settings-row flex-wrap">
+      <div className="min-w-0 flex-1 basis-60">
+        <strong>{title}</strong>
+        <p className="text-caption text-[var(--text-secondary)]">{description}</p>
+      </div>
+      {control}
+    </div>
+  );
+}
 
 export function ExternalCalendarOverlayRow({
   api,
   locale,
   disabled,
 }: {
-  api: WorkspaceApi | null | undefined;
+  api: WorkspaceApi;
   locale: Locale;
   disabled?: boolean;
 }) {
@@ -38,7 +57,7 @@ export function ExternalCalendarOverlayRow({
   };
 
   useEffect(() => {
-    if (!api?.getPluginManagement) return;
+    if (!api.getPluginManagement) return;
     let cancelled = false;
     setLoadingAccounts(true);
     api
@@ -62,7 +81,7 @@ export function ExternalCalendarOverlayRow({
   }, [api]);
 
   useEffect(() => {
-    if (!api?.listExternalCalendars || !selection.connectionId) {
+    if (!api.listExternalCalendars || !selection.connectionId) {
       setCalendars([]);
       setError(null);
       return;
@@ -136,8 +155,8 @@ export function ExternalCalendarOverlayRow({
   }));
 
   return (
-    <>
-      <SettingsRow
+    <section className="bs-settings-group mt-4 text-body-sm">
+      <OverlayRow
         title={t("settingsGoalsCalendarExternalTitle")}
         description={
           connections.length === 0 && !loadingAccounts && !selection.connectionId
@@ -146,7 +165,7 @@ export function ExternalCalendarOverlayRow({
         }
         control={
           <Select
-            disabled={disabled || loadingAccounts || !api}
+            disabled={disabled || loadingAccounts}
             aria-label={t("settingsGoalsCalendarExternalTitle")}
             value={selection.connectionId || NONE_VALUE}
             onValueChange={handleAccountChange}
@@ -158,7 +177,7 @@ export function ExternalCalendarOverlayRow({
       />
       {selection.connectionId ? (
         <>
-          <SettingsRow
+          <OverlayRow
             title={t("settingsGoalsCalendarExternalPickLabel")}
             description={
               error
@@ -183,7 +202,7 @@ export function ExternalCalendarOverlayRow({
               />
             }
           />
-          <SettingsRow
+          <OverlayRow
             title={t("settingsGoalsCalendarBusyOnlyTitle")}
             description={t("settingsGoalsCalendarBusyOnlyDesc")}
             control={
@@ -197,6 +216,6 @@ export function ExternalCalendarOverlayRow({
           />
         </>
       ) : null}
-    </>
+    </section>
   );
 }

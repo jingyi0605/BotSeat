@@ -75,7 +75,7 @@ export function offsetIso(date: Date): string {
 
 /**
  * Fetch the selected Google calendar for `[from, to)`; refreshes when the selection changes
- * in Settings > Goals. Failures surface as `unavailable` and never hide BotSeat items.
+ * in Calendar settings. Failures surface as `unavailable` and never hide BotSeat items.
  */
 export function useExternalCalendarOverlay(
   api: WorkspaceApi | null | undefined,
