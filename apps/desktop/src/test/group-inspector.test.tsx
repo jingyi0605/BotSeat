@@ -77,6 +77,44 @@ it.each(["workspace-inspector", "inspector-mobile-drawer"])(
   },
 );
 
+it.each([
+  ["floats", "(max-width: 1416.98px)", "inspector-mobile-drawer"],
+  ["docks", "none", "workspace-inspector"],
+])(
+  "%s the inspector on a desktop-width window depending on whether the chat column still fits",
+  async (_label, squeezedQuery, panelId) => {
+    // Only the "docked inspector would squeeze the chat column" query matches: the window is
+    // wider than the drawer breakpoint, yet too narrow for sidebar + 760px column + inspector.
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === squeezedQuery || query.includes("min-width: 768px"),
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    const { unmount } = render(
+      <TooltipProvider>
+        <AuthProvider>
+          <DemoLogin />
+          <WorkspaceProvider>
+            <WorkspaceShell locale="en-US" appearance="dark" accent="black"
+              glassDisabled={false} glassBackend="liquid-glass" desktopHost
+              onChangeLocale={vi.fn()} onChangeAppearance={vi.fn()}
+              onChangeAccent={vi.fn()} onToggleGlassDisabled={vi.fn()} />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+    fireEvent.click(await screen.findByTestId("chat-bot-pill"));
+    expect(await screen.findByTestId(panelId)).toBeTruthy();
+    expect(
+      screen.queryByTestId(
+        panelId === "workspace-inspector" ? "inspector-mobile-drawer" : "workspace-inspector",
+      ),
+    ).toBeNull();
+    unmount();
+  },
+);
+
 it("requests the selected group's schedules, history and library", async () => {
   const fetchImpl = vi.fn(async (url: RequestInfo | URL) => {
     if (String(url).endsWith("/library")) return Response.json({ items: [{ id: "1", fileName: "group.pdf" }] });

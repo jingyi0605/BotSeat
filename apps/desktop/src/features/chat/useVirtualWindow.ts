@@ -101,8 +101,14 @@ export function computeVirtualWindow({
   return { start, end, padTop, padBottom, totalHeight, offsets };
 }
 
+/**
+ * Last measured height per row. Heights survive column width changes (a pane slide re-wraps the
+ * transcript): an old-width height is a far better estimate than the default, mounted rows
+ * re-measure right away, and off-screen rows correct themselves (with scroll compensation)
+ * when they mount. Dropping the cache instead collapsed the content above the viewport and
+ * threw a reader who had scrolled up to the bottom.
+ */
 interface HeightCache {
-  width: number;
   heights: Map<string, number>;
 }
 
@@ -111,7 +117,7 @@ const conversationHeightCaches = new Map<string, HeightCache>();
 function getHeightCache(conversationKey: string): HeightCache {
   let cache = conversationHeightCaches.get(conversationKey);
   if (!cache) {
-    cache = { width: 0, heights: new Map() };
+    cache = { heights: new Map() };
     conversationHeightCaches.set(conversationKey, cache);
     if (conversationHeightCaches.size > 20) {
       const oldest = conversationHeightCaches.keys().next().value;
@@ -182,6 +188,9 @@ export function useVirtualWindow({
   });
   const isStuckRef = useRef(isStuckToBottom);
   isStuckRef.current = isStuckToBottom;
+  // Latest scroll metrics live in refs: scrolling only re-renders when the rendered range changes.
+  const scrollTopRef = useRef(0);
+  const viewportHeightRef = useRef(800);
 
   const sizeAt = useCallback(
     (index: number) => {
@@ -204,20 +213,16 @@ export function useVirtualWindow({
     let rafId: number | null = null;
     const readViewport = () => {
       rafId = null;
-      const w = el.clientWidth;
-      if (w > 0 && cache.width > 0 && Math.abs(cache.width - w) > 2) {
-        cache.heights.clear();
-        setMeasureVersion((v) => v + 1);
-      }
-      if (w > 0) cache.width = w;
-
       const nextTop = el.scrollTop;
       const nextHeight = el.clientHeight || 800;
-      setViewport((prev) =>
-        Math.abs(prev.scrollTop - nextTop) < 1 && Math.abs(prev.height - nextHeight) < 1
-          ? prev
-          : { scrollTop: nextTop, height: nextHeight },
-      );
+      const heightChanged = Math.abs(viewportHeightRef.current - nextHeight) >= 1;
+      scrollTopRef.current = nextTop;
+      viewportHeightRef.current = nextHeight;
+      const next = computeRangeRef.current(nextTop, nextHeight);
+      const current = rangeRef.current;
+      if (heightChanged || next.start !== current.start || next.end !== current.end) {
+        setViewport({ scrollTop: nextTop, height: nextHeight });
+      }
     };
 
     const schedule = () => {
@@ -303,23 +308,12 @@ export function useVirtualWindow({
     }
   }, [active, measureVersion, scrollElementRef]);
 
-  const computed = useMemo<VirtualWindowResult>(() => {
-    void measureVersion;
-    if (!active) {
-      return {
-        start: 0,
-        end: count,
-        padTop: 0,
-        padBottom: 0,
-        totalHeight: 0,
-        offsets: [],
-      };
-    }
+  const computeRange = (scrollTop: number, viewportHeight: number): VirtualWindowResult => {
     const followBottom = Boolean(isStuckRef.current?.()) && forcedIndex === null;
     const base = computeVirtualWindow({
       count,
-      scrollTop: viewport.scrollTop,
-      viewportHeight: viewport.height,
+      scrollTop,
+      viewportHeight,
       overscanItems,
       sizeAt,
       followBottom,
@@ -338,7 +332,25 @@ export function useVirtualWindow({
       };
     }
     return base;
-  }, [active, count, forcedIndex, measureVersion, overscanItems, sizeAt, viewport.height, viewport.scrollTop]);
+  };
+  const computeRangeRef = useRef(computeRange);
+  computeRangeRef.current = computeRange;
+
+  const computed = useMemo<VirtualWindowResult>(() => {
+    void measureVersion;
+    void viewport;
+    if (!active) {
+      return {
+        start: 0,
+        end: count,
+        padTop: 0,
+        padBottom: 0,
+        totalHeight: 0,
+        offsets: [],
+      };
+    }
+    return computeRangeRef.current(scrollTopRef.current, viewportHeightRef.current);
+  }, [active, count, forcedIndex, measureVersion, overscanItems, sizeAt, viewport]);
 
   rangeRef.current = computed;
 

@@ -120,7 +120,13 @@ export function useStickToBottom(): StickToBottom {
     if (!stuckRef.current) return;
     const el = scrollElRef.current;
     if (!el) return;
-    if (typeof window.requestAnimationFrame !== "function" || prefersReducedMotion()) {
+    // A side pane is sliding and the column re-wrapped: the height change is layout, not new
+    // content, so stay glued to the bottom instead of visibly easing toward it.
+    if (
+      typeof window.requestAnimationFrame !== "function" ||
+      prefersReducedMotion() ||
+      el.closest("[data-chat-reflow]")
+    ) {
       jump();
       return;
     }

@@ -2365,7 +2365,7 @@ export function ChatView({
       {/* Multi-Bot Relay & Branch Stop Bar */}
       {activeDetail?.relay && (
         <div className="px-5 pt-3">
-          <div className="max-w-[760px] mx-auto rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="max-w-[var(--bs-chat-max,760px)] mx-auto rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               <StatusDot tone={activeDetail.relay.active ? "success" : "neutral"} pulse={activeDetail.relay.active} />
               <div className="min-w-0">
@@ -2407,7 +2407,7 @@ export function ChatView({
           if (contextMenu) setContextMenu(null);
         }}
       >
-        <div ref={stickToBottom.contentRef} className="max-w-[760px] mx-auto space-y-5">
+        <div ref={stickToBottom.contentRef} data-chat-column="" className="max-w-[var(--bs-chat-max,760px)] mx-auto space-y-5">
           {/* Group Goal & Group Tasks Board */}
           {activeDetail?.groupGoal && (
             <Card accentStripe="info" className="p-4 space-y-3" data-testid="group-goal-board">
@@ -2820,14 +2820,14 @@ export function ChatView({
       >
         {stop.notice}
         {attachError && (
-          <div className="max-w-[760px] mx-auto pointer-events-auto">
+          <div className="max-w-[var(--bs-chat-max,760px)] mx-auto pointer-events-auto">
             <Banner tone="danger" icon={<AlertTriangle strokeWidth={1.75} />}>
               {attachError}
             </Banner>
           </div>
         )}
 
-        <div className="max-w-[760px] mx-auto bs-composer-glass px-3.5 py-2 space-y-2">
+        <div className="max-w-[var(--bs-chat-max,760px)] mx-auto bs-composer-glass px-3.5 py-2 space-y-2">
           {/* Inline @ Skill & Bot Mention Popover */}
           {mentionQuery !== null && (
             <div
@@ -3158,7 +3158,7 @@ export function ChatView({
             )
           }
         >
-          <div className="max-w-[760px] mx-auto bs-transcript">
+          <div className="max-w-[var(--bs-chat-max,760px)] mx-auto bs-transcript">
             {exchangeMessages.map((msg, index) => (
               <Fragment key={msg.id}>
                 {shouldShowIdleGapTimestamp(exchangeMessages[index - 1]?.createdAt, msg.createdAt) && (

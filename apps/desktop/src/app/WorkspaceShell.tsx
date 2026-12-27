@@ -6,12 +6,14 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type CSSProperties,
   type FormEvent,
   type MouseEvent,
+  type RefObject,
 } from "react";
 import calendarLogo from "../assets/apps/google-calendar.svg?url";
 import notionLogo from "../assets/apps/notion.svg?url";
@@ -122,6 +124,7 @@ import {
 } from "../lib/shortcuts";
 import { dockAvatarDataUrl } from "../lib/dock-avatars";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
+import { syncGlassRegions, type GlassRegionSpec } from "../lib/glass";
 import type { BotSummary, InspectorTarget, PreviewDocumentTarget } from "../lib/types";
 import { useAuth } from "../stores/auth";
 import { DurableSendProvider, useDurableSend, type IncomingAttachmentFile } from "../stores/durable-send";
@@ -242,6 +245,10 @@ export function formatRosterTime(iso: string | null | undefined, locale: Locale,
   return zh ? `${years}年前` : `${years}y ago`;
 }
 
+/** Native glass strip widths: docked pane width plus margin so the strip edge stays under the opaque canvas. */
+const NATIVE_SIDEBAR_GLASS_WIDTH = 280;
+const NATIVE_INSPECTOR_GLASS_WIDTH = 384;
+
 /**
  * Manages mount + enter/exit visual presence so sidebars animate smoothly on open
  * and close, while staying unmounted when collapsed (avoiding hidden focus targets
@@ -292,6 +299,150 @@ function usePresence(open: boolean, exitDurationMs = 340) {
   }, [open, exitDurationMs]);
 
   return { mounted, shown };
+}
+
+/**
+ * Viewports where a docked inspector would squeeze the 760px chat column (760 + 2x20 stream
+ * padding + 1px canvas border + 360px inspector = 1161px, plus the 256px docked sidebar).
+ */
+const INSPECTOR_FLOAT_QUERY_WITH_SIDEBAR = "(max-width: 1416.98px)";
+const INSPECTOR_FLOAT_QUERY_WITHOUT_SIDEBAR = "(max-width: 1160.98px)";
+
+function matchesMedia(query: string): boolean {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia(query).matches
+    : false;
+}
+
+/** Main canvas width taken by each docked pane (see `.bs-sidebar-shell` / `.bs-inspector-shell`). */
+const DOCKED_SIDEBAR_WIDTH = 256;
+const DOCKED_INSPECTOR_WIDTH = 360; // border-box: the 1px border is inside the 360px
+/** Slide duration (`--duration-slide`) plus the two-frame `usePresence` enter delay and slack. */
+const PANE_SLIDE_MS = 400;
+/**
+ * How long after the slide the transcript keeps pinning instantly: rich blocks (HTML preview
+ * iframes, charts) report their new heights for the new width a few hundred ms later.
+ */
+const REFLOW_SETTLE_MS = 450;
+
+/**
+ * Runs `change` (which re-wraps the chat column) without moving what the reader sees: a
+ * transcript pinned to the bottom stays pinned, otherwise the message at the top of the
+ * viewport keeps its position. WebKit has no CSS scroll anchoring to do this for us.
+ */
+function keepChatScrollAnchor(column: HTMLElement, scroller: HTMLElement, change: () => void) {
+  const atBottom = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2;
+  let anchor: Element | null = null;
+  let anchorTop = 0;
+  // Long (windowed) transcripts already compensate for rows resizing above the viewport.
+  const windowed = column.querySelector('[data-virtualized="true"]') !== null;
+  if (!atBottom && !windowed) {
+    const viewTop = scroller.getBoundingClientRect().top;
+    const rows = column.querySelectorAll(".bs-transcript > :not([data-virtual-pad])");
+    for (const row of Array.from(rows.length > 0 ? rows : column.children)) {
+      const rect = row.getBoundingClientRect();
+      if (rect.height > 0 && rect.bottom > viewTop) {
+        anchor = row;
+        anchorTop = rect.top;
+        break;
+      }
+    }
+  }
+  change();
+  if (atBottom) {
+    scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+  } else if (anchor?.isConnected) {
+    scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+  }
+}
+
+/**
+ * While a docked pane slides in or out, the main canvas width animates every frame. Left alone,
+ * the chat column follows it and re-wraps (and re-lays out) the whole transcript each frame,
+ * which is what drops frames. Holding the column at the narrower of its start and end widths
+ * for the slide makes the text wrap once (at the start when narrowing, at the end when
+ * widening) while the panes still animate.
+ */
+function useChatColumnWidthLock(
+  mainRef: RefObject<HTMLElement | null>,
+  sidebarOpen: boolean,
+  sidebarDocked: boolean,
+  inspectorOpen: boolean,
+  inspectorDocked: boolean,
+) {
+  const prevRef = useRef({ sidebarOpen, inspectorOpen });
+  const timerRef = useRef(0);
+  const settleTimerRef = useRef(0);
+  // While a lock is held: the lock width and the column's available width once all slides end.
+  const lockRef = useRef<{ width: number; endAvailable: number } | null>(null);
+  useLayoutEffect(() => {
+    const prev = prevRef.current;
+    prevRef.current = { sidebarOpen, inspectorOpen };
+    // `delta`: change of the main canvas width between the slides' end states.
+    // `measuredDelta`: the same from the panes' current widths. A pane that just mounted in its
+    // closed state already takes its 1px border, so this is what the column actually gains or
+    // loses from here.
+    let delta = 0;
+    let measuredDelta = 0;
+    const paneWidth = (selector: string) =>
+      document.querySelector(selector)?.getBoundingClientRect().width ?? 0;
+    if (sidebarDocked && prev.sidebarOpen !== sidebarOpen) {
+      const now = paneWidth(".bs-sidebar-shell");
+      delta += sidebarOpen ? -DOCKED_SIDEBAR_WIDTH : DOCKED_SIDEBAR_WIDTH;
+      measuredDelta += sidebarOpen ? now - DOCKED_SIDEBAR_WIDTH : now;
+    }
+    if (inspectorDocked && prev.inspectorOpen !== inspectorOpen) {
+      const now = paneWidth('[data-testid="workspace-inspector"]');
+      delta += inspectorOpen ? -DOCKED_INSPECTOR_WIDTH : DOCKED_INSPECTOR_WIDTH;
+      measuredDelta += inspectorOpen ? now - DOCKED_INSPECTOR_WIDTH : now;
+    }
+    const main = mainRef.current;
+    if (delta === 0 || !main) return;
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    const column = main.querySelector<HTMLElement>("[data-chat-column]");
+    const scroller = column?.parentElement;
+    if (!column || !scroller) return;
+    let current: number;
+    let endAvailable: number;
+    if (lockRef.current) {
+      // Toggled again mid-slide: measured widths are mid-animation (and already clamped), so
+      // chain from the previous slide's end state instead.
+      current = lockRef.current.width;
+      endAvailable = lockRef.current.endAvailable + delta;
+    } else {
+      const style = window.getComputedStyle(scroller);
+      const available =
+        scroller.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      current = column.getBoundingClientRect().width;
+      endAvailable = available + measuredDelta;
+    }
+    // Exactly the end-state width, so releasing the lock changes nothing.
+    const lock = Math.max(0, Math.min(current, endAvailable));
+    lockRef.current = { width: lock, endAvailable };
+    // While set, `useStickToBottom` pins instantly instead of easing toward the new bottom.
+    main.dataset.chatReflow = "";
+    keepChatScrollAnchor(column, scroller, () => {
+      main.style.setProperty("--bs-chat-max", `${lock}px`);
+    });
+    window.clearTimeout(timerRef.current);
+    window.clearTimeout(settleTimerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      lockRef.current = null;
+      keepChatScrollAnchor(column, scroller, () => {
+        main.style.removeProperty("--bs-chat-max");
+      });
+      settleTimerRef.current = window.setTimeout(() => {
+        delete main.dataset.chatReflow;
+      }, REFLOW_SETTLE_MS);
+    }, PANE_SLIDE_MS);
+  }, [mainRef, sidebarOpen, sidebarDocked, inspectorOpen, inspectorDocked]);
+  useEffect(
+    () => () => {
+      window.clearTimeout(timerRef.current);
+      window.clearTimeout(settleTimerRef.current);
+    },
+    [],
+  );
 }
 
 /**
@@ -869,6 +1020,79 @@ export function WorkspaceShell({
     query.addEventListener?.("change", onChange);
     return () => query.removeEventListener?.("change", onChange);
   }, []);
+  // Docking the inspector takes 360px from the main canvas. When the chat column (760px plus
+  // the stream's 2x20px padding and the canvas' 1px border) still fits next to it, dock it: the
+  // column only re-centers. Otherwise float it over the chat like the narrow-window drawer, so
+  // the transcript never re-wraps. The left sidebar state is the one at the time the inspector
+  // opened; toggling the sidebar while it is open does not swap (and remount) the inspector.
+  const [dockedInspectorFits, setDockedInspectorFits] = useState(() => ({
+    withSidebar: !matchesMedia(INSPECTOR_FLOAT_QUERY_WITH_SIDEBAR),
+    withoutSidebar: !matchesMedia(INSPECTOR_FLOAT_QUERY_WITHOUT_SIDEBAR),
+  }));
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const withSidebar = window.matchMedia(INSPECTOR_FLOAT_QUERY_WITH_SIDEBAR);
+    const withoutSidebar = window.matchMedia(INSPECTOR_FLOAT_QUERY_WITHOUT_SIDEBAR);
+    const onChange = () =>
+      setDockedInspectorFits({
+        withSidebar: !withSidebar.matches,
+        withoutSidebar: !withoutSidebar.matches,
+      });
+    onChange();
+    withSidebar.addEventListener?.("change", onChange);
+    withoutSidebar.addEventListener?.("change", onChange);
+    return () => {
+      withSidebar.removeEventListener?.("change", onChange);
+      withoutSidebar.removeEventListener?.("change", onChange);
+    };
+  }, []);
+  const [inspectorSidebarOpen, setInspectorSidebarOpen] = useState(!sidebarCollapsed);
+  useEffect(() => {
+    if (!inspectorPresence.mounted) setInspectorSidebarOpen(!sidebarCollapsed);
+  }, [inspectorPresence.mounted, sidebarCollapsed]);
+  const inspectorFloating =
+    inspectorNarrow ||
+    !(inspectorSidebarOpen ? dockedInspectorFits.withSidebar : dockedInspectorFits.withoutSidebar);
+  // Native glass only shows through the transparent sidebar (and the docked inspector while it
+  // fades); the opaque canvas hides the rest. Limit the native sheet to those strips so the
+  // window server stops re-rendering a full-window Liquid Glass layer every frame.
+  const nativeGlassActive =
+    desktopHost && !glassDisabled && (glassBackend === "liquid-glass" || glassBackend === "visual-effect");
+  const inspectorDockedGlass = inspectorPresence.mounted && activeSection === "chat" && !inspectorFloating;
+  const mainCanvasRef = useRef<HTMLElement | null>(null);
+  const [sidebarDocked, setSidebarDocked] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 768px)").matches
+      : true,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const query = window.matchMedia("(min-width: 768px)");
+    const onChange = () => setSidebarDocked(query.matches);
+    onChange();
+    query.addEventListener?.("change", onChange);
+    return () => query.removeEventListener?.("change", onChange);
+  }, []);
+  useEffect(() => {
+    if (!nativeGlassActive) return;
+    const height = window.innerHeight;
+    const regions: GlassRegionSpec[] = [
+      { id: "sidebar", x: 0, y: 0, width: NATIVE_SIDEBAR_GLASS_WIDTH, height },
+    ];
+    if (inspectorDockedGlass) {
+      const width = Math.min(NATIVE_INSPECTOR_GLASS_WIDTH, window.innerWidth);
+      regions.push({ id: "inspector", x: window.innerWidth - width, y: 0, width, height });
+    }
+    void syncGlassRegions(regions).catch(() => undefined);
+  }, [nativeGlassActive, inspectorDockedGlass]);
+  useEffect(() => {
+    if (!nativeGlassActive) return;
+    return () => {
+      void syncGlassRegions([
+        { id: "window_frame", x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
+      ]).catch(() => undefined);
+    };
+  }, [nativeGlassActive]);
   // Single source of truth for the footer "Connect apps" pill: drives both the
   // pill expansion and hiding the account text, so the two never desync.
   const [connectHover, setConnectHover] = useState(false);
@@ -1502,6 +1726,13 @@ export function WorkspaceShell({
 
   const chat: InspectorTarget | null = group ?? selectedBot;
   const inspector = group ?? activityBot;
+  useChatColumnWidthLock(
+    mainCanvasRef,
+    !sidebarCollapsed,
+    sidebarDocked,
+    inspectorOpen && inspector !== null,
+    activeSection === "chat" && !inspectorFloating,
+  );
   const inspectorBody = inspector ? (
     <BotInspector
       api={api}
@@ -2056,6 +2287,7 @@ export function WorkspaceShell({
 
       {/* Main Borderless Canvas */}
       <section
+        ref={mainCanvasRef}
         data-sidebar-collapsed={!sidebarPresence.shown ? "true" : "false"}
         className="flex-1 min-w-0 bs-workspace-main flex flex-col relative"
       >
@@ -2368,10 +2600,11 @@ export function WorkspaceShell({
         ) : null}
       </section>
 
-      {/* Right-side Inspector: docked on >=1024px, floating overlay drawer on narrow/mobile viewports */}
+      {/* Right-side Inspector: docked when the chat column still fits beside it, otherwise a
+          floating drawer over the chat (always on narrow/mobile viewports) */}
       {inspectorPresence.mounted && activeSection === "chat" && inspectorBody && (
         <>
-          {inspectorNarrow ? (
+          {inspectorFloating ? (
             <aside
               data-testid="inspector-mobile-drawer"
               data-state={inspectorPresence.shown ? "open" : "closed"}

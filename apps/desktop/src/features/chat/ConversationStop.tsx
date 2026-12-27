@@ -136,7 +136,7 @@ export function useConversationStop({
   };
 
   const notice = state && !pending && (
-    <div className="max-w-[760px] mx-auto pointer-events-auto" role="status">
+    <div className="max-w-[var(--bs-chat-max,760px)] mx-auto pointer-events-auto" role="status">
       <Banner tone={state.kind === "failed" ? "danger" : "warning"}>
         {state.kind === "failed" ? (
           <>
