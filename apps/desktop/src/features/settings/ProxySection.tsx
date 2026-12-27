@@ -57,6 +57,8 @@ export function ProxySection({ serverUrl, locale, bridge = hostBridge }: ProxySe
   const [probes, setProbes] = useState<ProxyProbeItem[]>([]);
   const [busy, setBusy] = useState<"test" | "save" | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  // Informational notes (e.g. "no system proxy found") render muted rather than as success.
+  const [feedbackIsNote, setFeedbackIsNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -103,9 +105,14 @@ export function ProxySection({ serverUrl, locale, bridge = hostBridge }: ProxySe
     if (!bridge.detectSystemProxy) return;
     setError(null);
     setFeedback(null);
+    setFeedbackIsNote(false);
     try {
       const detected = await bridge.detectSystemProxy();
       setMode(detected.enabled ? "system" : "off");
+      if (!detected.enabled) {
+        setFeedback(t("proxySystemNone"));
+        setFeedbackIsNote(true);
+      }
       setProtocol(
         detected.protocol === "socks5" || detected.protocol === "https"
           ? detected.protocol
@@ -146,6 +153,7 @@ export function ProxySection({ serverUrl, locale, bridge = hostBridge }: ProxySe
         : [];
       setProbes(rawProbes);
       if (res.ok && res.json?.ok !== false) {
+        setFeedbackIsNote(false);
         setFeedback(t("proxyTestOk"));
       } else if (rawProbes.length === 0) {
         setError((res.stderr || res.stdout || "").trim() || t("error"));
@@ -169,6 +177,7 @@ export function ProxySection({ serverUrl, locale, bridge = hostBridge }: ProxySe
       if (res.ok) {
         if (typeof res.json?.hasPassword === "boolean") setHasPassword(res.json.hasPassword);
         setSavedMode(mode);
+        setFeedbackIsNote(false);
         setFeedback(t("proxySaved"));
       } else {
         setError((res.stderr || res.stdout || "").trim() || t("error"));
@@ -346,7 +355,12 @@ export function ProxySection({ serverUrl, locale, bridge = hostBridge }: ProxySe
         {mode !== "off" || mode !== savedMode || feedback ? (
           <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-[var(--border-hairline)] py-2.5">
             {feedback ? (
-              <span role="status" className="mr-auto text-[12px] text-[var(--status-success-fg)]">
+              <span
+                role="status"
+                className={`mr-auto text-[12px] ${
+                  feedbackIsNote ? "text-[var(--text-secondary)]" : "text-[var(--status-success-fg)]"
+                }`}
+              >
                 {feedback}
               </span>
             ) : null}

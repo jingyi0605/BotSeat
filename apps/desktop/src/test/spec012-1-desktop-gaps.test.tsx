@@ -18,7 +18,7 @@ import {
   isReactionSupportedForMessage,
   parseMessageReactions,
 } from "../features/chat/MessageReactions";
-import { HostResourceGauges } from "../features/settings/HostResourceGauges";
+import { ServerActivityRow } from "../features/settings/ServerActivityRow";
 import { BoxDisplayRow } from "../features/settings/BoxDisplayRow";
 import { LocationSharingRow } from "../features/settings/LocationSharingRow";
 import { ExternalCalendarOverlayRow } from "../features/settings/ExternalCalendarOverlayRow";
@@ -31,6 +31,7 @@ import {
 import { BotSeatApiError, type WorkspaceApi } from "../lib/api-client";
 import type { HostBridge } from "../lib/host-bridge";
 import type { ChatMessage } from "../lib/types";
+import { TooltipProvider } from "../components/ui";
 
 function makeMockBridge(overrides: Partial<HostBridge> = {}): HostBridge {
   return {
@@ -325,8 +326,8 @@ describe("Spec 012.1 — Message emoji reactions", () => {
   });
 });
 
-describe("Spec 012.1 — HostResourceGauges & BoxDisplayRow", () => {
-  it("renders CPU/RAM/Disk gauges with server telemetry values", async () => {
+describe("Spec 012.1 — ServerActivityRow & BoxDisplayRow", () => {
+  it("renders CPU/RAM/Disk usage with server telemetry values", async () => {
     const api = {
       getSystemActivity: vi.fn().mockResolvedValue({
         activeRuns: 0,
@@ -339,12 +340,58 @@ describe("Spec 012.1 — HostResourceGauges & BoxDisplayRow", () => {
       }),
     } as unknown as WorkspaceApi;
 
-    render(<HostResourceGauges api={api} locale="en-US" />);
+    render(
+      <TooltipProvider>
+        <ServerActivityRow api={api} locale="en-US" />
+      </TooltipProvider>,
+    );
     await waitFor(() => {
-      expect(screen.getByText("42%")).toBeTruthy();
-      expect(screen.getByText("75%")).toBeTruthy();
-      expect(screen.getByText("93%")).toBeTruthy();
+      expect(screen.getByTestId("server-activity-metrics").textContent).toBe(
+        "CPU 42% · Memory 75% · Disk 93%",
+      );
     });
+    expect(screen.getByText("0 running · 0 queued")).toBeTruthy();
+  });
+
+  it("explains missing telemetry instead of rendering empty gauges", async () => {
+    const api = {
+      getSystemActivity: vi.fn().mockResolvedValue({
+        activeRuns: 1,
+        activeRounds: 0,
+        queuedJobs: 2,
+        cpuPercent: null,
+        memoryPercent: null,
+        diskPercent: null,
+        sampledAt: new Date().toISOString(),
+      }),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <ServerActivityRow api={api} locale="zh-CN" />
+      </TooltipProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("server-activity-metrics").textContent).toBe(
+        "该服务器暂不提供资源占用数据",
+      );
+    });
+    expect(screen.getByText("1 个任务运行中 · 2 个排队")).toBeTruthy();
+    expect(screen.queryByText(/CPU/)).toBeNull();
+  });
+
+  it("shows an error with retry when activity cannot be loaded", async () => {
+    const api = {
+      getSystemActivity: vi.fn().mockRejectedValue(new Error("boom")),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <ServerActivityRow api={api} locale="en-US" />
+      </TooltipProvider>,
+    );
+    expect(await screen.findByText(/Couldn't load/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
   });
 
   it("loads and saves Box display dimensions", async () => {
@@ -359,7 +406,11 @@ describe("Spec 012.1 — HostResourceGauges & BoxDisplayRow", () => {
       }),
     } as unknown as WorkspaceApi;
 
-    render(<BoxDisplayRow api={api} locale="en-US" />);
+    render(
+      <TooltipProvider>
+        <BoxDisplayRow api={api} locale="en-US" />
+      </TooltipProvider>,
+    );
     const widthInput = await screen.findByLabelText(GAPS_EN_US.settingsBoxDisplayWidth);
     const heightInput = screen.getByLabelText(GAPS_EN_US.settingsBoxDisplayHeight);
     await waitFor(() => {
@@ -369,13 +420,35 @@ describe("Spec 012.1 — HostResourceGauges & BoxDisplayRow", () => {
 
     fireEvent.change(widthInput, { target: { value: "1920" } });
     fireEvent.change(heightInput, { target: { value: "1080" } });
-    fireEvent.click(screen.getByRole("button"));
+    fireEvent.click(screen.getByRole("button", { name: "Save display" }));
     await waitFor(() => {
       expect(api.saveComputerDisplay).toHaveBeenCalledWith({
         width: 1920,
         height: 1080,
       });
     });
+  });
+});
+
+describe("Spec 012.1 — BoxDisplayRow load failure", () => {
+  it("does not show a placeholder resolution and blocks saving when the read fails", async () => {
+    const api = {
+      getComputerDisplay: vi.fn().mockRejectedValue(new Error("offline")),
+      saveComputerDisplay: vi.fn(),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <BoxDisplayRow api={api} locale="en-US" />
+      </TooltipProvider>,
+    );
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    const widthInput = screen.getByLabelText(GAPS_EN_US.settingsBoxDisplayWidth) as HTMLInputElement;
+    expect(widthInput.value).toBe("");
+    expect(widthInput.disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Save display" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(api.saveComputerDisplay).not.toHaveBeenCalled();
   });
 });
 

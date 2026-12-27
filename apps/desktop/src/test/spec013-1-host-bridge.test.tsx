@@ -4,6 +4,7 @@ import { BrowserNetworkSection } from "../features/settings/BrowserNetworkSectio
 import { ServerSection } from "../features/settings/ServerSection";
 import { hostBridge, type HostBridge } from "../lib/host-bridge";
 import type { WorkspaceApi } from "../lib/api-client";
+import { TooltipProvider } from "../components/ui";
 
 describe("Spec 013.1 desktop host bridge settings UI", () => {
   it("enables and toggles 'Share this computer's connection' in BrowserNetworkSection", async () => {
@@ -99,19 +100,23 @@ describe("Spec 013.1 desktop host bridge settings UI", () => {
     } as unknown as HostBridge;
 
     render(
-      <ServerSection
-        api={api}
-        bridge={fakeBridge}
-        locale="zh-CN"
-        isEnterprise={false}
-        isHostedWeb={true}
-        serverUrl="http://127.0.0.1:8787"
-        settings={null}
-        onSettingsChange={() => {}}
-        onNavigateTab={() => {}}
-      />,
+      <TooltipProvider>
+        <ServerSection
+          api={api}
+          bridge={fakeBridge}
+          locale="zh-CN"
+          isEnterprise={false}
+          isHostedWeb={true}
+          serverUrl="http://127.0.0.1:8787"
+          settings={null}
+          onSettingsChange={() => {}}
+          onNavigateTab={() => {}}
+        />
+      </TooltipProvider>,
     );
 
+    // The manual bridge lives under the collapsed "Advanced" disclosure.
+    fireEvent.click(screen.getByTestId("settings-server-advanced-toggle"));
     const input = screen.getByLabelText("手动连接电脑桥接地址") as HTMLInputElement;
     expect(input.disabled).toBe(false);
     fireEvent.change(input, { target: { value: "http://192.168.1.50:9100" } });

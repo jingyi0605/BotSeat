@@ -83,11 +83,6 @@ interface ContainerMetricItem {
 
 type ConfirmKind = "keep-data" | "purge";
 
-/** @deprecated kept for callers that only need the host check; prefer `canManageLocalInstallation`. */
-export function isLoopbackServerUrl(rawUrl: string): boolean {
-  return isLoopbackHost(rawUrl);
-}
-
 function outcomeError(res: CliCommandOutcome | null | undefined): string | null {
   if (!res) return null;
   if (res.ok) return null;
@@ -144,7 +139,6 @@ export function LocalServicesPanel({
   const loopback = isLoopbackHost(serverUrl);
   const managedPort = deployStatus?.apiPort || DEFAULT_LOCAL_API_PORT;
   const manageable =
-    loopback &&
     deployStatus !== null &&
     deployStatus.installed &&
     deployStatus.cliAvailable &&
@@ -155,8 +149,12 @@ export function LocalServicesPanel({
     refreshInFlightRef.current = true;
     setRefreshing(true);
     try {
+      let deployError: unknown = null;
       const [st, bgPrefs, deskAuto] = await Promise.all([
-        bridge.localDeployStatus?.().catch(() => null) ?? Promise.resolve(null),
+        bridge.localDeployStatus?.().catch((err: unknown) => {
+          deployError = err ?? new Error("localDeployStatus failed");
+          return null;
+        }) ?? Promise.resolve(null),
         bridge.backgroundPrefsGet?.().catch(() => null) ?? Promise.resolve(null),
         bridge.desktopAutostartGet?.().catch(() => null) ?? Promise.resolve(null),
       ]);
@@ -165,6 +163,13 @@ export function LocalServicesPanel({
       setDeployStatus(st);
 
       if (!isLoopbackHost(serverUrl)) return;
+      setStatusError(null);
+      if (deployError || (!st && bridge.localDeployStatus)) {
+        // Reading the local installation failed: never present that as "not installed".
+        setPhase("unreachable");
+        setStatusError(deployError ? describeHostError(deployError).message || null : null);
+        return;
+      }
       if (!st || !st.installed) {
         setPhase("not-installed");
         return;
@@ -281,11 +286,12 @@ export function LocalServicesPanel({
         : null,
     );
 
-  const handleUninstall = (purge: boolean) => {
-    setConfirm(null);
-    return runAction(purge ? "purge" : "keep-data", async () =>
+  const handleUninstall = async (purge: boolean) => {
+    // Keep the confirmation open until the command finishes so its loading state is visible.
+    await runAction(purge ? "purge" : "keep-data", async () =>
       bridge.localServerUninstall ? bridge.localServerUninstall(serverUrl, purge) : null,
     );
+    setConfirm(null);
   };
 
   const handleExportDiagnostics = async () => {
@@ -379,6 +385,17 @@ export function LocalServicesPanel({
         onClick={() => void runLifecycle("start")}
       >
         {t("localServicesStartBtn")}
+      </Button>
+    );
+  } else if (phase === "unreachable") {
+    primaryControl = (
+      <Button
+        variant="secondary"
+        size="xs"
+        loading={refreshing}
+        onClick={() => void refreshAll()}
+      >
+        {t("settingsServerRetryBtn")}
       </Button>
     );
   } else if ((phase === "not-installed" || phase === "cli-missing") && onDeploy) {

@@ -182,8 +182,28 @@ export function ResourcesSection({
     });
   };
 
+  const invalidField = (k: keyof ResourceValues): boolean => {
+    if (!values) return false;
+    const v = values[k].trim();
+    if (!v) return true;
+    if (k === "workerConcurrency") {
+      const n = Number(v);
+      return !Number.isInteger(n) || n < 1 || n > 64;
+    }
+    if (k === "engineCpu") {
+      const n = Number(v);
+      return !Number.isInteger(n) || n < 1;
+    }
+    return false;
+  };
+
   const handleSave = async () => {
     if (!bridge.localServerResourcesSet || !values || !initial) return;
+    if (keys.some(invalidField)) {
+      setError(t("resourcesInvalid"));
+      setCustomOpen(true);
+      return;
+    }
     setSaving(true);
     setError(null);
     setFeedback(null);
@@ -285,35 +305,29 @@ export function ResourcesSection({
             <SettingsRow
               title={t("resourcesPresetLabel")}
               tip={t("resourcesPresetTip")}
+              description={loadState === "loading" ? t("settingsServerActivityLoading") : undefined}
               control={
-                <SegmentedControl<PresetChoice>
-                  ariaLabel={t("resourcesPresetLabel")}
-                  size="xs"
-                  value={loadState === "ready" ? preset : "balanced"}
-                  onChange={choosePreset}
-                  options={[
-                    {
-                      value: "light",
-                      label: t("resourcesPresetLight"),
-                      disabled: loadState !== "ready",
-                    },
-                    {
-                      value: "balanced",
-                      label: t("resourcesPresetBalanced"),
-                      disabled: loadState !== "ready",
-                    },
-                    {
-                      value: "performance",
-                      label: t("resourcesPresetPerformance"),
-                      disabled: loadState !== "ready",
-                    },
-                    {
-                      value: "custom",
-                      label: t("resourcesPresetCustom"),
-                      disabled: loadState !== "ready",
-                    },
-                  ]}
-                />
+                loadState === "ready" ? (
+                  <SegmentedControl<PresetChoice>
+                    ariaLabel={t("resourcesPresetLabel")}
+                    size="xs"
+                    value={preset}
+                    onChange={choosePreset}
+                    options={[
+                      { value: "light", label: t("resourcesPresetLight") },
+                      { value: "balanced", label: t("resourcesPresetBalanced") },
+                      { value: "performance", label: t("resourcesPresetPerformance") },
+                      { value: "custom", label: t("resourcesPresetCustom") },
+                    ]}
+                  />
+                ) : (
+                  // Loading: no option is shown as selected until the real values arrive.
+                  <span
+                    aria-hidden="true"
+                    data-testid="resources-preset-skeleton"
+                    className="block h-[26px] w-[208px] animate-pulse rounded-[8px] bg-[var(--bg-surface-hover)]"
+                  />
+                )
               }
             />
             {loadState === "ready" ? (

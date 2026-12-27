@@ -92,6 +92,21 @@ export function RemoteAccessSection({
 
   const routeActive = state?.ownership === "botseat" || state?.ownership === "external";
   const enabled = Boolean(state?.healthy && routeActive);
+  // Status label: never claim "off" when the state is unknown or the route is broken.
+  let statusTone: "success" | "warning" | "danger" | "neutral" = "neutral";
+  let statusKey: AppMessageKey = "remoteAccessStatusDisabled";
+  if (enabled) {
+    statusTone = "success";
+    statusKey = "remoteAccessStatusEnabled";
+  } else if (routeActive) {
+    statusTone = "warning";
+    statusKey = "remoteAccessStatusDegraded";
+  } else if (!state && error) {
+    statusTone = "danger";
+    statusKey = "remoteAccessStatusError";
+  } else if (!state && bridge.tailscaleStatus) {
+    statusKey = "remoteAccessStatusChecking";
+  }
 
   const handleEnable = async () => {
     if (!bridge.tailscaleEnable) return;
@@ -140,8 +155,8 @@ export function RemoteAccessSection({
           title={
             <span className="inline-flex items-center gap-2.5">
               <span>{t("remoteAccessRowTitle")}</span>
-              <StatusLabel tone={enabled ? "success" : "neutral"} testId="remote-access-status">
-                {enabled ? t("remoteAccessStatusEnabled") : t("remoteAccessStatusDisabled")}
+              <StatusLabel tone={statusTone} testId="remote-access-status">
+                {t(statusKey)}
               </StatusLabel>
             </span>
           }

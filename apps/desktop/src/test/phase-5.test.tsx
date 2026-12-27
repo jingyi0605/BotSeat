@@ -548,6 +548,30 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     expect(screen.queryByText("exploded", { exact: true })).toBeNull();
   });
 
+  it("reports an unreadable install state as unavailable instead of not installed", async () => {
+    const bridge = createMockBridge({
+      localDeployStatus: vi.fn().mockRejectedValue({
+        code: "CLI_TIMEOUT",
+        message: "deploy status timed out",
+      }),
+    });
+    render(
+      <LocalServicesPanel
+        serverUrl="http://127.0.0.1:8787"
+        isEnterprise={false}
+        locale="zh-CN"
+        bridge={bridge}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("local-services-status")).toHaveTextContent("无法获取状态"),
+    );
+    expect(screen.queryByText("未安装")).toBeNull();
+    expect(screen.getByRole("button", { name: /deploy status timed out/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(bridge.localDeployStatus).toHaveBeenCalledTimes(2));
+  });
+
   it("explains why the service can't be managed instead of failing silently", async () => {
     const onSwitchServer = vi.fn();
     const onDeploy = vi.fn();
@@ -738,6 +762,59 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     await waitFor(() => {
       expect(bridge.tailscaleEnable).toHaveBeenCalledWith("http://127.0.0.1:8787", 443);
     });
+  });
+
+  it("never shows remote access as Off when the route is broken or the status is unknown", async () => {
+    const tailscaleJson = (json: Record<string, unknown>) =>
+      vi.fn().mockResolvedValue({ ok: false, exitCode: 2, stdout: "", stderr: "", json });
+    const degraded = createMockBridge({
+      tailscaleStatus: tailscaleJson({
+        online: true,
+        dnsName: "mac.tailnet.ts.net",
+        ownership: "botseat",
+        healthy: false,
+        issue: "Serve target is not answering",
+      }),
+    });
+    const first = render(
+      <RemoteAccessSection serverUrl="http://127.0.0.1:8787" locale="en-US" bridge={degraded} />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("remote-access-status")).toHaveTextContent("Needs attention"),
+    );
+    expect(screen.getByText("Serve target is not answering")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Turn off" })).toBeTruthy();
+    first.unmount();
+
+    let resolveStatus: (value: unknown) => void = () => {};
+    const pending = createMockBridge({
+      tailscaleStatus: vi.fn().mockReturnValue(new Promise((r) => (resolveStatus = r))),
+    });
+    const second = render(
+      <RemoteAccessSection serverUrl="http://127.0.0.1:8787" locale="en-US" bridge={pending} />,
+    );
+    expect(screen.getByTestId("remote-access-status")).toHaveTextContent("Checking");
+    resolveStatus({ ok: false, exitCode: 1, stdout: "", stderr: "tailscale not found", json: null });
+    await waitFor(() =>
+      expect(screen.getByTestId("remote-access-status")).toHaveTextContent("Unavailable"),
+    );
+    second.unmount();
+  });
+
+  it("explains that System falls back to Off when no system proxy is configured", async () => {
+    const bridge = createMockBridge({
+      detectSystemProxy: vi.fn().mockResolvedValue({
+        enabled: false,
+        protocol: "http",
+        host: "",
+        port: 0,
+        noProxy: "",
+      }),
+    });
+    render(<ProxySection serverUrl="http://127.0.0.1:8787" locale="en-US" bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("radio", { name: "System" }));
+    expect(await screen.findByText(/No system proxy is set/)).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Off" })).toBeChecked();
   });
 
   it("shows the connected host, keeps checks channel-specific and exposes manual updates", async () => {
