@@ -26,6 +26,7 @@ import {
   type DesktopHostBridgeStatusView,
   type HostMessagesPermissionsView,
 } from "../../lib/host-bridge";
+import { detectShortcutPlatform } from "../../lib/shortcuts";
 import type { Locale } from "../../lib/theme";
 import type {
   CloudComputerTelemetryItem,
@@ -789,9 +790,10 @@ export function CloudComputersSection({
   const [savingControl, setSavingControl] = useState(false);
   const [savingScreen, setSavingScreen] = useState(false);
   // Only macOS gates screen capture and input behind user-grantable privacy permissions.
-  const isMacHost = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
+  const isMacHost = !isHostedWeb && detectShortcutPlatform() === "macos";
   const [controlError, setControlError] = useState("");
   const [hostStatus, setHostStatus] = useState<DesktopHostBridgeStatusView | null>(null);
+  const showMessages = isMacHost && !isEnterprise && hostStatus?.messagesSupported === true;
   const [permBusy, setPermBusy] = useState<string | null>(null);
   const [messagesPerms, setMessagesPerms] = useState<HostMessagesPermissionsView | null>(null);
   const [messagesSettings, setMessagesSettings] = useState<MachineMessagesSettingsView | null>(
@@ -805,7 +807,7 @@ export function CloudComputersSection({
 
   const loadMessagesSettings = useCallback(
     (machineId: string | undefined) => {
-      if (isEnterprise || !machineId || !api?.getMachineMessagesSettings) return;
+      if (!machineId || !api?.getMachineMessagesSettings) return;
       void api
         .getMachineMessagesSettings(machineId)
         .then((val) => {
@@ -814,14 +816,32 @@ export function CloudComputersSection({
         })
         .catch(() => setMessagesSettingsFailed(true));
     },
-    [api, isEnterprise],
+    [api],
   );
 
   useEffect(() => {
     if (isHostedWeb || !hostBridge.isDesktop) return;
     let active = true;
+    const update = (status: DesktopHostBridgeStatusView | null) => {
+      if (!active || !status) return;
+      setHostStatus(status);
+      if (isMacHost && !isEnterprise && status.messagesPermissions) {
+        setMessagesPerms(status.messagesPermissions);
+      }
+    };
+    void hostBridge.getHostBridgeStatus?.().then(update).catch(() => {});
+    const unsub = hostBridge.subscribeHostBridgeStatus?.(update);
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [isHostedWeb, isMacHost, isEnterprise]);
+
+  useEffect(() => {
+    if (!showMessages) return;
+    loadMessagesSettings(hostStatus.machineId);
+    let active = true;
     const refreshPerms = () => {
-      if (isEnterprise) return;
       void hostBridge
         .getHostMessagesPermissions?.()
         .then((p) => {
@@ -829,32 +849,14 @@ export function CloudComputersSection({
         })
         .catch(() => {});
     };
-    void hostBridge
-      .getHostBridgeStatus?.()
-      .then((st) => {
-        if (active && st) {
-          setHostStatus(st);
-          if (!isEnterprise) {
-            if (st.messagesPermissions) setMessagesPerms(st.messagesPermissions);
-            if (st.machineId) loadMessagesSettings(st.machineId);
-          }
-        }
-      })
-      .catch(() => {});
     refreshPerms();
     window.addEventListener("focus", refreshPerms);
-    const unsub = hostBridge.subscribeHostBridgeStatus?.((st) => {
-      if (active) {
-        setHostStatus(st);
-        if (!isEnterprise && st.messagesPermissions) setMessagesPerms(st.messagesPermissions);
-      }
-    });
     return () => {
       active = false;
       window.removeEventListener("focus", refreshPerms);
-      unsub?.();
     };
-  }, [isHostedWeb, isEnterprise, loadMessagesSettings]);
+  }, [showMessages, hostStatus?.machineId, loadMessagesSettings]);
+
   const [envList, setEnvList] = useState<ExecutionEnvironmentView[]>([]);
   const [telemetryById, setTelemetryById] = useState<Record<string, CloudComputerTelemetryItem>>(
     {},
@@ -1255,30 +1257,10 @@ export function CloudComputersSection({
           </SettingsGroup>
 
           {/* macOS Messages & Contacts Integration (`Spec 013.2`, FP-093 / FP-094 — personal spaces only) */}
-          {!isEnterprise ? (
+          {showMessages ? (
             <>
               <SectionLabel>{t("settingsYourComputerMessagesSection")}</SectionLabel>
               <SettingsGroup>
-            {hostStatus && hostStatus.messagesSupported === false ? (
-              <SettingsRow
-                title={t("settingsYourComputerMessagesToggle")}
-                description={
-                  locale === "zh-CN"
-                    ? "当前操作系统不是 macOS，信息与通讯录桥接仅支持 macOS 电脑。"
-                    : "Messages and Contacts bridge is only supported on macOS."
-                }
-                locale={locale}
-                control={
-                  <Switch
-                    checked={false}
-                    disabled
-                    ariaLabel={t("settingsYourComputerMessagesToggle")}
-                    onCheckedChange={() => {}}
-                  />
-                }
-              />
-            ) : (
-              <>
                 <SettingsRow
                   title={t("settingsYourComputerMessagesToggle")}
                   description={
@@ -1520,16 +1502,14 @@ export function CloudComputersSection({
                     ) : null}
                   </>
                 ) : null}
-              </>
-            )}
-          </SettingsGroup>
-          <MessagesPermissionsDialog
-            open={messagesDialogOpen}
-            onOpenChange={setMessagesDialogOpen}
-            locale={locale}
-            initialPermissions={messagesPerms}
-            onPermissionsChange={setMessagesPerms}
-          />
+              </SettingsGroup>
+              <MessagesPermissionsDialog
+                open={messagesDialogOpen}
+                onOpenChange={setMessagesDialogOpen}
+                locale={locale}
+                initialPermissions={messagesPerms}
+                onPermissionsChange={setMessagesPerms}
+              />
             </>
           ) : null}
 
@@ -1569,28 +1549,28 @@ export function CloudComputersSection({
                     />
                   }
                 />
-                <SettingsRow
-                  title={t("settingsYourComputerScreenPerms")}
-                  description={
-                    hostStatus ? (
-                      <>
-                        {t("settingsYourComputerPermScreenLabel")}
-                        <PermissionState
-                          granted={hostStatus.screenPermissions.screenRecording}
-                          locale={locale}
-                        />
-                        {" · "}
-                        {t("settingsYourComputerPermAxLabel")}
-                        <PermissionState
-                          granted={hostStatus.screenPermissions.accessibility}
-                          locale={locale}
-                        />
-                      </>
-                    ) : undefined
-                  }
-                  locale={locale}
-                  control={
-                    isMacHost ? (
+                {isMacHost ? (
+                  <SettingsRow
+                    title={t("settingsYourComputerScreenPerms")}
+                    description={
+                      hostStatus ? (
+                        <>
+                          {t("settingsYourComputerPermScreenLabel")}
+                          <PermissionState
+                            granted={hostStatus.screenPermissions.screenRecording}
+                            locale={locale}
+                          />
+                          {" · "}
+                          {t("settingsYourComputerPermAxLabel")}
+                          <PermissionState
+                            granted={hostStatus.screenPermissions.accessibility}
+                            locale={locale}
+                          />
+                        </>
+                      ) : undefined
+                    }
+                    locale={locale}
+                    control={
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Button
                           variant="secondary"
@@ -1627,9 +1607,9 @@ export function CloudComputersSection({
                           {t("settingsYourComputerPermAxButton")}
                         </Button>
                       </div>
-                    ) : undefined
-                  }
-                />
+                    }
+                  />
+                ) : null}
                 <SettingsRow
                   title={t("settingsYourComputerFilesToggle")}
                   description={t("settingsYourComputerFilesDesc")}

@@ -148,7 +148,7 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     expect(enterpriseWeb).toContain("usage");
   });
 
-  it("renders floating SettingsModal with zero model settings in Enterprise, full migration & unimplemented badges in Personal", async () => {
+  it("hides enterprise model settings and exposes personal desktop controls in Settings", async () => {
     const entApi = new DemoWorkspaceApi("enterprise");
     const bridge = createTestBridge();
 
@@ -196,7 +196,7 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     expect(screen.queryByRole("radio", { name: "Allow" })).not.toBeInTheDocument();
     unmount();
 
-    // Personal Space renders Model tab, Dedicated Computers (with unimplemented local host badges), Goals, Providers
+    // Personal space includes local computer controls.
     const personalApi = new DemoWorkspaceApi("personal");
     render(
       <TooltipProvider>
@@ -225,10 +225,13 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     await screen.findByTestId("personal-model-editor");
     expect(screen.getByText("OpenAI (Preset)")).toBeInTheDocument();
 
-    // Dedicated computers tab shows migrated cloud cards + annotated unimplemented local computer rows
+    // Screen control and file generation are independent of macOS system grants.
     fireEvent.click(screen.getByTestId("settings-tab-cloud-computers"));
-    await screen.findByTestId("settings-computer-panel");
-    expect(screen.getAllByText("本地尚未实现").length).toBeGreaterThan(0);
+    const computers = await screen.findByTestId("settings-computer-panel");
+    const labels = APP_MESSAGES["zh-CN"];
+    for (const name of [labels.settingsYourComputerScreenToggle, labels.settingsYourComputerFilesToggle]) {
+      expect(within(computers).getByRole("switch", { name })).toBeInTheDocument();
+    }
 
     // Calendar controls live in the Calendar tab's settings dialog.
     fireEvent.click(screen.getByTestId("settings-tab-goals"));

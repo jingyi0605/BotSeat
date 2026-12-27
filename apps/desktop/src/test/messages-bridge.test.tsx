@@ -94,6 +94,7 @@ describe("Spec 013.2 macOS Messages & Contacts frontend", () => {
       },
     };
     const bridge = hostBridgeModule.hostBridge as unknown as Record<string, unknown>;
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     const origIsDesktop = bridge.isDesktop;
     const origStatus = bridge.getHostBridgeStatus;
     const origPerms = bridge.getHostMessagesPermissions;
@@ -140,9 +141,12 @@ describe("Spec 013.2 macOS Messages & Contacts frontend", () => {
       await waitFor(() =>
         expect(screen.getByTestId("messages-perms-manage-btn")).toBeInTheDocument(),
       );
-      expect(screen.getByTestId("messages-allowed-recipients-toggle")).toHaveTextContent(
+      expect(await screen.findByTestId("messages-allowed-recipients-toggle")).toHaveTextContent(
         "1 person",
       );
+
+      expect(screen.getByRole("button", { name: "Screen Recording" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Accessibility" })).toBeInTheDocument();
 
       // Enterprise space must completely hide personal Messages settings
       rerender(
@@ -159,6 +163,7 @@ describe("Spec 013.2 macOS Messages & Contacts frontend", () => {
       expect(screen.queryByTestId("messages-perms-manage-btn")).not.toBeInTheDocument();
       expect(screen.queryByTestId("messages-allowed-recipients-toggle")).not.toBeInTheDocument();
     } finally {
+      platform.mockRestore();
       Object.defineProperty(bridge, "isDesktop", { value: origIsDesktop, configurable: true });
       bridge.getHostBridgeStatus = origStatus;
       bridge.getHostMessagesPermissions = origPerms;

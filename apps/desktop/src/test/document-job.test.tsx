@@ -256,6 +256,9 @@ describe("Sandboxed desktop document processing", () => {
     const filesToggle = screen.getByRole("switch", { name: "允许机器人使用这台电脑生成文件" });
     await waitFor(() => expect(screenToggle).not.toBeDisabled());
     expect(screenToggle).not.toBeChecked();
+    fireEvent.focus(window);
+    expect(screen.queryByText(/macOS|信息集成|屏幕录制|辅助功能/)).toBeNull();
+    expect(hostBridge.getHostMessagesPermissions).not.toHaveBeenCalled();
     fireEvent.click(screenToggle);
     await waitFor(() => expect(screenToggle).toBeChecked());
     expect(setScreen).toHaveBeenCalledWith(true);
