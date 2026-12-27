@@ -2,7 +2,12 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AppearanceMode, GlassBackend } from "./theme";
 
 export type PlatformKind = "macos" | "windows" | "linux" | "web";
-export type NativeGlassRegionId = "sidebar" | "titlebar" | "window_frame" | "overlay_root";
+export type NativeGlassRegionId =
+  | "sidebar"
+  | "inspector"
+  | "titlebar"
+  | "window_frame"
+  | "overlay_root";
 export type GlassVariant = "regular" | "clear";
 
 export interface GlassCapabilities {

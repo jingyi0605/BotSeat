@@ -23,8 +23,13 @@ use windows as platform;
 /// In-page bottom floating capsules and in-page modals MUST use Web CSS glass
 /// (or independent NSPanels) and are intentionally excluded from this list so
 /// under-WKWebView native glass can never occlude or fail to refract Web content.
-pub const ALLOWED_NATIVE_REGION_IDS: &[&str] =
-    &["sidebar", "titlebar", "window_frame", "overlay_root"];
+pub const ALLOWED_NATIVE_REGION_IDS: &[&str] = &[
+    "sidebar",
+    "inspector",
+    "titlebar",
+    "window_frame",
+    "overlay_root",
+];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]

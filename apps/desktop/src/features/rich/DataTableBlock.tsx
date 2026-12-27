@@ -33,9 +33,23 @@ function effectiveAlign(col: DataTableColumn): ColumnAlign {
   }
 }
 
+// Constructing Intl.NumberFormat is far costlier than formatting, so reuse instances per locale/options.
+const numberFormatCache = new Map<string, Intl.NumberFormat>();
+
+function cachedNumberFormat(key: string, create: () => Intl.NumberFormat): Intl.NumberFormat {
+  let formatter = numberFormatCache.get(key);
+  if (!formatter) {
+    formatter = create();
+    numberFormatCache.set(key, formatter);
+  }
+  return formatter;
+}
+
 function formatGroupedNumber(value: number, locale: Locale): string {
   try {
-    return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(value);
+    return cachedNumberFormat(`n|${locale}`, () =>
+      new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }),
+    ).format(value);
   } catch {
     return String(value);
   }
@@ -43,12 +57,15 @@ function formatGroupedNumber(value: number, locale: Locale): string {
 
 function formatCurrencyValue(value: number, currency: string, locale: Locale): string {
   const code = currency.trim().toUpperCase() || "CNY";
+  const fractionDigits = Number.isInteger(value) ? 0 : 2;
   try {
-    return new Intl.NumberFormat(locale, {
-      style: "currency",
-      currency: code,
-      maximumFractionDigits: Number.isInteger(value) ? 0 : 2,
-    }).format(value);
+    return cachedNumberFormat(`c|${locale}|${code}|${fractionDigits}`, () =>
+      new Intl.NumberFormat(locale, {
+        style: "currency",
+        currency: code,
+        maximumFractionDigits: fractionDigits,
+      }),
+    ).format(value);
   } catch {
     return `${code} ${formatGroupedNumber(value, locale)}`;
   }
@@ -183,7 +200,7 @@ function renderCell(col: DataTableColumn, raw: unknown, locale: Locale): React.R
   }
 }
 
-export const DataTableBlock: React.FC<DataTableBlockProps> = ({ source, spec, locale }) => {
+function DataTableBlockImpl({ source, spec, locale }: DataTableBlockProps) {
   const parsed = React.useMemo(() => {
     if (spec) return { ok: true as const, spec };
     return parseDataTableSpec(source ?? "");
@@ -255,4 +272,7 @@ export const DataTableBlock: React.FC<DataTableBlockProps> = ({ source, spec, lo
       </section>
     </RichBlockErrorBoundary>
   );
-};
+}
+
+// Tables re-render with every transcript commit otherwise; their props are plain strings/specs.
+export const DataTableBlock = React.memo(DataTableBlockImpl);

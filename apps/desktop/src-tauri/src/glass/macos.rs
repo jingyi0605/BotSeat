@@ -17,6 +17,7 @@ use super::{
     PlatformKind, PlatformProbe, calibrate_region_to_appkit,
 };
 use crate::error::{DesktopError, DesktopResult};
+use crate::window::is_overlay_window_label;
 
 const GLASS_BACKING_PREFIX: &str = "botseat.glass.";
 const GLASS_ROOT_ID: &str = "botseat.glass.root";
@@ -69,56 +70,52 @@ pub fn apply_window_backing(
                 is_overlay, transparent_webview, "Applying macOS native window glass backing"
             );
 
-            match backend {
-                GlassBackend::CssFallback => {
-                    ns_window.setOpaque(true);
-                    let bg = NSColor::windowBackgroundColor();
-                    ns_window.setBackgroundColor(Some(&bg));
-                }
-                GlassBackend::LiquidGlass => {
-                    ns_window.setOpaque(false);
-                    let clear = NSColor::clearColor();
-                    ns_window.setBackgroundColor(Some(&clear));
-
-                    let bounds = content_view.bounds();
-                    let variant = if is_overlay {
-                        GlassVariant::Clear
-                    } else {
-                        GlassVariant::Regular
-                    };
-                    if let Some(glass_view) = create_liquid_glass_view(
-                        bounds,
-                        variant,
-                        0.0,
-                        is_overlay,
-                        &ns_window.effectiveAppearance(),
-                    ) {
-                        set_view_identifier(&glass_view, GLASS_ROOT_ID);
-                        glass_view.setAutoresizingMask(
-                            NSAutoresizingMaskOptions::ViewWidthSizable
-                                | NSAutoresizingMaskOptions::ViewHeightSizable,
-                        );
-                        insert_below_webview(&content_view, &glass_view);
-                    } else {
-                        // Safe runtime fallback to NSVisualEffectView if runtime init fails.
-                        let fallback = create_visual_effect_view(mtm, bounds, is_overlay);
-                        set_view_identifier(&fallback, GLASS_ROOT_ID);
-                        insert_below_webview(&content_view, &fallback);
-                    }
-                }
-                GlassBackend::VisualEffect | GlassBackend::Mica => {
-                    ns_window.setOpaque(false);
-                    let clear = NSColor::clearColor();
-                    ns_window.setBackgroundColor(Some(&clear));
-
-                    let bounds = content_view.bounds();
-                    let effect_view = create_visual_effect_view(mtm, bounds, is_overlay);
-                    set_view_identifier(&effect_view, GLASS_ROOT_ID);
-                    insert_below_webview(&content_view, &effect_view);
-                }
+            if backend == GlassBackend::CssFallback {
+                ns_window.setOpaque(true);
+                let bg = NSColor::windowBackgroundColor();
+                ns_window.setBackgroundColor(Some(&bg));
+            } else {
+                ns_window.setOpaque(false);
+                let clear = NSColor::clearColor();
+                ns_window.setBackgroundColor(Some(&clear));
+                insert_root_glass(mtm, ns_window, &content_view, backend, is_overlay);
             }
         })
         .map_err(|e| DesktopError::glass(format!("Failed to schedule macOS glass update: {e}")))
+}
+
+/// Inserts the full-window glass sheet that tracks the content view's size.
+fn insert_root_glass(
+    mtm: MainThreadMarker,
+    ns_window: &NSWindow,
+    content_view: &NSView,
+    backend: GlassBackend,
+    is_overlay: bool,
+) {
+    let bounds = content_view.bounds();
+    let full_size =
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
+    let liquid = if backend == GlassBackend::LiquidGlass {
+        let variant = if is_overlay {
+            GlassVariant::Clear
+        } else {
+            GlassVariant::Regular
+        };
+        create_liquid_glass_view(
+            bounds,
+            variant,
+            0.0,
+            is_overlay,
+            &ns_window.effectiveAppearance(),
+        )
+    } else {
+        None
+    };
+    // NSVisualEffectView backs macOS < 26 and is the runtime fallback if Liquid Glass init fails.
+    let view = liquid.unwrap_or_else(|| create_visual_effect_view(mtm, bounds, is_overlay));
+    set_view_identifier(&view, GLASS_ROOT_ID);
+    view.setAutoresizingMask(full_size);
+    insert_below_webview(content_view, &view);
 }
 
 pub fn sync_regions(
@@ -153,17 +150,29 @@ pub fn sync_regions(
                 is_flipped,
             };
 
-            // If full window_frame is active, keep the single full-window root glass view
-            // (eliminates any AppKit/WKWebView seam tearing during sidebar resize).
+            // A visible window_frame (or no regions) means one continuous full-window sheet.
+            // Recreate it if a previous region layout replaced it.
             if regions_owned.is_empty()
                 || regions_owned
                     .iter()
                     .any(|r| r.id == "window_frame" && r.visible)
             {
+                if !has_glass_view(&content_view, GLASS_ROOT_ID) {
+                    remove_tagged_glass_views(&content_view);
+                    let is_overlay = is_overlay_window_label(win_clone.label());
+                    insert_root_glass(mtm, ns_window, &content_view, backend, is_overlay);
+                }
                 return;
             }
 
-            remove_tagged_glass_views(&content_view);
+            // Keep sheets that stay in the layout (only their frame is refreshed) so adding or
+            // removing one region never rebuilds the others mid-animation.
+            let wanted: Vec<String> = regions_owned
+                .iter()
+                .filter(|r| r.visible)
+                .map(|r| format!("{GLASS_BACKING_PREFIX}region.{}", r.id))
+                .collect();
+            remove_tagged_glass_views_except(&content_view, &wanted);
 
             for region in &regions_owned {
                 if !region.visible {
@@ -177,6 +186,10 @@ pub fn sync_regions(
                     NSSize::new(rect.width, rect.height),
                 );
                 let id_tag = format!("{GLASS_BACKING_PREFIX}region.{}", region.id);
+                if let Some(existing) = find_glass_view(&content_view, &id_tag) {
+                    existing.setFrame(frame);
+                    continue;
+                }
                 if backend == GlassBackend::LiquidGlass {
                     let region_is_overlay = region.id == "overlay_root";
                     if let Some(view) = create_liquid_glass_view(
@@ -187,11 +200,17 @@ pub fn sync_regions(
                         &ns_window.effectiveAppearance(),
                     ) {
                         set_view_identifier(&view, &id_tag);
+                        if let Some(mask) = region_autoresizing(&region.id) {
+                            view.setAutoresizingMask(mask);
+                        }
                         insert_below_webview(&content_view, &view);
                     }
                 } else {
                     let view = create_visual_effect_view(mtm, frame, region.id == "overlay_root");
                     set_view_identifier(&view, &id_tag);
+                    if let Some(mask) = region_autoresizing(&region.id) {
+                        view.setAutoresizingMask(mask);
+                    }
                     insert_below_webview(&content_view, &view);
                 }
             }
@@ -298,16 +317,41 @@ fn apply_glass_tint(view: &NSView, appearance: &NSAppearance) {
 }
 
 fn update_tagged_glass_tint(content_view: &NSView, appearance: &NSAppearance) {
+    let overlay_region = format!("{GLASS_BACKING_PREFIX}region.overlay_root");
     let subviews = content_view.subviews();
     let count = subviews.count();
     for idx in 0..count {
         let subview = subviews.objectAtIndex(idx);
         let id: Option<Retained<NSString>> = unsafe { msg_send![&*subview, identifier] };
-        if let Some(id_str) = id
-            && id_str.to_string() == GLASS_ROOT_ID
-        {
-            apply_glass_tint(&subview, appearance);
+        if let Some(id_str) = id {
+            let id_str = id_str.to_string();
+            if id_str.starts_with(GLASS_BACKING_PREFIX) && id_str != overlay_region {
+                apply_glass_tint(&subview, appearance);
+            }
         }
+    }
+}
+
+fn has_glass_view(content_view: &NSView, identifier: &str) -> bool {
+    find_glass_view(content_view, identifier).is_some()
+}
+
+/// Keeps region sheets glued to their window edges while the window resizes
+/// (AppKit content views are bottom-left origin, so "top-anchored" means a flexible bottom margin).
+fn region_autoresizing(region_id: &str) -> Option<NSAutoresizingMaskOptions> {
+    match region_id {
+        "sidebar" => Some(
+            NSAutoresizingMaskOptions::ViewHeightSizable
+                | NSAutoresizingMaskOptions::ViewMaxXMargin,
+        ),
+        "inspector" => Some(
+            NSAutoresizingMaskOptions::ViewHeightSizable
+                | NSAutoresizingMaskOptions::ViewMinXMargin,
+        ),
+        "titlebar" => Some(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+        ),
+        _ => None,
     }
 }
 
@@ -340,6 +384,20 @@ fn set_view_identifier(view: &NSView, id: &str) {
 }
 
 fn remove_tagged_glass_views(content_view: &NSView) {
+    remove_tagged_glass_views_except(content_view, &[]);
+}
+
+fn find_glass_view(content_view: &NSView, identifier: &str) -> Option<Retained<NSView>> {
+    let subviews = content_view.subviews();
+    (0..subviews.count())
+        .map(|idx| subviews.objectAtIndex(idx))
+        .find(|subview| {
+            let id: Option<Retained<NSString>> = unsafe { msg_send![&**subview, identifier] };
+            id.is_some_and(|id| id.to_string() == identifier)
+        })
+}
+
+fn remove_tagged_glass_views_except(content_view: &NSView, keep: &[String]) {
     let subviews = content_view.subviews();
     let count = subviews.count();
     let mut to_remove: Vec<Retained<NSView>> = Vec::new();
@@ -348,10 +406,11 @@ fn remove_tagged_glass_views(content_view: &NSView) {
         let subview = subviews.objectAtIndex(idx);
         // SAFETY: `identifier` returns `Option<Retained<NSString>>` on NSView.
         let id: Option<Retained<NSString>> = unsafe { msg_send![&*subview, identifier] };
-        if let Some(id_str) = id
-            && id_str.to_string().starts_with(GLASS_BACKING_PREFIX)
-        {
-            to_remove.push(subview);
+        if let Some(id_str) = id {
+            let id_str = id_str.to_string();
+            if id_str.starts_with(GLASS_BACKING_PREFIX) && !keep.contains(&id_str) {
+                to_remove.push(subview);
+            }
         }
     }
 

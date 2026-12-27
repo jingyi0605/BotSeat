@@ -26,6 +26,7 @@ pub mod system_settings;
 pub mod tailscale;
 pub mod tray;
 pub mod updater;
+pub mod webview_frame_rate;
 pub mod window;
 
 use std::time::{Duration, Instant};
@@ -118,6 +119,7 @@ pub fn run() {
                 if let Err(err) = glass::apply_window_glass(&main_win, &prefs_store) {
                     tracing::warn!("Initial native glass setup fell back cleanly: {err}");
                 }
+                webview_frame_rate::unlock_native_refresh_rate(&main_win);
                 // Honor `--minimized` autostart launch flag cleanly
                 if std::env::args().any(|a| a == "--minimized") {
                     let _ = main_win.hide();
