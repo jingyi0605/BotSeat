@@ -1102,6 +1102,8 @@ export const ZH_CN = {
   localDeployStartBtn: "开始一键部署",
   localDeployCancelBtn: "取消部署",
   localDeployRunning: "正在部署本地服务...",
+  localDeployInitializeEnvironment: "初始化安装环境",
+  localDeployInitializationFailed: "安装环境初始化失败，请重试。",
   localDeployCliMissing: "尚未检测到本机 botseat CLI，请先安装或校验下载后再部署。",
   localDeploySuccess: "本地部署完成，现在可以连接并登录本机 BotSeat。",
   localDeployConnectNowBtn: "立即连接本机服务",

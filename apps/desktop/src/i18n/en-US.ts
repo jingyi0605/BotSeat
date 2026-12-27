@@ -1114,6 +1114,8 @@ export const EN_US: Record<AppMessageKey, string> = {
   localDeployStartBtn: "Start Local Deploy",
   localDeployCancelBtn: "Cancel Deploy",
   localDeployRunning: "Deploying local BotSeat server...",
+  localDeployInitializeEnvironment: "Initialize the installation environment",
+  localDeployInitializationFailed: "Couldn’t initialize the installation environment. Please try again.",
   localDeployCliMissing: "botseat CLI not detected yet. Install or verify-download the CLI before deploying.",
   localDeploySuccess: "Local deployment finished. You can now connect and sign in.",
   localDeployConnectNowBtn: "Connect to Local Server",

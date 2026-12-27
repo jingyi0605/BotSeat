@@ -1,4 +1,4 @@
-import { fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
 import type { ReactElement, ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { AssetActions } from "../features/preview/AssetActions";
@@ -294,33 +294,85 @@ function createMockBridge(overrides: Partial<HostBridge> = {}): HostBridge {
 }
 
 describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-100 UI", () => {
-  it("runs LocalDeployWizard preflight, offers verified CLI download, submits deploy, and clears password", async () => {
-    const bridge = createMockBridge({
-      localDeployEngines: vi.fn().mockResolvedValue({
-        cliAvailable: false,
-        cliPath: "/Users/test/.local/bin/botseat",
-        cpuCores: 8,
-        defaultPortAvailable: true,
-        defaultInstallDir: "/Users/test/.botseat",
-        drives: [],
-        hasPendingResume: true,
-        externalEngine: null,
-        managedEngine: null,
-      }),
+  it.each([
+    ["en-US", "Initialize the installation environment"],
+    ["zh-CN", "初始化安装环境"],
+  ] as const)("offers one setup action on a fresh embedded install in %s", async (locale, name) => {
+    const bridge = createMockBridge();
+    vi.mocked(bridge.localDeployEngines!).mockResolvedValueOnce({
+      cliAvailable: false,
+      cliPath: "",
+      cpuCores: 8,
+      defaultPortAvailable: true,
+      defaultInstallDir: "/Users/test/.botseat",
+      drives: [],
+      hasPendingResume: false,
     });
+    render(<LocalDeployWizard embedded locale={locale} bridge={bridge} />);
+
+    const initialize = await screen.findByRole("button", { name });
+    expect(screen.queryByText(/botseat CLI/i)).not.toBeInTheDocument();
+    let finish!: (path: string) => void;
+    vi.mocked(bridge.localDeployEnsureCli!).mockReturnValueOnce(
+      new Promise<string>((resolve) => { finish = resolve; }),
+    );
+    const [emit] = vi.mocked(bridge.subscribeLocalDeployProgress!).mock.calls[0];
+    const report = (percent: number | null) => act(() => emit({
+      kind: "download",
+      stage: "cli-download",
+      message: "Downloaded 12345 bytes",
+      percent,
+    }));
+    fireEvent.click(initialize);
+    const progress = screen.getByRole("progressbar", { name });
+    expect(progress).toHaveTextContent(/^0%$/);
+    report(42.7);
+    report(null);
+    expect(progress).toHaveTextContent(/^42%$/);
+    expect(progress).toHaveAttribute("aria-valuenow", "42");
+    expect(screen.queryByTestId("local-deploy-stages")).not.toBeInTheDocument();
+    expect(screen.queryByText(/cli-download|Downloaded .* bytes/)).not.toBeInTheDocument();
+    report(100);
+    expect(progress).toHaveTextContent(/^99%$/);
+    await act(async () => finish("/Users/test/.local/bin/botseat"));
+    report(100);
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("local-deploy-stages")).not.toBeInTheDocument();
+    expect(screen.queryByText(/cli-download|Downloaded .* bytes/)).not.toBeInTheDocument();
+    expect(bridge.localDeployEnsureCli).toHaveBeenCalledTimes(1);
+    expect(bridge.localDeployEngines).toHaveBeenCalledTimes(2);
+    expect(bridge.localDeployStart).not.toHaveBeenCalled();
+  });
+
+  it("offers a retry without exposing initialization errors", async () => {
+    const bridge = createMockBridge();
+    vi.mocked(bridge.localDeployEngines!).mockResolvedValueOnce({
+      cliAvailable: false,
+      cliPath: "",
+      cpuCores: 8,
+      defaultPortAvailable: true,
+      defaultInstallDir: "",
+      drives: [],
+      hasPendingResume: false,
+    });
+    vi.mocked(bridge.localDeployEnsureCli!).mockRejectedValueOnce(new Error("ASSET_VERIFICATION_FAILED"));
+    render(<LocalDeployWizard embedded locale="en-US" bridge={bridge} />);
+    const name = "Initialize the installation environment";
+    fireEvent.click(await screen.findByRole("button", { name }));
+    const error = await screen.findByText(/Couldn’t initialize the installation environment/);
+    expect(screen.queryByText(/ASSET_VERIFICATION_FAILED/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name }));
+    await waitFor(() => expect(screen.queryByRole("progressbar")).not.toBeInTheDocument());
+    expect(error).not.toBeInTheDocument();
+    expect(bridge.localDeployEnsureCli).toHaveBeenCalledTimes(2);
+  });
+
+  it("submits local deployment and clears the password", async () => {
+    const bridge = createMockBridge();
     const onConnect = vi.fn();
-
     render(<LocalDeployWizard locale="en-US" bridge={bridge} onDeployedConnect={onConnect} />);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("local-deploy-preflight")).toBeTruthy();
-      expect(screen.getByRole("button", { name: /Verify & Download botseat CLI/i })).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: /Verify & Download botseat CLI/i }));
-    await waitFor(() => {
-      expect(bridge.localDeployEnsureCli).toHaveBeenCalled();
-    });
+    await screen.findByTestId("local-deploy-preflight");
 
     fireEvent.click(screen.getByRole("button", { name: "e2b" }));
     const pwdInput = screen.getByLabelText(/Initial Owner Password/i) as HTMLInputElement;

@@ -2,7 +2,6 @@ import { useEffect, useState, type FormEvent } from "react";
 import {
   CheckCircle2,
   ChevronDown,
-  Download,
   HardDrive,
   Play,
   ShieldAlert,
@@ -42,7 +41,7 @@ const SANDBOX_OPTIONS: SandboxMode[] = [
 const DEPLOY_STAGES: Array<{ id: string; aliases: string[]; labelKey: AppMessageKey }> = [
   { id: "detect", aliases: ["preflight"], labelKey: "localDeployStagePreflight" },
   { id: "engine", aliases: [], labelKey: "localDeployStageEngine" },
-  { id: "release", aliases: ["cli-download"], labelKey: "localDeployStageRelease" },
+  { id: "release", aliases: [], labelKey: "localDeployStageRelease" },
   { id: "configure", aliases: ["config"], labelKey: "localDeployStageConfig" },
   { id: "database", aliases: [], labelKey: "localDeployStageDatabase" },
   { id: "pull", aliases: ["images"], labelKey: "localDeployStageImages" },
@@ -114,7 +113,7 @@ export function LocalDeployWizard({
   const [installDir, setInstallDir] = useState("");
   const [ownerUsername, setOwnerUsername] = useState("owner");
   const [ownerPassword, setOwnerPassword] = useState("");
-  const [downloadingCli, setDownloadingCli] = useState(false);
+  const [initializationPercent, setInitializationPercent] = useState<number | null>(null);
   const [enablingWsl, setEnablingWsl] = useState(false);
   const [running, setRunning] = useState(false);
   const [activeDeployId, setActiveDeployId] = useState<string | null>(null);
@@ -149,6 +148,15 @@ export function LocalDeployWizard({
 
   useEffect(() => {
     const unsub = bridge.subscribeLocalDeployProgress?.((ev) => {
+      if (ev.stage === "cli-download") {
+        const percent = ev.percent;
+        if (typeof percent === "number" && Number.isFinite(percent)) {
+          // The download can finish before verification and installation do.
+          const next = Math.min(99, Math.floor(percent));
+          setInitializationPercent((current) => current === null ? null : Math.max(current, next));
+        }
+        return;
+      }
       if (ev.deployId) setActiveDeployId(ev.deployId);
       if (ev.stage) setActiveStage(ev.stage);
       if (ev.kind === "action-required" || ev.action) {
@@ -170,15 +178,16 @@ export function LocalDeployWizard({
 
   const handleDownloadCli = async () => {
     if (!bridge.localDeployEnsureCli) return;
-    setDownloadingCli(true);
+    setInitializationPercent(0);
     setError(null);
     try {
       await bridge.localDeployEnsureCli();
+      setInitializationPercent(100);
       await loadPreflight();
-    } catch (err) {
-      setError(formatDesktopError(err));
+    } catch {
+      setError(t("localDeployInitializationFailed"));
     } finally {
-      setDownloadingCli(false);
+      setInitializationPercent(null);
     }
   };
 
@@ -325,28 +334,24 @@ export function LocalDeployWizard({
             </div>
           </div>
 
+          {initializationPercent !== null ? (
+            <div
+              role="progressbar"
+              aria-label={t("localDeployInitializeEnvironment")}
+              aria-valuenow={initializationPercent}
+              className="flex h-9 items-center justify-center text-body-sm font-medium tabular-nums text-[var(--text-primary)]"
+            >
+              {initializationPercent}%
+            </div>
+          ) : !preflight.cliAvailable && (
+            <Button fullWidth onClick={() => void handleDownloadCli()}>
+              {t("localDeployInitializeEnvironment")}
+            </Button>
+          )}
           {preflight.hasPendingResume && (
             <Banner tone="info">{t("localDeployResumeDetected")}</Banner>
           )}
         </div>
-      )}
-
-      {preflight && !preflight.cliAvailable && (
-        <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span>{t("localDeployCliMissing")}</span>
-            <Button
-              type="button"
-              variant="secondary"
-              size="xs"
-              loading={downloadingCli}
-              leftIcon={<Download strokeWidth={1.75} />}
-              onClick={() => void handleDownloadCli()}
-            >
-              {t("localDeployDownloadCliBtn")}
-            </Button>
-          </div>
-        </Banner>
       )}
 
       {actionRequired && (
@@ -579,7 +584,7 @@ export function LocalDeployWizard({
             size={embedded ? "lg" : "md"}
             className={embedded ? "flex-1" : undefined}
             loading={running}
-            disabled={running || !ownerUsername.trim() || ownerPassword.length < 8}
+            disabled={running || initializationPercent !== null || !ownerUsername.trim() || ownerPassword.length < 8}
             leftIcon={<Play strokeWidth={1.75} />}
           >
             {running ? t("localDeployRunning") : t("localDeployStartBtn")}
