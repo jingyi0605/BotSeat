@@ -2,7 +2,7 @@
 
 [package]
 name = "botseat-desktop"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 description = "BotSeat Lightweight Desktop Client (Tauri v2 + Liquid Glass)"
 authors = ["BotSeat Contributors"]
 edition = "2024"
