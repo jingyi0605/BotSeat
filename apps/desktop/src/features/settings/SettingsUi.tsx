@@ -1,6 +1,6 @@
-import type { ReactNode } from "react";
-import { CircleHelp, Construction } from "lucide-react";
-import { Badge, Tooltip } from "../../components/ui";
+import { useId, useState, type ReactNode } from "react";
+import { ChevronRight, CircleHelp, Construction } from "lucide-react";
+import { Badge, StatusDot, Tooltip } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import { cn } from "../../lib/cn";
 import type { Locale } from "../../lib/theme";
@@ -180,5 +180,95 @@ export function SettingsRow({
       </div>
       {control ? <div className="min-w-0 shrink-0">{control}</div> : null}
     </div>
+  );
+}
+
+/**
+ * Collapsed-by-default row inside a `SettingsGroup` that reveals secondary or technical
+ * controls (same visual language as the tools page "Advanced" toggle).
+ */
+export function SettingsDisclosure({
+  title,
+  summary,
+  defaultOpen = false,
+  open: controlledOpen,
+  onOpenChange,
+  testId,
+  children,
+}: {
+  title: ReactNode;
+  summary?: ReactNode;
+  defaultOpen?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  testId?: string;
+  children: ReactNode;
+}) {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
+  const open = controlledOpen ?? uncontrolledOpen;
+  const panelId = useId();
+  const toggle = () => {
+    const next = !open;
+    if (controlledOpen === undefined) setUncontrolledOpen(next);
+    onOpenChange?.(next);
+  };
+  return (
+    <div
+      className="bs-settings-disclosure border-t border-[var(--border-hairline)] first:border-t-0"
+      data-testid={testId}
+    >
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={toggle}
+        className="flex min-h-[44px] w-full cursor-pointer items-center gap-1.5 py-2.5 text-left outline-none focus-visible:shadow-[var(--shadow-focus)]"
+        data-testid={testId ? `${testId}-toggle` : undefined}
+      >
+        <ChevronRight
+          className={cn(
+            "size-4 shrink-0 text-[var(--text-tertiary)] transition-transform duration-150",
+            open && "rotate-90",
+          )}
+          strokeWidth={1.75}
+          aria-hidden="true"
+        />
+        <span className="text-[13px] font-medium text-[var(--text-primary)]">{title}</span>
+        {summary ? (
+          <span className="ml-auto truncate pl-3 text-[12px] text-[var(--text-tertiary)]">
+            {summary}
+          </span>
+        ) : null}
+      </button>
+      {open ? (
+        <div id={panelId} className="pb-2">
+          {children}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** Compact status label: colored dot + plain-language text. */
+export function StatusLabel({
+  tone,
+  children,
+  pulse = false,
+  testId,
+}: {
+  tone: "success" | "warning" | "danger" | "neutral";
+  children: ReactNode;
+  pulse?: boolean;
+  testId?: string;
+}) {
+  return (
+    <span
+      className="inline-flex items-center gap-1.5 text-[12px] font-normal text-[var(--text-secondary)]"
+      data-testid={testId}
+      data-tone={tone}
+    >
+      <StatusDot tone={tone} pulse={pulse} />
+      {children}
+    </span>
   );
 }

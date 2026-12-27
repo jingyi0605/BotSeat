@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
+import type { ReactElement, ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { AssetActions } from "../features/preview/AssetActions";
 import assetActionsRaw from "../features/preview/AssetActions.tsx?raw";
@@ -19,6 +20,16 @@ import { UpdatesSection } from "../features/settings/UpdatesSection";
 import updatesSectionRaw from "../features/settings/UpdatesSection.tsx?raw";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import { DEFAULT_HOST_PREFS, hostBridge, type HostBridge } from "../lib/host-bridge";
+import { TooltipProvider } from "../components/ui";
+
+// Settings rows use tooltips for technical details; the app provides TooltipProvider at the root.
+function render(ui: ReactElement) {
+  return rtlRender(ui, {
+    wrapper: ({ children }: { children: ReactNode }) => (
+      <TooltipProvider>{children}</TooltipProvider>
+    ),
+  });
+}
 
 function createMockBridge(overrides: Partial<HostBridge> = {}): HostBridge {
   return {
@@ -349,7 +360,13 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     });
   });
 
-  it("renders live container metrics, blocks voice-local in Enterprise, disables external Docker autostart, and confirms purge", async () => {
+  function openMoreMenu() {
+    const moreBtn = screen.getByTestId("local-services-more");
+    fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
+    fireEvent.keyDown(moreBtn, { key: "Enter" });
+  }
+
+  it("shows real running state, keeps components collapsed, blocks voice-local in Enterprise and confirms purge from the overflow menu", async () => {
     const bridge = createMockBridge();
 
     const { rerender } = render(
@@ -362,17 +379,34 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     );
 
     await waitFor(() => {
-      expect(bridge.localServerContainers).toHaveBeenCalled();
-      expect(screen.getByTestId("local-service-row-worker")).toBeTruthy();
-      expect(screen.getByText(/CPU 12.4%/)).toBeTruthy();
-      expect(screen.getByTestId("local-service-row-voice-local")).toBeTruthy();
+      expect(screen.getByTestId("local-services-status")).toHaveTextContent("Running");
       expect(screen.getByText(/Managed by external Docker/i)).toBeTruthy();
     });
+    // Disk usage from `containers --stats` is a technical metric: it lives in the info tip.
+    expect(screen.getByRole("button", { name: /Using 2\.0 GB of disk/ })).toBeTruthy();
+    expect(screen.queryByText(/Using 2\.0 GB of disk/)).toBeNull();
+    // Technical actions are not a button wall: no inline restart-all / diagnostics / uninstall buttons.
+    expect(screen.queryByRole("button", { name: /Restart service/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Export diagnostics/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Delete everything/i })).toBeNull();
+    // Primary action follows the real state: running -> Stop is offered, Start is not.
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
 
-    // Clicking full purge opens confirmation modal instead of deleting immediately
-    fireEvent.click(screen.getByRole("button", { name: /Full Purge/i }));
+    // Components stay collapsed until the details disclosure is opened.
+    expect(screen.queryByTestId("local-service-row-worker")).toBeNull();
+    expect(screen.getByTestId("local-services-details-toggle")).toHaveTextContent("3 of 3 running");
+    fireEvent.click(screen.getByTestId("local-services-details-toggle"));
+    expect(screen.getByTestId("local-service-row-worker")).toBeTruthy();
+    expect(screen.getByTestId("local-service-row-voice-local")).toBeTruthy();
+    // Friendly names instead of raw monospace service ids.
+    expect(screen.getByTestId("local-service-label-worker")).toHaveTextContent("Task service");
+
+    // Full purge lives in the overflow menu and still requires confirmation.
+    openMoreMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Delete everything/i }));
     expect(bridge.localServerUninstall).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: /Confirm Full Purge/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete everything" }));
     await waitFor(() => {
       expect(bridge.localServerUninstall).toHaveBeenCalledWith("http://127.0.0.1:8787", true);
     });
@@ -389,15 +423,215 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     expect(screen.queryByTestId("local-service-row-voice-local")).toBeNull();
   });
 
-  it("submits real Spec 003 resources flags and real LocalProxyUpdate schema with 4 probes", async () => {
+  it("asks before removing containers and runs restart-all from the overflow menu", async () => {
+    const bridge = createMockBridge();
+    render(
+      <LocalServicesPanel
+        serverUrl="http://127.0.0.1:8787"
+        isEnterprise={false}
+        locale="en-US"
+        bridge={bridge}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("local-services-status")).toHaveTextContent("Running"),
+    );
+
+    openMoreMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Restart service/i }));
+    await waitFor(() =>
+      expect(bridge.localServerLifecycle).toHaveBeenCalledWith("http://127.0.0.1:8787", "restart"),
+    );
+
+    openMoreMenu();
+    fireEvent.click(
+      await screen.findByRole("menuitem", {
+        name: /Remove service \(keep data\)/i,
+      }),
+    );
+    expect(bridge.localServerUninstall).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: "Remove service" }));
+    await waitFor(() =>
+      expect(bridge.localServerUninstall).toHaveBeenCalledWith("http://127.0.0.1:8787", false),
+    );
+  });
+
+  it("shows a friendly state instead of raw 'unknown' and never invents services when status fails", async () => {
+    const failing = vi.fn().mockRejectedValue({
+      code: "CLI_TIMEOUT",
+      message: "BotSeat CLI command timed out after 15s",
+    });
+    const bridge = createMockBridge({
+      localServerStatus: failing,
+      localServerContainers: failing,
+    });
+    render(
+      <LocalServicesPanel
+        serverUrl="http://127.0.0.1:8787"
+        isEnterprise={false}
+        locale="en-US"
+        bridge={bridge}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("local-services-status")).toHaveTextContent("Status unavailable"),
+    );
+    expect(screen.queryByText(/unknown/i)).toBeNull();
+    // The failure detail is kept in the tip instead of a raw banner.
+    expect(screen.getByRole("button", { name: /timed out after 15s/ })).toBeTruthy();
+    // Start stays reachable so the user can recover.
+    expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
+    fireEvent.click(screen.getByTestId("local-services-details-toggle"));
+    expect(screen.getByText("No components are running.")).toBeTruthy();
+    expect(screen.queryByTestId("local-service-row-caddy")).toBeNull();
+    expect(screen.queryByTestId("local-service-row-worker")).toBeNull();
+  });
+
+  it("maps unexpected CLI states and stopped stacks to plain-language labels", async () => {
+    const statusWith = (state: string) =>
+      vi.fn().mockResolvedValue({
+        ok: true,
+        exitCode: 0,
+        stdout: "{}",
+        stderr: "",
+        json: {
+          schemaVersion: 1,
+          stack: { state, expectedServices: ["worker"], healthReady: false },
+        },
+      });
+    const emptyContainers = vi.fn().mockResolvedValue({
+      ok: true,
+      exitCode: 0,
+      stdout: "{}",
+      stderr: "",
+      json: { schemaVersion: 1, containers: [] },
+    });
+    const stopped = createMockBridge({
+      localServerStatus: statusWith("stopped"),
+      localServerContainers: emptyContainers,
+    });
+    const { unmount } = render(
+      <LocalServicesPanel
+        serverUrl="http://127.0.0.1:8787"
+        isEnterprise={false}
+        locale="en-US"
+        bridge={stopped}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("local-services-status")).toHaveTextContent("Not running"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() =>
+      expect(stopped.localServerLifecycle).toHaveBeenCalledWith("http://127.0.0.1:8787", "start"),
+    );
+    // Services come from the CLI's expectedServices (real data), shown as not running.
+    fireEvent.click(screen.getByTestId("local-services-details-toggle"));
+    expect(screen.getByTestId("local-service-row-worker")).toBeTruthy();
+    unmount();
+
+    const weird = createMockBridge({
+      localServerStatus: statusWith("exploded"),
+    });
+    render(
+      <LocalServicesPanel
+        serverUrl="http://127.0.0.1:8787"
+        isEnterprise={false}
+        locale="en-US"
+        bridge={weird}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("local-services-status")).toHaveTextContent("Status unavailable"),
+    );
+    expect(screen.queryByText("exploded", { exact: true })).toBeNull();
+  });
+
+  it("explains why the service can't be managed instead of failing silently", async () => {
+    const onSwitchServer = vi.fn();
+    const onDeploy = vi.fn();
+    const bridge = createMockBridge();
+    const { unmount } = render(
+      <LocalServicesPanel
+        serverUrl="http://127.0.0.1:5175"
+        isEnterprise={false}
+        locale="en-US"
+        bridge={bridge}
+        onSwitchServer={onSwitchServer}
+        onDeploy={onDeploy}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("local-services-status")).toHaveTextContent("Not connected"),
+    );
+    expect(screen.getByText(/port 8787/)).toBeTruthy();
+    expect(bridge.localServerStatus).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("resources-section")).toBeNull();
+    // Switching lives in the overflow menu (the current-server row already offers it on the page).
+    openMoreMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Switch server/i }));
+    expect(onSwitchServer).toHaveBeenCalled();
+    unmount();
+
+    const notInstalled = createMockBridge({
+      localDeployStatus: vi.fn().mockResolvedValue({
+        cliAvailable: false,
+        cliPath: "",
+        installed: false,
+        apiPort: 8787,
+        sandboxProvider: "os-sandbox",
+        engine: "native",
+        installDir: "",
+        drives: [],
+        busy: false,
+        expectedCoreServices: ["worker"],
+      }),
+    });
+    const second = render(
+      <LocalServicesPanel
+        serverUrl="http://127.0.0.1:8787"
+        isEnterprise={false}
+        locale="en-US"
+        bridge={notInstalled}
+        onDeploy={onDeploy}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("local-services-status")).toHaveTextContent("Not installed"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Set up" }));
+    expect(onDeploy).toHaveBeenCalled();
+    second.unmount();
+
+    render(
+      <LocalServicesPanel
+        serverUrl="https://botseat.example.com"
+        isEnterprise={false}
+        locale="en-US"
+        bridge={bridge}
+        onDeploy={onDeploy}
+      />,
+    );
+    expect(screen.getByTestId("local-services-nonlocal")).toBeTruthy();
+  });
+
+  it("leads resources with a preset segmented control and keeps raw numbers under Custom", async () => {
     const bridge = createMockBridge();
 
     render(<ResourcesSection serverUrl="http://127.0.0.1:8787" locale="en-US" bridge={bridge} />);
     await waitFor(() => {
       expect(bridge.localServerResourcesGet).toHaveBeenCalled();
+      // 4g / 3g / 2 CPU / 4 tasks is not one of the presets -> Custom is selected.
+      expect(screen.getByRole("radio", { name: "Custom" })).toBeChecked();
     });
-    fireEvent.click(screen.getByRole("button", { name: /Performance/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Apply Resource Limits/i }));
+    // Raw concurrency input is collapsed by default.
+    expect(screen.queryByLabelText(/Tasks at once/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Performance" }));
+    expect(screen.getByRole("radio", { name: "Performance" })).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
     await waitFor(() => {
       expect(bridge.localServerResourcesSet).toHaveBeenCalledWith(
         "http://127.0.0.1:8787",
@@ -409,11 +643,34 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
       );
     });
 
+    fireEvent.click(screen.getByTestId("resources-custom-toggle"));
+    expect((screen.getByLabelText(/Tasks at once/i) as HTMLInputElement).value).toBe("8");
+  });
+
+  it("does not show placeholder quota values when resources cannot be read", async () => {
+    const bridge = createMockBridge({
+      localServerResourcesGet: vi.fn().mockResolvedValue({
+        ok: false,
+        exitCode: 1,
+        stdout: "",
+        stderr: "manifest missing",
+      }),
+    });
+    render(<ResourcesSection serverUrl="http://127.0.0.1:8787" locale="en-US" bridge={bridge} />);
+    await screen.findByText("Couldn't read the current settings.");
+    expect(screen.queryByRole("radiogroup")).toBeNull();
+    expect(screen.queryByDisplayValue("4")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(bridge.localServerResourcesGet).toHaveBeenCalledTimes(2));
+  });
+
+  it("submits the real LocalProxyUpdate schema and shows friendly probe results", async () => {
+    const bridge = createMockBridge();
     render(<ProxySection serverUrl="http://127.0.0.1:8787" locale="en-US" bridge={bridge} />);
     await waitFor(() => {
       expect(screen.getByText(/Password saved/i)).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: /Test Connectivity/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Test connection/i }));
     await waitFor(() => {
       expect(bridge.localServerProxyTest).toHaveBeenCalledWith(
         "http://127.0.0.1:8787",
@@ -425,8 +682,12 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
         }),
       );
       expect(screen.getByTestId("proxy-probe-results")).toBeTruthy();
-      expect(screen.getByText("proxy-tcp")).toBeTruthy();
+      expect(screen.getByText("Proxy server")).toBeTruthy();
     });
+    // Bypass list & apply-to switches live under the Advanced disclosure.
+    expect(screen.queryByLabelText(/Use for the BotSeat service/i)).toBeNull();
+    fireEvent.click(screen.getByTestId("proxy-advanced-toggle"));
+    expect(screen.getByRole("switch", { name: /Use for the BotSeat service/i })).toBeTruthy();
   });
 
   it("parses CLI JSON container logs with 100/200/500 tiers and keyword filtering", async () => {
@@ -459,14 +720,21 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
 
   it("parses real TailscaleStatusSnapshot even on non-zero exit and enables private Serve", async () => {
     const bridge = createMockBridge();
-    render(<RemoteAccessSection serverUrl="http://127.0.0.1:8787" locale="en-US" bridge={bridge} />);
+    render(
+      <RemoteAccessSection serverUrl="http://127.0.0.1:8787" locale="en-US" bridge={bridge} />,
+    );
 
+    await waitFor(() => expect(bridge.tailscaleStatus).toHaveBeenCalled());
+    expect(screen.getByTestId("remote-access-status")).toHaveTextContent("Off");
+    // Node / URL / certificate details are collapsed into the Details disclosure.
+    expect(screen.queryByText("mac.tailnet.ts.net")).toBeNull();
+    fireEvent.click(screen.getByTestId("remote-access-details-toggle"));
     await waitFor(() => {
       expect(screen.getByText("mac.tailnet.ts.net")).toBeTruthy();
       expect(screen.getByText("https://mac.tailnet.ts.net")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /Enable Private HTTPS/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
     await waitFor(() => {
       expect(bridge.tailscaleEnable).toHaveBeenCalledWith("http://127.0.0.1:8787", 443);
     });

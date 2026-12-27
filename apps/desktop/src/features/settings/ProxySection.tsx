@@ -1,18 +1,19 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { CheckCircle2, Globe, Radar, Wifi, XCircle } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { CheckCircle2, XCircle } from "lucide-react";
 import {
-  Badge,
   Banner,
   Button,
-  Card,
   Input,
   PasswordInput,
   SegmentedControl,
   Switch,
+  Tooltip,
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import { formatDesktopError, hostBridge, type HostBridge } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
+import { describeHostError } from "./localServiceState";
+import { SectionLabel, SettingsDisclosure, SettingsGroup, SettingsRow } from "./SettingsUi";
 
 export interface ProxySectionProps {
   serverUrl: string;
@@ -26,13 +27,26 @@ interface ProxyProbeItem {
   detail: string;
 }
 
+type ProxyMode = "off" | "manual" | "system";
+type ProxyProtocol = "http" | "https" | "socks5";
+
+const PROBE_LABEL_KEY: Record<string, AppMessageKey> = {
+  "proxy-tcp": "proxyProbeProxy",
+  "model-api": "proxyProbeModel",
+  github: "proxyProbeGithub",
+  registry: "proxyProbeRegistry",
+};
+
 export function ProxySection({ serverUrl, locale, bridge = hostBridge }: ProxySectionProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
 
-  const [mode, setMode] = useState<"off" | "manual" | "system">("off");
-  const [protocol, setProtocol] = useState<"http" | "https" | "socks5">("http");
+  const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [mode, setMode] = useState<ProxyMode>("off");
+  const [savedMode, setSavedMode] = useState<ProxyMode>("off");
+  const [protocol, setProtocol] = useState<ProxyProtocol>("http");
   const [host, setHost] = useState("");
-  const [port, setPort] = useState("7890");
+  const [port, setPort] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [hasPassword, setHasPassword] = useState(false);
@@ -41,38 +55,49 @@ export function ProxySection({ serverUrl, locale, bridge = hostBridge }: ProxySe
   const [applyToContainers, setApplyToContainers] = useState(true);
   const [applyToDockerDaemon, setApplyToDockerDaemon] = useState(true);
   const [probes, setProbes] = useState<ProxyProbeItem[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"test" | "save" | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    void bridge
-      .localServerProxyGet?.(serverUrl)
-      .then((res) => {
-        if (!active || !res.ok || !res.json) return;
-        const j = res.json;
-        if (j.mode === "off" || j.mode === "manual" || j.mode === "system") {
-          setMode(j.mode);
-        }
-        if (j.protocol === "http" || j.protocol === "https" || j.protocol === "socks5") {
-          setProtocol(j.protocol);
-        }
-        if (typeof j.host === "string") setHost(j.host);
-        if (typeof j.port === "number" && j.port > 0) setPort(String(j.port));
-        if (typeof j.username === "string") setUsername(j.username);
-        setHasPassword(Boolean(j.hasPassword));
-        if (typeof j.noProxy === "string") setNoProxy(j.noProxy);
-        if (typeof j.applyToContainers === "boolean") setApplyToContainers(j.applyToContainers);
-        if (typeof j.applyToDockerDaemon === "boolean") {
-          setApplyToDockerDaemon(j.applyToDockerDaemon);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
+  const load = useCallback(async () => {
+    if (!bridge.localServerProxyGet) {
+      setLoadState("error");
+      return;
+    }
+    setLoadState("loading");
+    setLoadError(null);
+    try {
+      const res = await bridge.localServerProxyGet(serverUrl);
+      const j = res.json;
+      if (!res.ok || !j) {
+        setLoadState("error");
+        setLoadError((res.stderr || res.stdout || "").trim() || null);
+        return;
+      }
+      if (j.mode === "off" || j.mode === "manual" || j.mode === "system") {
+        setMode(j.mode);
+        setSavedMode(j.mode);
+      }
+      if (j.protocol === "http" || j.protocol === "https" || j.protocol === "socks5") {
+        setProtocol(j.protocol);
+      }
+      setHost(typeof j.host === "string" ? j.host : "");
+      setPort(typeof j.port === "number" && j.port > 0 ? String(j.port) : "");
+      setUsername(typeof j.username === "string" ? j.username : "");
+      setHasPassword(Boolean(j.hasPassword));
+      setNoProxy(typeof j.noProxy === "string" ? j.noProxy : "");
+      if (typeof j.applyToContainers === "boolean") setApplyToContainers(j.applyToContainers);
+      if (typeof j.applyToDockerDaemon === "boolean") setApplyToDockerDaemon(j.applyToDockerDaemon);
+      setLoadState("ready");
+    } catch (err) {
+      setLoadState("error");
+      setLoadError(describeHostError(err).message || null);
+    }
   }, [bridge, serverUrl]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   const handleDetectSystem = async () => {
     if (!bridge.detectSystemProxy) return;
@@ -81,11 +106,11 @@ export function ProxySection({ serverUrl, locale, bridge = hostBridge }: ProxySe
     try {
       const detected = await bridge.detectSystemProxy();
       setMode(detected.enabled ? "system" : "off");
-      if (detected.protocol === "socks5" || detected.protocol === "https") {
-        setProtocol(detected.protocol);
-      } else {
-        setProtocol("http");
-      }
+      setProtocol(
+        detected.protocol === "socks5" || detected.protocol === "https"
+          ? detected.protocol
+          : "http",
+      );
       if (detected.host) setHost(detected.host);
       if (detected.port > 0) setPort(String(detected.port));
       if (detected.noProxy) setNoProxy(detected.noProxy);
@@ -100,7 +125,7 @@ export function ProxySection({ serverUrl, locale, bridge = hostBridge }: ProxySe
     host: mode === "off" ? undefined : host.trim() || undefined,
     port: mode === "off" ? undefined : Number(port) || undefined,
     username: username.trim() || undefined,
-    // Omit `password` when blank so CLI retains existing stored password unless `clearPassword` is checked!
+    // Omit `password` when blank so the CLI keeps the stored password unless `clearPassword` is set.
     password: password ? password : undefined,
     clearPassword,
     noProxy: noProxy.trim() || undefined,
@@ -110,7 +135,7 @@ export function ProxySection({ serverUrl, locale, bridge = hostBridge }: ProxySe
 
   const handleTest = async () => {
     if (!bridge.localServerProxyTest) return;
-    setBusy(true);
+    setBusy("test");
     setError(null);
     setFeedback(null);
     setProbes([]);
@@ -123,19 +148,18 @@ export function ProxySection({ serverUrl, locale, bridge = hostBridge }: ProxySe
       if (res.ok && res.json?.ok !== false) {
         setFeedback(t("proxyTestOk"));
       } else if (rawProbes.length === 0) {
-        setError(res.stderr || res.stdout || t("error"));
+        setError((res.stderr || res.stdout || "").trim() || t("error"));
       }
     } catch (err) {
       setError(formatDesktopError(err));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
 
-  const handleSave = async (e: FormEvent) => {
-    e.preventDefault();
+  const handleSave = async () => {
     if (!bridge.localServerProxySet) return;
-    setBusy(true);
+    setBusy("save");
     setError(null);
     setFeedback(null);
     try {
@@ -143,71 +167,74 @@ export function ProxySection({ serverUrl, locale, bridge = hostBridge }: ProxySe
       setPassword("");
       setClearPassword(false);
       if (res.ok) {
-        if (typeof res.json?.hasPassword === "boolean") {
-          setHasPassword(res.json.hasPassword);
-        }
+        if (typeof res.json?.hasPassword === "boolean") setHasPassword(res.json.hasPassword);
+        setSavedMode(mode);
         setFeedback(t("proxySaved"));
       } else {
-        setError(res.stderr || res.stdout || t("error"));
+        setError((res.stderr || res.stdout || "").trim() || t("error"));
       }
     } catch (err) {
       setError(formatDesktopError(err));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
 
-  return (
-    <Card className="p-4 space-y-3" data-testid="proxy-section">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Globe className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.75} />
-          <h3 className="text-h3 text-[var(--text-primary)]">{t("proxyTitle")}</h3>
-        </div>
-        <Button
-          type="button"
-          variant="secondary"
-          size="xs"
-          leftIcon={<Radar strokeWidth={1.75} />}
-          onClick={() => void handleDetectSystem()}
-        >
-          {t("proxyDetectSystemBtn")}
-        </Button>
-      </div>
-
-      {error && <Banner tone="danger">{error}</Banner>}
-      {feedback && (
-        <Banner tone="success" icon={<CheckCircle2 strokeWidth={1.75} />}>
-          {feedback}
-        </Banner>
-      )}
-
-      <form onSubmit={(e) => void handleSave(e)} className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <span className="text-body-sm text-[var(--text-primary)]">{t("proxyModeLabel")}</span>
-          <SegmentedControl<"off" | "manual" | "system">
-            ariaLabel={t("proxyModeLabel")}
-            size="xs"
-            value={mode}
-            onChange={(next) => {
-              setMode(next);
-              if (next === "system") void handleDetectSystem();
-            }}
-            options={[
-              { value: "off", label: t("proxyModeOff") },
-              { value: "manual", label: t("proxyModeManual") },
-              { value: "system", label: t("proxyModeSystem") },
-            ]}
+  if (loadState === "error") {
+    return (
+      <section data-testid="proxy-section">
+        <SectionLabel>{t("proxyTitle")}</SectionLabel>
+        <SettingsGroup>
+          <SettingsRow
+            title={t("proxyModeLabel")}
+            description={t("proxyLoadError")}
+            tip={loadError ?? undefined}
+            control={
+              <Button variant="secondary" size="xs" onClick={() => void load()}>
+                {t("resourcesRetryBtn")}
+              </Button>
+            }
           />
-        </div>
+        </SettingsGroup>
+      </section>
+    );
+  }
 
-        {mode !== "off" && (
-          <div className="space-y-3 pt-1">
+  const disabled = loadState !== "ready";
+
+  return (
+    <section data-testid="proxy-section">
+      <SectionLabel>{t("proxyTitle")}</SectionLabel>
+      <SettingsGroup>
+        <SettingsRow
+          title={t("proxyModeLabel")}
+          tip={t("proxyModeTip")}
+          control={
+            <SegmentedControl<ProxyMode>
+              ariaLabel={t("proxyModeLabel")}
+              size="xs"
+              value={mode}
+              onChange={(next) => {
+                setMode(next);
+                setFeedback(null);
+                if (next === "system") void handleDetectSystem();
+              }}
+              options={[
+                { value: "off", label: t("proxyModeOff"), disabled },
+                { value: "manual", label: t("proxyModeManual"), disabled },
+                { value: "system", label: t("proxyModeSystem"), disabled },
+              ]}
+            />
+          }
+        />
+
+        {mode !== "off" ? (
+          <div className="space-y-3 border-t border-[var(--border-hairline)] py-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-caption text-[var(--text-secondary)]">
+              <span className="text-[12.5px] text-[var(--text-secondary)]">
                 {t("proxyProtocolLabel")}
               </span>
-              <SegmentedControl<"http" | "https" | "socks5">
+              <SegmentedControl<ProxyProtocol>
                 ariaLabel={t("proxyProtocolLabel")}
                 size="xs"
                 value={protocol}
@@ -219,130 +246,148 @@ export function ProxySection({ serverUrl, locale, bridge = hostBridge }: ProxySe
                 ]}
               />
             </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <div className="sm:col-span-2">
+            <div className="grid grid-cols-3 gap-2.5">
+              <div className="col-span-2">
                 <Input
+                  compact
                   label={t("proxyHostLabel")}
+                  hint={t("proxyHostTip")}
                   placeholder="127.0.0.1"
                   value={host}
                   onChange={(e) => setHost(e.target.value)}
                 />
               </div>
               <Input
+                compact
                 label={t("proxyPortLabel")}
                 type="number"
+                placeholder="7890"
                 value={port}
                 onChange={(e) => setPort(e.target.value)}
               />
             </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-2 gap-2.5">
               <Input
+                compact
                 label={t("proxyUsernameLabel")}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
               />
               <PasswordInput
+                compact
                 label={t("proxyPasswordLabel")}
                 hint={hasPassword ? t("proxyHasPasswordHint") : undefined}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
               />
             </div>
-
-            {hasPassword && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-caption text-[var(--text-secondary)]">
-                  {t("proxyClearPasswordLabel")}
-                </span>
-                <Switch
-                  checked={clearPassword}
-                  ariaLabel={t("proxyClearPasswordLabel")}
-                  onCheckedChange={setClearPassword}
-                />
-              </div>
-            )}
-
-            <Input
-              label={t("proxyNoProxyLabel")}
-              value={noProxy}
-              onChange={(e) => setNoProxy(e.target.value)}
-            />
-
-            <div className="space-y-2 pt-1 border-t border-[var(--border-hairline)]">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-caption text-[var(--text-secondary)]">
-                  {t("proxyApplyContainersLabel")}
-                </span>
-                <Switch
-                  checked={applyToContainers}
-                  ariaLabel={t("proxyApplyContainersLabel")}
-                  onCheckedChange={setApplyToContainers}
-                />
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-caption text-[var(--text-secondary)]">
-                  {t("proxyApplyDaemonLabel")}
-                </span>
-                <Switch
-                  checked={applyToDockerDaemon}
-                  ariaLabel={t("proxyApplyDaemonLabel")}
-                  onCheckedChange={setApplyToDockerDaemon}
-                />
-              </div>
-            </div>
           </div>
-        )}
+        ) : null}
 
-        {probes.length > 0 && (
+        {mode !== "off" ? (
+          <SettingsDisclosure title={t("proxyAdvancedTitle")} testId="proxy-advanced">
+            <div className="space-y-1 pl-[22px]">
+              <Input
+                compact
+                label={t("proxyNoProxyLabel")}
+                value={noProxy}
+                onChange={(e) => setNoProxy(e.target.value)}
+              />
+              {[
+                [t("proxyApplyContainersLabel"), applyToContainers, setApplyToContainers] as const,
+                [t("proxyApplyDaemonLabel"), applyToDockerDaemon, setApplyToDockerDaemon] as const,
+                ...(hasPassword
+                  ? ([[t("proxyClearPasswordLabel"), clearPassword, setClearPassword]] as const)
+                  : []),
+              ].map(([label, checked, set]) => (
+                <div key={label} className="flex min-h-[36px] items-center justify-between gap-2">
+                  <span className="text-[12.5px] text-[var(--text-primary)]">{label}</span>
+                  <Switch checked={checked} ariaLabel={label} onCheckedChange={set} />
+                </div>
+              ))}
+            </div>
+          </SettingsDisclosure>
+        ) : null}
+
+        {probes.length > 0 ? (
           <div
             data-testid="proxy-probe-results"
-            className="space-y-1.5 rounded-[var(--radius-sm)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-2.5"
+            className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-[var(--border-hairline)] py-3"
           >
-            <div className="text-micro font-medium text-[var(--text-secondary)]">
-              {t("proxyProbeTitle")}
-            </div>
-            {probes.map((p) => (
-              <div key={p.name} className="flex items-center justify-between gap-2 text-micro">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  {p.ok ? (
-                    <CheckCircle2
-                      className="w-3.5 h-3.5 shrink-0 text-[var(--status-success-fg)]"
-                      strokeWidth={1.75}
-                    />
-                  ) : (
-                    <XCircle
-                      className="w-3.5 h-3.5 shrink-0 text-[var(--status-danger-fg)]"
-                      strokeWidth={1.75}
-                    />
-                  )}
-                  <span className="font-mono text-[var(--text-primary)]">{p.name}</span>
-                </div>
-                <Badge tone={p.ok ? "success" : "danger"} size="sm">
-                  {p.detail}
-                </Badge>
-              </div>
-            ))}
+            <span className="text-[12px] text-[var(--text-tertiary)]">{t("proxyProbeTitle")}</span>
+            {probes.map((p) => {
+              const labelKey = PROBE_LABEL_KEY[p.name];
+              return (
+                <Tooltip key={p.name} content={p.detail} delayDuration={200}>
+                  <span
+                    tabIndex={0}
+                    data-probe={p.name}
+                    className="inline-flex items-center gap-1 rounded-[6px] text-[12px] text-[var(--text-primary)] outline-none focus-visible:shadow-[var(--shadow-focus)]"
+                  >
+                    {p.ok ? (
+                      <CheckCircle2
+                        className="size-3.5 text-[var(--status-success-fg)]"
+                        strokeWidth={1.75}
+                      />
+                    ) : (
+                      <XCircle
+                        className="size-3.5 text-[var(--status-danger-fg)]"
+                        strokeWidth={1.75}
+                      />
+                    )}
+                    {labelKey ? t(labelKey) : p.name}
+                  </span>
+                </Tooltip>
+              );
+            })}
           </div>
-        )}
+        ) : null}
 
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            loading={busy}
-            leftIcon={<Wifi strokeWidth={1.75} />}
-            onClick={() => void handleTest()}
-          >
-            {t("proxyTestBtn")}
-          </Button>
-          <Button type="submit" variant="primary" size="sm" loading={busy}>
-            {t("proxySaveBtn")}
-          </Button>
-        </div>
-      </form>
-    </Card>
+        {mode !== "off" || mode !== savedMode || feedback ? (
+          <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-[var(--border-hairline)] py-2.5">
+            {feedback ? (
+              <span role="status" className="mr-auto text-[12px] text-[var(--status-success-fg)]">
+                {feedback}
+              </span>
+            ) : null}
+            {mode !== "off" ? (
+              <Button
+                variant="ghost"
+                size="xs"
+                disabled={disabled}
+                onClick={() => void handleDetectSystem()}
+              >
+                {t("proxyDetectSystemBtn")}
+              </Button>
+            ) : null}
+            {mode !== "off" ? (
+              <Button
+                variant="secondary"
+                size="xs"
+                loading={busy === "test"}
+                disabled={disabled || busy !== null}
+                onClick={() => void handleTest()}
+              >
+                {t("proxyTestBtn")}
+              </Button>
+            ) : null}
+            <Button
+              variant="primary"
+              size="xs"
+              loading={busy === "save"}
+              disabled={disabled || busy !== null}
+              onClick={() => void handleSave()}
+            >
+              {t("proxySaveBtn")}
+            </Button>
+          </div>
+        ) : null}
+        {error ? (
+          <div className="pb-3">
+            <Banner tone="danger">{error}</Banner>
+          </div>
+        ) : null}
+      </SettingsGroup>
+    </section>
   );
 }

@@ -1,10 +1,16 @@
-import { useEffect, useState } from "react";
-import { Lock, Network, RefreshCw, ShieldAlert } from "lucide-react";
-import { Badge, Banner, Button, Card, Input } from "../../components/ui";
+import { useCallback, useEffect, useState } from "react";
+import { Banner, Button, Input } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import { formatDesktopError, hostBridge, type HostBridge } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
-import { isLoopbackServerUrl } from "./LocalServicesPanel";
+import { isLoopbackHost } from "./localServiceState";
+import {
+  SectionLabel,
+  SettingsDisclosure,
+  SettingsGroup,
+  SettingsRow,
+  StatusLabel,
+} from "./SettingsUi";
 
 export interface RemoteAccessSectionProps {
   serverUrl: string;
@@ -27,18 +33,6 @@ interface TailscaleViewState {
   issue: string | null;
 }
 
-const INITIAL_STATE: TailscaleViewState = {
-  online: false,
-  dnsName: null,
-  httpsCertEnabled: false,
-  httpsPort: 443,
-  publicUrl: null,
-  ownership: null,
-  funnelDetected: false,
-  healthy: false,
-  issue: null,
-};
-
 export function RemoteAccessSection({
   serverUrl,
   locale,
@@ -46,20 +40,20 @@ export function RemoteAccessSection({
 }: RemoteAccessSectionProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const [httpsPort, setHttpsPort] = useState("443");
-  const [state, setState] = useState<TailscaleViewState>(INITIAL_STATE);
+  const [state, setState] = useState<TailscaleViewState | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const isLocal = isLoopbackServerUrl(serverUrl);
+  const isLocal = isLoopbackHost(serverUrl);
 
   const applyOutcomeJson = (json?: Record<string, unknown> | null) => {
     if (!json) return;
     setState({
       online: Boolean(json.online),
-      dnsName: typeof json.dnsName === "string" ? json.dnsName : null,
+      dnsName: typeof json.dnsName === "string" && json.dnsName ? json.dnsName : null,
       httpsCertEnabled: Boolean(json.httpsCertEnabled),
       httpsPort: typeof json.httpsPort === "number" ? json.httpsPort : 443,
-      publicUrl: typeof json.publicUrl === "string" ? json.publicUrl : null,
+      publicUrl: typeof json.publicUrl === "string" && json.publicUrl ? json.publicUrl : null,
       ownership: typeof json.ownership === "string" ? json.ownership : null,
       funnelDetected: Boolean(json.funnelDetected),
       healthy: Boolean(json.healthy),
@@ -70,52 +64,46 @@ export function RemoteAccessSection({
     }
   };
 
-  const refresh = async () => {
+  const refresh = useCallback(async () => {
     if (!isLocal || !bridge.tailscaleStatus) return;
     setBusy(true);
     setError(null);
     try {
       const res = await bridge.tailscaleStatus(serverUrl);
-      // CLI `tailscale status` exits with code 2 while still emitting structured JSON when offline/degraded
+      // CLI `tailscale status` exits with code 2 while still emitting structured JSON when offline/degraded.
       if (res.json) {
         applyOutcomeJson(res.json);
       } else if (!res.ok) {
-        setError(res.stderr || res.stdout || t("error"));
+        setError((res.stderr || res.stdout || "").trim() || t("error"));
       }
     } catch (err) {
       setError(formatDesktopError(err));
     } finally {
       setBusy(false);
     }
-  };
-
-  useEffect(() => {
-    if (isLocal) {
-      void refresh();
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge, serverUrl, isLocal]);
 
-  if (!isLocal) {
-    return null;
-  }
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
 
-  const routeActive = state.ownership === "botseat" || state.ownership === "external";
+  if (!isLocal) return null;
+
+  const routeActive = state?.ownership === "botseat" || state?.ownership === "external";
+  const enabled = Boolean(state?.healthy && routeActive);
 
   const handleEnable = async () => {
     if (!bridge.tailscaleEnable) return;
     setBusy(true);
     setError(null);
     try {
-      const parsedPort = Number(httpsPort) || 443;
-      const res = await bridge.tailscaleEnable(serverUrl, parsedPort);
-      if (res.json) {
-        applyOutcomeJson(res.json);
-      }
+      const res = await bridge.tailscaleEnable(serverUrl, Number(httpsPort) || 443);
+      if (res.json) applyOutcomeJson(res.json);
       if (res.ok) {
         if (!res.json) await refresh();
       } else {
-        setError(res.stderr || res.stdout || t("error"));
+        setError((res.stderr || res.stdout || "").trim() || t("error"));
       }
     } catch (err) {
       setError(formatDesktopError(err));
@@ -130,11 +118,8 @@ export function RemoteAccessSection({
     setError(null);
     try {
       const res = await bridge.tailscaleDisable(serverUrl);
-      if (res.ok) {
-        await refresh();
-      } else {
-        setError(res.stderr || res.stdout || t("error"));
-      }
+      if (res.ok) await refresh();
+      else setError((res.stderr || res.stdout || "").trim() || t("error"));
     } catch (err) {
       setError(formatDesktopError(err));
     } finally {
@@ -142,122 +127,91 @@ export function RemoteAccessSection({
     }
   };
 
+  let description: string = t("remoteAccessSubtitle");
+  if (enabled && state?.publicUrl) description = state.publicUrl;
+  else if (state && !state.online)
+    description = `${t("remoteAccessOffline")} · ${t("remoteAccessSubtitle")}`;
+
   return (
-    <Card className="p-4 space-y-3" data-testid="remote-access-section">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex items-start gap-2.5">
-          <Network className="w-4 h-4 mt-0.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
-          <div>
-            <div className="flex items-center gap-2">
-              <h3 className="text-h3 text-[var(--text-primary)]">{t("remoteAccessTitle")}</h3>
-              <Badge tone={state.healthy && routeActive ? "success" : "neutral"} size="sm" dot>
-                {state.healthy && routeActive
-                  ? t("remoteAccessStatusEnabled")
-                  : t("remoteAccessStatusDisabled")}
-              </Badge>
-            </div>
-            <p className="text-caption text-[var(--text-secondary)] mt-0.5">
-              {t("remoteAccessSubtitle")}
-            </p>
+    <section data-testid="remote-access-section" data-settings-anchor="remote-access">
+      <SectionLabel>{t("remoteAccessTitle")}</SectionLabel>
+      <SettingsGroup>
+        <SettingsRow
+          title={
+            <span className="inline-flex items-center gap-2.5">
+              <span>{t("remoteAccessRowTitle")}</span>
+              <StatusLabel tone={enabled ? "success" : "neutral"} testId="remote-access-status">
+                {enabled ? t("remoteAccessStatusEnabled") : t("remoteAccessStatusDisabled")}
+              </StatusLabel>
+            </span>
+          }
+          tip={t("remoteAccessTip")}
+          description={description}
+          control={
+            routeActive ? (
+              <Button
+                variant="secondary"
+                size="xs"
+                loading={busy}
+                onClick={() => void handleDisable()}
+              >
+                {t("remoteAccessDisableBtn")}
+              </Button>
+            ) : (
+              <Button
+                variant="secondary"
+                size="xs"
+                loading={busy}
+                onClick={() => void handleEnable()}
+              >
+                {t("remoteAccessEnableBtn")}
+              </Button>
+            )
+          }
+        />
+        {state?.funnelDetected ? (
+          <div className="pb-3">
+            <Banner tone="danger">{t("remoteAccessFunnelDetected")}</Banner>
           </div>
-        </div>
-        <Button
-          variant="ghost"
-          size="xs"
-          loading={busy}
-          leftIcon={<RefreshCw strokeWidth={1.75} />}
-          onClick={() => void refresh()}
-        >
-          {t("localServicesRefreshBtn")}
-        </Button>
-      </div>
-
-      {state.funnelDetected && (
-        <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
-          {t("remoteAccessFunnelDetected")}
-        </Banner>
-      )}
-      {state.issue && !state.funnelDetected && (
-        <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
-          {state.issue}
-        </Banner>
-      )}
-      {error && (
-        <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
-          {error}
-        </Banner>
-      )}
-
-      <div className="flex items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] px-3 py-2 text-micro text-[var(--text-tertiary)]">
-        <Lock className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-        <span>{t("remoteAccessFunnelBlockedNote")}</span>
-      </div>
-
-      {state.dnsName && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-caption">
-          <div className="p-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] border border-[var(--border-hairline)]">
-            <div className="text-micro text-[var(--text-tertiary)]">
-              {t("remoteAccessNodeLabel")}
-            </div>
-            <div className="font-mono text-[var(--text-primary)] mt-0.5">{state.dnsName}</div>
+        ) : state?.issue ? (
+          <div className="pb-3">
+            <Banner tone="warning">{state.issue}</Banner>
           </div>
-          <div className="p-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] border border-[var(--border-hairline)]">
-            <div className="text-micro text-[var(--text-tertiary)]">
-              {t("remoteAccessPublicUrlLabel")}
-            </div>
-            <div className="font-mono text-[var(--text-primary)] mt-0.5 truncate">
-              {state.publicUrl ?? "-"}
-            </div>
+        ) : null}
+        {error ? (
+          <div className="pb-3">
+            <Banner tone="danger">{error}</Banner>
           </div>
-          <div className="p-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] border border-[var(--border-hairline)]">
-            <div className="text-micro text-[var(--text-tertiary)]">
-              {t("remoteAccessRouteOwnerLabel")}
-            </div>
-            <div className="font-mono text-[var(--text-primary)] mt-0.5">
-              {state.ownership ?? "none"}
-            </div>
-          </div>
-          <div className="p-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] border border-[var(--border-hairline)]">
-            <div className="text-micro text-[var(--text-tertiary)]">
-              {t("remoteAccessCertLabel")} · {t("remoteAccessReadyLabel")}
-            </div>
-            <div className="mt-0.5 flex items-center gap-1.5">
-              <Badge tone={state.httpsCertEnabled ? "success" : "warning"} size="sm">
-                {state.httpsCertEnabled
-                  ? t("remoteAccessCertReady")
-                  : t("remoteAccessCertMissing")}
-              </Badge>
-              <Badge tone={state.healthy ? "success" : "neutral"} size="sm">
-                {state.online ? "ONLINE" : "OFFLINE"}
-              </Badge>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
-        <div className="w-[180px]">
-          <Input
-            label={t("remoteAccessPortLabel")}
-            type="number"
-            min={1}
-            max={65535}
-            value={httpsPort}
-            onChange={(e) => setHttpsPort(e.target.value)}
-          />
-        </div>
-        <div className="flex items-center gap-2">
-          {routeActive ? (
-            <Button variant="danger" size="xs" loading={busy} onClick={() => void handleDisable()}>
-              {t("remoteAccessDisableBtn")}
-            </Button>
-          ) : (
-            <Button variant="primary" size="xs" loading={busy} onClick={() => void handleEnable()}>
-              {t("remoteAccessEnableBtn")}
-            </Button>
-          )}
-        </div>
-      </div>
-    </Card>
+        ) : null}
+        <SettingsDisclosure title={t("remoteAccessDetailsTitle")} testId="remote-access-details">
+          <dl className="grid grid-cols-[auto_1fr] items-center gap-x-6 gap-y-2 pl-[22px] text-[12.5px]">
+            <dt className="text-[var(--text-secondary)]">{t("remoteAccessNodeLabel")}</dt>
+            <dd className="min-w-0 truncate text-[var(--text-primary)]">{state?.dnsName ?? "—"}</dd>
+            <dt className="text-[var(--text-secondary)]">{t("remoteAccessPublicUrlLabel")}</dt>
+            <dd className="min-w-0 truncate text-[var(--text-primary)]">
+              {state?.publicUrl ?? "—"}
+            </dd>
+            <dt className="text-[var(--text-secondary)]">{t("remoteAccessCertLabel")}</dt>
+            <dd className="text-[var(--text-primary)]">
+              {state?.httpsCertEnabled ? t("remoteAccessCertReady") : t("remoteAccessCertMissing")}
+            </dd>
+            <dt className="text-[var(--text-secondary)]">{t("remoteAccessPortLabel")}</dt>
+            <dd>
+              <Input
+                compact
+                aria-label={t("remoteAccessPortLabel")}
+                type="number"
+                min={1}
+                max={65535}
+                className="w-[110px]"
+                value={httpsPort}
+                disabled={routeActive}
+                onChange={(e) => setHttpsPort(e.target.value)}
+              />
+            </dd>
+          </dl>
+        </SettingsDisclosure>
+      </SettingsGroup>
+    </section>
   );
 }

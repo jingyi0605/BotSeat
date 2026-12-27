@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { CheckCircle2, Cpu } from "lucide-react";
-import { Banner, Button, Card, Input, Switch } from "../../components/ui";
+import { useCallback, useEffect, useState } from "react";
+import { Banner, Button, Input, SegmentedControl, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import { formatDesktopError, hostBridge, type HostBridge } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
+import { describeHostError } from "./localServiceState";
+import { SectionLabel, SettingsDisclosure, SettingsGroup, SettingsRow } from "./SettingsUi";
 
 export interface ResourcesSectionProps {
   serverUrl: string;
@@ -15,19 +16,76 @@ export interface ResourcesSectionProps {
 const GIB = 1024 * 1024 * 1024;
 const MIB = 1024 * 1024;
 
-function formatBytesToCliSize(bytes: unknown, fallback: string): string {
-  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return fallback;
-  if (bytes % GIB === 0) return `${bytes / GIB}g`;
-  return `${Math.max(512, Math.round(bytes / MIB))}m`;
-}
+type PresetId = "light" | "balanced" | "performance";
+type PresetChoice = PresetId | "custom";
 
-interface InitialResourceValues {
+interface ResourceValues {
   computerMemory: string;
   desktopMemory: string;
   computerCpu: string;
   workerConcurrency: string;
   engineMemory: string;
   engineCpu: string;
+}
+
+const PRESETS: Record<PresetId, ResourceValues> = {
+  light: {
+    computerMemory: "2g",
+    desktopMemory: "1g",
+    computerCpu: "2",
+    workerConcurrency: "2",
+    engineMemory: "4g",
+    engineCpu: "2",
+  },
+  balanced: {
+    computerMemory: "4g",
+    desktopMemory: "3g",
+    computerCpu: "4",
+    workerConcurrency: "4",
+    engineMemory: "8g",
+    engineCpu: "4",
+  },
+  performance: {
+    computerMemory: "8g",
+    desktopMemory: "6g",
+    computerCpu: "6",
+    workerConcurrency: "8",
+    engineMemory: "12g",
+    engineCpu: "6",
+  },
+};
+
+function formatBytesToCliSize(bytes: unknown): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes % GIB === 0) return `${bytes / GIB}g`;
+  return `${Math.max(512, Math.round(bytes / MIB))}m`;
+}
+
+/** Engine VM limits only apply to managed VMs (Lima / WSL); native & external engines ignore them. */
+function engineIsManaged(kind: string): boolean {
+  return kind === "managed-lima" || kind === "managed-wsl";
+}
+
+function applicableKeys(
+  usesLocalComputer: boolean,
+  managedEngine: boolean,
+): (keyof ResourceValues)[] {
+  const keys: (keyof ResourceValues)[] = ["workerConcurrency"];
+  if (usesLocalComputer) keys.push("computerMemory", "desktopMemory", "computerCpu");
+  if (managedEngine) keys.push("engineMemory", "engineCpu");
+  return keys;
+}
+
+export function matchPreset(
+  values: ResourceValues,
+  usesLocalComputer: boolean,
+  managedEngine: boolean,
+): PresetChoice {
+  const keys = applicableKeys(usesLocalComputer, managedEngine);
+  for (const id of ["light", "balanced", "performance"] as const) {
+    if (keys.every((k) => values[k].trim() === PRESETS[id][k])) return id;
+  }
+  return "custom";
 }
 
 export function ResourcesSection({
@@ -39,120 +97,99 @@ export function ResourcesSection({
   const t = (key: AppMessageKey) => translate(locale, key);
   const usesLocalComputer = sandboxProvider.toLowerCase() === "docker";
 
-  const [computerMemory, setComputerMemory] = useState("4g");
-  const [desktopMemory, setDesktopMemory] = useState("3g");
-  const [computerCpu, setComputerCpu] = useState("2");
-  const [workerConcurrency, setWorkerConcurrency] = useState("4");
-  const [engineMemory, setEngineMemory] = useState("8g");
-  const [engineCpu, setEngineCpu] = useState("4");
+  const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [initial, setInitial] = useState<ResourceValues | null>(null);
+  const [values, setValues] = useState<ResourceValues | null>(null);
   const [engineKind, setEngineKind] = useState<string>("external");
   const [wslManaged, setWslManaged] = useState(false);
   const [applyWslconfig, setApplyWslconfig] = useState(false);
   const [restartWsl, setRestartWsl] = useState(false);
+  const [customOpen, setCustomOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const initialRef = useRef<InitialResourceValues>({
-    computerMemory: "4g",
-    desktopMemory: "3g",
-    computerCpu: "2",
-    workerConcurrency: "4",
-    engineMemory: "8g",
-    engineCpu: "4",
-  });
+  const managedEngine = engineIsManaged(engineKind);
 
-  useEffect(() => {
-    let active = true;
-    void bridge
-      .localServerResourcesGet?.(serverUrl)
-      .then((res) => {
-        if (!active || !res.ok || !res.json) return;
-        const j = res.json;
-        const nextCompMem = formatBytesToCliSize(j.computerMemoryBytes, "4g");
-        const nextDeskMem = formatBytesToCliSize(j.desktopMemoryBytes, "3g");
-        const nextCompCpu =
+  const load = useCallback(async () => {
+    if (!bridge.localServerResourcesGet) {
+      setLoadState("error");
+      return;
+    }
+    setLoadState("loading");
+    setLoadError(null);
+    try {
+      const res = await bridge.localServerResourcesGet(serverUrl);
+      const j = res.json;
+      if (!res.ok || !j) {
+        setLoadState("error");
+        setLoadError((res.stderr || res.stdout || "").trim() || null);
+        return;
+      }
+      const next: ResourceValues = {
+        computerMemory: formatBytesToCliSize(j.computerMemoryBytes),
+        desktopMemory: formatBytesToCliSize(j.desktopMemoryBytes),
+        computerCpu:
           typeof j.computerCpu === "number"
             ? String(j.computerCpu)
             : j.computerCpu === null
               ? "unlimited"
-              : "2";
-        const nextConc =
-          typeof j.workerConcurrency === "number" ? String(j.workerConcurrency) : "4";
-        const nextEngMem = formatBytesToCliSize(j.engineMemoryBytes, "8g");
-        const nextEngCpu = typeof j.engineCpuCores === "number" ? String(j.engineCpuCores) : "4";
-
-        setComputerMemory(nextCompMem);
-        setDesktopMemory(nextDeskMem);
-        setComputerCpu(nextCompCpu);
-        setWorkerConcurrency(nextConc);
-        setEngineMemory(nextEngMem);
-        setEngineCpu(nextEngCpu);
-        if (typeof j.engineKind === "string") setEngineKind(j.engineKind);
-        setWslManaged(Boolean(j.wslConfigManaged));
-
-        initialRef.current = {
-          computerMemory: nextCompMem,
-          desktopMemory: nextDeskMem,
-          computerCpu: nextCompCpu,
-          workerConcurrency: nextConc,
-          engineMemory: nextEngMem,
-          engineCpu: nextEngCpu,
-        };
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
+              : "",
+        workerConcurrency:
+          typeof j.workerConcurrency === "number" ? String(j.workerConcurrency) : "",
+        engineMemory: formatBytesToCliSize(j.engineMemoryBytes),
+        engineCpu: typeof j.engineCpuCores === "number" ? String(j.engineCpuCores) : "",
+      };
+      setEngineKind(typeof j.engineKind === "string" ? j.engineKind : "external");
+      setWslManaged(Boolean(j.wslConfigManaged));
+      setInitial(next);
+      setValues(next);
+      setLoadState("ready");
+    } catch (err) {
+      setLoadState("error");
+      setLoadError(describeHostError(err).message || null);
+    }
   }, [bridge, serverUrl]);
 
-  const applyPreset = (preset: "light" | "balanced" | "performance") => {
-    if (preset === "light") {
-      if (usesLocalComputer) {
-        setComputerMemory("2g");
-        setDesktopMemory("1g");
-        setComputerCpu("2");
-      }
-      setWorkerConcurrency("2");
-      if (engineKind !== "external") {
-        setEngineMemory("4g");
-        setEngineCpu("2");
-      }
-    } else if (preset === "balanced") {
-      if (usesLocalComputer) {
-        setComputerMemory("4g");
-        setDesktopMemory("3g");
-        setComputerCpu("4");
-      }
-      setWorkerConcurrency("4");
-      if (engineKind !== "external") {
-        setEngineMemory("8g");
-        setEngineCpu("4");
-      }
-    } else {
-      if (usesLocalComputer) {
-        setComputerMemory("8g");
-        setDesktopMemory("6g");
-        setComputerCpu("6");
-      }
-      setWorkerConcurrency("8");
-      if (engineKind !== "external") {
-        setEngineMemory("12g");
-        setEngineCpu("6");
-      }
-    }
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const keys = applicableKeys(usesLocalComputer, managedEngine);
+  const dirty =
+    values !== null && initial !== null && keys.some((k) => values[k].trim() !== initial[k]);
+  const preset: PresetChoice = values
+    ? matchPreset(values, usesLocalComputer, managedEngine)
+    : "custom";
+
+  const setField = (key: keyof ResourceValues, value: string) => {
+    setFeedback(null);
+    setValues((prev) => (prev ? { ...prev, [key]: value } : prev));
   };
 
-  const handleSave = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!bridge.localServerResourcesSet) return;
+  const choosePreset = (next: PresetChoice) => {
+    setFeedback(null);
+    if (next === "custom") {
+      setCustomOpen(true);
+      return;
+    }
+    setValues((prev) => {
+      if (!prev) return prev;
+      const merged = { ...prev };
+      for (const k of keys) merged[k] = PRESETS[next][k];
+      return merged;
+    });
+  };
+
+  const handleSave = async () => {
+    if (!bridge.localServerResourcesSet || !values || !initial) return;
     setSaving(true);
     setError(null);
     setFeedback(null);
     try {
-      const init = initialRef.current;
-      // Only send modified & applicable fields so CLI never rejects `--computer-*` on `none`/cloud
-      // sandboxes or engine flags on Windows ManagedWsl when `--apply-wslconfig` is unchecked (C2).
+      // Only send modified & applicable fields so the CLI never rejects `--computer-*` on non-docker
+      // sandboxes or engine flags on Windows ManagedWsl when `--apply-wslconfig` is unchecked.
       const payload: {
         computerMemory?: string;
         desktopMemory?: string;
@@ -163,58 +200,46 @@ export function ResourcesSection({
         applyWslconfig?: boolean;
         restartWsl?: boolean;
       } = {};
+      const changed = (k: keyof ResourceValues) =>
+        values[k].trim() !== "" && values[k].trim() !== initial[k];
 
       if (usesLocalComputer) {
-        if (computerMemory.trim() && computerMemory.trim() !== init.computerMemory) {
-          payload.computerMemory = computerMemory.trim();
-        }
-        if (desktopMemory.trim() && desktopMemory.trim() !== init.desktopMemory) {
-          payload.desktopMemory = desktopMemory.trim();
-        }
-        if (computerCpu.trim() && computerCpu.trim() !== init.computerCpu) {
-          payload.computerCpu = computerCpu.trim();
-        }
+        if (changed("computerMemory")) payload.computerMemory = values.computerMemory.trim();
+        if (changed("desktopMemory")) payload.desktopMemory = values.desktopMemory.trim();
+        if (changed("computerCpu")) payload.computerCpu = values.computerCpu.trim();
       }
-
-      const parsedConc = Number(workerConcurrency);
-      if (Number.isFinite(parsedConc) && workerConcurrency.trim() !== init.workerConcurrency) {
+      const parsedConc = Number(values.workerConcurrency);
+      if (changed("workerConcurrency") && Number.isFinite(parsedConc)) {
         payload.workerConcurrency = parsedConc;
       }
-
-      const engineDirty =
-        engineMemory.trim() !== init.engineMemory || engineCpu.trim() !== init.engineCpu;
-      if (engineDirty && (!wslManaged || applyWslconfig)) {
-        if (engineMemory.trim() && engineMemory.trim() !== init.engineMemory) {
-          payload.engineMemory = engineMemory.trim();
-        }
-        const parsedEngineCpu = Number(engineCpu);
-        if (Number.isFinite(parsedEngineCpu) && engineCpu.trim() !== init.engineCpu) {
-          payload.engineCpu = parsedEngineCpu;
-        }
-        if (wslManaged && applyWslconfig) {
-          payload.applyWslconfig = true;
-          if (restartWsl) payload.restartWsl = true;
+      if (managedEngine && (changed("engineMemory") || changed("engineCpu"))) {
+        if (!wslManaged || applyWslconfig) {
+          if (changed("engineMemory")) payload.engineMemory = values.engineMemory.trim();
+          const parsedEngineCpu = Number(values.engineCpu);
+          if (changed("engineCpu") && Number.isFinite(parsedEngineCpu)) {
+            payload.engineCpu = parsedEngineCpu;
+          }
+          if (wslManaged && applyWslconfig) {
+            payload.applyWslconfig = true;
+            if (restartWsl) payload.restartWsl = true;
+          }
         }
       }
-
-      // If user clicked Save without changing anything, send current workerConcurrency as a safe no-op
-      if (Object.keys(payload).length === 0 && Number.isFinite(parsedConc)) {
-        payload.workerConcurrency = parsedConc;
+      if (Object.keys(payload).length === 0) {
+        setSaving(false);
+        return;
       }
 
       const outcome = await bridge.localServerResourcesSet(serverUrl, payload);
       if (outcome.ok) {
-        initialRef.current = {
-          computerMemory: computerMemory.trim(),
-          desktopMemory: desktopMemory.trim(),
-          computerCpu: computerCpu.trim(),
-          workerConcurrency: workerConcurrency.trim(),
-          engineMemory: engineMemory.trim(),
-          engineCpu: engineCpu.trim(),
-        };
+        const trimmed = Object.fromEntries(
+          Object.entries(values).map(([k, v]) => [k, v.trim()]),
+        ) as unknown as ResourceValues;
+        setInitial(trimmed);
+        setValues(trimmed);
         setFeedback(t("resourcesSaved"));
       } else {
-        setError(outcome.stderr || outcome.stdout || t("error"));
+        setError((outcome.stderr || outcome.stdout || "").trim() || t("error"));
       }
     } catch (err) {
       setError(formatDesktopError(err));
@@ -223,115 +248,183 @@ export function ResourcesSection({
     }
   };
 
+  const fieldInput = (
+    key: keyof ResourceValues,
+    label: string,
+    opts: { numeric?: boolean; min?: number; max?: number; hint?: string } = {},
+  ) => (
+    <Input
+      compact
+      label={label}
+      hint={opts.hint}
+      type={opts.numeric ? "number" : "text"}
+      min={opts.min}
+      max={opts.max}
+      value={values?.[key] ?? ""}
+      onChange={(e) => setField(key, e.target.value)}
+    />
+  );
+
   return (
-    <Card className="p-4 space-y-3" data-testid="resources-section">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Cpu className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.75} />
-          <h3 className="text-h3 text-[var(--text-primary)]">{t("resourcesTitle")}</h3>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <Button type="button" variant="ghost" size="xs" onClick={() => applyPreset("light")}>
-            {t("resourcesPresetLight")}
-          </Button>
-          <Button type="button" variant="ghost" size="xs" onClick={() => applyPreset("balanced")}>
-            {t("resourcesPresetBalanced")}
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={() => applyPreset("performance")}
-          >
-            {t("resourcesPresetPerformance")}
-          </Button>
-        </div>
-      </div>
-
-      {error && <Banner tone="danger">{error}</Banner>}
-      {feedback && (
-        <Banner tone="success" icon={<CheckCircle2 strokeWidth={1.75} />}>
-          {feedback}
-        </Banner>
-      )}
-
-      <form onSubmit={(e) => void handleSave(e)} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        {usesLocalComputer && (
+    <section data-testid="resources-section">
+      <SectionLabel>{t("resourcesTitle")}</SectionLabel>
+      <SettingsGroup>
+        {loadState === "error" ? (
+          <SettingsRow
+            title={t("resourcesPresetLabel")}
+            description={t("resourcesLoadError")}
+            tip={loadError ?? undefined}
+            control={
+              <Button variant="secondary" size="xs" onClick={() => void load()}>
+                {t("resourcesRetryBtn")}
+              </Button>
+            }
+          />
+        ) : (
           <>
-            <Input
-              label={t("resourcesComputerMemLabel")}
-              value={computerMemory}
-              onChange={(e) => setComputerMemory(e.target.value)}
+            <SettingsRow
+              title={t("resourcesPresetLabel")}
+              tip={t("resourcesPresetTip")}
+              control={
+                <SegmentedControl<PresetChoice>
+                  ariaLabel={t("resourcesPresetLabel")}
+                  size="xs"
+                  value={loadState === "ready" ? preset : "balanced"}
+                  onChange={choosePreset}
+                  options={[
+                    {
+                      value: "light",
+                      label: t("resourcesPresetLight"),
+                      disabled: loadState !== "ready",
+                    },
+                    {
+                      value: "balanced",
+                      label: t("resourcesPresetBalanced"),
+                      disabled: loadState !== "ready",
+                    },
+                    {
+                      value: "performance",
+                      label: t("resourcesPresetPerformance"),
+                      disabled: loadState !== "ready",
+                    },
+                    {
+                      value: "custom",
+                      label: t("resourcesPresetCustom"),
+                      disabled: loadState !== "ready",
+                    },
+                  ]}
+                />
+              }
             />
-            <Input
-              label={t("resourcesDesktopMemLabel")}
-              value={desktopMemory}
-              onChange={(e) => setDesktopMemory(e.target.value)}
-            />
-            <Input
-              label={t("resourcesComputerCpuLabel")}
-              value={computerCpu}
-              onChange={(e) => setComputerCpu(e.target.value)}
-            />
+            {loadState === "ready" ? (
+              <SettingsDisclosure
+                title={t("resourcesCustomTitle")}
+                open={customOpen}
+                onOpenChange={setCustomOpen}
+                testId="resources-custom"
+              >
+                <div className="grid grid-cols-1 gap-3 pl-[22px] sm:grid-cols-2">
+                  {fieldInput("workerConcurrency", t("resourcesWorkerConcLabel"), {
+                    numeric: true,
+                    min: 1,
+                    max: 64,
+                    hint: t("resourcesWorkerConcTip"),
+                  })}
+                  {usesLocalComputer ? (
+                    <>
+                      {fieldInput("computerMemory", t("resourcesComputerMemLabel"), {
+                        hint: t("resourcesSizeHint"),
+                      })}
+                      {fieldInput("desktopMemory", t("resourcesDesktopMemLabel"), {
+                        hint: t("resourcesSizeHint"),
+                      })}
+                      {fieldInput("computerCpu", t("resourcesComputerCpuLabel"))}
+                    </>
+                  ) : null}
+                  {managedEngine ? (
+                    <>
+                      {fieldInput("engineMemory", t("resourcesEngineMemLabel"), {
+                        hint: t("resourcesSizeHint"),
+                      })}
+                      {fieldInput("engineCpu", t("resourcesEngineCpuLabel"), {
+                        numeric: true,
+                        min: 1,
+                        max: 128,
+                      })}
+                    </>
+                  ) : null}
+                </div>
+                {managedEngine && wslManaged ? (
+                  <div className="mt-2 pl-[22px]">
+                    <div className="flex min-h-[36px] items-center justify-between gap-2">
+                      <span className="text-[12.5px] text-[var(--text-primary)]">
+                        {t("resourcesApplyWslConfigLabel")}
+                      </span>
+                      <Switch
+                        checked={applyWslconfig}
+                        ariaLabel={t("resourcesApplyWslConfigLabel")}
+                        onCheckedChange={setApplyWslconfig}
+                      />
+                    </div>
+                    <div className="flex min-h-[36px] items-center justify-between gap-2">
+                      <span className="text-[12.5px] text-[var(--text-secondary)]">
+                        {t("resourcesRestartWslLabel")}
+                      </span>
+                      <Switch
+                        checked={restartWsl}
+                        ariaLabel={t("resourcesRestartWslLabel")}
+                        onCheckedChange={setRestartWsl}
+                      />
+                    </div>
+                  </div>
+                ) : null}
+              </SettingsDisclosure>
+            ) : null}
+            {dirty ? (
+              <SettingsRow
+                title={
+                  <span className="font-normal text-[var(--text-secondary)]">
+                    {t("resourcesDirtyHint")}
+                  </span>
+                }
+                control={
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={saving}
+                      onClick={() => {
+                        setValues(initial);
+                        setError(null);
+                      }}
+                    >
+                      {t("resourcesResetBtn")}
+                    </Button>
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      loading={saving}
+                      onClick={() => void handleSave()}
+                    >
+                      {t("resourcesSaveBtn")}
+                    </Button>
+                  </div>
+                }
+              />
+            ) : null}
           </>
         )}
-        <Input
-          label={t("resourcesWorkerConcLabel")}
-          type="number"
-          min={1}
-          max={64}
-          value={workerConcurrency}
-          onChange={(e) => setWorkerConcurrency(e.target.value)}
-        />
-        {engineKind !== "external" && (
-          <>
-            <Input
-              label={t("resourcesEngineMemLabel")}
-              value={engineMemory}
-              onChange={(e) => setEngineMemory(e.target.value)}
-            />
-            <Input
-              label={t("resourcesEngineCpuLabel")}
-              type="number"
-              min={1}
-              max={128}
-              value={engineCpu}
-              onChange={(e) => setEngineCpu(e.target.value)}
-            />
-          </>
-        )}
-
-        {wslManaged && (
-          <div className="sm:col-span-2 space-y-2 pt-1 border-t border-[var(--border-hairline)]">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-caption text-[var(--text-primary)]">
-                {t("resourcesApplyWslConfigLabel")}
-              </span>
-              <Switch
-                checked={applyWslconfig}
-                ariaLabel={t("resourcesApplyWslConfigLabel")}
-                onCheckedChange={setApplyWslconfig}
-              />
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-caption text-[var(--text-secondary)]">
-                {t("resourcesRestartWslLabel")}
-              </span>
-              <Switch
-                checked={restartWsl}
-                ariaLabel={t("resourcesRestartWslLabel")}
-                onCheckedChange={setRestartWsl}
-              />
-            </div>
+        {error ? (
+          <div className="pb-3">
+            <Banner tone="danger">{error}</Banner>
           </div>
-        )}
-
-        <div className="sm:col-span-2">
-          <Button type="submit" variant="secondary" size="sm" loading={saving}>
-            {t("resourcesSaveBtn")}
-          </Button>
-        </div>
-      </form>
-    </Card>
+        ) : null}
+        {feedback ? (
+          <div role="status" className="pb-2.5 text-[12px] text-[var(--status-success-fg)]">
+            {feedback}
+          </div>
+        ) : null}
+      </SettingsGroup>
+    </section>
   );
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Monitor, Smartphone, Trash2 } from "lucide-react";
-import { Badge, Banner, Button, Switch } from "../../components/ui";
+import { Badge, Banner, Button, Select, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { DesktopHostBridgeStatusView, HostBridge } from "../../lib/host-bridge";
@@ -19,13 +19,12 @@ import { BoxDisplayRow } from "./BoxDisplayRow";
 import { HostResourceGauges } from "./HostResourceGauges";
 import { LocalDeployWizard } from "./LocalDeployWizard";
 import { LocalServicesPanel } from "./LocalServicesPanel";
-import { RemoteAccessSection } from "./RemoteAccessSection";
 import type { SettingsTabId } from "./settingsNavigation";
-import { SectionLabel, SettingsGroup, SettingsRow } from "./SettingsUi";
-
+import { SectionLabel, SettingsGroup, SettingsRow, StatusLabel } from "./SettingsUi";
 
 const SANDBOX_MODES: SandboxMode[] = [
   "none",
+  "os-sandbox",
   "docker",
   "local-vm",
   "e2b",
@@ -33,6 +32,17 @@ const SANDBOX_MODES: SandboxMode[] = [
   "boat",
   "wuying",
 ];
+
+const SANDBOX_LABELS: Record<SandboxMode, string> = {
+  none: "none",
+  "os-sandbox": "OS Sandbox",
+  docker: "Docker",
+  "local-vm": "Local VM",
+  e2b: "E2B",
+  daytona: "Daytona",
+  boat: "Boat",
+  wuying: "Wuying",
+};
 
 export interface ServerSectionProps {
   api: WorkspaceApi | null;
@@ -65,6 +75,7 @@ export function ServerSection({
 
   const [deployOpen, setDeployOpen] = useState(initialPanel === "deploy");
   const [sysVersion, setSysVersion] = useState<SystemVersionView | null>(null);
+  const [versionState, setVersionState] = useState<"checking" | "ok" | "error">("checking");
   const [activity, setActivity] = useState<SystemActivityView | null>(null);
 
   // Automation webhook public URL
@@ -128,6 +139,7 @@ export function ServerSection({
         api.listMachines?.().catch(() => []) ?? Promise.resolve([]),
       ]);
       if (!active) return;
+      setVersionState(ver ? "ok" : "error");
       if (ver) setSysVersion(ver);
       if (act) setActivity(act);
       if (autoWh) {
@@ -153,87 +165,107 @@ export function ServerSection({
     // keep raw string
   }
 
+  const serverVersion =
+    sysVersion?.releaseVersion || settings?.serverRuntime?.instanceVersion || "";
+  const connectionTone =
+    versionState === "ok" ? "success" : versionState === "error" ? "danger" : "neutral";
+  const connectionLabel =
+    versionState === "ok"
+      ? t("settingsServerConnected")
+      : versionState === "error"
+        ? t("settingsServerUnreachable")
+        : t("settingsServerChecking");
+
   return (
-    <div data-testid="settings-server-panel" className="space-y-5">
+    <div data-testid="settings-server-panel" className="space-y-6">
       {isEnterprise ? (
         <Banner tone="warning" heading={t("settingsServerEnterpriseHeading")}>
           {t("settingsServerEnterpriseNote")}
         </Banner>
       ) : null}
 
-      {/* 1. Local Service Management & Local Deploy (Personal Desktop Only) */}
+      {/* 1. Current server & connection status */}
+      <section>
+        <SectionLabel>{t("settingsServerConnectedSection")}</SectionLabel>
+        <SettingsGroup testId="settings-server-current">
+          <SettingsRow
+            title={
+              <span className="inline-flex items-center gap-2.5">
+                <span>
+                  {t("settingsServerTitleLabel")}
+                  {serverVersion ? (
+                    <span className="ml-1.5 font-normal text-[var(--text-tertiary)]">
+                      {serverVersion}
+                    </span>
+                  ) : null}
+                </span>
+                <StatusLabel tone={connectionTone} testId="settings-server-connection">
+                  {connectionLabel}
+                </StatusLabel>
+              </span>
+            }
+            description={serverHost}
+            control={
+              <div className="flex items-center gap-1.5">
+                {onSwitchServer && !isEnterprise ? (
+                  <Button variant="secondary" size="xs" onClick={onSwitchServer}>
+                    {t("switchServer")}
+                  </Button>
+                ) : null}
+                <Button variant="ghost" size="xs" onClick={() => onNavigateTab("updates")}>
+                  {t("settingsServerViewUpdatesLink")}
+                </Button>
+              </div>
+            }
+          />
+          {!isEnterprise && settings?.serverRuntime ? (
+            <SettingsRow
+              title={t("settingsServerSandboxLabel")}
+              tip={t("settingsServerSandboxTip")}
+              control={
+                <Select
+                  value={settings.serverRuntime.sandboxMode ?? "none"}
+                  align="end"
+                  className="w-[160px]"
+                  onValueChange={(mode) => {
+                    if (!api) return;
+                    void api
+                      .updateServerRuntime({ sandboxMode: mode as SandboxMode })
+                      .then(onSettingsChange);
+                  }}
+                  options={SANDBOX_MODES.map((mode) => ({
+                    value: mode,
+                    label: mode === "none" ? t("settingsServerSandboxNone") : SANDBOX_LABELS[mode],
+                  }))}
+                />
+              }
+            />
+          ) : null}
+        </SettingsGroup>
+      </section>
+
+      {/* 2. This computer: local service, performance, proxy and remote access (personal desktop only) */}
       {!isHostedWeb && !isEnterprise ? (
-        <div className="space-y-3" data-settings-anchor="local-services">
-          {deployOpen ? (
+        deployOpen ? (
+          <div data-settings-anchor="local-services">
             <LocalDeployWizard
               locale={locale}
               bridge={bridge}
               onClose={() => setDeployOpen(false)}
             />
-          ) : (
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              {onSwitchServer ? (
-                <Button variant="secondary" size="xs" onClick={onSwitchServer}>
-                  {t("switchServer")}
-                </Button>
-              ) : null}
-              <Button variant="secondary" size="xs" onClick={() => setDeployOpen(true)}>
-                {t("settingsServerLocalDeployBtn")}
-              </Button>
-            </div>
-          )}
+          </div>
+        ) : (
           <LocalServicesPanel
             serverUrl={serverUrl}
             isEnterprise={isEnterprise}
             locale={locale}
             initialPanel={initialPanel}
             bridge={bridge}
+            onDeploy={() => setDeployOpen(true)}
+            onSwitchServer={onSwitchServer}
           />
-        </div>
+        )
       ) : null}
-
-      {/* 2. Connected Server */}
-      <div>
-        <SectionLabel>{t("settingsServerConnectedSection")}</SectionLabel>
-        <SettingsGroup>
-          <SettingsRow
-            title={`${t("settingsTabServer")} ${
-              sysVersion?.releaseVersion || settings?.serverRuntime?.instanceVersion || ""
-            }`}
-            description={serverHost}
-            control={
-              <Button variant="secondary" size="xs" onClick={() => onNavigateTab("updates")}>
-                {t("settingsServerViewUpdatesLink")}
-              </Button>
-            }
-          />
-          {!isEnterprise && settings?.serverRuntime ? (
-            <SettingsRow
-              stackControl
-              title={t("settingsServerSandboxLabel")}
-              control={
-                <div className="flex flex-wrap gap-1.5">
-                  {SANDBOX_MODES.map((mode) => (
-                    <Button
-                      key={mode}
-                      size="xs"
-                      variant={
-                        settings.serverRuntime?.sandboxMode === mode ? "primary" : "secondary"
-                      }
-                      onClick={() => {
-                        if (!api) return;
-                        void api.updateServerRuntime({ sandboxMode: mode }).then(onSettingsChange);
-                      }}
-                    >
-                      {mode === "none" ? t("settingsServerSandboxNone") : mode}
-                    </Button>
-                  ))}
-                </div>
-              }
-            />
-          ) : null}
-        </SettingsGroup>
-      </div>
 
       {/* 3. Live Server Activity */}
       <div>
@@ -244,24 +276,24 @@ export function ServerSection({
               <div className="text-[11px] text-[var(--text-tertiary)]">
                 {t("settingsServerActiveRunsLabel")}
               </div>
-              <div className="mt-0.5 font-mono text-[16px] font-semibold text-[var(--text-primary)]">
-                {activity?.activeRuns ?? 0}
+              <div className="mt-0.5 text-[16px] font-semibold tabular-nums text-[var(--text-primary)]">
+                {activity ? activity.activeRuns : "—"}
               </div>
             </div>
             <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas-elevated)] py-2.5">
               <div className="text-[11px] text-[var(--text-tertiary)]">
                 {t("settingsServerActiveRoundsLabel")}
               </div>
-              <div className="mt-0.5 font-mono text-[16px] font-semibold text-[var(--text-primary)]">
-                {activity?.activeRounds ?? 0}
+              <div className="mt-0.5 text-[16px] font-semibold tabular-nums text-[var(--text-primary)]">
+                {activity ? activity.activeRounds : "—"}
               </div>
             </div>
             <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas-elevated)] py-2.5">
               <div className="text-[11px] text-[var(--text-tertiary)]">
                 {t("settingsServerQueuedJobsLabel")}
               </div>
-              <div className="mt-0.5 font-mono text-[16px] font-semibold text-[var(--text-primary)]">
-                {activity?.queuedJobs ?? 0}
+              <div className="mt-0.5 text-[16px] font-semibold tabular-nums text-[var(--text-primary)]">
+                {activity ? activity.queuedJobs : "—"}
               </div>
             </div>
           </div>
@@ -392,11 +424,6 @@ export function ServerSection({
           />
         </SettingsGroup>
       </div>
-
-      {/* 6. Remote Access (Tailscale HTTPS) */}
-      {!isHostedWeb && !isEnterprise ? (
-        <RemoteAccessSection serverUrl={serverUrl} locale={locale} bridge={bridge} />
-      ) : null}
 
       {/* 7. Manage Devices */}
       <div>
