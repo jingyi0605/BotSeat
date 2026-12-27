@@ -669,7 +669,8 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                     &mut file_env,
                     &ctx.env,
                     ctx.runner.as_ref(),
-                )?;
+                )
+                .await?;
                 emitter.redactor.register_env_map(&file_env);
                 ensure_dir_0700(&ctx.paths.root)?;
                 if payload.migration.is_some() {

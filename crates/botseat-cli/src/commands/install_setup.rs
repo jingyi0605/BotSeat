@@ -369,7 +369,8 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
                 &mut env_map,
                 &ctx.env,
                 ctx.runner.as_ref(),
-            )?;
+            )
+            .await?;
             write_env_file(&ctx.paths.env_file(), &env_map)?;
 
             let mut manifest = prior_manifest.clone().unwrap_or_else(|| {
@@ -746,18 +747,20 @@ pub async fn run_setup(ctx: &CommandContext, args: &SetupArgs) -> CliResult<Stri
 
     // P1-6: Apply `.env` changes to running stack (native daemon restart OR Compose up), rolling back on failure.
     if manifest.engine.kind.is_native() {
-        let apply_res: CliResult<()> = (|| {
+        let apply_res: CliResult<()> = async {
             stop_native_daemon_only(&ctx.paths)?;
             let _ = ensure_native_postgres_ready(
                 &ctx.paths,
                 &mut env_map,
                 &ctx.env,
                 ctx.runner.as_ref(),
-            )?;
+            )
+            .await?;
             write_env_file(&ctx.paths.env_file(), &env_map)?;
             let _ = start_native_daemon(&ctx.paths, &env_map, &ctx.env)?;
             Ok(())
-        })();
+        }
+        .await;
         if let Err(err) = apply_res {
             if let Some(b) = prior_env_bytes {
                 let _ = write_atomic_0600(&ctx.paths.env_file(), &b);

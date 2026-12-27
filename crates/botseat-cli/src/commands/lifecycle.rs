@@ -77,7 +77,8 @@ pub async fn run_start(ctx: &CommandContext) -> CliResult<String> {
                 &mut file_env,
                 &ctx.env,
                 ctx.runner.as_ref(),
-            )?;
+            )
+            .await?;
             let _ = start_native_daemon(&ctx.paths, &file_env, &ctx.env)?;
         }
         let token = file_env
@@ -276,7 +277,8 @@ pub async fn run_restart(ctx: &CommandContext, args: &RestartArgs) -> CliResult<
         let mut mut_env = file_env;
         stop_native_daemon_only(&ctx.paths)?;
         let _ =
-            ensure_native_postgres_ready(&ctx.paths, &mut mut_env, &ctx.env, ctx.runner.as_ref())?;
+            ensure_native_postgres_ready(&ctx.paths, &mut mut_env, &ctx.env, ctx.runner.as_ref())
+                .await?;
         let _ = start_native_daemon(&ctx.paths, &mut_env, &ctx.env)?;
 
         // Wait for `/api/v0/health` readiness (bounded 20s) so `restart --json` sees healthy status.

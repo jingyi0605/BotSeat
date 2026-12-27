@@ -1631,7 +1631,7 @@ async fn run_native_update_worker(
         write_env_file(&paths.env_file(), file_env)?;
 
         if is_managed_pg {
-            let _ = ensure_native_postgres_ready(paths, file_env, process_env, runner)?;
+            let _ = ensure_native_postgres_ready(paths, file_env, process_env, runner).await?;
         }
         // Strip external `BOTSEAT_DAEMON_BIN` override so the newly promoted managed daemon
         // in `<install_dir>/runtime/bin/botseat-daemon` is guaranteed to run and be health-checked.
