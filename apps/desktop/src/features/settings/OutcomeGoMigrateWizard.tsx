@@ -99,6 +99,11 @@ export interface OutcomeGoMigrateWizardProps {
   requireCode?: boolean;
   onBusyChange?: (busy: boolean) => void;
   onMigratedConnect?: (targetUrl: string, username?: string) => void;
+  /**
+   * Replace mode for an initialized `targetUrl`: returns a one-time upload ticket issued to the
+   * signed-in owner. The import then replaces all data on that server.
+   */
+  prepareReplace?: (copyWorkspace: boolean) => Promise<string>;
 }
 
 export function OutcomeGoMigrateWizard({
@@ -109,6 +114,7 @@ export function OutcomeGoMigrateWizard({
   requireCode,
   onBusyChange,
   onMigratedConnect,
+  prepareReplace,
 }: OutcomeGoMigrateWizardProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
 
@@ -143,6 +149,9 @@ export function OutcomeGoMigrateWizard({
   const [customDirOpen, setCustomDirOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
+  const [replaceConfirm, setReplaceConfirm] = useState("");
+  const replaceWord = t("migrateReplaceConfirmWord");
+  const replaceConfirmed = !prepareReplace || replaceConfirm.trim() === replaceWord;
 
   // Migration runtime state
   const [running, setRunning] = useState(false);
@@ -320,9 +329,14 @@ export function OutcomeGoMigrateWizard({
     const sshReq = sourceKind === "ssh" ? buildSshRequest() : undefined;
     try {
       const code = new FormData(e.currentTarget).get("setupCode");
+      const uploadTicket = prepareReplace ? await prepareReplace(copyWorkspace) : undefined;
       const outcome = await bridge.localMigrateStart({
         ...(targetUrl
-          ? { targetUrl, setupCode: typeof code === "string" ? code.trim() : undefined }
+          ? {
+              targetUrl,
+              setupCode: typeof code === "string" && code.trim() ? code.trim() : undefined,
+              uploadTicket,
+            }
           : { engine, apiPort: parsedPort, sandboxProvider, installDir: safeTargetDir.trim() || undefined }),
         sourceKind,
         sourceInstallDir: selectedInstance.installDir ?? undefined,
@@ -368,6 +382,8 @@ export function OutcomeGoMigrateWizard({
           workspace_read_only: "setupWorkspaceReadOnly",
           migration_storage: "setupStorageConflict",
           owner_already_exists: "ownerAlreadyExists",
+          owner_required: "migrateReplaceOwnerRequired",
+          server_busy: "migrateReplaceServerBusy",
         };
         const key = Object.keys(messages).find((code) => fallbackMsg.includes(code));
         setError(key ? t(messages[key]) : fallbackMsg || t("error"));
@@ -1006,15 +1022,34 @@ export function OutcomeGoMigrateWizard({
             )}
           </div>
 
+          {prepareReplace && (
+            <Banner
+              tone="danger"
+              icon={<TriangleAlert strokeWidth={1.75} />}
+              heading={t("migrateReplaceWarningTitle")}
+              data-testid="migrate-replace-warning"
+            >
+              <p className="break-words">{t("migrateReplaceWarning")}</p>
+              <Input
+                className="mt-2.5"
+                label={t("migrateReplaceConfirmLabel").replace("{word}", replaceWord)}
+                value={replaceConfirm}
+                autoComplete="off"
+                data-testid="migrate-replace-confirm"
+                onChange={(e) => setReplaceConfirm(e.target.value)}
+              />
+            </Banner>
+          )}
+
           <Button
             type="submit"
-            variant="primary"
+            variant={prepareReplace ? "danger-solid" : "primary"}
             size="lg"
             className="w-full"
-            disabled={!selectedInstance}
+            disabled={!selectedInstance || !replaceConfirmed}
             rightIcon={<ArrowRight strokeWidth={1.75} />}
           >
-            {t("migrateStartBtn")}
+            {t(prepareReplace ? "migrateReplaceStartBtn" : "migrateStartBtn")}
           </Button>
         </form>
       )}

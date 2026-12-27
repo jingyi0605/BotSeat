@@ -229,4 +229,75 @@ describe("Settings → Server", () => {
     expect(screen.queryByText(/resolution|Box/i)).toBeNull();
     expect(display).not.toHaveBeenCalled();
   });
+
+  it("opens the OutcomeGo import against the current server and signs out after replacing", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const prepare = vi.fn().mockResolvedValue({ ticket: "b".repeat(32) });
+    const stopBot = vi.fn().mockResolvedValue(undefined);
+    Object.assign(api, {
+      prepareOutcomeGoReplace: prepare,
+      getBusyBots: vi.fn().mockResolvedValue({ bots: [{ botId: "bot-1", name: "Busy", runIds: ["r"] }] }),
+      stopBot,
+    });
+    const localMigrateStart = vi.fn().mockResolvedValue({
+      ok: true,
+      exitCode: 0,
+      stdout: "",
+      stderr: "",
+      json: { result: { username: "alice", migrationSummary: {
+        tablesImported: 1, totalRecords: 1, assetsImported: 0, reencryptedFields: 0,
+        providersImported: 0, workspaceFilesCopied: 0, agentDataFilesCopied: 0,
+        ownerUsername: "alice", warnings: [], reauthNotice: [],
+      } } },
+    });
+    const bridge = {
+      isDesktop: true,
+      isHostedWeb: false,
+      localDeployEngines: vi.fn().mockResolvedValue({ cliAvailable: true }),
+      localMigrateDiscoverLocal: vi.fn().mockResolvedValue({
+        ok: true, exitCode: 0, stdout: "", stderr: "",
+        json: { instances: [{ id: "og", sourceKind: "local", label: "outcomego", installDir: "/srv/og",
+          composeProject: "outcomego", running: true, runningServices: [], volumes: [],
+          hasPostgresVolume: true, hasEnvSecrets: true }], warnings: [] },
+      }),
+      localMigrateStart,
+      subscribeLocalDeployProgress: () => () => {},
+    } as unknown as HostBridge;
+    const onSignOut = vi.fn();
+    render(
+      <ServerSection
+        api={api}
+        bridge={bridge}
+        locale="en-US"
+        isEnterprise={false}
+        isHostedWeb={false}
+        serverUrl="http://10.255.0.45:18787"
+        settings={null}
+        onSettingsChange={() => {}}
+        onNavigateTab={() => {}}
+        onSignOut={onSignOut}
+      />,
+    );
+    fireEvent.click(await screen.findByTestId("settings-server-import-outcomego"));
+    await screen.findByTestId("migrate-instance-outcomego");
+    fireEvent.change(screen.getByTestId("migrate-replace-confirm"), { target: { value: "REPLACE" } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete and import" }));
+    await screen.findByTestId("migrate-complete-card");
+    expect(stopBot).toHaveBeenCalledWith("bot-1");
+    expect(stopBot.mock.invocationCallOrder[0]).toBeLessThan(prepare.mock.invocationCallOrder[0]);
+    expect(prepare).toHaveBeenCalledWith({ copyWorkspace: true });
+    expect(localMigrateStart).toHaveBeenCalledWith(
+      expect.objectContaining({ targetUrl: "http://10.255.0.45:18787", uploadTicket: "b".repeat(32) }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with original account" }));
+    expect(onSignOut).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides the OutcomeGo import outside the desktop app and in enterprise spaces", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    Object.assign(api, { prepareOutcomeGoReplace: vi.fn() });
+    renderServer(api);
+    await screen.findByTestId("settings-server-webhooks");
+    expect(screen.queryByTestId("settings-server-import-outcomego")).toBeNull();
+  });
 });
