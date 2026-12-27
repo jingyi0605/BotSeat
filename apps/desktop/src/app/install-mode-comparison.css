@@ -1,0 +1,894 @@
+/* Keep the cascade-layer order identical to entry.css regardless of chunk load order. */
+@layer properties, theme, base, components, utilities;
+
+/* ============================================================================
+ * InstallModeComparison — lightweight vs. professional work explainer for the
+ * entry brand area. The professional card swaps between Docker, macOS container
+ * and cloud diagrams. Static state is the complete, readable diagram; motion only
+ * decorates the selected scenario and is dropped entirely under reduced motion.
+ * ============================================================================ */
+
+@layer components {
+  .bs-imc {
+    --imc-ink: rgba(17, 19, 24, 0.14);
+    --imc-node-bg: var(--bg-canvas-elevated);
+    --imc-node-rim: rgba(17, 19, 24, 0.08);
+    container: bs-imc / inline-size;
+    width: 100%;
+    max-width: 700px;
+    margin-inline: auto;
+    text-align: left;
+    color: var(--text-primary);
+  }
+  [data-theme="dark"] .bs-imc {
+    --imc-ink: rgba(255, 255, 255, 0.16);
+    --imc-node-bg: rgba(255, 255, 255, 0.07);
+    --imc-node-rim: rgba(255, 255, 255, 0.09);
+  }
+
+  .bs-imc-title {
+    margin-bottom: 8px;
+    font-family: var(--bs-font-display);
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 620;
+    text-align: center;
+    color: var(--text-secondary);
+  }
+
+  /* Compact stacked cards by default (920×620 window); two columns when roomy. */
+  .bs-imc-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  /* ---------- Card ---------- */
+  .bs-imc-card {
+    --imc-rgb: 45, 190, 178;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    padding: 10px 12px;
+    border-radius: var(--radius-xl);
+    background: var(--bg-glass-control);
+    box-shadow: inset 0 0 0 1px var(--border-hairline);
+    transition:
+      background-color 0.45s var(--ease-standard),
+      box-shadow 0.45s var(--ease-standard),
+      transform 0.5s var(--ease-spring);
+  }
+  .bs-imc-card[data-kind="professional"] {
+    --imc-rgb: 98, 112, 245;
+  }
+  .bs-imc-card[data-active="true"] {
+    background: var(--bg-glass-floating);
+    box-shadow:
+      inset 0 0 0 1.5px rgba(var(--imc-rgb), 0.55),
+      0 0 0 4px rgba(var(--imc-rgb), 0.1),
+      0 20px 40px -24px rgba(var(--imc-rgb), 0.65),
+      var(--shadow-card);
+    transform: translateY(-2px);
+  }
+  [data-theme="dark"] .bs-imc-card {
+    background: rgba(255, 255, 255, 0.03);
+  }
+  [data-theme="dark"] .bs-imc-card[data-active="true"] {
+    background: rgba(255, 255, 255, 0.06);
+    box-shadow:
+      inset 0 0 0 1.5px rgba(var(--imc-rgb), 0.65),
+      0 0 0 4px rgba(var(--imc-rgb), 0.14),
+      0 22px 44px -24px rgba(var(--imc-rgb), 0.7);
+  }
+
+  .bs-imc-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 20px;
+  }
+  .bs-imc-name {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px 7px;
+    min-width: 0;
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 620;
+    color: var(--text-primary);
+  }
+  .bs-imc-name-text {
+    flex-shrink: 0;
+  }
+  /* Selected bot computer of the professional card (e.g. "Cloud container · E2B"). */
+  .bs-imc-tag {
+    padding: 0 7px;
+    border-radius: var(--radius-pill);
+    font-size: 11px;
+    line-height: 18px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    background: rgba(var(--imc-rgb), 0.1);
+  }
+  .bs-imc-swatch {
+    flex-shrink: 0;
+    width: 10px;
+    height: 10px;
+    border-radius: 3.5px;
+    background: var(--imc-tone);
+    box-shadow: var(--avatar-rim);
+  }
+  .bs-imc-badge {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+    padding: 0 8px 0 6px;
+    border-radius: var(--radius-pill);
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    color: var(--text-primary);
+    background: rgba(var(--imc-rgb), 0.16);
+    opacity: 0;
+    transform: scale(0.85);
+    transition:
+      opacity 0.3s var(--ease-standard),
+      transform 0.45s var(--ease-spring-bouncy);
+  }
+  .bs-imc-badge svg {
+    width: 11px;
+    height: 11px;
+  }
+  .bs-imc-card[data-active="true"] .bs-imc-badge {
+    opacity: 1;
+    transform: none;
+  }
+  .bs-imc-guide {
+    font-size: 12px;
+    line-height: 17px;
+    color: var(--text-secondary);
+    text-wrap: pretty;
+  }
+  .bs-imc-card[data-active="true"] .bs-imc-guide {
+    color: var(--text-primary);
+  }
+
+  /* ---------- Diagram stage ---------- */
+  .bs-imc-stage {
+    flex: 1;
+    display: flex;
+    transition:
+      opacity 0.45s var(--ease-standard),
+      filter 0.45s var(--ease-standard);
+  }
+  .bs-imc-card:not([data-active="true"]) .bs-imc-stage {
+    opacity: 0.85;
+    filter: saturate(0.4);
+  }
+  .bs-imc-scene {
+    flex: 1;
+    display: flex;
+    min-width: 0;
+  }
+  .bs-imc-host {
+    position: relative;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-width: 0;
+    padding: 24px 8px 8px;
+    border-radius: 14px;
+    background:
+      radial-gradient(
+        120% 80% at 50% 0%,
+        rgba(var(--imc-rgb), 0.07),
+        transparent 70%
+      ),
+      var(--bg-surface-subtle);
+    box-shadow: inset 0 0 0 1px var(--border-hairline);
+  }
+  .bs-imc-host-label {
+    position: absolute;
+    top: 6px;
+    left: 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    line-height: 14px;
+    font-weight: 600;
+    color: var(--text-tertiary);
+  }
+  .bs-imc-host-label svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .bs-imc-native {
+    display: flex;
+    flex-direction: column;
+  }
+  .bs-imc-row {
+    display: flex;
+    align-items: stretch;
+    min-width: 0;
+  }
+
+  /* Plain node (native service / database) */
+  .bs-imc-node {
+    flex: 1 1 0;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    padding: 6px 8px;
+    border-radius: 10px;
+    background: var(--imc-node-bg);
+    box-shadow:
+      inset 0 0 0 1px var(--imc-node-rim),
+      var(--shadow-xs);
+  }
+  .bs-imc-node-icon {
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    color: rgb(var(--imc-rgb));
+    background: rgba(var(--imc-rgb), 0.12);
+  }
+  .bs-imc-node-icon svg {
+    width: 13px;
+    height: 13px;
+  }
+  .bs-imc-node strong,
+  .bs-imc-sandbox-name,
+  .bs-imc-box strong {
+    min-width: 0;
+    font-size: 11.5px;
+    line-height: 15px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  /* Connectors */
+  .bs-imc-link {
+    position: relative;
+    flex: 0 0 auto;
+    overflow: hidden;
+    border-radius: 2px;
+    background: var(--imc-ink);
+  }
+  .bs-imc-link[data-axis="x"] {
+    align-self: center;
+    width: 16px;
+    height: 2px;
+  }
+  .bs-imc-link[data-axis="y"] {
+    align-self: center;
+    width: 2px;
+    height: 10px;
+  }
+  .bs-imc-link i {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+  }
+
+  /* Native sandbox */
+  .bs-imc-sandbox {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    padding: 5px 8px;
+    border-radius: 11px;
+    border: 1.5px dashed rgba(var(--imc-rgb), 0.55);
+    background: rgba(var(--imc-rgb), 0.07);
+  }
+  .bs-imc-sandbox-name {
+    flex: 1;
+  }
+  .bs-imc-term {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 6px;
+    border-radius: 7px;
+    color: var(--text-tertiary);
+    background: var(--imc-node-bg);
+    box-shadow: inset 0 0 0 1px var(--imc-node-rim);
+  }
+  .bs-imc-term svg {
+    width: 13px;
+    height: 13px;
+  }
+  .bs-imc-term-lines {
+    display: flex;
+    flex-direction: column;
+    gap: 2.5px;
+    width: 22px;
+  }
+  .bs-imc-term-lines i {
+    display: block;
+    height: 2.5px;
+    border-radius: 2px;
+    background: rgba(var(--imc-rgb), 0.7);
+  }
+  .bs-imc-term-lines i:nth-child(1) {
+    width: 100%;
+  }
+  .bs-imc-term-lines i:nth-child(2) {
+    width: 64%;
+  }
+  .bs-imc-term-lines i:nth-child(3) {
+    width: 82%;
+  }
+
+  /* Dashed network connector (cloud) */
+  .bs-imc-link[data-dashed="true"] {
+    width: 30px;
+    background: repeating-linear-gradient(
+      90deg,
+      var(--imc-ink) 0 4px,
+      transparent 4px 7px
+    );
+  }
+
+  /* macOS: Apple container below the native services */
+  .bs-imc-apple {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    padding: 5px 8px;
+    border-radius: 11px;
+    background: rgba(var(--imc-rgb), 0.07);
+    box-shadow: inset 0 0 0 1px rgba(var(--imc-rgb), 0.32);
+  }
+  .bs-imc-apple .bs-imc-screen {
+    flex-shrink: 0;
+    width: 60px;
+    margin-bottom: 0;
+  }
+  .bs-imc-apple .bs-imc-screen-body {
+    height: 24px;
+  }
+  .bs-imc-apple-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+  .bs-imc-apple-text strong {
+    font-size: 11.5px;
+    line-height: 15px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .bs-imc-apple-engine {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    line-height: 14px;
+    font-weight: 600;
+    white-space: nowrap;
+    color: var(--text-tertiary);
+  }
+  .bs-imc-apple-engine svg {
+    width: 12px;
+    height: 12px;
+    color: rgb(var(--imc-rgb));
+  }
+
+  /* Cloud: this computer, a network hop, then the off-device bot computer */
+  .bs-imc-cloud {
+    flex: 1;
+    display: flex;
+    align-items: stretch;
+    min-width: 0;
+  }
+  .bs-imc-cloud > .bs-imc-host,
+  .bs-imc-remote {
+    flex: 1 1 0;
+  }
+  .bs-imc-net {
+    flex: 0 0 auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding-inline: 3px;
+  }
+  .bs-imc-net-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10px;
+    line-height: 12px;
+    font-weight: 600;
+    color: var(--text-tertiary);
+  }
+  .bs-imc-net-label svg {
+    width: 10px;
+    height: 10px;
+  }
+  .bs-imc-remote {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-width: 0;
+    padding: 24px 8px 8px;
+    border-radius: 14px;
+    border: 1.5px dashed rgba(var(--imc-rgb), 0.45);
+    background: radial-gradient(
+      120% 90% at 50% 0%,
+      rgba(var(--imc-rgb), 0.1),
+      transparent 75%
+    );
+  }
+  .bs-imc-remote .bs-imc-host-label svg {
+    color: rgb(var(--imc-rgb));
+  }
+  .bs-imc-remote-name {
+    color: var(--text-primary);
+  }
+
+  /* Docker engine layer */
+  .bs-imc-engine {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    padding: 6px 8px 8px;
+    border-radius: 12px;
+    background: rgba(var(--imc-rgb), 0.07);
+    box-shadow: inset 0 0 0 1px rgba(var(--imc-rgb), 0.32);
+  }
+  .bs-imc-engine-label {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding-inline: 2px;
+    font-size: 11.5px;
+    line-height: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .bs-imc-engine-label svg {
+    width: 13px;
+    height: 13px;
+    color: rgb(var(--imc-rgb));
+  }
+  .bs-imc-box {
+    flex: 1 1 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    min-width: 0;
+    padding: 6px 6px 5px;
+    border-radius: 9px;
+    text-align: center;
+    background: var(--imc-node-bg);
+    box-shadow:
+      inset 0 0 0 1px var(--imc-node-rim),
+      var(--shadow-xs);
+  }
+  .bs-imc-box-icons {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 4px;
+    margin-bottom: 4px;
+    color: rgb(var(--imc-rgb));
+  }
+  .bs-imc-box-icons svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  /* Virtual computer mini screen */
+  .bs-imc-screen {
+    width: 100%;
+    max-width: 82px;
+    margin-bottom: 4px;
+    overflow: hidden;
+    border-radius: 6px;
+    background: var(--bg-canvas);
+    box-shadow:
+      inset 0 0 0 1px var(--imc-node-rim),
+      0 3px 8px -4px rgba(0, 0, 0, 0.25);
+  }
+  .bs-imc-screen-bar {
+    display: flex;
+    align-items: center;
+    gap: 2.5px;
+    height: 10px;
+    padding: 0 4px;
+    background: var(--bg-surface-active);
+  }
+  .bs-imc-screen-bar i {
+    width: 3px;
+    height: 3px;
+    border-radius: 50%;
+    background: var(--imc-ink);
+  }
+  .bs-imc-screen-bar svg {
+    width: 7px;
+    height: 7px;
+    margin-left: auto;
+    color: rgb(var(--imc-rgb));
+  }
+  .bs-imc-screen-body {
+    position: relative;
+    display: grid;
+    place-items: center;
+    height: 30px;
+  }
+  .bs-imc-screen-load {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 72%;
+    height: 1.5px;
+    background: rgb(var(--imc-rgb));
+  }
+  /* Cursor arrow drawn with a clip-path so it needs no extra asset. */
+  .bs-imc-cursor {
+    position: absolute;
+    left: 62%;
+    top: 52%;
+    width: 7px;
+    height: 10px;
+    background: var(--text-primary);
+    clip-path: polygon(
+      0 0,
+      100% 68%,
+      52% 66%,
+      34% 100%,
+      22% 94%,
+      38% 62%,
+      0 74%
+    );
+    filter: drop-shadow(0 0 1px rgba(255, 255, 255, 0.9));
+  }
+  [data-theme="dark"] .bs-imc-cursor {
+    filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.9));
+  }
+
+  /* Mini robot, matching the BotMatrix heads */
+  .bs-imc-bot {
+    --s: 1;
+    position: relative;
+    flex-shrink: 0;
+    display: block;
+    width: calc(26px * var(--s));
+    height: calc(23px * var(--s));
+    margin-top: calc(4px * var(--s));
+    border-radius: calc(8px * var(--s));
+    background: var(--imc-tone);
+    box-shadow:
+      var(--avatar-rim),
+      0 4px 10px -5px rgba(0, 0, 0, 0.45);
+  }
+  .bs-imc-bot[data-small="true"] {
+    --s: 0.72;
+  }
+  .bs-imc-bot::before {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: calc(-4.5px * var(--s));
+    width: calc(4px * var(--s));
+    height: calc(4px * var(--s));
+    margin-left: calc(-2px * var(--s));
+    border-radius: 50%;
+    background: var(--imc-tone);
+  }
+  .bs-imc-bot::after {
+    content: "";
+    position: absolute;
+    left: calc(4px * var(--s));
+    right: calc(4px * var(--s));
+    top: calc(6px * var(--s));
+    height: calc(10px * var(--s));
+    border-radius: calc(5px * var(--s));
+    background: rgba(10, 12, 20, 0.34);
+  }
+  .bs-imc-bot-eyes {
+    position: absolute;
+    z-index: 1;
+    inset: calc(8px * var(--s)) 0 auto;
+    display: flex;
+    justify-content: center;
+    gap: calc(5px * var(--s));
+  }
+  .bs-imc-bot-eyes i {
+    display: block;
+    width: calc(3px * var(--s));
+    height: calc(5px * var(--s));
+    border-radius: 2px;
+    background: var(--avatar-fg, #fff);
+    box-shadow: 0 0 4px rgba(255, 255, 255, 0.7);
+  }
+
+  [data-theme="dark"] .bs-imc-apple-engine svg,
+  [data-theme="dark"] .bs-imc-remote .bs-imc-host-label svg,
+  [data-theme="dark"] .bs-imc-node-icon,
+  [data-theme="dark"] .bs-imc-box-icons,
+  [data-theme="dark"] .bs-imc-engine-label svg {
+    filter: brightness(1.25);
+  }
+
+  /* Roomier two-column layout (e.g. 1280×814 window). */
+  @container bs-imc (min-width: 520px) {
+    .bs-imc-title {
+      margin-bottom: 12px;
+      font-size: 15px;
+    }
+    .bs-imc-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .bs-imc-card {
+      gap: 8px;
+      padding: 14px 14px 12px;
+    }
+    .bs-imc-stage {
+      min-height: 150px;
+    }
+    .bs-imc-host,
+    .bs-imc-remote {
+      padding: 30px 10px 10px;
+    }
+    .bs-imc-cloud > .bs-imc-host,
+    .bs-imc-remote {
+      padding-inline: 6px;
+    }
+    .bs-imc-cloud .bs-imc-host-label {
+      position: static;
+      justify-content: center;
+      margin-bottom: 5px;
+      text-align: center;
+    }
+    .bs-imc-cloud > .bs-imc-host,
+    .bs-imc-cloud > .bs-imc-remote {
+      padding-top: 8px;
+    }
+    .bs-imc-cloud .bs-imc-box {
+      padding-inline: 2px;
+    }
+    .bs-imc-node {
+      flex-direction: column;
+      justify-content: center;
+      gap: 4px;
+      padding-inline: 4px;
+      text-align: center;
+    }
+  }
+
+  /* ---------- Motion (selected scenario only, plus a short variant swap) ---------- */
+  @media (prefers-reduced-motion: no-preference) {
+    .bs-imc-scene {
+      animation: bs-imc-swap 0.45s var(--ease-spring) both;
+    }
+    /* Cloud: packets travel both ways over the network hop. */
+    .bs-imc-card[data-active="true"] .bs-imc-net-line i:nth-child(2) {
+      animation-direction: reverse;
+      animation-delay: 1.1s;
+    }
+    .bs-imc-card[data-active="true"] .bs-imc-remote .bs-imc-host-label svg {
+      animation: bs-imc-drift 3.6s var(--ease-standard) infinite;
+    }
+    /* macOS: the Apple container boots its bot computer. */
+    .bs-imc-card[data-active="true"] .bs-imc-apple .bs-imc-screen {
+      animation: bs-imc-boot 4.8s var(--ease-spring) infinite;
+    }
+    .bs-imc-card[data-active="true"] .bs-imc-link i {
+      opacity: 1;
+      animation: bs-imc-flow-x 2.2s linear infinite;
+      background: linear-gradient(
+        90deg,
+        transparent 0%,
+        rgb(var(--imc-rgb)) 50%,
+        transparent 100%
+      );
+      background-size: 50% 100%;
+      background-repeat: no-repeat;
+    }
+    .bs-imc-card[data-active="true"] .bs-imc-link[data-axis="y"] i {
+      animation-name: bs-imc-flow-y;
+      animation-delay: 1.1s;
+      background-image: linear-gradient(
+        180deg,
+        transparent 0%,
+        rgb(var(--imc-rgb)) 50%,
+        transparent 100%
+      );
+      background-size: 100% 50%;
+    }
+    .bs-imc-card[data-active="true"] .bs-imc-term-lines i {
+      transform-origin: left center;
+      animation: bs-imc-type 3.6s var(--ease-standard) infinite;
+    }
+    .bs-imc-card[data-active="true"] .bs-imc-term-lines i:nth-child(2) {
+      animation-delay: 0.35s;
+    }
+    .bs-imc-card[data-active="true"] .bs-imc-term-lines i:nth-child(3) {
+      animation-delay: 0.7s;
+    }
+    .bs-imc-card[data-active="true"] .bs-imc-screen-load {
+      animation: bs-imc-load 3.2s var(--ease-standard) infinite;
+    }
+    .bs-imc-card[data-active="true"] .bs-imc-cursor {
+      animation: bs-imc-cursor 5.2s var(--ease-spring) infinite;
+    }
+    .bs-imc-card[data-active="true"] .bs-imc-bot {
+      animation: bs-imc-bob 4.8s var(--ease-standard) infinite;
+    }
+    .bs-imc-card[data-active="true"] .bs-imc-bot-eyes i {
+      animation: bs-imc-blink 5.6s steps(1, end) infinite;
+    }
+    .bs-imc-card[data-active="true"] .bs-imc-engine::after,
+    .bs-imc-card[data-active="true"] .bs-imc-sandbox,
+    .bs-imc-card[data-active="true"] .bs-imc-apple,
+    .bs-imc-card[data-active="true"] .bs-imc-remote {
+      animation: bs-imc-breathe 4.2s var(--ease-standard) infinite;
+    }
+    .bs-imc-card[data-active="true"] .bs-imc-engine::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+    }
+  }
+
+  @keyframes bs-imc-swap {
+    from {
+      opacity: 0;
+      transform: translateY(4px) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+  @keyframes bs-imc-drift {
+    0%,
+    100% {
+      transform: translateX(0);
+    }
+    50% {
+      transform: translateX(2px);
+    }
+  }
+  @keyframes bs-imc-boot {
+    0% {
+      opacity: 0.35;
+      transform: scale(0.9);
+    }
+    18%,
+    88% {
+      opacity: 1;
+      transform: none;
+    }
+    100% {
+      opacity: 0.35;
+      transform: scale(0.9);
+    }
+  }
+  @keyframes bs-imc-flow-x {
+    from {
+      background-position: -100% 0;
+    }
+    to {
+      background-position: 200% 0;
+    }
+  }
+  @keyframes bs-imc-flow-y {
+    from {
+      background-position: 0 -100%;
+    }
+    to {
+      background-position: 0 200%;
+    }
+  }
+  @keyframes bs-imc-type {
+    0% {
+      transform: scaleX(0);
+      opacity: 0.4;
+    }
+    30%,
+    85% {
+      transform: scaleX(1);
+      opacity: 1;
+    }
+    100% {
+      transform: scaleX(1);
+      opacity: 0;
+    }
+  }
+  @keyframes bs-imc-load {
+    0% {
+      width: 0;
+      opacity: 1;
+    }
+    70% {
+      width: 100%;
+      opacity: 1;
+    }
+    100% {
+      width: 100%;
+      opacity: 0;
+    }
+  }
+  @keyframes bs-imc-cursor {
+    0%,
+    100% {
+      transform: translate(0, 0);
+    }
+    30% {
+      transform: translate(-26px, -6px);
+    }
+    38% {
+      transform: translate(-26px, -6px) scale(0.85);
+    }
+    44% {
+      transform: translate(-26px, -6px);
+    }
+    72% {
+      transform: translate(-8px, 6px);
+    }
+  }
+  @keyframes bs-imc-bob {
+    0%,
+    100% {
+      transform: translateY(0);
+    }
+    50% {
+      transform: translateY(-2px);
+    }
+  }
+  @keyframes bs-imc-blink {
+    0%,
+    93% {
+      transform: scaleY(1);
+    }
+    94%,
+    97% {
+      transform: scaleY(0.15);
+    }
+  }
+  @keyframes bs-imc-breathe {
+    0%,
+    100% {
+      box-shadow: 0 0 0 0 rgba(var(--imc-rgb), 0);
+    }
+    50% {
+      box-shadow: 0 0 0 4px rgba(var(--imc-rgb), 0.12);
+    }
+  }
+}
+
+@layer components {
+  @media (prefers-reduced-motion: reduce) {
+    .bs-imc-card,
+    .bs-imc-badge,
+    .bs-imc-stage {
+      transition: none;
+    }
+  }
+}

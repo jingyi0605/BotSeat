@@ -22,6 +22,9 @@ import { BotMatrix, EntryChrome, EntryControls } from "../components/brand";
 import { translate, type AppMessageKey } from "../i18n";
 import type { AppearanceMode, Locale } from "../lib/theme";
 import { useAuth } from "../stores/auth";
+// Type-only: keeps the deploy wizard in its lazily loaded chunk.
+import type { LocalDeployWorkSelection } from "../lib/local-deploy";
+import { InstallModeComparison } from "./InstallModeComparison";
 
 const LazyLocalDeployWizard = lazyWithRetry(() =>
   import("../features/settings/LocalDeployWizard").then((m) => ({
@@ -85,6 +88,9 @@ export function SignInFlow(props: SignInFlowProps) {
   const confirmationRef = useRef<HTMLInputElement>(null);
   const [view, setView] = useState<EntryView>("choose");
   const [direction, setDirection] = useState<"forward" | "back">("forward");
+  // Mirrors the deploy wizard's work selection; null until it reports (wizard defaults to lightweight).
+  // Reset on reentry because the wizard remounts with its defaults.
+  const [workSelection, setWorkSelection] = useState<LocalDeployWorkSelection | null>(null);
 
   useEffect(() => {
     if (probedServerUrl) {
@@ -101,6 +107,7 @@ export function SignInFlow(props: SignInFlowProps) {
 
   const go = (next: EntryView, dir: "forward" | "back" = "forward") => {
     setDirection(dir);
+    if (next === "deploy") setWorkSelection(null);
     setView(next);
   };
 
@@ -178,6 +185,7 @@ export function SignInFlow(props: SignInFlowProps) {
   );
 
   let content: ReactNode;
+  let showInstallComparison = false;
   const backToConnect = isHostedWeb ? undefined : () => {
     setPassword("");
     setConfirmation("");
@@ -316,6 +324,7 @@ export function SignInFlow(props: SignInFlowProps) {
       </>
     );
   } else if (view === "deploy") {
+    showInstallComparison = true;
     content = (
       <>
         {viewHeader(t("entryDeployLocal"), t("deploySubtitle"), () => go("choose", "back"))}
@@ -326,6 +335,7 @@ export function SignInFlow(props: SignInFlowProps) {
               <LazyLocalDeployWizard
                 locale={locale}
                 embedded
+                onWorkModeChange={setWorkSelection}
                 onDeployedConnect={(localUrl, creds) => {
                   setServerUrl(localUrl);
                   setWantEnterprise(false);
@@ -466,26 +476,44 @@ export function SignInFlow(props: SignInFlowProps) {
   return (
     <EntryChrome {...props} className="bs-entry">
       <main className="bs-entry-main">
-        <section className="bs-entry-hero">
-          <div className="bs-entry-hero-visual">
-            <BotMatrix />
-          </div>
-          <h2 className="bs-entry-wordmark">{t("appName")}</h2>
-          <p className="bs-entry-slogan">{t("tagline")}</p>
-          <div className="bs-entry-chips">
-            <span className="bs-entry-chip">
-              <ShieldCheck strokeWidth={1.75} />
-              {t("heroChipLocal")}
-            </span>
-            <span className="bs-entry-chip">
-              <Users strokeWidth={1.75} />
-              {t("heroChipTeam")}
-            </span>
-            <span className="bs-entry-chip">
-              <Monitor strokeWidth={1.75} />
-              {t("heroChipComputer")}
-            </span>
-          </div>
+        <section
+          className="bs-entry-hero"
+          data-compare={showInstallComparison ? "true" : undefined}
+        >
+          {showInstallComparison ? (
+            <>
+              <h2 className="bs-entry-wordmark">{t("appName")}</h2>
+              <div className="bs-entry-hero-compare">
+                <InstallModeComparison
+                  locale={locale}
+                  workMode={workSelection?.workMode ?? "lightweight"}
+                  cloudProvider={workSelection?.cloudProvider ?? null}
+                />
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="bs-entry-hero-visual">
+                <BotMatrix />
+              </div>
+              <h2 className="bs-entry-wordmark">{t("appName")}</h2>
+              <p className="bs-entry-slogan">{t("tagline")}</p>
+              <div className="bs-entry-chips">
+                <span className="bs-entry-chip">
+                  <ShieldCheck strokeWidth={1.75} />
+                  {t("heroChipLocal")}
+                </span>
+                <span className="bs-entry-chip">
+                  <Users strokeWidth={1.75} />
+                  {t("heroChipTeam")}
+                </span>
+                <span className="bs-entry-chip">
+                  <Monitor strokeWidth={1.75} />
+                  {t("heroChipComputer")}
+                </span>
+              </div>
+            </>
+          )}
         </section>
 
         <section className="bs-entry-panel-wrap">

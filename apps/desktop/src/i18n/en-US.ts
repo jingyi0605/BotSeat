@@ -1094,6 +1094,26 @@ export const EN_US: Record<AppMessageKey, string> = {
   botdockRemoveAttachment: "Remove attachment",
   botdockRunning: "Bot activity in progress",
 
+  // Install mode comparison (entry brand area)
+  installModeCompareTitle: "Two ways to work — which fits?",
+  installModeCompareCurrent: "Selected",
+  installModeCompareThisComputer: "This computer",
+  installModeCompareLightweightDiagram: "Lightweight work: the BotSeat service and database run directly on this computer, and bots run commands and handle files in a lightweight local sandbox.",
+  installModeCompareLightweightGuide: "For chat, writing and file tasks. Bots work locally without a separate desktop.",
+  installModeCompareService: "BotSeat service",
+  installModeCompareDatabase: "Database",
+  installModeCompareSandbox: "Lightweight sandbox",
+  installModeCompareServiceContainer: "Service + database",
+  installModeCompareBotComputer: "Bot computer",
+  installModeCompareDockerDiagram: "Professional work with Docker: on this computer, Docker runs one container for the BotSeat service and database and a separate bot computer with its own desktop and browser.",
+  installModeCompareDockerGuide: "Bots use a desktop and browser in local Docker containers. This takes more memory and disk space.",
+  installModeCompareMacEngine: "Apple container",
+  installModeCompareMacDiagram: "Professional work with a macOS container: the BotSeat service and database run natively on this Mac, and each bot computer runs in a lightweight Apple container. No Docker needed.",
+  installModeCompareMacGuide: "Each bot gets a lightweight container on your Mac. Requires Apple silicon and macOS 26 or later.",
+  installModeCompareNetwork: "Network",
+  installModeCompareCloudDiagram: "Professional work with cloud containers: the BotSeat service and database run on this computer and connect over the network to bot computers in {provider} cloud containers.",
+  installModeCompareCloudGuide: "BotSeat stays on this computer. Bots work in the cloud over the network. Uses your own {provider} account.",
+
   // Phase 5 — Local Deploy, System Tray, Updater, OAuth & FP-100 Desktop Ecosystem
   localDeployTitle: "One-Click Local Deploy",
   localDeploySubtitle: "Orchestrated by the standalone botseat CLI; owner credentials pass via stdin only.",

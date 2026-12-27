@@ -1082,6 +1082,26 @@ export const ZH_CN = {
   botdockRemoveAttachment: "移除附件",
   botdockRunning: "机器人正在工作",
 
+  // Install mode comparison (entry brand area)
+  installModeCompareTitle: "两种工作场景，怎么选？",
+  installModeCompareCurrent: "当前选择",
+  installModeCompareThisComputer: "这台电脑",
+  installModeCompareLightweightDiagram: "轻量工作：BotSeat 服务和数据库直接装在这台电脑上，机器人在本机轻量沙箱里执行命令、处理文件。",
+  installModeCompareLightweightGuide: "适合日常对话、文档和文件处理。机器人在本机工作，无需独立桌面。",
+  installModeCompareService: "BotSeat 服务",
+  installModeCompareDatabase: "数据库",
+  installModeCompareSandbox: "轻量沙箱",
+  installModeCompareServiceContainer: "服务与数据库",
+  installModeCompareBotComputer: "机器人电脑",
+  installModeCompareDockerDiagram: "专业工作（Docker）：Docker 在这台电脑上运行一个 BotSeat 服务与数据库容器，以及一台独立的机器人电脑，带桌面和浏览器。",
+  installModeCompareDockerGuide: "机器人在本地 Docker 容器中拥有独立的桌面和浏览器，适合操作网页和应用。",
+  installModeCompareMacEngine: "Apple container",
+  installModeCompareMacDiagram: "专业工作（macOS 容器）：BotSeat 服务和数据库在这台 Mac 上原生运行，每台机器人电脑运行在轻量的 Apple container 中，无需 Docker。",
+  installModeCompareMacGuide: "每个机器人在这台 Mac 上使用独立的轻量容器。需要 Apple 芯片和 macOS 26 及以上版本。",
+  installModeCompareNetwork: "网络",
+  installModeCompareCloudDiagram: "专业工作（云容器）：BotSeat 服务和数据库在这台电脑上运行，通过网络连接 {provider} 云容器中的机器人电脑。",
+  installModeCompareCloudGuide: "BotSeat 在本机运行，机器人通过网络在 {provider} 云容器中工作。",
+
   // Phase 5 — Local Deploy, System Tray, Updater, OAuth & FP-100 Desktop Ecosystem
   localDeployTitle: "一键本地部署 BotSeat",
   localDeploySubtitle: "由独立静态 botseat CLI 编排本机容器与沙箱，凭据仅经 stdin 安全传递。",

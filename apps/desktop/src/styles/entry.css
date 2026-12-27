@@ -185,6 +185,21 @@
     }
   }
 
+  /* Deploy view: install-mode comparison replaces the matrix, slogan and chips. */
+  .bs-entry-hero-compare {
+    width: 100%;
+    margin-top: 10px;
+  }
+  @media (min-width: 920px) {
+    .bs-entry-hero[data-compare="true"] {
+      padding: 16px 24px;
+    }
+    .bs-entry-hero[data-compare="true"] .bs-entry-wordmark {
+      font-size: 34px;
+      line-height: 40px;
+    }
+  }
+
   /* Staggered entrance */
   .bs-entry-hero > *,
   .bs-entry-panel {
@@ -196,7 +211,8 @@
   .bs-entry-slogan {
     animation-delay: 0.14s;
   }
-  .bs-entry-chips {
+  .bs-entry-chips,
+  .bs-entry-hero-compare {
     animation-delay: 0.2s;
   }
   .bs-entry-panel {
