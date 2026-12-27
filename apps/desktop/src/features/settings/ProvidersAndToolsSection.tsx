@@ -1,13 +1,10 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
-import { Badge, Banner, Button, SegmentedControl, Select } from "../../components/ui";
+import { Badge, Button, Select } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import type {
-  PluginCenterSnapshot,
-  ToolApprovalPolicy,
-  ToolCatalogMode,
   WebProvidersFullView,
   WebToolKind,
   WebToolStrategy,
@@ -320,111 +317,6 @@ export function ProvidersSection({
           {t("settingsSaveBtn")}
         </Button>
       </div>
-    </div>
-  );
-}
-
-export function ToolsSection({
-  api,
-  locale,
-  isEnterprise,
-  enterprisePaused,
-  pluginTools,
-  onPluginToolsChange,
-}: {
-  api: WorkspaceApi | null;
-  locale: Locale;
-  isEnterprise: boolean;
-  enterprisePaused: boolean;
-  pluginTools: PluginCenterSnapshot | null;
-  onPluginToolsChange: (next: PluginCenterSnapshot) => void;
-}) {
-  const t = (key: AppMessageKey) => translate(locale, key);
-
-  if (!pluginTools || !Array.isArray(pluginTools.tools)) return null;
-
-  return (
-    <div data-testid="settings-tools-panel" className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-        <p className="text-[12.5px] text-[var(--text-secondary)]">{t("settingsToolsDesc")}</p>
-        <div className="flex items-center gap-2">
-          {isEnterprise ? <Badge tone="enterprise">{t("readOnly")}</Badge> : null}
-          <Badge tone="neutral">
-            {t("settingsToolsThresholdPrefix")} {pluginTools.lazyThreshold}{" "}
-            {t("settingsToolsThresholdSuffix")}
-          </Badge>
-        </div>
-      </div>
-
-      {isEnterprise ? (
-        <Banner tone="info" heading={t("readOnly")}>
-          {t("settingsToolsEnterpriseNotice")}
-        </Banner>
-      ) : null}
-
-      <SettingsGroup>
-        {pluginTools.tools.map((tool) => (
-          <SettingsRow
-            key={tool.name}
-            stackControl
-            title={
-              <span className="inline-flex items-center gap-2">
-                <span className="font-mono text-[12.5px]">{tool.name}</span>
-                <Badge tone={tool.access === "read" ? "success" : "warning"} size="sm">
-                  {tool.access}
-                </Badge>
-              </span>
-            }
-            control={
-              isEnterprise ? (
-                <div className="flex items-center gap-1.5">
-                  <Badge tone="neutral" size="sm">
-                    {tool.catalogMode.toUpperCase()}
-                  </Badge>
-                  <Badge tone="enterprise" size="sm">
-                    {tool.approval.toUpperCase()}
-                  </Badge>
-                </div>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2">
-                  <SegmentedControl<ToolCatalogMode>
-                    ariaLabel={`Settings catalog mode ${tool.name}`}
-                    size="xs"
-                    value={tool.catalogMode}
-                    onChange={(catalogMode) => {
-                      if (!api || enterprisePaused) return;
-                      void api
-                        .updateLazyToolPolicy(tool.name, { catalogMode })
-                        .then(onPluginToolsChange);
-                    }}
-                    options={[
-                      { value: "auto", label: "Auto" },
-                      { value: "pin", label: "Pin" },
-                      { value: "lazy", label: "Lazy" },
-                    ]}
-                  />
-                  <SegmentedControl<ToolApprovalPolicy>
-                    ariaLabel={`Settings approval ${tool.name}`}
-                    size="xs"
-                    value={tool.approval}
-                    onChange={(approval) => {
-                      if (!api || enterprisePaused) return;
-                      void api
-                        .updateLazyToolPolicy(tool.name, { approval })
-                        .then(onPluginToolsChange);
-                    }}
-                    options={[
-                      { value: "allow", label: "Allow" },
-                      { value: "ask", label: "Ask" },
-                      { value: "block", label: "Block" },
-                    ]}
-                  />
-                </div>
-              )
-            }
-          />
-        ))}
-      </SettingsGroup>
     </div>
   );
 }

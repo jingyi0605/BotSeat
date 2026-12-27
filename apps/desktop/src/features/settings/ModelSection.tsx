@@ -32,6 +32,7 @@ import {
   resolveSummaryCacheReadTokens,
   type UsageBreakdownTab,
 } from "./TokenUsageDetailsModal";
+import { ExecutorProfilesSection } from "./ExecutorProfilesSection";
 
 const CONTEXT_PRESETS = [64_000, 128_000, 200_000, 256_000, 512_000] as const;
 const COMPACTION_PRESETS = [60, 70, 75, 80, 85, 90, 95] as const;
@@ -1113,6 +1114,10 @@ export function ModelSection({
           </div>
         </div>
       </SettingsGroup>
+
+      <div className="mt-6">
+        <ExecutorProfilesSection api={api} locale={locale} />
+      </div>
 
       {/* Personal Token Usage Breakdown Dialog */}
       <TokenUsageDetailsModal

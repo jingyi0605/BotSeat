@@ -1778,12 +1778,27 @@ export interface PluginNotificationTestOutcome {
   error?: string | null;
 }
 
+/** `{ en, zhCn }` localized text pair returned by the plugin center. */
+export interface PluginLocalizedTextView {
+  en: string;
+  zhCn?: string | null;
+}
+
 export interface LazyToolEntry {
+  /** `<pluginKey>:<toolName>` identifier used by the approval / catalog-mode APIs. */
   name: string;
   source: "MCP" | "Pipedream" | "Composio" | "OpenAPI";
   access: "read" | "write";
   catalogMode: ToolCatalogMode;
   approval: ToolApprovalPolicy;
+  /** Spec 005.4 display fields (absent on older servers). */
+  pluginKey?: string;
+  toolName?: string;
+  pluginName?: PluginLocalizedTextView | null;
+  title?: PluginLocalizedTextView | null;
+  summary?: PluginLocalizedTextView | null;
+  description?: string | null;
+  risk?: "read" | "write" | "destructive";
 }
 
 export interface PluginCenterSnapshot {

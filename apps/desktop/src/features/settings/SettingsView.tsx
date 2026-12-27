@@ -21,14 +21,14 @@ import { GeneralSection } from "./GeneralSection";
 import { GoalsSection } from "./GoalsSection";
 import { KeyboardSection } from "./KeyboardSection";
 import { EnterpriseUsageSection, ModelSection } from "./ModelSection";
-import { ProvidersSection, ToolsSection } from "./ProvidersAndToolsSection";
+import { ProvidersSection } from "./ProvidersAndToolsSection";
 import { ServerSection } from "./ServerSection";
 import {
   getVisibleSettingsNavItems,
   type SettingsTabId,
 } from "./settingsNavigation";
 import { SettingsHeading } from "./SettingsUi";
-import { TasksSection } from "./TasksSection";
+import { ToolsPermissionsSection } from "./ToolsPermissionsSection";
 import { UpdatesSection } from "./UpdatesSection";
 import { VoiceSection } from "./VoiceSection";
 
@@ -342,17 +342,8 @@ export function SettingsView({
                 <ProvidersSection api={api} locale={locale} isEnterprise={isEnterprise} />
               ) : null}
 
-              {activeTab === "tasks" ? (
-                <TasksSection
-                  api={api}
-                  locale={locale}
-                  isEnterprise={isEnterprise}
-                  enterprisePaused={enterprisePaused}
-                />
-              ) : null}
-
               {activeTab === "tools" ? (
-                <ToolsSection
+                <ToolsPermissionsSection
                   api={api}
                   locale={locale}
                   isEnterprise={isEnterprise}
