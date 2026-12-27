@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Plus, Trash2 } from "lucide-react";
-import { Badge, Button, Select, Switch } from "../../components/ui";
+import { Badge, Button, Select, Switch, type SelectOption } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -11,6 +11,8 @@ import type {
   OutcomeAutoAcceptRuleView,
   TaskPolicyValue,
 } from "../../lib/types";
+import { ProviderIcon } from "../onboarding/ProviderIcon";
+import { profileLabel } from "../onboarding/providers";
 import { TASK_POLICY_FIELDS, type TaskPolicyFieldSpec, type TaskPolicyGroupKey } from "./goalPolicyMeta";
 import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow } from "./SettingsUi";
 
@@ -20,14 +22,40 @@ function overrideToString(val: FeatureModelOverride | string | null | undefined)
   return `${val.providerId}/${val.modelId}`;
 }
 
-function parseOverrideString(raw: string): FeatureModelOverride | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const idx = trimmed.indexOf("/");
-  if (idx > 0 && idx < trimmed.length - 1) {
-    return { providerId: trimmed.slice(0, idx).trim(), modelId: trimmed.slice(idx + 1).trim() };
-  }
-  return { providerId: "default", modelId: trimmed };
+interface GoalModelOption extends SelectOption {
+  override: FeatureModelOverride;
+}
+
+async function loadGoalModels(api: WorkspaceApi): Promise<GoalModelOption[]> {
+  const view = await api.getInferenceSettings();
+  const providers = view.providers.filter((p) => p.connected && p.enabled);
+  const groups = await Promise.all(
+    providers.map(async (provider) => {
+      const catalog = provider.id === view.modelProviderId
+        ? view
+        : await api.getInferenceSettings(provider.id).catch(() => null);
+      const models = catalog?.models ?? [];
+      const saved = view.inference;
+      // A custom endpoint can have a manually configured model but no catalog.
+      const choices = saved?.providerId === provider.id && !models.some((m) => m.id === saved.modelId)
+        ? [{ id: saved.modelId, name: saved.modelId }, ...models]
+        : models;
+      const group = profileLabel(provider, view.providers) || provider.id;
+      return choices.map((model) => {
+        const override = { providerId: provider.id, modelId: model.id };
+        const name = model.name || model.id;
+        return {
+          value: overrideToString(override),
+          override,
+          label: providers.length > 1 ? `${name} · ${group}` : name,
+          description: name !== model.id ? model.id : undefined,
+          group,
+          icon: <ProviderIcon icon={provider.icon} />,
+        };
+      });
+    }),
+  );
+  return groups.flat();
 }
 
 function PolicyFieldRow({
@@ -156,8 +184,8 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
   const t = (key: AppMessageKey) => translate(locale, key);
 
   const [features, setFeatures] = useState<FeatureSettingsView | null>(null);
-  const [plannerModelDraft, setPlannerModelDraft] = useState("");
-  const [reviewerModelDraft, setReviewerModelDraft] = useState("");
+  const [models, setModels] = useState<GoalModelOption[] | null>(null);
+  const [modelSaveError, setModelSaveError] = useState(false);
   const [envDraft, setEnvDraft] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -180,8 +208,6 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
       if (!active) return;
       if (featRes) {
         setFeatures(featRes);
-        setPlannerModelDraft(overrideToString(featRes.plannerModel));
-        setReviewerModelDraft(overrideToString(featRes.reviewerModel));
         setEnvDraft(featRes.environmentNote ?? "");
       }
       setRules(rulesRes);
@@ -191,6 +217,18 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
       active = false;
     };
   }, [api]);
+
+  useEffect(() => {
+    if (!api || isEnterprise) return;
+    let active = true;
+    setModels(null);
+    void loadGoalModels(api).catch(() => []).then((options) => {
+      if (active) setModels(options);
+    });
+    return () => {
+      active = false;
+    };
+  }, [api, isEnterprise]);
 
   const patchFeatures = async (patch: Record<string, unknown>) => {
     if (!api?.patchFeatureSettings) return;
@@ -225,6 +263,44 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
   };
 
   const disabled = features !== null && !features.outcomesEnabled;
+
+  const modelRow = (field: "plannerModel" | "reviewerModel") => {
+    if (isEnterprise) return null;
+    const planner = field === "plannerModel";
+    const title = t(planner ? "settingsGoalsPlannerModelTitle" : "settingsGoalsReviewerModelTitle");
+    const current = overrideToString(features?.[field]);
+    return (
+      <SettingsRow
+        stackControl
+        title={title}
+        description={t(planner ? "settingsGoalsPlannerModelDesc" : "settingsGoalsReviewerModelDesc")}
+        control={
+          <Select
+            aria-label={title}
+            disabled={disabled || saving || !features || !models || !api?.patchFeatureSettings}
+            value={current}
+            onValueChange={(value) => {
+              if (value === current) return;
+              const override = models?.find((model) => model.value === value)?.override ?? null;
+              setModelSaveError(false);
+              void patchFeatures({ [field]: override }).catch(() => setModelSaveError(true));
+            }}
+            className="w-[220px]"
+            align="end"
+            searchable
+            searchPlaceholder={t("aiSearch")}
+            emptyText={t("aiNoMatches")}
+            options={[
+              { value: "", label: t("settingsModelUseGlobal") },
+              ...(models?.length
+                ? models
+                : [{ value: "empty", label: t("settingsGoalsNoModels"), disabled: true }]),
+            ]}
+          />
+        }
+      />
+    );
+  };
 
   const policyGroups: Array<{ group: TaskPolicyGroupKey; titleKey: AppMessageKey }> = [
     { group: "schedule", titleKey: "settingsGoalsGroupSchedule" },
@@ -285,33 +361,7 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
               />
             }
           />
-          {!isEnterprise ? (
-            <SettingsRow
-              stackControl
-              title={t("settingsGoalsPlannerModelTitle")}
-              description={t("settingsGoalsPlannerModelDesc")}
-              control={
-                <div className="flex items-center gap-2">
-                  <input
-                    aria-label={t("settingsGoalsPlannerModelTitle")}
-                    value={plannerModelDraft}
-                    onChange={(e) => setPlannerModelDraft(e.target.value)}
-                    placeholder={t("settingsModelUseGlobal")}
-                    className="bs-settings-input w-[180px]"
-                  />
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    onClick={() =>
-                      void patchFeatures({ plannerModel: parseOverrideString(plannerModelDraft) })
-                    }
-                  >
-                    {t("settingsSaveBtn")}
-                  </Button>
-                </div>
-              }
-            />
-          ) : null}
+          {modelRow("plannerModel")}
           <SettingsRow
             stackControl
             title={t("settingsGoalsReviewerBotTitle")}
@@ -331,32 +381,11 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
               />
             }
           />
-          {!isEnterprise ? (
-            <SettingsRow
-              stackControl
-              title={t("settingsGoalsReviewerModelTitle")}
-              description={t("settingsGoalsReviewerModelDesc")}
-              control={
-                <div className="flex items-center gap-2">
-                  <input
-                    aria-label={t("settingsGoalsReviewerModelTitle")}
-                    value={reviewerModelDraft}
-                    onChange={(e) => setReviewerModelDraft(e.target.value)}
-                    placeholder={t("settingsModelUseGlobal")}
-                    className="bs-settings-input w-[180px]"
-                  />
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    onClick={() =>
-                      void patchFeatures({ reviewerModel: parseOverrideString(reviewerModelDraft) })
-                    }
-                  >
-                    {t("settingsSaveBtn")}
-                  </Button>
-                </div>
-              }
-            />
+          {modelRow("reviewerModel")}
+          {!isEnterprise && modelSaveError ? (
+            <p role="alert" className="text-caption text-[var(--status-danger-text)]">
+              {t("botSettingsModelSaveFailed")}
+            </p>
           ) : null}
           <div className="border-t border-[var(--border-hairline)] py-3 space-y-2">
             <div>

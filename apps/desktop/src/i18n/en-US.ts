@@ -1784,6 +1784,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   settingsGoalsReviewerBotDesc: "Bot identity responsible for verifying deliverables and preliminary reviews.",
   settingsGoalsReviewerModelTitle: "Reviewer independent model",
   settingsGoalsReviewerModelDesc: "Reserved for per-task evaluations and initial review passes.",
+  settingsGoalsNoModels: "No models available. Check your providers in Models.",
   settingsGoalsUnset: "Unset (default workflow)",
   settingsGoalsEnvNoteTitle: "Environment note",
   settingsGoalsEnvNoteDesc: "Shared with planner and reviewer turns (up to 8,000 chars). Never store passwords or secrets here.",
