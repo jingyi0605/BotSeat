@@ -1278,6 +1278,7 @@ export interface WorkspaceApi {
   getSystemUpdate?(): Promise<ServerUpdateView>;
   triggerSystemUpdate?(targetVersion?: string): Promise<ServerUpdateView>;
   getBusyBots?(): Promise<BusyBotsView>;
+  stopBot?(botId: string): Promise<void>;
   getUpdateChannel?(): Promise<{ channel: "stable" | "beta" }>;
   putUpdateChannel?(channel: "stable" | "beta"): Promise<{ channel: "stable" | "beta" }>;
   getSystemActivity?(): Promise<SystemActivityView>;
@@ -4756,6 +4757,10 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async getBusyBots(): Promise<BusyBotsView> {
     return this.request<BusyBotsView>("/api/v0/system/busy-bots", { method: "GET" });
+  }
+
+  async stopBot(botId: string): Promise<void> {
+    await this.request(`/api/v0/bots/${encodeURIComponent(botId)}/stop`, { method: "POST" });
   }
 
   async getUpdateChannel(): Promise<{ channel: "stable" | "beta" }> {

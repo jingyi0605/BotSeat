@@ -1,8 +1,12 @@
+use std::path::PathBuf;
 use std::sync::Mutex;
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_updater::UpdaterExt;
+use tokio::io::AsyncWriteExt;
 use url::Url;
 
 use crate::error::{DesktopError, DesktopResult};
@@ -52,6 +56,20 @@ pub struct DesktopUpdateCheckResult {
     pub notes_truncated: bool,
     pub failure_kind: Option<DesktopUpdateFailureKind>,
     pub error_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct GithubReleaseDownloadInfo {
+    version: String,
+    track: String,
+    release_url: Option<String>,
+    asset_name: Option<String>,
+    asset_url: Option<String>,
+    checksums_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,6 +87,8 @@ pub struct DesktopUpdateChangedEvent {
 pub struct DesktopUpdaterState {
     cached_notes: Mutex<Option<(String, String, bool)>>,
     downloaded_bytes: Mutex<Option<(String, Vec<u8>)>>,
+    github_release: Mutex<Option<GithubReleaseDownloadInfo>>,
+    downloaded_installer: Mutex<Option<(String, PathBuf)>>,
 }
 
 impl DesktopUpdaterState {
@@ -94,11 +114,49 @@ impl DesktopUpdaterState {
         }
     }
 
+    fn set_github_release(&self, info: Option<GithubReleaseDownloadInfo>) {
+        if let Ok(mut g) = self.github_release.lock() {
+            *g = info;
+        }
+    }
+
+    fn get_github_release(&self, track: &str) -> Option<GithubReleaseDownloadInfo> {
+        let g = self.github_release.lock().ok()?;
+        g.as_ref()
+            .filter(|info| info.track.eq_ignore_ascii_case(track))
+            .cloned()
+    }
+
+    fn set_downloaded_installer(&self, version: String, path: PathBuf) {
+        if let Ok(mut g) = self.downloaded_installer.lock() {
+            *g = Some((version, path));
+        }
+    }
+
+    fn get_downloaded_installer(&self, expected_version: &str) -> Option<PathBuf> {
+        let g = self.downloaded_installer.lock().ok()?;
+        let (v, path) = g.as_ref()?;
+        if v == expected_version && path.is_file() {
+            Some(path.clone())
+        } else {
+            None
+        }
+    }
+
     fn downloaded_version(&self) -> Option<String> {
-        self.downloaded_bytes
+        if let Some(v) = self
+            .downloaded_bytes
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|(v, _)| v.clone()))
+        {
+            return Some(v);
+        }
+        self.downloaded_installer.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|(_, p)| p.is_file())
+                .map(|(v, _)| v.clone())
+        })
     }
 
     fn take_downloaded(&self, expected_version: &str) -> Option<Vec<u8>> {
@@ -148,18 +206,100 @@ pub fn parse_semver_lenient(raw: &str) -> Option<semver::Version> {
     semver::Version::parse(stripped).ok()
 }
 
-/// Evaluate a GitHub Releases API JSON payload (`/releases/latest` or `/releases?per_page=10`)
-/// against `current_version` and `track` (`stable` or `beta`).
-/// Prefers `desktop-v*` releases when present and falls back to unified `v*` releases.
-pub fn evaluate_github_releases_payload(
+/// Match the platform desktop installer asset published on GitHub Releases.
+pub fn select_platform_installer_asset_for(
+    assets: &[serde_json::Value],
+    os: &str,
+    arch: &str,
+) -> Option<(String, String)> {
+    let suffixes: &[&str] = match (os, arch) {
+        ("windows", _) => &["-win-x86_64-setup.exe", "-setup.exe", ".msi"],
+        ("macos", "aarch64") => &["-mac-arm64.dmg", "-darwin-arm64.dmg"],
+        ("macos", "x86_64") => &["-mac-x86_64.dmg", "-darwin-x86_64.dmg"],
+        ("linux", "aarch64") => &["-linux-aarch64.AppImage", "-linux-arm64.AppImage"],
+        ("linux", _) => &["-linux-x86_64.AppImage", ".AppImage"],
+        _ => &[],
+    };
+    for suffix in suffixes {
+        for asset in assets {
+            let Some(name) = asset.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(url) = asset
+                .get("browser_download_url")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            if name.ends_with(suffix) && !name.ends_with(".sigstore.json") {
+                return Some((name.to_owned(), url.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+fn find_checksums_asset_url(assets: &[serde_json::Value]) -> Option<String> {
+    assets.iter().find_map(|asset| {
+        let name = asset.get("name").and_then(serde_json::Value::as_str)?;
+        if name == "SHA256SUMS" {
+            asset
+                .get("browser_download_url")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        }
+    })
+}
+
+/// Extract the expected lowercase SHA-256 hex digest for `asset_name` from a `SHA256SUMS` manifest.
+pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(raw_path) = parts.next() else {
+            continue;
+        };
+        let cleaned = raw_path
+            .trim_start_matches('*')
+            .trim_start_matches("./")
+            .rsplit('/')
+            .next()
+            .unwrap_or(raw_path);
+        if cleaned == asset_name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+struct EvaluatedGithubRelease {
+    result: DesktopUpdateCheckResult,
+    download_info: Option<GithubReleaseDownloadInfo>,
+}
+
+fn evaluate_github_releases_with_assets(
     payload: &serde_json::Value,
     current_version: &str,
     track: &str,
-) -> DesktopUpdateCheckResult {
+) -> EvaluatedGithubRelease {
     let allow_prerelease = track.eq_ignore_ascii_case("beta");
     let current_parsed = parse_semver_lenient(current_version);
-    let mut best_desktop: Option<(semver::Version, String, Option<String>, Option<String>)> = None;
-    let mut best_any: Option<(semver::Version, String, Option<String>, Option<String>)> = None;
+    type Candidate = (
+        semver::Version,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<(String, String)>,
+        Option<String>,
+    );
+    let mut best_desktop: Option<Candidate> = None;
+    let mut best_any: Option<Candidate> = None;
 
     let mut consider = |obj: &serde_json::Map<String, serde_json::Value>| {
         if obj.get("draft").and_then(serde_json::Value::as_bool) == Some(true) {
@@ -179,7 +319,7 @@ pub fn evaluate_github_releases_payload(
         if !allow_prerelease && (is_prerelease || !parsed.pre.is_empty()) {
             return;
         }
-        let make_entry = || {
+        let make_entry = || -> Candidate {
             let ver_str = parsed.to_string();
             let pub_date = obj
                 .get("published_at")
@@ -191,13 +331,42 @@ pub fn evaluate_github_releases_payload(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            (parsed.clone(), ver_str, pub_date, body)
+            let html_url = obj
+                .get("html_url")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let assets = obj
+                .get("assets")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let platform_asset = select_platform_installer_asset_for(
+                assets,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            );
+            let checksums_url = find_checksums_asset_url(assets);
+            (
+                parsed.clone(),
+                ver_str,
+                pub_date,
+                body,
+                html_url,
+                platform_asset,
+                checksums_url,
+            )
         };
         if is_desktop_tag {
-            if best_desktop.as_ref().is_none_or(|(b, _, _, _)| parsed > *b) {
+            if best_desktop
+                .as_ref()
+                .is_none_or(|(b, _, _, _, _, _, _)| parsed > *b)
+            {
                 best_desktop = Some(make_entry());
             }
-        } else if best_any.as_ref().is_none_or(|(b, _, _, _)| parsed > *b) {
+        } else if best_any
+            .as_ref()
+            .is_none_or(|(b, _, _, _, _, _, _)| parsed > *b)
+        {
             best_any = Some(make_entry());
         }
     };
@@ -214,7 +383,9 @@ pub fn evaluate_github_releases_payload(
 
     let best = best_desktop.or(best_any);
 
-    if let Some((best_ver, best_str, pub_date, body)) = best {
+    if let Some((best_ver, best_str, pub_date, body, html_url, platform_asset, checksums_url)) =
+        best
+    {
         let is_newer = current_parsed
             .as_ref()
             .map(|cur| best_ver > *cur)
@@ -227,31 +398,64 @@ pub fn evaluate_github_releases_payload(
                 }
                 None => (None, false),
             };
-            return DesktopUpdateCheckResult {
-                current_version: current_version.to_owned(),
+            let (asset_name, asset_url) = match platform_asset {
+                Some((n, u)) => (Some(n), Some(u)),
+                None => (None, None),
+            };
+            let download_info = GithubReleaseDownloadInfo {
+                version: best_str.clone(),
                 track: track.to_owned(),
-                available: true,
-                version: Some(best_str),
-                pub_date,
-                notes,
-                notes_truncated,
-                failure_kind: None,
-                error_message: None,
+                release_url: html_url.clone(),
+                asset_name,
+                asset_url: asset_url.clone(),
+                checksums_url,
+            };
+            return EvaluatedGithubRelease {
+                result: DesktopUpdateCheckResult {
+                    current_version: current_version.to_owned(),
+                    track: track.to_owned(),
+                    available: true,
+                    version: Some(best_str),
+                    pub_date,
+                    notes,
+                    notes_truncated,
+                    failure_kind: None,
+                    error_message: None,
+                    release_url: html_url,
+                    download_url: asset_url,
+                },
+                download_info: Some(download_info),
             };
         }
     }
 
-    DesktopUpdateCheckResult {
-        current_version: current_version.to_owned(),
-        track: track.to_owned(),
-        available: false,
-        version: None,
-        pub_date: None,
-        notes: None,
-        notes_truncated: false,
-        failure_kind: None,
-        error_message: None,
+    EvaluatedGithubRelease {
+        result: DesktopUpdateCheckResult {
+            current_version: current_version.to_owned(),
+            track: track.to_owned(),
+            available: false,
+            version: None,
+            pub_date: None,
+            notes: None,
+            notes_truncated: false,
+            failure_kind: None,
+            error_message: None,
+            release_url: None,
+            download_url: None,
+        },
+        download_info: None,
     }
+}
+
+/// Evaluate a GitHub Releases API JSON payload (`/releases/latest` or `/releases?per_page=10`)
+/// against `current_version` and `track` (`stable` or `beta`).
+/// Prefers `desktop-v*` releases when present and falls back to unified `v*` releases.
+pub fn evaluate_github_releases_payload(
+    payload: &serde_json::Value,
+    current_version: &str,
+    track: &str,
+) -> DesktopUpdateCheckResult {
+    evaluate_github_releases_with_assets(payload, current_version, track).result
 }
 
 fn has_configured_updater_pubkey(app: &AppHandle) -> bool {
@@ -267,7 +471,7 @@ fn has_configured_updater_pubkey(app: &AppHandle) -> bool {
 async fn check_github_releases_fallback(
     current_version: &str,
     track: &str,
-) -> Result<DesktopUpdateCheckResult, (DesktopUpdateFailureKind, String)> {
+) -> Result<EvaluatedGithubRelease, (DesktopUpdateFailureKind, String)> {
     let repo = std::env::var("BOTSEAT_REPOSITORY")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -307,11 +511,210 @@ async fn check_github_releases_fallback(
         .await
         .map_err(|e| (DesktopUpdateFailureKind::FeedMalformed, e.to_string()))?;
 
-    Ok(evaluate_github_releases_payload(
+    Ok(evaluate_github_releases_with_assets(
         &payload,
         current_version,
         track,
     ))
+}
+
+async fn download_github_release_installer(
+    app: &AppHandle,
+    state: &DesktopUpdaterState,
+    info: &GithubReleaseDownloadInfo,
+    current_version: &str,
+) -> DesktopResult<PathBuf> {
+    let Some(asset_url) = info.asset_url.as_deref() else {
+        return Err(DesktopError::new(
+            "UPDATER_ASSET_MISSING",
+            "No installer asset for this platform was found on the GitHub release.",
+        ));
+    };
+    let Some(asset_name) = info.asset_name.as_deref() else {
+        return Err(DesktopError::new(
+            "UPDATER_ASSET_MISSING",
+            "Installer asset filename missing on the GitHub release.",
+        ));
+    };
+
+    let safe_version: String = info
+        .version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = std::env::temp_dir()
+        .join("botseat-updates")
+        .join(safe_version);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| DesktopError::new("UPDATER_DOWNLOAD_FAILED", e.to_string()))?;
+    let final_path = dir.join(asset_name);
+    let part_path = dir.join(format!("{asset_name}.part"));
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .user_agent(format!("botseat-desktop/{current_version}"))
+        .build()
+        .map_err(|e| DesktopError::new("UPDATER_DOWNLOAD_FAILED", e.to_string()))?;
+
+    let resp = client
+        .get(asset_url)
+        .send()
+        .await
+        .map_err(|e| DesktopError::new("UPDATER_DOWNLOAD_FAILED", e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(DesktopError::new(
+            "UPDATER_DOWNLOAD_FAILED",
+            format!("Installer download failed with HTTP {}", resp.status()),
+        ));
+    }
+
+    let total_bytes = resp.content_length();
+    let mut file = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|e| DesktopError::new("UPDATER_DOWNLOAD_FAILED", e.to_string()))?;
+    let mut hasher = Sha256::new();
+    let mut downloaded = 0u64;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk =
+            chunk_res.map_err(|e| DesktopError::new("UPDATER_DOWNLOAD_FAILED", e.to_string()))?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| DesktopError::new("UPDATER_DOWNLOAD_FAILED", e.to_string()))?;
+        hasher.update(&chunk);
+        downloaded += chunk.len() as u64;
+        emit_update_changed(
+            app,
+            DesktopUpdateChangedEvent {
+                phase: "downloading".to_string(),
+                version: Some(info.version.clone()),
+                downloaded_bytes: downloaded,
+                total_bytes,
+                failure_kind: None,
+                error_message: None,
+            },
+        );
+    }
+    file.flush()
+        .await
+        .map_err(|e| DesktopError::new("UPDATER_DOWNLOAD_FAILED", e.to_string()))?;
+    drop(file);
+
+    // Verify SHA-256 against SHA256SUMS when published on the release.
+    if let Some(sums_url) = info.checksums_url.as_deref() {
+        let sums_resp = client
+            .get(sums_url)
+            .send()
+            .await
+            .map_err(|e| DesktopError::new("UPDATER_DOWNLOAD_FAILED", e.to_string()))?;
+        if sums_resp.status().is_success() {
+            let sums_text = sums_resp
+                .text()
+                .await
+                .map_err(|e| DesktopError::new("UPDATER_DOWNLOAD_FAILED", e.to_string()))?;
+            if let Some(expected) = parse_sha256_for_asset(&sums_text, asset_name) {
+                let actual = hex::encode(hasher.finalize());
+                if actual != expected {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(DesktopError::new(
+                        "UPDATER_CHECKSUM_MISMATCH",
+                        format!(
+                            "SHA-256 verification failed for {asset_name}: expected {expected}, got {actual}"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    if final_path.exists() {
+        let _ = tokio::fs::remove_file(&final_path).await;
+    }
+    tokio::fs::rename(&part_path, &final_path)
+        .await
+        .map_err(|e| DesktopError::new("UPDATER_DOWNLOAD_FAILED", e.to_string()))?;
+
+    #[cfg(unix)]
+    if asset_name.ends_with(".AppImage") {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&final_path, std::fs::Permissions::from_mode(0o755));
+    }
+
+    state.set_downloaded_installer(info.version.clone(), final_path.clone());
+    emit_update_changed(
+        app,
+        DesktopUpdateChangedEvent {
+            phase: "ready-to-install".to_string(),
+            version: Some(info.version.clone()),
+            downloaded_bytes: downloaded,
+            total_bytes,
+            failure_kind: None,
+            error_message: None,
+        },
+    );
+    Ok(final_path)
+}
+
+fn open_external_url_fallback(url: &str) -> DesktopResult<()> {
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(url).spawn();
+
+    status
+        .map(|_| ())
+        .map_err(|e| DesktopError::new("UPDATER_INSTALL_FAILED", e.to_string()))
+}
+
+fn launch_downloaded_installer(app: &AppHandle, path: &std::path::Path) -> DesktopResult<()> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(tray) = app.try_state::<TrayController>() {
+            tray.mark_quitting();
+        }
+        if let Err(err) = std::process::Command::new(path).spawn() {
+            if let Some(tray) = app.try_state::<TrayController>() {
+                tray.clear_quitting();
+            }
+            return Err(DesktopError::new("UPDATER_INSTALL_FAILED", err.to_string()));
+        }
+        app.exit(0);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| DesktopError::new("UPDATER_INSTALL_FAILED", e.to_string()))?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = app;
+        let launched = std::process::Command::new(path).spawn();
+        if launched.is_err() {
+            let target = path.parent().unwrap_or(path);
+            std::process::Command::new("xdg-open")
+                .arg(target)
+                .spawn()
+                .map_err(|e| DesktopError::new("UPDATER_INSTALL_FAILED", e.to_string()))?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Truncates Markdown release notes strictly at 64,000 Unicode scalar values.
@@ -414,7 +817,8 @@ pub async fn desktop_update_status(
     let current_version = app.package_info().version.to_string();
     let track = prefs.get().update_track;
     let endpoint = resolve_track_endpoint(&track);
-    let configured = has_configured_updater_pubkey(&app) && endpoint.is_some();
+    // Both signed Tauri feeds and GitHub Releases builds support in-app check/download/install.
+    let configured = true;
     Ok(DesktopUpdateStatus {
         current_version,
         track,
@@ -488,7 +892,9 @@ pub async fn desktop_update_check(
     // honoring `stable` (/releases/latest) vs `beta` (/releases?per_page=10).
     if !has_configured_updater_pubkey(&app) {
         return match check_github_releases_fallback(&current_version, &track).await {
-            Ok(result) => {
+            Ok(evaluated) => {
+                let result = evaluated.result;
+                state.set_github_release(evaluated.download_info);
                 if let (Some(ver), Some(notes)) = (&result.version, &result.notes) {
                     state.set_notes(ver.clone(), notes.clone(), result.notes_truncated);
                 }
@@ -531,6 +937,8 @@ pub async fn desktop_update_check(
                     notes_truncated: false,
                     failure_kind: Some(kind),
                     error_message: Some(msg),
+                    release_url: None,
+                    download_url: None,
                 })
             }
         };
@@ -567,6 +975,8 @@ pub async fn desktop_update_check(
                 notes_truncated: false,
                 failure_kind: Some(kind),
                 error_message: Some(msg),
+                release_url: None,
+                download_url: None,
             });
         }
     };
@@ -602,6 +1012,8 @@ pub async fn desktop_update_check(
                 notes_truncated: truncated,
                 failure_kind: None,
                 error_message: None,
+                release_url: None,
+                download_url: None,
             })
         }
         Ok(None) => {
@@ -626,6 +1038,8 @@ pub async fn desktop_update_check(
                 notes_truncated: false,
                 failure_kind: None,
                 error_message: None,
+                release_url: None,
+                download_url: None,
             })
         }
         Err(err) => {
@@ -652,6 +1066,8 @@ pub async fn desktop_update_check(
                 notes_truncated: false,
                 failure_kind: Some(kind),
                 error_message: Some(msg),
+                release_url: None,
+                download_url: None,
             })
         }
     }
@@ -666,16 +1082,29 @@ pub async fn desktop_update_download(
     track_override: Option<String>,
 ) -> DesktopResult<Option<String>> {
     ensure_main_window(&window, "desktop_update_download")?;
-    if !has_configured_updater_pubkey(&app) {
-        return Err(DesktopError::new(
-            "UPDATER_UNCONFIGURED",
-            "In-app signed updates are not configured in this build. Download the release directly from GitHub Releases.",
-        ));
-    }
+    let current_version = app.package_info().version.to_string();
     let track = match track_override {
         Some(t) => validate_update_track(&t)?,
         None => prefs.get().update_track,
     };
+
+    if !has_configured_updater_pubkey(&app) {
+        let info = match state.get_github_release(&track) {
+            Some(cached) => cached,
+            None => {
+                let evaluated = check_github_releases_fallback(&current_version, &track)
+                    .await
+                    .map_err(|(_, msg)| DesktopError::new("UPDATER_ERROR", msg))?;
+                let Some(found) = evaluated.download_info else {
+                    return Ok(None);
+                };
+                state.set_github_release(Some(found.clone()));
+                found
+            }
+        };
+        let _ = download_github_release_installer(&app, &state, &info, &current_version).await?;
+        return Ok(Some(info.version));
+    }
 
     let builder = match resolve_track_endpoint(&track) {
         Some(endpoint) => app
@@ -745,16 +1174,45 @@ pub async fn desktop_update_install(
     track_override: Option<String>,
 ) -> DesktopResult<bool> {
     ensure_main_window(&window, "desktop_update_install")?;
-    if !has_configured_updater_pubkey(&app) {
-        return Err(DesktopError::new(
-            "UPDATER_UNCONFIGURED",
-            "In-app signed updates are not configured in this build. Download the release directly from GitHub Releases.",
-        ));
-    }
+    let current_version = app.package_info().version.to_string();
     let track = match track_override {
         Some(t) => validate_update_track(&t)?,
         None => prefs.get().update_track,
     };
+
+    if !has_configured_updater_pubkey(&app) {
+        let info = match state.get_github_release(&track) {
+            Some(cached) => cached,
+            None => {
+                let evaluated = check_github_releases_fallback(&current_version, &track)
+                    .await
+                    .map_err(|(_, msg)| DesktopError::new("UPDATER_ERROR", msg))?;
+                let Some(found) = evaluated.download_info else {
+                    return Ok(false);
+                };
+                state.set_github_release(Some(found.clone()));
+                found
+            }
+        };
+        if info.asset_url.is_none() {
+            if let Some(release_url) = info.release_url.as_deref() {
+                open_external_url_fallback(release_url)?;
+                return Ok(true);
+            }
+            return Err(DesktopError::new(
+                "UPDATER_ASSET_MISSING",
+                "No installer asset or release page URL was found for this update.",
+            ));
+        }
+        let installer_path = match state.get_downloaded_installer(&info.version) {
+            Some(existing) => existing,
+            None => {
+                download_github_release_installer(&app, &state, &info, &current_version).await?
+            }
+        };
+        launch_downloaded_installer(&app, &installer_path)?;
+        return Ok(true);
+    }
 
     let builder = match resolve_track_endpoint(&track) {
         Some(endpoint) => app
@@ -891,5 +1349,59 @@ mod tests {
         let promoted = evaluate_github_releases_payload(&stable_release, "0.1.0-beta.1", "stable");
         assert!(promoted.available);
         assert_eq!(promoted.version.as_deref(), Some("0.1.0"));
+    }
+
+    #[test]
+    fn selects_platform_installer_asset_and_parses_sha256sums() {
+        let assets = vec![
+            serde_json::json!({
+                "name": "BotSeat-0.1.0-beta.5-win-x86_64-setup.exe",
+                "browser_download_url": "https://example.test/win-setup.exe"
+            }),
+            serde_json::json!({
+                "name": "BotSeat-0.1.0-beta.5-mac-arm64.dmg",
+                "browser_download_url": "https://example.test/mac-arm64.dmg"
+            }),
+            serde_json::json!({
+                "name": "BotSeat-0.1.0-beta.5-linux-x86_64.AppImage",
+                "browser_download_url": "https://example.test/linux.AppImage"
+            }),
+            serde_json::json!({
+                "name": "SHA256SUMS",
+                "browser_download_url": "https://example.test/SHA256SUMS"
+            }),
+        ];
+        assert_eq!(
+            select_platform_installer_asset_for(&assets, "windows", "x86_64"),
+            Some((
+                "BotSeat-0.1.0-beta.5-win-x86_64-setup.exe".to_owned(),
+                "https://example.test/win-setup.exe".to_owned()
+            ))
+        );
+        assert_eq!(
+            select_platform_installer_asset_for(&assets, "macos", "aarch64"),
+            Some((
+                "BotSeat-0.1.0-beta.5-mac-arm64.dmg".to_owned(),
+                "https://example.test/mac-arm64.dmg".to_owned()
+            ))
+        );
+        assert_eq!(
+            select_platform_installer_asset_for(&assets, "linux", "x86_64"),
+            Some((
+                "BotSeat-0.1.0-beta.5-linux-x86_64.AppImage".to_owned(),
+                "https://example.test/linux.AppImage".to_owned()
+            ))
+        );
+        assert_eq!(
+            find_checksums_asset_url(&assets).as_deref(),
+            Some("https://example.test/SHA256SUMS")
+        );
+
+        let sha = "a".repeat(64);
+        let sums = format!("{sha}  *./BotSeat-0.1.0-beta.5-win-x86_64-setup.exe\n");
+        assert_eq!(
+            parse_sha256_for_asset(&sums, "BotSeat-0.1.0-beta.5-win-x86_64-setup.exe").as_deref(),
+            Some(sha.as_str())
+        );
     }
 }

@@ -1214,6 +1214,7 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
 
     fireEvent.click(match);
     fireEvent.click(screen.getByRole("button", { name: "触发服务端更新" }));
+    fireEvent.click(screen.getByRole("button", { name: "再次点击确认" }));
     expect(await screen.findByTestId("server-update-progress")).toBeVisible();
   });
 
@@ -1286,11 +1287,14 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     fireEvent.click(screen.getByRole("button", { name: /Check for Updates/i }));
     await waitFor(() => {
       expect(screen.getByText(/0\.2\.0/)).toBeTruthy();
-      expect(screen.getByRole("button", { name: /Download & Verify Update/i })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Download update/i })).toBeTruthy();
     });
     const updates = screen.getByTestId("settings-updates-panel");
     expect(updates.querySelectorAll(".bs-settings-group")).toHaveLength(2);
     expect(updates.querySelector(".bs-card, .bs-settings-group .bs-settings-group")).toBeNull();
+    const notesDetails = screen.getByTestId("desktop-release-notes-details");
+    expect(notesDetails).not.toHaveAttribute("open");
+    fireEvent.click(screen.getByText("View release notes"));
     const notes = screen.getByText("Highlights").closest(".bs-markdown");
     expect(notes).toBeVisible();
     expect(notes?.closest('[class*="rounded-"]')).toBeNull();
@@ -1319,6 +1323,79 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
       );
       expect(screen.getByTestId("link-favicon-chips")).toBeTruthy();
     });
+  });
+
+  it("shows only locale-matching release notes collapsed by default and keeps update actions visible even when configured is false", async () => {
+    const bilingualNotes = [
+      "## English",
+      "### Highlights",
+      "- English feature bullet",
+      "",
+      "---",
+      "",
+      "## 中文",
+      "### 重点变更",
+      "- 中文更新要点",
+      "",
+      "---",
+      "",
+      "## Client Downloads / 客户端下载",
+      "| Platform | Download |",
+    ].join("\n");
+
+    const bridge = createMockBridge({
+      desktopUpdateStatus: vi.fn().mockResolvedValue({
+        currentVersion: "0.1.0-beta.4",
+        track: "beta",
+        configured: false,
+        endpoint: null,
+        downloadedVersion: null,
+      }),
+      desktopUpdateCheck: vi.fn().mockResolvedValue({
+        currentVersion: "0.1.0-beta.4",
+        track: "beta",
+        available: true,
+        version: "0.1.0-beta.5",
+        pubDate: "2026-12-27T12:21:40Z",
+        notes: bilingualNotes,
+        notesTruncated: false,
+      }),
+    });
+
+    const { rerender } = render(
+      <UpdatesSection
+        locale="zh-CN"
+        isHostedWeb={false}
+        isEnterprise={false}
+        serverInstanceVersion="0.1.0-beta.4"
+        bridge={bridge}
+      />,
+    );
+    await waitFor(() => expect(bridge.desktopUpdateStatus).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    await waitFor(() => {
+      expect(screen.getByText(/发现新版本 0\.1\.0-beta\.5/)).toBeTruthy();
+      expect(screen.getByRole("button", { name: "下载更新" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "更新桌面端" })).toBeTruthy();
+    });
+
+    const zhDetails = screen.getByTestId("desktop-release-notes-details");
+    expect(zhDetails).not.toHaveAttribute("open");
+    expect(screen.getByText("中文更新要点")).toBeInTheDocument();
+    expect(screen.queryByText("English feature bullet")).toBeNull();
+    expect(screen.queryByText(/Client Downloads/)).toBeNull();
+
+    rerender(
+      <UpdatesSection
+        locale="en-US"
+        isHostedWeb={false}
+        isEnterprise={false}
+        serverInstanceVersion="0.1.0-beta.4"
+        bridge={bridge}
+      />,
+    );
+    expect(screen.getByText("English feature bullet")).toBeInTheDocument();
+    expect(screen.queryByText("中文更新要点")).toBeNull();
   });
 
   it("progresses through real CLI NDJSON stages, displays host RAM/disk/container engine preflight, and reconciles CLI version", async () => {

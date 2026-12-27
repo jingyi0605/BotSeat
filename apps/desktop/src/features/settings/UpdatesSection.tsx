@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
   Download,
@@ -8,6 +9,7 @@ import {
   Server,
   ShieldAlert,
   ShieldCheck,
+  Wifi,
 } from "lucide-react";
 import { Badge, Banner, Button, MarkdownText, SegmentedControl } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
@@ -24,6 +26,12 @@ import {
 import type { Locale } from "../../lib/theme";
 import type { BusyBotEntry, ServerUpdateView, SystemVersionView } from "../../lib/types";
 import { botSeatCompatibility, compareBotSeatVersions } from "../../lib/version-compatibility";
+import { selectLocalizedReleaseNotes } from "./release-notes";
+import {
+  formatBusyBotsNotice,
+  localizeServerUpdateMessage,
+  resolveServerUpdateMilestone,
+} from "./server-update-message";
 import { SectionLabel, SettingsGroup, SettingsRow } from "./SettingsUi";
 
 export interface UpdatesSectionProps {
@@ -57,33 +65,50 @@ const UPDATE_STEP_KEYS: readonly AppMessageKey[] = [
   "settingsUpdatesStepVerify",
 ] as const;
 
-function resolveServerUpdateStep(phase: string | null | undefined): {
-  step: number | null;
-  rollingBack: boolean;
-} {
-  if (phase === "rolling-back") {
-    return { step: null, rollingBack: true };
-  }
-  switch (phase) {
-    case "queued":
-    case "pending":
-    case "checking":
-      return { step: 0, rollingBack: false };
-    case "downloading":
-    case "pulling":
-      return { step: 1, rollingBack: false };
-    case "backing-up":
-      return { step: 2, rollingBack: false };
-    case "restarting":
-      return { step: 3, rollingBack: false };
-    case "verifying":
-    case "updating-cli":
-      return { step: 4, rollingBack: false };
-    case "complete":
-      return { step: 5, rollingBack: false };
-    default:
-      return { step: null, rollingBack: false };
-  }
+const CONFIRM_RESET_MS = 3_000;
+
+function ConfirmActionButton({
+  label,
+  confirmLabel,
+  pending = false,
+  disabled = false,
+  onConfirm,
+}: {
+  label: string;
+  confirmLabel: string;
+  pending?: boolean;
+  disabled?: boolean;
+  onConfirm: () => void;
+}) {
+  const [armed, setArmed] = useState(false);
+
+  useEffect(() => {
+    if (!armed) return;
+    const timer = window.setTimeout(() => setArmed(false), CONFIRM_RESET_MS);
+    return () => window.clearTimeout(timer);
+  }, [armed]);
+
+  const confirming = armed && !pending && !disabled;
+  return (
+    <Button
+      size="xs"
+      variant={confirming ? "danger" : "secondary"}
+      loading={pending}
+      disabled={pending || disabled}
+      data-confirming={confirming || undefined}
+      onClick={() => {
+        if (pending || disabled) return;
+        if (!armed) {
+          setArmed(true);
+          return;
+        }
+        setArmed(false);
+        onConfirm();
+      }}
+    >
+      {confirming ? confirmLabel : label}
+    </Button>
+  );
 }
 
 function serverAddress(url: string): string {
@@ -112,7 +137,10 @@ export function UpdatesSection({
   const [serverUpdate, setServerUpdate] = useState<ServerUpdateView | null>(null);
   const [serverReconnecting, setServerReconnecting] = useState(false);
   const [busyBots, setBusyBots] = useState<BusyBotEntry[]>([]);
+  const [stoppingBotId, setStoppingBotId] = useState<string | null>(null);
   const [serverUpdating, setServerUpdating] = useState(false);
+  const [serverStartedAt, setServerStartedAt] = useState<number | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
   const [channelSaving, setChannelSaving] = useState(false);
   const [localTrack, setLocalTrack] = useState<"stable" | "beta">("stable");
   const [serverChannel, setServerChannel] = useState<"stable" | "beta" | null>(null);
@@ -201,6 +229,22 @@ export function UpdatesSection({
     serverUpdate?.request?.status === "running";
 
   useEffect(() => {
+    if (!isServerUpdating) {
+      setServerStartedAt(null);
+      setElapsedSeconds(0);
+      return;
+    }
+    const started = serverStartedAt ?? Date.now();
+    if (serverStartedAt === null) {
+      setServerStartedAt(started);
+    }
+    const tick = window.setInterval(() => {
+      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - started) / 1000)));
+    }, 1_000);
+    return () => window.clearInterval(tick);
+  }, [isServerUpdating, serverStartedAt]);
+
+  useEffect(() => {
     if (!api || (!isServerUpdating && !serverReconnecting)) return;
     const interval = window.setInterval(
       () => void refreshServerState(),
@@ -271,11 +315,28 @@ export function UpdatesSection({
         return;
       }
       const next = await api.triggerSystemUpdate(serverTarget ?? undefined);
+      setServerStartedAt(Date.now());
+      setElapsedSeconds(0);
       setServerUpdate(next);
     } catch (err) {
       setError(formatDesktopError(err));
     } finally {
       setServerUpdating(false);
+    }
+  };
+
+  const handleStopBusyBot = async (botId: string) => {
+    if (!api?.stopBot) return;
+    setStoppingBotId(botId);
+    setError(null);
+    try {
+      await api.stopBot(botId);
+      const latestBusy = await (api.getBusyBots?.().catch(() => null) ?? Promise.resolve(null));
+      if (latestBusy) setBusyBots(latestBusy.bots ?? []);
+    } catch (err) {
+      setError(formatDesktopError(err));
+    } finally {
+      setStoppingBotId(null);
     }
   };
 
@@ -347,8 +408,9 @@ export function UpdatesSection({
   };
 
   const activePhase = serverUpdate?.phase ?? serverUpdate?.request?.phase ?? null;
-  const activeMessage = serverUpdate?.message ?? serverUpdate?.request?.message ?? null;
-  const serverProgress = resolveServerUpdateStep(activePhase);
+  const rawActiveMessage = serverUpdate?.message ?? serverUpdate?.request?.message ?? null;
+  const activeMessage = localizeServerUpdateMessage(rawActiveMessage, locale);
+  const serverProgress = resolveServerUpdateMilestone(activePhase, rawActiveMessage, locale);
   const agentOnline = serverUpdate?.updaterAvailable ?? serverUpdate?.agentAvailable ?? false;
 
   const showDesktopDetails = checkResult && (checkResult.failureKind || checkResult.available);
@@ -381,14 +443,24 @@ export function UpdatesSection({
       {isEnterprise ? (
         <Badge tone="enterprise">{t("settingsUpdatesEnterpriseReadonly")}</Badge>
       ) : api?.triggerSystemUpdate && !isServerUpdating ? (
-        <Button
-          size="xs"
-          loading={serverUpdating}
-          disabled={(!!serverUpdate && !agentOnline) || busyBots.length > 0}
-          onClick={() => void handleTriggerServerUpdate()}
-        >
-          {t("settingsUpdatesServerTriggerBtn")}
-        </Button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {busyBots.length > 0 && api.stopBot && (
+            <ConfirmActionButton
+              label={`${t("updatesStopBotPrefix")} ${busyBots[0].name}`}
+              confirmLabel={t("updatesClickAgainToConfirm")}
+              pending={stoppingBotId === busyBots[0].botId}
+              disabled={stoppingBotId !== null}
+              onConfirm={() => void handleStopBusyBot(busyBots[0].botId)}
+            />
+          )}
+          <ConfirmActionButton
+            label={t("settingsUpdatesServerTriggerBtn")}
+            confirmLabel={t("updatesClickAgainToConfirm")}
+            pending={serverUpdating}
+            disabled={(!!serverUpdate && !agentOnline) || busyBots.length > 0}
+            onConfirm={() => void handleTriggerServerUpdate()}
+          />
+        </div>
       ) : null}
     </div>
   );
@@ -496,10 +568,15 @@ export function UpdatesSection({
 
                 {downloadProgress?.phase === "downloading" && (
                   <div className="pb-2 text-micro font-mono text-[var(--text-secondary)]">
-                    {downloadProgress.downloadedBytes.toLocaleString()}
+                    {(downloadProgress.downloadedBytes / (1024 * 1024)).toFixed(1)} MB
                     {downloadProgress.totalBytes
-                      ? ` / ${downloadProgress.totalBytes.toLocaleString()} B`
-                      : " B"}
+                      ? ` / ${(downloadProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB (${Math.min(
+                          100,
+                          Math.round(
+                            (downloadProgress.downloadedBytes / downloadProgress.totalBytes) * 100,
+                          ),
+                        )}%)`
+                      : ""}
                   </div>
                 )}
 
@@ -525,7 +602,7 @@ export function UpdatesSection({
                               </span>
                             )}
                           </div>
-                          {status?.configured !== false && (
+                          {(bridge.desktopUpdateDownload || bridge.desktopUpdateInstall) && (
                             <div className="flex flex-wrap items-center gap-1.5">
                               {downloadedVersion === checkResult.version ? (
                                 <Button
@@ -539,45 +616,66 @@ export function UpdatesSection({
                                 </Button>
                               ) : (
                                 <>
-                                  <Button
-                                    variant="secondary"
-                                    size="xs"
-                                    loading={downloading}
-                                    leftIcon={<Download strokeWidth={1.75} />}
-                                    onClick={() => void handleDownload()}
-                                  >
-                                    {t("updatesDesktopDownloadBtn")}
-                                  </Button>
-                                  <Button
-                                    variant="primary"
-                                    size="xs"
-                                    loading={installing}
-                                    onClick={() => void handleInstall()}
-                                  >
-                                    {t("updatesDesktopInstallBtn")}
-                                  </Button>
+                                  {bridge.desktopUpdateDownload && (
+                                    <Button
+                                      variant="secondary"
+                                      size="xs"
+                                      loading={downloading}
+                                      leftIcon={<Download strokeWidth={1.75} />}
+                                      onClick={() => void handleDownload()}
+                                    >
+                                      {t("updatesDesktopDownloadBtn")}
+                                    </Button>
+                                  )}
+                                  {bridge.desktopUpdateInstall && (
+                                    <Button
+                                      variant="primary"
+                                      size="xs"
+                                      loading={installing}
+                                      onClick={() => void handleInstall()}
+                                    >
+                                      {t("updatesDesktopInstallBtn")}
+                                    </Button>
+                                  )}
                                 </>
                               )}
                             </div>
                           )}
                         </div>
-                        {checkResult.notes && (
-                          <div className="space-y-1">
-                            <div className="text-micro text-[var(--text-tertiary)]">
-                              {t("updatesDesktopNotesTitle")}
-                            </div>
-                            <MarkdownText
-                              content={checkResult.notes}
-                              compact
-                              className="max-h-[220px] overflow-auto"
-                            />
-                            {checkResult.notesTruncated && (
-                              <div className="text-micro text-[var(--text-tertiary)]">
-                                {t("updatesDesktopNotesTruncated")}
+                        {checkResult.notes && (() => {
+                          const localizedNotes = selectLocalizedReleaseNotes(
+                            checkResult.notes,
+                            locale,
+                          );
+                          if (!localizedNotes) return null;
+                          return (
+                            <details
+                              className="group pt-1"
+                              data-testid="desktop-release-notes-details"
+                            >
+                              <summary className="flex cursor-pointer list-none items-center gap-1.5 text-micro text-[var(--text-secondary)] hover:text-[var(--text-primary)] [&::-webkit-details-marker]:hidden">
+                                <span>{t("updatesDesktopNotesTitle")}</span>
+                                <ChevronDown
+                                  size={14}
+                                  className="shrink-0 transition-transform group-open:rotate-180"
+                                  aria-hidden="true"
+                                />
+                              </summary>
+                              <div className="pt-2">
+                                <MarkdownText
+                                  content={localizedNotes}
+                                  compact
+                                  className="max-h-[220px] overflow-auto"
+                                />
+                                {checkResult.notesTruncated && (
+                                  <div className="mt-1 text-micro text-[var(--text-tertiary)]">
+                                    {t("updatesDesktopNotesTruncated")}
+                                  </div>
+                                )}
                               </div>
-                            )}
-                          </div>
-                        )}
+                            </details>
+                          );
+                        })()}
                       </div>
                     )}
                   </div>
@@ -622,7 +720,10 @@ export function UpdatesSection({
               )}
               {busyBots.length > 0 && !isServerUpdating && (
                 <div className="mt-2 text-[var(--status-warning-fg)]">
-                  {t("settingsUpdatesServerBusyHint")} {busyBots.map((b) => b.name).join(", ")}
+                  {formatBusyBotsNotice(
+                    busyBots.map((b) => b.name),
+                    locale,
+                  )}
                 </div>
               )}
             </div>
@@ -642,7 +743,32 @@ export function UpdatesSection({
             <div
               className="mt-2.5 pt-2.5 border-t border-[var(--border-hairline)] space-y-2.5"
               data-testid="server-update-progress"
+              aria-live="polite"
             >
+              <div className="flex items-center justify-between gap-2 text-micro font-medium text-[var(--text-tertiary)]">
+                <span
+                  className={
+                    serverProgress.rollingBack
+                      ? "text-[var(--status-warning-fg)]"
+                      : "text-[var(--accent)]"
+                  }
+                >
+                  {serverProgress.rollingBack
+                    ? t("updatesRecoveringSafely")
+                    : serverProgress.step === null
+                      ? t("updatesLiveProgress")
+                      : translateVars(locale, "updatesStepProgress", {
+                          current: String(Math.min(serverProgress.step + 1, 5)),
+                          total: "5",
+                        })}
+                </span>
+                {serverStartedAt !== null && (
+                  <span className="tabular-nums">
+                    {Math.floor(elapsedSeconds / 60)}:
+                    {String(elapsedSeconds % 60).padStart(2, "0")} {t("updatesElapsed")}
+                  </span>
+                )}
+              </div>
               <div className="flex gap-1" aria-hidden="true">
                 {UPDATE_STEP_KEYS.map((stepKey, idx) => (
                   <div
@@ -651,7 +777,7 @@ export function UpdatesSection({
                       serverProgress.step !== null && idx <= serverProgress.step
                         ? "bg-[var(--accent)]"
                         : "bg-[var(--border-hairline)]"
-                    }`}
+                    } ${serverProgress.step === idx ? "animate-pulse" : ""}`}
                   />
                 ))}
               </div>
@@ -660,33 +786,57 @@ export function UpdatesSection({
                 <span>
                   {serverReconnecting
                     ? t("settingsUpdatesServerReconnecting")
-                    : serverProgress.rollingBack
-                      ? t("settingsUpdatesServerRollingBack")
-                      : activeMessage || t("settingsUpdatesServerTitle")}
+                    : serverProgress.title}
                 </span>
               </div>
+              {activeMessage && activeMessage !== serverProgress.title && (
+                <div className="text-micro text-[var(--text-secondary)] [overflow-wrap:anywhere]">
+                  {activeMessage}
+                </div>
+              )}
               {!serverProgress.rollingBack && (
                 <div className="flex flex-wrap gap-3 text-micro text-[var(--text-tertiary)]">
-                  {UPDATE_STEP_KEYS.map((stepKey, idx) => (
-                    <span
-                      key={stepKey}
-                      className={
-                        serverProgress.step === idx
-                          ? "font-medium text-[var(--text-primary)]"
-                          : undefined
-                      }
-                    >
-                      {t(stepKey)}
-                    </span>
-                  ))}
+                  {UPDATE_STEP_KEYS.map((stepKey, idx) => {
+                    const done = serverProgress.step !== null && idx < serverProgress.step;
+                    const active = serverProgress.step === idx;
+                    return (
+                      <span
+                        key={stepKey}
+                        className={`inline-flex items-center gap-1 ${
+                          active ? "font-medium text-[var(--text-primary)]" : ""
+                        }`}
+                      >
+                        {done && (
+                          <Check
+                            className="w-3 h-3 shrink-0 text-[var(--status-success-fg)]"
+                            strokeWidth={2}
+                            aria-hidden="true"
+                          />
+                        )}
+                        {t(stepKey)}
+                      </span>
+                    );
+                  })}
                 </div>
               )}
-              {serverUpdate?.safeToCloseDesktop && (
-                <div className="flex items-center gap-1.5 text-micro text-[var(--text-tertiary)]">
-                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>{t("settingsUpdatesServerSafeToClose")}</span>
-                </div>
-              )}
+              <div className="flex items-center gap-1.5 text-micro text-[var(--text-tertiary)]">
+                {serverReconnecting ? (
+                  <Wifi className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                ) : (
+                  <ShieldCheck
+                    className="w-3.5 h-3.5 shrink-0"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                )}
+                <span>
+                  {serverReconnecting
+                    ? t("reconnecting")
+                    : serverUpdate?.safeToCloseDesktop
+                      ? t("settingsUpdatesServerSafeToClose")
+                      : t("updatesKeepScreenOpen")}
+                </span>
+              </div>
             </div>
           )}
         </SettingsGroup>

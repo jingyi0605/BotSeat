@@ -582,6 +582,8 @@ export interface DesktopUpdateCheckView {
   notesTruncated: boolean;
   failureKind?: string | null;
   errorMessage?: string | null;
+  releaseUrl?: string | null;
+  downloadUrl?: string | null;
 }
 
 export interface DeepLinkRouteEvent {
