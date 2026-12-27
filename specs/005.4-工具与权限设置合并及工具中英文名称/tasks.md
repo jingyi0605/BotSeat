@@ -202,3 +202,69 @@
     - 复核记录
   - 对应需求：`requirements.md` 全部需求
   - 对应设计：`design.md` 全文
+
+---
+
+## 阶段 4：个人空间智能模式（2026-12-27 追加，需求 6）
+
+- [x] 4.1 插件中心自定义标记与一键恢复默认接口
+  - 状态：DONE
+  - 这一步到底做什么：`GET /api/v0/plugins` 的 `tools` 增加 `approvalCustomized`、`catalogModeCustomized`；新增 `POST /api/v0/plugins/tool-catalog/reset` 清除所有者全部审批与加载方式覆盖。
+  - 做完你能看到什么：设置过的工具标记为真，调用重置后恢复默认且折叠阈值不变。
+  - 先依赖什么：1.2
+  - 开始前先看：
+    - `requirements.md` 需求 6 / 验收 6.5、6.6
+    - `design.md` §3.2.3、§3.3.3
+  - 主要改哪里：
+    - `crates/botseat-server/src/plugins/lifecycle.rs`
+    - `crates/botseat-server/src/plugins/mod.rs`
+    - `crates/botseat-server/src/plugins/webhooks_and_catalog.rs`
+    - `crates/botseat-server/tests/spec010_plugins_server_pg.rs`
+  - 这一步先不做什么：不改审批运行时规则。
+  - 怎么算完成：
+    1. 临时 PG17 集成测试断言标记与重置行为；
+    2. `fmt`、`clippy` 通过。
+  - 怎么验证：
+    - `bash scripts/test-db.sh -p botseat-server --test spec010_plugins_server_pg`
+  - 对应需求：`requirements.md` 需求 6 / 验收 6.5、6.6
+  - 对应设计：`design.md` §3.2.3、§3.3.3
+
+- [x] 4.2 「工具与权限」智能 / 自定义视图
+  - 状态：DONE
+  - 这一步到底做什么：个人空间顶部增加「管理方式」切换；智能模式只显示简要说明；切回智能时弹窗确认并恢复默认；企业空间保持原样。
+  - 做完你能看到什么：新用户打开页面只看到三条说明，切换到自定义才出现逐项开关。
+  - 先依赖什么：4.1
+  - 开始前先看：
+    - `requirements.md` 需求 6
+    - `design.md` §2.1、§2.3.4
+  - 主要改哪里：
+    - `apps/desktop/src/features/settings/smartToolMode.ts`
+    - `apps/desktop/src/features/settings/ToolsPermissionsSection.tsx`
+    - `apps/desktop/src/lib/api-client.ts`、`demo-adapter.ts`、`types.ts`
+    - `apps/desktop/src/i18n/zh-CN.ts`、`en-US.ts`
+    - `apps/desktop/src/test/spec005-3-task-settings.test.tsx`、`spec005-4-tool-catalog.test.ts`
+  - 这一步先不做什么：不改「模型」页。
+  - 怎么算完成：
+    1. 需求 6 验收项在组件测试中覆盖；
+    2. `tsc --noEmit` 与相关 Vitest 通过。
+  - 怎么验证：
+    - `pnpm --dir apps/desktop exec tsc --noEmit`
+    - `pnpm --dir apps/desktop vitest run src/test/spec005-*`
+  - 对应需求：`requirements.md` 需求 6
+  - 对应设计：`design.md` §2.1、§2.3.4
+
+- [x] 4.3 智能模式实机验收与独立复核
+  - 状态：DONE
+  - 这一步到底做什么：真实环境验证默认智能、切换自定义、自定义后刷新保持、切回智能恢复默认；委派独立 Agent 复核（最多 2 轮）。
+  - 做完你能看到什么：`docs/20261227-验收记录.md`、`docs/20261227-复核记录.md` 追加智能模式章节。
+  - 先依赖什么：4.2
+  - 开始前先看：`design.md` §7.3
+  - 主要改哪里：`specs/005.4-工具与权限设置合并及工具中英文名称/docs/`
+  - 这一步先不做什么：不改远端调试机。
+  - 怎么算完成：
+    1. 上述链路通过且接口回读一致；
+    2. 复核意见逐条处理或说明。
+  - 怎么验证：
+    - 实机操作 + 接口回读 + 复核记录
+  - 对应需求：`requirements.md` 需求 6
+  - 对应设计：`design.md` §2.3.4、§7.3

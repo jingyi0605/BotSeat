@@ -1,6 +1,6 @@
 # 设计文档 - 工具与权限设置合并及工具中英文名称
 
-状态：IN_PROGRESS
+状态：DONE
 
 > 需求见 [requirements.md](./requirements.md)，任务见 [tasks.md](./tasks.md)。
 
@@ -14,7 +14,7 @@
 
 ### 1.2 覆盖需求
 
-- `requirements.md` 需求 1～5、非功能需求 1～2
+- `requirements.md` 需求 1～6、非功能需求 1～2
 
 ### 1.3 技术约束
 
@@ -31,6 +31,9 @@
 ├─ 模型（个人空间）
 │   └─ …原有区块… + 「后台帮手模型」ExecutorProfilesSection（§3.1.3）
 └─ 工具与权限（ToolsPermissionsSection，§3.1.1）
+    ├─ 管理方式（仅个人空间）：智能（推荐）/ 自定义（§2.3.4）
+    ├─ [智能] 简要说明：内置能力数量、插件工具直接使用 / 先征求同意数量、自动加载
+    └─ [自定义 / 企业空间] 以下完整内容：
     ├─ 内置能力
     │   ├─ 允许操作浏览器和电脑界面（graphicalAvailable）
     │   ├─ 搜索框
@@ -46,6 +49,7 @@
 | `features/settings/builtinToolCatalog.ts` | 内置工具分组与中英文显示文本、停用标识计算 | `tool_contracts.json` 工具名 | `BUILTIN_TOOL_GROUPS`、`builtinToolIdentifier()`、`isBuiltinToolBlocked()` |
 | `features/settings/pluginToolDisplay.ts` | 插件工具显示文本选择与可读化回退 | `PluginToolPolicyView`、`locale` | 标题 / 副标题 / 说明 |
 | `features/settings/taskSettingsMerge.ts` | 任务设置读-改-写合并 | 最新 `TaskConfiguration` + 本页字段 | PATCH 载荷 |
+| `features/settings/smartToolMode.ts` | 智能模式判定：内置自定义项计数、插件工具是否自定义（含旧服务端回退） | 任务设置字段、`LazyToolEntry` | `builtinCustomCount()`、`isPluginToolCustomized()` |
 | `features/settings/ToolsPermissionsSection.tsx` | 合并后页面 | `api`、`pluginTools`、`locale`、空间状态 | UI |
 | `features/settings/ExecutorProfilesSection.tsx` | 后台帮手模型（由 `TasksSection` 档案部分迁移） | `api`、`locale` | UI |
 | `botseat-plugins` `catalog::builtin_tool_display_text` | 读取插件 locale `tools` 段 | `pluginKey`、`toolName` | `PluginToolDisplayText` |
@@ -69,6 +73,13 @@
 1. `builtin_plugin_catalog()` 不变；新增 `builtin_tool_display_text(plugin_key, tool_name)`，从 `BUILTIN_LOCALE_FILES` 中解析每个 locale 文件的 `tools` 段（`OnceLock` 缓存）。
 2. `plugin_center` 构建 `tools_list` 时，为每个工具附加 `pluginKey`、`toolName`、`pluginName`、`title`、`summary`、`risk`。
 3. 前端优先使用 `title`/`summary`，缺失时回退到 `toolName` 可读化与 `description`。
+
+#### 2.3.4 智能模式与自定义模式（需求 6）
+
+1. 视图 = 企业空间固定为「自定义」；个人空间：任务设置读取中 → 「读取中」占位且禁用「智能」；读取失败 → 自定义；存在自定义项 → 自定义（不受手动选择影响，保证智能说明属实）；否则 → 用户本次的手动选择，默认智能。
+2. 自定义项 = 内置能力 `builtinCustomCount(fields) > 0`（按页面展示口径计数：被禁止的目录开关数（别名合并）+ 高级区额外标识数 + 图形化关闭）或任一插件工具 `isPluginToolCustomized`（优先使用服务端 `approvalCustomized` / `catalogModeCustomized`，缺失时与默认规则比较，WhatsApp 写入工具默认允许）。
+3. 智能 → 自定义：仅切换视图。
+4. 自定义 → 智能：无自定义项时直接切换；否则弹窗显示两类计数，确认后清除手动选择（视图回到按状态推导），并行执行：内置能力按 §2.3.1 保存 `SMART_TOOL_FIELDS`；`POST /api/v0/plugins/tool-catalog/reset` 后以返回的插件中心快照刷新。两者都成功后推导结果自然变为「智能」；任一失败则自定义项仍在，页面停留在自定义并显示错误。
 
 ## 3. 组件和接口
 
@@ -131,6 +142,8 @@
 | `summary` | `{ en: string; zhCn?: string } \| null` | 否 | 工具显示说明 |
 | `description` | `string \| null` | 否 | 工具自带说明（回退用） |
 | `risk` | `"read" \| "write" \| "destructive"` | 否 | 风险等级 |
+| `approvalCustomized` | `boolean` | 否 | 所有者存储了非 `default` 的审批选择（需求 6.6） |
+| `catalogModeCustomized` | `boolean` | 否 | 所有者存储了非 `auto` 的加载方式（需求 6.6） |
 
 ### 3.3 接口契约
 
@@ -143,6 +156,12 @@
 #### 3.3.2 `GET/PATCH /api/server-settings/tasks`
 
 - 不变，前端改为读-改-写（§2.3.1、§2.3.2）。
+
+#### 3.3.3 `POST /api/v0/plugins/tool-catalog/reset`（新增，需求 6.5）
+
+- 类型：HTTP，无请求体；权限与 `PUT .../permission` 相同（`ConfigureConnection`）。
+- 行为：清空当前所有者在 `system_settings(namespace='tool_catalog')` 中的 `permissions` 与 `lazyCatalog.pinOverrides`，保留 `threshold` 等其它字段；其余所有者不受影响。
+- 输出：`{ "ok": true }`；前端随后重新读取插件中心。
 
 ## 4. 数据与状态模型
 
@@ -197,11 +216,12 @@
 ### 7.1 单元测试
 
 - `botseat-plugins`：locale `tools` 覆盖率、无陈旧条目、中文含汉字；`builtin_tool_display_text` 读取正确；`builtin_connector_tools` 描述不变。
-- 前端：`builtinToolCatalog` 标识/别名/完整性（读取 `tool_contracts.json`）；`pluginToolDisplay` 回退；`taskSettingsMerge` 字段保留。
+- 前端：`builtinToolCatalog` 标识/别名/完整性（读取 `tool_contracts.json`）；`pluginToolDisplay` 回退；`taskSettingsMerge` 字段保留；`smartToolMode` 计数与旧服务端回退。
 
 ### 7.2 集成测试
 
-- `botseat-server` `spec010_plugins_server_pg`（临时 PG17）：插件中心 `tools` 含 `title`、`summary`、`pluginName`、`risk`。
+- `botseat-server` `spec010_plugins_server_pg`（临时 PG17）：插件中心 `tools` 含 `title`、`summary`、`pluginName`、`risk`；设置审批 / 加载方式后 `approvalCustomized` / `catalogModeCustomized` 为真，调用重置接口后恢复为假且折叠阈值保留。
+- 前端组件测试（智能模式）：无自定义时默认智能且只显示简要说明；有自定义时默认自定义，切回智能弹窗计数正确，确认后内置能力恢复且保留档案、调用重置接口；企业空间无切换。
 - 前端组件测试：导航无 `tasks`；内置工具开关触发 PATCH 且保留档案；插件审批切换；「模型」页档案保存保留停用列表；企业空间只读。
 
 ### 7.3 端到端测试
@@ -217,6 +237,7 @@
 | 需求 3 | §2.3.3、§3.2、§3.3.1 | Rust 单测 + PG17 集成测试 + 组件测试 + 实机 |
 | 需求 4 | §2.3.2、§3.1.3 | 组件测试 + 实机 |
 | 需求 5 | §3.1 | i18n 键类型检查 + 实机双语截图 |
+| 需求 6 | §2.1、§2.3.4、§3.3.3 | PG17 集成测试 + 组件测试 + 实机 |
 | 非功能 1 | §6.2 | Rust 单测 |
 | 非功能 2 | §6.3 | Rust 单测 |
 
