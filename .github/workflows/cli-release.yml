@@ -1188,16 +1188,29 @@ jobs:
         with:
           cosign-release: "v2.6.1"
 
-      - name: Sign unified SHA256SUMS manifest with Sigstore OIDC
+      - name: Sign SHA256SUMS, compose.yaml, and CLI binaries with Sigstore OIDC
         if: needs.meta.outputs.publish == 'true'
         shell: bash
         run: |
           set -euo pipefail
           cd release-bundle
-          cosign sign-blob --yes --new-bundle-format=true --use-signing-config=false \
-            --bundle SHA256SUMS.sigstore.json SHA256SUMS
-          jq -e '(.messageSignature.signature | type == "string" and length > 0) and (.verificationMaterial.tlogEntries[0].inclusionPromise.signedEntryTimestamp | type == "string" and length > 0)' \
-            SHA256SUMS.sigstore.json >/dev/null
+          # Sign unified SHA256SUMS (used by v0.1.0-beta.3+ CLI for all assets including daemon/web/installers)
+          # PLUS compose.yaml and the 5 CLI binaries (OutcomeGo convention & backward-compatible with v0.1.0-beta.2 CLI).
+          SIGN_TARGETS=(
+            SHA256SUMS
+            compose.yaml
+            botseat-linux-x86_64
+            botseat-linux-aarch64
+            botseat-darwin-arm64
+            botseat-darwin-x86_64
+            botseat-windows-x86_64.exe
+          )
+          for target in "${SIGN_TARGETS[@]}"; do
+            cosign sign-blob --yes --new-bundle-format=true --use-signing-config=false \
+              --bundle "${target}.sigstore.json" "$target"
+            jq -e '(.messageSignature.signature | type == "string" and length > 0) and (.verificationMaterial.tlogEntries[0].inclusionPromise.signedEntryTimestamp | type == "string" and length > 0)' \
+              "${target}.sigstore.json" >/dev/null
+          done
 
       - name: Write structured release notes with top Client Downloads table
         if: needs.meta.outputs.publish == 'true'
@@ -1230,7 +1243,7 @@ jobs:
           irm ${DL_BASE}/install.ps1 | iex
           \`\`\`
 
-          > **Verification**: Every release asset is covered by [\`SHA256SUMS\`](${DL_BASE}/SHA256SUMS), signed via keyless Sigstore OIDC ([\`SHA256SUMS.sigstore.json\`](${DL_BASE}/SHA256SUMS.sigstore.json)). Unchanged container images may reuse an earlier immutable GHCR digest pinned in \`compose.yaml\`.
+          > **Verification**: Every release asset is covered by [\`SHA256SUMS\`](${DL_BASE}/SHA256SUMS), signed via keyless Sigstore OIDC ([\`SHA256SUMS.sigstore.json\`](${DL_BASE}/SHA256SUMS.sigstore.json)); \`compose.yaml\` and CLI binaries also carry per-asset \`*.sigstore.json\` bundles for older CLI upgrade compatibility. Unchanged container images may reuse an earlier immutable GHCR digest pinned in \`compose.yaml\`.
           EOF
 
       - name: Upload release bundle artifact (dry-run summary)

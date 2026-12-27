@@ -661,6 +661,192 @@ fn blackbox_update_cli_self_upgrade_stages_verifies_and_promotes_target() {
 }
 
 #[cfg(unix)]
+#[test]
+fn blackbox_update_cli_handoff_executes_staged_new_cli_before_compose_download() {
+    use botseat_cli::compose::generate_dual_container_compose;
+    use botseat_cli::config::atomic::write_atomic_0600;
+    use botseat_cli::config::env::{default_personal_env, write_env_file};
+    use botseat_cli::config::manifest::{EngineKind, InstallationManifest};
+    use botseat_cli::config::paths::InstallationPaths;
+    use botseat_cli::release::current_platform_cli_asset_name;
+    use botseat_cli::release::verify::sha256_hex;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let install_dir = tmp.path().join("handoff-install");
+    let paths = InstallationPaths::new(install_dir.clone());
+    let target_bin = tmp.path().join("bin").join("botseat");
+    std::fs::create_dir_all(target_bin.parent().unwrap()).unwrap();
+    std::fs::write(&target_bin, b"#!/bin/sh\necho 'botseat 0.1.0'\n").unwrap();
+    let handoff_marker = tmp.path().join("handoff-marker.txt");
+
+    // 1. Build a staged CLI wrapper that behaves like a real 0.9.0 `botseat` binary:
+    //    - `--version` prints `botseat 0.9.0`
+    //    - `__update-worker --help` advertises `--job-id`
+    //    - `__update-worker` records proof of handoff and delegates to the compiled `botseat_bin()`.
+    let real_botseat = botseat_bin();
+    let new_cli_script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "botseat 0.9.0"
+  exit 0
+fi
+if [ "$1" = "__update-worker" ] && [ "$2" = "--help" ]; then
+  echo "Usage: botseat __update-worker --job-id <JOB_ID>"
+  exit 0
+fi
+printf 'HANDOFF_EXEC=%s\nSOURCE=%s\nTARGET=%s\nVERSION=%s\nJOB=%s\n' \
+  "$0" "$BOTSEAT_CLI_UPDATE_SOURCE" "$BOTSEAT_CLI_UPDATE_TARGET" "$BOTSEAT_CLI_UPDATE_VERSION" "$BOTSEAT_UPDATE_WORKER_JOB" \
+  > "{marker}"
+exec "{real_bin}" "$@"
+"#,
+        marker = handoff_marker.display(),
+        real_bin = real_botseat,
+    );
+    let new_cli_bytes = new_cli_script.into_bytes();
+    let new_compose = generate_dual_container_compose("ghcr.io/jingyi0605");
+    let asset_name = current_platform_cli_asset_name().to_owned();
+    let sha_sums = format!(
+        "{}  {}\n{}  compose.yaml\n",
+        sha256_hex(&new_cli_bytes),
+        asset_name,
+        sha256_hex(new_compose.as_bytes())
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cli_srv = new_cli_bytes.clone();
+    let sums_srv = sha_sums.into_bytes();
+    let compose_srv = new_compose.clone().into_bytes();
+    let asset_path = format!("/{asset_name}");
+    let server_handle = std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 4096];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (content_type, body): (&str, Vec<u8>) = match path {
+                "/api/v0/health" => (
+                    "application/json",
+                    br#"{"status":"ready","release":{"releaseVersion":"0.9.0"}}"#.to_vec(),
+                ),
+                "/SHA256SUMS" => ("text/plain", sums_srv.clone()),
+                "/compose.yaml" => ("text/yaml", compose_srv.clone()),
+                p if p == asset_path => ("application/octet-stream", cli_srv.clone()),
+                _ => ("text/plain", b"not found".to_vec()),
+            };
+            let status = if path == "/api/v0/health"
+                || path == "/SHA256SUMS"
+                || path == "/compose.yaml"
+                || path == asset_path
+            {
+                "200 OK"
+            } else {
+                "404 Not Found"
+            };
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+            if path == "/__stop" {
+                break;
+            }
+        }
+    });
+
+    let mut env_map = default_personal_env(
+        "0.1.0",
+        port,
+        4 * 1024 * 1024 * 1024,
+        2 * 1024 * 1024 * 1024,
+        4,
+    );
+    env_map.insert("BOTSEAT_DB_MODE".to_owned(), "embedded".to_owned());
+    write_env_file(&paths.env_file(), &env_map).unwrap();
+    write_atomic_0600(&paths.compose_file(), new_compose.as_bytes()).unwrap();
+    let mut manifest = InstallationManifest::new(
+        "0.1.0",
+        "jingyi0605/BotSeat",
+        format!("http://127.0.0.1:{port}/compose.yaml"),
+        "botseat",
+        EngineKind::External,
+    );
+    manifest.owner_username = Some("alice".to_owned());
+    manifest.write(&paths.manifest_file()).unwrap();
+
+    let bin_dir = write_fake_docker_script(tmp.path(), 0);
+    let mut path_env = bin_dir.display().to_string();
+    if let Ok(orig) = std::env::var("PATH") {
+        path_env = format!("{path_env}:{orig}");
+    }
+
+    let out = Command::new(botseat_bin())
+        .arg("--dir")
+        .arg(&install_dir)
+        .env("PATH", &path_env)
+        .env(
+            "BOTSEAT_RELEASE_BASE_URL",
+            format!("http://127.0.0.1:{port}"),
+        )
+        .env("BOTSEAT_CLI_UPDATE_TARGET", &target_bin)
+        .args([
+            "update",
+            "--version",
+            "0.9.0",
+            "--allow-unsigned",
+            "--json-progress",
+        ])
+        .output()
+        .unwrap();
+
+    let _ = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+        .and_then(|mut s| s.write_all(b"GET /__stop HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    let _ = server_handle.join();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "CLI handoff update failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        handoff_marker.is_file(),
+        "expected staged new CLI to execute via handoff before compose download"
+    );
+    let marker_text = std::fs::read_to_string(&handoff_marker).unwrap();
+    assert!(
+        marker_text.contains("botseat-cli-staged-0.9.0"),
+        "handoff marker should record staged CLI path:\n{marker_text}"
+    );
+    assert!(
+        marker_text.contains("VERSION=0.9.0"),
+        "handoff marker should record target version:\n{marker_text}"
+    );
+    assert!(
+        stdout.contains("\"phase\":\"complete\""),
+        "foreground follower must follow handed-off worker to completion:\n{stdout}"
+    );
+    assert_eq!(std::fs::read(&target_bin).unwrap(), new_cli_bytes);
+    assert_eq!(
+        InstallationManifest::read(&paths.manifest_file())
+            .unwrap()
+            .version,
+        "0.9.0"
+    );
+}
+
+#[cfg(unix)]
 fn write_fake_docker_script(base: &std::path::Path, pull_sleep_secs: u32) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let dir = base.join("fake-bin");

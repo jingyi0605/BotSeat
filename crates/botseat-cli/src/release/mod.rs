@@ -445,6 +445,11 @@ pub fn parse_semver_lenient(raw: &str) -> CliResult<Version> {
         .map_err(|e| CliError::invalid_input(format!("Invalid semantic version `{raw}`: {e}")))
 }
 
+/// Normalize a SemVer string by stripping any leading `v`/`V` and validating syntax.
+pub fn normalize_version(raw: &str) -> CliResult<String> {
+    Ok(parse_semver_lenient(raw)?.to_string())
+}
+
 /// Download raw bytes trying each candidate URL in order (supports `file://` for offline/local paths).
 pub async fn download_with_fallback(urls: &[String], timeout: Duration) -> CliResult<Vec<u8>> {
     if urls.is_empty() {

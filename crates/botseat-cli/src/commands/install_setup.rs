@@ -222,10 +222,10 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
     let project_name = args.project_name.as_deref().unwrap_or(DEFAULT_PROJECT_NAME);
     validate_project_name(project_name)?;
 
-    let version = args
-        .version
-        .clone()
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let version = match args.version.as_deref() {
+        Some(v) => crate::release::normalize_version(v)?,
+        None => env!("CARGO_PKG_VERSION").to_owned(),
+    };
     let repo = args
         .repository
         .as_deref()

@@ -171,6 +171,64 @@ pub struct UpdateJournal {
 }
 
 impl UpdateJournal {
+    /// Resume an existing running journal with the same `job_id` (used after CLI self-upgrade
+    /// handoff so `update-events.jsonl` and sequence numbering stay continuous), or start fresh.
+    pub fn resume_or_start(
+        paths: InstallationPaths,
+        job_id: Option<String>,
+        from_version: impl Into<String>,
+        target_version: Option<String>,
+        redactor: SensitiveRedactor,
+        json_progress: bool,
+        stream_stdout: bool,
+    ) -> CliResult<Self> {
+        let from_version = from_version.into();
+        if let Some(ref id) = job_id
+            && let Some(mut existing) =
+                PersistedUpdateState::read_optional(&paths.update_state_file())?
+            && existing.job_id == *id
+            && existing.status == UpdateJobStatus::Running
+        {
+            existing.worker_pid = Some(std::process::id());
+            if let Some(tgt) = target_version {
+                existing.target_version = Some(tgt);
+            }
+            existing.updated_at = Utc::now().to_rfc3339();
+            write_atomic_0600(
+                &paths.update_state_file(),
+                &serde_json::to_vec_pretty(&existing)?,
+            )?;
+            return Ok(Self {
+                paths,
+                state: existing,
+                redactor,
+                json_progress,
+                stream_stdout,
+                emitted_lines: Vec::new(),
+            });
+        }
+        Self::start_new(
+            paths,
+            job_id,
+            from_version,
+            target_version,
+            redactor,
+            json_progress,
+            stream_stdout,
+        )
+    }
+
+    /// Atomically hand off ownership of `update-state.json` to a newly spawned CLI worker PID
+    /// before the old worker exits so foreground followers never observe a false dead-worker error.
+    pub fn handoff_to_pid(&mut self, child_pid: u32) -> CliResult<()> {
+        self.state.worker_pid = Some(child_pid);
+        self.state.updated_at = Utc::now().to_rfc3339();
+        write_atomic_0600(
+            &self.paths.update_state_file(),
+            &serde_json::to_vec_pretty(&self.state)?,
+        )
+    }
+
     pub fn start_new(
         paths: InstallationPaths,
         job_id: Option<String>,
@@ -356,6 +414,14 @@ pub async fn follow_update_job(
                             }
                             if final_state.status == UpdateJobStatus::Error {
                                 return Err(CliError::unknown(final_state.message));
+                            }
+                            // CLI self-upgrade handoff transferred ownership to a new worker PID.
+                            if final_state.status == UpdateJobStatus::Running
+                                && final_state.worker_pid != Some(p)
+                                && final_state.is_active()
+                            {
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                continue;
                             }
                         }
 

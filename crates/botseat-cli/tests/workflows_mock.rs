@@ -1756,3 +1756,147 @@ async fn native_update_happy_path_and_automatic_rollback() {
 
     let _ = stop_native_daemon_only(&paths);
 }
+
+#[tokio::test]
+async fn update_without_version_resolves_latest_by_channel_and_short_circuits_when_up_to_date() {
+    use botseat_cli::release::current_platform_cli_asset_name;
+    use botseat_cli::release::verify::sha256_hex;
+
+    let tmp = tempfile::tempdir().unwrap();
+    // Seed installation with leading `v` prefix (reproducing v0.1.0-beta.2 install) on beta channel.
+    let paths = seed_installation(tmp.path(), EngineKind::External, "v0.9.0-beta.1");
+    let mut env_map = read_env_file(&paths.env_file()).unwrap();
+    env_map.insert("BOTSEAT_UPDATE_CHANNEL".to_owned(), "beta".to_owned());
+    write_env_file(&paths.env_file(), &env_map).unwrap();
+
+    let compose_text = generate_dual_container_compose("ghcr.io/jingyi0605");
+    let fake_cli_bytes = b"#!/bin/sh\necho 'botseat 0.9.0-beta.2'\n".to_vec();
+    let cli_asset = current_platform_cli_asset_name();
+    let sums_text = format!(
+        "{}  compose.yaml\n{}  {cli_asset}\n",
+        sha256_hex(compose_text.as_bytes()),
+        sha256_hex(&fake_cli_bytes),
+    );
+    let target_cli_bin = tmp.path().join("bin").join("botseat");
+    std::fs::create_dir_all(target_cli_bin.parent().unwrap()).unwrap();
+    std::fs::write(&target_cli_bin, b"old-cli").unwrap();
+
+    let compose_for_srv = compose_text.clone();
+    let sums_for_srv = sums_text.clone();
+    let cli_for_srv = String::from_utf8(fake_cli_bytes.clone()).unwrap();
+    let cli_path = format!("/{cli_asset}");
+    let mock_url = spawn_mock_http(move |_, path, _| {
+        if path.starts_with("/repos/jingyi0605/BotSeat/releases") {
+            return (
+                200,
+                serde_json::json!([
+                    { "tag_name": "v0.9.0-beta.2", "draft": false, "prerelease": true },
+                    { "tag_name": "v0.9.0-beta.1", "draft": false, "prerelease": true },
+                    { "tag_name": "v0.8.5", "draft": false, "prerelease": false }
+                ])
+                .to_string(),
+            );
+        }
+        if path == "/compose.yaml" {
+            return (200, compose_for_srv.clone());
+        }
+        if path == "/SHA256SUMS" {
+            return (200, sums_for_srv.clone());
+        }
+        if path == cli_path {
+            return (200, cli_for_srv.clone());
+        }
+        if path == "/api/v0/health" {
+            return (
+                200,
+                r#"{"status":"ready","release":{"releaseVersion":"0.9.0-beta.2"}}"#.to_owned(),
+            );
+        }
+        (404, "not found".to_owned())
+    })
+    .await;
+
+    let runner = make_ready_docker_runner();
+    let dir_s = tmp.path().display().to_string();
+    let mut proc_env = BTreeMap::new();
+    proc_env.insert("BOTSEAT_GITHUB_API_BASE_URL".to_owned(), mock_url.clone());
+    proc_env.insert("BOTSEAT_RELEASE_BASE_URL".to_owned(), mock_url.clone());
+    proc_env.insert(
+        "BOTSEAT_CLI_UPDATE_TARGET".to_owned(),
+        target_cli_bin.display().to_string(),
+    );
+
+    // 1. Plain `botseat update` WITHOUT `--version` MUST resolve `0.9.0-beta.2` from GitHub API!
+    let out1 = run_cli_async(
+        &argv(&["botseat", "--dir", &dir_s, "update", "--allow-unsigned"]),
+        proc_env.clone(),
+        runner.clone(),
+        None,
+        false,
+        Some(mock_url.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        out1.contains("0.9.0-beta.2"),
+        "expected upgrade to 0.9.0-beta.2, got:\n{out1}"
+    );
+    assert_eq!(
+        InstallationManifest::read(&paths.manifest_file())
+            .unwrap()
+            .version,
+        "0.9.0-beta.2"
+    );
+    assert_eq!(
+        read_env_file(&paths.env_file()).unwrap()["BOTSEAT_VERSION"],
+        "0.9.0-beta.2"
+    );
+    assert_eq!(std::fs::read(&target_cli_bin).unwrap(), fake_cli_bytes);
+
+    // 2. Second plain `botseat update` when already on 0.9.0-beta.2 MUST short-circuit with zero
+    //    Docker pull/backup/restart commands!
+    let recs_before_noop = runner.recorded().len();
+    let out2 = run_cli_async(
+        &argv(&["botseat", "--dir", &dir_s, "update", "--allow-unsigned"]),
+        proc_env.clone(),
+        runner.clone(),
+        None,
+        false,
+        Some(mock_url.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        out2.contains("already installed") || out2.contains("up to date"),
+        "expected already-up-to-date message, got:\n{out2}"
+    );
+    assert_eq!(
+        runner.recorded().len(),
+        recs_before_noop,
+        "already-up-to-date update must invoke ZERO docker commands"
+    );
+
+    // 3. Passing `--force` overrides the short-circuit and reapplies cleanly.
+    let out3 = run_cli_async(
+        &argv(&[
+            "botseat",
+            "--dir",
+            &dir_s,
+            "update",
+            "--force",
+            "--allow-unsigned",
+        ]),
+        proc_env,
+        runner.clone(),
+        None,
+        false,
+        Some(mock_url),
+    )
+    .await
+    .unwrap();
+    assert!(out3.contains("Updated BotSeat"));
+    assert!(
+        runner.recorded().len() > recs_before_noop,
+        "--force must execute docker pull/up"
+    );
+}

@@ -292,7 +292,19 @@ test("release workflows enforce unified SHA256SUMS.sigstore.json, image reuse, m
   assert.match(releaseYml, /botseat-computer-base/);
   assert.match(releaseYml, /type=registry,ref=\$\{\{ needs\.meta\.outputs\.image_prefix \}\}\/botseat-\$\{\{ matrix\.image \}\}:buildcache-/);
   assert.match(releaseYml, /build-native:/);
-  assert.match(releaseYml, /--bundle SHA256SUMS\.sigstore\.json SHA256SUMS/);
+  assert.match(releaseYml, /SIGN_TARGETS=\(/);
+  for (const signed of [
+    "SHA256SUMS",
+    "compose.yaml",
+    "botseat-linux-x86_64",
+    "botseat-linux-aarch64",
+    "botseat-darwin-arm64",
+    "botseat-darwin-x86_64",
+    "botseat-windows-x86_64.exe",
+  ]) {
+    assert.match(releaseYml, new RegExp(`\\b${signed.replace(/\./g, "\\.")}\\b`));
+  }
+  assert.match(releaseYml, /--bundle "\$\{target\}\.sigstore\.json" "\$target"/);
   assert.match(releaseYml, /Client Downloads \/ 客户端下载/);
   assert.match(releaseYml, /body_path:\s+release-notes\.md/);
   assert.doesNotMatch(releaseYml, /SIGN_ASSETS=/);

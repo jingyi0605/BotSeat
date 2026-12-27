@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 use crate::errors::{CliError, CliResult};
+#[cfg(windows)]
 use crate::guards::lock::is_pid_alive;
 
 /// If `BOTSEAT_CLI_UPDATE_SOURCE` and `BOTSEAT_CLI_UPDATE_TARGET` are set by the pre-upgrade handoff,
@@ -23,6 +25,9 @@ pub fn maybe_promote_staged_cli(env: &BTreeMap<String, String>) -> CliResult<boo
         return Ok(false);
     };
 
+    // On Windows an executing `.exe` can hold file handles; on Unix `rename()` atomically
+    // replaces the directory entry while the foreground follower is still waiting for completion.
+    #[cfg(windows)]
     if let Some(pid_str) = env.get("BOTSEAT_CLI_UPDATE_FOLLOWER_PID")
         && let Ok(follower_pid) = pid_str.trim().parse::<u32>()
     {
@@ -34,6 +39,9 @@ pub fn maybe_promote_staged_cli(env: &BTreeMap<String, String>) -> CliResult<boo
 
     let src_path = PathBuf::from(src);
     let dst_path = PathBuf::from(dst);
+    if src_path == dst_path {
+        return Ok(false);
+    }
     if !src_path.is_file() {
         return Err(CliError::unknown(format!(
             "Staged CLI binary not found at {}",
