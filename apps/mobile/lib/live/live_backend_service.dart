@@ -3948,6 +3948,67 @@ class LiveBackendService extends ChangeNotifier {
     }
   }
 
+  Future<Map<String, dynamic>?> fetchSystemVersion() async {
+    if (!controller.isLive) return null;
+    try {
+      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/system/version');
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return null;
+      final release = (decoded['releaseVersion'] ?? decoded['version'] ?? '').toString().trim();
+      final channel = decoded['updateChannel']?.toString().trim();
+      if (release.isNotEmpty || (channel == 'stable' || channel == 'beta')) {
+        controller.updateSettings(
+          (cur) => cur.copyWith(
+            serverVersion: release.isNotEmpty ? release : cur.serverVersion,
+            updateChannel: (channel == 'stable' || channel == 'beta') ? channel : cur.updateChannel,
+          ),
+        );
+      }
+      return decoded;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> triggerSystemUpdate({String? targetVersion}) async {
+    if (!controller.isLive) return null;
+    final body = targetVersion != null && targetVersion.trim().isNotEmpty
+        ? jsonEncode(<String, dynamic>{'targetVersion': targetVersion.trim()})
+        : jsonEncode(<String, dynamic>{});
+    final raw = await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/system/update',
+      bodyJson: body,
+    );
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic> ? decoded : null;
+  }
+
+  Future<List<Map<String, dynamic>>> fetchBusyBots() async {
+    if (!controller.isLive) return const <Map<String, dynamic>>[];
+    try {
+      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/system/busy-bots');
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic> && decoded['bots'] is List) {
+        return (decoded['bots'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList(growable: false);
+      }
+      return const <Map<String, dynamic>>[];
+    } catch (_) {
+      return const <Map<String, dynamic>>[];
+    }
+  }
+
+  Future<void> stopBot(String botId) async {
+    if (!controller.isLive || botId.trim().isEmpty) return;
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/bots/${Uri.encodeComponent(botId.trim())}/stop',
+    );
+  }
+
   Future<void> _syncSystemVersion() async {
     try {
       final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/system/version');

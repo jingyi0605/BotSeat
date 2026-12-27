@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
+import 'package:botseat_mobile/features/settings/updates_sheet.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_router.dart';
@@ -1188,43 +1189,9 @@ class _ServerFeatureSheetState extends State<_ServerFeatureSheet> {
         );
 
       case _ServerFeature.updates:
-        final updateStatus = _data?['status']?.toString();
-        final updateMsg = _data?['message']?.toString().trim() ?? '';
-        return ShellSheetBody(
-          title: s.tr('应用与服务端更新', 'App & server updates'),
-          children: <Widget>[
-            if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
-            GroupedSection(children: <Widget>[
-              GroupedRow(title: s.tr('当前应用版本', 'App version'), value: settings.appVersion),
-              GroupedRow(title: s.tr('服务端版本', 'Server version'), value: settings.serverVersion),
-              GroupedRow(
-                title: s.tr('更新通道', 'Update channel'),
-                trailing: SizedBox(
-                  width: 152,
-                  child: GlassSegmentedControl<String>(
-                    key: const ValueKey<String>('updates-channel-seg'),
-                    selected: settings.updateChannel,
-                    segments: <GlassSegment<String>>[
-                      GlassSegment<String>(value: 'stable', label: s.tr('稳定版', 'Stable')),
-                      GlassSegment<String>(value: 'beta', label: 'Beta'),
-                    ],
-                    onChanged: (v) {
-                      if (!_saving && v != settings.updateChannel) {
-                        unawaited(_switchUpdateChannel(v));
-                      }
-                    },
-                  ),
-                ),
-              ),
-              GroupedRow(
-                title: s.tr('可用更新', 'Available update'),
-                value: settings.serverUpdateVersion ?? s.tr('已是最新', 'Up to date'),
-                subtitle: updateMsg.isNotEmpty
-                    ? updateMsg
-                    : (updateStatus != null && updateStatus != 'idle' ? updateStatus : null),
-              ),
-            ]),
-          ],
+        return UpdatesSheetBody(
+          initialServerUpdate: _data,
+          onSwitchChannel: _switchUpdateChannel,
         );
     }
   }

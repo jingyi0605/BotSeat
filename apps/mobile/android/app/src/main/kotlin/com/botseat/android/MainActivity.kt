@@ -324,6 +324,12 @@ class MainActivity : FlutterActivity() {
             ComposerMediaBridge.CHANNEL,
         ).setMethodCallHandler(mediaBridge)
 
+        val appUpdateChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            AppUpdateBridge.CHANNEL,
+        )
+        appUpdateChannel.setMethodCallHandler(AppUpdateBridge(this, appUpdateChannel))
+
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             PLATFORM_SECURITY_CHANNEL,
