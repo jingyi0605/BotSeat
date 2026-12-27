@@ -40,7 +40,8 @@ import { DesktopAutostartRows } from "./DesktopAutostartRows";
 import { useOptionalWorkspace } from "../../stores/workspace";
 
 import { AccountPreferenceContext } from "../../lib/account-preferences";
-import { preferredMicrophone, selectMicrophone } from "../../lib/microphone";
+import { useMicrophonePermission } from "./useMicrophonePermission";
+import { preferredMicrophone, selectMicrophone, usesMacMicrophonePermission } from "../../lib/microphone";
 
 const COMMON_TIMEZONES = [
   "Asia/Shanghai",
@@ -206,11 +207,15 @@ export function GeneralSection({
   // Microphone
   const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
   const [micSelected, setMicSelected] = useState(preferredMicrophone);
-  const [micPermission, setMicPermission] = useState<"granted" | "denied" | "prompt" | "unknown">(
-    "unknown",
-  );
   const micSupported =
     typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.enumerateDevices);
+  const nativeMic = usesMacMicrophonePermission();
+  const canRequestMic =
+    nativeMic || (typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia));
+  const { level: micPermission, request: handleRequestMic, requesting } =
+    useMicrophonePermission(canRequestMic);
+  const showMicRequest =
+    canRequestMic && micPermission !== "granted" && !(nativeMic && micPermission === "denied");
 
   useEffect(() => {
     let active = true;
@@ -238,8 +243,9 @@ export function GeneralSection({
   useEffect(() => {
     if (!micSupported) return;
     let active = true;
+    const { mediaDevices } = navigator;
     const refreshDevices = () => {
-      void navigator.mediaDevices
+      void mediaDevices
         .enumerateDevices()
         .then((list) => {
           if (active) setMicDevices(list.filter((d) => d.kind === "audioinput" && d.deviceId));
@@ -247,23 +253,12 @@ export function GeneralSection({
         .catch(() => {});
     };
     refreshDevices();
-    navigator.mediaDevices.addEventListener?.("devicechange", refreshDevices);
-    if (navigator.permissions?.query) {
-      void navigator.permissions
-        .query({ name: "microphone" as PermissionName })
-        .then((status) => {
-          if (!active) return;
-          if (status.state === "granted" || status.state === "denied" || status.state === "prompt") {
-            setMicPermission(status.state);
-          }
-        })
-        .catch(() => {});
-    }
+    mediaDevices.addEventListener?.("devicechange", refreshDevices);
     return () => {
       active = false;
-      navigator.mediaDevices.removeEventListener?.("devicechange", refreshDevices);
+      mediaDevices.removeEventListener?.("devicechange", refreshDevices);
     };
-  }, [micSupported]);
+  }, [micSupported, micPermission]);
 
   const handleCopyAccount = async () => {
     try {
@@ -363,19 +358,6 @@ export function GeneralSection({
     setBotDockEnabled(checked);
     void bridge.writePrefs({ botdockEnabled: checked });
     void bridge.setBotDockEnabled?.(checked).catch(() => {});
-  };
-
-  const handleRequestMic = async () => {
-    if (!navigator.mediaDevices?.getUserMedia) return;
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      stream.getTracks().forEach((tr) => tr.stop());
-      setMicPermission("granted");
-      const list = await navigator.mediaDevices.enumerateDevices();
-      setMicDevices(list.filter((d) => d.kind === "audioinput" && d.deviceId));
-    } catch {
-      setMicPermission("denied");
-    }
   };
 
   const maskedUrl = serverUrl
@@ -1086,13 +1068,16 @@ export function GeneralSection({
                   ? t("settingsMicAccessAllowed")
                   : micPermission === "denied"
                     ? t("settingsMicAccessBlocked")
-                    : t("settingsMicAccessPrompt")}
+                    : micPermission === "prompt"
+                      ? t("settingsMicAccessPrompt")
+                      : t("settingsUnknown")}
               </Badge>
-              {micPermission !== "granted" && micSupported ? (
+              {showMicRequest ? (
                 <Button
                   variant="secondary"
                   size="xs"
                   leftIcon={<Mic strokeWidth={1.75} />}
+                  disabled={requesting}
                   onClick={() => void handleRequestMic()}
                 >
                   {t("settingsMicEnableBtn")}

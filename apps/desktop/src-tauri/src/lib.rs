@@ -307,6 +307,8 @@ pub fn run() {
             plugin_oauth::open_provider_url,
             plugin_oauth::open_external_url,
             system_settings::system_settings_open,
+            #[cfg(target_os = "macos")]
+            system_settings::system_microphone_permission,
             system_settings::system_accessibility_status,
             system_settings::system_accessibility_request,
             downloads::save_to_downloads,

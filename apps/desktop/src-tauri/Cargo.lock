@@ -364,6 +364,7 @@ dependencies = [
  "aho-corasick",
  "async-trait",
  "base64 0.22.1",
+ "block2",
  "botseat-core",
  "botseat-host-bridge",
  "botseat-sigstore",

@@ -1,4 +1,4 @@
-import { preferredMicrophone } from "./microphone";
+import { macMicrophonePermission, preferredMicrophone, usesMacMicrophonePermission } from "./microphone";
 import {
   Application,
   createDecoder,
@@ -131,6 +131,16 @@ export async function openMicrophone(options?: {
   signal?: AbortSignal;
 }): Promise<{ stream: MediaStream; usedFallback: boolean }> {
   options?.signal?.throwIfAborted();
+  if (usesMacMicrophonePermission()) {
+    const permission = await macMicrophonePermission(true);
+    options?.signal?.throwIfAborted();
+    if (permission === "denied") {
+      throw new DOMException("Microphone access denied by macOS", "NotAllowedError");
+    }
+    if (permission !== "granted") {
+      throw new Error("Could not verify macOS microphone access");
+    }
+  }
   const deviceId = preferredMicrophone();
   const voiceConstraints: MediaTrackConstraints = {
     ...(deviceId ? { deviceId: { exact: deviceId } } : {}),

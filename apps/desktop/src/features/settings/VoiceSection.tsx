@@ -16,6 +16,7 @@ import { Badge, Button, Select, Switch } from "../../components/ui";
 import { tVoice, tVoiceVars, type VoiceMessageKey } from "../../i18n/voice";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { HostBridge } from "../../lib/host-bridge";
+import { useMicrophonePermission } from "./useMicrophonePermission";
 import { assessMicrophoneCapability } from "../../lib/live-voice-audio";
 import {
   VOICE_DEFAULT_END_SILENCE_MS,
@@ -458,40 +459,6 @@ function formatSizeLabel(bytes?: number): string {
   return `${Math.max(1, Math.round(bytes / (1024 * 1024)))} MB`;
 }
 
-type MicPermissionLevel = "granted" | "denied" | "prompt" | "unknown";
-
-function useMicrophonePermissionStatus(enabled: boolean): MicPermissionLevel {
-  const [level, setLevel] = useState<MicPermissionLevel>("unknown");
-
-  useEffect(() => {
-    if (!enabled || typeof navigator === "undefined" || !navigator.permissions?.query) {
-      return undefined;
-    }
-    let mounted = true;
-    navigator.permissions
-      .query({ name: "microphone" as PermissionName })
-      .then((permStatus) => {
-        if (!mounted) return;
-        const applyState = () => {
-          if (!mounted) return;
-          const st = permStatus.state;
-          if (st === "granted" || st === "denied" || st === "prompt") {
-            setLevel(st);
-          }
-        };
-        applyState();
-        permStatus.onchange = applyState;
-      })
-      .catch(() => undefined);
-
-    return () => {
-      mounted = false;
-    };
-  }, [enabled]);
-
-  return level;
-}
-
 export interface VoiceSectionProps {
   api: WorkspaceApi | null;
   bridge?: Pick<HostBridge, "openExternalUrl"> | null;
@@ -543,7 +510,7 @@ export function VoiceSection({ api, bridge, locale, isEnterprise }: VoiceSection
     readVoiceInputModePreference(),
   );
   const micAssessment = useMemo(() => assessMicrophoneCapability(), []);
-  const micPerm = useMicrophonePermissionStatus(micAssessment.canCapture);
+  const { level: micPerm } = useMicrophonePermission(micAssessment.canCapture);
 
   const haltAudition = useCallback(() => {
     const el = auditionElRef.current;

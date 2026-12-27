@@ -1,3 +1,16 @@
+import { invoke } from "@tauri-apps/api/core";
+import { isTauriDesktop } from "./glass";
+
+export type MicrophonePermission = PermissionState | "unknown";
+
+export function usesMacMicrophonePermission(): boolean {
+  return isTauriDesktop() && /Mac/i.test(navigator.platform);
+}
+
+export function macMicrophonePermission(request: boolean): Promise<MicrophonePermission> {
+  return invoke("system_microphone_permission", { request });
+}
+
 // ScreenBot records in a separate native webview sharing the desktop origin.
 let currentScope: string | undefined;
 const activeKey = "botseat:active-microphone-scope";

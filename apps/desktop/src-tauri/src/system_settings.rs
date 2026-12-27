@@ -1,4 +1,4 @@
-//! OS privacy settings deep links and Accessibility trust probing (Spec 012.1 requirements 3–4).
+//! OS privacy settings deep links, microphone authorization and Accessibility trust probing.
 //!
 //! - `system_settings_open(pane)` opens an allow-listed privacy pane (microphone, accessibility,
 //!   input monitoring) in macOS System Settings or Windows Settings.
@@ -106,6 +106,62 @@ pub fn system_accessibility_status() -> AccessibilityStatus {
     accessibility_status()
 }
 
+#[cfg(target_os = "macos")]
+#[link(name = "AVFoundation", kind = "framework")]
+unsafe extern "C" {
+    static AVMediaTypeAudio: &'static objc2_foundation::NSString;
+}
+
+#[cfg(target_os = "macos")]
+fn microphone_status() -> &'static str {
+    use objc2::{class, msg_send};
+
+    // AVAuthorizationStatus is an NSInteger. Restricted and denied both prevent capture.
+    let status: isize = unsafe {
+        msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: AVMediaTypeAudio]
+    };
+    match status {
+        0 => "prompt",
+        1 | 2 => "denied",
+        3 => "granted",
+        _ => "unknown",
+    }
+}
+
+/// Only an explicit request may show the macOS privacy dialog.
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub async fn system_microphone_permission(request: bool) -> DesktopResult<&'static str> {
+    use block2::RcBlock;
+    use objc2::{class, msg_send, runtime::Bool};
+
+    let status = microphone_status();
+    if !request || status != "prompt" {
+        return Ok(status);
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    {
+        let callback = RcBlock::new(move |granted: Bool| {
+            let _ = tx.try_send(granted.as_bool());
+        });
+        // AVFoundation copies the block and calls it on an arbitrary queue.
+        unsafe {
+            let _: () = msg_send![class!(AVCaptureDevice),
+                requestAccessForMediaType: AVMediaTypeAudio,
+                completionHandler: &*callback
+            ];
+        }
+    }
+    match rx.recv().await {
+        Some(true) => Ok("granted"),
+        Some(false) => Ok("denied"),
+        None => Err(DesktopError::internal(
+            "Microphone authorization interrupted",
+        )),
+    }
+}
+
 /// Shows the macOS Accessibility trust prompt and opens the Accessibility pane when not yet
 /// trusted. BotDock's drag monitor polls trust, so a later grant takes effect without restart.
 #[tauri::command]
@@ -128,6 +184,13 @@ pub fn system_accessibility_request() -> AccessibilityStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn reads_macos_microphone_authorization_without_requesting_access() {
+        let status = system_microphone_permission(false).await.unwrap();
+        assert!(matches!(status, "prompt" | "denied" | "granted"));
+    }
 
     #[test]
     fn only_allow_listed_panes_resolve() {
