@@ -1272,12 +1272,7 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
             "/api/approvals/{id}/deny",
             post(drafts_and_bitwarden::deny_approval_request),
         )
-        // Signed plugin webhooks, webhook base URL setting, & Requirement 9 Platform Leverage (`FP-074`, `FP-075`)
-        .route(
-            "/api/server-settings/plugin-webhook-base-url",
-            get(webhooks_and_catalog::get_plugin_webhook_base_url)
-                .put(webhooks_and_catalog::put_plugin_webhook_base_url),
-        )
+        // Signed plugin webhooks & Requirement 9 Platform Leverage (`FP-074`, `FP-075`)
         .route(
             "/api/plugin-webhooks/{connection_id}",
             post(webhooks_and_catalog::receive_plugin_webhook)

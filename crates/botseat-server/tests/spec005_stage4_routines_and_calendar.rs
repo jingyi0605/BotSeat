@@ -47,6 +47,97 @@ fn basic_auth_header(user: &str, pass: &str) -> String {
 }
 
 #[tokio::test]
+async fn shared_webhook_url_preserves_legacy_settings_until_save_and_clears_both() {
+    const SHARED: &str = "/api/v0/server-settings/automation-webhook-public-url";
+    const PLUGIN: &str = "/api/v0/server-settings/plugin-webhook-base-url";
+    let app = personal_app_no_auth().await;
+    let repo = botseat_db::IdentityRepo::new(app.pool.clone());
+    let key = botseat_core::SettingsNamespace::AutomationWebhookSettings;
+
+    let mut legacy = json!({"pluginWebhookBaseUrl": "https://plugin.example", "maxHooks": 10});
+    repo.upsert_setting(key, &legacy).await.unwrap();
+    let loaded = response_json(app.send(json_req("GET", SHARED, Value::Null)).await).await;
+    assert_eq!(loaded["publicUrl"], "https://plugin.example");
+
+    legacy["publicUrl"] = json!("https://tasks.example");
+    repo.upsert_setting(key, &legacy).await.unwrap();
+    let loaded = response_json(app.send(json_req("GET", SHARED, Value::Null)).await).await;
+    assert_eq!(loaded["publicUrl"], "https://tasks.example");
+    assert_eq!(loaded["pluginWebhookBaseUrl"], "https://plugin.example");
+    let invalid = app
+        .send(json_req(
+            "PUT",
+            SHARED,
+            json!({"publicUrl":"ftp://invalid.example"}),
+        ))
+        .await;
+    assert!(invalid.status().is_client_error());
+    assert_eq!(repo.get_setting(key).await.unwrap().unwrap().value, legacy);
+
+    let saved = app
+        .send(json_req(
+            "PUT",
+            SHARED,
+            json!({"publicUrl":" https://example.com/hooks/ "}),
+        ))
+        .await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let plugin = response_json(app.send(json_req("GET", PLUGIN, Value::Null)).await).await;
+    assert_eq!(plugin["pluginWebhookBaseUrl"], "https://example.com/hooks");
+    assert_eq!(
+        repo.get_setting(key).await.unwrap().unwrap().value,
+        json!({"publicUrl": "https://example.com/hooks", "maxHooks": 10})
+    );
+
+    let probe = response_json(
+        app.send(json_req(
+            "POST",
+            &format!("{SHARED}/check"),
+            json!({"publicUrl": "http://127.0.0.1:1"}),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(probe["effectivePublicUrl"], "http://127.0.0.1:1");
+    assert_eq!(probe["reachable"], false);
+    let current = response_json(app.send(json_req("GET", SHARED, Value::Null)).await).await;
+    assert_eq!(current["effectivePublicUrl"], "https://example.com/hooks");
+
+    let updated = app
+        .send(json_req(
+            "PUT",
+            PLUGIN,
+            json!({"pluginWebhookBaseUrl":"https://new.example"}),
+        ))
+        .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let current = response_json(app.send(json_req("GET", SHARED, Value::Null)).await).await;
+    assert_eq!(current["publicUrl"], "https://new.example");
+
+    let cleared = response_json(
+        app.send(json_req("PUT", SHARED, json!({"publicUrl":""})))
+            .await,
+    )
+    .await;
+    assert!(cleared["publicUrl"].is_null());
+    assert_eq!(
+        repo.get_setting(key).await.unwrap().unwrap().value,
+        json!({"publicUrl":null, "maxHooks":10})
+    );
+    let plugin = response_json(app.send(json_req("GET", PLUGIN, Value::Null)).await).await;
+    let env = std::env::var("BOTSEAT_PUBLIC_URL").unwrap_or_default();
+    let fallback = env.trim().trim_end_matches('/');
+    if fallback.is_empty() {
+        assert_eq!(cleared["source"], "server");
+        assert!(plugin["pluginWebhookBaseUrl"].is_null());
+    } else {
+        assert_eq!(cleared["source"], "environment");
+        assert_eq!(cleared["effectivePublicUrl"], fallback);
+        assert_eq!(plugin["pluginWebhookBaseUrl"], fallback);
+    }
+}
+
+#[tokio::test]
 async fn stage4_routines_and_automation_webhooks_legacy_compat_and_live_public_url() {
     let app = personal_app_no_auth().await;
     let bot_res = response_json(

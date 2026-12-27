@@ -7,3 +7,4 @@ pub mod preferences;
 pub mod sidebar;
 pub mod sidebar_layout;
 pub mod time_zone;
+pub(crate) mod webhooks;

@@ -1,8 +1,6 @@
 //! HTTP handlers for `FP-036` (Bot & Channel Routines, Revisions, Pause/Resume/Test,
 //! Automation Webhooks, Public URL live refresh, and inbound `/api/automation-hooks/*`).
 
-use std::time::Duration as StdDuration;
-
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
@@ -12,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use botseat_core::SpacePolicyGuard;
 use botseat_core::enums::{
-    BotStatus, EnterpriseLifecycle, RoutineExecutionKind, RoutineScheduleKind, SettingsNamespace,
+    BotStatus, EnterpriseLifecycle, RoutineExecutionKind, RoutineScheduleKind,
 };
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::ids::sha256_hex;
@@ -22,8 +20,8 @@ use botseat_core::routine::{
     validate_cron_schedules, validate_interval_seconds, verify_webhook_hmac_sha256,
 };
 use botseat_db::{
-    CreateRoutineInput, IdentityRepo, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo,
-    Spec005RoutineRepo, UpdateRoutineInput,
+    CreateRoutineInput, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo, Spec005RoutineRepo,
+    UpdateRoutineInput,
 };
 use chrono::{Duration, Utc};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -33,6 +31,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
+use crate::settings::webhooks::resolve_public_webhook_base_url;
 use crate::spec005::bots::load_owned_bot;
 use crate::state::AppState;
 
@@ -74,31 +73,6 @@ fn validate_webhook_source_kind(source_kind: &str) -> ApiResult<&str> {
             ),
         ))
     }
-}
-
-async fn resolve_public_webhook_base_url(state: &AppState) -> ApiResult<String> {
-    let id_repo = IdentityRepo::new(state.pool.clone());
-    if let Some(setting) = id_repo
-        .get_setting(SettingsNamespace::AutomationWebhookSettings)
-        .await?
-        && let Some(url) = setting
-            .value
-            .get("publicUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return Ok(url.trim_end_matches('/').to_owned());
-    }
-    if let Ok(env_url) = std::env::var("BOTSEAT_PUBLIC_URL")
-        && !env_url.trim().is_empty()
-    {
-        return Ok(env_url.trim().trim_end_matches('/').to_owned());
-    }
-    Ok(format!(
-        "http://{}:{}",
-        state.config.host, state.config.port
-    ))
 }
 
 /// Enforce `OwnershipGuard::check_bot_owner` (`ownership_epoch`, frozen/transferred lifecycle)
@@ -1037,102 +1011,6 @@ pub async fn connect_automation_webhook(
         "webhookId": wh.id,
         "callbackUrl": format!("{base_url}/api/v0/automation-hooks/{}", wh.id),
     })))
-}
-
-pub async fn get_webhook_public_url(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let id_repo = IdentityRepo::new(state.pool.clone());
-    let configured = id_repo
-        .get_setting(SettingsNamespace::AutomationWebhookSettings)
-        .await?
-        .and_then(|s| {
-            s.value
-                .get("publicUrl")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-    let effective = resolve_public_webhook_base_url(&state).await?;
-    Ok(Json(json!({
-        "publicUrl": configured,
-        "effectivePublicUrl": effective,
-    })))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PatchWebhookPublicUrlRequest {
-    pub public_url: Option<String>,
-}
-
-pub async fn patch_webhook_public_url(
-    State(state): State<AppState>,
-    Json(req): Json<PatchWebhookPublicUrlRequest>,
-) -> ApiResult<Json<Value>> {
-    let clean = req
-        .public_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_end_matches('/').to_owned());
-    if let Some(ref u) = clean
-        && !(u.starts_with("https://") || u.starts_with("http://"))
-    {
-        return Err(ApiError::bad_request(
-            "invalid_public_url",
-            "publicUrl must start with http:// or https://",
-        ));
-    }
-    let id_repo = IdentityRepo::new(state.pool.clone());
-    let _ = id_repo
-        .upsert_setting(
-            SettingsNamespace::AutomationWebhookSettings,
-            &json!({ "publicUrl": clean }),
-        )
-        .await?;
-    let effective = resolve_public_webhook_base_url(&state).await?;
-    Ok(Json(json!({
-        "publicUrl": clean,
-        "effectivePublicUrl": effective,
-    })))
-}
-
-/// Perform a real lightweight HTTP probe against the effective public webhook URL (`P1-7`).
-/// Never hardcodes `reachable: true`.
-pub async fn check_webhook_public_url(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let effective = resolve_public_webhook_base_url(&state).await?;
-    let is_https = effective.starts_with("https://");
-    let probe_url = format!("{effective}/api/health");
-
-    let client = reqwest::Client::builder()
-        .timeout(StdDuration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| {
-            ApiError::custom(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "http_client_error",
-                format!("HTTP client error: {e}"),
-                false,
-            )
-        })?;
-
-    match client.head(&probe_url).send().await {
-        Ok(resp) => {
-            let code = resp.status().as_u16();
-            let reachable = resp.status().is_success() || resp.status().is_redirection();
-            Ok(Json(json!({
-                "effectivePublicUrl": effective,
-                "https": is_https,
-                "reachable": reachable,
-                "statusCode": code,
-            })))
-        }
-        Err(err) => Ok(Json(json!({
-            "effectivePublicUrl": effective,
-            "https": is_https,
-            "reachable": false,
-            "error": err.to_string(),
-        }))),
-    }
 }
 
 // ----------------------------------------------------------------------------

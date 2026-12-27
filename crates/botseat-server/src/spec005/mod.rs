@@ -325,14 +325,6 @@ pub fn mount_routes(router: Router<AppState>) -> Router<AppState> {
             post(routines::connect_automation_webhook),
         )
         .route(
-            "/api/server-settings/automation-webhook-public-url",
-            get(routines::get_webhook_public_url).patch(routines::patch_webhook_public_url),
-        )
-        .route(
-            "/api/server-settings/automation-webhook-public-url/check",
-            post(routines::check_webhook_public_url),
-        )
-        .route(
             "/api/automation-hooks/{id}",
             post(routines::post_inbound_automation_hook),
         )

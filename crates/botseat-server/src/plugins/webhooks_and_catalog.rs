@@ -1,5 +1,4 @@
 //! Signed plugin webhooks (`POST /api/plugin-webhooks/:connectionId`),
-//! webhook base URL setting (`GET/PUT /api/server-settings/plugin-webhook-base-url`),
 //! and Requirement 9 Platform Leverage routes (OpenAPI 3.x import, Pipedream/Composio dual-track,
 //! and smart `LazyToolCatalog` view/search/load/pin/permission endpoints).
 
@@ -8,10 +7,10 @@ use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use botseat_core::PluginPolicyAction;
-use botseat_core::enums::{PluginConnectionStatus, PluginInstallationStatus, SettingsNamespace};
+use botseat_core::enums::{PluginConnectionStatus, PluginInstallationStatus};
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{PluginConnection, PluginInstallation, PluginWorkItem};
-use botseat_db::{IdempotencyAcquire, IdempotencyRepo, IdentityRepo, Spec010PluginRepo};
+use botseat_db::{IdempotencyAcquire, IdempotencyRepo, Spec010PluginRepo};
 use botseat_plugins::host_gate::{DiscoveredMcpTool, filter_bot_visible_tools};
 use botseat_plugins::lazy_catalog::{CatalogToolEntry, LazyToolCatalog, ToolPinMode};
 use botseat_plugins::managed_catalog::{
@@ -23,7 +22,6 @@ use botseat_plugins::manifest::{
 };
 use botseat_plugins::openapi::{OpenApiAuthConfig, parse_openapi_3x};
 use botseat_plugins::permission_gate::ToolPermissionMode;
-use botseat_plugins::url_guard::validate_self_hosted_endpoint;
 use botseat_plugins::work_tracking::{
     MAX_WEBHOOK_PAYLOAD_BYTES, RawExternalWorkSession, reduce_external_work_session,
     verify_plugin_webhook,
@@ -40,63 +38,6 @@ use crate::plugins::{
     save_owner_lazy_catalog_config, save_owner_managed_catalog_creds, save_owner_tool_permission,
 };
 use crate::state::AppState;
-
-// =============================================================================
-// Webhook Base URL Settings (`system_settings(namespace = 'automation_webhook_settings')`)
-// =============================================================================
-
-/// `GET /api/server-settings/plugin-webhook-base-url`
-pub async fn get_plugin_webhook_base_url(
-    State(state): State<AppState>,
-    Extension(_auth): Extension<AuthContext>,
-) -> ApiResult<Json<Value>> {
-    let setting = IdentityRepo::new(state.pool.clone())
-        .get_setting(SettingsNamespace::AutomationWebhookSettings)
-        .await?;
-    let base_url = setting
-        .as_ref()
-        .and_then(|s| s.value.get("pluginWebhookBaseUrl"))
-        .and_then(Value::as_str);
-    Ok(Json(json!({ "pluginWebhookBaseUrl": base_url })))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PutWebhookBaseUrlRequest {
-    pub plugin_webhook_base_url: Option<String>,
-}
-
-/// `PUT /api/server-settings/plugin-webhook-base-url`
-pub async fn put_plugin_webhook_base_url(
-    State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
-    Json(req): Json<PutWebhookBaseUrlRequest>,
-) -> ApiResult<Json<Value>> {
-    state
-        .plugins
-        .check_policy(&auth, None, PluginPolicyAction::ConfigureConnection)?;
-    let normalized = match req.plugin_webhook_base_url.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => {
-            let parsed = validate_self_hosted_endpoint(raw, true)?;
-            Some(parsed.as_str().trim_end_matches('/').to_owned())
-        }
-        _ => None,
-    };
-    let identity = IdentityRepo::new(state.pool.clone());
-    let mut val = identity
-        .get_setting(SettingsNamespace::AutomationWebhookSettings)
-        .await?
-        .map(|s| s.value)
-        .unwrap_or_else(|| json!({}));
-    if !val.is_object() {
-        val = json!({});
-    }
-    val["pluginWebhookBaseUrl"] = json!(normalized);
-    identity
-        .upsert_setting(SettingsNamespace::AutomationWebhookSettings, &val)
-        .await?;
-    Ok(Json(json!({ "pluginWebhookBaseUrl": normalized })))
-}
 
 // =============================================================================
 // Public Signed Plugin Webhook Receiver (`POST /api/plugin-webhooks/:connectionId`)

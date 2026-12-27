@@ -24,7 +24,7 @@ use crate::notifications::routes as notif_routes;
 use crate::outcome;
 use crate::runtime_ports;
 use crate::search;
-use crate::settings::{features, location, preferences, sidebar, time_zone};
+use crate::settings::{features, location, preferences, sidebar, time_zone, webhooks};
 use crate::state::AppState;
 use crate::stop::routes as stop_routes;
 use crate::version;
@@ -243,6 +243,19 @@ pub fn build_api_router(state: AppState) -> Router {
         .route(
             "/api/feature-settings",
             get(features::get_feature_settings).patch(features::patch_feature_settings),
+        )
+        // Keep both legacy API paths backed by one webhook base URL.
+        .route(
+            "/api/server-settings/automation-webhook-public-url",
+            get(webhooks::get).put(webhooks::save).patch(webhooks::save),
+        )
+        .route(
+            "/api/server-settings/plugin-webhook-base-url",
+            get(webhooks::get).put(webhooks::save),
+        )
+        .route(
+            "/api/server-settings/automation-webhook-public-url/check",
+            post(webhooks::check),
         )
         .route("/api/settings", get(sidebar::get_root_settings))
         .route(
