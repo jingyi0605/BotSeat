@@ -930,6 +930,8 @@ export interface WorkspaceApi {
     patch: { catalogMode?: ToolCatalogMode; approval?: ToolApprovalPolicy },
   ): Promise<PluginCenterSnapshot>;
   updateLazyThreshold(threshold: number): Promise<PluginCenterSnapshot>;
+  /** Return every plugin tool to the smart defaults (read = allow, write = ask, loading = auto). */
+  resetToolPolicies?(): Promise<PluginCenterSnapshot>;
 
   // Spec 010.1 Plugin Connections, Configuration, Pairing, OAuth & Notifications
   getPluginManagement?(): Promise<PluginManagementSnapshot>;
@@ -3372,6 +3374,11 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         body: JSON.stringify({ toolId: toolName, mode: patch.approval }),
       });
     }
+    return this.getPluginCenter();
+  }
+
+  async resetToolPolicies(): Promise<PluginCenterSnapshot> {
+    await this.request<unknown>("/api/v0/plugins/tool-catalog/reset", { method: "POST" });
     return this.getPluginCenter();
   }
 

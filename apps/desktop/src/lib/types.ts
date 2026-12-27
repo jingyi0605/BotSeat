@@ -1799,6 +1799,9 @@ export interface LazyToolEntry {
   summary?: PluginLocalizedTextView | null;
   description?: string | null;
   risk?: "read" | "write" | "destructive";
+  /** True when the owner stored their own approval / loading choice (smart mode is off for this tool). */
+  approvalCustomized?: boolean;
+  catalogModeCustomized?: boolean;
 }
 
 export interface PluginCenterSnapshot {

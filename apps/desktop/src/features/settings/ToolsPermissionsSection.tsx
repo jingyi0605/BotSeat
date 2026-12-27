@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Search, X } from "lucide-react";
-import { Badge, Banner, Button, SegmentedControl, Switch } from "../../components/ui";
+import { Check, ChevronDown, ChevronRight, Search, X } from "lucide-react";
+import { Badge, Banner, Button, Modal, SegmentedControl, Switch } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -21,6 +21,12 @@ import {
 } from "./builtinToolCatalog";
 import { pluginDisplayName, pluginToolDisplay } from "./pluginToolDisplay";
 import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow } from "./SettingsUi";
+import {
+  builtinCustomCount,
+  isPluginToolCustomized,
+  SMART_TOOL_FIELDS,
+  type ToolPermissionView,
+} from "./smartToolMode";
 import { mergeToolFields, type TaskToolFields } from "./taskSettingsMerge";
 
 const TOOL_ID_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -51,6 +57,9 @@ function matches(query: string, ...texts: Array<string | null | undefined>): boo
  * Spec 005.4 — merged "Tools & Permissions" page: built-in abilities (Spec 005.3
  * `graphicalAvailable` + `disabledToolIdentifiers`), plugin tool approvals (Spec 010),
  * and an advanced block-by-ID list. Built-in switches save immediately.
+ *
+ * Personal spaces default to a simplified "smart" view; the full controls live under
+ * "custom". Enterprise spaces always show the full (partly read-only) view.
  */
 export function ToolsPermissionsSection({
   api,
@@ -95,9 +104,26 @@ export function ToolsPermissionsSection({
   const [customInput, setCustomInput] = useState("");
   const [customError, setCustomError] = useState<string | null>(null);
   const [pluginError, setPluginError] = useState<string | null>(null);
+  const [viewChoice, setViewChoice] = useState<ToolPermissionView | null>(null);
+  const [confirmSmart, setConfirmSmart] = useState(false);
 
   const canSaveTasks = Boolean(api?.getTaskSettings && api?.updateTaskSettings);
   const builtinLocked = enterprisePaused || !canSaveTasks || !loaded;
+
+  const builtinChanges = loaded ? builtinCustomCount(fields) : 0;
+  const customizedPluginTools = (pluginTools?.tools ?? []).filter(isPluginToolCustomized);
+  const hasCustom = builtinChanges > 0 || customizedPluginTools.length > 0;
+  // Smart is only shown once settings are known and nothing is customized, so its summary
+  // is always true. `null` means the personal view is still waiting for task settings.
+  const view: ToolPermissionView | null = isEnterprise
+    ? "custom"
+    : !loaded
+      ? loadError
+        ? "custom"
+        : null
+      : hasCustom
+        ? "custom"
+        : (viewChoice ?? "smart");
 
   useEffect(() => {
     if (!api?.getTaskSettings) return;
@@ -159,6 +185,34 @@ export function ToolsPermissionsSection({
         setSaveState({ kind: "error", message: `${t("toolsPermSaveFailed")}: ${msg}` });
       }
     });
+  };
+
+  const chooseView = (next: ToolPermissionView) => {
+    if (next === "smart" && hasCustom) {
+      setConfirmSmart(true);
+      return;
+    }
+    setViewChoice(next);
+  };
+
+  const restoreSmart = () => {
+    setConfirmSmart(false);
+    // Clear the explicit choice so the view turns "smart" once the reset has been saved,
+    // and stays on "custom" (with the error) if it fails.
+    setViewChoice(null);
+    if (builtinChanges > 0) applyFields(SMART_TOOL_FIELDS);
+    // Without the reset API the plugin overrides stay, so the page simply remains "custom".
+    if (customizedPluginTools.length > 0 && api?.resetToolPolicies) {
+      setPluginError(null);
+      void api
+        .resetToolPolicies()
+        .then(onPluginToolsChange)
+        .catch((err) =>
+          setPluginError(
+            `${t("toolsPermSaveFailed")}: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        );
+    }
   };
 
   const disabled = fields.disabledToolIdentifiers;
@@ -451,227 +505,330 @@ export function ToolsPermissionsSection({
       );
     }).filter(Boolean);
 
+  const feedback = (
+    <div
+      className={
+        saveState.kind === "error"
+          ? "mt-2 px-1 text-[12px] text-[var(--status-danger-fg)]"
+          : "mt-2 px-1 text-[12px] text-[var(--text-tertiary)]"
+      }
+      data-testid="tools-perm-feedback"
+      aria-live="polite"
+    >
+      {saveState.kind === "saving"
+        ? t("toolsPermSaving")
+        : saveState.kind === "saved"
+          ? t("toolsPermSaved")
+          : saveState.kind === "error"
+            ? saveState.message
+            : null}
+    </div>
+  );
+
+  const builtinTotal = groups.reduce((n, g) => n + g.tools.length, 0);
+  const pluginList = pluginTools?.tools ?? [];
+  const allowCount = pluginList.filter((x) => x.approval === "allow").length;
+  const askCount = pluginList.filter((x) => x.approval === "ask").length;
+  const pluginSummary = !pluginTools
+    ? null
+    : pluginList.length === 0
+      ? t("toolsSmartPluginsEmpty")
+      : askCount === 0
+        ? tv("toolsSmartPluginsAllAllow", { count: pluginList.length })
+        : allowCount === 0
+          ? tv("toolsSmartPluginsAllAsk", { count: pluginList.length })
+          : tv("toolsSmartPlugins", { count: pluginList.length, allow: allowCount, ask: askCount });
+  const smartItems = [
+    tv("toolsSmartBuiltin", { count: builtinTotal }),
+    pluginSummary,
+    t("toolsSmartLoading"),
+  ].filter((text): text is string => Boolean(text));
+
   return (
     <div data-testid="settings-tools-panel" className="space-y-4">
       <SettingsIntro>{t("toolsPermIntro")}</SettingsIntro>
 
-      <label className="bs-settings-input flex items-center gap-2">
-        <Search className="size-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.75} />
-        <input
-          type="search"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder={t("toolsPermSearchPlaceholder")}
-          aria-label={t("toolsPermSearchPlaceholder")}
-          className="min-w-0 flex-1 bg-transparent outline-none"
-          data-testid="tools-perm-search"
-        />
-      </label>
-
-      <section data-testid="tools-builtin-section">
-        <SectionLabel>{t("toolsPermBuiltinHeading")}</SectionLabel>
-        {loadError ? (
-          <Banner
-            tone="danger"
-            heading={t("toolsPermLoadFailed")}
-            className="mb-3"
-            action={
-              <Button size="sm" variant="secondary" onClick={retryLoad} data-testid="tools-perm-retry">
-                {t("retry")}
-              </Button>
-            }
-          >
-            {loadError}
-          </Banner>
-        ) : null}
-        <p className="mb-2 px-1 text-[12px] text-[var(--text-secondary)]">
-          {t("toolsPermBuiltinDesc")}
-        </p>
+      {isEnterprise ? null : (
         <SettingsGroup>
           <SettingsRow
-            title={t("toolsPermGraphicalTitle")}
-            description={t("toolsPermGraphicalDesc")}
+            title={t("toolsModeLabel")}
+            description={view === "custom" ? t("toolsModeCustomDesc") : t("toolsModeSmartDesc")}
             control={
-              <Switch
-                ariaLabel={t("toolsPermGraphicalTitle")}
-                checked={fields.graphicalAvailable}
-                disabled={builtinLocked}
-                onCheckedChange={(checked) =>
-                  applyFields({ ...fields, graphicalAvailable: checked })
-                }
+              <SegmentedControl<ToolPermissionView>
+                ariaLabel={t("toolsModeLabel")}
+                size="xs"
+                value={view ?? "smart"}
+                onChange={chooseView}
+                options={[
+                  { value: "smart", label: t("toolsModeSmart"), disabled: enterprisePaused || !loaded },
+                  { value: "custom", label: t("toolsModeCustom") },
+                ]}
               />
             }
           />
         </SettingsGroup>
-        <SettingsGroup className="mt-3">
-          {renderedBuiltin.length > 0 ? (
-            renderedBuiltin
-          ) : (
-            <div className="px-4 py-3.5 text-[12.5px] text-[var(--text-secondary)]">
-              {t("toolsPermNoMatch")}
-            </div>
-          )}
-        </SettingsGroup>
-        <div
-          className={
-            saveState.kind === "error"
-              ? "mt-2 px-1 text-[12px] text-[var(--status-danger-fg)]"
-              : "mt-2 px-1 text-[12px] text-[var(--text-tertiary)]"
-          }
-          data-testid="tools-perm-feedback"
-          aria-live="polite"
-        >
-          {saveState.kind === "saving"
-            ? t("toolsPermSaving")
-            : saveState.kind === "saved"
-              ? t("toolsPermSaved")
-              : saveState.kind === "error"
-                ? saveState.message
-                : null}
-        </div>
-      </section>
+      )}
 
-      <section data-testid="tools-plugin-section">
-        <SectionLabel
+      {loadError ? (
+        <Banner
+          tone="danger"
+          heading={t("toolsPermLoadFailed")}
+          className="mb-3"
           action={
-            pluginGroups.length > 0 ? (
-              <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
-                <span>{t("toolsPermShowLoading")}</span>
-                <Switch
-                  size="sm"
-                  ariaLabel={t("toolsPermShowLoading")}
-                  checked={showLoadingMode}
-                  onCheckedChange={setShowLoadingMode}
-                />
-              </label>
-            ) : null
+            <Button size="sm" variant="secondary" onClick={retryLoad} data-testid="tools-perm-retry">
+              {t("retry")}
+            </Button>
           }
         >
-          {t("toolsPermPluginHeading")}
-        </SectionLabel>
-        <p className="mb-2 px-1 text-[12px] text-[var(--text-secondary)]">
-          {t("toolsPermPluginDesc")}
-        </p>
-        {showLoadingMode ? (
-          <p className="mb-2 px-1 text-[12px] text-[var(--text-tertiary)]">
-            {tv("toolsPermLoadingDesc", { threshold: pluginTools?.lazyThreshold ?? 20 })}
-          </p>
-        ) : null}
-        {isEnterprise ? (
-          <Banner tone="info" heading={t("readOnly")} className="mb-3">
-            {t("settingsToolsEnterpriseNotice")}
-          </Banner>
-        ) : null}
-        <SettingsGroup>
-          {pluginGroups.length === 0 ? (
-            <div className="px-4 py-3.5 text-[12.5px] text-[var(--text-secondary)]">
-              {t("toolsPermPluginEmpty")}
-            </div>
-          ) : (
-            renderedPlugin.length > 0 ? (
-              renderedPlugin
-            ) : (
-              <div className="px-4 py-3.5 text-[12.5px] text-[var(--text-secondary)]">
-                {t("toolsPermNoMatch")}
-              </div>
-            )
-          )}
-        </SettingsGroup>
-        {pluginError ? (
-          <p className="mt-2 px-1 text-[12px] text-[var(--status-danger-fg)]">{pluginError}</p>
-        ) : null}
-      </section>
+          {loadError}
+        </Banner>
+      ) : null}
 
-      <section data-testid="tools-advanced-section">
-        <SectionLabel>{t("toolsPermAdvancedHeading")}</SectionLabel>
-        <SettingsGroup>
-          <button
-            type="button"
-            aria-expanded={advancedOpen}
-            onClick={() => setAdvancedOpen((v) => !v)}
-            className="flex w-full cursor-pointer items-center gap-2 px-4 py-3 text-left"
-            data-testid="tools-advanced-toggle"
-          >
-            {advancedOpen ? (
-              <ChevronDown className="size-4 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.75} />
-            ) : (
-              <ChevronRight className="size-4 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.75} />
-            )}
-            <span className="text-[13px] font-medium text-[var(--text-primary)]">
-              {t("toolsPermAdvancedTitle")}
-            </span>
-            {customBlocked.length > 0 ? (
-              <Badge tone="warning" size="sm" className="ml-auto">
-                {customBlocked.length}
-              </Badge>
-            ) : null}
-          </button>
-          {advancedOpen ? (
-            <div className="space-y-3 px-4 pb-4">
-              <p className="text-[12px] text-[var(--text-secondary)]">{t("toolsPermAdvancedDesc")}</p>
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  aria-label={t("toolsPermAdvancedTitle")}
-                  value={customInput}
-                  disabled={builtinLocked}
-                  onChange={(e) => {
-                    setCustomInput(e.target.value);
-                    setCustomError(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      addCustom();
-                    }
-                  }}
-                  placeholder={t("toolsPermAdvancedPlaceholder")}
-                  className="bs-settings-input min-w-[220px] flex-1 font-mono"
+      {view === null ? (
+        <p className="px-1 text-[12.5px] text-[var(--text-secondary)]" data-testid="tools-perm-loading">
+          {t("toolsSmartReading")}
+        </p>
+      ) : view === "smart" ? (
+        <section data-testid="tools-smart-summary">
+          <SettingsGroup>
+            {smartItems.map((text) => (
+              <div
+                key={text}
+                className="flex items-start gap-2.5 border-t border-[var(--border-hairline)] px-4 py-3 first:border-t-0"
+              >
+                <Check
+                  className="mt-0.5 size-4 shrink-0 text-[var(--status-success-fg)]"
+                  strokeWidth={2}
                 />
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  disabled={builtinLocked}
-                  onClick={addCustom}
-                  data-testid="tools-advanced-add"
-                >
-                  {t("toolsPermAdvancedAdd")}
-                </Button>
+                <span className="text-[13px] leading-5 text-[var(--text-primary)]">{text}</span>
               </div>
-              {customError ? (
-                <p className="text-[12px] text-[var(--status-danger-fg)]">{customError}</p>
-              ) : null}
-              {customBlocked.length === 0 ? (
-                <p className="text-[12px] text-[var(--text-tertiary)]">{t("toolsPermAdvancedEmpty")}</p>
+            ))}
+          </SettingsGroup>
+          <p className="mt-2 px-1 text-[12px] text-[var(--text-tertiary)]">{t("toolsSmartHint")}</p>
+          {feedback}
+          {pluginError ? (
+            <p className="mt-2 px-1 text-[12px] text-[var(--status-danger-fg)]">{pluginError}</p>
+          ) : null}
+        </section>
+      ) : (
+        <>
+          <label className="bs-settings-input flex items-center gap-2">
+            <Search className="size-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.75} />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t("toolsPermSearchPlaceholder")}
+              aria-label={t("toolsPermSearchPlaceholder")}
+              className="min-w-0 flex-1 bg-transparent outline-none"
+              data-testid="tools-perm-search"
+            />
+          </label>
+
+          <section data-testid="tools-builtin-section">
+            <SectionLabel>{t("toolsPermBuiltinHeading")}</SectionLabel>
+            <p className="mb-2 px-1 text-[12px] text-[var(--text-secondary)]">
+              {t("toolsPermBuiltinDesc")}
+            </p>
+            <SettingsGroup>
+              <SettingsRow
+                title={t("toolsPermGraphicalTitle")}
+                description={t("toolsPermGraphicalDesc")}
+                control={
+                  <Switch
+                    ariaLabel={t("toolsPermGraphicalTitle")}
+                    checked={fields.graphicalAvailable}
+                    disabled={builtinLocked}
+                    onCheckedChange={(checked) =>
+                      applyFields({ ...fields, graphicalAvailable: checked })
+                    }
+                  />
+                }
+              />
+            </SettingsGroup>
+            <SettingsGroup className="mt-3">
+              {renderedBuiltin.length > 0 ? (
+                renderedBuiltin
               ) : (
-                <div className="flex flex-wrap gap-1.5" data-testid="tools-advanced-blocked">
-                  {customBlocked.map((id) => (
-                    <Badge key={id} tone="warning" size="sm">
-                      <span className="inline-flex items-center gap-1 font-mono">
-                        {id}
-                        <button
-                          type="button"
-                          disabled={builtinLocked}
-                          aria-label={tv("toolsPermUnblock", { id })}
-                          onClick={() =>
-                            applyFields({
-                              ...fields,
-                              disabledToolIdentifiers: disabled.filter((x) => x !== id),
-                            })
-                          }
-                          className="cursor-pointer opacity-75 hover:opacity-100"
-                        >
-                          <X className="size-3" strokeWidth={2} />
-                        </button>
-                      </span>
-                    </Badge>
-                  ))}
+                <div className="px-4 py-3.5 text-[12.5px] text-[var(--text-secondary)]">
+                  {t("toolsPermNoMatch")}
                 </div>
               )}
-            </div>
-          ) : null}
-        </SettingsGroup>
-      </section>
+            </SettingsGroup>
+            {feedback}
+          </section>
+
+          <section data-testid="tools-plugin-section">
+            <SectionLabel
+              action={
+                pluginGroups.length > 0 ? (
+                  <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                    <span>{t("toolsPermShowLoading")}</span>
+                    <Switch
+                      size="sm"
+                      ariaLabel={t("toolsPermShowLoading")}
+                      checked={showLoadingMode}
+                      onCheckedChange={setShowLoadingMode}
+                    />
+                  </label>
+                ) : null
+              }
+            >
+              {t("toolsPermPluginHeading")}
+            </SectionLabel>
+            <p className="mb-2 px-1 text-[12px] text-[var(--text-secondary)]">
+              {t("toolsPermPluginDesc")}
+            </p>
+            {showLoadingMode ? (
+              <p className="mb-2 px-1 text-[12px] text-[var(--text-tertiary)]">
+                {tv("toolsPermLoadingDesc", { threshold: pluginTools?.lazyThreshold ?? 20 })}
+              </p>
+            ) : null}
+            {isEnterprise ? (
+              <Banner tone="info" heading={t("readOnly")} className="mb-3">
+                {t("settingsToolsEnterpriseNotice")}
+              </Banner>
+            ) : null}
+            <SettingsGroup>
+              {pluginGroups.length === 0 ? (
+                <div className="px-4 py-3.5 text-[12.5px] text-[var(--text-secondary)]">
+                  {t("toolsPermPluginEmpty")}
+                </div>
+              ) : (
+                renderedPlugin.length > 0 ? (
+                  renderedPlugin
+                ) : (
+                  <div className="px-4 py-3.5 text-[12.5px] text-[var(--text-secondary)]">
+                    {t("toolsPermNoMatch")}
+                  </div>
+                )
+              )}
+            </SettingsGroup>
+            {pluginError ? (
+              <p className="mt-2 px-1 text-[12px] text-[var(--status-danger-fg)]">{pluginError}</p>
+            ) : null}
+          </section>
+
+          <section data-testid="tools-advanced-section">
+            <SectionLabel>{t("toolsPermAdvancedHeading")}</SectionLabel>
+            <SettingsGroup>
+              <button
+                type="button"
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((v) => !v)}
+                className="flex w-full cursor-pointer items-center gap-2 px-4 py-3 text-left"
+                data-testid="tools-advanced-toggle"
+              >
+                {advancedOpen ? (
+                  <ChevronDown className="size-4 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.75} />
+                ) : (
+                  <ChevronRight className="size-4 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.75} />
+                )}
+                <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                  {t("toolsPermAdvancedTitle")}
+                </span>
+                {customBlocked.length > 0 ? (
+                  <Badge tone="warning" size="sm" className="ml-auto">
+                    {customBlocked.length}
+                  </Badge>
+                ) : null}
+              </button>
+              {advancedOpen ? (
+                <div className="space-y-3 px-4 pb-4">
+                  <p className="text-[12px] text-[var(--text-secondary)]">{t("toolsPermAdvancedDesc")}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      aria-label={t("toolsPermAdvancedTitle")}
+                      value={customInput}
+                      disabled={builtinLocked}
+                      onChange={(e) => {
+                        setCustomInput(e.target.value);
+                        setCustomError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addCustom();
+                        }
+                      }}
+                      placeholder={t("toolsPermAdvancedPlaceholder")}
+                      className="bs-settings-input min-w-[220px] flex-1 font-mono"
+                    />
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      disabled={builtinLocked}
+                      onClick={addCustom}
+                      data-testid="tools-advanced-add"
+                    >
+                      {t("toolsPermAdvancedAdd")}
+                    </Button>
+                  </div>
+                  {customError ? (
+                    <p className="text-[12px] text-[var(--status-danger-fg)]">{customError}</p>
+                  ) : null}
+                  {customBlocked.length === 0 ? (
+                    <p className="text-[12px] text-[var(--text-tertiary)]">{t("toolsPermAdvancedEmpty")}</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5" data-testid="tools-advanced-blocked">
+                      {customBlocked.map((id) => (
+                        <Badge key={id} tone="warning" size="sm">
+                          <span className="inline-flex items-center gap-1 font-mono">
+                            {id}
+                            <button
+                              type="button"
+                              disabled={builtinLocked}
+                              aria-label={tv("toolsPermUnblock", { id })}
+                              onClick={() =>
+                                applyFields({
+                                  ...fields,
+                                  disabledToolIdentifiers: disabled.filter((x) => x !== id),
+                                })
+                              }
+                              className="cursor-pointer opacity-75 hover:opacity-100"
+                            >
+                              <X className="size-3" strokeWidth={2} />
+                            </button>
+                          </span>
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : null}
+            </SettingsGroup>
+          </section>
+        </>
+      )}
+
+      <Modal
+        open={confirmSmart}
+        onOpenChange={setConfirmSmart}
+        title={t("toolsSmartConfirmTitle")}
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" size="sm" onClick={() => setConfirmSmart(false)}>
+              {t("cancel")}
+            </Button>
+            <Button variant="primary" size="sm" onClick={restoreSmart} data-testid="tools-smart-confirm">
+              {t("toolsSmartConfirmAction")}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] leading-5 text-[var(--text-secondary)]">
+          {tv(
+            customizedPluginTools.length === 0
+              ? "toolsSmartConfirmBuiltinOnly"
+              : builtinChanges === 0
+                ? "toolsSmartConfirmPluginsOnly"
+                : "toolsSmartConfirmBody",
+            { builtin: builtinChanges, plugins: customizedPluginTools.length },
+          )}
+        </p>
+      </Modal>
     </div>
   );
 }

@@ -77,6 +77,8 @@ const PLUGIN_TOOLS: PluginCenterSnapshot = {
       summary: { en: "Send a text message.", zhCn: "以该 WhatsApp 账号发送文字消息。" },
       description: "Send text as this WhatsApp account.",
       risk: "write",
+      approvalCustomized: false,
+      catalogModeCustomized: false,
     },
     {
       name: "acme:list_open_issues",
@@ -91,6 +93,8 @@ const PLUGIN_TOOLS: PluginCenterSnapshot = {
       summary: null,
       description: "Lists open issues. Supports paging.",
       risk: "read",
+      approvalCustomized: false,
+      catalogModeCustomized: false,
     },
   ],
 };
@@ -102,9 +106,12 @@ function renderTools(
     isEnterprise?: boolean;
     enterprisePaused?: boolean;
     pluginTools?: PluginCenterSnapshot;
+    /** Personal spaces open in smart mode; most tests exercise the full "custom" view. */
+    view?: "smart" | "custom";
+    onPluginToolsChange?: (next: PluginCenterSnapshot) => void;
   } = {},
 ) {
-  return render(
+  const result = render(
     <TooltipProvider>
       <ToolsPermissionsSection
         api={api}
@@ -112,10 +119,16 @@ function renderTools(
         isEnterprise={opts.isEnterprise ?? false}
         enterprisePaused={opts.enterprisePaused ?? false}
         pluginTools={opts.pluginTools ?? PLUGIN_TOOLS}
-        onPluginToolsChange={() => {}}
+        onPluginToolsChange={opts.onPluginToolsChange ?? (() => {})}
       />
     </TooltipProvider>,
   );
+  if (!opts.isEnterprise && (opts.view ?? "custom") === "custom") {
+    fireEvent.click(
+      screen.getByRole("radio", { name: opts.locale === "en-US" ? "Custom" : "自定义" }),
+    );
+  }
+  return result;
 }
 
 describe("Spec 005.3 / 005.4 — Background helper models (Model page)", () => {
@@ -438,6 +451,133 @@ describe("Spec 005.4 — Tools & Permissions page", () => {
     const row = screen.getByTestId("plugin-tool-whatsapp:send_text");
     expect(within(row).queryByRole("radio")).not.toBeInTheDocument();
     expect(within(row).getByText("Ask")).toBeInTheDocument();
+  });
+});
+
+describe("Spec 005.4 — smart mode (personal spaces)", () => {
+  it("opens in smart mode with a plain summary when nothing is customized", async () => {
+    const { api } = taskApi({ executorProfiles: [], graphicalAvailable: true, disabledToolIdentifiers: [] });
+    renderTools(api, { view: "smart" });
+    const summary = await screen.findByTestId("tools-smart-summary");
+    expect(screen.getByRole("radio", { name: "智能（推荐）" })).toBeChecked();
+    expect(within(summary).getByText(/全部 \d+ 项内置能力都可以使用/)).toBeInTheDocument();
+    expect(
+      within(summary).getByText("已连接插件的 2 个工具中，1 个可直接使用，1 个使用前会先征求你同意。"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("tools-perm-search")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("builtin-group-files")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("plugin-group-whatsapp")).not.toBeInTheDocument();
+
+    // Switching to custom with nothing to clear is immediate and back again needs no dialog.
+    fireEvent.click(screen.getByRole("radio", { name: "自定义" }));
+    expect(await screen.findByTestId("builtin-group-files")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: "智能（推荐）" }));
+    expect(screen.queryByTestId("tools-smart-confirm")).not.toBeInTheDocument();
+    expect(screen.getByTestId("tools-smart-summary")).toBeInTheDocument();
+  });
+
+  it("summarizes plugin tools that all run right away without a zero count", async () => {
+    const { api } = taskApi({ executorProfiles: [], graphicalAvailable: true, disabledToolIdentifiers: [] });
+    const readOnly: PluginCenterSnapshot = {
+      ...PLUGIN_TOOLS,
+      tools: PLUGIN_TOOLS.tools.filter((tool) => tool.approval === "allow"),
+    };
+    renderTools(api, { view: "smart", pluginTools: readOnly, locale: "en-US" });
+    expect(
+      await screen.findByText("Every tool from your connected plugins (1) runs right away."),
+    ).toBeInTheDocument();
+  });
+
+  it("opens in custom mode when settings are customized and restores defaults on confirm", async () => {
+    const customized: PluginCenterSnapshot = {
+      ...PLUGIN_TOOLS,
+      tools: PLUGIN_TOOLS.tools.map((tool) =>
+        tool.pluginKey === "whatsapp" ? { ...tool, approval: "block", approvalCustomized: true } : tool,
+      ),
+    };
+    const resetToolPolicies = vi.fn(async () => PLUGIN_TOOLS);
+    const onPluginToolsChange = vi.fn();
+    const { api, updates } = taskApi(
+      {
+        executorProfiles: [QUICK_PROFILE],
+        defaultExecutorProfile: "quick",
+        graphicalAvailable: true,
+        disabledToolIdentifiers: ["SHELL"],
+      },
+      { resetToolPolicies },
+    );
+    renderTools(api, { view: "smart", pluginTools: customized, onPluginToolsChange });
+    await waitFor(() => expect(screen.getByRole("radio", { name: "自定义" })).toBeChecked());
+    expect(screen.getByTestId("builtin-group-files")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "智能（推荐）" }));
+    expect(
+      await screen.findByText(
+        "你在自定义模式下的调整会被清除：1 项内置能力设置和 1 个插件工具设置将恢复为默认。",
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("tools-smart-confirm"));
+
+    await waitFor(() => expect(updates).toHaveLength(1));
+    expect(updates[0]).toEqual({
+      executorProfiles: [QUICK_PROFILE],
+      defaultExecutorProfile: "quick",
+      graphicalAvailable: true,
+      disabledToolIdentifiers: [],
+    });
+    await waitFor(() => expect(resetToolPolicies).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(onPluginToolsChange).toHaveBeenCalledWith(PLUGIN_TOOLS));
+  });
+
+  it("waits for settings before offering smart mode", async () => {
+    let resolve: (cfg: TaskConfiguration) => void = () => {};
+    const getTaskSettings = vi.fn(
+      () =>
+        new Promise<TaskConfiguration>((r) => {
+          resolve = r;
+        }),
+    );
+    const api = { getTaskSettings, updateTaskSettings: vi.fn() } as unknown as WorkspaceApi;
+    renderTools(api, { view: "smart" });
+    expect(screen.getByTestId("tools-perm-loading")).toHaveTextContent("正在读取当前设置…");
+    expect(screen.queryByTestId("tools-smart-summary")).not.toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "智能（推荐）" })).toBeDisabled();
+    resolve({ executorProfiles: [], graphicalAvailable: false, disabledToolIdentifiers: [] });
+    // A customized setting resolves to the custom view, never to an untrue smart summary.
+    await waitFor(() => expect(screen.getByRole("radio", { name: "自定义" })).toBeChecked());
+    expect(screen.queryByTestId("tools-smart-summary")).not.toBeInTheDocument();
+  });
+
+  it("stays on custom and shows the error when restoring defaults fails", async () => {
+    const api = {
+      getTaskSettings: vi.fn(async () => ({
+        executorProfiles: [],
+        graphicalAvailable: true,
+        disabledToolIdentifiers: ["SHELL"],
+      })),
+      updateTaskSettings: vi.fn(async () => {
+        throw new Error("boom");
+      }),
+    } as unknown as WorkspaceApi;
+    renderTools(api, { view: "smart", pluginTools: { plugins: [], lazyThreshold: 20, tools: [] } });
+    await waitFor(() => expect(screen.getByRole("radio", { name: "自定义" })).toBeChecked());
+    fireEvent.click(screen.getByRole("radio", { name: "智能（推荐）" }));
+    expect(
+      await screen.findByText("你在自定义模式下的调整会被清除：1 项内置能力设置将恢复为默认。"),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("tools-smart-confirm"));
+    await waitFor(() =>
+      expect(screen.getByTestId("tools-perm-feedback")).toHaveTextContent("保存失败，已恢复原设置: boom"),
+    );
+    expect(screen.getByRole("radio", { name: "自定义" })).toBeChecked();
+    expect(screen.queryByTestId("tools-smart-summary")).not.toBeInTheDocument();
+  });
+
+  it("keeps the full view without a mode switch in enterprise spaces", async () => {
+    const { api } = taskApi({ executorProfiles: [], graphicalAvailable: true, disabledToolIdentifiers: [] });
+    renderTools(api, { isEnterprise: true });
+    expect(await screen.findByTestId("builtin-group-files")).toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: "智能（推荐）" })).not.toBeInTheDocument();
   });
 });
 

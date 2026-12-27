@@ -3844,8 +3844,24 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   ): Promise<PluginCenterSnapshot> {
     const tool = this.pluginCenter.tools.find((t) => t.name === toolName);
     if (tool) {
-      if (patch.catalogMode) tool.catalogMode = patch.catalogMode;
-      if (patch.approval) tool.approval = patch.approval;
+      if (patch.catalogMode) {
+        tool.catalogMode = patch.catalogMode;
+        tool.catalogModeCustomized = true;
+      }
+      if (patch.approval) {
+        tool.approval = patch.approval;
+        tool.approvalCustomized = true;
+      }
+    }
+    return structuredClone(this.pluginCenter);
+  }
+
+  async resetToolPolicies(): Promise<PluginCenterSnapshot> {
+    for (const tool of this.pluginCenter.tools) {
+      tool.approval = tool.access === "read" || tool.name.startsWith("whatsapp:") ? "allow" : "ask";
+      tool.catalogMode = "auto";
+      tool.approvalCustomized = false;
+      tool.catalogModeCustomized = false;
     }
     return structuredClone(this.pluginCenter);
   }

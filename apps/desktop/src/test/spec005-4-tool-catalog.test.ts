@@ -12,6 +12,7 @@ import {
   visibleBuiltinToolGroups,
 } from "../features/settings/builtinToolCatalog";
 import { humanizeToolName, pluginToolDisplay } from "../features/settings/pluginToolDisplay";
+import { builtinCustomCount, isPluginToolCustomized } from "../features/settings/smartToolMode";
 import { mergeProfileFields, mergeToolFields } from "../features/settings/taskSettingsMerge";
 import type { LazyToolEntry } from "../lib/types";
 
@@ -151,5 +152,50 @@ describe("Spec 005.4 task settings merge", () => {
     expect("defaultExecutorProfile" in out).toBe(false);
     expect(out.graphicalAvailable).toBe(false);
     expect(out.disabledToolIdentifiers).toEqual(["SHELL"]);
+  });
+});
+
+describe("Spec 005.4 smart mode helpers", () => {
+  it("counts built-in deviations from smart mode", () => {
+    expect(builtinCustomCount({ graphicalAvailable: true, disabledToolIdentifiers: [] })).toBe(0);
+    expect(builtinCustomCount({ graphicalAvailable: false, disabledToolIdentifiers: ["SHELL"] })).toBe(2);
+    // Aliases of one switch count once; unknown IDs from "Advanced" count individually.
+    expect(
+      builtinCustomCount({
+        graphicalAvailable: true,
+        disabledToolIdentifiers: ["WEBSEARCH", "WEB_SEARCH", "CUSTOM_X"],
+      }),
+    ).toBe(2);
+  });
+
+  it("uses server flags and falls back to defaults for older servers", () => {
+    const base: LazyToolEntry = {
+      name: "demo:read_docs",
+      source: "MCP",
+      access: "read",
+      catalogMode: "auto",
+      approval: "allow",
+    };
+    expect(isPluginToolCustomized(base)).toBe(false);
+    expect(isPluginToolCustomized({ ...base, approval: "ask" })).toBe(true);
+    expect(isPluginToolCustomized({ ...base, access: "write", approval: "ask" })).toBe(false);
+    expect(isPluginToolCustomized({ ...base, catalogMode: "pin" })).toBe(true);
+    // WhatsApp write tools default to allow on the server, also in the fallback.
+    expect(
+      isPluginToolCustomized({ ...base, name: "whatsapp:send_text", access: "write", approval: "allow" }),
+    ).toBe(false);
+    // WhatsApp write tools default to allow on the server; the flag wins over the fallback.
+    expect(
+      isPluginToolCustomized({
+        ...base,
+        access: "write",
+        approval: "allow",
+        approvalCustomized: false,
+        catalogModeCustomized: false,
+      }),
+    ).toBe(false);
+    expect(isPluginToolCustomized({ ...base, approvalCustomized: true, catalogModeCustomized: false })).toBe(
+      true,
+    );
   });
 });
