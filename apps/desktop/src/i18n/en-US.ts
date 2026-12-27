@@ -1123,7 +1123,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   localDeployEngineManaged: "Managed by BotSeat",
   localDeployEngineAutoDesc: "BotSeat looks for a running Docker engine first, then checks for a managed option.",
   localDeployEngineExternalDesc: "Use the Docker engine already running on this computer.",
-  localDeployEngineManagedDesc: "BotSeat manages the engine using Lima on macOS or WSL2 on Windows.",
+  localDeployEngineManagedDesc: "BotSeat manages the engine using {engine}.",
   localDeployScenarioLabel: "Work scenario",
   localDeployScenarioLightweight: "Lightweight work",
   localDeployScenarioProfessional: "Professional work",

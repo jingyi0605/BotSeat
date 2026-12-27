@@ -16,7 +16,7 @@ import {
   PasswordInput,
   SegmentedControl,
 } from "../../components/ui";
-import { translate, type AppMessageKey } from "../../i18n";
+import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import {
   formatDesktopError,
   hostBridge,
@@ -581,7 +581,11 @@ export function LocalDeployWizard({
                   : [{ value: "managed" as const, label: t("localDeployEngineManaged") }]),
               ]}
             />
-            <p className={descClass}>{t(CONTAINER_ENGINE_DESC[containerEngine])}</p>
+            <p className={descClass}>
+              {translateVars(locale, CONTAINER_ENGINE_DESC[containerEngine], {
+                engine: hostPlatform === "windows" ? "WSL2" : "Lima",
+              })}
+            </p>
           </div>
         )}
 

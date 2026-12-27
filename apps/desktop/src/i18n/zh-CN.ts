@@ -1111,7 +1111,7 @@ export const ZH_CN = {
   localDeployEngineManaged: "由 BotSeat 托管",
   localDeployEngineAutoDesc: "优先使用正在运行的 Docker，找不到时再尝试托管引擎。",
   localDeployEngineExternalDesc: "使用这台电脑上正在运行的 Docker。",
-  localDeployEngineManagedDesc: "由 BotSeat 管理运行引擎，macOS 使用 Lima，Windows 使用 WSL2。",
+  localDeployEngineManagedDesc: "由 BotSeat 使用 {engine} 管理运行引擎。",
   localDeployScenarioLabel: "使用场景",
   localDeployScenarioLightweight: "轻量工作",
   localDeployScenarioProfessional: "专业工作",

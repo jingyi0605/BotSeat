@@ -498,6 +498,8 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
       "Docker",
       "Cloud container",
     ]);
+    fireEvent.click(screen.getByRole("radio", { name: "Managed by BotSeat" }));
+    expect(screen.getByText(/WSL2/)).not.toHaveTextContent(/macOS|Lima/);
     unmount();
     render(<LocalDeployWizard locale="en-US" bridge={bridge} platform="macos" />);
     fireEvent.click(await screen.findByRole("radio", { name: "Professional work" }));
