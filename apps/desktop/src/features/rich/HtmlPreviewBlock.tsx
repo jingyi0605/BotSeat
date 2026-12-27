@@ -27,12 +27,55 @@ const SHELL_READY_TIMEOUT_MS = 4500;
 
 export interface HtmlPreviewBlockProps {
   html: string;
+  /** Optional concise title extracted from the `html-preview` fence header (left-aligned in top bar). */
+  title?: string;
   locale: Locale;
   api?: WorkspaceApi | null;
   bridge?: HostBridge;
   /** Render inside AttachmentPreviewModal fullscreen view (no collapse cap, hides fullscreen button). */
   fullscreen?: boolean;
   onOpenFullscreen?: (doc: PreviewDocumentTarget) => void;
+}
+
+const GENERIC_HTML_TITLES = new Set([
+  "document",
+  "untitled",
+  "untitled document",
+  "page",
+  "index",
+  "preview",
+  "html preview",
+  "html 预览",
+  "html预览",
+  "html 组件",
+  "html组件",
+  "botseat html preview shell",
+]);
+
+function decodeBasicHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'");
+}
+
+/** Resolves a display title for the HTML card toolbar, or empty string when none was generated. */
+export function resolveHtmlPreviewTitle(explicitTitle?: string, html?: string): string {
+  const fromProp = explicitTitle?.replace(/\s+/g, " ").trim() ?? "";
+  if (fromProp) return fromProp;
+  if (!html) return "";
+  const match = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  if (!match) return "";
+  const candidate = decodeBasicHtmlEntities(match[1] ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!candidate || GENERIC_HTML_TITLES.has(candidate.toLowerCase())) {
+    return "";
+  }
+  return candidate;
 }
 
 export function isAllowedHttpUrl(raw: unknown): raw is string {
@@ -110,6 +153,7 @@ export const HtmlPreviewBlock: React.FC<HtmlPreviewBlockProps> = (props) => (
 
 const HtmlPreviewBlockInner: React.FC<HtmlPreviewBlockProps> = ({
   html,
+  title,
   locale,
   api,
   bridge = hostBridge,
@@ -208,11 +252,13 @@ const HtmlPreviewBlockInner: React.FC<HtmlPreviewBlockProps> = ({
     }
   };
 
+  const displayTitle = React.useMemo(() => resolveHtmlPreviewTitle(title, html), [title, html]);
+
   const handleOpenFullscreen = () => {
     if (!onOpenFullscreen) return;
     onOpenFullscreen({
       id: `html-preview-${Date.now()}`,
-      name: `preview-${formatTimestampForFilename()}.html`,
+      name: displayTitle || `preview-${formatTimestampForFilename()}.html`,
       mimeType: "text/html",
       htmlSource: html,
       textContent: html,
@@ -261,14 +307,25 @@ const HtmlPreviewBlockInner: React.FC<HtmlPreviewBlockProps> = ({
     ? translateRich(locale, "richCopied")
     : translateRich(locale, "richCopySource");
 
+  const accessibleTitle = displayTitle || translateRich(locale, "richHtmlTitle");
+
   return (
     <section
       className="bs-rich-card bs-html-card"
       data-testid="rich-html-preview-block"
       data-fullscreen={fullscreen ? "true" : undefined}
-      aria-label={translateRich(locale, "richHtmlTitle")}
+      aria-label={accessibleTitle}
     >
-      <div className="bs-html-toolbar" role="toolbar" aria-label={translateRich(locale, "richHtmlTitle")}>
+      <div className="bs-html-toolbar" role="toolbar" aria-label={accessibleTitle}>
+        {!fullscreen && displayTitle && (
+          <span
+            className="bs-html-toolbar-title"
+            title={displayTitle}
+            data-testid="html-preview-title"
+          >
+            {displayTitle}
+          </span>
+        )}
         <div className="bs-html-toolbar-actions">
           {needsExpandToggle && !showSource && !shellUnavailable && (
             <button
@@ -372,17 +429,40 @@ const HtmlPreviewBlockInner: React.FC<HtmlPreviewBlockProps> = ({
         <div
           className="bs-html-frame-wrap"
           data-collapsed={needsExpandToggle && !expanded ? "true" : undefined}
+          data-loading={!shellReady ? "true" : undefined}
           style={{
             height: `${visibleHeight}px`,
             overflowY: contentHeight >= EXPANDED_MAX_HEIGHT || (expanded && contentHeight > EXPANDED_MAX_HEIGHT) ? "auto" : "hidden",
           }}
         >
+          {!shellReady && (
+            <div
+              className="bs-html-loading-overlay"
+              role="status"
+              aria-live="polite"
+              aria-busy="true"
+              data-testid="html-preview-loading"
+            >
+              <div className="bs-rich-skeleton-status">
+                <span className="bs-rich-skeleton-spinner" aria-hidden="true" />
+                <span className="bs-rich-skeleton-label">
+                  {translateRich(locale, "richSkeletonHtml")}
+                </span>
+              </div>
+              <div className="bs-rich-skeleton-stage-head" aria-hidden="true">
+                <span className="bs-rich-skeleton-bar title" />
+                <span className="bs-rich-skeleton-bar short" />
+              </div>
+              <div className="bs-rich-skeleton-canvas" aria-hidden="true" />
+            </div>
+          )}
           <iframe
             ref={iframeRef}
             src={shellUrl}
             sandbox="allow-scripts"
-            title={translateRich(locale, "richHtmlTitle")}
+            title={accessibleTitle}
             className="bs-html-iframe"
+            data-ready={shellReady ? "true" : "false"}
             style={{ height: `${Math.max(visibleHeight, contentHeight)}px` }}
             data-testid="html-preview-iframe"
           />

@@ -7,11 +7,8 @@ import type { WorkspaceApi } from "../../lib/api-client";
 import { hostBridge, type HostBridge } from "../../lib/host-bridge";
 import type { AppearanceMode, Locale } from "../../lib/theme";
 import type { PreviewDocumentTarget } from "../../lib/types";
-import type { RichSkeletonKind } from "../rich/RichBlockSkeleton";
+import { RichBlockSkeleton, type RichSkeletonKind } from "../rich/RichBlockSkeleton";
 
-const LazyRichBlockSkeleton = lazyWithRetry(() =>
-  import("../rich/RichBlockSkeleton").then((m) => ({ default: m.RichBlockSkeleton })),
-);
 const LazyChartBlock = lazyWithRetry(() =>
   import("../rich/ChartBlock").then((m) => ({ default: m.ChartBlock })),
 );
@@ -121,7 +118,7 @@ export type RichSegment =
   | { kind: "math"; tex: string; closed: boolean }
   | { kind: "mermaid"; chart: string; closed: boolean }
   | { kind: "code"; lang: string; code: string; closed: boolean }
-  | { kind: "rich"; richKind: RichSkeletonKind; code: string; closed: boolean };
+  | { kind: "rich"; richKind: RichSkeletonKind; code: string; closed: boolean; title?: string };
 
 const RICH_LANGS: ReadonlySet<string> = new Set<RichSkeletonKind>([
   "chart",
@@ -137,6 +134,24 @@ function parseOpeningFence(line: string): { char: string; len: number; info: str
   const info = (m[3] ?? "").trim();
   if (char === "`" && info.includes("`")) return null;
   return { char, len: fence.length, info };
+}
+
+/** Extracts optional title metadata from a rich fence info string (e.g. `html-preview title="Title"`). */
+export function parseRichFenceTitle(info: string): string | undefined {
+  const rest = info.trim().replace(/^\S+/, "").trim();
+  if (!rest) return undefined;
+  const quoted = rest.match(/(?:^|\s)title\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+  if (quoted) {
+    const value = (quoted[1] ?? quoted[2] ?? "").replace(/\s+/g, " ").trim();
+    return value || undefined;
+  }
+  const unquoted = rest.match(/(?:^|\s)title\s*=\s*(.+)$/i);
+  if (unquoted) {
+    const value = (unquoted[1] ?? "").replace(/\s+/g, " ").trim();
+    return value || undefined;
+  }
+  const bare = rest.replace(/^["']|["']$/g, "").replace(/\s+/g, " ").trim();
+  return bare || undefined;
 }
 
 function isClosingFence(line: string, char: string, minLen: number): boolean {
@@ -394,11 +409,13 @@ export function splitRichSegments(source: string): RichSegment[] {
 
       if (RICH_LANGS.has(lang)) {
         flushPlain();
+        const title = lang === "html-preview" ? parseRichFenceTitle(open.info) : undefined;
         segments.push({
           kind: "rich",
           richKind: lang as RichSkeletonKind,
           code: buf.join("\n"),
           closed,
+          ...(title ? { title } : {}),
         });
       } else if (lang === "mermaid") {
         flushPlain();
@@ -827,20 +844,12 @@ export function RichMarkdown({
           if (!seg.closed) {
             if (streaming) {
               return (
-                <Suspense
+                <RichBlockSkeleton
                   key={`rich-skel-${idx}`}
-                  fallback={
-                    <div
-                      className="bs-rich-skeleton"
-                      role="status"
-                      aria-live="polite"
-                      data-testid="rich-block-skeleton"
-                      data-block-kind={seg.richKind}
-                    />
-                  }
-                >
-                  <LazyRichBlockSkeleton kind={seg.richKind} locale={locale} />
-                </Suspense>
+                  kind={seg.richKind}
+                  locale={locale}
+                  title={seg.title}
+                />
               );
             }
             return (
@@ -853,20 +862,8 @@ export function RichMarkdown({
               />
             );
           }
-          const richSkeletonFallback = (kind: RichSkeletonKind) => (
-            <Suspense
-              fallback={
-                <div
-                  className="bs-rich-skeleton"
-                  role="status"
-                  aria-live="polite"
-                  data-testid="rich-block-skeleton"
-                  data-block-kind={kind}
-                />
-              }
-            >
-              <LazyRichBlockSkeleton kind={kind} locale={locale} />
-            </Suspense>
+          const richSkeletonFallback = (kind: RichSkeletonKind, title?: string) => (
+            <RichBlockSkeleton kind={kind} locale={locale} title={title} />
           );
           if (seg.richKind === "chart") {
             return (
@@ -883,9 +880,10 @@ export function RichMarkdown({
             );
           }
           return (
-            <Suspense key={`html-${idx}`} fallback={richSkeletonFallback("html-preview")}>
+            <Suspense key={`html-${idx}`} fallback={richSkeletonFallback("html-preview", seg.title)}>
               <LazyHtmlPreviewBlock
                 html={seg.code}
+                title={seg.title}
                 locale={locale}
                 api={api}
                 bridge={bridge}
