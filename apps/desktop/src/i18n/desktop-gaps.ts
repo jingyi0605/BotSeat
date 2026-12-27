@@ -29,8 +29,8 @@ export const GAPS_ZH_CN = {
   settingsGaugeConnecting: "连接中…",
   settingsGaugeFootnote: "宿主机 / 虚拟机的 CPU 与内存 · BotSeat 数据盘",
   // Box display
-  settingsBoxDisplayWidth: "Box 显示宽度",
-  settingsBoxDisplayHeight: "Box 显示高度",
+  settingsBoxDisplayWidth: "虚拟电脑显示宽度",
+  settingsBoxDisplayHeight: "虚拟电脑显示高度",
   // Plugin center: develop & sources
   pcNavDevelop: "开发插件",
   pcDevelopDesc: "加载插件包、预览配置、测试安装并导出给他人。草稿与已安装插件互不影响。",
@@ -171,8 +171,8 @@ export const GAPS_EN_US: Record<GapsMessageKey, string> = {
   settingsGaugeEvery5s: "Every 5 seconds",
   settingsGaugeConnecting: "Connecting…",
   settingsGaugeFootnote: "Host/VM CPU & RAM · BotSeat data disk",
-  settingsBoxDisplayWidth: "Box display width",
-  settingsBoxDisplayHeight: "Box display height",
+  settingsBoxDisplayWidth: "Virtual computer display width",
+  settingsBoxDisplayHeight: "Virtual computer display height",
   pcNavDevelop: "Develop plugins",
   pcDevelopDesc:
     "Import a plugin archive, inspect its setup form, trial-install it locally, and package a shareable bundle. Drafts stay isolated from installed plugins.",

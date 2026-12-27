@@ -36,6 +36,7 @@ import { ACCEPTED_AVATAR_TYPES, MAX_DISPLAY_NAME_CHARS, useUserProfile } from ".
 import { UserAvatar } from "../../components/brand/UserAvatar";
 import { useOptionalAuth } from "../../stores/auth";
 import { LocationSharingRow } from "./LocationSharingRow";
+import { DesktopAutostartRows } from "./DesktopAutostartRows";
 import { useOptionalWorkspace } from "../../stores/workspace";
 
 import { AccountPreferenceContext } from "../../lib/account-preferences";
@@ -1044,6 +1045,7 @@ export function GeneralSection({
       {/* System & Microphone */}
       <SectionLabel>{t("settingsSectionSystem")}</SectionLabel>
       <SettingsGroup>
+        {!isHostedWeb ? <DesktopAutostartRows bridge={bridge} locale={locale} /> : null}
         <SettingsRow
           stackControl
           anchor="microphone"

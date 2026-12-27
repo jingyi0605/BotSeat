@@ -19,7 +19,6 @@ import {
   parseMessageReactions,
 } from "../features/chat/MessageReactions";
 import { ServerActivityRow } from "../features/settings/ServerActivityRow";
-import { BoxDisplayRow } from "../features/settings/BoxDisplayRow";
 import { LocationSharingRow } from "../features/settings/LocationSharingRow";
 import { ExternalCalendarOverlayRow } from "../features/settings/ExternalCalendarOverlayRow";
 import { createPluginTemplate } from "../features/plugins/PluginStudio";
@@ -326,7 +325,7 @@ describe("Spec 012.1 — Message emoji reactions", () => {
   });
 });
 
-describe("Spec 012.1 — ServerActivityRow & BoxDisplayRow", () => {
+describe("Spec 012.1 — ServerActivityRow", () => {
   it("renders CPU/RAM/Disk usage with server telemetry values", async () => {
     const api = {
       getSystemActivity: vi.fn().mockResolvedValue({
@@ -392,63 +391,6 @@ describe("Spec 012.1 — ServerActivityRow & BoxDisplayRow", () => {
     );
     expect(await screen.findByText(/Couldn't load/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
-  });
-
-  it("loads and saves Box display dimensions", async () => {
-    const api = {
-      getComputerDisplay: vi.fn().mockResolvedValue({
-        width: 1280,
-        height: 800,
-      }),
-      saveComputerDisplay: vi.fn().mockResolvedValue({
-        width: 1920,
-        height: 1080,
-      }),
-    } as unknown as WorkspaceApi;
-
-    render(
-      <TooltipProvider>
-        <BoxDisplayRow api={api} locale="en-US" />
-      </TooltipProvider>,
-    );
-    const widthInput = await screen.findByLabelText(GAPS_EN_US.settingsBoxDisplayWidth);
-    const heightInput = screen.getByLabelText(GAPS_EN_US.settingsBoxDisplayHeight);
-    await waitFor(() => {
-      expect((widthInput as HTMLInputElement).value).toBe("1280");
-      expect((heightInput as HTMLInputElement).value).toBe("800");
-    });
-
-    fireEvent.change(widthInput, { target: { value: "1920" } });
-    fireEvent.change(heightInput, { target: { value: "1080" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save display" }));
-    await waitFor(() => {
-      expect(api.saveComputerDisplay).toHaveBeenCalledWith({
-        width: 1920,
-        height: 1080,
-      });
-    });
-  });
-});
-
-describe("Spec 012.1 — BoxDisplayRow load failure", () => {
-  it("does not show a placeholder resolution and blocks saving when the read fails", async () => {
-    const api = {
-      getComputerDisplay: vi.fn().mockRejectedValue(new Error("offline")),
-      saveComputerDisplay: vi.fn(),
-    } as unknown as WorkspaceApi;
-
-    render(
-      <TooltipProvider>
-        <BoxDisplayRow api={api} locale="en-US" />
-      </TooltipProvider>,
-    );
-    expect(await screen.findByRole("alert")).toBeTruthy();
-    const widthInput = screen.getByLabelText(GAPS_EN_US.settingsBoxDisplayWidth) as HTMLInputElement;
-    expect(widthInput.value).toBe("");
-    expect(widthInput.disabled).toBe(true);
-    expect(screen.queryByRole("button", { name: "Save display" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
-    expect(api.saveComputerDisplay).not.toHaveBeenCalled();
   });
 });
 

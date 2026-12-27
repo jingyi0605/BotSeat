@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowLeftRight,
   Download,
   FileText,
   MoreHorizontal,
@@ -29,7 +28,6 @@ import {
   formatDesktopError,
   hostBridge,
   type CliCommandOutcome,
-  type DesktopAutostartStatusView,
   type HostBridge,
   type LocalDeployStatusView,
 } from "../../lib/host-bridge";
@@ -43,6 +41,7 @@ import {
   componentLabelKey,
   describeHostError,
   formatBytesShort,
+  isLocalDeploymentPhase,
   isLoopbackHost,
   isManagedPhase,
   normalizeStackState,
@@ -68,8 +67,6 @@ export interface LocalServicesPanelProps {
   bridge?: HostBridge;
   /** Opens the local deploy wizard. */
   onDeploy?: () => void;
-  /** Opens the server switcher (offered in the overflow menu when connected to another server). */
-  onSwitchServer?: () => void;
 }
 
 interface ContainerMetricItem {
@@ -103,7 +100,6 @@ export function LocalServicesPanel({
   initialPanel = null,
   bridge = hostBridge,
   onDeploy,
-  onSwitchServer,
 }: LocalServicesPanelProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const tv = (key: AppMessageKey, vars: Record<string, string | number>) =>
@@ -118,11 +114,6 @@ export function LocalServicesPanel({
   const [totalDiskBytes, setTotalDiskBytes] = useState<number | null>(null);
   const [autostart, setAutostart] = useState<boolean | null>(null);
   const [autostartSupported, setAutostartSupported] = useState(true);
-  const [desktopAutostart, setDesktopAutostart] = useState<DesktopAutostartStatusView>({
-    enabled: false,
-    minimizedToTray: false,
-    supported: false,
-  });
   const [stopOnQuit, setStopOnQuit] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -150,16 +141,14 @@ export function LocalServicesPanel({
     setRefreshing(true);
     try {
       let deployError: unknown = null;
-      const [st, bgPrefs, deskAuto] = await Promise.all([
+      const [st, bgPrefs] = await Promise.all([
         bridge.localDeployStatus?.().catch((err: unknown) => {
           deployError = err ?? new Error("localDeployStatus failed");
           return null;
         }) ?? Promise.resolve(null),
         bridge.backgroundPrefsGet?.().catch(() => null) ?? Promise.resolve(null),
-        bridge.desktopAutostartGet?.().catch(() => null) ?? Promise.resolve(null),
       ]);
       if (bgPrefs) setStopOnQuit(bgPrefs.stopServiceOnQuit);
-      if (deskAuto) setDesktopAutostart(deskAuto);
       setDeployStatus(st);
 
       if (!isLoopbackHost(serverUrl)) return;
@@ -310,27 +299,10 @@ export function LocalServicesPanel({
     }
   };
 
-  // Connected to a remote server: only offer to set up BotSeat on this computer.
-  if (!loopback) {
-    return (
-      <section data-testid="local-services-nonlocal" data-settings-anchor="local-services">
-        <SectionLabel>{t("localServicesSectionLabel")}</SectionLabel>
-        <SettingsGroup>
-          <SettingsRow
-            title={t("localServicesRemoteTitle")}
-            description={t("localServicesDescRemote")}
-            control={
-              onDeploy ? (
-                <Button variant="secondary" size="xs" onClick={onDeploy}>
-                  {t("localServicesDeployBtn")}
-                </Button>
-              ) : null
-            }
-          />
-        </SettingsGroup>
-      </section>
-    );
-  }
+  // Only a BotSeat deployed on this computer (installed, and the app is connected to its loopback
+  // address and port) gets this section. Remote servers, other local ports and computers without
+  // an installation see nothing here; deploying is offered by the sign-in flow (Switch server).
+  if (!loopback || !isLocalDeploymentPhase(phase)) return null;
 
   const tone = phaseTone(phase);
   const descKey = PHASE_DESC_KEY[phase];
@@ -347,12 +319,7 @@ export function LocalServicesPanel({
     (svc) => metricsByService.get(svc)?.state === "running",
   ).length;
 
-  let description: string | null = null;
-  if (phase === "port-mismatch") {
-    description = tv("localServicesDescPortMismatch", { port: managedPort });
-  } else if (descKey) {
-    description = t(descKey);
-  }
+  const description: string | null = descKey ? t(descKey) : null;
   const disk = formatBytesShort(totalDiskBytes);
   const statusTip = [
     disk ? tv("localServicesDiskUsage", { size: disk }) : null,
@@ -398,10 +365,10 @@ export function LocalServicesPanel({
         {t("settingsServerRetryBtn")}
       </Button>
     );
-  } else if ((phase === "not-installed" || phase === "cli-missing") && onDeploy) {
+  } else if (phase === "cli-missing" && onDeploy) {
     primaryControl = (
       <Button variant="secondary" size="xs" onClick={onDeploy}>
-        {phase === "cli-missing" ? t("localServicesReinstallBtn") : t("localServicesDeployBtn")}
+        {t("localServicesReinstallBtn")}
       </Button>
     );
   }
@@ -419,13 +386,16 @@ export function LocalServicesPanel({
         </IconButton>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-[200px]">
-        <DropdownMenuItem
-          icon={<RefreshCw strokeWidth={1.75} />}
-          disabled={refreshing}
-          onSelect={() => void refreshAll()}
-        >
-          {t("localServicesRefreshBtn")}
-        </DropdownMenuItem>
+        {/* Never repeat the primary button's action in the menu. */}
+        {phase !== "unreachable" ? (
+          <DropdownMenuItem
+            icon={<RefreshCw strokeWidth={1.75} />}
+            disabled={refreshing}
+            onSelect={() => void refreshAll()}
+          >
+            {t("localServicesRefreshBtn")}
+          </DropdownMenuItem>
+        ) : null}
         {managed ? (
           <>
             <DropdownMenuItem
@@ -450,16 +420,9 @@ export function LocalServicesPanel({
             </DropdownMenuItem>
           </>
         ) : null}
-        {phase === "port-mismatch" && onSwitchServer ? (
-          <DropdownMenuItem icon={<ArrowLeftRight strokeWidth={1.75} />} onSelect={onSwitchServer}>
-            {t("switchServer")}
-          </DropdownMenuItem>
-        ) : null}
-        {onDeploy ? (
+        {onDeploy && phase !== "cli-missing" ? (
           <DropdownMenuItem icon={<Download strokeWidth={1.75} />} onSelect={onDeploy}>
-            {deployStatus?.installed
-              ? t("localServicesReinstallBtn")
-              : t("settingsServerLocalDeployBtn")}
+            {t("localServicesReinstallBtn")}
           </DropdownMenuItem>
         ) : null}
         {managed ? (
@@ -560,48 +523,6 @@ export function LocalServicesPanel({
                   />
                 }
               />
-            </>
-          ) : null}
-
-          {desktopAutostart.supported ? (
-            <>
-              <SettingsRow
-                title={t("localServicesDesktopAutostartLabel")}
-                control={
-                  <Switch
-                    checked={desktopAutostart.enabled}
-                    ariaLabel={t("localServicesDesktopAutostartLabel")}
-                    onCheckedChange={(checked) => {
-                      void bridge
-                        .desktopAutostartSet?.(checked, desktopAutostart.minimizedToTray)
-                        .then((next) => next && setDesktopAutostart(next))
-                        .catch((err) => setError(formatDesktopError(err)));
-                    }}
-                  />
-                }
-              />
-              {desktopAutostart.enabled ? (
-                <SettingsRow
-                  className="pl-4"
-                  title={
-                    <span className="font-normal text-[var(--text-secondary)]">
-                      {t("localServicesDesktopAutostartMinLabel")}
-                    </span>
-                  }
-                  control={
-                    <Switch
-                      checked={desktopAutostart.minimizedToTray}
-                      ariaLabel={t("localServicesDesktopAutostartMinLabel")}
-                      onCheckedChange={(min) => {
-                        void bridge
-                          .desktopAutostartSet?.(desktopAutostart.enabled, min)
-                          .then((next) => next && setDesktopAutostart(next))
-                          .catch((err) => setError(formatDesktopError(err)));
-                      }}
-                    />
-                  }
-                />
-              ) : null}
             </>
           ) : null}
 

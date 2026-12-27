@@ -103,4 +103,36 @@ describe("Settings → Server", () => {
     fireEvent.click(within(devices).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
   });
+
+  it("adds a computer by bridge address from Devices and reports failures inline", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const register = vi
+      .spyOn(api, "registerManualMachine")
+      .mockRejectedValueOnce(new Error("bridge unreachable"));
+    renderServer(api);
+
+    const devices = screen.getByTestId("settings-server-devices");
+    expect(within(devices).queryByLabelText("Computer bridge address")).toBeNull();
+    fireEvent.click(within(devices).getByRole("button", { name: "Add manually" }));
+    const input = within(devices).getByLabelText("Computer bridge address");
+    fireEvent.change(input, { target: { value: "http://lab.local:9100" } });
+    fireEvent.click(within(devices).getByRole("button", { name: "Add" }));
+    expect(await within(devices).findByText("bridge unreachable")).toBeTruthy();
+
+    fireEvent.click(within(devices).getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(register).toHaveBeenCalledTimes(2));
+    expect(await within(devices).findByText("Added.")).toBeTruthy();
+    expect(await within(devices).findByText("lab.local:9100")).toBeTruthy();
+  });
+
+  it("has no Advanced section and no server-level virtual computer resolution", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const display = vi.spyOn(api, "getComputerDisplay");
+    renderServer(api);
+    await screen.findByText("MacBook Pro (Demo)");
+    expect(screen.queryByTestId("settings-server-advanced")).toBeNull();
+    expect(screen.queryByText("Advanced")).toBeNull();
+    expect(screen.queryByText(/resolution|Box/i)).toBeNull();
+    expect(display).not.toHaveBeenCalled();
+  });
 });

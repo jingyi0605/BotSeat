@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Monitor, Smartphone, Trash2 } from "lucide-react";
+import { Monitor, Plus, Smartphone, Trash2 } from "lucide-react";
 import { Banner, Button, IconButton, Modal, Select, Switch, Tooltip } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import { BotSeatApiError, type WorkspaceApi } from "../../lib/api-client";
@@ -12,20 +12,12 @@ import type {
   SettingsWorkspaceSnapshot,
   SystemVersionView,
 } from "../../lib/types";
-import { BoxDisplayRow } from "./BoxDisplayRow";
 import { LocalDeployWizard } from "./LocalDeployWizard";
 import { LocalServicesPanel } from "./LocalServicesPanel";
 import { describeHostError } from "./localServiceState";
 import { ServerActivityRow } from "./ServerActivityRow";
 import type { SettingsTabId } from "./settingsNavigation";
-import {
-  SectionLabel,
-  SettingsDisclosure,
-  SettingsGroup,
-  SettingsIntro,
-  SettingsRow,
-  StatusLabel,
-} from "./SettingsUi";
+import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow, StatusLabel } from "./SettingsUi";
 
 const SANDBOX_MODES: SandboxMode[] = [
   "none",
@@ -112,6 +104,7 @@ export function ServerSection({
   const [localBridgeStatus, setLocalBridgeStatus] = useState<DesktopHostBridgeStatusView | null>(
     null,
   );
+  const [manualBridgeOpen, setManualBridgeOpen] = useState(false);
   const [manualBridgeDraft, setManualBridgeDraft] = useState("");
   const [manualBridgeBusy, setManualBridgeBusy] = useState(false);
   const [manualBridgeError, setManualBridgeError] = useState<string | null>(null);
@@ -353,7 +346,8 @@ export function ServerSection({
         </SettingsGroup>
       </section>
 
-      {/* 2. This computer: local service, performance, proxy and remote access (personal desktop only) */}
+      {/* 2. This computer: local service, performance, proxy and remote access. LocalServicesPanel
+          renders only when connected to a BotSeat deployed on this computer. */}
       {!isHostedWeb && !isEnterprise ? (
         deployOpen ? (
           <div data-settings-anchor="local-services">
@@ -371,7 +365,6 @@ export function ServerSection({
             initialPanel={initialPanel}
             bridge={bridge}
             onDeploy={() => setDeployOpen(true)}
-            onSwitchServer={onSwitchServer}
           />
         )
       ) : null}
@@ -434,26 +427,44 @@ export function ServerSection({
       <section data-testid="settings-server-devices">
         <SectionLabel
           action={
-            machines.some((m) => !m.connected) ? (
-              <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5">
+              {machines.some((m) => !m.connected) ? (
+                <>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={machinesBusy || !api?.cleanupMachines}
+                    onClick={() => runMachineAction(() => api!.cleanupMachines!("duplicates"))}
+                  >
+                    {t("settingsServerDevicesRemoveDuplicates")}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={machinesBusy || !api?.cleanupMachines}
+                    onClick={() => runMachineAction(() => api!.cleanupMachines!("offline"))}
+                  >
+                    {t("settingsServerDevicesRemoveOffline")}
+                  </Button>
+                </>
+              ) : null}
+              {api?.registerManualMachine ? (
                 <Button
                   variant="ghost"
                   size="xs"
-                  disabled={machinesBusy || !api?.cleanupMachines}
-                  onClick={() => runMachineAction(() => api!.cleanupMachines!("duplicates"))}
+                  leftIcon={<Plus strokeWidth={1.75} />}
+                  aria-expanded={manualBridgeOpen}
+                  data-testid="settings-server-manual-add"
+                  onClick={() => {
+                    setManualBridgeOpen((v) => !v);
+                    setManualBridgeError(null);
+                    setManualBridgeSaved(false);
+                  }}
                 >
-                  {t("settingsServerDevicesRemoveDuplicates")}
+                  {t("settingsServerManualAddBtn")}
                 </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  disabled={machinesBusy || !api?.cleanupMachines}
-                  onClick={() => runMachineAction(() => api!.cleanupMachines!("offline"))}
-                >
-                  {t("settingsServerDevicesRemoveOffline")}
-                </Button>
-              </div>
-            ) : null
+              ) : null}
+            </div>
           }
         >
           {t("settingsServerDevicesSection")}
@@ -555,24 +566,10 @@ export function ServerSection({
               );
             })
           )}
-          {machinesError && machinesState !== "error" ? (
-            <div className="pb-3">
-              <Banner tone="danger">{machinesError}</Banner>
-            </div>
-          ) : null}
-        </SettingsGroup>
-      </section>
-
-      {/* 5. Advanced (manual bridge URL & Box display), collapsed by default */}
-      <section data-testid="settings-server-advanced">
-        <SettingsGroup>
-          <SettingsDisclosure
-            title={t("settingsServerAdvancedSection")}
-            summary={t("settingsServerAdvancedSummary")}
-            testId="settings-server-advanced"
-          >
+          {manualBridgeOpen && api?.registerManualMachine ? (
             <SettingsRow
               stackControl
+              anchor="manual-bridge"
               title={t("settingsServerManualBridgeTitle")}
               tip={t("settingsServerManualBridgeDesc")}
               description={
@@ -581,13 +578,15 @@ export function ServerSection({
                     {manualBridgeError}
                   </span>
                 ) : manualBridgeSaved ? (
-                  t("settingsSavedFeedback")
+                  <span role="status" className="text-[var(--status-success-fg)]">
+                    {t("settingsServerManualAdded")}
+                  </span>
                 ) : undefined
               }
-              locale={locale}
               control={
                 <form
-                  className="flex items-center gap-2"
+                  className="flex items-center gap-1.5"
+                  data-testid="settings-server-manual-form"
                   onSubmit={(e) => {
                     e.preventDefault();
                     const trimmed = manualBridgeDraft.trim();
@@ -609,6 +608,7 @@ export function ServerSection({
                   <input
                     aria-label={t("settingsServerManualBridgeTitle")}
                     type="url"
+                    autoFocus
                     value={manualBridgeDraft}
                     onChange={(e) => {
                       setManualBridgeDraft(e.target.value);
@@ -623,15 +623,32 @@ export function ServerSection({
                     variant="secondary"
                     size="xs"
                     loading={manualBridgeBusy}
-                    disabled={!manualBridgeDraft.trim() || !api?.registerManualMachine}
+                    disabled={!manualBridgeDraft.trim()}
                   >
-                    {t("settingsSaveBtn")}
+                    {t("settingsServerManualAddSubmit")}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => {
+                      setManualBridgeOpen(false);
+                      setManualBridgeDraft("");
+                      setManualBridgeError(null);
+                      setManualBridgeSaved(false);
+                    }}
+                  >
+                    {t("cancel")}
                   </Button>
                 </form>
               }
             />
-            <BoxDisplayRow api={api} locale={locale} />
-          </SettingsDisclosure>
+          ) : null}
+          {machinesError && machinesState !== "error" ? (
+            <div className="pb-3">
+              <Banner tone="danger">{machinesError}</Banner>
+            </div>
+          ) : null}
         </SettingsGroup>
       </section>
 

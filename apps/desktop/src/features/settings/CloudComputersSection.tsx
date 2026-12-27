@@ -613,7 +613,7 @@ function BoxDisplayResolutionForm({
           <div className="flex flex-wrap items-center gap-2 text-[13px] text-[var(--text-primary)]">
             <span className="mr-auto">{t("settingsCloudBoxDisplayTitle")}</span>
             <input
-              aria-label="Box display width"
+              aria-label={t("settingsBoxDisplayWidth")}
               className="bs-settings-input w-20 text-center tabular-nums"
               type="number"
               min={640}
@@ -629,7 +629,7 @@ function BoxDisplayResolutionForm({
               ×
             </span>
             <input
-              aria-label="Box display height"
+              aria-label={t("settingsBoxDisplayHeight")}
               className="bs-settings-input w-20 text-center tabular-nums"
               type="number"
               min={480}

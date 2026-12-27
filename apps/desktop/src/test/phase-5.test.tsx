@@ -561,6 +561,7 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
         isEnterprise={false}
         locale="zh-CN"
         bridge={bridge}
+        onDeploy={vi.fn()}
       />,
     );
     await waitFor(() =>
@@ -570,34 +571,50 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     expect(screen.getByRole("button", { name: /deploy status timed out/ })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     await waitFor(() => expect(bridge.localDeployStatus).toHaveBeenCalledTimes(2));
+    // The overflow menu never repeats the primary button's action.
+    openMoreMenu();
+    expect(await screen.findByRole("menuitem", { name: /重新部署/ })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: /刷新状态/ })).toBeNull();
   });
 
-  it("explains why the service can't be managed instead of failing silently", async () => {
-    const onSwitchServer = vi.fn();
-    const onDeploy = vi.fn();
-    const bridge = createMockBridge();
-    const { unmount } = render(
+  it("shows the local service section only for a BotSeat deployed on this computer", async () => {
+    // Installed, and connected to its own loopback address and port: shown.
+    const installed = createMockBridge();
+    const shown = render(
+      <LocalServicesPanel
+        serverUrl="http://127.0.0.1:8787"
+        isEnterprise={false}
+        locale="en-US"
+        bridge={installed}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("local-services-status")).toHaveTextContent("Running"),
+    );
+    expect(screen.getByRole("switch", { name: "Start the local service at login" })).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "Stop the local service when quitting BotSeat" })).toBeTruthy();
+    // The desktop-app preference moved to Settings → General.
+    expect(screen.queryByRole("switch", { name: "Open BotSeat at login" })).toBeNull();
+    shown.unmount();
+
+    // Installed, but the app is connected to another local port: hidden entirely.
+    const mismatch = createMockBridge();
+    const second = render(
       <LocalServicesPanel
         serverUrl="http://127.0.0.1:5175"
         isEnterprise={false}
         locale="en-US"
-        bridge={bridge}
-        onSwitchServer={onSwitchServer}
-        onDeploy={onDeploy}
+        bridge={mismatch}
+        onDeploy={vi.fn()}
       />,
     );
-    await waitFor(() =>
-      expect(screen.getByTestId("local-services-status")).toHaveTextContent("Not connected"),
-    );
-    expect(screen.getByText(/port 8787/)).toBeTruthy();
-    expect(bridge.localServerStatus).not.toHaveBeenCalled();
-    expect(screen.queryByTestId("resources-section")).toBeNull();
-    // Switching lives in the overflow menu (the current-server row already offers it on the page).
-    openMoreMenu();
-    fireEvent.click(await screen.findByRole("menuitem", { name: /Switch server/i }));
-    expect(onSwitchServer).toHaveBeenCalled();
-    unmount();
+    await waitFor(() => expect(mismatch.localDeployStatus).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 0));
+    expect(second.container.innerHTML).toBe("");
+    expect(mismatch.localServerStatus).not.toHaveBeenCalled();
+    second.unmount();
 
+    // Nothing installed on this computer: hidden (deploying lives in Switch server → sign-in).
     const notInstalled = createMockBridge({
       localDeployStatus: vi.fn().mockResolvedValue({
         cliAvailable: false,
@@ -612,32 +629,32 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
         expectedCoreServices: ["worker"],
       }),
     });
-    const second = render(
+    const third = render(
       <LocalServicesPanel
         serverUrl="http://127.0.0.1:8787"
         isEnterprise={false}
         locale="en-US"
         bridge={notInstalled}
-        onDeploy={onDeploy}
+        onDeploy={vi.fn()}
       />,
     );
-    await waitFor(() =>
-      expect(screen.getByTestId("local-services-status")).toHaveTextContent("Not installed"),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Set up" }));
-    expect(onDeploy).toHaveBeenCalled();
-    second.unmount();
+    await waitFor(() => expect(notInstalled.localDeployStatus).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 0));
+    expect(third.container.innerHTML).toBe("");
+    third.unmount();
 
-    render(
+    // Remote server: hidden, and no local commands are run.
+    const remote = createMockBridge();
+    const fourth = render(
       <LocalServicesPanel
         serverUrl="https://botseat.example.com"
         isEnterprise={false}
         locale="en-US"
-        bridge={bridge}
-        onDeploy={onDeploy}
+        bridge={remote}
       />,
     );
-    expect(screen.getByTestId("local-services-nonlocal")).toBeTruthy();
+    expect(fourth.container.innerHTML).toBe("");
+    expect(remote.localServerStatus).not.toHaveBeenCalled();
   });
 
   it("leads resources with a preset segmented control and keeps raw numbers under Custom", async () => {

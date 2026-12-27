@@ -116,6 +116,16 @@ export function isManagedPhase(phase: LocalServicePhase): boolean {
   );
 }
 
+/**
+ * Whether the app is connected to a BotSeat deployed on this computer: installed and reached via
+ * its own loopback address and port. Covers every lifecycle state of such an install, including
+ * "can't read the status" and a missing CLI (both repairable from the section). Not installed,
+ * port mismatch and the initial check are not a local deployment (yet).
+ */
+export function isLocalDeploymentPhase(phase: LocalServicePhase): boolean {
+  return isManagedPhase(phase) || phase === "cli-missing";
+}
+
 const COMPONENT_LABEL_KEY: Record<string, AppMessageKey> = {
   worker: "localServicesComponentWorker",
   computer: "localServicesComponentComputer",

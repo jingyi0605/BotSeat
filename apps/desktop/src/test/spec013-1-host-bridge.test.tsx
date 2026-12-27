@@ -115,9 +115,9 @@ describe("Spec 013.1 desktop host bridge settings UI", () => {
       </TooltipProvider>,
     );
 
-    // The manual bridge lives under the collapsed "Advanced" disclosure.
-    fireEvent.click(screen.getByTestId("settings-server-advanced-toggle"));
-    const input = screen.getByLabelText("手动连接电脑桥接地址") as HTMLInputElement;
+    // Manual bridge registration is a secondary "Add manually" action under Devices.
+    fireEvent.click(screen.getByRole("button", { name: "手动添加" }));
+    const input = screen.getByLabelText("电脑桥接地址") as HTMLInputElement;
     expect(input.disabled).toBe(false);
     fireEvent.change(input, { target: { value: "http://192.168.1.50:9100" } });
     fireEvent.submit(input.closest("form")!);
@@ -126,5 +126,6 @@ describe("Spec 013.1 desktop host bridge settings UI", () => {
       expect(registerManualMachine).toHaveBeenCalledWith("http://192.168.1.50:9100"),
     );
     await waitFor(() => expect(screen.getByText("Lab Mac")).toBeTruthy());
+    expect(screen.getByText("已添加。")).toBeTruthy();
   });
 });
