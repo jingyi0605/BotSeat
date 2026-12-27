@@ -608,30 +608,101 @@ pub fn ensure_native_postgres_ready(
             let escaped = sock_dir.display().to_string().replace('\'', "'\\''");
             pg_opts.push_str(&format!(" -k '{escaped}'"));
         }
-        let start_out = runner.run(
-            &CommandSpec::new(pg_ctl_bin.display().to_string())
-                .args([
-                    "-D",
-                    &pgdata.display().to_string(),
-                    "-l",
-                    &paths.native_postgres_log_file().display().to_string(),
-                    "-w",
-                    "-t",
-                    "30",
-                    "-o",
-                    &pg_opts,
-                    "start",
-                ])
-                .timeout(Some(Duration::from_secs(45))),
-        )?;
-        if !start_out.success() {
-            return Err(CliError::new(
-                DeployErrorCode::StackStartFailed,
-                format!(
-                    "Failed to start local PostgreSQL 17: {}",
-                    start_out.stderr.trim()
-                ),
-            ));
+        let pg_log = paths.native_postgres_log_file();
+        let pg_start_args = [
+            "-D".to_owned(),
+            pgdata.display().to_string(),
+            "-l".to_owned(),
+            pg_log.display().to_string(),
+            "-w".to_owned(),
+            "-t".to_owned(),
+            "30".to_owned(),
+            "-o".to_owned(),
+            pg_opts,
+            "start".to_owned(),
+        ];
+        if runner.supports_detached_worker() {
+            // Avoid capturing stdout/stderr pipes when starting `pg_ctl`: on Windows the
+            // background `postgres.exe` daemon inherits pipe handles and keeps them open after
+            // `pg_ctl.exe` exits, causing piped `wait_with_output()` calls to hang indefinitely.
+            let mut cmd = StdCommand::new(&pg_ctl_bin);
+            cmd.args(&pg_start_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut child = cmd.spawn().map_err(|e| {
+                CliError::new(
+                    DeployErrorCode::StackStartFailed,
+                    format!("Failed spawning local PostgreSQL 17 (`pg_ctl start`): {e}"),
+                )
+            })?;
+            let start_deadline = Instant::now() + Duration::from_secs(45);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) => {
+                        if Instant::now() >= start_deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(CliError::new(
+                                DeployErrorCode::StackStartFailed,
+                                "Timed out after 45s waiting for `pg_ctl start` to launch local PostgreSQL 17.",
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(e) => {
+                        return Err(CliError::new(
+                            DeployErrorCode::StackStartFailed,
+                            format!("Failed waiting on `pg_ctl start`: {e}"),
+                        ));
+                    }
+                }
+            };
+            if !status.success() {
+                let tail = std::fs::read_to_string(&pg_log)
+                    .ok()
+                    .map(|s| {
+                        s.lines()
+                            .rev()
+                            .take(15)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                return Err(CliError::new(
+                    DeployErrorCode::StackStartFailed,
+                    format!(
+                        "Failed to start local PostgreSQL 17 (exit {}): {}",
+                        status.code().unwrap_or(-1),
+                        tail.trim()
+                    ),
+                ));
+            }
+        } else {
+            let start_out = runner.run(
+                &CommandSpec::new(pg_ctl_bin.display().to_string())
+                    .args(pg_start_args)
+                    .timeout(Some(Duration::from_secs(45))),
+            )?;
+            if !start_out.success() {
+                return Err(CliError::new(
+                    DeployErrorCode::StackStartFailed,
+                    format!(
+                        "Failed to start local PostgreSQL 17: {}",
+                        start_out.stderr.trim()
+                    ),
+                ));
+            }
         }
     }
 
