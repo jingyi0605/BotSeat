@@ -43,6 +43,10 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/auth/setup/code", post(crate::auth::setup::issue_code))
         .route("/api/auth/setup/prepare", post(crate::auth::setup::prepare))
         .route("/api/auth/setup/import", post(crate::auth::setup::import))
+        .route(
+            "/api/system/outcomego-import/prepare",
+            post(crate::auth::setup::prepare_replace),
+        )
         .route("/api/auth/login", post(auth_routes::auth_login))
         .route("/api/auth/sign-out", post(auth_routes::auth_sign_out))
         .route(

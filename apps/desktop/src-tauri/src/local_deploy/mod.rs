@@ -172,6 +172,9 @@ pub enum MigrationTarget {
     Connected {
         target_url: String,
         setup_code: Option<String>,
+        /// One-time ticket from the signed-in owner; the import replaces all server data.
+        #[serde(default)]
+        upload_ticket: Option<String>,
     },
     Deploy {
         engine: String,
@@ -1888,11 +1891,16 @@ pub async fn local_migrate_start(
         MigrationTarget::Connected {
             target_url,
             setup_code,
+            upload_ticket,
         } => {
             input["targetUrl"] = target_url.into();
             if let Some(code) = setup_code {
                 input["setupCode"] = code.clone().into();
                 secrets.push(Zeroizing::new(code));
+            }
+            if let Some(ticket) = upload_ticket {
+                input["uploadTicket"] = ticket.clone().into();
+                secrets.push(Zeroizing::new(ticket));
             }
             (vec!["migrate".to_string(), "push".to_string()], None)
         }
@@ -2516,8 +2524,15 @@ mod tests {
             "sourceKind":"local", "targetUrl":"https://example.org", "setupCode":"code"
         }));
         assert!(
-            matches!(connected, MigrationTarget::Connected { target_url, setup_code }
+            matches!(connected, MigrationTarget::Connected { target_url, setup_code, upload_ticket: None }
             if target_url == "https://example.org" && setup_code.as_deref() == Some("code"))
+        );
+        let replace = parse(serde_json::json!({
+            "sourceKind":"ssh", "targetUrl":"http://10.0.0.5:8787", "uploadTicket":"ticket"
+        }));
+        assert!(
+            matches!(replace, MigrationTarget::Connected { setup_code: None, upload_ticket, .. }
+            if upload_ticket.as_deref() == Some("ticket"))
         );
         let deploy = parse(serde_json::json!({
             "sourceKind":"local", "engine":"native", "apiPort":8787, "sandboxProvider":"os-sandbox"
