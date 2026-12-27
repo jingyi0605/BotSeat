@@ -151,10 +151,8 @@ fn default_ssh_port() -> u16 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalMigrateStartRequest {
-    pub engine: String,
-    pub api_port: u16,
-    pub sandbox_provider: String,
-    pub install_dir: Option<String>,
+    #[serde(flatten)]
+    pub target: MigrationTarget,
     /// `"local"` or `"ssh"`
     pub source_kind: String,
     pub source_install_dir: Option<String>,
@@ -166,6 +164,21 @@ pub struct LocalMigrateStartRequest {
     pub copy_workspace: bool,
     #[serde(default = "default_true")]
     pub copy_agent_data: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum MigrationTarget {
+    Connected {
+        target_url: String,
+        setup_code: Option<String>,
+    },
+    Deploy {
+        engine: String,
+        api_port: u16,
+        sandbox_provider: String,
+        install_dir: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1828,19 +1841,6 @@ pub async fn local_migrate_start(
     ensure_main_window(&window, "local_migrate_start")?;
     let _guard = manager.try_acquire_mutation_lock()?;
 
-    let engine = request.engine.trim().to_ascii_lowercase();
-    if !matches!(engine.as_str(), "auto" | "native" | "external" | "managed") {
-        return Err(DesktopError::invalid_input(
-            "Engine must be auto, native, external, or managed",
-        ));
-    }
-    let sandbox = validate_sandbox_provider(&request.sandbox_provider)?;
-    if request.api_port < 1024 {
-        return Err(DesktopError::invalid_input(
-            "API port must be between 1024 and 65535",
-        ));
-    }
-
     let source_kind = request.source_kind.trim().to_ascii_lowercase();
     if !matches!(source_kind.as_str(), "local" | "ssh") {
         return Err(DesktopError::invalid_input(
@@ -1872,45 +1872,83 @@ pub async fn local_migrate_start(
         ));
     }
 
-    let target_dir = request
-        .install_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| canonical_cli_default_dir().to_string_lossy().into_owned());
-
-    #[cfg(target_os = "windows")]
-    write_installation_location(&manager.pointer_path(), &target_dir)?;
-
-    let stdin_json = Zeroizing::new(
-        serde_json::json!({
-            "schemaVersion": 1,
-            "migration": {
-                "sourceKind": source_kind,
-                "installDir": request.source_install_dir,
-                "composeProject": request.source_compose_project,
-                "ssh": request.ssh,
-                "stopSourceServices": request.stop_source_services,
-                "copyWorkspace": request.copy_workspace,
-                "copyAgentData": request.copy_agent_data,
+    let mut input = serde_json::json!({
+        "schemaVersion": 1,
+        "migration": {
+            "sourceKind": source_kind,
+            "installDir": request.source_install_dir,
+            "composeProject": request.source_compose_project,
+            "ssh": request.ssh,
+            "stopSourceServices": request.stop_source_services,
+            "copyWorkspace": request.copy_workspace,
+            "copyAgentData": request.copy_agent_data,
+        }
+    });
+    let (args, local_meta) = match request.target {
+        MigrationTarget::Connected {
+            target_url,
+            setup_code,
+        } => {
+            input["targetUrl"] = target_url.into();
+            if let Some(code) = setup_code {
+                input["setupCode"] = code.clone().into();
+                secrets.push(Zeroizing::new(code));
             }
-        })
-        .to_string(),
-    );
-
-    let args = vec![
-        "--dir".to_string(),
-        target_dir.clone(),
-        "bootstrap".to_string(),
-        "--json-progress".to_string(),
-        "--engine".to_string(),
-        engine.clone(),
-        "--api-port".to_string(),
-        request.api_port.to_string(),
-        "--sandbox".to_string(),
-        sandbox.clone(),
-    ];
+            (vec!["migrate".to_string(), "push".to_string()], None)
+        }
+        MigrationTarget::Deploy {
+            engine,
+            api_port,
+            sandbox_provider,
+            install_dir,
+        } => {
+            let engine = engine.trim().to_ascii_lowercase();
+            if !matches!(engine.as_str(), "auto" | "native" | "external" | "managed") {
+                return Err(DesktopError::invalid_input(
+                    "Engine must be auto, native, external, or managed",
+                ));
+            }
+            let sandbox = validate_sandbox_provider(&sandbox_provider)?;
+            if api_port < 1024 {
+                return Err(DesktopError::invalid_input(
+                    "API port must be between 1024 and 65535",
+                ));
+            }
+            let target_dir = install_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| canonical_cli_default_dir().to_string_lossy().into_owned());
+            #[cfg(target_os = "windows")]
+            write_installation_location(&manager.pointer_path(), &target_dir)?;
+            let args = vec![
+                "--dir".to_string(),
+                target_dir.clone(),
+                "bootstrap".to_string(),
+                "--json-progress".to_string(),
+                "--engine".to_string(),
+                engine.clone(),
+                "--api-port".to_string(),
+                api_port.to_string(),
+                "--sandbox".to_string(),
+                sandbox.clone(),
+            ];
+            (
+                args,
+                Some(LocalInstallMeta {
+                    installed: true,
+                    api_port,
+                    sandbox_provider: sandbox,
+                    engine,
+                    install_dir: target_dir,
+                    updated_at_ms: now_unix_ms(),
+                }),
+            )
+        }
+    };
+    let stdin_json = Zeroizing::new(input.to_string());
+    drop(input);
 
     let deploy_id = uuid::Uuid::new_v4().to_string();
     let cancel_file = manager
@@ -1929,15 +1967,9 @@ pub async fn local_migrate_start(
         )
         .await?;
 
-    if outcome.ok {
-        manager.save_meta(&LocalInstallMeta {
-            installed: true,
-            api_port: request.api_port,
-            sandbox_provider: sandbox,
-            engine,
-            install_dir: target_dir,
-            updated_at_ms: now_unix_ms(),
-        })?;
+    if let Some(mut meta) = local_meta.filter(|_| outcome.ok) {
+        meta.updated_at_ms = now_unix_ms();
+        manager.save_meta(&meta)?;
         crate::tray::schedule_tray_refresh(app);
     }
 
@@ -2472,6 +2504,29 @@ mod tests {
     };
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn migration_target_preserves_the_selected_destination() {
+        let parse = |value| {
+            serde_json::from_value::<LocalMigrateStartRequest>(value)
+                .unwrap()
+                .target
+        };
+        let connected = parse(serde_json::json!({
+            "sourceKind":"local", "targetUrl":"https://example.org", "setupCode":"code"
+        }));
+        assert!(
+            matches!(connected, MigrationTarget::Connected { target_url, setup_code }
+            if target_url == "https://example.org" && setup_code.as_deref() == Some("code"))
+        );
+        let deploy = parse(serde_json::json!({
+            "sourceKind":"local", "engine":"native", "apiPort":8787, "sandboxProvider":"os-sandbox"
+        }));
+        assert!(matches!(
+            deploy,
+            MigrationTarget::Deploy { api_port: 8787, .. }
+        ));
+    }
 
     #[test]
     fn loopback_guard_allows_only_matching_loopback_port() {

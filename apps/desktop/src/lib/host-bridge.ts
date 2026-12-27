@@ -502,11 +502,10 @@ export interface MigrationPullSummary {
   reauthNotice: string[];
 }
 
-export interface LocalMigrateStartRequest {
-  engine: string;
-  apiPort: number;
-  sandboxProvider: string;
-  installDir?: string;
+export type LocalMigrateStartRequest = (
+  | { targetUrl: string; setupCode?: string }
+  | { engine: string; apiPort: number; sandboxProvider: string; installDir?: string }
+) & {
   sourceKind: "local" | "ssh";
   sourceInstallDir?: string;
   sourceComposeProject?: string;
@@ -514,7 +513,7 @@ export interface LocalMigrateStartRequest {
   stopSourceServices?: boolean;
   copyWorkspace?: boolean;
   copyAgentData?: boolean;
-}
+};
 
 export interface DesktopAutostartStatusView {
   enabled: boolean;

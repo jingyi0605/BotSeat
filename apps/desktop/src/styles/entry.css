@@ -894,9 +894,6 @@
   .bs-entry-choice-icon[data-tone="teal"] {
     --orb-tone: var(--avatar-teal);
   }
-  .bs-entry-choice-icon[data-tone="amber"] {
-    --orb-tone: var(--avatar-amber);
-  }
   .bs-entry-choice-icon::after {
     content: "";
     position: absolute;

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   ArrowRight,
   Check,
@@ -46,6 +46,7 @@ import {
   type SshDiscoverRequest,
 } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
+import { SetupCodeField } from "./InitializationOptions";
 import type { SandboxMode } from "../../lib/types";
 
 const MIGRATE_STAGES: Array<{ id: string; aliases: string[]; labelKey: AppMessageKey }> = [
@@ -94,13 +95,19 @@ export interface OutcomeGoMigrateWizardProps {
   locale: Locale;
   bridge?: HostBridge;
   embedded?: boolean;
-  onMigratedConnect?: (localUrl: string, username?: string) => void;
+  targetUrl?: string;
+  requireCode?: boolean;
+  onBusyChange?: (busy: boolean) => void;
+  onMigratedConnect?: (targetUrl: string, username?: string) => void;
 }
 
 export function OutcomeGoMigrateWizard({
   locale,
   bridge = hostBridge,
   embedded = false,
+  targetUrl,
+  requireCode,
+  onBusyChange,
   onMigratedConnect,
 }: OutcomeGoMigrateWizardProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
@@ -140,6 +147,7 @@ export function OutcomeGoMigrateWizard({
   // Migration runtime state
   const [running, setRunning] = useState(false);
   const [activeDeployId, setActiveDeployId] = useState<string | null>(null);
+  const [stoppedServices, setStoppedServices] = useState<string[]>([]);
   const [activeStage, setActiveStage] = useState<string | null>(null);
   const [progress, setProgress] = useState<LocalDeployProgressEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -174,32 +182,6 @@ export function OutcomeGoMigrateWizard({
     return currentTarget;
   };
 
-  const scanLocal = async () => {
-    if (!bridge.localMigrateDiscoverLocal) return;
-    setScanning(true);
-    setError(null);
-    setDiscoverWarnings([]);
-    try {
-      const res = await bridge.localMigrateDiscoverLocal(customLocalDir.trim() || undefined);
-      if (!res.ok) {
-        setError(res.stderr || res.stdout || t("error"));
-        setInstances([]);
-        setSelectedId(null);
-      } else {
-        const parsed = parseDiscoverInstances(res.json, res.stdout);
-        setInstances(parsed.instances);
-        setDiscoverWarnings(parsed.warnings);
-        setSelectedId(parsed.instances[0]?.id ?? null);
-      }
-    } catch (err) {
-      setError(formatDesktopError(err));
-      setInstances([]);
-      setSelectedId(null);
-    } finally {
-      setScanning(false);
-    }
-  };
-
   const buildSshRequest = (): SshDiscoverRequest => {
     let auth: SshAuthRequest;
     if (sshAuthKind === "key") {
@@ -222,29 +204,37 @@ export function OutcomeGoMigrateWizard({
     };
   };
 
-  const scanSsh = async () => {
-    if (!bridge.localMigrateDiscoverSsh) return;
+  const scanId = useRef(0);
+  const invalidateScan = () => {
+    scanId.current++;
+    setInstances([]);
+    setSelectedId(null);
+    setDiscoverWarnings([]);
+    setScanning(false);
+  };
+
+  const scan = async () => {
+    invalidateScan();
+    const id = scanId.current;
     setScanning(true);
     setError(null);
-    setDiscoverWarnings([]);
     try {
-      const res = await bridge.localMigrateDiscoverSsh(buildSshRequest());
+      const res = sourceKind === "ssh"
+        ? await bridge.localMigrateDiscoverSsh?.(buildSshRequest())
+        : await bridge.localMigrateDiscoverLocal?.(customLocalDir.trim() || undefined);
+      if (id !== scanId.current || !res) return;
       if (!res.ok) {
         setError(res.stderr || res.stdout || t("error"));
-        setInstances([]);
-        setSelectedId(null);
-      } else {
-        const parsed = parseDiscoverInstances(res.json, res.stdout);
-        setInstances(parsed.instances);
-        setDiscoverWarnings(parsed.warnings);
-        setSelectedId(parsed.instances[0]?.id ?? null);
+        return;
       }
+      const parsed = parseDiscoverInstances(res.json, res.stdout);
+      setInstances(parsed.instances);
+      setDiscoverWarnings(parsed.warnings);
+      setSelectedId(parsed.instances[0]?.id ?? null);
     } catch (err) {
-      setError(formatDesktopError(err));
-      setInstances([]);
-      setSelectedId(null);
+      if (id === scanId.current) setError(formatDesktopError(err));
     } finally {
-      setScanning(false);
+      if (id === scanId.current) setScanning(false);
     }
   };
 
@@ -257,20 +247,25 @@ export function OutcomeGoMigrateWizard({
     if (sourceKind === "local") {
       setSshPassword("");
       setSshPassphrase("");
-      void scanLocal();
+      void scan();
     } else {
-      setInstances([]);
-      setSelectedId(null);
-      setDiscoverWarnings([]);
       setError(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceKind]);
 
   useEffect(() => {
+    if (sourceKind === "ssh") invalidateScan();
+  }, [sourceKind, sshHost, sshPort, sshUser, sshAuthKind, sshPassword, sshKeyPath, sshPassphrase, sshRemoteDir]);
+
+  useEffect(() => {
     const unsub = bridge.subscribeLocalDeployProgress?.((ev) => {
       if (ev.deployId) setActiveDeployId(ev.deployId);
-      if (ev.stage) setActiveStage(ev.stage);
+      if (ev.stage === "source_stopped") {
+        setStoppedServices((prev) => [...new Set([...prev, ...ev.message.trim().split(/\s+/)])]);
+      } else if (ev.stage) {
+        setActiveStage(ev.stage);
+      }
       if (ev.kind === "error" || ev.errorCode) {
         setError([ev.errorCode, ev.errorField, ev.message].filter(Boolean).join(" · "));
       }
@@ -289,7 +284,7 @@ export function OutcomeGoMigrateWizard({
       await bridge.localDeployEnsureCli();
       await loadPreflight();
       if (sourceKind === "local") {
-        await scanLocal();
+        await scan();
       }
     } catch (err) {
       setError(formatDesktopError(err));
@@ -305,15 +300,17 @@ export function OutcomeGoMigrateWizard({
     setInstallDir((prev) => resolveNonCollidingTargetDir(prev, selectedInstance));
   }, [selectedInstance]);
 
-  const handleStartMigration = async (e: FormEvent) => {
+  const handleStartMigration = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!bridge.localMigrateStart || !selectedInstance) return;
+    if (!bridge.localMigrateStart || !selectedInstance || selectedInstance.sourceKind !== sourceKind) return;
     setError(null);
     setCompleted(null);
     setProgress([]);
+    setStoppedServices([]);
     setLogOpen(false);
     setActiveStage("source_prepare");
     setRunning(true);
+    onBusyChange?.(true);
 
     const parsedPort = Number(apiPort) || 8787;
     const safeTargetDir = resolveNonCollidingTargetDir(installDir, selectedInstance);
@@ -322,11 +319,11 @@ export function OutcomeGoMigrateWizard({
     }
     const sshReq = sourceKind === "ssh" ? buildSshRequest() : undefined;
     try {
+      const code = new FormData(e.currentTarget).get("setupCode");
       const outcome = await bridge.localMigrateStart({
-        engine,
-        apiPort: parsedPort,
-        sandboxProvider,
-        installDir: safeTargetDir.trim() || undefined,
+        ...(targetUrl
+          ? { targetUrl, setupCode: typeof code === "string" ? code.trim() : undefined }
+          : { engine, apiPort: parsedPort, sandboxProvider, installDir: safeTargetDir.trim() || undefined }),
         sourceKind,
         sourceInstallDir: selectedInstance.installDir ?? undefined,
         sourceComposeProject: selectedInstance.composeProject,
@@ -345,7 +342,7 @@ export function OutcomeGoMigrateWizard({
             ? ((outcome.json as Record<string, unknown>).result ?? outcome.json)
             : null
         ) as Record<string, unknown> | null;
-        const url =
+        const url = targetUrl ||
           (typeof resPayload?.url === "string" && resPayload.url) ||
           `http://127.0.0.1:${parsedPort}`;
         const username =
@@ -366,7 +363,14 @@ export function OutcomeGoMigrateWizard({
             ? String((jsonErr.error as Record<string, unknown>).message).trim()
             : "");
         const fallbackMsg = outcome.stderr.trim() || structuredMsg;
-        setError((prev) => prev || fallbackMsg || t("error"));
+        const messages: Record<string, AppMessageKey> = {
+          invalid_setup_code: "setupCodeInvalid",
+          workspace_read_only: "setupWorkspaceReadOnly",
+          migration_storage: "setupStorageConflict",
+          owner_already_exists: "ownerAlreadyExists",
+        };
+        const key = Object.keys(messages).find((code) => fallbackMsg.includes(code));
+        setError(key ? t(messages[key]) : fallbackMsg || t("error"));
       }
     } catch (err) {
       setSshPassword("");
@@ -374,6 +378,7 @@ export function OutcomeGoMigrateWizard({
       setError(formatDesktopError(err));
     } finally {
       setRunning(false);
+      onBusyChange?.(false);
     }
   };
 
@@ -434,6 +439,9 @@ export function OutcomeGoMigrateWizard({
       className={embedded ? "bs-mig" : "bs-mig bs-glass-overlay p-5"}
       data-testid="outcomego-migrate-wizard"
     >
+      <div className="text-caption text-[var(--text-secondary)] break-all">
+        {t("setupDestination")} · {targetUrl || completed?.url || `http://127.0.0.1:${Number(apiPort) || 8787}`}
+      </div>
       {preflight && !preflight.cliAvailable && (
         <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -455,6 +463,12 @@ export function OutcomeGoMigrateWizard({
       {error && (
         <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
           <span className="break-words">{error}</span>
+        </Banner>
+      )}
+
+      {stoppedServices.length > 0 && (
+        <Banner tone="warning" icon={<TriangleAlert strokeWidth={1.75} />}>
+          {t("migrateStoppedServices").replace("{services}", stoppedServices.join(", "))}
         </Banner>
       )}
 
@@ -541,7 +555,7 @@ export function OutcomeGoMigrateWizard({
                 </div>
               )}
             </div>
-            {running && (
+            {running && currentStageIndex < resolveMigrateStageIndex("import_db") && (
               <Button
                 type="button"
                 variant="secondary"
@@ -630,6 +644,7 @@ export function OutcomeGoMigrateWizard({
 
       {!completed && !running && (
         <form onSubmit={(e) => void handleStartMigration(e)} className="bs-mig-form">
+          {requireCode && <SetupCodeField locale={locale} />}
           <div className="space-y-2">
             <div className="bs-mig-toolbar">
               <SegmentedControl<"local" | "ssh">
@@ -766,7 +781,7 @@ export function OutcomeGoMigrateWizard({
                   loading={scanning}
                   disabled={scanning || !canScanSsh}
                   leftIcon={<RefreshCw strokeWidth={1.75} />}
-                  onClick={() => void scanSsh()}
+                  onClick={() => void scan()}
                 >
                   {scanning ? t("migrateScanning") : t("migrateSshConnectScanBtn")}
                 </Button>
@@ -787,7 +802,7 @@ export function OutcomeGoMigrateWizard({
                     pill
                     loading={scanning}
                     disabled={scanning}
-                    onClick={() => void scanLocal()}
+                    onClick={() => void scan()}
                   >
                     <RefreshCw strokeWidth={1.75} />
                   </IconButton>
@@ -802,7 +817,7 @@ export function OutcomeGoMigrateWizard({
                     aria-label={t("migrateLocalCustomDirLabel")}
                     placeholder={t("migrateLocalCustomDirPlaceholder")}
                     value={customLocalDir}
-                    onChange={(e) => setCustomLocalDir(e.target.value)}
+                    onChange={(e) => { invalidateScan(); setCustomLocalDir(e.target.value); }}
                   />
                 </div>
                 <Button
@@ -812,7 +827,7 @@ export function OutcomeGoMigrateWizard({
                   pill
                   loading={scanning}
                   disabled={scanning}
-                  onClick={() => void scanLocal()}
+                  onClick={() => void scan()}
                 >
                   {t("migrateScanBtn")}
                 </Button>
@@ -931,62 +946,64 @@ export function OutcomeGoMigrateWizard({
               checked={copyWorkspace}
               onCheckedChange={setCopyWorkspace}
             />
-            <div className="bs-mig-option">
-              <button
-                type="button"
-                className="bs-mig-option-row bs-mig-advanced-toggle"
-                aria-expanded={advancedOpen}
-                onClick={() => setAdvancedOpen((v) => !v)}
-              >
-                <span className="bs-mig-option-label">
-                  <SlidersHorizontal strokeWidth={1.75} aria-hidden="true" />
-                  {t("localDeployAdvanced")}
-                </span>
-                <ChevronDown className="bs-mig-chevron" strokeWidth={1.9} aria-hidden="true" />
-              </button>
-              {advancedOpen && (
-                <div className="bs-mig-advanced">
-                  <div>
-                    <div className="bs-field-label">{t("migrateModeLabel")}</div>
-                    <SegmentedControl<"native" | "docker">
-                      ariaLabel={t("migrateModeLabel")}
-                      size="xs"
-                      fullWidth
-                      value={sandboxProvider === "docker" ? "docker" : "native"}
-                      onChange={(mode) => {
-                        if (mode === "native") {
-                          setEngine("native");
-                          setSandboxProvider("os-sandbox");
-                        } else {
-                          setEngine("auto");
-                          setSandboxProvider("docker");
-                        }
-                      }}
-                      options={[
-                        { value: "native", label: t("migrateModeNative") },
-                        { value: "docker", label: t("migrateModeDocker") },
-                      ]}
-                    />
+            {!targetUrl && (
+              <div className="bs-mig-option">
+                <button
+                  type="button"
+                  className="bs-mig-option-row bs-mig-advanced-toggle"
+                  aria-expanded={advancedOpen}
+                  onClick={() => setAdvancedOpen((v) => !v)}
+                >
+                  <span className="bs-mig-option-label">
+                    <SlidersHorizontal strokeWidth={1.75} aria-hidden="true" />
+                    {t("localDeployAdvanced")}
+                  </span>
+                  <ChevronDown className="bs-mig-chevron" strokeWidth={1.9} aria-hidden="true" />
+                </button>
+                {advancedOpen && (
+                  <div className="bs-mig-advanced">
+                    <div>
+                      <div className="bs-field-label">{t("migrateModeLabel")}</div>
+                      <SegmentedControl<"native" | "docker">
+                        ariaLabel={t("migrateModeLabel")}
+                        size="xs"
+                        fullWidth
+                        value={sandboxProvider === "docker" ? "docker" : "native"}
+                        onChange={(mode) => {
+                          if (mode === "native") {
+                            setEngine("native");
+                            setSandboxProvider("os-sandbox");
+                          } else {
+                            setEngine("auto");
+                            setSandboxProvider("docker");
+                          }
+                        }}
+                        options={[
+                          { value: "native", label: t("migrateModeNative") },
+                          { value: "docker", label: t("migrateModeDocker") },
+                        ]}
+                      />
+                    </div>
+                    <div className="grid grid-cols-[96px_minmax(0,1fr)] gap-2.5">
+                      <Input
+                        label={t("migratePortLabel")}
+                        type="number"
+                        min={1024}
+                        max={65535}
+                        value={apiPort}
+                        onChange={(e) => setApiPort(e.target.value)}
+                        required
+                      />
+                      <Input
+                        label={t("migrateLocationLabel")}
+                        value={installDir}
+                        onChange={(e) => setInstallDir(e.target.value)}
+                      />
+                    </div>
                   </div>
-                  <div className="grid grid-cols-[96px_minmax(0,1fr)] gap-2.5">
-                    <Input
-                      label={t("migratePortLabel")}
-                      type="number"
-                      min={1024}
-                      max={65535}
-                      value={apiPort}
-                      onChange={(e) => setApiPort(e.target.value)}
-                      required
-                    />
-                    <Input
-                      label={t("migrateLocationLabel")}
-                      value={installDir}
-                      onChange={(e) => setInstallDir(e.target.value)}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
+                )}
+              </div>
+            )}
           </div>
 
           <Button

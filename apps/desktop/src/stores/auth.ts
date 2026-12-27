@@ -102,7 +102,7 @@ export interface AuthContextValue {
   demoModeAvailable: boolean;
   probeServer: (serverUrl: string, connectToEnterprise: boolean) => Promise<void>;
   retryRestore: () => Promise<void>;
-  signIn: (username: string, password: string) => Promise<void>;
+  signIn: (username: string, password: string, setupCode?: string) => Promise<void>;
   enterDemoMode: (spaceKind: SpaceKind) => Promise<void>;
   signOut: () => Promise<void>;
   savedSpaces: SavedSpace[];
@@ -759,7 +759,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
   ]);
 
   const signIn = useCallback(
-    async (username: string, password: string) => {
+    async (username: string, password: string, setupCode?: string) => {
       if (!probedConfig || !probedServerUrl) {
         setErrorCode("missing_server");
         return;
@@ -772,7 +772,9 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
 
       try {
         const loginApi = makeLiveApi(probedServerUrl, handleUnauthorized);
-        const res = await loginApi.login(username, password, phase === "setup" ? "setup" : "login");
+        const res = phase === "setup" && setupCode
+          ? await loginApi.login(username, password, "setup", setupCode)
+          : await loginApi.login(username, password, phase === "setup" ? "setup" : "login");
         if (gen !== authGenRef.current) return;
         const sessionScope = buildAuthScope({
           spaceKind: probedConfig.space.spaceKind,

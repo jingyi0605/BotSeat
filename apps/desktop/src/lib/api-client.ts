@@ -677,7 +677,7 @@ export interface WorkspaceApi {
   requestRaw?(path: string, init?: RequestInit): Promise<Response>;
   // Spec 004 core endpoints
   getAuthConfig(): Promise<AuthConfigResponse>;
-  login(username: string, password: string, action?: "login" | "setup"): Promise<LoginResponse>;
+  login(username: string, password: string, action?: "login" | "setup", setupCode?: string): Promise<LoginResponse>;
   signOut(): Promise<void>;
   getClientBootstrap(): Promise<ClientBootstrapSnapshot>;
   getChannelUnread?(): Promise<Record<string, ChannelUnread> | undefined>;
@@ -1535,10 +1535,15 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     username: string,
     password: string,
     action: "login" | "setup" = "login",
+    setupCode?: string,
   ): Promise<LoginResponse> {
     return this.request<LoginResponse>(
       action === "setup" ? "/api/auth/setup" : "/api/auth/login",
-      { method: "POST", body: JSON.stringify({ username, password }) },
+      {
+        method: "POST",
+        body: JSON.stringify({ username, password, setupCode: action === "setup" ? setupCode : undefined }),
+        ...(setupCode ? { redirect: "error" as const } : {}),
+      },
       false,
     );
   }

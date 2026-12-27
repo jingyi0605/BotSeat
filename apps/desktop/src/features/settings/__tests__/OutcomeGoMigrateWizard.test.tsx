@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { OutcomeGoMigrateWizard } from "../OutcomeGoMigrateWizard";
 import type { HostBridge } from "../../../lib/host-bridge";
 
@@ -144,10 +144,17 @@ describe("OutcomeGoMigrateWizard", () => {
     expect(onMigratedConnect).toHaveBeenCalledWith("http://127.0.0.1:8787", "jackson");
   });
 
-  it("supports remote SSH discovery and migration with password authentication", async () => {
+  it.each([undefined, "https://target.example"])("keeps SSH credentials separate from the target %s", async (targetUrl) => {
     const bridge = createMockBridge();
 
-    render(<OutcomeGoMigrateWizard locale="en-US" bridge={bridge} embedded />);
+    const onMigratedConnect = vi.fn();
+    render(<OutcomeGoMigrateWizard locale="en-US" bridge={bridge} embedded
+      targetUrl={targetUrl} requireCode={!!targetUrl} onMigratedConnect={onMigratedConnect} />);
+    if (targetUrl) {
+      expect(screen.getByText(/target.example/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Advanced/ })).toBeNull();
+      fireEvent.change(screen.getByLabelText("One-time setup code"), { target: { value: "temporary-code" } });
+    }
 
     await screen.findByTestId("migrate-instance-botseat");
 
@@ -180,6 +187,14 @@ describe("OutcomeGoMigrateWizard", () => {
     await waitFor(() => {
       expect(screen.getByTestId("migrate-complete-card")).toBeInTheDocument();
     });
+    if (targetUrl) {
+      const request = vi.mocked(bridge.localMigrateStart!).mock.calls[0][0];
+      expect(request).toMatchObject({ targetUrl, setupCode: "temporary-code" });
+      expect(request).not.toHaveProperty("installDir");
+      expect(request).not.toHaveProperty("engine");
+      fireEvent.click(screen.getByRole("button", { name: "Sign in with original account" }));
+      expect(onMigratedConnect).toHaveBeenCalledWith(targetUrl, "jackson");
+    }
     expect(bridge.localMigrateStart).toHaveBeenCalledWith(
       expect.objectContaining({
         sourceKind: "ssh",
@@ -223,6 +238,52 @@ describe("OutcomeGoMigrateWizard", () => {
     await waitFor(() => {
       expect(bridge.localMigrateDiscoverLocal).toHaveBeenLastCalledWith("/srv/outcomego");
     });
+  });
+
+  it("discards late SSH scans and clears the selected source on connection changes", async () => {
+    const bridge = createMockBridge();
+    const scan = vi.mocked(bridge.localMigrateDiscoverSsh!);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const response = await scan({ host: "old", username: "ubuntu", port: 22, auth: { kind: "agent" } });
+    scan.mockImplementationOnce(async () => { await pending; return response; });
+    render(<OutcomeGoMigrateWizard locale="en-US" bridge={bridge} embedded />);
+    await screen.findByTestId("migrate-instance-botseat");
+    fireEvent.click(screen.getByRole("radio", { name: "SSH" }));
+    const host = screen.getByLabelText("Host");
+    fireEvent.change(host, { target: { value: "old" } });
+    fireEvent.click(screen.getByRole("button", { name: "Connect & scan" }));
+    fireEvent.change(host, { target: { value: "10.0.0.8" } });
+    await act(async () => { release(); await pending; });
+    expect(screen.queryByTestId("migrate-instance-outcomego")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Connect & scan" }));
+    await screen.findByTestId("migrate-instance-outcomego");
+    fireEvent.change(host, { target: { value: "another" } });
+    expect(screen.getByRole("button", { name: "Start migration" })).toBeDisabled();
+  });
+
+  it.each([true, false])("keeps stopped services visible after migration (success %s)", async (ok) => {
+    const bridge = createMockBridge();
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    vi.mocked(bridge.localMigrateStart!).mockImplementationOnce(async () => {
+      await pending;
+      return { ok, exitCode: ok ? 0 : 1, stdout: "", stderr: ok ? "" : "failed", json: null };
+    });
+    render(<OutcomeGoMigrateWizard locale="en-US" bridge={bridge} embedded />);
+    await screen.findByTestId("migrate-instance-botseat");
+    fireEvent.click(screen.getByRole("button", { name: "Start migration" }));
+    const progress = vi.mocked(bridge.subscribeLocalDeployProgress!).mock.calls[0][0];
+    act(() => {
+      progress({ kind: "stage", stage: "source_stopped", message: "worker server" });
+      progress({ kind: "stage", stage: "source_stopped", message: "postgres" });
+      progress({ kind: "stage", stage: "import_db", message: "Importing" });
+    });
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+    await act(async () => { finish(); await pending; });
+    if (ok) await screen.findByTestId("migrate-complete-card");
+    else await screen.findByText("Migration stopped");
+    expect(screen.getByText(/worker, server, postgres.*Restart them manually/)).toBeInTheDocument();
   });
 
   it("hides the source form and shows stage progress while migrating", async () => {

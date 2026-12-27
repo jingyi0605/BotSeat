@@ -4,7 +4,6 @@ import {
   ArrowRight,
   Building2,
   CirclePlay,
-  DatabaseBackup,
   HardDrive,
   Monitor,
   Server,
@@ -21,6 +20,7 @@ import { Switch } from "../components/ui/Switch";
 import { BotMatrix, EntryChrome, EntryControls } from "../components/brand";
 import { translate, type AppMessageKey } from "../i18n";
 import type { AppearanceMode, Locale } from "../lib/theme";
+import { InitializationOptions, SetupCodeField, type InitializationMode } from "../features/settings/InitializationOptions";
 import { useAuth } from "../stores/auth";
 // Type-only: keeps the deploy wizard in its lazily loaded chunk.
 import type { LocalDeployWorkSelection } from "../lib/local-deploy";
@@ -46,7 +46,7 @@ export interface SignInFlowProps {
   onChangeAppearance: (appearance: AppearanceMode) => void;
 }
 
-type EntryView = "choose" | "connect" | "deploy" | "migrate";
+type EntryView = "choose" | "connect" | "deploy";
 
 function displayHost(url: string): string {
   try {
@@ -87,6 +87,8 @@ export function SignInFlow(props: SignInFlowProps) {
   const [confirmationTouched, setConfirmationTouched] = useState(false);
   const confirmationRef = useRef<HTMLInputElement>(null);
   const [view, setView] = useState<EntryView>("choose");
+  const [method, setMethod] = useState<InitializationMode>("fresh");
+  const [initializing, setInitializing] = useState(false);
   const [direction, setDirection] = useState<"forward" | "back">("forward");
   // Mirrors the deploy wizard's work selection; null until it reports (wizard defaults to lightweight).
   // Reset on reentry because the wizard remounts with its defaults.
@@ -107,6 +109,7 @@ export function SignInFlow(props: SignInFlowProps) {
 
   const go = (next: EntryView, dir: "forward" | "back" = "forward") => {
     setDirection(dir);
+    setMethod("fresh");
     if (next === "deploy") setWorkSelection(null);
     setView(next);
   };
@@ -120,6 +123,7 @@ export function SignInFlow(props: SignInFlowProps) {
     }
     if (errorCode === "owner_already_exists") return t("ownerAlreadyExists");
     if (errorCode === "local_setup_required") return t("ownerSetupRemote");
+    if (errorCode === "invalid_setup_code") return t("setupCodeInvalid");
     if (errorCode === "invalid_username") return t("ownerUsernameRange");
     if (errorCode === "invalid_password") return t("ownerPasswordRange");
     if (errorCode === "network_unreachable") return t("serverUnreachable");
@@ -134,19 +138,39 @@ export function SignInFlow(props: SignInFlowProps) {
   const setup = phase === "setup";
   const passwordMismatch = setup && password !== confirmation;
 
-  const handleLoginSubmit = (e: FormEvent) => {
+  const handleLoginSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (passwordMismatch) {
       setConfirmationTouched(true);
       confirmationRef.current?.focus();
       return;
     }
-    void signIn(username, password);
+    const code = new FormData(e.currentTarget).get("setupCode");
+    void signIn(username, password, typeof code === "string" ? code.trim() : undefined);
   };
 
   const isEnterpriseProbed = probedConfig?.space.spaceKind === "enterprise";
   const showCredentials = setup || phase === "credentials";
-  const activeKey = showCredentials ? phase : view;
+  const connectedSetup = setup && !isEnterpriseProbed && probedConfig?.setupVersion === 1 && !!probedServerUrl;
+  const remoteSetup = setup && probedConfig?.ownerSetup === "remote";
+  const secureTarget = probedServerUrl && /^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$))/i.test(probedServerUrl);
+  const localDeploy = !showCredentials && view === "deploy";
+  const canInitialize = canDeployLocally && (localDeploy || (connectedSetup && secureTarget));
+  const migrating = canInitialize && method === "migrate";
+  const activeKey = migrating ? "migrate" : showCredentials ? phase : view;
+  const options = canInitialize && (
+    <InitializationOptions
+      locale={locale}
+      value={method}
+      disabled={busy || initializing}
+      onChange={(next) => {
+        setPassword("");
+        setConfirmation("");
+        setConfirmationTouched(false);
+        setMethod(next);
+      }}
+    />
+  );
 
   const errorBanner = resolvedError ? (
     <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
@@ -164,6 +188,7 @@ export function SignInFlow(props: SignInFlowProps) {
             size="sm"
             pill
             className="bs-entry-back"
+            disabled={initializing}
             onClick={onBack}
           >
             <ArrowLeft strokeWidth={1.9} />
@@ -185,6 +210,7 @@ export function SignInFlow(props: SignInFlowProps) {
   );
 
   let content: ReactNode;
+  let footer: ReactNode = null;
   let showInstallComparison = false;
   const backToConnect = isHostedWeb ? undefined : () => {
     setPassword("");
@@ -194,13 +220,12 @@ export function SignInFlow(props: SignInFlowProps) {
     go("connect", "back");
   };
 
-  const remoteSetup = setup && probedConfig?.ownerSetup === "remote";
-  if (remoteSetup || (isHostedWeb && !probedConfig)) {
+  if ((remoteSetup && !canInitialize) || (isHostedWeb && !probedConfig)) {
     content = (
       <>
         {viewHeader(
           remoteSetup ? t("ownerSetupTitle") : t("entryConnectExisting"),
-          remoteSetup ? t("ownerSetupRemote") : null,
+          remoteSetup ? t(connectedSetup && canDeployLocally ? "setupSecureTransport" : "ownerSetupRemote") : null,
           backToConnect,
         )}
         {errorBanner}
@@ -212,6 +237,35 @@ export function SignInFlow(props: SignInFlowProps) {
         >
           {t("retry")}
         </Button>
+      </>
+    );
+  } else if (migrating) {
+    content = (
+      <>
+        {viewHeader(t("entryMigrateOutcomeGo"), t("setupMigrationHint"), connectedSetup ? backToConnect : () => go("choose", "back"))}
+        {options}
+        <div className="space-y-4">
+          {errorBanner}
+          <ChunkErrorBoundary locale={locale} compact>
+            <Suspense fallback={null}>
+              <LazyOutcomeGoMigrateWizard
+                locale={locale}
+                embedded
+                targetUrl={connectedSetup ? probedServerUrl : undefined}
+                requireCode={remoteSetup}
+                onBusyChange={setInitializing}
+                onMigratedConnect={(targetUrl, migratedUsername) => {
+                  setServerUrl(targetUrl);
+                  setWantEnterprise(false);
+                  if (migratedUsername) {
+                    setUsername(migratedUsername);
+                  }
+                  void probeServer(targetUrl, false);
+                }}
+              />
+            </Suspense>
+          </ChunkErrorBoundary>
+        </div>
       </>
     );
   } else if (showCredentials) {
@@ -234,8 +288,10 @@ export function SignInFlow(props: SignInFlowProps) {
             </span>
           )}
         </div>
+        {options}
         <form onSubmit={handleLoginSubmit} className="space-y-4">
           {errorBanner}
+          {remoteSetup && <SetupCodeField locale={locale} />}
           <Input
             label={t("usernameLabel")}
             placeholder={setup ? t("ownerUsernameRange") : t("usernamePlaceholder")}
@@ -328,6 +384,7 @@ export function SignInFlow(props: SignInFlowProps) {
     content = (
       <>
         {viewHeader(t("entryDeployLocal"), t("deploySubtitle"), () => go("choose", "back"))}
+        {options}
         <div className="space-y-4">
           {errorBanner}
           <ChunkErrorBoundary locale={locale} compact>
@@ -335,6 +392,7 @@ export function SignInFlow(props: SignInFlowProps) {
               <LazyLocalDeployWizard
                 locale={locale}
                 embedded
+                onBusyChange={setInitializing}
                 onWorkModeChange={setWorkSelection}
                 onDeployedConnect={(localUrl, creds) => {
                   setServerUrl(localUrl);
@@ -345,31 +403,6 @@ export function SignInFlow(props: SignInFlowProps) {
                       void signIn(creds.username, creds.password);
                     }
                   });
-                }}
-              />
-            </Suspense>
-          </ChunkErrorBoundary>
-        </div>
-      </>
-    );
-  } else if (view === "migrate") {
-    content = (
-      <>
-        {viewHeader(t("entryMigrateOutcomeGo"), null, () => go("choose", "back"))}
-        <div className="space-y-4">
-          {errorBanner}
-          <ChunkErrorBoundary locale={locale} compact>
-            <Suspense fallback={null}>
-              <LazyOutcomeGoMigrateWizard
-                locale={locale}
-                embedded
-                onMigratedConnect={(localUrl, migratedUsername) => {
-                  setServerUrl(localUrl);
-                  setWantEnterprise(false);
-                  if (migratedUsername) {
-                    setUsername(migratedUsername);
-                  }
-                  void probeServer(localUrl, false);
                 }}
               />
             </Suspense>
@@ -427,39 +460,10 @@ export function SignInFlow(props: SignInFlowProps) {
               <ArrowRight strokeWidth={2} />
             </span>
           </button>
-          <button
-            type="button"
-            className="bs-entry-choice"
-            disabled={!canDeployLocally}
-            onClick={() => go("migrate")}
-          >
-            <span className="bs-entry-choice-icon" data-tone="amber">
-              <DatabaseBackup strokeWidth={1.6} />
-            </span>
-            <span className="flex-1 min-w-0">
-              <span className="flex items-center gap-2 text-h2 text-[var(--text-primary)]">
-                {t("entryMigrateOutcomeGo")}
-                {!canDeployLocally && (
-                  <Badge tone="neutral" size="sm">
-                    {t("entryDesktopOnly")}
-                  </Badge>
-                )}
-              </span>
-              <span className="block mt-0.5 text-caption text-[var(--text-secondary)]">
-                {t("entryMigrateOutcomeGoDesc")}
-              </span>
-            </span>
-            <span className="bs-entry-choice-go" aria-hidden="true">
-              <ArrowRight strokeWidth={2} />
-            </span>
-          </button>
         </div>
       </>
     );
-  }
-
-  const demoFooter =
-    demoModeAvailable && !showCredentials && view === "choose" ? (
+    footer = demoModeAvailable && (
       <div className="bs-entry-sheet-foot">
         <button
           type="button"
@@ -471,7 +475,8 @@ export function SignInFlow(props: SignInFlowProps) {
           {t("entryDemoLabel")}
         </button>
       </div>
-    ) : null;
+    );
+  }
 
   return (
     <EntryChrome {...props} className="bs-entry">
@@ -526,7 +531,7 @@ export function SignInFlow(props: SignInFlowProps) {
                 {content}
               </div>
             </div>
-            {demoFooter}
+            {footer}
           </div>
         </section>
       </main>

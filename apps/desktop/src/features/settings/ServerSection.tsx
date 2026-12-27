@@ -13,6 +13,8 @@ import type {
   SettingsWorkspaceSnapshot,
   SystemVersionView,
 } from "../../lib/types";
+import { InitializationOptions, type InitializationMode } from "./InitializationOptions";
+import { OutcomeGoMigrateWizard } from "./OutcomeGoMigrateWizard";
 import { LocalDeployWizard } from "./LocalDeployWizard";
 import { LocalServicesPanel } from "./LocalServicesPanel";
 import { describeHostError } from "./localServiceState";
@@ -91,6 +93,8 @@ export function ServerSection({
   const tv = (key: AppMessageKey, vars: Record<string, string | number>) =>
     translateVars(locale, key, vars);
 
+  const [deployMethod, setDeployMethod] = useState<InitializationMode>("fresh");
+  const [deployBusy, setDeployBusy] = useState(false);
   const [deployOpen, setDeployOpen] = useState(initialPanel === "deploy");
   const [sysVersion, setSysVersion] = useState<SystemVersionView | null>(null);
   const [connection, setConnection] = useState<ConnectionState>("checking");
@@ -336,11 +340,35 @@ export function ServerSection({
       {!isHostedWeb && !isEnterprise ? (
         deployOpen ? (
           <div data-settings-anchor="local-services">
-            <LocalDeployWizard
+            <InitializationOptions
               locale={locale}
-              bridge={bridge}
-              onClose={() => setDeployOpen(false)}
+              value={deployMethod}
+              disabled={deployBusy}
+              onChange={setDeployMethod}
             />
+            {deployMethod === "fresh" ? (
+              <LocalDeployWizard
+                locale={locale}
+                bridge={bridge}
+                onBusyChange={setDeployBusy}
+                onClose={() => setDeployOpen(false)}
+              />
+            ) : (
+              <>
+                <Button variant="ghost" size="xs" disabled={deployBusy} onClick={() => {
+                  setDeployMethod("fresh");
+                  setDeployOpen(false);
+                }}>
+                  {t("close")}
+                </Button>
+                <OutcomeGoMigrateWizard
+                  locale={locale}
+                  bridge={bridge}
+                  onBusyChange={setDeployBusy}
+                  onMigratedConnect={onSwitchServer}
+                />
+              </>
+            )}
           </div>
         ) : (
           <>

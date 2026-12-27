@@ -109,6 +109,7 @@ export interface LocalDeployWizardProps {
   bridge?: HostBridge;
   onDeployedConnect?: (localUrl: string, credentials?: { username: string; password: string }) => void;
   onClose?: () => void;
+  onBusyChange?: (busy: boolean) => void;
   /** Renders without card chrome/header and folds engine, port and location into "Advanced". */
   embedded?: boolean;
   /** Reports the actual scenario / bot computer selection and the target it deploys with. */
@@ -121,6 +122,7 @@ export function LocalDeployWizard({
   locale,
   bridge = hostBridge,
   onDeployedConnect,
+  onBusyChange,
   onClose,
   embedded = false,
   onWorkModeChange,
@@ -253,6 +255,7 @@ export function LocalDeployWizard({
     setProgress([]);
     setActiveStage("detect");
     setRunning(true);
+    onBusyChange?.(true);
     const submittedUser = ownerUsername.trim();
     const submittedPass = ownerPassword;
     try {
@@ -280,6 +283,7 @@ export function LocalDeployWizard({
       setError(formatDesktopError(err));
     } finally {
       setRunning(false);
+      onBusyChange?.(false);
     }
   };
 

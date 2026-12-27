@@ -19,6 +19,7 @@ export interface AuthConfigResponse {
   serverKind: SpaceKind;
   space: AuthConfigSpace;
   compatibility?: AuthCompatibility;
+  setupVersion?: number;
   ownerSetup?: "local" | "remote";
 }
 
