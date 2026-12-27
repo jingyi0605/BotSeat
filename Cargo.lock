@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-cli"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "base64 0.22.1",
  "botseat-core",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-computer"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-core"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "chrono",
  "hex",
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-daemon"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "async-trait",
  "axum",
@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-db"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-host-bridge"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-messaging"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "async-trait",
  "axum",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-mobile-ffi"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-os-sandbox"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "botseat-core",
  "libc",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-plugins"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "aes",
  "argon2",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-server"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "async-trait",
  "axum",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-sigstore"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-worker"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 dependencies = [
  "async-trait",
  "axum",
