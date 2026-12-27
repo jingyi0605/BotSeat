@@ -23,5 +23,19 @@
         "description": "用于在本机解锁密码库，仅保存在加密存储中。"
       }
     }
+  },
+  "tools": {
+    "read_bitwarden_credential": {
+      "title": "读取已授权凭据",
+      "description": "读取你已批准的字段，仅用于短时安全填充。"
+    },
+    "request_bitwarden_read_approval": {
+      "title": "申请读取授权",
+      "description": "请你批准读取某个条目的用户名、密码或验证码。"
+    },
+    "search_bitwarden_items": {
+      "title": "搜索密码库条目",
+      "description": "搜索 Bitwarden 登录条目的标题和网址，不会返回密码。"
+    }
   }
 }

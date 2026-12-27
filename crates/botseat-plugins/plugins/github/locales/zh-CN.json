@@ -7,5 +7,15 @@
         "description": "在 GitHub「Settings → Developer settings → Personal access tokens」中创建。"
       }
     }
+  },
+  "tools": {
+    "create_issue": {
+      "title": "创建 Issue",
+      "description": "创建一个 GitHub Issue。"
+    },
+    "search_repositories": {
+      "title": "搜索仓库",
+      "description": "搜索 GitHub 仓库。"
+    }
   }
 }

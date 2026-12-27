@@ -1,0 +1,12 @@
+{
+  "tools": {
+    "notion_create_page": {
+      "title": "Create page",
+      "description": "Create a Notion page."
+    },
+    "notion_search": {
+      "title": "Search Notion",
+      "description": "Search Notion pages and databases."
+    }
+  }
+}

@@ -9,5 +9,19 @@
         "description": "A Web Service type key created in the Amap Open Platform console."
       }
     }
+  },
+  "tools": {
+    "RoutePlaces": {
+      "title": "Plan route",
+      "description": "Plan a driving, cycling or walking route through 2–10 stops with Amap."
+    },
+    "SearchNearbyPlaces": {
+      "title": "Search nearby",
+      "description": "Find places such as cafes or pharmacies near a location with Amap."
+    },
+    "SearchPlaces": {
+      "title": "Search places",
+      "description": "Look up venues, landmarks or addresses with Amap."
+    }
   }
 }

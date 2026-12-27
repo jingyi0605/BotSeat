@@ -1,0 +1,12 @@
+{
+  "tools": {
+    "connection_status": {
+      "title": "Connection status",
+      "description": "Check whether this WeChat account is linked and receiving messages."
+    },
+    "list_peers": {
+      "title": "List contacts",
+      "description": "List WeChat contacts this account has seen or paired with."
+    }
+  }
+}

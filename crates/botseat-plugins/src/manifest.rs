@@ -998,6 +998,44 @@ struct PluginLocaleSetup {
 /// stored under `i18n`.
 pub const BASE_LOCALE: &str = "en";
 
+/// Settings-UI display text for one plugin tool (`locales/<locale>.json` → `tools.<name>`).
+///
+/// Display-only: never merged into `PluginToolDef.description`, so model-facing tool
+/// contracts and prompt prefixes stay byte-identical.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginToolLocaleText {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Bilingual settings-UI display text for one plugin tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginToolDisplayText {
+    pub title: PluginLocalizedText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<PluginLocalizedText>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginToolLocaleOverlay {
+    #[serde(default)]
+    tools: BTreeMap<String, PluginToolLocaleText>,
+}
+
+/// Parse the display-only `tools` section of one plugin locale file.
+pub fn parse_locale_tool_texts(
+    overlay_json: &str,
+) -> Result<BTreeMap<String, PluginToolLocaleText>, CoreError> {
+    serde_json::from_str::<PluginToolLocaleOverlay>(overlay_json)
+        .map(|o| o.tools)
+        .map_err(|e| CoreError::validation("invalid_manifest", format!("Invalid locale file: {e}")))
+}
+
 /// Merge one `locales/<locale>.json` overlay into the manifest's setup fields and instructions.
 ///
 /// The base locale (`en`) rewrites the default text; every other locale is stored under the

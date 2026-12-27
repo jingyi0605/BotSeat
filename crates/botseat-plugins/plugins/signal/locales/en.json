@@ -11,5 +11,31 @@
       "Only ordinary messages arriving while connected are collected; disappearing and view-once messages are excluded.",
       "When removing this account from BotSeat, also unlink the device in Signal's Linked Devices settings."
     ]
+  },
+  "tools": {
+    "connection_status": {
+      "title": "Connection status",
+      "description": "Check whether this Signal account is linked and connected."
+    },
+    "list_contacts": {
+      "title": "List contacts",
+      "description": "List or look up contacts of this Signal account."
+    },
+    "list_groups": {
+      "title": "List groups",
+      "description": "List or look up groups of this Signal account."
+    },
+    "list_messages": {
+      "title": "List messages",
+      "description": "Read collected Signal messages, newest first."
+    },
+    "read_attachment": {
+      "title": "Read attachment",
+      "description": "Open a small attachment from a collected message."
+    },
+    "send_message": {
+      "title": "Send message",
+      "description": "Send a text message from this Signal account."
+    }
   }
 }

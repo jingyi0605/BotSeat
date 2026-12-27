@@ -21,5 +21,111 @@
         "description": "Workspaces that must not be tracked; separate multiple entries with commas."
       }
     }
+  },
+  "tools": {
+    "delegate_start": {
+      "title": "Start delegated task",
+      "description": "Start a coding task on CodexHost."
+    },
+    "events_poll": {
+      "title": "Poll events",
+      "description": "Fetch pending CodexHost events."
+    },
+    "group_list": {
+      "title": "List group chats",
+      "description": "List multi-agent group chat rooms."
+    },
+    "group_memory_read": {
+      "title": "Read group memory",
+      "description": "Read a group chat's shared memory note."
+    },
+    "group_memory_update": {
+      "title": "Update group memory",
+      "description": "Overwrite or clear a group chat's shared memory note."
+    },
+    "group_post": {
+      "title": "Post to group chat",
+      "description": "Send a message to a group chat room."
+    },
+    "group_read": {
+      "title": "Read group chat",
+      "description": "Read messages in a group chat room."
+    },
+    "harness_inspect": {
+      "title": "Inspect coding agent",
+      "description": "See a coding agent's models and options."
+    },
+    "harness_list": {
+      "title": "List coding agents",
+      "description": "List coding agents installed on a host."
+    },
+    "host_info": {
+      "title": "Host info",
+      "description": "Show a host's identity, platform and capabilities."
+    },
+    "host_list": {
+      "title": "List hosts",
+      "description": "List reachable CodexHost machines and their status."
+    },
+    "project_list": {
+      "title": "List projects",
+      "description": "List projects registered on CodexHost."
+    },
+    "role_list": {
+      "title": "List roles",
+      "description": "List user-defined agent roles."
+    },
+    "thread_answer": {
+      "title": "Answer thread",
+      "description": "Reply to a question a thread is waiting on."
+    },
+    "thread_cancel": {
+      "title": "Cancel thread",
+      "description": "Stop a thread's current run."
+    },
+    "thread_export": {
+      "title": "Export thread",
+      "description": "Save a thread's transcript to a file on the host."
+    },
+    "thread_file_read": {
+      "title": "Read thread file",
+      "description": "Read a result file from a thread workspace in chunks."
+    },
+    "thread_list": {
+      "title": "List threads",
+      "description": "List CodexHost threads with filters."
+    },
+    "thread_read": {
+      "title": "Read thread",
+      "description": "Read a thread's status, summary or messages."
+    },
+    "thread_send": {
+      "title": "Send to thread",
+      "description": "Send a follow-up instruction to a thread."
+    },
+    "thread_unwatch": {
+      "title": "Stop watching",
+      "description": "Remove thread watches."
+    },
+    "thread_wait": {
+      "title": "Wait for thread",
+      "description": "Wait up to 60 seconds for a thread to finish or ask a question."
+    },
+    "thread_watch": {
+      "title": "Watch thread",
+      "description": "Get notified when a thread finishes or asks a question."
+    },
+    "thread_watches": {
+      "title": "List watches",
+      "description": "List active thread watches."
+    },
+    "workspace_file_read": {
+      "title": "Read workspace file",
+      "description": "Read lines from a file in a thread workspace."
+    },
+    "workspace_files_list": {
+      "title": "Browse workspace files",
+      "description": "Browse or search files in a thread workspace."
+    }
   }
 }

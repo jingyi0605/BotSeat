@@ -390,6 +390,31 @@ async fn spec017_end_to_end_webdav_import_attachment_read_default_deny_and_appro
     assert_eq!(st_conns[0]["connectionId"], conn_id);
     assert_eq!(st_conns[0]["capabilities"]["scopedDirectoryGrant"], true);
 
+    // Spec 005.4: Settings "Tools & Permissions" receives bilingual display text per tool.
+    let center = response_json(app.send(get_req("/api/v0/plugins", &token)).await).await;
+    let delete_tool = center["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "webdav-nas:webdav_delete")
+        .expect("webdav_delete tool in plugin center");
+    assert_eq!(delete_tool["pluginKey"], "webdav-nas");
+    assert_eq!(delete_tool["toolName"], "webdav_delete");
+    assert_eq!(delete_tool["title"]["en"], "Delete file");
+    assert_eq!(delete_tool["title"]["zhCn"], "删除文件");
+    assert!(
+        delete_tool["summary"]["zhCn"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        delete_tool["pluginName"]["en"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(delete_tool["risk"], "destructive");
+    assert_eq!(delete_tool["access"], "write");
+
     // 4. Owner browses `/allowed` (normal NAS files `.env` and `报告:2026.txt` allowed!)
     let entries_resp = app
         .send(get_req(

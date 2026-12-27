@@ -9,5 +9,19 @@
         "description": "Token required to access T3 Code."
       }
     }
+  },
+  "tools": {
+    "list_projects": {
+      "title": "List projects",
+      "description": "List T3 Code projects."
+    },
+    "list_sessions": {
+      "title": "List sessions",
+      "description": "List T3 Code coding sessions."
+    },
+    "run_task": {
+      "title": "Run coding task",
+      "description": "Send a coding task to T3 Code."
+    }
   }
 }

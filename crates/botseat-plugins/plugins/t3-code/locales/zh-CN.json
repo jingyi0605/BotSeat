@@ -11,5 +11,19 @@
         "description": "访问 T3 Code 所需的令牌。"
       }
     }
+  },
+  "tools": {
+    "list_projects": {
+      "title": "列出项目",
+      "description": "列出 T3 Code 项目。"
+    },
+    "list_sessions": {
+      "title": "列出会话",
+      "description": "列出 T3 Code 编程会话。"
+    },
+    "run_task": {
+      "title": "运行编程任务",
+      "description": "把编程任务交给 T3 Code 执行。"
+    }
   }
 }

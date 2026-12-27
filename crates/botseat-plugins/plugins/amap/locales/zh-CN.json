@@ -11,5 +11,19 @@
         "description": "在高德开放平台控制台创建的「Web 服务」类型 Key。"
       }
     }
+  },
+  "tools": {
+    "RoutePlaces": {
+      "title": "规划路线",
+      "description": "用高德地图规划经过 2～10 个地点的驾车、骑行或步行路线。"
+    },
+    "SearchNearbyPlaces": {
+      "title": "搜索附近",
+      "description": "用高德地图查找某个位置附近的咖啡店、药店等地点。"
+    },
+    "SearchPlaces": {
+      "title": "搜索地点",
+      "description": "用高德地图查找场所、地标或地址。"
+    }
   }
 }

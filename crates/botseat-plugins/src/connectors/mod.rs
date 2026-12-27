@@ -27,7 +27,8 @@ pub use bitwarden::{
 pub use catalog::{
     ALL_BUILTIN_PLUGIN_KEYS, ALL_NOTIFICATION_PLUGIN_KEYS, FEATURED_PLUGIN_KEYS, PLUGIN_CATEGORIES,
     PluginUsageTip, builtin_plugin_catalog, builtin_plugin_package_files,
-    builtin_plugin_usage_tips, find_builtin_manifest, plugin_category, validate_builtin_catalog,
+    builtin_plugin_usage_tips, builtin_tool_display_text, find_builtin_manifest, plugin_category,
+    validate_builtin_catalog,
 };
 pub use codex_host::{
     CodexHostClient, CodexHostConfig, CodexHostMode, ResolvedThreadRef, codex_host_tool_defs,

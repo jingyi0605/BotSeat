@@ -1,7 +1,8 @@
 //! Complete built-in plugin catalog: 14 core connector families + `T3 Code` (`FP-099`),
 //! totaling 25 standardized `PluginManifest` definitions with English & Chinese localization.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use botseat_core::CoreError;
 use serde_json::json;
@@ -12,7 +13,8 @@ use crate::manifest::{
     ConnectorMessagingOutboundDef, ConnectorNotificationsDef, ConnectorSetupDef,
     ConnectorStorageDef, ConnectorTransport, ConnectorWorkTrackingDef, PluginConnectorDef,
     PluginEventSourceKind, PluginFieldDef, PluginLocalizedText, PluginManifest, PluginSkillDef,
-    PluginToolDef, RuntimeAssetPin, ToolRisk, apply_locale_overlay, validate_manifest,
+    PluginToolDef, PluginToolDisplayText, RuntimeAssetPin, ToolRisk, apply_locale_overlay,
+    parse_locale_tool_texts, validate_manifest,
 };
 use botseat_core::storage::{StorageCapabilities, StorageProviderKind};
 
@@ -3692,6 +3694,59 @@ pub fn plugin_category(plugin_key: &str) -> &'static str {
     }
 }
 
+/// Settings-UI display text (title + summary, `en` / `zh-CN`) for a built-in plugin tool,
+/// read from the `tools` section of `plugins/<key>/locales/*.json`.
+///
+/// Display-only: never used for model-facing tool descriptions.
+pub fn builtin_tool_display_text(
+    plugin_key: &str,
+    tool_name: &str,
+) -> Option<PluginToolDisplayText> {
+    static TEXTS: OnceLock<BTreeMap<(String, String), PluginToolDisplayText>> = OnceLock::new();
+    TEXTS
+        .get_or_init(build_builtin_tool_display_texts)
+        .get(&(plugin_key.to_owned(), tool_name.to_owned()))
+        .cloned()
+}
+
+fn build_builtin_tool_display_texts() -> BTreeMap<(String, String), PluginToolDisplayText> {
+    let mut out: BTreeMap<(String, String), PluginToolDisplayText> = BTreeMap::new();
+    // Base locale first so `en` always seeds the entry before translations attach.
+    let mut files: Vec<&(&str, &str, &str)> = BUILTIN_LOCALE_FILES.iter().collect();
+    files.sort_by_key(|(_, locale, _)| *locale != crate::manifest::BASE_LOCALE);
+    for (key, locale, json) in files {
+        let texts =
+            parse_locale_tool_texts(json).expect("built-in plugin locale file must be valid");
+        for (tool, text) in texts {
+            let Some(title) = text.title.filter(|t| !t.trim().is_empty()) else {
+                continue;
+            };
+            let description = text.description.filter(|d| !d.trim().is_empty());
+            let id = ((*key).to_owned(), tool);
+            if *locale == crate::manifest::BASE_LOCALE {
+                out.insert(
+                    id,
+                    PluginToolDisplayText {
+                        title: PluginLocalizedText {
+                            en: title,
+                            zh_cn: None,
+                        },
+                        description: description.map(|en| PluginLocalizedText { en, zh_cn: None }),
+                    },
+                );
+            } else if *locale == "zh-CN" {
+                if let Some(entry) = out.get_mut(&id) {
+                    entry.title.zh_cn = Some(title);
+                    if let (Some(desc), Some(zh)) = (entry.description.as_mut(), description) {
+                        desc.zh_cn = Some(zh);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Find a built-in plugin manifest by key.
 pub fn find_builtin_manifest(plugin_key: &str) -> Option<PluginManifest> {
     builtin_plugin_catalog()
@@ -3869,6 +3924,91 @@ mod category_tests {
             .find(|f| f.name == "TELEGRAM_PROXY_URL")
             .unwrap();
         assert_eq!(tg_proxy.format, None);
+    }
+
+    #[test]
+    fn every_bot_visible_builtin_tool_has_bilingual_display_text() {
+        let has_cjk = |s: &str| s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        let mut checked = 0;
+        for manifest in builtin_plugin_catalog() {
+            for connector in &manifest.connections {
+                for tool in connector.tools.iter().filter(|t| !t.host_only) {
+                    let id = format!("{}:{}", manifest.key, tool.name);
+                    let text = builtin_tool_display_text(&manifest.key, &tool.name)
+                        .unwrap_or_else(|| panic!("{id}: missing locales tools entry"));
+                    assert!(!text.title.en.trim().is_empty(), "{id}: empty en title");
+                    let zh_title = text.title.zh_cn.as_deref().unwrap_or_default();
+                    assert!(
+                        has_cjk(zh_title),
+                        "{id}: zh-CN title missing or not Chinese"
+                    );
+                    let desc = text
+                        .description
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{id}: missing description"));
+                    assert!(!desc.en.trim().is_empty(), "{id}: empty en description");
+                    assert!(
+                        desc.zh_cn.as_deref().is_some_and(has_cjk),
+                        "{id}: zh-CN description missing or not Chinese"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(
+            checked >= 165,
+            "expected every visible built-in tool, got {checked}"
+        );
+    }
+
+    #[test]
+    fn locale_tool_entries_reference_existing_tools() {
+        let catalog = builtin_plugin_catalog();
+        for (key, locale, json) in BUILTIN_LOCALE_FILES {
+            let manifest = catalog
+                .iter()
+                .find(|m| m.key == *key)
+                .unwrap_or_else(|| panic!("{key}: locale file without built-in manifest"));
+            let names: BTreeSet<&str> = manifest
+                .connections
+                .iter()
+                .flat_map(|c| c.tools.iter().map(|t| t.name.as_str()))
+                .collect();
+            for tool in parse_locale_tool_texts(json).expect("valid locale").keys() {
+                assert!(
+                    names.contains(tool.as_str()),
+                    "{key}/{locale}: stale tools entry '{tool}'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_display_text_never_changes_model_facing_descriptions() {
+        let raw = builtin_manifests_without_locales();
+        for manifest in builtin_plugin_catalog() {
+            let base = raw
+                .iter()
+                .find(|m| m.key == manifest.key)
+                .expect("same key");
+            for (localized, original) in manifest.connections.iter().zip(&base.connections) {
+                let a: Vec<_> = localized
+                    .tools
+                    .iter()
+                    .map(|t| (&t.name, &t.description))
+                    .collect();
+                let b: Vec<_> = original
+                    .tools
+                    .iter()
+                    .map(|t| (&t.name, &t.description))
+                    .collect();
+                assert_eq!(
+                    a, b,
+                    "{}: tool descriptions changed by locale overlay",
+                    manifest.key
+                );
+            }
+        }
     }
 
     #[test]

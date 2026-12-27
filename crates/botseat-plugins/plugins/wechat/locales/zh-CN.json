@@ -1,0 +1,12 @@
+{
+  "tools": {
+    "connection_status": {
+      "title": "连接状态",
+      "description": "检查该微信账号是否已绑定并在正常接收消息。"
+    },
+    "list_peers": {
+      "title": "列出联系人",
+      "description": "列出该微信账号已接触或已配对的联系人。"
+    }
+  }
+}

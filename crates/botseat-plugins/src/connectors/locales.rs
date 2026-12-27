@@ -413,4 +413,34 @@ pub(crate) const BUILTIN_LOCALE_FILES: &[(&str, &str, &str)] = &[
         "zh-CN",
         include_str!("../../plugins/signal/locales/zh-CN.json"),
     ),
+    (
+        "notion",
+        "en",
+        include_str!("../../plugins/notion/locales/en.json"),
+    ),
+    (
+        "notion",
+        "zh-CN",
+        include_str!("../../plugins/notion/locales/zh-CN.json"),
+    ),
+    (
+        "openstreetmap",
+        "en",
+        include_str!("../../plugins/openstreetmap/locales/en.json"),
+    ),
+    (
+        "openstreetmap",
+        "zh-CN",
+        include_str!("../../plugins/openstreetmap/locales/zh-CN.json"),
+    ),
+    (
+        "wechat",
+        "en",
+        include_str!("../../plugins/wechat/locales/en.json"),
+    ),
+    (
+        "wechat",
+        "zh-CN",
+        include_str!("../../plugins/wechat/locales/zh-CN.json"),
+    ),
 ];

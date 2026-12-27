@@ -18,5 +18,103 @@
         "placeholder": "binary_sensor.front_door=on"
       }
     }
+  },
+  "tools": {
+    "ha_call_service": {
+      "title": "Run action",
+      "description": "Run an allowed Home Assistant action on devices or areas."
+    },
+    "ha_control_device": {
+      "title": "Control device",
+      "description": "Turn devices on or off, set temperature, open covers and more."
+    },
+    "ha_get_camera_snapshot": {
+      "title": "Camera snapshot",
+      "description": "Take a still image from a camera."
+    },
+    "ha_get_config_item": {
+      "title": "Read configuration",
+      "description": "Read the definition of an automation, script or scene."
+    },
+    "ha_get_dashboard": {
+      "title": "Read dashboard",
+      "description": "List dashboards or read a dashboard's layout."
+    },
+    "ha_get_error_log": {
+      "title": "Read error log",
+      "description": "Read Home Assistant errors and warnings."
+    },
+    "ha_get_history": {
+      "title": "Get history",
+      "description": "Read state changes of 1–10 entities over a time span."
+    },
+    "ha_get_logbook": {
+      "title": "Read logbook",
+      "description": "Read recent logbook events."
+    },
+    "ha_get_states": {
+      "title": "Get device states",
+      "description": "Read the current state of 1–50 entities."
+    },
+    "ha_get_statistics": {
+      "title": "Get statistics",
+      "description": "Read long-term statistics such as energy or temperature."
+    },
+    "ha_get_traces": {
+      "title": "Get automation traces",
+      "description": "See how scripts or automations ran."
+    },
+    "ha_list_automations_scripts_scenes": {
+      "title": "List automations",
+      "description": "List automations, scripts and scenes."
+    },
+    "ha_list_services": {
+      "title": "List actions",
+      "description": "List available Home Assistant actions and their inputs."
+    },
+    "ha_list_topology": {
+      "title": "List floors and areas",
+      "description": "Show floors, areas and labels to map out the home."
+    },
+    "ha_manage_helper": {
+      "title": "Manage helpers",
+      "description": "List, create, change or delete helpers such as timers and counters."
+    },
+    "ha_manage_organization": {
+      "title": "Manage floors and areas",
+      "description": "Create, edit or remove floors, areas and labels."
+    },
+    "ha_render_template": {
+      "title": "Render template",
+      "description": "Evaluate a read-only template against current state."
+    },
+    "ha_save_automation": {
+      "title": "Save automation",
+      "description": "Create, change or delete an automation (keeps a backup)."
+    },
+    "ha_save_dashboard": {
+      "title": "Save dashboard",
+      "description": "Change a dashboard's layout (keeps a backup)."
+    },
+    "ha_save_scene": {
+      "title": "Save scene",
+      "description": "Create, change or delete a scene (keeps a backup)."
+    },
+    "ha_save_script": {
+      "title": "Save script",
+      "description": "Create, change or delete a script (keeps a backup)."
+    },
+    "ha_search_entities": {
+      "title": "Search devices",
+      "description": "Search entities by keyword, type, area or state."
+    },
+    "ha_system_info": {
+      "title": "System info",
+      "description": "Show Home Assistant version, capabilities and connection status."
+    },
+    "ha_watch_manage": {
+      "title": "Manage watch rules",
+      "description": "Set rules that wake the bot when states change or automations fire."
+    }
   }
 }

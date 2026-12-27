@@ -12,5 +12,15 @@
         "description": "Robot Code from the robot configuration page, used to send proactive messages."
       }
     }
+  },
+  "tools": {
+    "connection_status": {
+      "title": "Connection status",
+      "description": "Check the DingTalk bot connection and owner pairing."
+    },
+    "list_peers": {
+      "title": "List contacts",
+      "description": "List DingTalk users paired for direct messages."
+    }
   }
 }

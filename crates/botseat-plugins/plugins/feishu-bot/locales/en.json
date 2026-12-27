@@ -9,5 +9,19 @@
         "description": "App Secret paired with the App ID; stored encrypted on this device only."
       }
     }
+  },
+  "tools": {
+    "connection_status": {
+      "title": "Connection status",
+      "description": "Check the Feishu bot connection and owner pairing."
+    },
+    "list_chats": {
+      "title": "List group chats",
+      "description": "List Feishu group chats the bot can access."
+    },
+    "list_peers": {
+      "title": "List contacts",
+      "description": "List Feishu users paired for direct messages."
+    }
   }
 }

@@ -12,5 +12,167 @@
         "placeholder": "20210808180117-czj9bvb"
       }
     }
+  },
+  "tools": {
+    "add_attribute_view_column": {
+      "title": "Add database column",
+      "description": "Add a column to a database."
+    },
+    "add_attribute_view_rows": {
+      "title": "Add database rows",
+      "description": "Add rows to a database."
+    },
+    "append_block": {
+      "title": "Append block",
+      "description": "Add a block at the end of a document or block."
+    },
+    "create_doc": {
+      "title": "Create document",
+      "description": "Create a document at a path with optional starting content."
+    },
+    "create_notebook": {
+      "title": "Create notebook",
+      "description": "Create an empty notebook."
+    },
+    "create_or_append_daily_note": {
+      "title": "Write daily note",
+      "description": "Open or create today's daily note, optionally adding content."
+    },
+    "delete_block": {
+      "title": "Delete block",
+      "description": "Delete a block and everything under it."
+    },
+    "get_attribute_view": {
+      "title": "Read database",
+      "description": "View a database's columns, options and rows."
+    },
+    "get_backlinks": {
+      "title": "Get backlinks",
+      "description": "Find links and mentions pointing to a block or document."
+    },
+    "get_block": {
+      "title": "Read block",
+      "description": "Read a block's content and where it is located."
+    },
+    "get_block_attrs": {
+      "title": "Read block attributes",
+      "description": "Read the attributes attached to a block or document."
+    },
+    "get_child_blocks": {
+      "title": "List child blocks",
+      "description": "List the direct child blocks of a document or block."
+    },
+    "get_daily_note": {
+      "title": "Check daily note",
+      "description": "See whether a daily note exists for a date, without creating one."
+    },
+    "get_doc_markdown": {
+      "title": "Read document",
+      "description": "Read a document as Markdown, in slices for long notes."
+    },
+    "get_notebook_conf": {
+      "title": "Notebook settings",
+      "description": "View one notebook's settings, such as daily note location."
+    },
+    "get_system_info": {
+      "title": "System info",
+      "description": "Check that SiYuan is reachable and the token works; shows version."
+    },
+    "insert_block": {
+      "title": "Insert block",
+      "description": "Insert a new block at a chosen position."
+    },
+    "list_assets": {
+      "title": "List assets",
+      "description": "List images and files stored in SiYuan."
+    },
+    "list_docs": {
+      "title": "List documents",
+      "description": "List documents under a notebook or parent document."
+    },
+    "list_notebooks": {
+      "title": "List notebooks",
+      "description": "List all SiYuan notebooks."
+    },
+    "list_tags": {
+      "title": "List tags",
+      "description": "List workspace tags, optionally filtered by keyword."
+    },
+    "manage_notebook": {
+      "title": "Manage notebook",
+      "description": "Open, close, rename or update a notebook's settings."
+    },
+    "move_block": {
+      "title": "Move block",
+      "description": "Move a block to another position."
+    },
+    "move_docs": {
+      "title": "Move documents",
+      "description": "Move 1–100 documents to another notebook or parent document."
+    },
+    "prepend_block": {
+      "title": "Prepend block",
+      "description": "Add a block at the start of a document or block."
+    },
+    "query_sql": {
+      "title": "Run SQL query",
+      "description": "Run a read-only SQL query on SiYuan's index."
+    },
+    "remove_attribute_view_items": {
+      "title": "Delete database rows or column",
+      "description": "Delete rows or a column from a database."
+    },
+    "remove_doc": {
+      "title": "Delete document",
+      "description": "Delete a document and its sub-documents."
+    },
+    "remove_notebook": {
+      "title": "Delete notebook",
+      "description": "Delete a notebook and every document in it."
+    },
+    "remove_unused_asset": {
+      "title": "Delete unused asset",
+      "description": "Permanently delete an asset no document uses."
+    },
+    "rename_asset": {
+      "title": "Rename asset",
+      "description": "Rename an asset and update the links to it."
+    },
+    "rename_doc": {
+      "title": "Rename document",
+      "description": "Change a document's title."
+    },
+    "resolve_doc_path": {
+      "title": "Resolve document path",
+      "description": "Convert between a document ID and its readable path."
+    },
+    "search_attribute_views": {
+      "title": "Search databases",
+      "description": "Find SiYuan databases (attribute views) by keyword."
+    },
+    "search_blocks": {
+      "title": "Search notes",
+      "description": "Full-text search across SiYuan blocks."
+    },
+    "set_attribute_view_cells": {
+      "title": "Update database cells",
+      "description": "Update 1–100 database cells."
+    },
+    "set_block_attrs": {
+      "title": "Set block attributes",
+      "description": "Update attributes such as tags, memo or bookmark."
+    },
+    "set_block_fold": {
+      "title": "Fold or unfold",
+      "description": "Collapse or expand a heading, list item or super block."
+    },
+    "update_block": {
+      "title": "Update block",
+      "description": "Replace a block's content while keeping its ID and links."
+    },
+    "upload_asset": {
+      "title": "Upload asset",
+      "description": "Upload an image or file (up to 25 MB) to SiYuan assets."
+    }
   }
 }

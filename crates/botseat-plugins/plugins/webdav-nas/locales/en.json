@@ -10,5 +10,31 @@
         "description": "Restrict browsing to this subdirectory; leave empty for the whole space."
       }
     }
+  },
+  "tools": {
+    "webdav_delete": {
+      "title": "Delete file",
+      "description": "Delete a file or folder on WebDAV."
+    },
+    "webdav_list": {
+      "title": "List folder",
+      "description": "List files and folders in a WebDAV folder."
+    },
+    "webdav_mkdir": {
+      "title": "Create folder",
+      "description": "Create a folder on WebDAV."
+    },
+    "webdav_move": {
+      "title": "Move file",
+      "description": "Move or overwrite a file or folder on WebDAV."
+    },
+    "webdav_read": {
+      "title": "Read file",
+      "description": "Read a file from WebDAV."
+    },
+    "webdav_upload": {
+      "title": "Upload file",
+      "description": "Upload a file to WebDAV."
+    }
   }
 }

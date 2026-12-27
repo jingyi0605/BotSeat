@@ -16,5 +16,19 @@
         "description": "Workspaces that must not be tracked; separate multiple entries with commas."
       }
     }
+  },
+  "tools": {
+    "list_sessions": {
+      "title": "List sessions",
+      "description": "List coding sessions."
+    },
+    "list_workspaces": {
+      "title": "List workspaces",
+      "description": "List DSH-WEB workspaces."
+    },
+    "start_session": {
+      "title": "Start session",
+      "description": "Start a coding session."
+    }
   }
 }

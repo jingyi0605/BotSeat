@@ -15,5 +15,19 @@
         "description": "自托管 1Password Connect Server 的访问令牌。"
       }
     }
+  },
+  "tools": {
+    "read_1password_credential": {
+      "title": "读取已授权凭据",
+      "description": "读取你已批准的字段，仅用于短时安全填充。"
+    },
+    "request_1password_read_approval": {
+      "title": "申请读取授权",
+      "description": "请你批准读取某个条目的用户名、密码或验证码。"
+    },
+    "search_1password_items": {
+      "title": "搜索密码库条目",
+      "description": "搜索 1Password 登录条目的标题和网址，不会返回密码。"
+    }
   }
 }

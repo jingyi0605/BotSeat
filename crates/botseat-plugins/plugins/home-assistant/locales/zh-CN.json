@@ -22,5 +22,103 @@
         "description": "可选，逗号分隔的「实体=状态」规则，用于 WebSocket 唤醒。"
       }
     }
+  },
+  "tools": {
+    "ha_call_service": {
+      "title": "执行操作",
+      "description": "对设备或区域执行允许的 Home Assistant 操作。"
+    },
+    "ha_control_device": {
+      "title": "控制设备",
+      "description": "开关设备、调节温度、打开窗帘等。"
+    },
+    "ha_get_camera_snapshot": {
+      "title": "摄像头截图",
+      "description": "从摄像头获取一张实时画面。"
+    },
+    "ha_get_config_item": {
+      "title": "读取配置",
+      "description": "读取自动化、脚本或场景的定义。"
+    },
+    "ha_get_dashboard": {
+      "title": "读取仪表盘",
+      "description": "列出仪表盘或读取仪表盘布局。"
+    },
+    "ha_get_error_log": {
+      "title": "查看错误日志",
+      "description": "读取 Home Assistant 的错误与警告日志。"
+    },
+    "ha_get_history": {
+      "title": "查看历史",
+      "description": "读取 1～10 个实体在一段时间内的状态变化。"
+    },
+    "ha_get_logbook": {
+      "title": "查看日志簿",
+      "description": "读取最近的日志簿事件。"
+    },
+    "ha_get_states": {
+      "title": "查看设备状态",
+      "description": "读取 1～50 个实体的当前状态。"
+    },
+    "ha_get_statistics": {
+      "title": "查看统计数据",
+      "description": "读取能耗、温度等长期统计数据。"
+    },
+    "ha_get_traces": {
+      "title": "查看自动化运行记录",
+      "description": "查看脚本或自动化的运行过程。"
+    },
+    "ha_list_automations_scripts_scenes": {
+      "title": "列出自动化",
+      "description": "列出自动化、脚本和场景。"
+    },
+    "ha_list_services": {
+      "title": "列出可用操作",
+      "description": "列出 Home Assistant 可用的操作及其参数。"
+    },
+    "ha_list_topology": {
+      "title": "列出楼层与区域",
+      "description": "查看楼层、区域和标签，了解家中布局。"
+    },
+    "ha_manage_helper": {
+      "title": "管理辅助元素",
+      "description": "列出、新建、修改或删除计时器、计数器等辅助元素。"
+    },
+    "ha_manage_organization": {
+      "title": "管理楼层与区域",
+      "description": "新建、编辑或删除楼层、区域和标签。"
+    },
+    "ha_render_template": {
+      "title": "渲染模板",
+      "description": "基于当前状态计算只读模板。"
+    },
+    "ha_save_automation": {
+      "title": "保存自动化",
+      "description": "新建、修改或删除自动化（会保留修改前备份）。"
+    },
+    "ha_save_dashboard": {
+      "title": "保存仪表盘",
+      "description": "修改仪表盘布局（会保留修改前备份）。"
+    },
+    "ha_save_scene": {
+      "title": "保存场景",
+      "description": "新建、修改或删除场景（会保留修改前备份）。"
+    },
+    "ha_save_script": {
+      "title": "保存脚本",
+      "description": "新建、修改或删除脚本（会保留修改前备份）。"
+    },
+    "ha_search_entities": {
+      "title": "搜索设备",
+      "description": "按关键字、类型、区域或状态搜索实体。"
+    },
+    "ha_system_info": {
+      "title": "系统信息",
+      "description": "查看 Home Assistant 版本、能力与连接状态。"
+    },
+    "ha_watch_manage": {
+      "title": "管理监听规则",
+      "description": "设置在状态变化或自动化触发时唤醒机器人的规则。"
+    }
   }
 }

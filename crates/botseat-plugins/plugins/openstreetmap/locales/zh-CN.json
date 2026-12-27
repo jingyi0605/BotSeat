@@ -1,0 +1,16 @@
+{
+  "tools": {
+    "RoutePlaces": {
+      "title": "规划路线",
+      "description": "用 OpenStreetMap 规划经过 2～10 个地点的驾车、骑行或步行路线。"
+    },
+    "SearchNearbyPlaces": {
+      "title": "搜索附近",
+      "description": "用 OpenStreetMap 按距离查找某个位置附近的地点。"
+    },
+    "SearchPlaces": {
+      "title": "搜索地点",
+      "description": "用 OpenStreetMap 查找场所或地址。"
+    }
+  }
+}

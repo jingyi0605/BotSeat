@@ -22,5 +22,47 @@
         "placeholder": "15"
       }
     }
+  },
+  "tools": {
+    "channels_list": {
+      "title": "列出频道",
+      "description": "列出工作区中的公开频道、私有频道、群组私信和私信。"
+    },
+    "channels_me": {
+      "title": "我的频道",
+      "description": "列出你加入的频道和私信。"
+    },
+    "connection_status": {
+      "title": "连接状态",
+      "description": "查看已登录的 Slack 用户、工作区与会话状态。"
+    },
+    "conversations_add_message": {
+      "title": "发送消息",
+      "description": "以你的 Slack 账号发送消息或回复话题。"
+    },
+    "conversations_history": {
+      "title": "读取频道消息",
+      "description": "读取频道或私信中的最近消息。"
+    },
+    "conversations_replies": {
+      "title": "读取话题回复",
+      "description": "读取某个消息话题下的全部回复。"
+    },
+    "conversations_search_messages": {
+      "title": "搜索消息",
+      "description": "在整个工作区中搜索消息。"
+    },
+    "reactions_add": {
+      "title": "添加表情回应",
+      "description": "为消息添加表情回应。"
+    },
+    "reactions_remove": {
+      "title": "移除表情回应",
+      "description": "移除消息上的表情回应。"
+    },
+    "users_search": {
+      "title": "搜索成员",
+      "description": "按名称或邮箱搜索工作区成员。"
+    }
   }
 }

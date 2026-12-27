@@ -1018,6 +1018,20 @@ async fn lifecycle_custom_mcp_host_gate_and_platform_leverage_e2e() {
         tools.iter().any(|t| t["source"] == "OpenAPI"),
         "GET /api/v0/plugins must expose discovered OpenAPI tools for Settings -> Tools"
     );
+    // Spec 005.4: third-party tools carry no curated display text; the UI falls back to
+    // a humanized `toolName` plus the tool's own description.
+    let openapi_tool = tools.iter().find(|t| t["source"] == "OpenAPI").unwrap();
+    assert!(openapi_tool["title"].is_null());
+    assert!(
+        openapi_tool["toolName"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        openapi_tool["pluginKey"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
     assert!(
         tools.iter().any(|t| t["source"] == "Pipedream"),
         "GET /api/v0/plugins must expose discovered Pipedream tools for Settings -> Tools"

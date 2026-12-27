@@ -17,5 +17,31 @@
         "description": "限制只能访问该子目录，留空表示整个空间。"
       }
     }
+  },
+  "tools": {
+    "webdav_delete": {
+      "title": "删除文件",
+      "description": "删除 WebDAV 上的文件或文件夹。"
+    },
+    "webdav_list": {
+      "title": "列出文件夹",
+      "description": "列出 WebDAV 文件夹中的文件和子文件夹。"
+    },
+    "webdav_mkdir": {
+      "title": "新建文件夹",
+      "description": "在 WebDAV 上新建文件夹。"
+    },
+    "webdav_move": {
+      "title": "移动文件",
+      "description": "移动或覆盖 WebDAV 上的文件或文件夹。"
+    },
+    "webdav_read": {
+      "title": "读取文件",
+      "description": "从 WebDAV 读取文件。"
+    },
+    "webdav_upload": {
+      "title": "上传文件",
+      "description": "向 WebDAV 上传文件。"
+    }
   }
 }

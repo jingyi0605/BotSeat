@@ -22,5 +22,111 @@
         "description": "不希望被跟踪的工作区，多个用英文逗号分隔。"
       }
     }
+  },
+  "tools": {
+    "delegate_start": {
+      "title": "发起委派任务",
+      "description": "在 CodexHost 上发起编程任务。"
+    },
+    "events_poll": {
+      "title": "拉取事件",
+      "description": "拉取待处理的 CodexHost 事件。"
+    },
+    "group_list": {
+      "title": "列出群聊",
+      "description": "列出多代理群聊房间。"
+    },
+    "group_memory_read": {
+      "title": "读取群聊记忆",
+      "description": "读取群聊房间的共享记忆笔记。"
+    },
+    "group_memory_update": {
+      "title": "更新群聊记忆",
+      "description": "覆盖或清空群聊房间的共享记忆笔记。"
+    },
+    "group_post": {
+      "title": "发送群聊消息",
+      "description": "向群聊房间发送消息。"
+    },
+    "group_read": {
+      "title": "读取群聊",
+      "description": "读取群聊房间中的消息。"
+    },
+    "harness_inspect": {
+      "title": "查看编程代理",
+      "description": "查看某个编程代理的模型与选项。"
+    },
+    "harness_list": {
+      "title": "列出编程代理",
+      "description": "列出主机上安装的编程代理。"
+    },
+    "host_info": {
+      "title": "主机信息",
+      "description": "查看主机的身份、平台和能力。"
+    },
+    "host_list": {
+      "title": "列出主机",
+      "description": "列出可连接的 CodexHost 机器及其状态。"
+    },
+    "project_list": {
+      "title": "列出项目",
+      "description": "列出 CodexHost 上登记的项目。"
+    },
+    "role_list": {
+      "title": "列出角色",
+      "description": "列出用户自定义的代理角色。"
+    },
+    "thread_answer": {
+      "title": "回答线程",
+      "description": "回复线程正在等待的问题。"
+    },
+    "thread_cancel": {
+      "title": "取消线程",
+      "description": "中止线程当前的运行。"
+    },
+    "thread_export": {
+      "title": "导出线程",
+      "description": "把线程记录保存为主机上的文件。"
+    },
+    "thread_file_read": {
+      "title": "读取线程文件",
+      "description": "分块读取线程工作区中的结果文件。"
+    },
+    "thread_list": {
+      "title": "列出线程",
+      "description": "按条件列出 CodexHost 线程。"
+    },
+    "thread_read": {
+      "title": "读取线程",
+      "description": "读取线程的状态、摘要或消息。"
+    },
+    "thread_send": {
+      "title": "发送到线程",
+      "description": "向线程发送后续指令。"
+    },
+    "thread_unwatch": {
+      "title": "取消监听",
+      "description": "移除线程监听。"
+    },
+    "thread_wait": {
+      "title": "等待线程",
+      "description": "最多等待 60 秒，直到线程完成或提出问题。"
+    },
+    "thread_watch": {
+      "title": "监听线程",
+      "description": "在线程完成或提出问题时收到通知。"
+    },
+    "thread_watches": {
+      "title": "列出监听",
+      "description": "列出当前生效的线程监听。"
+    },
+    "workspace_file_read": {
+      "title": "读取工作区文件",
+      "description": "读取线程工作区中某个文件的内容。"
+    },
+    "workspace_files_list": {
+      "title": "浏览工作区文件",
+      "description": "浏览或搜索线程工作区中的文件。"
+    }
   }
 }

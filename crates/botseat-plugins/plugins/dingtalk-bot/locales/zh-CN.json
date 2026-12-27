@@ -15,5 +15,15 @@
         "description": "机器人配置页中的 Robot Code，用于主动发送消息。"
       }
     }
+  },
+  "tools": {
+    "connection_status": {
+      "title": "连接状态",
+      "description": "检查钉钉机器人连接与主人配对状态。"
+    },
+    "list_peers": {
+      "title": "列出联系人",
+      "description": "列出已绑定私聊的钉钉用户。"
+    }
   }
 }

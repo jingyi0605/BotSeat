@@ -12,5 +12,83 @@
         "placeholder": "100000"
       }
     }
+  },
+  "tools": {
+    "backfill_history": {
+      "title": "补拉历史记录",
+      "description": "向手机请求某个会话更早的历史记录。"
+    },
+    "connection_status": {
+      "title": "连接状态",
+      "description": "检查该 WhatsApp 账号的配对、后台同步与本地记录状态。"
+    },
+    "download_media": {
+      "title": "下载附件",
+      "description": "把消息中的附件下载到附件文件夹。"
+    },
+    "edit_message": {
+      "title": "编辑消息",
+      "description": "编辑自己刚发送的文字消息。"
+    },
+    "get_chat": {
+      "title": "查看会话",
+      "description": "按会话 ID 查看单个会话详情。"
+    },
+    "get_contact": {
+      "title": "查看联系人",
+      "description": "查看单个已同步联系人的详情。"
+    },
+    "get_message": {
+      "title": "查看单条消息",
+      "description": "读取或核对某一条具体消息。"
+    },
+    "history_coverage": {
+      "title": "记录覆盖范围",
+      "description": "查看每个会话已保存了多少历史记录。"
+    },
+    "list_chats": {
+      "title": "列出会话",
+      "description": "按名称或号码查找会话，并查看未读、归档、置顶和免打扰状态。"
+    },
+    "list_messages": {
+      "title": "读取消息",
+      "description": "按日期读取已保存的消息，不会发送已读回执。"
+    },
+    "message_context": {
+      "title": "消息上下文",
+      "description": "读取某条消息前后的相邻消息。"
+    },
+    "react_to_message": {
+      "title": "回应消息",
+      "description": "为消息添加、更换或移除表情回应。"
+    },
+    "read_result": {
+      "title": "读取剩余结果",
+      "description": "继续读取被截断的长结果。"
+    },
+    "restart_sync": {
+      "title": "重启同步",
+      "description": "排查问题后重新启动该账号的后台同步。"
+    },
+    "search_contacts": {
+      "title": "搜索联系人",
+      "description": "在选择收件人前搜索已同步的联系人。"
+    },
+    "search_messages": {
+      "title": "搜索消息",
+      "description": "搜索已保存消息的文字和图片说明。"
+    },
+    "send_file": {
+      "title": "发送文件",
+      "description": "从附件文件夹发送文件。"
+    },
+    "send_text": {
+      "title": "发送文字消息",
+      "description": "以该 WhatsApp 账号发送文字消息。"
+    },
+    "update_chat": {
+      "title": "更新会话状态",
+      "description": "修改会话的归档、置顶、免打扰或已读状态。"
+    }
   }
 }

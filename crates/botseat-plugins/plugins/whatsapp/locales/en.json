@@ -12,5 +12,83 @@
         "placeholder": "100000"
       }
     }
+  },
+  "tools": {
+    "backfill_history": {
+      "title": "Load older history",
+      "description": "Request older history for a chat from the phone."
+    },
+    "connection_status": {
+      "title": "Connection status",
+      "description": "Check pairing, background sync and local history health of this WhatsApp account."
+    },
+    "download_media": {
+      "title": "Download attachment",
+      "description": "Download an attachment from a message to the attachment folder."
+    },
+    "edit_message": {
+      "title": "Edit message",
+      "description": "Edit a text message you recently sent."
+    },
+    "get_chat": {
+      "title": "Get chat",
+      "description": "Look up one chat by its exact ID."
+    },
+    "get_contact": {
+      "title": "Get contact",
+      "description": "Look up one synced contact."
+    },
+    "get_message": {
+      "title": "Get message",
+      "description": "Read or verify one specific message."
+    },
+    "history_coverage": {
+      "title": "History coverage",
+      "description": "See how much history is saved for each chat."
+    },
+    "list_chats": {
+      "title": "List chats",
+      "description": "Find chats by name or number and see unread, archive, pin and mute state."
+    },
+    "list_messages": {
+      "title": "List messages",
+      "description": "Read saved messages with date filters, without sending read receipts."
+    },
+    "message_context": {
+      "title": "Message context",
+      "description": "Read the messages around one message."
+    },
+    "react_to_message": {
+      "title": "React to message",
+      "description": "Add, change or remove a reaction on a message."
+    },
+    "read_result": {
+      "title": "Read more results",
+      "description": "Read the rest of a long, truncated result."
+    },
+    "restart_sync": {
+      "title": "Restart sync",
+      "description": "Restart this account's background sync after troubleshooting."
+    },
+    "search_contacts": {
+      "title": "Search contacts",
+      "description": "Search synced contacts before choosing a recipient."
+    },
+    "search_messages": {
+      "title": "Search messages",
+      "description": "Search saved message text and captions."
+    },
+    "send_file": {
+      "title": "Send file",
+      "description": "Send a file from the attachment folder."
+    },
+    "send_text": {
+      "title": "Send text",
+      "description": "Send a text message as this WhatsApp account."
+    },
+    "update_chat": {
+      "title": "Update chat",
+      "description": "Change a chat's archive, pin, mute or read state."
+    }
   }
 }

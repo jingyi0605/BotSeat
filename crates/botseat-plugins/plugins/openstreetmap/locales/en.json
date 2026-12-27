@@ -1,0 +1,16 @@
+{
+  "tools": {
+    "RoutePlaces": {
+      "title": "Plan route",
+      "description": "Plan a driving, cycling or walking route through 2–10 stops with OpenStreetMap."
+    },
+    "SearchNearbyPlaces": {
+      "title": "Search nearby",
+      "description": "Find places near a location with OpenStreetMap, sorted by distance."
+    },
+    "SearchPlaces": {
+      "title": "Search places",
+      "description": "Look up venues or addresses with OpenStreetMap."
+    }
+  }
+}

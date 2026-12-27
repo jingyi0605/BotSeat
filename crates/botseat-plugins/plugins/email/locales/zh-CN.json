@@ -26,5 +26,27 @@
         "description": "多个主人邮箱用英文逗号分隔；填 none 表示所有来信都视为外部邮件。"
       }
     }
+  },
+  "tools": {
+    "ListEmailInboxes": {
+      "title": "列出邮箱",
+      "description": "列出你已连接的邮箱地址。"
+    },
+    "ReadEmailAttachment": {
+      "title": "打开邮件附件",
+      "description": "打开邮件中的附件。"
+    },
+    "ReadEmailThread": {
+      "title": "阅读邮件会话",
+      "description": "完整阅读一个邮件会话，不会标记为已读。"
+    },
+    "SearchEmailThreads": {
+      "title": "搜索邮件",
+      "description": "搜索邮件会话，最新和最相关的排在前面。"
+    },
+    "create_draft": {
+      "title": "保存草稿",
+      "description": "把邮件草稿保存到邮箱的草稿箱。"
+    }
   }
 }

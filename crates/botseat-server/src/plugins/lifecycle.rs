@@ -18,7 +18,8 @@ use botseat_core::models::{
 use botseat_db::{EventLogRepo, Spec010PluginRepo};
 use botseat_plugins::connectors::{
     FEATURED_PLUGIN_KEYS, PLUGIN_CATEGORIES, builtin_plugin_catalog, builtin_plugin_package_files,
-    builtin_plugin_usage_tips, find_builtin_manifest, native_connection_tools, plugin_category,
+    builtin_plugin_usage_tips, builtin_tool_display_text, find_builtin_manifest,
+    native_connection_tools, plugin_category,
 };
 use botseat_plugins::custom_mcp::{
     CustomMcpTransport, ensure_stdio_confirmed, parse_custom_mcp_json,
@@ -27,7 +28,8 @@ use botseat_plugins::host_gate::{DiscoveredMcpTool, filter_bot_visible_tools};
 use botseat_plugins::lazy_catalog::ToolPinMode;
 use botseat_plugins::manifest::{
     ComponentKind, ConnectorAuth, ConnectorTransport, MAX_PACKAGE_BYTES, PluginConnectorDef,
-    PluginLocalizedText, PluginManifest, export_sanitized_zip, sha256_hex_bytes, validate_manifest,
+    PluginLocalizedText, PluginManifest, ToolRisk, export_sanitized_zip, sha256_hex_bytes,
+    validate_manifest,
 };
 use botseat_plugins::mcp_client::{
     DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport, StdioMcpClient,
@@ -134,6 +136,16 @@ pub async fn list_plugins(
         }
     }
     let (lazy_cfg, perm_gate) = load_owner_tool_catalog_state(&state.pool, &auth.user_id).await?;
+    // Localized plugin display names for the settings "Tools & Permissions" page (Spec 005.4).
+    let mut plugin_names: BTreeMap<String, PluginLocalizedText> = builtin
+        .iter()
+        .map(|m| (m.key.clone(), m.name.clone()))
+        .collect();
+    for inst in &installed {
+        if let Ok(manifest) = serde_json::from_value::<PluginManifest>(inst.manifest.clone()) {
+            plugin_names.entry(manifest.key).or_insert(manifest.name);
+        }
+    }
     let mut seen_tools = BTreeSet::new();
     let mut tools_list: Vec<Value> = Vec::new();
     for conn in connections
@@ -170,12 +182,26 @@ pub async fn list_plugins(
                     }
                 }
             };
+            // Display-only text (Spec 005.4); never fed back into model-facing tool contracts.
+            let display = builtin_tool_display_text(&conn.plugin_key, &tool.name);
+            let risk = match tool.risk {
+                Some(ToolRisk::Destructive) => "destructive",
+                _ if read_only => "read",
+                _ => "write",
+            };
             tools_list.push(json!({
                 "name": tool_id,
                 "source": source_label,
                 "access": if read_only { "read" } else { "write" },
                 "catalogMode": catalog_mode,
                 "approval": approval,
+                "pluginKey": conn.plugin_key,
+                "toolName": tool.name,
+                "pluginName": plugin_names.get(&conn.plugin_key),
+                "title": display.as_ref().map(|d| &d.title),
+                "summary": display.as_ref().and_then(|d| d.description.as_ref()),
+                "description": tool.description,
+                "risk": risk,
             }));
         }
     }

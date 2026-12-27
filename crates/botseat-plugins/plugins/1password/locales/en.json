@@ -15,5 +15,19 @@
         "description": "Access token for your self-hosted 1Password Connect Server."
       }
     }
+  },
+  "tools": {
+    "read_1password_credential": {
+      "title": "Read approved credential",
+      "description": "Read a field you approved, for short-lived secure autofill."
+    },
+    "request_1password_read_approval": {
+      "title": "Request read approval",
+      "description": "Ask you to approve reading the username, password or code of one item."
+    },
+    "search_1password_items": {
+      "title": "Search vault items",
+      "description": "Search 1Password login titles and URLs without revealing secrets."
+    }
   }
 }

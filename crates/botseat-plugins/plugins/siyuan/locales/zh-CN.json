@@ -14,5 +14,167 @@
         "description": "可选的备用笔记本 ID。"
       }
     }
+  },
+  "tools": {
+    "add_attribute_view_column": {
+      "title": "添加数据库列",
+      "description": "向数据库添加一列。"
+    },
+    "add_attribute_view_rows": {
+      "title": "添加数据库行",
+      "description": "向数据库添加行。"
+    },
+    "append_block": {
+      "title": "追加内容块",
+      "description": "在文档或内容块末尾添加内容块。"
+    },
+    "create_doc": {
+      "title": "新建文档",
+      "description": "在指定路径新建文档，可带初始内容。"
+    },
+    "create_notebook": {
+      "title": "新建笔记本",
+      "description": "新建一个空笔记本。"
+    },
+    "create_or_append_daily_note": {
+      "title": "写入日记",
+      "description": "打开或新建今天的日记，可追加内容。"
+    },
+    "delete_block": {
+      "title": "删除内容块",
+      "description": "删除内容块及其下的全部内容。"
+    },
+    "get_attribute_view": {
+      "title": "读取数据库",
+      "description": "查看数据库的列、选项和行记录。"
+    },
+    "get_backlinks": {
+      "title": "查看反向链接",
+      "description": "查找引用某个内容块或文档的链接与提及。"
+    },
+    "get_block": {
+      "title": "读取内容块",
+      "description": "读取内容块的内容及其所在位置。"
+    },
+    "get_block_attrs": {
+      "title": "读取块属性",
+      "description": "读取内容块或文档上的属性。"
+    },
+    "get_child_blocks": {
+      "title": "列出子内容块",
+      "description": "列出文档或内容块的直接子块。"
+    },
+    "get_daily_note": {
+      "title": "查看日记",
+      "description": "查看某天是否已有日记，不会新建。"
+    },
+    "get_doc_markdown": {
+      "title": "读取文档",
+      "description": "以 Markdown 读取文档，长文档会分段读取。"
+    },
+    "get_notebook_conf": {
+      "title": "查看笔记本设置",
+      "description": "查看某个笔记本的设置，例如日记保存位置。"
+    },
+    "get_system_info": {
+      "title": "系统信息",
+      "description": "检查思源笔记是否可连接、令牌是否有效，并显示版本。"
+    },
+    "insert_block": {
+      "title": "插入内容块",
+      "description": "在指定位置插入新的内容块。"
+    },
+    "list_assets": {
+      "title": "列出资源",
+      "description": "列出思源中存储的图片和文件。"
+    },
+    "list_docs": {
+      "title": "列出文档",
+      "description": "列出笔记本或父文档下的文档。"
+    },
+    "list_notebooks": {
+      "title": "列出笔记本",
+      "description": "列出思源笔记中的所有笔记本。"
+    },
+    "list_tags": {
+      "title": "列出标签",
+      "description": "列出工作区标签，可按关键字过滤。"
+    },
+    "manage_notebook": {
+      "title": "管理笔记本",
+      "description": "打开、关闭、重命名笔记本或修改其设置。"
+    },
+    "move_block": {
+      "title": "移动内容块",
+      "description": "把内容块移动到其他位置。"
+    },
+    "move_docs": {
+      "title": "移动文档",
+      "description": "把 1～100 个文档移动到其他笔记本或父文档下。"
+    },
+    "prepend_block": {
+      "title": "前置内容块",
+      "description": "在文档或内容块开头添加内容块。"
+    },
+    "query_sql": {
+      "title": "SQL 查询",
+      "description": "对思源笔记索引执行只读 SQL 查询。"
+    },
+    "remove_attribute_view_items": {
+      "title": "删除数据库行或列",
+      "description": "删除数据库中的行或一整列。"
+    },
+    "remove_doc": {
+      "title": "删除文档",
+      "description": "删除文档及其子文档。"
+    },
+    "remove_notebook": {
+      "title": "删除笔记本",
+      "description": "删除笔记本及其中的全部文档。"
+    },
+    "remove_unused_asset": {
+      "title": "删除未使用资源",
+      "description": "永久删除没有被任何文档引用的资源文件。"
+    },
+    "rename_asset": {
+      "title": "重命名资源",
+      "description": "重命名资源文件并更新引用它的链接。"
+    },
+    "rename_doc": {
+      "title": "重命名文档",
+      "description": "修改文档标题。"
+    },
+    "resolve_doc_path": {
+      "title": "解析文档路径",
+      "description": "在文档 ID 与可读路径之间互相转换。"
+    },
+    "search_attribute_views": {
+      "title": "搜索数据库",
+      "description": "按关键字查找思源数据库（属性视图）。"
+    },
+    "search_blocks": {
+      "title": "搜索笔记",
+      "description": "在思源笔记内容块中全文搜索。"
+    },
+    "set_attribute_view_cells": {
+      "title": "更新数据库单元格",
+      "description": "更新 1～100 个数据库单元格。"
+    },
+    "set_block_attrs": {
+      "title": "设置块属性",
+      "description": "更新标签、备注、书签等属性。"
+    },
+    "set_block_fold": {
+      "title": "折叠或展开",
+      "description": "折叠或展开标题、列表项或超级块。"
+    },
+    "update_block": {
+      "title": "更新内容块",
+      "description": "替换内容块的内容，保留其 ID 和引用。"
+    },
+    "upload_asset": {
+      "title": "上传资源",
+      "description": "向思源资源文件夹上传图片或文件（最大 25 MB）。"
+    }
   }
 }

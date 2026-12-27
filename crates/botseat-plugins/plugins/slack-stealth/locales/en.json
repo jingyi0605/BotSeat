@@ -22,5 +22,47 @@
         "placeholder": "15"
       }
     }
+  },
+  "tools": {
+    "channels_list": {
+      "title": "List channels",
+      "description": "List public and private channels, group DMs and DMs in the workspace."
+    },
+    "channels_me": {
+      "title": "My channels",
+      "description": "List channels and DMs you are a member of."
+    },
+    "connection_status": {
+      "title": "Connection status",
+      "description": "Show the signed-in Slack user, workspace and session health."
+    },
+    "conversations_add_message": {
+      "title": "Send message",
+      "description": "Send a message or thread reply as your Slack account."
+    },
+    "conversations_history": {
+      "title": "Read channel messages",
+      "description": "Read recent messages in a channel or DM."
+    },
+    "conversations_replies": {
+      "title": "Read thread replies",
+      "description": "Read all replies in a message thread."
+    },
+    "conversations_search_messages": {
+      "title": "Search messages",
+      "description": "Search messages across the workspace."
+    },
+    "reactions_add": {
+      "title": "Add reaction",
+      "description": "Add an emoji reaction to a message."
+    },
+    "reactions_remove": {
+      "title": "Remove reaction",
+      "description": "Remove an emoji reaction from a message."
+    },
+    "users_search": {
+      "title": "Search users",
+      "description": "Search workspace members by name or email."
+    }
   }
 }

@@ -6,5 +6,15 @@
         "description": "Create it under Settings → Developer settings → Personal access tokens."
       }
     }
+  },
+  "tools": {
+    "create_issue": {
+      "title": "Create issue",
+      "description": "Create a GitHub issue."
+    },
+    "search_repositories": {
+      "title": "Search repositories",
+      "description": "Search GitHub repositories."
+    }
   }
 }

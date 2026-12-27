@@ -11,5 +11,31 @@
       "仅收集连接后到达的普通消息，自动排除阅后即焚和单次查看内容。",
       "从 BotSeat 移除此账号时，请同时在手机 Signal 的“已关联设备”中移除该设备。"
     ]
+  },
+  "tools": {
+    "connection_status": {
+      "title": "连接状态",
+      "description": "检查该 Signal 账号是否已绑定并连接。"
+    },
+    "list_contacts": {
+      "title": "列出联系人",
+      "description": "列出或查找该 Signal 账号的联系人。"
+    },
+    "list_groups": {
+      "title": "列出群组",
+      "description": "列出或查找该 Signal 账号的群组。"
+    },
+    "list_messages": {
+      "title": "读取消息",
+      "description": "按时间倒序读取已收集的 Signal 消息。"
+    },
+    "read_attachment": {
+      "title": "读取附件",
+      "description": "打开已收集消息中的小附件。"
+    },
+    "send_message": {
+      "title": "发送消息",
+      "description": "以该 Signal 账号发送文字消息。"
+    }
   }
 }

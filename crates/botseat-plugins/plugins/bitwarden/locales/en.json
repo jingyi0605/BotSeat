@@ -20,5 +20,19 @@
         "description": "Used to unlock the vault locally; stored in encrypted storage only."
       }
     }
+  },
+  "tools": {
+    "read_bitwarden_credential": {
+      "title": "Read approved credential",
+      "description": "Read a field you approved, for short-lived secure autofill."
+    },
+    "request_bitwarden_read_approval": {
+      "title": "Request read approval",
+      "description": "Ask you to approve reading the username, password or code of one item."
+    },
+    "search_bitwarden_items": {
+      "title": "Search vault items",
+      "description": "Search Bitwarden login titles and URLs without revealing secrets."
+    }
   }
 }

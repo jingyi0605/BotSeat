@@ -21,5 +21,27 @@
         "placeholder": "me@example.com, work@example.com"
       }
     }
+  },
+  "tools": {
+    "ListEmailInboxes": {
+      "title": "List mailboxes",
+      "description": "List the email addresses you have connected."
+    },
+    "ReadEmailAttachment": {
+      "title": "Open attachment",
+      "description": "Open an attachment from an email."
+    },
+    "ReadEmailThread": {
+      "title": "Read email thread",
+      "description": "Read a whole email conversation without marking it as read."
+    },
+    "SearchEmailThreads": {
+      "title": "Search emails",
+      "description": "Search email conversations, newest and best matches first."
+    },
+    "create_draft": {
+      "title": "Save draft",
+      "description": "Save an email draft to the mailbox Drafts folder."
+    }
   }
 }

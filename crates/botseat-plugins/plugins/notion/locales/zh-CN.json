@@ -1,0 +1,12 @@
+{
+  "tools": {
+    "notion_create_page": {
+      "title": "创建页面",
+      "description": "创建一个 Notion 页面。"
+    },
+    "notion_search": {
+      "title": "搜索 Notion",
+      "description": "搜索 Notion 页面和数据库。"
+    }
+  }
+}
