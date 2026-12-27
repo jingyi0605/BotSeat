@@ -65,17 +65,29 @@
     display: none;
   }
 
+  /* Workspace viewport backdrop behind the transparent docked left sidebar */
+  .bs-workspace-viewport {
+    background: var(--wallpaper);
+  }
+
+  [data-glass-disabled="true"] .bs-workspace-viewport {
+    background: var(--bg-window);
+  }
+
   /* Native OS glass (macOS NSGlassEffectView / NSVisualEffectView / Win11 Mica)
    * already backs the window hardware-natively: drop duplicate WebView blur,
-   * while keeping a restrained porcelain/obsidian veil so sidebar text stays
+   * while keeping a restrained porcelain/obsidian veil on macOS so sidebar text stays
    * crisp over vibrant desktop wallpapers (matching Apple Notes / Finder). */
   [data-host-mode="desktop"][data-glass-disabled="false"][data-glass-backend="liquid-glass"] .bs-window,
-  [data-host-mode="desktop"][data-glass-disabled="false"][data-glass-backend="visual-effect"] .bs-window {
+  [data-host-mode="desktop"][data-glass-disabled="false"][data-glass-backend="visual-effect"] .bs-window,
+  [data-host-mode="desktop"][data-glass-disabled="false"][data-glass-backend="liquid-glass"] .bs-workspace-viewport,
+  [data-host-mode="desktop"][data-glass-disabled="false"][data-glass-backend="visual-effect"] .bs-workspace-viewport {
     background: var(--bg-glass-sidebar-native);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
   }
 
+  [data-platform="windows"][data-glass-disabled="false"][data-glass-backend="mica"] .bs-workspace-viewport,
   [data-platform="windows"][data-glass-backend="mica"] .bs-window,
   [data-platform="windows"][data-glass-backend="mica"] .bs-glass-sidebar {
     background: transparent;

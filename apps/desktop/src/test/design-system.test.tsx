@@ -115,9 +115,12 @@ describe("BotSeat Design System (Phase 0.2)", () => {
     expect(sidebarFooterBlurBlock).not.toMatch(/mask-image/);
     expect(componentsCss).toContain(".bs-sidebar-nav");
 
-    // Windows platform tightens in-page blur radii and disables duplicate Mica window blur
+    // Windows platform tightens in-page blur radii and exposes native Mica through the workspace sidebar
     expect(tokensCss).toContain('[data-platform="windows"]');
     expect(glassCss).toContain('[data-platform="windows"][data-glass-backend="mica"]');
+    expect(glassCss).toContain(
+      '[data-platform="windows"][data-glass-disabled="false"][data-glass-backend="mica"] .bs-workspace-viewport',
+    );
     expect(glassCss).toContain('[data-window-inactive="true"] .bs-status-pulse::after');
   });
 

@@ -1545,14 +1545,6 @@ export function WorkspaceShell({
     <div
       data-testid="workspace-viewport"
       className="bs-app-viewport bs-workspace-viewport w-full flex overflow-hidden relative"
-      style={{
-        background:
-          desktopHost && !glassDisabled
-            ? "var(--bg-glass-sidebar-native)"
-            : glassDisabled
-              ? "var(--bg-window)"
-              : "var(--wallpaper)",
-      }}
     >
       {/* Sidebar toggle button anchored right next to macOS traffic lights (aligned on y=30px) */}
       <div
