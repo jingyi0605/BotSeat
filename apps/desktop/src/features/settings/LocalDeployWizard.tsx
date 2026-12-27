@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   CheckCircle2,
   ChevronDown,
@@ -24,19 +24,35 @@ import {
   type HostBridge,
   type LocalDeployProgressEvent,
 } from "../../lib/host-bridge";
+import { detectShortcutPlatform, type ShortcutPlatform } from "../../lib/shortcuts";
 import type { Locale } from "../../lib/theme";
-import type { SandboxMode } from "../../lib/types";
+import {
+  CLOUD_PROVIDER_NAMES,
+  resolveLocalDeployTarget,
+  type LocalDeployCloudProvider,
+  type LocalDeployContainerEngine,
+  type LocalDeployEngine,
+  type LocalDeployScenario,
+  type LocalDeployWorkMode,
+  type LocalDeployWorkSelection,
+} from "../../lib/local-deploy";
 
-const SANDBOX_OPTIONS: SandboxMode[] = [
-  "os-sandbox",
-  "none",
-  "docker",
-  "local-vm",
-  "e2b",
-  "daytona",
-  "boat",
-  "wuying",
-];
+const CLOUD_PROVIDERS = (Object.keys(CLOUD_PROVIDER_NAMES) as LocalDeployCloudProvider[]).map(
+  (value) => ({ value, label: CLOUD_PROVIDER_NAMES[value] }),
+);
+
+const WORK_MODE_DESC: Record<LocalDeployWorkMode, AppMessageKey> = {
+  lightweight: "localDeployScenarioLightweightDesc",
+  docker: "localDeployComputerDockerDesc",
+  "macos-container": "localDeployComputerMacDesc",
+  cloud: "localDeployComputerCloudDesc",
+};
+
+const CONTAINER_ENGINE_DESC: Record<LocalDeployContainerEngine, AppMessageKey> = {
+  auto: "localDeployEngineAutoDesc",
+  external: "localDeployEngineExternalDesc",
+  managed: "localDeployEngineManagedDesc",
+};
 
 const DEPLOY_STAGES: Array<{ id: string; aliases: string[]; labelKey: AppMessageKey }> = [
   { id: "detect", aliases: ["preflight"], labelKey: "localDeployStagePreflight" },
@@ -93,8 +109,12 @@ export interface LocalDeployWizardProps {
   bridge?: HostBridge;
   onDeployedConnect?: (localUrl: string, credentials?: { username: string; password: string }) => void;
   onClose?: () => void;
-  /** Renders without card chrome/header and folds engine, sandbox, port and location into "Advanced". */
+  /** Renders without card chrome/header and folds engine, port and location into "Advanced". */
   embedded?: boolean;
+  /** Reports the actual scenario / bot computer selection and the target it deploys with. */
+  onWorkModeChange?: (selection: LocalDeployWorkSelection) => void;
+  /** Host OS; defaults to detection. The macOS container option is offered on macOS only. */
+  platform?: ShortcutPlatform;
 }
 
 export function LocalDeployWizard({
@@ -103,12 +123,15 @@ export function LocalDeployWizard({
   onDeployedConnect,
   onClose,
   embedded = false,
+  onWorkModeChange,
+  platform,
 }: LocalDeployWizardProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
 
   const [preflight, setPreflight] = useState<EnginePreflightSnapshot | null>(null);
-  const [engine, setEngine] = useState<"native" | "auto" | "external" | "managed">("native");
-  const [sandboxProvider, setSandboxProvider] = useState<SandboxMode>("os-sandbox");
+  const [workMode, setWorkMode] = useState<LocalDeployWorkMode>("lightweight");
+  const [cloudProvider, setCloudProvider] = useState<LocalDeployCloudProvider>("e2b");
+  const [containerEngine, setContainerEngine] = useState<LocalDeployContainerEngine>("auto");
   const [apiPort, setApiPort] = useState("8787");
   const [installDir, setInstallDir] = useState("");
   const [ownerUsername, setOwnerUsername] = useState("owner");
@@ -127,7 +150,14 @@ export function LocalDeployWizard({
     username: string;
   } | null>(null);
 
-  const loadPreflight = async (targetEngine: "native" | "auto" | "external" | "managed" = engine) => {
+  const hostPlatform = platform ?? detectShortcutPlatform();
+  const selection = useMemo(
+    () => resolveLocalDeployTarget(workMode, cloudProvider, containerEngine),
+    [workMode, cloudProvider, containerEngine],
+  );
+  const { engine, sandboxProvider } = selection;
+
+  const loadPreflight = async (targetEngine: LocalDeployEngine = engine) => {
     const portNum = Number(apiPort) || 8787;
     const includeContainerEngines = targetEngine !== "native";
     const snap = await bridge
@@ -175,6 +205,10 @@ export function LocalDeployWizard({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge]);
+
+  useEffect(() => {
+    onWorkModeChange?.(selection);
+  }, [selection, onWorkModeChange]);
 
   const handleDownloadCli = async () => {
     if (!bridge.localDeployEnsureCli) return;
@@ -262,6 +296,7 @@ export function LocalDeployWizard({
   );
 
   const Frame = embedded ? "div" : Card;
+  const descClass = "text-caption text-[var(--text-tertiary)] leading-relaxed";
 
   return (
     <Frame
@@ -426,33 +461,69 @@ export function LocalDeployWizard({
       )}
 
       <form onSubmit={(e) => void handleStart(e)} className="space-y-3.5">
-        <div className="space-y-1.5">
+        <div className="space-y-1.5" data-testid="local-deploy-scenario">
           <div className="text-caption font-medium text-[var(--text-secondary)]">
-            {t("localDeployCloudComputerLabel")}
+            {t("localDeployScenarioLabel")}
           </div>
-          <SegmentedControl<"native" | "docker">
-            ariaLabel={t("localDeployCloudComputerLabel")}
+          <SegmentedControl<LocalDeployScenario>
+            ariaLabel={t("localDeployScenarioLabel")}
             size="xs"
-            value={sandboxProvider === "docker" ? "docker" : "native"}
-            onChange={(mode) => {
-              if (mode === "native") {
-                setEngine("native");
-                if (sandboxProvider === "docker") {
-                  setSandboxProvider("os-sandbox");
-                }
-              } else {
-                setSandboxProvider("docker");
-                if (engine === "native") {
-                  setEngine("auto");
-                }
-              }
+            value={selection.scenario}
+            onChange={(next) => {
+              if (next === selection.scenario) return;
+              setWorkMode(next === "lightweight" ? "lightweight" : "docker");
             }}
             options={[
-              { value: "native", label: t("localDeployCloudComputerOff") },
-              { value: "docker", label: t("localDeployCloudComputerDocker") },
+              { value: "lightweight", label: t("localDeployScenarioLightweight") },
+              { value: "professional", label: t("localDeployScenarioProfessional") },
             ]}
           />
+          {selection.scenario === "lightweight" && (
+            <p className={descClass} aria-live="polite" data-testid="local-deploy-mode-desc">
+              {t(WORK_MODE_DESC.lightweight)}
+            </p>
+          )}
         </div>
+
+        {workMode !== "lightweight" && (
+          <div className="space-y-1.5">
+            <div className="text-caption font-medium text-[var(--text-secondary)]">
+              {t("localDeployComputerLabel")}
+            </div>
+            <SegmentedControl<Exclude<LocalDeployWorkMode, "lightweight">>
+              ariaLabel={t("localDeployComputerLabel")}
+              size="xs"
+              value={workMode}
+              onChange={setWorkMode}
+              options={[
+                { value: "docker", label: t("localDeployComputerDocker") },
+                ...(hostPlatform === "macos"
+                  ? [{ value: "macos-container" as const, label: t("localDeployComputerMac") }]
+                  : []),
+                { value: "cloud", label: t("localDeployComputerCloud") },
+              ]}
+            />
+            <p className={descClass} aria-live="polite" data-testid="local-deploy-mode-desc">
+              {t(WORK_MODE_DESC[workMode])}
+            </p>
+          </div>
+        )}
+
+        {workMode === "cloud" && (
+          <div className="space-y-1.5">
+            <div className="text-caption font-medium text-[var(--text-secondary)]">
+              {t("localDeployCloudProviderLabel")}
+            </div>
+            <SegmentedControl<LocalDeployCloudProvider>
+              ariaLabel={t("localDeployCloudProviderLabel")}
+              size="xs"
+              value={cloudProvider}
+              onChange={setCloudProvider}
+              options={CLOUD_PROVIDERS}
+            />
+            <p className={descClass}>{t("localDeployCloudProviderDesc")}</p>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <Input
@@ -488,58 +559,27 @@ export function LocalDeployWizard({
 
         {advancedOpen && (
         <div className="space-y-3.5">
-        <div className="space-y-1.5">
-          <div className="text-caption font-medium text-[var(--text-secondary)]">
-            {t("localDeployEngineLabel")}
+        {workMode === "docker" && (
+          <div className="space-y-1.5">
+            <div className="text-caption font-medium text-[var(--text-secondary)]">
+              {t("localDeployEngineLabel")}
+            </div>
+            <SegmentedControl<LocalDeployContainerEngine>
+              ariaLabel={t("localDeployEngineLabel")}
+              size="xs"
+              value={containerEngine}
+              onChange={setContainerEngine}
+              options={[
+                { value: "auto", label: t("localDeployEngineAuto") },
+                { value: "external", label: t("localDeployEngineExternal") },
+                ...(hostPlatform === "linux"
+                  ? []
+                  : [{ value: "managed" as const, label: t("localDeployEngineManaged") }]),
+              ]}
+            />
+            <p className={descClass}>{t(CONTAINER_ENGINE_DESC[containerEngine])}</p>
           </div>
-          <SegmentedControl<"native" | "auto" | "external" | "managed">
-            ariaLabel={t("localDeployEngineLabel")}
-            size="xs"
-            value={engine}
-            onChange={(next) => {
-              setEngine(next);
-              if (next === "native" && sandboxProvider === "docker") {
-                setSandboxProvider("os-sandbox");
-              }
-            }}
-            options={[
-              { value: "native", label: t("localDeployEngineNative") },
-              { value: "auto", label: t("localDeployEngineAuto") },
-              { value: "external", label: t("localDeployEngineExternal") },
-              { value: "managed", label: t("localDeployEngineManaged") },
-            ]}
-          />
-        </div>
-
-        <div className="space-y-1.5">
-          <div className="text-caption font-medium text-[var(--text-secondary)]">
-            {t("localDeploySandboxLabel")}
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {SANDBOX_OPTIONS.map((mode) => (
-              <Button
-                key={mode}
-                type="button"
-                size="xs"
-                variant={sandboxProvider === mode ? "primary" : "secondary"}
-                onClick={() => {
-                  setSandboxProvider(mode);
-                  if (mode === "docker") {
-                    if (engine === "native") setEngine("auto");
-                  } else if (engine === "auto") {
-                    setEngine("native");
-                  }
-                }}
-              >
-                {mode === "none"
-                  ? t("settingsServerSandboxNone")
-                  : mode === "os-sandbox"
-                    ? t("localDeploySandboxOsSandbox")
-                    : mode}
-              </Button>
-            ))}
-          </div>
-        </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <Input

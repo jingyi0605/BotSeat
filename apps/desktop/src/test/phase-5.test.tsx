@@ -1,4 +1,4 @@
-import { act, fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render as rtlRender, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement, ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { AssetActions } from "../features/preview/AssetActions";
@@ -6,7 +6,11 @@ import assetActionsRaw from "../features/preview/AssetActions.tsx?raw";
 import { RichMarkdown } from "../features/preview/RichMarkdown";
 import { ContainerLogsDialog } from "../features/settings/ContainerLogsDialog";
 import containerLogsRaw from "../features/settings/ContainerLogsDialog.tsx?raw";
-import { LocalDeployWizard, resolveDeployStageIndex } from "../features/settings/LocalDeployWizard";
+import {
+  LocalDeployWizard,
+  resolveDeployStageIndex,
+} from "../features/settings/LocalDeployWizard";
+import { resolveLocalDeployTarget } from "../lib/local-deploy";
 import localDeployRaw from "../features/settings/LocalDeployWizard.tsx?raw";
 import { LocalServicesPanel } from "../features/settings/LocalServicesPanel";
 import localServicesRaw from "../features/settings/LocalServicesPanel.tsx?raw";
@@ -374,7 +378,8 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     render(<LocalDeployWizard locale="en-US" bridge={bridge} onDeployedConnect={onConnect} />);
     await screen.findByTestId("local-deploy-preflight");
 
-    fireEvent.click(screen.getByRole("button", { name: "e2b" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Professional work" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Cloud container" }));
     const pwdInput = screen.getByLabelText(/Initial Owner Password/i) as HTMLInputElement;
     fireEvent.change(pwdInput, { target: { value: "SuperStrongPass99!" } });
     fireEvent.click(screen.getByRole("button", { name: /Start Local Deploy/i }));
@@ -382,6 +387,7 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     await waitFor(() => {
       expect(bridge.localDeployStart).toHaveBeenCalledWith(
         expect.objectContaining({
+          engine: "native",
           sandboxProvider: "e2b",
           ownerPassword: "SuperStrongPass99!",
         }),
@@ -409,6 +415,135 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
           sandboxProvider: "os-sandbox",
           ownerPassword: "NativeStrongPass1!",
         }),
+      );
+    });
+  });
+
+  it("maps every work mode to a backend-supported engine and sandbox without a no-sandbox target", () => {
+    expect(resolveLocalDeployTarget("lightweight", "e2b", "auto")).toEqual({
+      scenario: "lightweight", workMode: "lightweight", cloudProvider: null, engine: "native", sandboxProvider: "os-sandbox",
+    });
+    for (const containerEngine of ["auto", "external", "managed"] as const) {
+      expect(resolveLocalDeployTarget("docker", "e2b", containerEngine)).toMatchObject({
+        scenario: "professional", engine: containerEngine, sandboxProvider: "docker",
+      });
+    }
+    expect(resolveLocalDeployTarget("macos-container", "e2b", "managed")).toMatchObject({
+      scenario: "professional", engine: "native", sandboxProvider: "local-vm", cloudProvider: null,
+    });
+    for (const provider of ["e2b", "daytona", "boat", "wuying"] as const) {
+      expect(resolveLocalDeployTarget("cloud", provider, "external")).toMatchObject({
+        scenario: "professional", engine: "native", sandboxProvider: provider, cloudProvider: provider,
+      });
+    }
+    expect(localDeployRaw).not.toMatch(/settingsServerSandboxNone|"none"/);
+  });
+
+  it.each([
+    ["en-US", "Work scenario", "Lightweight work", "Professional work", "Dedicated bot computer", "Cloud container", "Cloud provider"],
+    ["zh-CN", "使用场景", "轻量工作", "专业工作", "机器人专属电脑", "云容器", "云服务商"],
+  ] as const)(
+    "groups sandbox choices by work scenario in %s and reports the selection",
+    async (locale, scenarioName, light, pro, computerName, cloud, providerName) => {
+      const bridge = createMockBridge();
+      const onWorkModeChange = vi.fn();
+      render(
+        <LocalDeployWizard
+          embedded
+          locale={locale}
+          bridge={bridge}
+          platform="macos"
+          onWorkModeChange={onWorkModeChange}
+        />,
+      );
+      const scenario = await screen.findByRole("radiogroup", { name: scenarioName });
+      expect(within(scenario).getAllByRole("radio").map((r) => r.textContent)).toEqual([light, pro]);
+      expect(within(scenario).getByRole("radio", { name: light })).toHaveAttribute("aria-checked", "true");
+      expect(screen.getByTestId("local-deploy-mode-desc").textContent).not.toBe("");
+      expect(screen.queryByRole("radiogroup", { name: computerName })).toBeNull();
+      expect(onWorkModeChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ scenario: "lightweight", engine: "native", sandboxProvider: "os-sandbox" }),
+      );
+
+      fireEvent.click(within(scenario).getByRole("radio", { name: pro }));
+      const computers = screen.getByRole("radiogroup", { name: computerName });
+      expect(within(computers).getAllByRole("radio")).toHaveLength(3);
+      expect(within(computers).getAllByRole("radio")[0]).toHaveAttribute("aria-checked", "true");
+      expect(onWorkModeChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ scenario: "professional", workMode: "docker", engine: "auto", sandboxProvider: "docker" }),
+      );
+      const dockerDesc = screen.getByTestId("local-deploy-mode-desc").textContent;
+
+      expect(screen.queryByRole("radiogroup", { name: providerName })).toBeNull();
+      fireEvent.click(within(computers).getByRole("radio", { name: cloud }));
+      expect(screen.getByTestId("local-deploy-mode-desc").textContent).not.toBe(dockerDesc);
+      const providers = screen.getByRole("radiogroup", { name: providerName });
+      fireEvent.click(within(providers).getByRole("radio", { name: "Daytona" }));
+      expect(onWorkModeChange).toHaveBeenLastCalledWith({
+        scenario: "professional", workMode: "cloud", cloudProvider: "daytona", engine: "native", sandboxProvider: "daytona",
+      });
+      // The raw sandbox list and the no-sandbox option are gone, even under "Advanced".
+      fireEvent.click(screen.getByRole("button", { expanded: false }));
+      expect(screen.queryByRole("button", { name: /^(none|docker|local-vm|e2b)$/ })).toBeNull();
+      expect(screen.queryByText(/No sandbox|不使用沙箱/)).toBeNull();
+    },
+  );
+
+  it("offers the macOS container on macOS only", async () => {
+    const bridge = createMockBridge();
+    const { unmount } = render(<LocalDeployWizard locale="en-US" bridge={bridge} platform="windows" />);
+    fireEvent.click(await screen.findByRole("radio", { name: "Professional work" }));
+    const computers = screen.getByRole("radiogroup", { name: "Dedicated bot computer" });
+    expect(within(computers).getAllByRole("radio").map((r) => r.textContent)).toEqual([
+      "Docker",
+      "Cloud container",
+    ]);
+    unmount();
+    render(<LocalDeployWizard locale="en-US" bridge={bridge} platform="macos" />);
+    fireEvent.click(await screen.findByRole("radio", { name: "Professional work" }));
+    expect(screen.getByRole("radio", { name: "macOS container" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["Docker with the managed engine", ["Docker"], "Managed by BotSeat", { engine: "managed", sandboxProvider: "docker" }],
+    ["Docker with existing Docker", ["Docker"], "Existing Docker", { engine: "external", sandboxProvider: "docker" }],
+    ["the macOS container", ["macOS container"], null, { engine: "native", sandboxProvider: "local-vm" }],
+    ["a Wuying cloud container", ["Cloud container", "Wuying"], null, { engine: "native", sandboxProvider: "wuying" }],
+  ] as const)("deploys %s with the matching CLI target", async (_label, picks, engineLabel, expected) => {
+    const bridge = createMockBridge();
+    render(<LocalDeployWizard locale="en-US" bridge={bridge} platform="macos" />);
+    fireEvent.click(await screen.findByRole("radio", { name: "Professional work" }));
+    for (const pick of picks) fireEvent.click(screen.getByRole("radio", { name: pick }));
+    const engineGroup = screen.queryByRole("radiogroup", { name: "Runtime Engine" });
+    if (engineLabel) {
+      expect(within(engineGroup!).getAllByRole("radio")).toHaveLength(3);
+      fireEvent.click(within(engineGroup!).getByRole("radio", { name: engineLabel }));
+    } else {
+      // Container engines only matter for local Docker.
+      expect(engineGroup).toBeNull();
+    }
+    fireEvent.change(screen.getByLabelText(/Initial Owner Password/i), { target: { value: "ProWorkPass123!" } });
+    fireEvent.click(screen.getByRole("button", { name: /Start Local Deploy/i }));
+    await waitFor(() => {
+      expect(bridge.localDeployStart).toHaveBeenCalledWith(
+        expect.objectContaining({ ...expected, apiPort: 8787, ownerPassword: "ProWorkPass123!" }),
+      );
+    });
+  });
+
+  it("returns to the lightweight sandbox and native engine when switching back", async () => {
+    const bridge = createMockBridge();
+    render(<LocalDeployWizard locale="en-US" bridge={bridge} platform="windows" />);
+    fireEvent.click(await screen.findByRole("radio", { name: "Professional work" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Managed by BotSeat" }));
+    await waitFor(() => expect(bridge.localDeployEngines).toHaveBeenCalledWith(8787, true));
+    fireEvent.click(screen.getByRole("radio", { name: "Lightweight work" }));
+    expect(screen.queryByRole("radiogroup", { name: "Runtime Engine" })).toBeNull();
+    fireEvent.change(screen.getByLabelText(/Initial Owner Password/i), { target: { value: "BackToLight1!" } });
+    fireEvent.click(screen.getByRole("button", { name: /Start Local Deploy/i }));
+    await waitFor(() => {
+      expect(bridge.localDeployStart).toHaveBeenCalledWith(
+        expect.objectContaining({ engine: "native", sandboxProvider: "os-sandbox" }),
       );
     });
   });
@@ -1212,8 +1347,8 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
       expect(bridge.localDeployEngines).toHaveBeenCalledWith(8787, false);
     });
 
-    // Switching to Docker sandbox / engine re-probes with includeContainerEngines = true
-    fireEvent.click(screen.getByRole("button", { name: "docker" }));
+    // Switching to professional work (local Docker) re-probes with includeContainerEngines = true
+    fireEvent.click(screen.getByRole("radio", { name: "Professional work" }));
     await waitFor(() => {
       expect(bridge.localDeployEngines).toHaveBeenCalledWith(8787, true);
     });
