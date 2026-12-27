@@ -1886,7 +1886,7 @@ export function WorkspaceShell({
                     data-testid="sidebar-account-trigger"
                     aria-label={accountDisplayName}
                     title={accountDisplayName}
-                    className="bs-sidebar-account-btn bs-touch-target"
+                    className="bs-sidebar-account-btn bs-glass-capsule bs-touch-target"
                   >
                     <span className="bs-sidebar-account-avatar">
                       <UserAvatar
@@ -1899,10 +1899,10 @@ export function WorkspaceShell({
                       </span>
                     </span>
                     <span className="bs-sidebar-account-meta">
-                      <span className="text-[13.75px] leading-[16.5px] font-medium text-[var(--text-primary)] truncate">
+                      <span className="text-[12px] leading-[14px] font-medium text-[var(--text-primary)] truncate">
                         {accountDisplayName}
                       </span>
-                      <span className="text-[11.5px] leading-[14.5px] text-[var(--text-tertiary)] truncate">
+                      <span className="text-[10.5px] leading-[12.5px] text-[var(--text-tertiary)] truncate">
                         {accountSubtitle}
                       </span>
                     </span>
@@ -1996,7 +1996,7 @@ export function WorkspaceShell({
                 setPluginsOpen(true);
                 closeSidebarOnMobile();
               }}
-              className="bs-connect-apps bs-touch-target"
+              className="bs-connect-apps bs-glass-capsule bs-touch-target"
             >
               <span className="bs-connect-glyph" aria-hidden="true">
                 <svg
