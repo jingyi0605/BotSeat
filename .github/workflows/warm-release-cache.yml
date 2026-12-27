@@ -1,0 +1,284 @@
+name: Warm Release Build Caches
+
+# Pre-populates GitHub Actions caches on `refs/heads/main` so tagged releases
+# (`cli-release.yml` on `refs/tags/v*`) always hit warm `main` caches instead of
+# cold-building every target or writing unreadable dead caches into tag refs.
+#
+# Uses the exact same runner OS, Rust toolchain/targets, and `Swatinem/rust-cache@v2`
+# `shared-key` values as `.github/workflows/cli-release.yml`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "Which release cache groups to warm on main"
+        type: choice
+        default: all
+        options:
+          - all
+          - native
+          - desktop
+          - android
+  schedule:
+    # Weekly Sunday 19:00 UTC (Monday 03:00 CST) to prevent GitHub's 7-day unused cache TTL eviction.
+    - cron: "0 19 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-release-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  warm-native:
+    name: Warm Native Cache (${{ matrix.platform }})
+    if: github.ref == 'refs/heads/main' && (inputs.scope == null || inputs.scope == '' || inputs.scope == 'all' || inputs.scope == 'native')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            cli_target: x86_64-unknown-linux-musl
+            daemon_target: x86_64-unknown-linux-gnu
+            rust_targets: x86_64-unknown-linux-musl,x86_64-unknown-linux-gnu
+            cross_darwin_x64: false
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            cli_target: aarch64-unknown-linux-musl
+            daemon_target: aarch64-unknown-linux-gnu
+            rust_targets: aarch64-unknown-linux-musl,aarch64-unknown-linux-gnu
+            cross_darwin_x64: false
+          - platform: darwin-arm64
+            os: macos-14
+            cli_target: aarch64-apple-darwin
+            daemon_target: aarch64-apple-darwin
+            rust_targets: aarch64-apple-darwin
+            cross_darwin_x64: false
+          - platform: darwin-x86_64
+            os: macos-15
+            cli_target: x86_64-apple-darwin
+            daemon_target: x86_64-apple-darwin
+            rust_targets: x86_64-apple-darwin
+            cross_darwin_x64: true
+          - platform: windows-x86_64
+            os: windows-latest
+            cli_target: x86_64-pc-windows-msvc
+            daemon_target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
+            cross_darwin_x64: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+          targets: ${{ matrix.rust_targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-native-${{ matrix.platform }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install musl tools, libopus & pkg-config (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools libopus-dev pkg-config
+
+      - name: Install native libopus & pkg-config (macOS arm64)
+        if: runner.os == 'macOS' && !matrix.cross_darwin_x64
+        shell: bash
+        run: brew install opus pkg-config
+
+      - name: Cross-build static x86_64 libopus (macOS x86_64 on Apple Silicon)
+        if: matrix.cross_darwin_x64
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install pkg-config
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          brew fetch --build-from-source opus
+          OPUS_TARBALL=$(brew --cache --build-from-source opus)
+          rm -rf /tmp/opus-src /tmp/opus-x86_64-build /tmp/opus-x86_64-install
+          mkdir -p /tmp/opus-src /tmp/opus-x86_64-build /tmp/opus-x86_64-install
+          tar -xf "$OPUS_TARBALL" -C /tmp/opus-src --strip-components=1
+          cmake -S /tmp/opus-src -B /tmp/opus-x86_64-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DOPUS_BUILD_TESTING=OFF \
+            -DOPUS_BUILD_PROGRAMS=OFF \
+            -DCMAKE_INSTALL_PREFIX=/tmp/opus-x86_64-install
+          cmake --build /tmp/opus-x86_64-build --parallel
+          cmake --install /tmp/opus-x86_64-build
+
+      - name: Install native libopus (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install opus:x64-windows-static-md
+          $vcpkgLib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md\lib"
+          "BOTSEAT_OPUS_LIB_DIR=$vcpkgLib" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "LIB=$vcpkgLib;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Warm CLI release cache (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: cargo build --release -p botseat-cli --target ${{ matrix.cli_target }}
+
+      - name: Warm CLI release cache (Windows static CRT)
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release -p botseat-cli --target ${{ matrix.cli_target }}
+
+      - name: Warm botseat-daemon release cache (static libopus)
+        env:
+          BOTSEAT_OPUS_STATIC: "1"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.cross_darwin_x64 }}" = "true" ]; then
+            BOTSEAT_OPUS_LIB_DIR=/tmp/opus-x86_64-install/lib \
+              cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.daemon_target }}
+          else
+            cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.daemon_target }}
+          fi
+
+  warm-desktop:
+    name: Warm Desktop Cache (${{ matrix.platform }})
+    if: github.ref == 'refs/heads/main' && (inputs.scope == null || inputs.scope == '' || inputs.scope == 'all' || inputs.scope == 'desktop')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos
+            os: macos-15
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            targets: "aarch64-apple-darwin x86_64-apple-darwin"
+          - platform: windows-x86_64
+            os: windows-latest
+            rust_targets: x86_64-pc-windows-msvc
+            targets: "x86_64-pc-windows-msvc"
+          - platform: linux-x86_64
+            os: ubuntu-22.04
+            rust_targets: x86_64-unknown-linux-gnu
+            targets: "x86_64-unknown-linux-gnu"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.12.1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+          targets: ${{ matrix.rust_targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          shared-key: release-desktop-${{ matrix.platform }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install Linux Tauri & Keyring system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libsecret-1-dev \
+            libdbus-1-dev \
+            pkg-config
+
+      - name: Warm pnpm store cache & build frontend dist
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm exec vite build
+
+      - name: Warm Tauri Rust release cache
+        shell: bash
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+          for target in ${{ matrix.targets }}; do
+            pnpm exec tauri build --no-bundle --target "$target" --config '{"build":{"beforeBuildCommand":""}}'
+          done
+
+  warm-android:
+    name: Warm Android Cache
+    if: github.ref == 'refs/heads/main' && (inputs.scope == null || inputs.scope == '' || inputs.scope == 'all' || inputs.scope == 'android')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-android-mobile-ffi
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-ndk
+        run: command -v cargo-ndk >/dev/null 2>&1 || cargo install --locked cargo-ndk
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK 36 & NDK 27
+        run: sdkmanager "platforms;android-36" "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version-file: apps/mobile/.flutter-version
+          channel: stable
+          cache: true
+
+      - name: Warm Rust mobile FFI release cache
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          export ANDROID_NDK_HOME="$SDK_ROOT/ndk/27.0.12077973"
+          bash scripts/mobile/build-ffi.sh --android
+
+      - name: Warm Flutter pub & Gradle release caches
+        working-directory: apps/mobile
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter build apk --release

@@ -7,8 +7,8 @@
 
 ARG COMPUTER_BASE=computer-base
 
-FROM rust:1.93-bookworm AS deps
-WORKDIR /src
+FROM rust:1.93-bookworm AS deps-manifests
+WORKDIR /manifests
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates/botseat-core/Cargo.toml crates/botseat-core/Cargo.toml
@@ -24,6 +24,28 @@ COPY crates/botseat-messaging/Cargo.toml crates/botseat-messaging/Cargo.toml
 COPY crates/botseat-plugins/Cargo.toml crates/botseat-plugins/Cargo.toml
 COPY crates/botseat-host-bridge/Cargo.toml crates/botseat-host-bridge/Cargo.toml
 COPY crates/botseat-mobile-ffi/Cargo.toml crates/botseat-mobile-ffi/Cargo.toml
+
+# Normalize internal workspace crate versions so release version bumps (`0.1.0-beta.X`)
+# produce byte-identical manifests and never invalidate the `deps` compilation layer.
+RUN set -eu; \
+    awk ' \
+      /^\[workspace\.package\]/ { sec="pkg"; print; next } \
+      /^\[workspace\.dependencies\]/ { sec="deps"; print; next } \
+      /^\[/ { sec=""; print; next } \
+      sec=="pkg" && /^version[[:space:]]*=/ { sub(/"[^"]*"/, "\"0.0.0-deps\""); print; next } \
+      sec=="deps" && /^botseat-[a-z0-9_-]+[[:space:]]*=[[:space:]]*\{/ { sub(/version[[:space:]]*=[[:space:]]*"[^"]*"/, "version = \"0.0.0-deps\""); print; next } \
+      { print } \
+    ' Cargo.toml > Cargo.toml.norm && mv Cargo.toml.norm Cargo.toml; \
+    awk ' \
+      /^name = "botseat-[a-z0-9_-]+"$/ { pending=1; print; next } \
+      pending && /^version = "/ { sub(/"[^"]*"/, "\"0.0.0-deps\""); pending=0; print; next } \
+      { pending=0; print } \
+    ' Cargo.lock > Cargo.lock.norm && mv Cargo.lock.norm Cargo.lock
+
+FROM rust:1.93-bookworm AS deps
+WORKDIR /src
+
+COPY --from=deps-manifests /manifests/ ./
 
 # Precompile all third-party crates for `botseat-computer` into a persistent image layer.
 RUN set -eu; \
@@ -73,8 +95,10 @@ RUN set -eu; \
 
 FROM deps AS builder
 
-# Copy only `botseat-core` and `botseat-computer` so edits to server/worker/db/plugins/cli/mobile
-# never invalidate the computer image or its `image-inputs.mjs` content hash.
+# Restore real release Cargo.toml / Cargo.lock and copy only `botseat-core` and
+# `botseat-computer` so edits to server/worker/db/plugins/cli/mobile never invalidate
+# the computer image or its `image-inputs.mjs` content hash.
+COPY Cargo.toml Cargo.lock ./
 COPY crates/botseat-core ./crates/botseat-core
 COPY crates/botseat-computer ./crates/botseat-computer
 
