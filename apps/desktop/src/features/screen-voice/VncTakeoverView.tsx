@@ -201,9 +201,10 @@ function VncCanvas({
 }
 
 /**
- * Bot computer panel for the right inspector. Shows a read-only live preview as soon as it opens;
- * clicking the preview opens the full-window viewer, where the owner can take control (bot
- * pauses) or hand it back.
+ * Bot computer panel for the right inspector. Opens on a static screen placeholder so the
+ * inspector slides in without a VNC handshake; clicking it starts the read-only live preview.
+ * Clicking the live preview opens the full-window viewer, where the owner can take control
+ * (bot pauses) or hand it back.
  */
 export function VncTakeoverView({
   api,
@@ -221,6 +222,10 @@ export function VncTakeoverView({
   const [clipBusy, setClipBusy] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  // Keyed by bot so switching bots drops back to the placeholder in the same render,
+  // before a stale `live` could mount a canvas (and request a ticket) for the new bot.
+  const [liveBotId, setLiveBotId] = useState<string | null>(null);
+  const live = liveBotId === botId;
   const grantRef = useRef<ControlGrant | null>(null);
   grantRef.current = grant;
   const controlIdRef = useRef(newControlId());
@@ -276,13 +281,15 @@ export function VncTakeoverView({
     setGrant(null);
     setError(null);
     setFullscreen(false);
+    setLiveBotId(null);
     return () => {
       epochRef.current += 1;
       void release(grantRef.current);
     };
   }, [botId, release]);
 
-  const missing = canvasState === "notConfigured" || canvasState === "unassigned";
+  // Gated on `live` so a previous bot's result never shows before the reset effect runs.
+  const missing = live && (canvasState === "notConfigured" || canvasState === "unassigned");
   useEffect(() => {
     if (!missing) return;
     setFullscreen(false);
@@ -371,7 +378,7 @@ export function VncTakeoverView({
     );
   }
 
-  const checking = canvasState === "checking" && !fullscreen;
+  const checking = live && canvasState === "checking" && !fullscreen;
   const controlling = grant !== null;
   const ready = canvasState === "connected";
 
@@ -469,7 +476,7 @@ export function VncTakeoverView({
     </Button>
   );
 
-  const canvas = api ? (
+  const canvas = api && live ? (
     <VncCanvas
       key={`${botId}:${attempt}`}
       api={api}
@@ -482,7 +489,13 @@ export function VncTakeoverView({
   ) : null;
 
   const openViewer = () => {
-    if (api) setFullscreen(true);
+    if (!api) return;
+    setLiveBotId(botId);
+    setFullscreen(true);
+  };
+
+  const startLive = () => {
+    if (api) setLiveBotId(botId);
   };
 
   return (
@@ -497,11 +510,29 @@ export function VncTakeoverView({
         className="bs-vnc-preview"
         data-controlling={controlling || undefined}
         data-placeholder={isPlaceholder || undefined}
-        style={isPlaceholder ? undefined : { background: SCREEN_BG }}
+        style={isPlaceholder || !live ? undefined : { background: SCREEN_BG }}
       >
         {fullscreen ? (
           <div className="absolute inset-0 grid place-items-center text-micro text-white/60">
             {t("vncInFullscreen")}
+          </div>
+        ) : !live ? (
+          <div
+            role="button"
+            tabIndex={0}
+            aria-label={t("vncLoadLive")}
+            data-testid="vnc-load-live"
+            className="bs-vnc-idle"
+            onClick={startLive}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                startLive();
+              }
+            }}
+          >
+            <Monitor strokeWidth={1.5} />
+            <span>{t("vncLoadLive")}</span>
           </div>
         ) : (
           <>

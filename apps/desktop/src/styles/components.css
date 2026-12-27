@@ -1881,6 +1881,38 @@
       inset 0 0 0 1px rgba(255, 255, 255, 0.06),
       inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
+  /* Static screen placeholder shown until the live preview is requested. */
+  .bs-vnc-idle {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    cursor: pointer;
+    outline: none;
+    color: rgba(255, 255, 255, 0.62);
+    background:
+      radial-gradient(120% 90% at 28% 18%, rgba(110, 130, 160, 0.28) 0%, transparent 60%),
+      linear-gradient(160deg, #262a30 0%, #1b1d1f 70%);
+    font-size: 12px;
+    line-height: 16px;
+    transition: color var(--duration-fast) var(--ease-standard);
+  }
+  .bs-vnc-idle > svg {
+    width: 26px;
+    height: 26px;
+    opacity: 0.8;
+  }
+  .bs-vnc-idle:hover,
+  .bs-vnc-idle:focus-visible {
+    color: rgba(255, 255, 255, 0.88);
+  }
+  .bs-vnc-idle:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--accent-ring);
+    border-radius: inherit;
+  }
   .bs-vnc-preview:hover {
     box-shadow:
       0 0 0 1px var(--border-strong),

@@ -942,6 +942,7 @@ export const ZH_CN = {
   vncStreamDisconnectedTitle: "VNC 画面连接已断开",
   vncCaption: "{name}的屏幕",
   vncOpenViewer: "点击放大查看，可接管控制",
+  vncLoadLive: "点击查看实时画面",
   inspectorRoutinesTitle: "定时任务",
   inspectorRoutinesEmpty: "还没有定时任务。在对话里让机器人帮你安排例行工作即可。",
   inspectorRoutinesLoadFailed: "定时任务加载失败",

@@ -442,6 +442,10 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
       <VncTakeoverView api={api} botId={id} botName={id} locale="zh-CN" enterprisePaused={false} />
     );
     const { rerender } = render(panel("empty"));
+    // Nothing connects until the placeholder is clicked.
+    expect(screen.queryByTestId("vnc-rfb-canvas")).toBeNull();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("vnc-load-live"));
     expect(screen.getByTestId("vnc-rfb-canvas")).not.toBeVisible();
     for (const [id, hint] of [
       ["empty", "尚未配置专用电脑"],
@@ -449,6 +453,11 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
       ["deleted", "此机器人尚未分配专用电脑"],
     ]) {
       rerender(panel(id));
+      // Switching bots returns to the placeholder without connecting.
+      if (id !== "empty") {
+        expect(screen.queryByTestId("vnc-rfb-canvas")).toBeNull();
+        fireEvent.click(screen.getByTestId("vnc-load-live"));
+      }
       expect(await screen.findByText(hint)).toBeVisible();
       expect(screen.queryByTestId("vnc-rfb-canvas")).toBeNull();
       expect(screen.queryByTestId("vnc-preview-open")).toBeNull();
@@ -457,12 +466,19 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
       expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
     }
     rerender(panel("offline"));
+    fireEvent.click(screen.getByTestId("vnc-load-live"));
     const placeholder = await screen.findByTestId("vnc-placeholder");
     expect(placeholder).toBeVisible();
     expect(screen.queryByText("VNC 画面连接已断开")).toBeNull();
     expect(screen.queryByText("Raw server detail")).toBeNull();
     fireEvent.click(placeholder);
     expect(await screen.findByTestId("vnc-demo-desktop")).toBeVisible();
+    expect(fetchImpl).toHaveBeenCalledTimes(5);
+    // Coming back to a bot that was live earlier starts on the placeholder again.
+    rerender(panel("empty"));
+    rerender(panel("offline"));
+    expect(screen.getByTestId("vnc-load-live")).toBeVisible();
+    expect(screen.queryByTestId("vnc-rfb-canvas")).toBeNull();
     expect(fetchImpl).toHaveBeenCalledTimes(5);
   });
 
@@ -474,6 +490,7 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
         <VncTakeoverView api={api} botId="atlas" botName="Atlas" locale="en-US" enterprisePaused={false} />
       </TooltipProvider>,
     );
+    fireEvent.click(screen.getByTestId("vnc-load-live"));
     await screen.findByTestId("vnc-demo-desktop");
     fireEvent.click(screen.getByTestId("vnc-preview-open"));
     const viewer = await screen.findByTestId("vnc-fullscreen");
@@ -501,6 +518,7 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
         />
       </TooltipProvider>,
     );
+    fireEvent.click(screen.getByTestId("vnc-load-live"));
     await screen.findByTestId("vnc-demo-desktop");
     fireEvent.click(screen.getByRole("button", { name: "点击放大查看，可接管控制" }));
     const viewer = await screen.findByTestId("vnc-fullscreen");
@@ -546,6 +564,7 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
         />
       </TooltipProvider>,
     );
+    fireEvent.click(screen.getByTestId("vnc-load-live"));
     await screen.findByTestId("vnc-demo-desktop");
     fireEvent.click(screen.getByRole("button", { name: "点击放大查看，可接管控制" }));
     const viewer = await screen.findByTestId("vnc-fullscreen");
@@ -574,7 +593,10 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
       </TooltipProvider>,
     );
 
-    // The panel connects on open (read-only); the demo adapter renders a simulated desktop.
+    // The panel opens on a static placeholder; clicking it connects (read-only) and the demo
+    // adapter renders a simulated desktop.
+    expect(screen.queryByTestId("vnc-demo-desktop")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "点击查看实时画面" }));
     await screen.findByTestId("vnc-demo-desktop");
     expect(screen.getByText("项目管家 Atlas的屏幕")).toBeTruthy();
     // Inline controls are gone: take over / full screen only live in the viewer.

@@ -954,6 +954,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   vncStreamDisconnectedTitle: "VNC Stream Disconnected",
   vncCaption: "{name}'s screen",
   vncOpenViewer: "Click to expand and take control",
+  vncLoadLive: "Click to view the live screen",
   inspectorRoutinesTitle: "Scheduled tasks",
   inspectorRoutinesEmpty: "No scheduled tasks yet. Ask the bot in chat to set up a recurring job.",
   inspectorRoutinesLoadFailed: "Could not load scheduled tasks",
