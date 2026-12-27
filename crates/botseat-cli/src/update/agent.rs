@@ -376,6 +376,27 @@ pub fn install_update_agent_service(
                 "[Unit]\nDescription=BotSeat Background Update Agent\n[Service]\nExecStart={exe} --dir {dir} update-agent\nRestart=always\n[Install]\nWantedBy=default.target\n"
             );
             let _ = write_atomic_0600(&unit_path, unit.as_bytes());
+            // Ensure user-level systemd services survive SSH logout on headless Linux hosts.
+            let linger_user = process_env
+                .get("USER")
+                .or_else(|| process_env.get("LOGNAME"))
+                .cloned();
+            let linger_ok = match linger_user.as_deref() {
+                Some(u) if !u.trim().is_empty() => runner
+                    .run(&CommandSpec::new("loginctl").args(["enable-linger", u]))
+                    .is_ok_and(|o| o.success()),
+                _ => runner
+                    .run(&CommandSpec::new("loginctl").args(["enable-linger"]))
+                    .is_ok_and(|o| o.success()),
+            };
+            if !linger_ok && let Some(u) = linger_user.as_deref().filter(|s| !s.trim().is_empty()) {
+                let _ = runner.run(&CommandSpec::new("sudo").args([
+                    "-n",
+                    "loginctl",
+                    "enable-linger",
+                    u,
+                ]));
+            }
             let _ = runner.run(&CommandSpec::new("systemctl").args(["--user", "daemon-reload"]));
             let _ = runner.run(&CommandSpec::new("systemctl").args([
                 "--user",
