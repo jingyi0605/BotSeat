@@ -7,17 +7,79 @@
 
 ARG COMPUTER_BASE=computer-base
 
-FROM rust:1.93-bookworm AS builder
+FROM rust:1.93-bookworm AS deps
 WORKDIR /src
-ARG TARGETARCH
 
 COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
+COPY crates/botseat-core/Cargo.toml crates/botseat-core/Cargo.toml
+COPY crates/botseat-sigstore/Cargo.toml crates/botseat-sigstore/Cargo.toml
+COPY crates/botseat-os-sandbox/Cargo.toml crates/botseat-os-sandbox/Cargo.toml
+COPY crates/botseat-db/Cargo.toml crates/botseat-db/Cargo.toml
+COPY crates/botseat-cli/Cargo.toml crates/botseat-cli/Cargo.toml
+COPY crates/botseat-server/Cargo.toml crates/botseat-server/Cargo.toml
+COPY crates/botseat-worker/Cargo.toml crates/botseat-worker/Cargo.toml
+COPY crates/botseat-daemon/Cargo.toml crates/botseat-daemon/Cargo.toml
+COPY crates/botseat-computer/Cargo.toml crates/botseat-computer/Cargo.toml
+COPY crates/botseat-messaging/Cargo.toml crates/botseat-messaging/Cargo.toml
+COPY crates/botseat-plugins/Cargo.toml crates/botseat-plugins/Cargo.toml
+COPY crates/botseat-host-bridge/Cargo.toml crates/botseat-host-bridge/Cargo.toml
+COPY crates/botseat-mobile-ffi/Cargo.toml crates/botseat-mobile-ffi/Cargo.toml
 
-RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=cargo-target-computer-${TARGETARCH},target=/src/target,sharing=locked \
-    cargo build --release -p botseat-computer \
+# Precompile all third-party crates for `botseat-computer` into a persistent image layer.
+RUN set -eu; \
+    for dir in crates/*; do \
+        mkdir -p "$dir/src"; \
+        case "$dir" in \
+            crates/botseat-daemon) \
+                mkdir -p "$dir/src/bin"; \
+                printf 'fn main() {}\n' > "$dir/src/main.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/bin/worker_init.rs"; \
+                ;; \
+            crates/botseat-cli) \
+                printf '\n' > "$dir/src/lib.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/main.rs"; \
+                ;; \
+            crates/botseat-computer) \
+                mkdir -p "$dir/src/bin"; \
+                printf '\n' > "$dir/src/lib.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/main.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/bin/botseat-box-init.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/bin/botseat-installs.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/bin/control-chaos-worker.rs"; \
+                ;; \
+            crates/botseat-plugins) \
+                mkdir -p "$dir/src/bin"; \
+                printf '\n' > "$dir/src/lib.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/bin/botseat-connector.rs"; \
+                ;; \
+            *) \
+                printf '\n' > "$dir/src/lib.rs"; \
+                ;; \
+        esac; \
+    done; \
+    cargo build --release --locked -p botseat-computer \
+        --bin botseat-box-init \
+        --bin botseat-computer \
+        --bin botseat-installs; \
+    rm -rf /usr/local/cargo/registry/cache \
+           target/release/.fingerprint/botseat-* \
+           target/release/deps/libbotseat_* \
+           target/release/deps/botseat_* \
+           target/release/build/botseat-* \
+           target/release/botseat-box-init \
+           target/release/botseat-computer \
+           target/release/botseat-installs \
+           crates/botseat-core/src \
+           crates/botseat-computer/src
+
+FROM deps AS builder
+
+# Copy only `botseat-core` and `botseat-computer` so edits to server/worker/db/plugins/cli/mobile
+# never invalidate the computer image or its `image-inputs.mjs` content hash.
+COPY crates/botseat-core ./crates/botseat-core
+COPY crates/botseat-computer ./crates/botseat-computer
+
+RUN cargo build --release --offline --locked -p botseat-computer \
         --bin botseat-box-init \
         --bin botseat-computer \
         --bin botseat-installs && \

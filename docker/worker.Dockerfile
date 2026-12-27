@@ -10,24 +10,99 @@
 #   demand into `/data/plugin-state/_runtime/` ONLY when a user installs the WhatsApp plugin.
 # - Enterprise / external DB mode starts ZERO embedded PostgreSQL processes (0 procs, 0 MB)
 
-FROM rust:1.93-alpine AS builder
+FROM rust:1.93-alpine AS deps
 WORKDIR /src
-ARG TARGETARCH
 
 RUN apk add --no-cache musl-dev gcc pkgconfig opus-dev
 
 COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
+COPY crates/botseat-core/Cargo.toml crates/botseat-core/Cargo.toml
+COPY crates/botseat-sigstore/Cargo.toml crates/botseat-sigstore/Cargo.toml
+COPY crates/botseat-os-sandbox/Cargo.toml crates/botseat-os-sandbox/Cargo.toml
+COPY crates/botseat-db/Cargo.toml crates/botseat-db/Cargo.toml
+COPY crates/botseat-cli/Cargo.toml crates/botseat-cli/Cargo.toml
+COPY crates/botseat-server/Cargo.toml crates/botseat-server/Cargo.toml
+COPY crates/botseat-worker/Cargo.toml crates/botseat-worker/Cargo.toml
+COPY crates/botseat-daemon/Cargo.toml crates/botseat-daemon/Cargo.toml
+COPY crates/botseat-computer/Cargo.toml crates/botseat-computer/Cargo.toml
+COPY crates/botseat-messaging/Cargo.toml crates/botseat-messaging/Cargo.toml
+COPY crates/botseat-plugins/Cargo.toml crates/botseat-plugins/Cargo.toml
+COPY crates/botseat-host-bridge/Cargo.toml crates/botseat-host-bridge/Cargo.toml
+COPY crates/botseat-mobile-ffi/Cargo.toml crates/botseat-mobile-ffi/Cargo.toml
 
-RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=cargo-target-worker-${TARGETARCH},target=/src/target,sharing=locked \
+# Precompile all third-party crates into a persistent image layer so BuildKit remote caches
+# (GHCR registry / GHA) reuse compiled dependencies across source-only commits.
+RUN set -eu; \
+    for dir in crates/*; do \
+        mkdir -p "$dir/src"; \
+        case "$dir" in \
+            crates/botseat-daemon) \
+                mkdir -p "$dir/src/bin"; \
+                printf 'fn main() {}\n' > "$dir/src/main.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/bin/worker_init.rs"; \
+                ;; \
+            crates/botseat-cli) \
+                printf '\n' > "$dir/src/lib.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/main.rs"; \
+                ;; \
+            crates/botseat-computer) \
+                mkdir -p "$dir/src/bin"; \
+                printf '\n' > "$dir/src/lib.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/main.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/bin/botseat-box-init.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/bin/botseat-installs.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/bin/control-chaos-worker.rs"; \
+                ;; \
+            crates/botseat-plugins) \
+                mkdir -p "$dir/src/bin"; \
+                printf '\n' > "$dir/src/lib.rs"; \
+                printf 'fn main() {}\n' > "$dir/src/bin/botseat-connector.rs"; \
+                ;; \
+            *) \
+                printf '\n' > "$dir/src/lib.rs"; \
+                ;; \
+        esac; \
+    done; \
+    CARGO_PROFILE_RELEASE_LTO=false \
     RUSTFLAGS="-C target-feature=-crt-static" \
-        cargo build --release -p botseat-daemon --bin botseat-daemon --bin botseat-worker-init && \
+        cargo build --release --locked -p botseat-daemon --bin botseat-daemon --bin botseat-worker-init; \
+    rm -rf /usr/local/cargo/registry/cache \
+           target/release/.fingerprint/botseat-* \
+           target/release/deps/libbotseat_* \
+           target/release/deps/botseat_* \
+           target/release/build/botseat-* \
+           target/release/botseat-daemon \
+           target/release/botseat-worker-init \
+           crates/botseat-core/src \
+           crates/botseat-os-sandbox/src \
+           crates/botseat-db/src \
+           crates/botseat-messaging/src \
+           crates/botseat-plugins/src \
+           crates/botseat-server/src \
+           crates/botseat-worker/src \
+           crates/botseat-daemon/src
+
+FROM deps AS builder
+
+# Copy only the 8 workspace crates in `botseat-daemon`'s runtime dependency closure so edits to
+# CLI, desktop host bridge, mobile FFI, sigstore, or computer crates never invalidate worker cache.
+COPY crates/botseat-core ./crates/botseat-core
+COPY crates/botseat-os-sandbox ./crates/botseat-os-sandbox
+COPY crates/botseat-db ./crates/botseat-db
+COPY crates/botseat-messaging ./crates/botseat-messaging
+COPY crates/botseat-plugins ./crates/botseat-plugins
+COPY crates/botseat-server ./crates/botseat-server
+COPY crates/botseat-worker ./crates/botseat-worker
+COPY crates/botseat-daemon ./crates/botseat-daemon
+
+RUN CARGO_PROFILE_RELEASE_LTO=false \
+    RUSTFLAGS="-C target-feature=-crt-static" \
+        cargo build --release --offline --locked -p botseat-daemon --bin botseat-daemon --bin botseat-worker-init && \
     mkdir -p /out && \
     cp /src/target/release/botseat-daemon /out/botseat-daemon && \
     cp /src/target/release/botseat-worker-init /out/botseat-worker-init && \
-    strip /out/botseat-daemon /out/botseat-worker-init
+    strip /out/botseat-daemon /out/botseat-worker-init && \
+    ls -lh /out/botseat-daemon /out/botseat-worker-init
 
 FROM node:22-alpine AS web-build
 WORKDIR /src/apps/desktop
@@ -35,8 +110,7 @@ WORKDIR /src/apps/desktop
 RUN corepack enable && corepack prepare pnpm@10.12.1 --activate
 
 COPY apps/desktop/package.json apps/desktop/pnpm-lock.yaml ./
-RUN --mount=type=cache,id=pnpm-store,target=/root/.local/share/pnpm/store,sharing=locked \
-    pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile
 
 COPY apps/desktop/index.html apps/desktop/screenbot.html apps/desktop/botdock.html apps/desktop/screen-control-overlay.html apps/desktop/screen-control-confirm.html ./
 COPY apps/desktop/vite.config.ts apps/desktop/tsconfig.json ./
@@ -50,8 +124,7 @@ RUN pnpm exec vite build && \
 FROM oven/bun:1.5.0-alpine AS bun-runtime
 WORKDIR /app/pi-model-bridge
 COPY services/pi-model-bridge/package.json services/pi-model-bridge/bun.lock ./
-RUN --mount=type=cache,id=bun-cache,target=/root/.bun/install/cache,sharing=locked \
-    bun install --frozen-lockfile --production && \
+RUN bun install --frozen-lockfile --production && \
     apk add --no-cache upx && \
     upx --lzma /usr/local/bin/bun && \
     /usr/local/bin/bun --version && \

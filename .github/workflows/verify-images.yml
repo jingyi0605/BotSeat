@@ -14,10 +14,14 @@ on:
         type: choice
         default: all
         options: [all, worker, computer]
+      warm_registry_cache:
+        description: Push BuildKit layer cache & computer-base to GHCR (main branch only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  packages: read
+  packages: write
 
 concurrency:
   group: img-verify-${{ inputs.image }}-${{ inputs.architecture }}-${{ github.ref }}
@@ -55,22 +59,53 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve prebuilt Computer base
+      - name: Resolve GHCR cache prefix and prebuilt Computer base
         id: base
-        if: matrix.image == 'computer'
         env:
+          KIND: ${{ matrix.image }}
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           owner_lower=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
           prefix="ghcr.io/$owner_lower"
-          hash=$(node scripts/release/image-inputs.mjs computer-base)
-          digest=$(docker buildx imagetools inspect "$prefix/botseat-computer-base:inputs-$hash-$ARCH" --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest' || true)
-          ref=computer-base
-          if [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
-            ref="$prefix/botseat-computer-base@$digest"
+          ref="computer-base"
+          base_tag=""
+          if [ "$KIND" = "computer" ]; then
+            hash=$(node scripts/release/image-inputs.mjs computer-base)
+            base_tag="$prefix/botseat-computer-base:inputs-$hash-$ARCH"
+            digest=$(docker buildx imagetools inspect "$base_tag" --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest' || true)
+            if [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              ref="$prefix/botseat-computer-base@$digest"
+            fi
           fi
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          {
+            echo "prefix=$prefix"
+            echo "ref=$ref"
+            echo "base_tag=$base_tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build & push Computer base when warming GHCR cache on main
+        id: build_base
+        if: >-
+          matrix.image == 'computer'
+          && steps.base.outputs.ref == 'computer-base'
+          && inputs.warm_registry_cache == true
+          && github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/computer.Dockerfile
+          target: computer-base
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          sbom: false
+          push: true
+          tags: ${{ steps.base.outputs.base_tag }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: |
+            type=registry,ref=${{ steps.base.outputs.prefix }}/botseat-computer-base:buildcache-${{ matrix.arch }}
+            type=gha,scope=computer-base-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ steps.base.outputs.prefix }}/botseat-computer-base:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true
 
       - name: Verify native Docker daemon architecture
         env:
@@ -89,13 +124,18 @@ jobs:
           file: docker/${{ matrix.image }}.Dockerfile
           target: runtime
           platforms: linux/${{ matrix.arch }}
-          build-args: COMPUTER_BASE=${{ steps.base.outputs.ref || 'computer-base' }}
+          build-args: COMPUTER_BASE=${{ steps.build_base.outputs.digest != '' && format('{0}/botseat-computer-base@{1}', steps.base.outputs.prefix, steps.build_base.outputs.digest) || steps.base.outputs.ref }}
           tags: botseat-verify-${{ matrix.image }}:local
           load: true
           provenance: false
           sbom: false
-          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
-          cache-to: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }},mode=max
+          cache-from: |
+            type=registry,ref=${{ steps.base.outputs.prefix }}/botseat-${{ matrix.image }}:buildcache-${{ matrix.arch }}
+            type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: >-
+            ${{ (inputs.warm_registry_cache == true && github.ref == 'refs/heads/main')
+            && format('type=registry,ref={0}/botseat-{1}:buildcache-{2},mode=max,image-manifest=true,oci-mediatypes=true', steps.base.outputs.prefix, matrix.image, matrix.arch)
+            || format('type=gha,scope={0}-{1},mode=max', matrix.image, matrix.arch) }}
 
       - name: Run container smoke checks
         run: |

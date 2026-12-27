@@ -290,14 +290,25 @@ test("release workflows enforce unified SHA256SUMS.sigstore.json, image reuse, m
   assert.match(releaseYml, /Monitor Release Run/);
   assert.match(releaseYml, /scripts\/release\/image-inputs\.mjs/);
   assert.match(releaseYml, /botseat-computer-base/);
+  assert.match(releaseYml, /type=registry,ref=\$\{\{ needs\.meta\.outputs\.image_prefix \}\}\/botseat-\$\{\{ matrix\.image \}\}:buildcache-/);
   assert.match(releaseYml, /build-native:/);
   assert.match(releaseYml, /--bundle SHA256SUMS\.sigstore\.json SHA256SUMS/);
   assert.match(releaseYml, /Client Downloads \/ 客户端下载/);
   assert.match(releaseYml, /body_path:\s+release-notes\.md/);
   assert.doesNotMatch(releaseYml, /SIGN_ASSETS=/);
 
+  const workerDf = readFileSync(join(REPO_ROOT, "docker/worker.Dockerfile"), "utf8");
+  const computerDf = readFileSync(join(REPO_ROOT, "docker/computer.Dockerfile"), "utf8");
+  assert.match(workerDf, /AS deps/);
+  assert.match(workerDf, /FROM deps AS builder/);
+  assert.doesNotMatch(workerDf, /^COPY crates \.\/crates/m);
+  assert.match(computerDf, /AS deps/);
+  assert.match(computerDf, /FROM deps AS builder/);
+  assert.doesNotMatch(computerDf, /^COPY crates \.\/crates/m);
+
   assert.match(ciYml, /workflow_call:/);
   assert.match(ciYml, /scripts\/release\/reuse-ci\.sh/);
 
   assert.match(verifyYml, /scripts\/release\/image-inputs\.mjs computer-base/);
+  assert.match(verifyYml, /buildcache-/);
 });

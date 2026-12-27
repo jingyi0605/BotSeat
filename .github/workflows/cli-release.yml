@@ -161,7 +161,6 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
-        if: needs.meta.outputs.publish == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -225,9 +224,10 @@ jobs:
           tags: ${{ steps.inputs.outputs.base_tag }}
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           cache-from: |
+            type=registry,ref=${{ needs.meta.outputs.image_prefix }}/botseat-computer-base:buildcache-${{ matrix.arch }}
             type=gha,scope=computer-base-${{ matrix.arch }}
             type=gha,scope=computer-${{ matrix.arch }}
-          cache-to: type=gha,scope=computer-base-${{ matrix.arch }},mode=max
+          cache-to: type=registry,ref=${{ needs.meta.outputs.image_prefix }}/botseat-computer-base:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true
 
       - name: Build & push architecture image by digest (release tag)
         id: build_push
@@ -248,8 +248,10 @@ jobs:
             org.opencontainers.image.version=${{ needs.meta.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
           outputs: type=image,name=${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
-          cache-to: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }},mode=max
+          cache-from: |
+            type=registry,ref=${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }}:buildcache-${{ matrix.arch }}
+            type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }}:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true
 
       - name: Build & smoke-test architecture image locally (dry run)
         if: needs.meta.outputs.publish != 'true'
@@ -266,7 +268,9 @@ jobs:
           sbom: false
           tags: botseat-dryrun-${{ matrix.image }}:local
           load: true
-          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-from: |
+            type=registry,ref=${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }}:buildcache-${{ matrix.arch }}
+            type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
           cache-to: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }},mode=max
 
       - name: Smoke-test dry-run image
@@ -481,6 +485,7 @@ jobs:
       - name: Build native botseat-daemon binary (static libopus)
         env:
           BOTSEAT_OPUS_STATIC: "1"
+          CARGO_PROFILE_RELEASE_LTO: "false"
         shell: bash
         run: |
           set -euo pipefail
