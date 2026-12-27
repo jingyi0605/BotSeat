@@ -18,7 +18,7 @@ use crate::archive::legacy_crypto::{
     decrypt_legacy_apns_private_key, decrypt_legacy_voice_secret, encrypt_jsonb_secret,
 };
 use crate::archive::legacy_providers::{
-    extract_legacy_inference_providers, extract_legacy_transcription_setting,
+    export_transcription_setting, extract_legacy_inference_providers,
 };
 use crate::archive::{
     ExportOptions, ExportSummary, PORTABLE_ARCHIVE_SCHEMA_VERSION, TOPOLOGICAL_TABLE_ORDER,
@@ -937,6 +937,7 @@ pub fn all_handled_legacy_models() -> BTreeSet<&'static str> {
 
 /// Shared lookup context constructed during a single legacy v1 snapshot export.
 struct LegacyExportCtx<'a> {
+    source_secret: &'a [u8],
     auth_secret: &'a [u8],
     control_token: Option<&'a [u8]>,
     asset_root: Option<&'a Path>,
@@ -1123,6 +1124,16 @@ pub async fn export_legacy_v1(
     archive_dir: &Path,
     opts: &ExportOptions,
 ) -> Result<ExportSummary, DbError> {
+    export_for_transfer(pool, archive_dir, opts, &opts.auth_secret).await
+}
+
+/// Decode legacy credentials locally and encrypt the archive with a separate transfer key.
+pub async fn export_for_transfer(
+    pool: &PgPool,
+    archive_dir: &Path,
+    opts: &ExportOptions,
+    archive_key: &[u8],
+) -> Result<ExportSummary, DbError> {
     let data_dir = archive_dir.join("data");
     let assets_out_dir = archive_dir.join("assets");
     tokio::fs::create_dir_all(&data_dir).await?;
@@ -1243,7 +1254,8 @@ pub async fn export_legacy_v1(
     }
 
     let mut ctx = LegacyExportCtx {
-        auth_secret: &opts.auth_secret,
+        source_secret: &opts.auth_secret,
+        auth_secret: archive_key,
         control_token: opts.control_token.as_deref(),
         asset_root: opts.asset_root.as_deref(),
         default_owner_id,
@@ -1553,7 +1565,7 @@ pub async fn export_legacy_v1(
     //     transcription config (`<agent-data>/transcription.json`) when directories are provided.
     if let Some(pi_dir) = opts.pi_agent_dir.as_deref() {
         let (extracted_providers, inference_sel) =
-            extract_legacy_inference_providers(pi_dir, &opts.auth_secret)?;
+            extract_legacy_inference_providers(pi_dir, archive_key)?;
         if !extracted_providers.is_empty() {
             let target = bucketed
                 .entry("inference_providers".to_owned())
@@ -1585,7 +1597,8 @@ pub async fn export_legacy_v1(
         }
     }
     if let Some(ad_root) = opts.agent_data_root.as_deref()
-        && let Some(trans_val) = extract_legacy_transcription_setting(ad_root, &opts.auth_secret)?
+        && let Some(trans_val) =
+            export_transcription_setting(ad_root, &opts.auth_secret, archive_key)?
     {
         let mut row = Map::new();
         row.insert(
@@ -2604,7 +2617,7 @@ pub async fn export_legacy_v1(
         exported_at: Utc::now(),
         source_kind: ArchiveSourceKind::BotseatV1,
         snapshot_txid,
-        encryption_key_fingerprint: encryption_key_fingerprint(&opts.auth_secret)?,
+        encryption_key_fingerprint: encryption_key_fingerprint(archive_key)?,
         jsonl_files,
         assets,
         workspace_digest,
@@ -3955,15 +3968,15 @@ fn rename_key(m: &mut Map<String, Value>, from: &str, to: &str) {
     }
 }
 
-fn try_reencrypt_legacy_voice(auth_secret: &[u8], raw: Option<&Value>) -> Option<String> {
+fn try_reencrypt_legacy_voice(ctx: &LegacyExportCtx<'_>, raw: Option<&Value>) -> Option<String> {
     let enc = raw
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())?;
-    let plain = decrypt_legacy_voice_secret(auth_secret, enc).ok()?;
+    let plain = decrypt_legacy_voice_secret(ctx.source_secret, enc).ok()?;
     if plain.is_empty() {
         return None;
     }
-    encrypt_jsonb_secret(auth_secret, &plain).ok()
+    encrypt_jsonb_secret(ctx.auth_secret, &plain).ok()
 }
 
 /// Transform a normalized (`snake_case`) legacy settings row into BotSeat's exact runtime
@@ -4075,16 +4088,12 @@ fn transform_legacy_singleton_setting(
             Ok(out)
         }
         "VoiceSettings" => {
-            let volc_key = try_reencrypt_legacy_voice(
-                ctx.auth_secret,
-                norm.get("encrypted_volcengine_api_key"),
-            );
+            let volc_key =
+                try_reencrypt_legacy_voice(ctx, norm.get("encrypted_volcengine_api_key"));
             let deepgram_key =
-                try_reencrypt_legacy_voice(ctx.auth_secret, norm.get("encrypted_deepgram_api_key"));
-            let stt_key =
-                try_reencrypt_legacy_voice(ctx.auth_secret, norm.get("encrypted_stt_key"));
-            let tts_key =
-                try_reencrypt_legacy_voice(ctx.auth_secret, norm.get("encrypted_tts_key"));
+                try_reencrypt_legacy_voice(ctx, norm.get("encrypted_deepgram_api_key"));
+            let stt_key = try_reencrypt_legacy_voice(ctx, norm.get("encrypted_stt_key"));
+            let tts_key = try_reencrypt_legacy_voice(ctx, norm.get("encrypted_tts_key"));
 
             let mut routing = norm.get("routing").cloned().unwrap_or(Value::Null);
             let gemini_raw = routing
@@ -4094,7 +4103,7 @@ fn transform_legacy_singleton_setting(
                         .or_else(|| r.get("encryptedGeminiApiKey"))
                 })
                 .cloned();
-            let gemini_key = try_reencrypt_legacy_voice(ctx.auth_secret, gemini_raw.as_ref());
+            let gemini_key = try_reencrypt_legacy_voice(ctx, gemini_raw.as_ref());
             if let Some(r_obj) = routing.as_object_mut() {
                 r_obj.remove("encrypted_gemini_api_key");
                 r_obj.remove("encryptedGeminiApiKey");

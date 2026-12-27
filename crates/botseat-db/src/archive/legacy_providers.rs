@@ -393,6 +393,14 @@ pub fn extract_legacy_transcription_setting(
     agent_data_root: &Path,
     auth_secret: &[u8],
 ) -> Result<Option<Value>, DbError> {
+    export_transcription_setting(agent_data_root, auth_secret, auth_secret)
+}
+
+pub(super) fn export_transcription_setting(
+    agent_data_root: &Path,
+    auth_secret: &[u8],
+    archive_key: &[u8],
+) -> Result<Option<Value>, DbError> {
     let path = agent_data_root.join("transcription.json");
     let Some(raw) = read_optional_json(&path)? else {
         return Ok(None);
@@ -431,7 +439,7 @@ pub fn extract_legacy_transcription_setting(
         .filter(|s| !s.trim().is_empty())
     {
         match decrypt_legacy_transcription_secret(auth_secret, legacy_enc) {
-            Ok(plain) if !plain.is_empty() => Some(encrypt_jsonb_secret(auth_secret, &plain)?),
+            Ok(plain) if !plain.is_empty() => Some(encrypt_jsonb_secret(archive_key, &plain)?),
             _ => None,
         }
     } else {

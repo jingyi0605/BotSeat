@@ -5,6 +5,7 @@
 pub mod legacy_crypto;
 pub mod legacy_providers;
 pub mod legacy_v1;
+pub mod restore;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -392,6 +393,18 @@ impl PortableArchive {
         archive_dir: &Path,
         opts: &ImportOptions,
     ) -> Result<ImportSummary, DbError> {
+        let mut tx = pool.begin().await?;
+        let summary = Self::import_in_transaction(&mut tx, archive_dir, opts).await?;
+        tx.commit().await?;
+        Ok(summary)
+    }
+
+    /// Allow first-run setup to serialize with owner creation and stage files before commit.
+    pub async fn import_in_transaction(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        archive_dir: &Path,
+        opts: &ImportOptions,
+    ) -> Result<ImportSummary, DbError> {
         let manifest_bytes = tokio::fs::read(archive_dir.join("manifest.json")).await?;
         let manifest: PortableArchiveManifest = serde_json::from_slice(&manifest_bytes)?;
 
@@ -501,7 +514,6 @@ impl PortableArchive {
         }
 
         // Step 3: Single atomic PostgreSQL transaction importing all tables in FK topological order.
-        let mut tx = pool.begin().await?;
         let mut tables_imported = 0usize;
         let mut total_records = 0u64;
         let mut reencrypted_fields = 0usize;
@@ -527,7 +539,7 @@ impl PortableArchive {
 
             let before_count: i64 =
                 sqlx::query_scalar(&format!("SELECT COUNT(*)::bigint FROM public.{table}"))
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&mut **tx)
                     .await?;
 
             let columns: Vec<String> = sqlx::query_scalar(
@@ -541,7 +553,7 @@ impl PortableArchive {
                 "#,
             )
             .bind(table)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut **tx)
             .await?;
 
             let enc_cols = encrypted_columns_for_table(table);
@@ -597,7 +609,7 @@ impl PortableArchive {
                     && let Some(sha) = row_obj
                         .get("sha256")
                         .and_then(Value::as_str)
-                        .filter(|s| s.len() >= 2)
+                        .filter(|s| s.len() >= 2 && s.is_char_boundary(2))
                         .map(ToOwned::to_owned)
                 {
                     row_obj.insert(
@@ -690,14 +702,14 @@ impl PortableArchive {
 
                 sqlx::query(&insert_sql)
                     .bind(Value::Object(row_obj))
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
             }
 
             // Pre-commit transactional row-count verification for this table.
             let after_count: i64 =
                 sqlx::query_scalar(&format!("SELECT COUNT(*)::bigint FROM public.{table}"))
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&mut **tx)
                     .await?;
             let expected_delta = ordered_rows.len() as i64;
             if after_count - before_count != expected_delta {
@@ -736,18 +748,16 @@ impl PortableArchive {
               )
             "#,
         )
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
-        reset_serial_sequence(&mut tx, "channel_messages", "sequence").await?;
-        reset_serial_sequence(&mut tx, "channel_notifications", "sequence").await?;
+        reset_serial_sequence(tx, "channel_messages", "sequence").await?;
+        reset_serial_sequence(tx, "channel_notifications", "sequence").await?;
 
         let max_event_sequence: i64 =
             sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) FROM public.events")
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
-
-        tx.commit().await?;
 
         // Step 5: Persist verified content-addressed assets to target asset_root using BotSeat's
         // canonical `<asset_root>/<sha[0..2]>/<sha256>` layout (`AssetStore::blob_path`).
@@ -976,7 +986,7 @@ pub(crate) async fn export_assets_from_entries(
 }
 
 /// Compute a deterministic recursive SHA-256 digest of a workspace directory tree.
-pub(crate) async fn hash_directory_tree(root: &Path) -> Result<String, DbError> {
+pub async fn hash_directory_tree(root: &Path) -> Result<String, DbError> {
     let mut files = Vec::new();
     collect_files_sorted(root, root, &mut files)?;
     files.sort();
