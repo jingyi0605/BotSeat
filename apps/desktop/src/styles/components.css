@@ -2649,6 +2649,17 @@
     background: var(--bg-canvas-elevated);
   }
 
+  [data-theme="dark"] .bs-settings-body[data-tab="updates"] {
+    background: var(--bg-window);
+    --segment-track: var(--bg-canvas-elevated);
+    --segment-thumb: var(--bg-canvas);
+    --shadow-segment-thumb: none;
+  }
+
+  [data-theme="dark"] .bs-settings-body[data-tab="updates"] .bs-settings-group {
+    background: var(--bg-surface-hover);
+  }
+
   .bs-settings-scroll {
     flex: 1 1 auto;
     min-height: 0;

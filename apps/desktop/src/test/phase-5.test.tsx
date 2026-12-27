@@ -17,6 +17,7 @@ import { ResourcesSection } from "../features/settings/ResourcesSection";
 import resourcesSectionRaw from "../features/settings/ResourcesSection.tsx?raw";
 import { UpdatesSection } from "../features/settings/UpdatesSection";
 import updatesSectionRaw from "../features/settings/UpdatesSection.tsx?raw";
+import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import { DEFAULT_HOST_PREFS, hostBridge, type HostBridge } from "../lib/host-bridge";
 
 function createMockBridge(overrides: Partial<HostBridge> = {}): HostBridge {
@@ -469,6 +470,94 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     await waitFor(() => {
       expect(bridge.tailscaleEnable).toHaveBeenCalledWith("http://127.0.0.1:8787", 443);
     });
+  });
+
+  it("shows the connected host, keeps checks channel-specific and exposes manual updates", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const version = await api.getSystemVersion();
+    vi.spyOn(api, "getSystemVersion").mockResolvedValue({ ...version, releaseVersion: "v0.1.0" });
+    const bridge = createMockBridge({
+      desktopUpdateCheck: vi.fn().mockResolvedValue({
+        currentVersion: "0.1.0",
+        track: "stable",
+        available: false,
+        notesTruncated: false,
+      }),
+    });
+    render(
+      <UpdatesSection
+        api={api}
+        locale="zh-CN"
+        isHostedWeb={false}
+        isEnterprise={false}
+        serverUrl="https://example.test:8787/api?source=desktop"
+        bridge={bridge}
+      />,
+    );
+
+    const match = await screen.findByText("你的服务器与桌面端 0.1.0 匹配。");
+    expect(screen.getByText("example.test:8787")).toBeVisible();
+    expect(screen.getByText("服务器 0.1.0")).toBeVisible();
+    expect(screen.getByText("桌面应用 0.1.0")).toBeVisible();
+    expect(screen.getByText("尚未检查更新")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    expect(await screen.findByText("已是最新版本")).toBeVisible();
+    fireEvent.click(screen.getByRole("radio", { name: "开发版" }));
+    expect(bridge.desktopUpdateSetTrack).toHaveBeenCalledWith("beta");
+    expect(screen.queryByText("已是最新版本")).toBeNull();
+    await waitFor(() => expect(screen.getByRole("button", { name: "检查更新" })).toBeEnabled());
+    expect(screen.getByRole("radio", { name: "开发版" })).toBeChecked();
+
+    fireEvent.click(match);
+    fireEvent.click(screen.getByRole("button", { name: "触发服务端更新" }));
+    expect(await screen.findByTestId("server-update-progress")).toBeVisible();
+  });
+
+  it("keeps required server actions visible and never reports a failed check as current", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const version = await api.getSystemVersion();
+    vi.spyOn(api, "getSystemVersion").mockResolvedValue({ ...version, releaseVersion: "0.0.9" });
+    const bridge = createMockBridge({
+      desktopUpdateCheck: vi.fn().mockResolvedValue({
+        currentVersion: "0.1.0",
+        track: "stable",
+        available: false,
+        notesTruncated: false,
+        failureKind: "service-unavailable",
+      }),
+    });
+    render(
+      <UpdatesSection
+        api={api}
+        locale="en-US"
+        isHostedWeb={false}
+        isEnterprise={false}
+        bridge={bridge}
+      />,
+    );
+
+    expect(await screen.findByText("Update available: 0.1.0")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Update server" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Check for Updates" }));
+    expect(await screen.findByText(/Update service unreachable/)).toBeVisible();
+    expect(screen.queryByText("Up to date")).toBeNull();
+  });
+
+  it("shows only the read-only connected server in enterprise web settings", async () => {
+    render(
+      <UpdatesSection
+        api={new DemoWorkspaceApi("enterprise")}
+        locale="en-US"
+        isHostedWeb
+        isEnterprise
+        serverUrl="https://hub.example.test"
+      />,
+    );
+    expect(await screen.findByText("Update agent online")).toBeVisible();
+    expect(screen.getByText("Enterprise Read-Only")).toBeVisible();
+    expect(screen.queryByText("BotSeat updates")).toBeNull();
+    expect(screen.queryByRole("radiogroup")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
   });
 
   it("renders updates markdown release notes, external open-with/reveal actions, and desktop link favicons", async () => {

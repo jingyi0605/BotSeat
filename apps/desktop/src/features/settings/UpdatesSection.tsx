@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, Download, LoaderCircle, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
-import { Badge, Banner, Button, Card, MarkdownText, SegmentedControl } from "../../components/ui";
-import { translate, type AppMessageKey } from "../../i18n";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  Download,
+  LoaderCircle,
+  Server,
+  ShieldAlert,
+  ShieldCheck,
+} from "lucide-react";
+import { Badge, Banner, Button, MarkdownText, SegmentedControl } from "../../components/ui";
+import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import {
   formatDesktopError,
@@ -15,15 +24,20 @@ import {
 import type { Locale } from "../../lib/theme";
 import type { BusyBotEntry, ServerUpdateView, SystemVersionView } from "../../lib/types";
 import { botSeatCompatibility, compareBotSeatVersions } from "../../lib/version-compatibility";
+import { SectionLabel, SettingsGroup, SettingsRow } from "./SettingsUi";
 
 export interface UpdatesSectionProps {
   api?: WorkspaceApi | null;
   locale: Locale;
   isHostedWeb: boolean;
   isEnterprise: boolean;
-  serverInstanceVersion: string;
+  serverUrl?: string;
+  serverInstanceVersion?: string;
   bridge?: HostBridge;
 }
+
+const UPDATE_ROW_CLASS =
+  "py-1.5 [overflow-wrap:anywhere] @max-[360px]:flex-col @max-[360px]:items-start @max-[360px]:gap-2";
 
 const FAILURE_KEY_MAP: Record<string, AppMessageKey> = {
   "service-unavailable": "updatesErrServiceUnavailable",
@@ -72,11 +86,20 @@ function resolveServerUpdateStep(phase: string | null | undefined): {
   }
 }
 
+function serverAddress(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "";
+  }
+}
+
 export function UpdatesSection({
   api = null,
   locale,
   isHostedWeb,
   isEnterprise,
+  serverUrl,
   serverInstanceVersion,
   bridge = hostBridge,
 }: UpdatesSectionProps) {
@@ -98,14 +121,16 @@ export function UpdatesSection({
   const [installing, setInstalling] = useState(false);
   const [downloadedVersion, setDownloadedVersion] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<DesktopUpdateChangedEvent | null>(null);
-  const [checkResult, setCheckResult] = useState<DesktopUpdateCheckView | null>(null);
+  const [lastCheck, setLastCheck] = useState<DesktopUpdateCheckView | null>(null);
   const [cliReconcile, setCliReconcile] = useState<CliVersionReconcileStatusView | null>(null);
   const [reconcilingCli, setReconcilingCli] = useState(false);
   const [cliSyncedNotice, setCliSyncedNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const effectiveChannel: "stable" | "beta" = serverChannel ?? localTrack;
-  const desktopVersion = status?.currentVersion ?? "0.1.0-beta.2";
+  const checkResult = lastCheck?.track === effectiveChannel ? lastCheck : null;
+  const desktopVersion = status?.currentVersion ?? lastCheck?.currentVersion;
+  const serverHost = serverUrl ? serverAddress(serverUrl) : isHostedWeb ? window.location.host : "";
 
   const refreshServerState = useCallback(async () => {
     if (!api) return;
@@ -188,7 +213,7 @@ export function UpdatesSection({
     sysVersion?.releaseVersion ?? serverUpdate?.currentVersion ?? serverInstanceVersion;
 
   const compatibility =
-    !isHostedWeb && sysVersion
+    !isHostedWeb && desktopVersion && sysVersion
       ? botSeatCompatibility(
           desktopVersion,
           sysVersion.releaseVersion,
@@ -203,6 +228,7 @@ export function UpdatesSection({
 
   const serverTarget =
     !isHostedWeb &&
+    desktopVersion &&
     sysVersion &&
     (compatibility === "server-update-required" ||
       (compatibility === "update-recommended" &&
@@ -256,13 +282,14 @@ export function UpdatesSection({
   const handleCheck = async () => {
     if (!bridge.desktopUpdateCheck) return;
     setChecking(true);
+    setLastCheck(null);
     setError(null);
     try {
       const [res] = await Promise.all([
         bridge.desktopUpdateCheck(effectiveChannel),
         refreshServerState(),
       ]);
-      setCheckResult(res);
+      setLastCheck(res);
     } catch (err) {
       setError(formatDesktopError(err));
     } finally {
@@ -324,10 +351,50 @@ export function UpdatesSection({
   const serverProgress = resolveServerUpdateStep(activePhase);
   const agentOnline = serverUpdate?.updaterAvailable ?? serverUpdate?.agentAvailable ?? false;
 
-  return (
-    <Card className="p-5 space-y-4" data-testid="settings-updates-panel">
-      <h2 className="text-h2 text-[var(--text-primary)]">{t("settingsUpdatesTitle")}</h2>
+  const showDesktopDetails = checkResult && (checkResult.failureKind || checkResult.available);
+  const desktopStatus = checking
+    ? t("settingsUpdatesDesktopChecking")
+    : checkResult
+      ? t("updatesDesktopUpToDate")
+      : t("settingsUpdatesDesktopUnchecked");
+  const serverError = serverUpdate?.status === "error" || serverUpdate?.request?.status === "error";
+  const serverMatches =
+    compatibility === "compatible" && !serverReconnecting && !isServerUpdating && !serverError;
+  const matchLabel = serverMatches && desktopVersion && (
+    <>
+      <CheckCircle2 size={14} className="shrink-0" aria-hidden="true" />
+      {translateVars(locale, "settingsUpdatesServerMatch", {
+        version: desktopVersion.replace(/^v/, ""),
+      })}
+    </>
+  );
+  const serverControls = (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      {serverUpdate && (
+        <span className="text-caption text-[var(--text-secondary)]">
+          {agentOnline
+            ? t("settingsUpdatesServerAgentOnline")
+            : t("settingsUpdatesServerAgentOffline")}
+          {serverUpdate.request ? ` · ${serverUpdate.request.status}` : ""}
+        </span>
+      )}
+      {isEnterprise ? (
+        <Badge tone="enterprise">{t("settingsUpdatesEnterpriseReadonly")}</Badge>
+      ) : api?.triggerSystemUpdate && !isServerUpdating ? (
+        <Button
+          size="xs"
+          loading={serverUpdating}
+          disabled={(!!serverUpdate && !agentOnline) || busyBots.length > 0}
+          onClick={() => void handleTriggerServerUpdate()}
+        >
+          {t("settingsUpdatesServerTriggerBtn")}
+        </Button>
+      ) : null}
+    </div>
+  );
 
+  return (
+    <div className="@container space-y-3" data-testid="settings-updates-panel">
       {error && (
         <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
           {error}
@@ -370,211 +437,201 @@ export function UpdatesSection({
         </Banner>
       )}
 
-      <div className="space-y-3">
-        {!isEnterprise && (
-          <div
-            className="p-3.5 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] flex flex-wrap items-center justify-between gap-3"
-            data-testid="settings-update-channel-row"
-          >
-            <div className="space-y-0.5">
-              <div className="text-body-sm font-medium text-[var(--text-primary)]">
-                {t("settingsUpdatesChannelTitle")}
-              </div>
-              <div className="text-caption text-[var(--text-secondary)]">
-                {effectiveChannel === "beta"
-                  ? t("settingsUpdatesChannelBetaDesc")
-                  : t("settingsUpdatesChannelStableDesc")}
-              </div>
-            </div>
-            <SegmentedControl<"stable" | "beta">
-              ariaLabel={t("settingsUpdatesChannelTitle")}
-              size="xs"
-              value={effectiveChannel}
-              onChange={(val) => void handleChannelChange(val)}
-              options={[
-                { value: "stable", label: "Stable" },
-                { value: "beta", label: "Beta" },
-              ]}
-            />
-          </div>
-        )}
-
-        {!isHostedWeb && (
-          <div className="p-3.5 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="text-body-sm font-medium text-[var(--text-primary)]">
-                  {t("settingsUpdatesDesktopTitle")}
-                </div>
-                <div className="text-caption font-mono text-[var(--text-tertiary)]">
-                  v{desktopVersion}
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  loading={checking}
-                  leftIcon={<RefreshCw strokeWidth={1.75} />}
-                  onClick={() => void handleCheck()}
-                >
-                  {t("updatesDesktopCheckBtn")}
-                </Button>
-              </div>
-            </div>
-
-            {downloadProgress?.phase === "downloading" && (
-              <div className="text-micro font-mono text-[var(--text-secondary)]">
-                {downloadProgress.downloadedBytes.toLocaleString()}
-                {downloadProgress.totalBytes
-                  ? ` / ${downloadProgress.totalBytes.toLocaleString()} B`
-                  : " B"}
+      {(!isEnterprise || !isHostedWeb) && (
+        <section className="pt-2">
+          <SectionLabel>{t("settingsUpdatesTitle")}</SectionLabel>
+          <SettingsGroup className="border-0">
+            {!isEnterprise && (
+              <div data-testid="settings-update-channel-row">
+                <SettingsRow
+                  className={UPDATE_ROW_CLASS}
+                  title={t("settingsUpdatesChannelTitle")}
+                  description={
+                    effectiveChannel === "beta"
+                      ? t("settingsUpdatesChannelBetaDesc")
+                      : t("settingsUpdatesChannelStableDesc")
+                  }
+                  control={
+                    <SegmentedControl<"stable" | "beta">
+                      ariaLabel={t("settingsUpdatesChannelTitle")}
+                      className="w-32 shadow-none"
+                      fullWidth
+                      size="xs"
+                      value={effectiveChannel}
+                      onChange={(val) => void handleChannelChange(val)}
+                      options={[
+                        { value: "stable", label: t("settingsUpdatesChannelStable") },
+                        { value: "beta", label: t("settingsUpdatesChannelBeta") },
+                      ]}
+                    />
+                  }
+                />
               </div>
             )}
 
-            {checkResult && (
-              <div className="space-y-2.5 pt-2 border-t border-[var(--border-hairline)]">
-                {checkResult.failureKind ? (
-                  <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
-                    {t("updatesDesktopFailurePrefix")} {localizedFailure(checkResult.failureKind)}
-                  </Banner>
-                ) : checkResult.available ? (
-                  <div className="space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <Badge tone="success" dot>
-                          {t("updatesDesktopAvailablePrefix")} {checkResult.version}
-                        </Badge>
-                        {checkResult.pubDate && (
-                          <span className="text-micro text-[var(--text-tertiary)]">
-                            {checkResult.pubDate}
-                          </span>
-                        )}
-                      </div>
-                      {status?.configured !== false && (
-                        <div className="flex items-center gap-1.5">
-                          {downloadedVersion === checkResult.version ? (
-                            <Button
-                              variant="primary"
-                              size="xs"
-                              loading={installing}
-                              leftIcon={<Download strokeWidth={1.75} />}
-                              onClick={() => void handleInstall()}
-                            >
-                              {t("updatesDesktopReadyInstallBtn")}
-                            </Button>
-                          ) : (
-                            <>
-                              <Button
-                                variant="secondary"
-                                size="xs"
-                                loading={downloading}
-                                leftIcon={<Download strokeWidth={1.75} />}
-                                onClick={() => void handleDownload()}
-                              >
-                                {t("updatesDesktopDownloadBtn")}
-                              </Button>
-                              <Button
-                                variant="primary"
-                                size="xs"
-                                loading={installing}
-                                onClick={() => void handleInstall()}
-                              >
-                                {t("updatesDesktopInstallBtn")}
-                              </Button>
-                            </>
+            {!isHostedWeb && (
+              <>
+                <SettingsRow
+                  className={UPDATE_ROW_CLASS}
+                  title={
+                    <>
+                      {t("settingsUpdatesDesktopTitle")} {desktopVersion?.replace(/^v/, "")}
+                    </>
+                  }
+                  description={
+                    !showDesktopDetails && <span role="status">{desktopStatus}</span>
+                  }
+                  control={
+                    <Button
+                      size="sm"
+                      className="border-transparent px-3 text-[12px] shadow-none"
+                      loading={checking}
+                      disabled={channelSaving}
+                      onClick={() => void handleCheck()}
+                    >
+                      {t("updatesDesktopCheckBtn")}
+                    </Button>
+                  }
+                />
+
+                {downloadProgress?.phase === "downloading" && (
+                  <div className="pb-2 text-micro font-mono text-[var(--text-secondary)]">
+                    {downloadProgress.downloadedBytes.toLocaleString()}
+                    {downloadProgress.totalBytes
+                      ? ` / ${downloadProgress.totalBytes.toLocaleString()} B`
+                      : " B"}
+                  </div>
+                )}
+
+                {showDesktopDetails && (
+                  <div className="pb-3">
+                    {checkResult.failureKind ? (
+                      <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
+                        {t("updatesDesktopFailurePrefix")} {localizedFailure(checkResult.failureKind)}
+                      </Banner>
+                    ) : (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Badge tone="success" dot>
+                              {t("updatesDesktopAvailablePrefix")} {checkResult.version}
+                            </Badge>
+                            {checkResult.pubDate && (
+                              <span className="text-micro text-[var(--text-tertiary)]">
+                                {checkResult.pubDate}
+                              </span>
+                            )}
+                          </div>
+                          {status?.configured !== false && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {downloadedVersion === checkResult.version ? (
+                                <Button
+                                  variant="primary"
+                                  size="xs"
+                                  loading={installing}
+                                  leftIcon={<Download strokeWidth={1.75} />}
+                                  onClick={() => void handleInstall()}
+                                >
+                                  {t("updatesDesktopReadyInstallBtn")}
+                                </Button>
+                              ) : (
+                                <>
+                                  <Button
+                                    variant="secondary"
+                                    size="xs"
+                                    loading={downloading}
+                                    leftIcon={<Download strokeWidth={1.75} />}
+                                    onClick={() => void handleDownload()}
+                                  >
+                                    {t("updatesDesktopDownloadBtn")}
+                                  </Button>
+                                  <Button
+                                    variant="primary"
+                                    size="xs"
+                                    loading={installing}
+                                    onClick={() => void handleInstall()}
+                                  >
+                                    {t("updatesDesktopInstallBtn")}
+                                  </Button>
+                                </>
+                              )}
+                            </div>
                           )}
                         </div>
-                      )}
-                    </div>
-                    {checkResult.notes && (
-                      <div className="space-y-1">
-                        <div className="text-micro text-[var(--text-tertiary)]">
-                          {t("updatesDesktopNotesTitle")}
-                        </div>
-                        <div className="max-h-[220px] overflow-auto rounded-[var(--radius-sm)] bg-[var(--bg-canvas)] border border-[var(--border-hairline)] p-3">
-                          <MarkdownText content={checkResult.notes} compact />
-                        </div>
-                        {checkResult.notesTruncated && (
-                          <div className="text-micro text-[var(--text-tertiary)]">
-                            {t("updatesDesktopNotesTruncated")}
+                        {checkResult.notes && (
+                          <div className="space-y-1">
+                            <div className="text-micro text-[var(--text-tertiary)]">
+                              {t("updatesDesktopNotesTitle")}
+                            </div>
+                            <div className="max-h-[220px] overflow-auto rounded-[var(--radius-sm)] bg-[var(--bg-canvas)] border border-[var(--border-hairline)] p-3">
+                              <MarkdownText content={checkResult.notes} compact />
+                            </div>
+                            {checkResult.notesTruncated && (
+                              <div className="text-micro text-[var(--text-tertiary)]">
+                                {t("updatesDesktopNotesTruncated")}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
                     )}
                   </div>
-                ) : (
-                  <div className="flex items-center gap-2 text-caption text-[var(--text-secondary)]">
-                    <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                    <span>{t("updatesDesktopUpToDate")}</span>
-                  </div>
                 )}
-              </div>
+              </>
             )}
-          </div>
-        )}
+          </SettingsGroup>
+        </section>
+      )}
 
-        <div
-          className="p-3.5 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] space-y-3"
-          data-testid="settings-server-update-card"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="space-y-0.5">
-              <div className="flex items-center gap-2">
-                <span className="text-body-sm font-medium text-[var(--text-primary)]">
-                  {t("settingsUpdatesServerTitle")}
-                </span>
-                {serverUpdate ? (
-                  <Badge tone={agentOnline ? "success" : "neutral"} size="sm" dot>
-                    {agentOnline
-                      ? t("settingsUpdatesServerAgentOnline")
-                      : t("settingsUpdatesServerAgentOffline")}
-                  </Badge>
-                ) : null}
+      <section className="pt-4 first:pt-2">
+        <SectionLabel>{t("settingsUpdatesServerSection")}</SectionLabel>
+        <SettingsGroup testId="settings-server-update-card" className="border-0 py-2.5">
+          <div className="flex items-start gap-3 text-[var(--text-secondary)]">
+            <Server size={16} strokeWidth={1.75} className="mt-0.5 shrink-0" aria-hidden="true" />
+            <div className="min-w-0 flex-1 text-[12px] leading-[17px] [overflow-wrap:anywhere]">
+              <div className="text-[13px] font-semibold leading-[18px] text-[var(--text-primary)]">
+                {t("settingsUpdatesServerTitle")} {serverCurrentVersion?.replace(/^v/, "")}
               </div>
-              <div className="text-caption font-mono text-[var(--text-tertiary)]">
-                {serverCurrentVersion}
-                {serverTarget ? ` -> ${serverTarget}` : ""}
-                {serverUpdate?.request ? ` · ${serverUpdate.request.status}` : ""}
-              </div>
-              {serverTarget && !isServerUpdating && (
-                <div className="text-caption text-[var(--text-secondary)]">
-                  {t("settingsUpdatesServerTargetAvailable")} {serverTarget}
+              {serverHost && <div className="mt-0.5">{serverHost}</div>}
+              {matchLabel && !isEnterprise && (serverUpdate || api?.triggerSystemUpdate) ? (
+                <details className="group mt-2">
+                  <summary className="flex cursor-pointer list-none items-center gap-1.5 hover:text-[var(--text-primary)] [&::-webkit-details-marker]:hidden">
+                    {matchLabel}
+                    <ChevronDown
+                      size={14}
+                      className="ml-auto shrink-0 group-open:rotate-180"
+                      aria-hidden="true"
+                    />
+                  </summary>
+                  <div className="pt-2">{serverControls}</div>
+                </details>
+              ) : (
+                <div className="mt-2 space-y-2">
+                  {matchLabel && <div className="flex items-center gap-1.5">{matchLabel}</div>}
+                  {serverReconnecting && !isServerUpdating && <div>{t("reconnecting")}</div>}
+                  {serverTarget && !isServerUpdating && (
+                    <div>{t("settingsUpdatesServerTargetAvailable")} {serverTarget}</div>
+                  )}
+                  {serverControls}
                 </div>
               )}
               {busyBots.length > 0 && !isServerUpdating && (
-                <div className="text-caption text-[var(--warning)]">
-                  {t("settingsUpdatesServerBusyHint")}{" "}
-                  {busyBots.map((b) => b.name).join(", ")}
+                <div className="mt-2 text-[var(--status-warning-fg)]">
+                  {t("settingsUpdatesServerBusyHint")} {busyBots.map((b) => b.name).join(", ")}
                 </div>
               )}
             </div>
-            {isEnterprise ? (
-              <Badge tone="enterprise">{t("settingsUpdatesEnterpriseReadonly")}</Badge>
-            ) : api?.triggerSystemUpdate && !isServerUpdating ? (
-              <Button
-                variant="secondary"
-                size="xs"
-                loading={serverUpdating}
-                disabled={(serverUpdate ? !agentOnline : false) || busyBots.length > 0}
-                onClick={() => void handleTriggerServerUpdate()}
-              >
-                {t("settingsUpdatesServerTriggerBtn")}
-              </Button>
-            ) : null}
           </div>
 
-          {!isServerUpdating &&
-            (serverUpdate?.status === "error" || serverUpdate?.request?.status === "error") &&
-            activeMessage && (
-              <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
-                {activeMessage}
-              </Banner>
-            )}
+          {!isServerUpdating && serverError && activeMessage && (
+            <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
+              {activeMessage}
+            </Banner>
+          )}
 
           {isServerUpdating && (
             <div
-              className="pt-2.5 border-t border-[var(--border-hairline)] space-y-2.5"
+              className="mt-2.5 pt-2.5 border-t border-[var(--border-hairline)] space-y-2.5"
               data-testid="server-update-progress"
             >
               <div className="flex gap-1" aria-hidden="true">
@@ -623,8 +680,8 @@ export function UpdatesSection({
               )}
             </div>
           )}
-        </div>
-      </div>
-    </Card>
+        </SettingsGroup>
+      </section>
+    </div>
   );
 }

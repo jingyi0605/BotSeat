@@ -213,7 +213,7 @@ export function SettingsView({
       </aside>
 
       {/* Right Scrollable Content Pane */}
-      <section className="bs-settings-body">
+      <section className="bs-settings-body" data-tab={activeTab}>
         {onClose ? (
           <IconButton
             label={t("close")}
@@ -359,9 +359,8 @@ export function SettingsView({
                   locale={locale}
                   isHostedWeb={isHostedWeb}
                   isEnterprise={isEnterprise}
-                  serverInstanceVersion={
-                    settings?.serverRuntime?.instanceVersion ?? "v0.1.0-beta.2"
-                  }
+                  serverUrl={serverUrl}
+                  serverInstanceVersion={settings?.serverRuntime?.instanceVersion}
                   bridge={bridge}
                 />
               ) : null}
