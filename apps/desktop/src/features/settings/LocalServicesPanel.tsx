@@ -244,9 +244,12 @@ export function LocalServicesPanel({
     void refreshAll();
   }, [refreshAll, loopback]);
 
-  // Visibility-aware polling (10s when visible, paused when the window is hidden). Stops once it is
-  // clear this is not a local deployment; deploying or switching servers remounts the page anyway.
-  const keepPolling = loopback && phase !== "not-installed" && phase !== "port-mismatch";
+  // Visibility-aware polling (10s when visible, paused when the window is hidden). Stops only when
+  // the install record itself rules out a local deployment; a transient "not-installed" stack state
+  // reported by the CLI while the installation still exists (update/reinstall) keeps polling.
+  const notLocalDeployment =
+    phase === "port-mismatch" || (phase === "not-installed" && deployStatus?.installed !== true);
+  const keepPolling = loopback && !notLocalDeployment;
   useEffect(() => {
     if (!keepPolling) return;
     const timer = window.setInterval(() => {
@@ -255,6 +258,22 @@ export function LocalServicesPanel({
     }, 10_000);
     return () => window.clearInterval(timer);
   }, [refreshAll, keepPolling]);
+
+  // Re-check whenever the window returns to the foreground, even after polling stopped, so a
+  // deployment made outside the app (e.g. via the CLI) shows up without reopening Settings.
+  useEffect(() => {
+    if (!loopback || typeof window === "undefined") return;
+    const recheck = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshAll();
+    };
+    window.addEventListener("focus", recheck);
+    document.addEventListener("visibilitychange", recheck);
+    return () => {
+      window.removeEventListener("focus", recheck);
+      document.removeEventListener("visibilitychange", recheck);
+    };
+  }, [refreshAll, loopback]);
 
   /** Runs a CLI action and refreshes; resolves to whether the command succeeded. */
   const runAction = async (

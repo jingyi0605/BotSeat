@@ -625,6 +625,57 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     }
   });
 
+  it("re-checks the local service when the window returns to the foreground", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const bridge = createMockBridge();
+      render(
+        <LocalServicesPanel
+          serverUrl="http://127.0.0.1:5175"
+          isEnterprise={false}
+          locale="en-US"
+          bridge={bridge}
+        />,
+      );
+      await waitFor(() => expect(bridge.localDeployStatus).toHaveBeenCalledTimes(1));
+      // Polling has stopped (port mismatch), but focusing the window still re-checks.
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(bridge.localDeployStatus).toHaveBeenCalledTimes(1);
+      window.dispatchEvent(new Event("focus"));
+      await waitFor(() => expect(bridge.localDeployStatus).toHaveBeenCalledTimes(2));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps polling through a transient not-installed stack state while still installed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const bridge = createMockBridge({
+        localServerStatus: vi.fn().mockResolvedValue({
+          ok: true,
+          exitCode: 0,
+          stdout: "",
+          stderr: "",
+          json: { stack: { state: "not-installed", expectedServices: [] } },
+        }),
+      });
+      render(
+        <LocalServicesPanel
+          serverUrl="http://127.0.0.1:8787"
+          isEnterprise={false}
+          locale="en-US"
+          bridge={bridge}
+        />,
+      );
+      await waitFor(() => expect(bridge.localServerStatus).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect((bridge.localServerStatus as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("confirms a successful uninstall at page level and points to Switch Server", async () => {
     let installed = true;
     const deployStatus = {

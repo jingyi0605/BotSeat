@@ -3162,7 +3162,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   settingsServerManualBridgeInvalid: "Enter a full address starting with http:// or https://.",
   settingsServerUninstalledKeepData: "BotSeat was removed from this computer. Your data was kept.",
   settingsServerUninstalledPurge: "BotSeat and its data were removed from this computer.",
-  settingsServerUninstalledHint: "The server you were connected to is no longer available. Use Switch Server to connect to another one, or deploy again from the sign-in page.",
+  settingsServerUninstalledHint: "The server you were connected to is no longer available. Use Switch Server to connect to another server or redeploy on this computer.",
   settingsServerBridgeConnecting: "Connecting this computer…",
   remoteAccessStatusChecking: "Checking",
   remoteAccessStatusError: "Unavailable",

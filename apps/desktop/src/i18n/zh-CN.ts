@@ -3149,7 +3149,7 @@ export const ZH_CN = {
   settingsServerManualBridgeInvalid: "请输入以 http:// 或 https:// 开头的完整地址。",
   settingsServerUninstalledKeepData: "已移除本机 BotSeat 服务，数据已保留。",
   settingsServerUninstalledPurge: "已彻底删除本机 BotSeat 服务及其数据。",
-  settingsServerUninstalledHint: "当前连接的服务器已不可用。可通过“切换服务器”连接其他服务器，或在登录页重新部署。",
+  settingsServerUninstalledHint: "当前连接的服务器已不可用。可通过“切换服务器”连接其他服务器，或在这台电脑重新部署。",
   settingsServerBridgeConnecting: "正在连接这台电脑…",
   remoteAccessStatusChecking: "检查中",
   remoteAccessStatusError: "无法获取",
