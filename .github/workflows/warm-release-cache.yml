@@ -54,7 +54,7 @@ jobs:
             rust_targets: aarch64-unknown-linux-musl,aarch64-unknown-linux-gnu
             cross_darwin_x64: false
           - platform: darwin-arm64
-            os: macos-14
+            os: macos-26
             cli_target: aarch64-apple-darwin
             daemon_target: aarch64-apple-darwin
             rust_targets: aarch64-apple-darwin
@@ -211,6 +211,7 @@ jobs:
             pkg-config
 
       - name: Warm pnpm store cache & build frontend dist
+        shell: bash
         working-directory: apps/desktop
         run: |
           set -euo pipefail

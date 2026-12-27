@@ -306,7 +306,7 @@ jobs:
           retention-days: 1
 
   # Consolidated CLI + Native Daemon build per platform (shares main-branch Rust caches;
-  # splits darwin arm64/x86_64 across macos-14 & macos-15 to eliminate serial builds and macos-26 queues).
+  # splits darwin arm64/x86_64 across macos-26 & macos-15 to eliminate serial 4-target builds).
   build-native:
     name: Build CLI & Daemon (${{ matrix.platform }})
     needs: [meta]
@@ -335,7 +335,7 @@ jobs:
             daemon_artifact: botseat-daemon-linux-aarch64
             cross_darwin_x64: false
           - platform: darwin-arm64
-            os: macos-14
+            os: macos-26
             cli_target: aarch64-apple-darwin
             daemon_target: aarch64-apple-darwin
             rust_targets: aarch64-apple-darwin
