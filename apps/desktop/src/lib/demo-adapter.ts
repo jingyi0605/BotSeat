@@ -4397,11 +4397,6 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     source: "settings",
   };
 
-  private demoPluginWebhookUrl: PluginWebhookBaseUrlView = {
-    baseUrl: "https://hooks.demo.botseat.local/botseat",
-    warning: false,
-  };
-
   private demoMachines: HostMachinePublicView[] = [
     {
       machineId: "mach-local-1",
@@ -5246,16 +5241,12 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async getPluginWebhookBaseUrl(): Promise<PluginWebhookBaseUrlView> {
-    return structuredClone(this.demoPluginWebhookUrl);
+    return { baseUrl: this.demoWebhookUrl.publicUrl };
   }
 
   async putPluginWebhookBaseUrl(baseUrl: string | null): Promise<PluginWebhookBaseUrlView> {
-    const trimmed = baseUrl?.trim() || null;
-    this.demoPluginWebhookUrl = {
-      baseUrl: trimmed,
-      warning: Boolean(trimmed && trimmed.startsWith("http://")),
-    };
-    return structuredClone(this.demoPluginWebhookUrl);
+    await this.putAutomationWebhookPublicUrl(baseUrl ?? "");
+    return this.getPluginWebhookBaseUrl();
   }
 
   async listMachines(): Promise<HostMachinePublicView[]> {

@@ -7,6 +7,7 @@ import type { DesktopHostBridgeStatusView, HostBridge } from "../../lib/host-bri
 import type { Locale } from "../../lib/theme";
 import type {
   AutomationWebhookPublicUrlCheck,
+  AutomationWebhookPublicUrlView,
   HostMachinePublicView,
   SandboxMode,
   SettingsWorkspaceSnapshot,
@@ -97,14 +98,6 @@ export function ServerSection({
   const [sandboxSaving, setSandboxSaving] = useState(false);
   const [sandboxError, setSandboxError] = useState<string | null>(null);
 
-  // Webhooks
-  const [autoWebhook, setAutoWebhook] = useState<{ url: string | null; valid: boolean } | null>(
-    null,
-  );
-  const [autoWebhookState, setAutoWebhookState] = useState<LoadState>("loading");
-  const [pluginWebhook, setPluginWebhook] = useState<string | null>(null);
-  const [pluginWebhookState, setPluginWebhookState] = useState<LoadState>("loading");
-
   // Enrolled devices & manual bridge address
   const [machines, setMachines] = useState<HostMachinePublicView[]>([]);
   const [machinesState, setMachinesState] = useState<LoadState>("loading");
@@ -161,30 +154,6 @@ export function ServerSection({
     }
   }, [api]);
 
-  const loadAutoWebhook = useCallback(async () => {
-    if (!api?.getAutomationWebhookPublicUrl) return;
-    setAutoWebhookState("loading");
-    try {
-      const v = await api.getAutomationWebhookPublicUrl();
-      setAutoWebhook({ url: v.publicUrl ?? null, valid: v.valid !== false });
-      setAutoWebhookState("ready");
-    } catch {
-      setAutoWebhookState("error");
-    }
-  }, [api]);
-
-  const loadPluginWebhook = useCallback(async () => {
-    if (!api?.getPluginWebhookBaseUrl) return;
-    setPluginWebhookState("loading");
-    try {
-      const v = await api.getPluginWebhookBaseUrl();
-      setPluginWebhook(v.baseUrl ?? null);
-      setPluginWebhookState("ready");
-    } catch {
-      setPluginWebhookState("error");
-    }
-  }, [api]);
-
   useEffect(() => {
     if (isHostedWeb || !bridge.isDesktop) return;
     let active = true;
@@ -209,10 +178,8 @@ export function ServerSection({
   useEffect(() => {
     if (!api) return;
     void checkConnection();
-    void loadAutoWebhook();
-    void loadPluginWebhook();
     void loadMachines();
-  }, [api, checkConnection, loadAutoWebhook, loadPluginWebhook, loadMachines]);
+  }, [api, checkConnection, loadMachines]);
 
   // Re-check the connection whenever the window becomes visible again.
   useEffect(() => {
@@ -417,51 +384,10 @@ export function ServerSection({
         <SectionLabel>{t("settingsServerWebhooksSection")}</SectionLabel>
         <SettingsGroup>
           <WebhookRow
+            key={serverUrl}
+            api={api}
             locale={locale}
-            testId="automation-webhook"
-            title={t("settingsServerAutomationWebhookTitle")}
-            tip={t("settingsServerAutomationWebhookDesc")}
-            value={autoWebhook?.url ?? null}
-            invalid={autoWebhook ? !autoWebhook.valid : false}
-            loadState={api?.getAutomationWebhookPublicUrl ? autoWebhookState : "ready"}
-            onRetry={() => void loadAutoWebhook()}
-            placeholder="https://hooks.example.com"
-            allowClear
-            onSave={
-              api?.putAutomationWebhookPublicUrl
-                ? async (draft) => {
-                    const next = await api.putAutomationWebhookPublicUrl!(draft);
-                    setAutoWebhook({ url: next.publicUrl ?? null, valid: next.valid !== false });
-                    return next.publicUrl ?? null;
-                  }
-                : undefined
-            }
-            onTest={
-              api?.checkAutomationWebhookPublicUrl
-                ? (draft) => api.checkAutomationWebhookPublicUrl!(draft)
-                : undefined
-            }
-          />
-          <WebhookRow
-            locale={locale}
-            testId="plugin-webhook"
-            anchor="plugin-webhook-base-url"
             defaultOpen={initialPanel === "plugin-webhook-base-url"}
-            title={t("settingsServerPluginWebhookTitle")}
-            tip={t("settingsServerPluginWebhookDesc")}
-            value={pluginWebhook}
-            loadState={api?.getPluginWebhookBaseUrl ? pluginWebhookState : "ready"}
-            onRetry={() => void loadPluginWebhook()}
-            placeholder="https://hooks.example.com/botseat"
-            onSave={
-              api?.putPluginWebhookBaseUrl
-                ? async (draft) => {
-                    const next = await api.putPluginWebhookBaseUrl!(draft || null);
-                    setPluginWebhook(next.baseUrl ?? null);
-                    return next.baseUrl ?? null;
-                  }
-                : undefined
-            }
           />
         </SettingsGroup>
       </section>
@@ -754,58 +680,60 @@ export function ServerSection({
  * save, clear) opens on demand. Failures are surfaced inline instead of being swallowed.
  */
 function WebhookRow({
+  api,
   locale,
-  title,
-  tip,
-  value,
-  invalid = false,
-  loadState,
-  onRetry,
-  placeholder,
-  allowClear = false,
-  onSave,
-  onTest,
-  anchor,
-  defaultOpen = false,
-  testId,
+  defaultOpen,
 }: {
+  api: WorkspaceApi | null;
   locale: Locale;
-  title: string;
-  tip: string;
-  value: string | null;
-  invalid?: boolean;
-  loadState: LoadState;
-  onRetry: () => void;
-  placeholder: string;
-  allowClear?: boolean;
-  onSave?: (draft: string) => Promise<string | null>;
-  onTest?: (draft: string) => Promise<AutomationWebhookPublicUrlCheck>;
-  anchor?: string;
-  defaultOpen?: boolean;
-  testId: string;
+  defaultOpen: boolean;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const tv = (key: AppMessageKey, vars: Record<string, string | number>) =>
     translateVars(locale, key, vars);
   const [open, setOpen] = useState(defaultOpen);
-  const [draft, setDraft] = useState(value ?? "");
+  const [settings, setSettings] = useState<AutomationWebhookPublicUrlView | null>(null);
+  const [loadState, setLoadState] = useState<LoadState>("loading");
+  const [edit, setEdit] = useState<string | null>(null);
+  const value = settings?.publicUrl ?? null;
+  const inherited = settings?.source === "environment" ? settings.effectivePublicUrl : null;
+  const displayed = value ?? inherited;
+  const draft = edit ?? displayed ?? "";
+  const pluginUrl = settings?.pluginWebhookBaseUrl;
+  const conflict = !!value && !!pluginUrl && pluginUrl !== value;
+  const title = t("settingsServerWebhookTitle");
   const [busy, setBusy] = useState<"save" | "test" | "clear" | null>(null);
   const [check, setCheck] = useState<AutomationWebhookPublicUrlCheck | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
 
+  const load = useCallback(async () => {
+    if (!api?.getAutomationWebhookPublicUrl) {
+      setLoadState("ready");
+      return;
+    }
+    setLoadState("loading");
+    try {
+      setSettings(await api.getAutomationWebhookPublicUrl());
+      setLoadState("ready");
+    } catch {
+      setLoadState("error");
+    }
+  }, [api]);
+
   useEffect(() => {
-    if (!open) setDraft(value ?? "");
-  }, [value, open]);
+    void load();
+  }, [load]);
 
   const save = async (next: string, kind: "save" | "clear") => {
-    if (!onSave) return;
+    if (!api?.putAutomationWebhookPublicUrl) return;
+    setCheck(null);
     setBusy(kind);
     setError(null);
     setSaved(false);
     try {
-      const stored = await onSave(next);
-      setDraft(stored ?? "");
+      setSettings(await api.putAutomationWebhookPublicUrl(next));
+      setEdit(null);
       setSaved(true);
     } catch (err) {
       setError(tv("settingsServerSaveFailed", { error: errorMessage(err) }));
@@ -814,8 +742,9 @@ function WebhookRow({
     }
   };
 
+  const invalid = settings?.valid === false;
   const status =
-    loadState === "loading" ? null : value ? (
+    loadState === "loading" ? null : displayed ? (
       <StatusLabel tone={invalid ? "warning" : "success"}>
         {invalid ? t("settingsServerWebhookInvalid") : t("settingsServerWebhookSet")}
       </StatusLabel>
@@ -825,8 +754,8 @@ function WebhookRow({
 
   return (
     <div
-      data-testid={testId}
-      data-settings-anchor={anchor}
+      data-testid="automation-webhook"
+      data-settings-anchor="plugin-webhook-base-url"
       className="border-t border-[var(--border-hairline)] first:border-t-0"
     >
       <SettingsRow
@@ -841,27 +770,35 @@ function WebhookRow({
             )}
           </span>
         }
-        tip={tip}
+        tip={t("settingsServerWebhookDesc")}
         description={
           loadState === "loading" ? (
             t("settingsServerActivityLoading")
-          ) : loadState === "ready" && value ? (
-            <span className="break-all">{value}</span>
+          ) : loadState === "ready" && displayed ? (
+            <span className="break-all">
+              {inherited ? tv("settingsServerWebhookEnvironment", { url: displayed }) : displayed}
+              {conflict && (
+                <span className="block text-[var(--status-warning-fg)]">
+                  {tv("settingsServerWebhookConflict", { url: pluginUrl })}
+                </span>
+              )}
+            </span>
           ) : undefined
         }
         control={
           loadState === "error" ? (
-            <Button variant="secondary" size="xs" onClick={onRetry}>
+            <Button variant="secondary" size="xs" onClick={() => void load()}>
               {t("settingsServerRetryBtn")}
             </Button>
-          ) : loadState === "ready" && onSave ? (
+          ) : loadState === "ready" && api?.putAutomationWebhookPublicUrl ? (
             <Button
               variant="ghost"
               size="xs"
               aria-expanded={open}
-              data-testid={`${testId}-toggle`}
+              data-testid="automation-webhook-toggle"
               onClick={() => {
                 setOpen((v) => !v);
+                setEdit(null);
                 setError(null);
                 setCheck(null);
                 setSaved(false);
@@ -869,7 +806,7 @@ function WebhookRow({
             >
               {open
                 ? t("settingsServerWebhookDone")
-                : value
+                : displayed
                   ? t("settingsServerWebhookEdit")
                   : t("settingsServerWebhookSetup")}
             </Button>
@@ -877,31 +814,34 @@ function WebhookRow({
         }
       />
       {open && loadState === "ready" ? (
-        <div className="space-y-2 pb-3" data-testid={`${testId}-editor`}>
+        <div className="space-y-2 pb-3" data-testid="automation-webhook-editor">
           <div className="flex flex-wrap items-center gap-1.5">
             <input
-              aria-label={`${title} ${t("settingsServerWebhookAddress")}`}
+              aria-label={title}
               type="url"
               value={draft}
               onChange={(e) => {
-                setDraft(e.target.value);
+                setEdit(e.target.value);
+                setError(null);
                 setCheck(null);
                 setSaved(false);
               }}
-              placeholder={placeholder}
+              disabled={busy !== null}
+              placeholder="https://hooks.example.com"
               className="bs-settings-input min-w-[220px] flex-1"
             />
-            {onTest ? (
+            {api?.checkAutomationWebhookPublicUrl ? (
               <Button
                 variant="secondary"
                 size="xs"
                 loading={busy === "test"}
                 disabled={!draft.trim() || busy !== null}
                 onClick={() => {
+                  setSaved(false);
                   setBusy("test");
                   setError(null);
                   setCheck(null);
-                  void onTest(draft.trim())
+                  void api.checkAutomationWebhookPublicUrl!(draft.trim())
                     .then(setCheck)
                     .catch((err) =>
                       setError(tv("settingsServerTestFailed", { error: errorMessage(err) })),
@@ -916,12 +856,12 @@ function WebhookRow({
               variant="primary"
               size="xs"
               loading={busy === "save"}
-              disabled={draft.trim() === (value ?? "") || busy !== null}
+              disabled={!draft.trim() || (!conflict && draft.trim() === displayed) || busy !== null}
               onClick={() => void save(draft.trim(), "save")}
             >
               {t("settingsSaveBtn")}
             </Button>
-            {allowClear && value ? (
+            {value ? (
               <Button
                 variant="ghost"
                 size="xs"
@@ -938,7 +878,7 @@ function WebhookRow({
               role="status"
               className={`text-[12px] ${check.ok ? "text-[var(--status-success-fg)]" : "text-[var(--status-danger-fg)]"}`}
             >
-              {check.message}
+              {check.message || t(check.ok ? "settingsModelTestOk" : "settingsServerUnreachable")}
             </p>
           ) : null}
           {saved && !error ? (

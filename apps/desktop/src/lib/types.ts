@@ -2895,6 +2895,8 @@ export interface SystemActivityView {
 
 export interface AutomationWebhookPublicUrlView {
   publicUrl: string | null;
+  effectivePublicUrl?: string;
+  pluginWebhookBaseUrl?: string | null;
   valid: boolean;
   source?: string | null;
   error?: string | null;
@@ -2902,7 +2904,7 @@ export interface AutomationWebhookPublicUrlView {
 
 export interface AutomationWebhookPublicUrlCheck {
   ok: boolean;
-  message: string;
+  message?: string;
 }
 
 export interface PluginWebhookBaseUrlView {

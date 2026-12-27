@@ -4790,10 +4790,11 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async checkAutomationWebhookPublicUrl(
     publicUrl: string,
   ): Promise<AutomationWebhookPublicUrlCheck> {
-    return this.request<AutomationWebhookPublicUrlCheck>(
+    const result = await this.request<{ reachable?: boolean; ok?: boolean; message?: string }>(
       "/api/v0/server-settings/automation-webhook-public-url/check",
       { method: "POST", body: JSON.stringify({ publicUrl }) },
     );
+    return { ok: result.reachable ?? result.ok ?? false, message: result.message };
   }
 
   async getPluginWebhookBaseUrl(): Promise<PluginWebhookBaseUrlView> {

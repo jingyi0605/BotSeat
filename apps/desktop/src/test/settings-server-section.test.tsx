@@ -3,6 +3,7 @@ import { fireEvent, render as rtlRender, screen, waitFor, within } from "@testin
 import { describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui";
 import { ServerSection } from "../features/settings/ServerSection";
+import { HttpWorkspaceApi, type WorkspaceApi } from "../lib/api-client";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import type { HostBridge } from "../lib/host-bridge";
 import type { SettingsWorkspaceSnapshot } from "../lib/types";
@@ -17,7 +18,11 @@ function render(ui: ReactElement) {
 
 const webBridge = { isDesktop: false, isHostedWeb: true } as unknown as HostBridge;
 
-function renderServer(api: DemoWorkspaceApi, settings: SettingsWorkspaceSnapshot | null = null) {
+function renderServer(
+  api: WorkspaceApi,
+  settings: SettingsWorkspaceSnapshot | null = null,
+  initialPanel?: string,
+) {
   return render(
     <ServerSection
       api={api}
@@ -26,6 +31,7 @@ function renderServer(api: DemoWorkspaceApi, settings: SettingsWorkspaceSnapshot
       isEnterprise={false}
       isHostedWeb
       serverUrl="https://botseat.example.test"
+      initialPanel={initialPanel}
       settings={settings}
       onSettingsChange={() => {}}
       onNavigateTab={() => {}}
@@ -34,6 +40,80 @@ function renderServer(api: DemoWorkspaceApi, settings: SettingsWorkspaceSnapshot
 }
 
 describe("Settings → Server", () => {
+  it("edits, tests and clears one base URL for tasks and plugins", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const pluginRead = vi.spyOn(api, "getPluginWebhookBaseUrl");
+    const test = vi.spyOn(api, "checkAutomationWebhookPublicUrl");
+    const save = vi.spyOn(api, "putAutomationWebhookPublicUrl");
+    renderServer(api);
+    const section = within(screen.getByTestId("settings-server-webhooks"));
+    expect(await section.findByText("https://hooks.demo.botseat.local")).toBeTruthy();
+    expect(section.queryByTestId("plugin-webhook")).toBeNull();
+    expect(pluginRead).not.toHaveBeenCalled();
+    fireEvent.click(section.getByRole("button", { name: "Edit" }));
+    const input = section.getByRole("textbox", { name: "Webhook base URL" });
+    const address = "https://example.test/hooks";
+    fireEvent.change(input, { target: { value: address } });
+    fireEvent.click(section.getByRole("button", { name: "Test" }));
+    expect(await section.findByText("Reachable (demo)")).toBeTruthy();
+    expect(test).toHaveBeenCalledWith(address);
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(section.getByRole("button", { name: "Save" }));
+    expect(await section.findByText(address)).toBeTruthy();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect((await api.getPluginWebhookBaseUrl()).baseUrl).toBe(address);
+    fireEvent.click(section.getByRole("button", { name: "Clear" }));
+    expect(await section.findByText("Not set")).toBeTruthy();
+    expect((await api.getPluginWebhookBaseUrl()).baseUrl).toBeNull();
+  });
+
+  it("preserves distinct legacy addresses until the user saves the shared URL", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const save = vi.spyOn(api, "putAutomationWebhookPublicUrl");
+    vi.spyOn(api, "getAutomationWebhookPublicUrl").mockResolvedValue({
+      publicUrl: "https://tasks.example",
+      pluginWebhookBaseUrl: "https://plugins.example",
+      valid: true,
+    });
+    renderServer(api, null, "plugin-webhook-base-url");
+    const section = within(screen.getByTestId("settings-server-webhooks"));
+    expect(await section.findByDisplayValue("https://tasks.example")).toBeTruthy();
+    expect(section.getByText(/plugins.example/)).toBeTruthy();
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(section.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(section.queryByText(/plugins.example/)).toBeNull());
+    expect(save).toHaveBeenCalledWith("https://tasks.example");
+  });
+
+  it("shows the environment fallback and reports the server probe result", async () => {
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL) => {
+      const path = new URL(String(url)).pathname;
+      if (path.endsWith("/automation-webhook-public-url")) {
+        return Response.json({
+          publicUrl: null,
+          effectivePublicUrl: "https://env.example",
+          source: "environment",
+        });
+      }
+      if (path.endsWith("/automation-webhook-public-url/check")) {
+        return Response.json({ reachable: false });
+      }
+      return Response.json({});
+    });
+    const api = new HttpWorkspaceApi({
+      baseUrl: "https://example.test",
+      getToken: () => null,
+      fetchImpl,
+    });
+    renderServer(api);
+    const section = within(screen.getByTestId("settings-server-webhooks"));
+    expect(await section.findByText("https://env.example (from BOTSEAT_PUBLIC_URL)")).toBeTruthy();
+    fireEvent.click(section.getByRole("button", { name: "Edit" }));
+    expect(section.queryByRole("button", { name: "Clear" })).toBeNull();
+    fireEvent.click(section.getByRole("button", { name: "Test" }));
+    expect(await section.findByText("Unreachable")).toBeTruthy();
+  });
+
   it("shows webhook save failures instead of swallowing them", async () => {
     const api = new DemoWorkspaceApi("personal");
     vi.spyOn(api, "getAutomationWebhookPublicUrl").mockResolvedValue({
