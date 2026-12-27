@@ -398,7 +398,7 @@ export const EN_US: Record<AppMessageKey, string> = {
 
   ownerSetupTitle: "Create admin account",
   ownerSetupSubtitle: "Set up the first administrator for this server.",
-  ownerSetupRemote: "Open localhost on the server computer to create the first administrator, then retry here.",
+  ownerSetupRemote: "This server requires local initialization. Run on the server: curl -X POST http://127.0.0.1:8787/api/auth/setup -H 'Content-Type: application/json' -d '{\"username\":\"admin\",\"password\":\"YourPassword123\"}' (adjust the port if needed), then retry here.",
   ownerSetupSubmit: "Create and continue",
   ownerAlreadyExists: "An administrator already exists. Sign in to continue.",
   ownerUsernameRange: "Use 3–30 characters for the username",

@@ -153,9 +153,8 @@ export function SignInFlow(props: SignInFlowProps) {
   const showCredentials = setup || phase === "credentials";
   const connectedSetup = setup && !isEnterpriseProbed && probedConfig?.setupVersion === 1 && !!probedServerUrl;
   const remoteSetup = setup && probedConfig?.ownerSetup === "remote";
-  const secureTarget = probedServerUrl && /^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$))/i.test(probedServerUrl);
   const localDeploy = !showCredentials && view === "deploy";
-  const canInitialize = canDeployLocally && (localDeploy || (connectedSetup && secureTarget));
+  const canInitialize = canDeployLocally && (localDeploy || connectedSetup);
   const migrating = canInitialize && method === "migrate";
   const activeKey = migrating ? "migrate" : showCredentials ? phase : view;
   const options = canInitialize && (

@@ -55,10 +55,15 @@ describe("destination-first personal setup", () => {
     expect(screen.getByLabelText("一次性初始化码")).toBeRequired();
   });
 
+  it("allows LAN HTTP remote initialization on desktop", () => {
+    open("setup", "http://10.255.0.45:18787", 1, "zh-CN");
+    expect(screen.getByRole("radio", { name: "全新创建" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("button", { name: "创建并继续" })).toBeInTheDocument();
+  });
+
   it.each([
     ["credentials", "https://target.example", 1],
     ["setup", "https://older.example", 0],
-    ["setup", "http://remote.example", 1],
   ] as const)("keeps setup tools out of %s on %s", (phase, url, version) => {
     open(phase, url, version);
     expect(screen.queryByText("Migrate existing data")).toBeNull();

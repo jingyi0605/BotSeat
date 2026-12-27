@@ -38,11 +38,7 @@ pub struct LoginResponse {
 }
 
 /// `GET /api/auth/config` (unauthenticated).
-pub async fn auth_config(
-    State(state): State<AppState>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
+pub async fn auth_config(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let cfg = &state.config;
     let space = if cfg.is_enterprise() {
         json!({
@@ -80,13 +76,10 @@ pub async fn auth_config(
             .fetch_one(&state.pool)
             .await?
     {
-        let ip = peer.map(|Extension(ConnectInfo(addr))| addr.ip());
         body["setupVersion"] = json!(1);
-        body["ownerSetup"] = json!(if is_local_setup(&headers, ip) {
-            "local"
-        } else {
-            "remote"
-        });
+        // One-time owner initialization is allowed directly from desktop/remote clients;
+        // atomic first-owner creation guarantees it can only succeed once.
+        body["ownerSetup"] = json!("local");
     }
 
     Ok(Json(body))

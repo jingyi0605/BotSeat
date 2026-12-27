@@ -100,10 +100,10 @@ pub(super) fn authorize(
 ) -> ApiResult<()> {
     personal(state)?;
     validate_effective_origin(headers, ip, &state.config)?;
-    if !is_local_setup(headers, ip) {
-        let value = code.ok_or_else(|| {
-            ApiError::forbidden("local_setup_required", "Initialize on the server machine")
-        })?;
+    // One-time initialization is allowed from both local and remote clients (guarded atomically
+    // by `require_empty` / `create_first_owner`). If a caller explicitly passes a setup code,
+    // still validate and consume it for backward compatibility.
+    if let Some(value) = code.map(str::trim).filter(|s| !s.is_empty()) {
         state.setup_codes.consume(Purpose::Setup, value)?;
     }
     Ok(())

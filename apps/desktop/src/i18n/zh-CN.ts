@@ -390,7 +390,7 @@ export const ZH_CN = {
 
   ownerSetupTitle: "创建管理员账号",
   ownerSetupSubtitle: "首次使用，请为这台服务器设置管理员账号。",
-  ownerSetupRemote: "请在运行服务的电脑上通过 localhost 创建管理员账号，完成后再重试。",
+  ownerSetupRemote: "当前服务端要求在本机完成初始化。请在运行服务的电脑上执行：curl -X POST http://127.0.0.1:8787/api/auth/setup -H 'Content-Type: application/json' -d '{\"username\":\"admin\",\"password\":\"YourPassword123\"}'（按实际端口调整），完成后再点击重试。",
   ownerSetupSubmit: "创建并继续",
   ownerAlreadyExists: "管理员账号已创建，请登录。",
   ownerUsernameRange: "用户名需为 3–30 个字符",

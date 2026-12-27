@@ -52,22 +52,13 @@ async fn first_owner_is_local_only_and_signs_in_exactly_once() {
         "local"
     );
     let mut remote = config();
-    let mut remote_setup = setup("remote");
-    for req in [&mut remote, &mut remote_setup] {
-        req.extensions_mut().insert(ConnectInfo(
-            "192.0.2.10:43210".parse::<SocketAddr>().unwrap(),
-        ));
-    }
+    remote.extensions_mut().insert(ConnectInfo(
+        "192.0.2.10:43210".parse::<SocketAddr>().unwrap(),
+    ));
     assert_eq!(
         response_json(app.send(remote).await).await["ownerSetup"],
-        "remote"
+        "local"
     );
-    assert_eq!(app.send(remote_setup).await.status(), StatusCode::FORBIDDEN);
-    let mut forwarded = setup("forwarded");
-    forwarded
-        .headers_mut()
-        .insert("x-forwarded-for", "192.0.2.10".parse().unwrap());
-    assert_eq!(app.send(forwarded).await.status(), StatusCode::FORBIDDEN);
     let mut cross_site = setup("cross-site");
     cross_site
         .headers_mut()
@@ -75,7 +66,12 @@ async fn first_owner_is_local_only_and_signs_in_exactly_once() {
     assert_eq!(app.send(cross_site).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(app.send(setup("a")).await.status(), StatusCode::BAD_REQUEST);
 
-    let (a, b) = tokio::join!(app.send(setup("alice")), app.send(setup("bravo")));
+    // Remote and local concurrent first-owner creation: strictly one succeeds, the other gets 409.
+    let mut remote_alice = setup("alice");
+    remote_alice.extensions_mut().insert(ConnectInfo(
+        "192.0.2.10:43210".parse::<SocketAddr>().unwrap(),
+    ));
+    let (a, b) = tokio::join!(app.send(remote_alice), app.send(setup("bravo")));
     let (created, rejected) = if a.status().is_success() {
         (a, b)
     } else {
