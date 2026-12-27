@@ -517,6 +517,11 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     const api = new DemoWorkspaceApi("personal");
     const version = await api.getSystemVersion();
     vi.spyOn(api, "getSystemVersion").mockResolvedValue({ ...version, releaseVersion: "0.0.9" });
+    vi.spyOn(api, "getSystemUpdate").mockResolvedValue({
+      ...await api.getSystemUpdate(),
+      status: "error",
+      message: "Server update interrupted",
+    });
     const bridge = createMockBridge({
       desktopUpdateCheck: vi.fn().mockResolvedValue({
         currentVersion: "0.1.0",
@@ -540,6 +545,9 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     expect(screen.getByRole("button", { name: "Update server" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Check for Updates" }));
     expect(await screen.findByText(/Update service unreachable/)).toBeVisible();
+    expect(screen.getByText("Server update interrupted").closest('[role="alert"]')).toBeVisible();
+    const updates = screen.getByTestId("settings-updates-panel");
+    expect(updates.querySelector(".bs-settings-group .bs-banner")).toBeNull();
     expect(screen.queryByText("Up to date")).toBeNull();
   });
 
@@ -576,6 +584,12 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
       expect(screen.getByText(/0\.2\.0/)).toBeTruthy();
       expect(screen.getByRole("button", { name: /Download & Verify Update/i })).toBeTruthy();
     });
+    const updates = screen.getByTestId("settings-updates-panel");
+    expect(updates.querySelectorAll(".bs-settings-group")).toHaveLength(2);
+    expect(updates.querySelector(".bs-card, .bs-settings-group .bs-settings-group")).toBeNull();
+    const notes = screen.getByText("Highlights").closest(".bs-markdown");
+    expect(notes).toBeVisible();
+    expect(notes?.closest('[class*="rounded-"]')).toBeNull();
 
     const bytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
     render(<AssetActions fileName="report.pdf" bytes={bytes} locale="en-US" bridge={bridge} />);

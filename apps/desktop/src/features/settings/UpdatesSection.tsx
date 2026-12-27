@@ -504,11 +504,14 @@ export function UpdatesSection({
                 )}
 
                 {showDesktopDetails && (
-                  <div className="pb-3">
+                  <div className="border-t border-[var(--border-hairline)] py-3">
                     {checkResult.failureKind ? (
-                      <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
-                        {t("updatesDesktopFailurePrefix")} {localizedFailure(checkResult.failureKind)}
-                      </Banner>
+                      <div role="status" className="flex items-start gap-2 text-caption text-[var(--status-warning-fg)]">
+                        <ShieldAlert size={15} className="shrink-0" aria-hidden="true" />
+                        <span>
+                          {t("updatesDesktopFailurePrefix")} {localizedFailure(checkResult.failureKind)}
+                        </span>
+                      </div>
                     ) : (
                       <div className="space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -563,9 +566,11 @@ export function UpdatesSection({
                             <div className="text-micro text-[var(--text-tertiary)]">
                               {t("updatesDesktopNotesTitle")}
                             </div>
-                            <div className="max-h-[220px] overflow-auto rounded-[var(--radius-sm)] bg-[var(--bg-canvas)] border border-[var(--border-hairline)] p-3">
-                              <MarkdownText content={checkResult.notes} compact />
-                            </div>
+                            <MarkdownText
+                              content={checkResult.notes}
+                              compact
+                              className="max-h-[220px] overflow-auto"
+                            />
                             {checkResult.notesTruncated && (
                               <div className="text-micro text-[var(--text-tertiary)]">
                                 {t("updatesDesktopNotesTruncated")}
@@ -624,9 +629,13 @@ export function UpdatesSection({
           </div>
 
           {!isServerUpdating && serverError && activeMessage && (
-            <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
-              {activeMessage}
-            </Banner>
+            <div
+              role="alert"
+              className="mt-2.5 flex items-start gap-2 border-t border-[var(--border-hairline)] pt-2.5 text-caption text-[var(--status-danger-fg)]"
+            >
+              <ShieldAlert size={15} className="shrink-0" aria-hidden="true" />
+              <span className="[overflow-wrap:anywhere]">{activeMessage}</span>
+            </div>
           )}
 
           {isServerUpdating && (
