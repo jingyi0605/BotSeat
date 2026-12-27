@@ -941,7 +941,7 @@ pub(crate) fn rich_markdown_guidance(include_html_preview: bool) -> String {
 
     if include_html_preview {
         sections.push(
-            "3. Interactive HTML pages (```html-preview ... ```): use when custom layouts, interactive calculators/dashboards, or custom charts beyond built-in chart types are needed. Standard HTML/CSS/JS and HTTPS CDN libraries (e.g., Chart.js) are supported in an isolated preview frame.".to_owned(),
+            "3. Interactive HTML pages (```html-preview title=\"<concise title>\" ... ```): use when custom layouts, interactive calculators/dashboards, or custom charts beyond built-in chart types are needed. Standard HTML/CSS/JS and HTTPS CDN libraries (e.g., Chart.js) are supported in an isolated preview frame. You MUST always provide a concise, descriptive `title=\"...\"` on the opening fence line (in the user's language) — it is displayed in the top bar of the preview card.".to_owned(),
         );
     }
 
@@ -2143,5 +2143,15 @@ mod os_sandbox_prompt_tests {
                 "subagent '{sub_type}' must never put UploadFile/DownloadFile in Tier 1 direct_tools"
             );
         }
+    }
+
+    #[test]
+    fn rich_markdown_guidance_requires_title_for_html_preview() {
+        let with_html = rich_markdown_guidance(true);
+        assert!(with_html.contains("```html-preview title=\"<concise title>\""));
+        assert!(with_html.contains("MUST always provide a concise, descriptive `title=\"...\"`"));
+
+        let without_html = rich_markdown_guidance(false);
+        assert!(!without_html.contains("html-preview"));
     }
 }
