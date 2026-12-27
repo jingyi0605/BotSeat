@@ -32,6 +32,11 @@ export function ExternalCalendarOverlayRow({
   const [loadingCalendars, setLoadingCalendars] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const updateSelection = (next: ExternalCalendarSelection) => {
+    setSelection(next);
+    saveExternalCalendarSelection(next);
+  };
+
   useEffect(() => {
     if (!api?.getPluginManagement) return;
     let cancelled = false;
@@ -74,20 +79,12 @@ export function ExternalCalendarOverlayRow({
           setError(res.unavailable.message || res.unavailable.code);
           return;
         }
-        const connId = selection.connectionId;
-        if (res.calendars.length > 0) {
-          setSelection((prev) => {
-            if (prev.connectionId !== connId) return prev;
-            if (res.calendars.some((c) => c.id === prev.calendarId)) return prev;
-            const preferred = res.calendars.find((c) => c.primary) ?? res.calendars[0];
-            const next: ExternalCalendarSelection = {
-              ...prev,
-              calendarId: preferred.id,
-            };
-            saveExternalCalendarSelection(next);
-            return next;
-          });
-        }
+        // The user may have changed accounts or busy-only mode while loading.
+        const current = readExternalCalendarSelection();
+        if (current.connectionId !== selection.connectionId) return;
+        if (res.calendars.some((c) => c.id === current.calendarId)) return;
+        const preferred = res.calendars.find((c) => c.primary) ?? res.calendars[0];
+        if (preferred) updateSelection({ ...current, calendarId: preferred.id });
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -102,17 +99,8 @@ export function ExternalCalendarOverlayRow({
     };
   }, [api, selection.connectionId]);
 
-  const updateSelection = (next: ExternalCalendarSelection) => {
-    setSelection(next);
-    saveExternalCalendarSelection(next);
-  };
-
   const handleAccountChange = (value: string) => {
-    if (value === NONE_VALUE) {
-      updateSelection({ connectionId: "", calendarId: "", busyOnly: selection.busyOnly });
-      return;
-    }
-    updateSelection({ connectionId: value, calendarId: "", busyOnly: selection.busyOnly });
+    updateSelection({ ...selection, connectionId: value === NONE_VALUE ? "" : value, calendarId: "" });
   };
 
   const handleCalendarChange = (calendarId: string) => {
