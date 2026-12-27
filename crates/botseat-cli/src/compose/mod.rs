@@ -45,7 +45,7 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       - "${{BOTSEAT_BIND_HOST:-127.0.0.1}}:${{BOTSEAT_API_PORT:-8787}}:${{BOTSEAT_PORT:-8787}}"
     environment:
       BOTSEAT_PORT: "${{BOTSEAT_PORT:-8787}}"
-      BOTSEAT_RELEASE_VERSION: "${{BOTSEAT_VERSION:-0.1.0-beta.5}}"
+      BOTSEAT_RELEASE_VERSION: "${{BOTSEAT_VERSION:-0.1.0-beta.6}}"
       BOTSEAT_SERVER_KIND: "${{BOTSEAT_SERVER_KIND:-personal}}"
       BOTSEAT_DB_MODE: "${{BOTSEAT_DB_MODE:-embedded}}"
       DATABASE_URL: "${{DATABASE_URL:-}}"
