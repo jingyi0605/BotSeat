@@ -62,6 +62,9 @@
   /* Layout geometry */
   --titlebar-height: 44px;
   --macos-traffic-lights-inset: 84px;
+  /* Vertical center of the top control row (traffic lights, sidebar/inspector buttons,
+     chat capsules). The macOS desktop host pairs 22px with trafficLightPosition.y. */
+  --bs-titlebar-center: 30px;
   --sidebar-width: 256px;
   --content-max-width: 760px;
   --inspector-width: 400px;
@@ -126,6 +129,11 @@
   --avatar-graphite: linear-gradient(140deg, #9aa4b2 0%, #5d6675 100%);
   --avatar-fg: #ffffff;
   --avatar-rim: inset 0 0 0 0.5px rgba(0, 0, 0, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+/* macOS desktop host: compact title row, traffic lights inset to match (tauri.conf.json). */
+html[data-host-mode="desktop"][data-platform="macos"] {
+  --bs-titlebar-center: 22px;
 }
 
 /* ============================================================================

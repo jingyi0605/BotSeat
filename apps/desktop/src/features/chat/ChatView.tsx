@@ -2343,7 +2343,7 @@ export function ChatView({
       data-drag-over={draggingFiles ? "true" : undefined}
     >
       {canShowLiveVoice && channelId && liveVoicePrimaryBot && (
-        <div className="absolute top-[13px] right-4 z-[calc(var(--z-sticky)+1)]">
+        <div className="absolute top-[calc(var(--bs-titlebar-center)-18px)] right-4 z-[calc(var(--z-sticky)+1)]">
           <LiveVoiceLayer
             key={channelId}
             api={api}

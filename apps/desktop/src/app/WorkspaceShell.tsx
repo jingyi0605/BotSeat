@@ -1777,7 +1777,7 @@ export function WorkspaceShell({
       data-testid="workspace-viewport"
       className="bs-app-viewport bs-workspace-viewport w-full flex overflow-hidden relative"
     >
-      {/* Sidebar toggle button anchored right next to macOS traffic lights (aligned on y=30px) */}
+      {/* Sidebar toggle button anchored right next to macOS traffic lights (on --bs-titlebar-center) */}
       <div
         data-desktop-host={desktopHost ? "true" : undefined}
         data-floating={!sidebarPresence.shown && activeSection === "chat" ? "true" : undefined}
@@ -1826,7 +1826,7 @@ export function WorkspaceShell({
             {/* macOS traffic-lights + sidebar toggle safe zone + top utility actions (Search / Goals / Add Menu) */}
             <div
               data-tauri-drag-region={desktopHost ? "" : undefined}
-              className="h-12 shrink-0 flex items-center justify-end px-1"
+              className="h-12 mt-[calc(var(--bs-titlebar-center)-30px)] shrink-0 flex items-center justify-end px-1"
             >
               <div className="flex items-center gap-0.5">
                 <Tooltip content={t("searchPlaceholder")} shortcut={searchShortcutHint}>
@@ -2337,7 +2337,7 @@ export function WorkspaceShell({
             data-tauri-drag-region={desktopHost ? "" : undefined}
             data-desktop-host={desktopHost ? "true" : undefined}
             data-sidebar-collapsed={!sidebarPresence.shown ? "true" : "false"}
-            className="bs-workspace-header h-[54px] pt-[6px] shrink-0 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 sm:gap-3 overflow-hidden"
+            className="bs-workspace-header shrink-0 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 sm:gap-3 overflow-hidden"
           >
             <div className="min-w-0 flex-1">
               <div className="text-h3 text-[var(--text-primary)] truncate">

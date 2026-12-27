@@ -1395,6 +1395,9 @@
 
   /* Main header (non-chat views): smooth left padding clear of traffic lights + sidebar toggle */
   .bs-workspace-header {
+    --bs-head-inset: max(0px, calc(var(--bs-titlebar-center) - 24px));
+    height: calc(var(--bs-titlebar-center) * 2 + 1px - var(--bs-head-inset));
+    padding-top: var(--bs-head-inset);
     padding-left: 12px;
     padding-right: 12px;
     transition: padding-left var(--duration-slide) var(--ease-spring);
@@ -1413,7 +1416,8 @@
     padding-left: calc(var(--macos-traffic-lights-inset) + 38px);
   }
 
-  /* Fixed anchor for the sidebar toggle button right next to macOS traffic lights (center y=30px) */
+  /* Fixed anchor for the sidebar toggle button right next to macOS traffic lights
+     (centered on --bs-titlebar-center) */
   .bs-sidebar-toggle-anchor {
     position: absolute;
     top: 8px;
@@ -1430,30 +1434,31 @@
   }
   @media (min-width: 768px) {
     .bs-sidebar-toggle-anchor {
-      top: 16px;
+      top: calc(var(--bs-titlebar-center) - 14px);
       left: 14px;
     }
   }
   html:not([data-platform="windows"]):not([data-platform="linux"])
     .bs-sidebar-toggle-anchor[data-desktop-host="true"] {
-    top: 16px;
+    top: calc(var(--bs-titlebar-center) - 14px);
     left: calc(var(--macos-traffic-lights-inset) + 2px);
   }
+  /* Floating capsule: 28px button + 3px padding + 1px glass rim = 36px, like the chat capsules */
   .bs-sidebar-toggle-anchor[data-floating="true"] {
     padding: 3px;
-    top: 13px;
+    top: calc(var(--bs-titlebar-center) - 18px);
     left: 11px;
   }
   html:not([data-platform="windows"]):not([data-platform="linux"])
     .bs-sidebar-toggle-anchor[data-desktop-host="true"][data-floating="true"] {
-    top: 13px;
+    top: calc(var(--bs-titlebar-center) - 18px);
     left: calc(var(--macos-traffic-lights-inset) - 1px);
   }
 
-  /* Floating Liquid Glass pill in top-right of chat canvas (center aligns with y=30px) */
+  /* Floating Liquid Glass pill in top-right of chat canvas (centered on --bs-titlebar-center) */
   .bs-chat-floating-pill {
     position: absolute;
-    top: 13px;
+    top: calc(var(--bs-titlebar-center) - 21px);
     right: 16px;
     z-index: calc(var(--z-sticky) + 1);
     display: inline-flex;
@@ -1465,7 +1470,7 @@
   /* Floating Liquid Glass bot capsule (avatar + name), top-center of the chat canvas */
   .bs-chat-bot-pill {
     position: absolute;
-    top: 13px;
+    top: calc(var(--bs-titlebar-center) - 18px);
     left: 50%;
     transform: translateX(-50%);
     z-index: calc(var(--z-sticky) + 1);
@@ -1547,8 +1552,9 @@
   }
   @media (min-width: 768px) {
     .bs-workspace-banner-slot[data-chat-floating="true"] {
-      /* Align top: 13px and clear top-right .bs-chat-floating-pill (right: 16px + ~66px capsule + 12px gap) */
-      padding: 13px 94px 0 16px;
+      /* Top-align with the 36px chat capsules and clear the top-right voice capsule
+         (right: 16px + ~66px capsule + 12px gap) */
+      padding: calc(var(--bs-titlebar-center) - 18px) 94px 0 16px;
     }
     .bs-workspace-banner-slot[data-chat-floating="true"][data-sidebar-collapsed="true"] {
       padding-left: 52px;
@@ -1654,15 +1660,24 @@
     align-items: center;
     gap: 2px;
   }
+  /* Buttons center on --bs-titlebar-center, level with the traffic lights and the
+     sidebar's search/goal/add buttons. The row keeps up to 48px of height and the
+     1px hairline sits below it (border-box). */
   .bs-inspector-mode-header {
+    --bs-head-inset: max(0px, calc(var(--bs-titlebar-center) - 24px));
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: center;
     gap: 6px;
-    height: 46px;
+    height: calc(var(--bs-titlebar-center) * 2 + 1px - var(--bs-head-inset));
     flex-shrink: 0;
-    padding: 0 10px;
+    padding: var(--bs-head-inset) 10px 0;
     border-bottom: 1px solid var(--border-hairline);
+  }
+  /* The floating drawer already sits 8px below the window top (inset-y-2). */
+  .bs-inspector-drawer .bs-inspector-mode-header {
+    height: calc(var(--bs-titlebar-center) * 2 - 15px);
+    padding-top: 0;
   }
   .bs-inspector-settings-group {
     display: flex;

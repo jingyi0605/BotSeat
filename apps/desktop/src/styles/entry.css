@@ -29,7 +29,7 @@
     flex-shrink: 0;
   }
   [data-host-mode="desktop"] .bs-entry-header {
-    padding-top: 14px;
+    padding-top: calc(var(--bs-titlebar-center) - 16px);
     padding-left: calc(var(--macos-traffic-lights-inset) + 8px);
   }
 
