@@ -306,7 +306,12 @@ pub fn parse_probe_output(
     let mut instances: Vec<DiscoveredOutcomeGoInstance> = Vec::new();
     let mut seen_projects: BTreeSet<String> = BTreeSet::new();
 
+    let mut seen_dirs = BTreeSet::new();
     for (dir, raw_proj, ver, is_legacy, has_auth) in dir_records {
+        // A custom path can also appear in the list of default directories.
+        if !seen_dirs.insert((dir.clone(), raw_proj.clone())) {
+            continue;
+        }
         let proj = if !raw_proj.is_empty() {
             raw_proj
         } else if let Some((p, _)) = project_working_dirs.iter().find(|(_, wd)| *wd == &dir) {
@@ -453,6 +458,7 @@ pub fn open_remote_pg_tunnel(
     pg_user: &str,
     pg_password: &str,
     pg_db: &str,
+    on_stop: Option<&mut dyn FnMut()>,
 ) -> CliResult<SshPgTunnelGuard> {
     let local_port = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| CliError::unknown(format!("Failed to bind local tunnel port: {e}")))?
@@ -470,6 +476,7 @@ pub fn open_remote_pg_tunnel(
     let pass_q = shell_quote(pg_password);
     let db_q = shell_quote(pg_db);
 
+    let allow_stop = on_stop.is_some();
     let setup_script = format!(
         r#"sh -c '
 PROJ="$1"
@@ -478,8 +485,13 @@ TMP_CTR="$3"
 PG_USER="$4"
 PG_PASS="$5"
 PG_DB="$6"
-PG_CTR=$(docker ps --filter "label=com.docker.compose.project=$PROJ" --filter "label=com.docker.compose.service=postgres" --format "{{{{.Names}}}}" | head -n1)
+PG_CTR=$(docker ps --filter "label=com.docker.compose.project=$PROJ" --filter "label=com.docker.compose.service=postgres" --format "{{{{.Names}}}}") || exit 1
 if [ -n "$PG_CTR" ]; then
+  PUBLISHED=$(docker port "$PG_CTR" 5432/tcp 2>/dev/null | grep -E "^(127\.0\.0\.1|0\.0\.0\.0):[0-9]+$" | head -n1)
+  if [ -n "$PUBLISHED" ]; then
+    echo "TARGET|127.0.0.1|${{PUBLISHED##*:}}|"
+    exit 0
+  fi
   PG_IP=$(docker inspect -f "{{{{range .NetworkSettings.Networks}}}}{{{{.IPAddress}}}} {{{{end}}}}" "$PG_CTR" | awk "{{print \$1}}")
   if [ -n "$PG_IP" ] && [ "$(uname -s)" = "Linux" ]; then
     REACHABLE=0
@@ -501,12 +513,18 @@ fi
 PG_IMG="postgres:17-alpine"
 if [ -n "$PG_CTR" ]; then
   PG_IMG=$(docker inspect -f "{{{{.Config.Image}}}}" "$PG_CTR" 2>/dev/null || echo "postgres:17-alpine")
-  docker stop -t 15 "$PG_CTR" >/dev/null 2>&1 || true
+  if [ "{allow_stop}" != "true" ]; then
+    echo "Source PostgreSQL is unreachable. Enable Pause source or publish a loopback port." >&2
+    exit 1
+  fi
+  docker stop -t 15 "$PG_CTR" >/dev/null || exit 1
+  echo "STOPPED|postgres"
+  echo "Stopped source postgres. Restart manually if needed." >&2
 fi
 RPORT=$(python3 -c "import socket; s=socket.socket(); s.bind((\"127.0.0.1\",0)); print(s.getsockname()[1]); s.close()" 2>/dev/null || echo 15432)
 docker run -d --rm --name "$TMP_CTR" -p "127.0.0.1:${{RPORT}}:5432" \
   -e "POSTGRES_USER=$PG_USER" -e "POSTGRES_PASSWORD=$PG_PASS" -e "POSTGRES_DB=$PG_DB" \
-  -v "$VOL:/var/lib/postgresql/data" "$PG_IMG" >/dev/null
+  -v "$VOL:/var/lib/postgresql/data" "$PG_IMG" >/dev/null || exit 1
 for i in $(seq 1 30); do
   if docker exec "$TMP_CTR" pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
     echo "TARGET|127.0.0.1|${{RPORT}}|$TMP_CTR"
@@ -521,6 +539,11 @@ exit 1
     );
 
     let out = run_ssh_text(spec, &setup_script)?;
+    if out.lines().any(|line| line == "STOPPED|postgres")
+        && let Some(stopped) = on_stop
+    {
+        stopped();
+    }
     let target_line = out
         .lines()
         .find_map(|l| l.trim().strip_prefix("TARGET|"))

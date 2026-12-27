@@ -319,30 +319,3 @@ pub fn shell_quote(s: &str) -> String {
     out.push('\'');
     out
 }
-
-/// Copy a directory tree recursively, returning regular files copied.
-pub fn copy_dir_tree(src: &Path, dst: &Path) -> CliResult<u64> {
-    if !src.is_dir() {
-        return Ok(0);
-    }
-    std::fs::create_dir_all(dst)?;
-    let mut count = 0u64;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let meta = std::fs::symlink_metadata(entry.path())?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let target = dst.join(entry.file_name());
-        if meta.is_dir() {
-            count += copy_dir_tree(&entry.path(), &target)?;
-        } else if meta.is_file() {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(entry.path(), &target)?;
-            count += 1;
-        }
-    }
-    Ok(count)
-}

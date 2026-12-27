@@ -35,6 +35,7 @@ use crate::update::durable::emit_stdout_line_flushed;
 
 pub async fn run(ctx: &CommandContext, cmd: &MigrateCommand) -> CliResult<String> {
     match &cmd.action {
+        MigrateSubcommand::Push => push(ctx).await,
         MigrateSubcommand::Discover {
             source_dir,
             ssh_stdin,
@@ -142,6 +143,7 @@ pub async fn run(ctx: &CommandContext, cmd: &MigrateCommand) -> CliResult<String
                         progress_lines.push(line);
                     }
                 },
+                |_| Ok(None),
             )
             .await;
             let summary = pull_res.map_err(|mut err| {
@@ -512,4 +514,180 @@ fn unpack_tar_gz_to_dir(src_file: &Path, dst_dir: &Path) -> CliResult<()> {
         entry.unpack_in(dst_dir)?;
     }
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushRequest {
+    target_url: String,
+    setup_code: Option<String>,
+    migration: MigrationSourceRequest,
+}
+
+fn setup_url(raw: &str) -> CliResult<String> {
+    let invalid = || CliError::invalid_input("Use HTTPS or a loopback HTTP server for migration");
+    let url = url::Url::parse(raw).map_err(|_| invalid())?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(url.scheme() == "https" || (local && url.scheme() == "http"))
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(format!(
+        "{}/api/auth/setup",
+        url.as_str().trim_end_matches('/')
+    ))
+}
+
+async fn setup_response(res: reqwest::Result<reqwest::Response>) -> CliResult<serde_json::Value> {
+    let response = res.map_err(|_| CliError::unknown("Could not reach the destination server"))?;
+    let status = response.status();
+    let data = response
+        .json::<serde_json::Value>()
+        .await
+        .unwrap_or_default();
+    if !status.is_success() {
+        let msg = match data["error"]["code"].as_str() {
+            Some("workspace_read_only") => {
+                "workspace_read_only: Make the destination workspace writable or clear Copy workspace files"
+            }
+            Some("migration_storage") => {
+                "migration_storage: Check destination permissions and file conflicts"
+            }
+            Some("owner_already_exists") => {
+                "owner_already_exists: The destination was already initialized"
+            }
+            Some("invalid_setup_code" | "local_setup_required") => {
+                "invalid_setup_code: Request a new code on the destination server"
+            }
+            _ => {
+                "Destination rejected migration. Check server compatibility and the selected source"
+            }
+        };
+        return Err(CliError::invalid_input(msg));
+    }
+    Ok(data)
+}
+
+async fn push(ctx: &CommandContext) -> CliResult<String> {
+    let raw = ctx.read_stdin_bounded(32 * 1024, Duration::from_secs(5))?;
+    let input: PushRequest = serde_json::from_slice(&raw)
+        .map_err(|_| CliError::invalid_input("Invalid migration request"))?;
+    let endpoint = setup_url(&input.target_url)?;
+    let req = &input.migration;
+    req.validate()?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(1800))
+        .build()
+        .map_err(|_| CliError::unknown("Unable to build migration client"))?;
+    // Authenticate before taking the source offline. Never send SSH material to the destination.
+    let grant = setup_response(client.post(format!("{endpoint}/prepare"))
+        .json(&serde_json::json!({"setupCode":input.setup_code,"copyWorkspace":req.copy_workspace}))
+        .send().await).await?;
+    let ticket = grant["ticket"]
+        .as_str()
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| CliError::invalid_input("Destination does not support migration"))?;
+    let mut lines = Vec::new();
+    let mut emit = |stage: &str, status: &str, msg: &str| {
+        let line = serde_json::json!({"schemaVersion":1,"type":"stage","stage":stage,"status":status,"message":msg}).to_string();
+        if ctx.stream_stdout {
+            emit_stdout_line_flushed(&line);
+        } else {
+            lines.push(line);
+        }
+    };
+    let mut redactor = SensitiveRedactor::new();
+    redactor.register_secret(ticket);
+    let staging = tempfile::tempdir()?;
+    let (_, warnings) = crate::migrate_source::pull::export_source(
+        req,
+        &ctx.env,
+        &staging,
+        Some(ticket.as_bytes()),
+        &mut redactor,
+        &mut emit,
+    )
+    .await
+    .map_err(|mut e| {
+        e.message = redactor.redact(&e.message);
+        e
+    })?;
+    let mut file = tempfile::tempfile()?;
+    {
+        let mut tar = tar::Builder::new(&mut file);
+        tar.follow_symlinks(false);
+        tar.append_dir_all("archive", staging.path().join("portable-archive"))?;
+        for (enabled, src, dest) in [
+            (req.copy_workspace, "src-workspace", "workspace"),
+            (req.copy_agent_data, "src-agent-data", "agent-data"),
+        ] {
+            let path = staging.path().join(src);
+            if enabled && path.is_dir() {
+                tar.append_dir_all(dest, path)?;
+            }
+        }
+        tar.finish()?;
+    }
+    use std::io::Seek;
+    file.rewind()?;
+    if ctx
+        .env
+        .get("BOTSEAT_BOOTSTRAP_CANCEL_FILE")
+        .is_some_and(|p| Path::new(p).exists())
+    {
+        return Err(CliError::invalid_input("Migration cancelled"));
+    }
+    emit(
+        "import_db",
+        "started",
+        "Uploading to the selected BotSeat server",
+    );
+    let mut result = setup_response(
+        client
+            .post(format!("{endpoint}/import"))
+            .bearer_auth(ticket)
+            .header(reqwest::header::CONTENT_LENGTH, file.metadata()?.len())
+            .body(tokio::fs::File::from_std(file))
+            .send()
+            .await,
+    )
+    .await?;
+    if !result["username"].is_string() || !result["migrationSummary"].is_object() {
+        return Err(CliError::unknown(
+            "Check the destination before retrying migration",
+        ));
+    }
+    result["url"] = input.target_url.into();
+    result["migrationSummary"]["warnings"] = warnings.into();
+    emit(
+        "restore_files",
+        "completed",
+        "Restored data on the selected BotSeat server",
+    );
+    lines.push(serde_json::json!({"schemaVersion":1,"type":"result","result":result}).to_string());
+    Ok(lines.join("\n"))
+}
+
+#[test]
+fn migration_destination_preserves_base_path_and_rejects_insecure_remote_targets() {
+    assert_eq!(
+        setup_url("https://example.org/seat/").unwrap(),
+        "https://example.org/seat/api/auth/setup"
+    );
+    assert!(setup_url("http://127.0.0.1:8787").is_ok());
+    for url in [
+        "http://remote.example",
+        "https://user:pwd@host",
+        "http://localhost.example",
+        "https://host?secret",
+    ] {
+        assert!(setup_url(url).is_err());
+    }
 }

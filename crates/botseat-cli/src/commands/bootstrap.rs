@@ -45,7 +45,7 @@ use crate::engine::{
 };
 use crate::errors::{ActionRequired, CliError, CliResult, DeployErrorCode};
 use crate::guards::lock::{OperationLockGuard, ensure_no_pending_engine_recovery};
-use crate::migrate_source::local::push_dir_to_docker_volume_via_provider;
+use crate::migrate_source::local::restore_docker_volumes;
 use crate::migrate_source::pull::{TargetMigrationDestinations, pull_and_import_outcomego};
 use crate::migrate_source::{MigrationPullSummary, MigrationSourceRequest};
 use crate::redaction::SensitiveRedactor;
@@ -406,6 +406,11 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
     }
     if let Some(mig) = &payload.migration {
         mig.register_secrets(&mut emitter.redactor);
+        if !fresh_install {
+            let err = CliError::invalid_input("Choose a new installation directory or connect to the existing service to initialize it.").with_field("installDir");
+            emitter.emit_error("detect", &err);
+            return Err(err.with_stage("detect"));
+        }
     }
 
     let cancel_file = ctx
@@ -416,6 +421,8 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
 
     let mut current_stage = "detect";
     let mut stack_started = false;
+    let mut migration_committed = false;
+    let publishing = std::cell::Cell::new(false);
     let mut created_files: Vec<std::path::PathBuf> = Vec::new();
     let mut chosen_provider: Option<std::sync::Arc<dyn crate::engine::EngineProvider>> = None;
     let mut active_project_name = DEFAULT_PROJECT_NAME.to_owned();
@@ -700,6 +707,18 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 }
                 emitter.emit_stage("database", "completed", "PostgreSQL 17 ready");
 
+                // Verify the daemon before committing imported data so startup can be retried.
+                let _ = ensure_native_daemon_installed(
+                    &ctx.paths,
+                    repo,
+                    &version,
+                    release_base_override,
+                    args.allow_unsigned,
+                    force_daemon_dl,
+                    &ctx.env,
+                )
+                .await?;
+
                 // Optional OutcomeGo migration stage before daemon startup.
                 let mut migration_summary: Option<MigrationPullSummary> = None;
                 if let Some(mig_req) = &payload.migration {
@@ -726,16 +745,26 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                         &destinations,
                         &mut mig_redactor,
                         |stage, status, msg| {
+                            if stage == "import_db" {
+                                publishing.set(true);
+                            }
                             emitter.emit_stage(stage, status, msg);
+                        },
+                        |owner| {
+                            manifest.owner_username = Some(owner.to_owned());
+                            manifest.write(&ctx.paths.manifest_file())?;
+                            Ok(None)
                         },
                     )
                     .await;
                     emitter.redactor = mig_redactor;
                     let summary = pull_res?;
+                    migration_committed = true;
+                    publishing.set(false);
                     migration_summary = Some(summary);
                 }
 
-                // Stage start: ensure verified botseat-daemon is installed and launch it
+                // Launch the verified daemon.
                 current_stage = "start";
                 check_cancel(cancel_file.as_deref())?;
                 emitter.emit_stage(
@@ -746,16 +775,6 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                         sandbox_provider.as_str()
                     ),
                 );
-                let _ = ensure_native_daemon_installed(
-                    &ctx.paths,
-                    repo,
-                    &version,
-                    release_base_override,
-                    args.allow_unsigned,
-                    force_daemon_dl,
-                    &ctx.env,
-                )
-                .await?;
                 let _pid = start_native_daemon(&ctx.paths, &file_env, &ctx.env)?;
                 stack_started = true;
                 emitter.emit_stage("start", "completed", "Native botseat-daemon started");
@@ -1181,39 +1200,28 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                     &destinations,
                     &mut mig_redactor,
                     |stage, status, msg| {
+                        if stage == "import_db" {
+                            publishing.set(true);
+                        }
                         emitter.emit_stage(stage, status, msg);
+                    },
+                    |owner| {
+                        manifest.owner_username = Some(owner.to_owned());
+                        manifest.write(&ctx.paths.manifest_file())?;
+                        restore_docker_volumes(
+                            provider.as_ref(),
+                            ctx.runner.as_ref(),
+                            stage_restore.path(),
+                            manifest.effective_project_name(),
+                        )
                     },
                 )
                 .await;
                 emitter.redactor = mig_redactor;
                 let summary = pull_res?;
+                migration_committed = true;
+                publishing.set(false);
                 drop(pg_guard);
-
-                let proj_name = manifest.effective_project_name();
-                if stage_assets_dst.is_dir() {
-                    push_dir_to_docker_volume_via_provider(
-                        provider.as_ref(),
-                        ctx.runner.as_ref(),
-                        &stage_assets_dst,
-                        &format!("{proj_name}_botseat_assets"),
-                    )?;
-                }
-                if stage_ws_dst.is_dir() {
-                    push_dir_to_docker_volume_via_provider(
-                        provider.as_ref(),
-                        ctx.runner.as_ref(),
-                        &stage_ws_dst,
-                        &format!("{proj_name}_botseat_workspace"),
-                    )?;
-                }
-                if stage_ad_dst.is_dir() {
-                    push_dir_to_docker_volume_via_provider(
-                        provider.as_ref(),
-                        ctx.runner.as_ref(),
-                        &stage_ad_dst,
-                        &format!("{proj_name}_botseat_agent_data"),
-                    )?;
-                }
                 migration_summary = Some(summary);
             }
 
@@ -1358,10 +1366,16 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
             }))
         };
 
+        tokio::pin!(work);
         tokio::select! {
-            res = work => res,
+            res = &mut work => res,
             _ = term_signals.recv() => {
-                Err(CliError::cancelled("Bootstrap cancelled by termination signal (SIGINT/SIGTERM)."))
+                if publishing.get() {
+                    // Do not drop the publication guards while PostgreSQL is committing.
+                    work.await
+                } else {
+                    Err(CliError::cancelled("Bootstrap cancelled by termination signal (SIGINT/SIGTERM)."))
+                }
             }
         }
     };
@@ -1384,7 +1398,15 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 Ok(format!("BotSeat bootstrap complete for user `{uname}`."))
             }
         }
-        Err(err) => {
+        Err(mut err) => {
+            if migration_committed {
+                err.message = format!(
+                    "Migration committed. Keep the installation and retry startup with botseat --dir {:?} start. {}",
+                    ctx.paths.root, err.message
+                );
+                emitter.emit_error(current_stage, &err);
+                return Err(err.with_stage(current_stage));
+            }
             // Roll back cleanly: stop any started stack, delete fresh files or restore prior config!
             if stack_started && let Some(prov) = &chosen_provider {
                 if prov.kind().is_native() {

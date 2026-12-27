@@ -318,6 +318,8 @@ pub struct MigrateCommand {
 
 #[derive(Debug, Subcommand, Clone)]
 pub enum MigrateSubcommand {
+    /// Initialize an empty connected personal server from OutcomeGo (JSON request on stdin).
+    Push,
     /// Discover existing OutcomeGo (Docker) instances locally or on a remote SSH host.
     Discover {
         /// Optional local directory to probe in addition to default OutcomeGo/BotSeat paths.

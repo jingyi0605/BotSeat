@@ -171,7 +171,8 @@ pub fn discover_local_instances(
 
 /// Stop local OutcomeGo app containers (`server`, `worker`, `computer`, `voice-local`) while
 /// keeping `postgres` and all volumes completely intact.
-pub fn stop_local_outcomego_app_services(compose_project: &str) -> CliResult<()> {
+pub fn stop_local_outcomego_app_services(compose_project: &str) -> CliResult<Vec<String>> {
+    let mut stopped = Vec::new();
     for svc in ["server", "worker", "computer", "voice-local"] {
         let out = Command::new("docker")
             .args([
@@ -182,21 +183,31 @@ pub fn stop_local_outcomego_app_services(compose_project: &str) -> CliResult<()>
                 "--filter",
                 &format!("label=com.docker.compose.service={svc}"),
             ])
-            .output();
-        if let Ok(o) = out
-            && o.status.success()
+            .output()?;
+        if !out.status.success() {
+            return Err(CliError::unknown(format!(
+                "Could not list source {svc} containers. Already stopped: {stopped:?}"
+            )));
+        }
+        for cid in String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
         {
-            for cid in String::from_utf8_lossy(&o.stdout).lines() {
-                let cid = cid.trim();
-                if !cid.is_empty() {
-                    let _ = Command::new("docker")
-                        .args(["stop", "-t", "20", cid])
-                        .status();
-                }
+            if !Command::new("docker")
+                .args(["stop", "-t", "20", cid])
+                .output()?
+                .status
+                .success()
+            {
+                return Err(CliError::unknown(format!(
+                    "Could not stop source {svc}. Already stopped: {stopped:?}"
+                )));
             }
+            stopped.push(svc.to_string());
         }
     }
-    Ok(())
+    Ok(stopped)
 }
 
 /// RAII temporary local PostgreSQL 17 loopback bridge container mounting OutcomeGo's `botseat_postgres`.
@@ -225,9 +236,10 @@ pub fn open_local_pg_bridge(
     pg_user: &str,
     pg_password: &str,
     pg_db: &str,
+    on_stop: Option<&mut dyn FnMut()>,
 ) -> CliResult<LocalPgBridgeGuard> {
     // Check if an existing postgres container already has a published loopback port.
-    let existing_ctr = Command::new("docker")
+    let listing = Command::new("docker")
         .args([
             "ps",
             "--filter",
@@ -237,19 +249,21 @@ pub fn open_local_pg_bridge(
             "--format",
             "{{.Names}}",
         ])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        });
+        .output()?;
+    if !listing.status.success() {
+        return Err(CliError::unknown(
+            "Could not list the source PostgreSQL containers",
+        ));
+    }
+    let names = String::from_utf8_lossy(&listing.stdout);
+    let existing_ctr = names
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let mut pg_image = "postgres:17-alpine".to_owned();
-    if let Some(ctr) = &existing_ctr {
+    if let Some(ctr) = existing_ctr {
         if let Ok(port_out) = Command::new("docker")
             .args(["port", ctr, "5432/tcp"])
             .output()
@@ -276,9 +290,22 @@ pub fn open_local_pg_bridge(
             }
         }
         // Gracefully stop the original postgres container before mounting the same data volume.
-        let _ = Command::new("docker")
+        let Some(stopped) = on_stop else {
+            return Err(CliError::invalid_input(
+                "Source PostgreSQL has no published port. Enable Pause source or publish a loopback port.",
+            ));
+        };
+        if !Command::new("docker")
             .args(["stop", "-t", "15", ctr])
-            .status();
+            .output()?
+            .status
+            .success()
+        {
+            return Err(CliError::unknown(
+                "Could not stop source PostgreSQL for the temporary bridge",
+            ));
+        }
+        stopped();
     }
 
     let local_port = TcpListener::bind("127.0.0.1:0")
@@ -404,45 +431,195 @@ pub fn pull_local_volume_to_dir(
     unpack_tar_gz_bytes_safely(&out.stdout, dst_dir)
 }
 
-/// Push a local host directory into a target Docker volume via the active `EngineProvider`
-/// (supports both external Docker and managed Lima/WSL2 engines).
-pub fn push_dir_to_docker_volume_via_provider(
-    provider: &dyn crate::engine::EngineProvider,
-    runner: &dyn crate::process::CommandRunner,
-    src_dir: &Path,
-    volume_name: &str,
-) -> CliResult<()> {
-    if !src_dir.is_dir() {
-        return Ok(());
+/// Roll back only paths in the staged tree, including a partially extracted archive.
+pub struct DockerRestore<'a> {
+    runner: &'a dyn crate::process::CommandRunner,
+    rollback: Option<crate::process::CommandSpec>,
+}
+
+impl DockerRestore<'_> {
+    pub fn commit(mut self) {
+        self.rollback = None;
     }
+}
+
+impl Drop for DockerRestore<'_> {
+    fn drop(&mut self) {
+        if let Some(cmd) = self.rollback.take()
+            && !self.runner.run(&cmd).is_ok_and(|out| out.success())
+        {
+            eprintln!(
+                "Could not finish removing imported Docker files. Check the destination volumes before retrying."
+            );
+        }
+    }
+}
+
+fn rollback_paths(src: &Path, dest: &str, script: &mut String) -> CliResult<()> {
+    for item in std::fs::read_dir(src)? {
+        let entry = item?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| CliError::invalid_input("Invalid migration filename"))?;
+        let path = format!("{dest}/{name}");
+        let quoted = super::shell_quote(&path);
+        if entry.file_type()?.is_dir() {
+            rollback_paths(&entry.path(), &path, script)?;
+            script.push_str(&format!("rmdir {quoted} 2>/dev/null || true\n"));
+        } else {
+            script.push_str(&format!("rm -f {quoted} || failed=1\n"));
+        }
+    }
+    Ok(())
+}
+
+pub fn restore_docker_volumes<'a>(
+    provider: &dyn crate::engine::EngineProvider,
+    runner: &'a dyn crate::process::CommandRunner,
+    staging: &Path,
+    project: &str,
+) -> CliResult<Option<DockerRestore<'a>>> {
+    let mut args = vec!["run".to_string(), "--rm".into(), "-i".into()];
     let mut tar_buf = Vec::new();
+    let mut cleanup = String::new();
     {
         let enc = flate2::write::GzEncoder::new(&mut tar_buf, flate2::Compression::default());
         let mut tar = tar::Builder::new(enc);
-        tar.append_dir_all(".", src_dir)?;
-        let enc = tar.into_inner()?;
-        enc.finish()?;
+        for (name, suffix) in [
+            ("assets", "assets"),
+            ("workspace", "workspace"),
+            ("agent-data", "agent_data"),
+        ] {
+            let src = staging.join(name);
+            if src.is_dir() {
+                args.extend([
+                    "-v".into(),
+                    format!("{project}_botseat_{suffix}:/dst/{name}"),
+                ]);
+                rollback_paths(&src, &format!("/dst/{name}"), &mut cleanup)?;
+                tar.append_dir_all(name, src)?;
+            }
+        }
+        tar.into_inner()?.finish()?;
     }
-    let img = pick_local_helper_image();
-    let mut spec = provider.docker_command(&[
-        "run".to_owned(),
-        "--rm".to_owned(),
-        "-i".to_owned(),
-        "-v".to_owned(),
-        format!("{volume_name}:/dst"),
-        "--entrypoint".to_owned(),
-        "sh".to_owned(),
-        img,
-        "-c".to_owned(),
-        "tar -xzf - -C /dst".to_owned(),
+    if cleanup.is_empty() {
+        return Ok(None);
+    }
+    args.extend([
+        "--entrypoint".into(),
+        "sh".into(),
+        pick_local_helper_image(),
     ]);
-    spec.stdin = Some(tar_buf);
-    let out = runner.run(&spec)?;
+    publish_archive(runner, provider.docker_command(&args), tar_buf, cleanup).map(Some)
+}
+
+fn publish_archive(
+    runner: &dyn crate::process::CommandRunner,
+    helper: crate::process::CommandSpec,
+    tar_buf: Vec<u8>,
+    mut cleanup: String,
+) -> CliResult<DockerRestore<'_>> {
+    // Check all mounts before arming rollback. A conflict must leave existing files untouched.
+    let check = helper.clone().args([
+        "-ec",
+        r#"for dir in /dst/*; do
+  contents=$(ls -A "$dir")
+  if [ -n "$contents" ]; then echo "Target volume $dir is not empty" >&2; exit 1; fi
+done"#,
+    ]);
+    let out = runner.run(&check)?;
     if !out.success() {
         return Err(CliError::unknown(format!(
-            "Failed to restore files into Docker volume '{volume_name}': {}",
+            "Cannot restore Docker volumes: {}",
             out.stderr.trim()
         )));
     }
-    Ok(())
+    cleanup.push_str("exit ${failed:-0}\n");
+    let guard = DockerRestore {
+        runner,
+        rollback: Some(helper.clone().arg("-s").stdin(cleanup.into_bytes())),
+    };
+    let out = runner.run(&helper.args(["-ec", "tar -xzkf - -C /dst"]).stdin(tar_buf))?;
+    if !out.success() {
+        return Err(CliError::unknown(format!(
+            "Failed to restore Docker volumes: {}",
+            out.stderr.trim()
+        )));
+    }
+    Ok(guard)
+}
+
+#[test]
+#[ignore = "requires Docker with a cached helper image"]
+fn docker_publication_rolls_back_until_commit_and_preserves_conflicts() {
+    let provider = crate::engine::external::ExternalEngine;
+    let runner = crate::process::SystemCommandRunner;
+    let project = format!("bstest{}", uuid::Uuid::new_v4().simple());
+    struct Volume(String);
+    impl Drop for Volume {
+        fn drop(&mut self) {
+            let _ = Command::new("docker")
+                .args(["volume", "rm", &self.0])
+                .output();
+        }
+    }
+    let volume = Volume(format!("{project}_botseat_workspace"));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("workspace/sub");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("test's file"), "original").unwrap();
+    let restore = || restore_docker_volumes(&provider, &runner, tmp.path(), &project);
+    // Force a real extraction failure after the first file by repeating its name with tar -k.
+    let helper = crate::process::CommandSpec::new("docker").args([
+        "run",
+        "--rm",
+        "-i",
+        "-v",
+        &format!("{}:/dst/workspace", volume.0),
+        "--entrypoint",
+        "sh",
+        &pick_local_helper_image(),
+    ]);
+    let mut broken = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::default(),
+    ));
+    let tree = tmp.path().join("workspace");
+    broken.append_dir_all("workspace", &tree).unwrap();
+    broken.append_dir_all("workspace", &tree).unwrap();
+    let mut cleanup = String::new();
+    rollback_paths(&tree, "/dst/workspace", &mut cleanup).unwrap();
+    let err = publish_archive(
+        &runner,
+        helper,
+        broken.into_inner().unwrap().finish().unwrap(),
+        cleanup,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        err.message.contains("Failed to restore Docker volumes"),
+        "{err}"
+    );
+    // Dropping before commit simulates a failed database commit.
+    drop(restore().unwrap().unwrap());
+    restore().unwrap().unwrap().commit();
+    std::fs::write(dir.join("test's file"), "replacement").unwrap();
+    assert!(restore().is_err());
+    let out = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "-v",
+            &format!("{}:/src:ro", volume.0),
+            "--entrypoint",
+            "cat",
+            &pick_local_helper_image(),
+            "/src/sub/test's file",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"original");
 }
