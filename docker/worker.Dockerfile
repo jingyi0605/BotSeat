@@ -66,8 +66,7 @@ RUN set -eu; \
     CARGO_PROFILE_RELEASE_LTO=false \
     RUSTFLAGS="-C target-feature=-crt-static" \
         cargo build --release --locked -p botseat-daemon --bin botseat-daemon --bin botseat-worker-init; \
-    rm -rf /usr/local/cargo/registry/cache \
-           target/release/.fingerprint/botseat-* \
+    rm -rf target/release/.fingerprint/botseat-* \
            target/release/deps/libbotseat_* \
            target/release/deps/botseat_* \
            target/release/build/botseat-* \

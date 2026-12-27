@@ -75,13 +75,18 @@ export function imageInputs(image, root = DEFAULT_ROOT) {
   const recipe = image === "computer-base" ? extractStageRecipe(dockerfile, "computer-base") : dockerfile;
   const sources = copySources(recipe);
 
+  const deleted = new Set(
+    execFileSync("git", ["ls-files", "-z", "--deleted"], { cwd: root, encoding: "utf8" })
+      .split("\0")
+      .filter(Boolean)
+  );
   const files = execFileSync(
     "git",
     ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
     { cwd: root, encoding: "utf8" }
   )
     .split("\0")
-    .filter(Boolean);
+    .filter((file) => Boolean(file) && !deleted.has(file));
 
   const selected = new Set(
     files.filter((file) =>

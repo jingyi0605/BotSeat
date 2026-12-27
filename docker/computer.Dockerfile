@@ -61,8 +61,7 @@ RUN set -eu; \
         --bin botseat-box-init \
         --bin botseat-computer \
         --bin botseat-installs; \
-    rm -rf /usr/local/cargo/registry/cache \
-           target/release/.fingerprint/botseat-* \
+    rm -rf target/release/.fingerprint/botseat-* \
            target/release/deps/libbotseat_* \
            target/release/deps/botseat_* \
            target/release/build/botseat-* \
