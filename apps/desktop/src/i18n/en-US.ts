@@ -1206,7 +1206,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   chunkLoadErrorReload: "Reload App",
   localServicesActionDone: "Done.",
   localServicesAutostartExternalNote: "Managed by external Docker",
-  localServicesDesktopAutostartLabel: "Open BotSeat at login",
+  localServicesDesktopAutostartLabel: "Automatically start the BotSeat client at login",
   localServicesDesktopAutostartMinLabel: "Start minimized to the tray",
   localServicesPurgeConfirmTitle: "Delete the local service and all data?",
   localServicesPurgeConfirmDesc: "This deletes the BotSeat service, data and settings on this computer. It can't be undone.",

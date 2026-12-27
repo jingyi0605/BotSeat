@@ -695,7 +695,7 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     expect(screen.getByRole("switch", { name: "Start the local service at login" })).toBeTruthy();
     expect(screen.getByRole("switch", { name: "Stop the local service when quitting BotSeat" })).toBeTruthy();
     // The desktop-app preference moved to Settings → General.
-    expect(screen.queryByRole("switch", { name: "Open BotSeat at login" })).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Automatically start the BotSeat client at login" })).toBeNull();
     shown.unmount();
 
     // Installed, but the app is connected to another local port: hidden entirely.

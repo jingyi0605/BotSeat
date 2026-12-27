@@ -42,7 +42,7 @@ function renderGeneral(bridgeOverrides: Partial<HostBridge>, isHostedWeb = false
   return bridge;
 }
 
-describe("Settings → General: open BotSeat at login", () => {
+describe("Settings → General: start the BotSeat client at login", () => {
   it("lives on General for any server and saves both switches", async () => {
     const desktopAutostartSet = vi
       .fn()
@@ -55,7 +55,7 @@ describe("Settings → General: open BotSeat at login", () => {
       desktopAutostartSet,
     });
 
-    const toggle = await screen.findByRole("switch", { name: "登录后自动打开 BotSeat" });
+    const toggle = await screen.findByRole("switch", { name: "登录系统后自动启动 BotSeat 客户端" });
     expect(screen.queryByRole("switch", { name: "打开时最小化到托盘" })).toBeNull();
     fireEvent.click(toggle);
     await waitFor(() => expect(desktopAutostartSet).toHaveBeenCalledWith(true, false));
@@ -71,7 +71,7 @@ describe("Settings → General: open BotSeat at login", () => {
         .mockResolvedValue({ enabled: false, minimizedToTray: false, supported: true }),
       desktopAutostartSet: vi.fn().mockRejectedValue(new Error("launch agent denied")),
     });
-    fireEvent.click(await screen.findByRole("switch", { name: "登录后自动打开 BotSeat" }));
+    fireEvent.click(await screen.findByRole("switch", { name: "登录系统后自动启动 BotSeat 客户端" }));
     expect(await screen.findByText(/launch agent denied/)).toBeTruthy();
   });
 
@@ -82,6 +82,6 @@ describe("Settings → General: open BotSeat at login", () => {
     renderGeneral({ desktopAutostartGet: get }, true);
     await screen.findAllByText("系统与麦克风");
     expect(get).not.toHaveBeenCalled();
-    expect(screen.queryByRole("switch", { name: "登录后自动打开 BotSeat" })).toBeNull();
+    expect(screen.queryByRole("switch", { name: "登录系统后自动启动 BotSeat 客户端" })).toBeNull();
   });
 });

@@ -1194,7 +1194,7 @@ export const ZH_CN = {
   chunkLoadErrorReload: "重新加载",
   localServicesActionDone: "已完成。",
   localServicesAutostartExternalNote: "由 Docker 自行管理开机启动",
-  localServicesDesktopAutostartLabel: "登录后自动打开 BotSeat",
+  localServicesDesktopAutostartLabel: "登录系统后自动启动 BotSeat 客户端",
   localServicesDesktopAutostartMinLabel: "打开时最小化到托盘",
   localServicesPurgeConfirmTitle: "彻底删除本地服务和全部数据？",
   localServicesPurgeConfirmDesc: "会删除这台电脑上的 BotSeat 服务、数据和配置，无法恢复。",
