@@ -724,3 +724,531 @@ async fn enterprise_hub_proxy_canonical_prefix_ed25519_shadow_session_and_426_ga
         .await;
     assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
 }
+
+fn remote_setup_request(path: &str, body: serde_json::Value) -> Request<Body> {
+    Request::post(path)
+        .extension(ConnectInfo(
+            "192.0.2.14:4235".parse::<SocketAddr>().unwrap(),
+        ))
+        .header(header::HOST, "personal.example")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn setup_code(app: &TestApp) -> String {
+    let response = app
+        .send(
+            local_request("/api/auth/setup/code")
+                .method(Method::POST)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    response_json(response).await["setupCode"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn remote_setup_requires_single_use_local_authorization() {
+    let app = TestApp::new_personal().await;
+    let issue = "/api/auth/setup/code";
+    assert_eq!(
+        app.send(remote_setup_request(issue, json!({})))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let old = setup_code(&app).await;
+    let code = setup_code(&app).await;
+    let create = |code: &str| {
+        remote_setup_request(
+            "/api/auth/setup",
+            json!({"username":"alice","password":"test-pass-123","setupCode":code}),
+        )
+    };
+    assert_eq!(app.send(create(&old)).await.status(), StatusCode::FORBIDDEN);
+    let (one, two) = tokio::join!(app.send(create(&code)), app.send(create(&code)));
+    assert_ne!(one.status().is_success(), two.status().is_success());
+    assert_eq!(
+        app.send(create(&code)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.send(
+            local_request(issue)
+                .method(Method::POST)
+                .body(Body::empty())
+                .unwrap()
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    let enterprise = TestApp::new_enterprise("corp", None).await;
+    assert_eq!(
+        enterprise
+            .send(
+                local_request(issue)
+                    .method(Method::POST)
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn remote_setup_imports_outcomego_then_signs_in_with_original_password() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = botseat_server::ServerConfig::for_tests(tmp.path().join("assets"));
+    let app = TestApp::with_config(cfg, tmp).await;
+    let config = response_json(
+        app.send(
+            Request::get("/api/auth/config")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(config["setupVersion"], 1);
+    let prepare = |code: &str| {
+        remote_setup_request(
+            "/api/auth/setup/prepare",
+            json!({"setupCode":code,"copyWorkspace":true}),
+        )
+    };
+    let upload = |ticket: &str, bytes: Vec<u8>| {
+        Request::post("/api/auth/setup/import")
+            .header(header::AUTHORIZATION, format!("Bearer {ticket}"))
+            .body(Body::from(bytes))
+            .unwrap()
+    };
+    let code = setup_code(&app).await;
+    let grant = response_json(app.send(prepare(&code)).await).await;
+    let ticket = grant["ticket"].as_str().unwrap();
+    assert_eq!(
+        app.send(prepare(&code)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.send(upload(ticket, vec![0])).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        app.send(upload(ticket, vec![])).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let source = common::create_isolated_test_pool().await;
+    sqlx::raw_sql(r#"CREATE TABLE botseat_user (id text PRIMARY KEY, name text, email text, username text, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now());
+        CREATE TABLE botseat_account (id text PRIMARY KEY, "userId" text, password text);
+        INSERT INTO botseat_user(id,name,email,username) VALUES ('owner-id','Alice','alice@example.com','alice');"#).execute(&source).await.unwrap();
+    sqlx::query("INSERT INTO botseat_account VALUES ('a','owner-id',$1)")
+        .bind(hash_password_legacy_scrypt("OldSecretPass123!").unwrap())
+        .execute(&source)
+        .await
+        .unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    let archive = stage.path().join("archive");
+    let workspace = stage.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("notes.txt"), "my workspace").unwrap();
+    let target_note = app._tmp_dir.path().join("os-sandbox/notes.txt");
+    let other = tempfile::tempdir().unwrap();
+    let competitor = TestApp::with_config(
+        botseat_server::ServerConfig::for_tests(other.path().join("assets")),
+        other,
+    )
+    .await;
+    for case in ["tampered", "conflict", "race", "success"] {
+        let app = if case == "race" { &competitor } else { &app };
+        std::fs::write(workspace.join("notes.txt"), "my workspace").unwrap();
+        let code = setup_code(app).await;
+        let grant = response_json(app.send(prepare(&code)).await).await;
+        let ticket = grant["ticket"].as_str().unwrap();
+        botseat_db::archive::legacy_v1::export_for_transfer(
+            &source,
+            &archive,
+            &botseat_db::ExportOptions {
+                auth_secret: b"source-only-secret-012345678901234".to_vec(),
+                control_token: None,
+                asset_root: None,
+                agent_data_root: None,
+                pi_agent_dir: None,
+                workspace_root: Some(workspace.clone()),
+                companion_volumes: vec![],
+            },
+            ticket.as_bytes(),
+        )
+        .await
+        .unwrap();
+        if case == "tampered" {
+            std::fs::write(workspace.join("notes.txt"), "changed").unwrap();
+        }
+        if case == "conflict" {
+            std::fs::create_dir_all(target_note.parent().unwrap()).unwrap();
+            std::fs::write(&target_note, "original").unwrap();
+        }
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append_dir_all("archive", &archive).unwrap();
+        tar.append_dir_all("workspace", &workspace).unwrap();
+        let request = upload(ticket, tar.into_inner().unwrap());
+        if case == "race" {
+            let create = local_request("/api/auth/setup")
+                .method(Method::POST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username":"newowner","password":"fresh-pass-123"}).to_string(),
+                ))
+                .unwrap();
+            let (import, fresh) = tokio::join!(app.send(request), app.send(create));
+            assert_ne!(import.status().is_success(), fresh.status().is_success());
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM users")
+                    .fetch_one(&app.pool)
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                app._tmp_dir.path().join("os-sandbox/notes.txt").exists(),
+                import.status().is_success()
+            );
+            continue;
+        }
+        let result = app.send(request).await;
+        let status = result.status();
+        let body = response_json(result).await;
+        if case != "success" {
+            if case == "tampered" {
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+            } else {
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert_eq!(std::fs::read_to_string(&target_note).unwrap(), "original");
+                std::fs::remove_file(&target_note).unwrap();
+            }
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM users")
+                    .fetch_one(&app.pool)
+                    .await
+                    .unwrap(),
+                0
+            );
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["username"], "alice");
+        assert_eq!(body["migrationSummary"]["workspaceFilesCopied"], 1);
+        assert_eq!(
+            std::fs::read_to_string(app._tmp_dir.path().join("os-sandbox/notes.txt")).unwrap(),
+            "my workspace"
+        );
+        assert_eq!(
+            app.send(upload(ticket, vec![])).await.status(),
+            StatusCode::CONFLICT
+        );
+    }
+    let login = app
+        .send(remote_setup_request(
+            "/api/auth/login",
+            json!({"username":"alice","password":"OldSecretPass123!"}),
+        ))
+        .await;
+    assert_eq!(login.status(), StatusCode::OK);
+}
+
+/// Run via scripts/test-db.sh after building the CLI. The source fixture is disposable too.
+#[tokio::test]
+#[ignore = "needs a built BotSeat CLI, Docker and a loopback HTTP listener"]
+async fn live_outcomego_push() {
+    use std::process::Command;
+    let cli = std::env::var("BOTSEAT_TEST_SETUP_CLI").expect("absolute path to the built CLI");
+    let tmp = tempfile::tempdir().unwrap();
+    let app = TestApp::with_config(
+        botseat_server::ServerConfig::for_tests(tmp.path().join("assets")),
+        tmp,
+    )
+    .await;
+    let project = format!("bssetup{}", uuid::Uuid::new_v4().simple());
+    let pg = format!("{project}_botseat_postgres");
+    let ws = format!("{project}_botseat_workspace");
+    struct Fixture(String, String, String);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
+            let _ = Command::new("docker")
+                .args(["volume", "rm", &self.1, &self.2])
+                .output();
+        }
+    }
+    let _fixture = Fixture(project.clone(), pg.clone(), ws.clone());
+    let docker = |args: &[&str]| {
+        let r = Command::new("docker").args(args).output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        String::from_utf8(r.stdout).unwrap().trim().to_owned()
+    };
+    docker(&[
+        "run",
+        "--rm",
+        "-d",
+        "--name",
+        &project,
+        "--label",
+        &format!("com.docker.compose.project={project}"),
+        "--label",
+        "com.docker.compose.service=postgres",
+        "-v",
+        &format!("{pg}:/var/lib/postgresql/data"),
+        "-v",
+        &format!("{ws}:/workspace"),
+        "-e",
+        "POSTGRES_USER=botseat_test",
+        "-e",
+        "POSTGRES_PASSWORD=botseat_test",
+        "-p",
+        "127.0.0.1::5432",
+        "postgres:17-alpine",
+    ]);
+    let address = docker(&["port", &project, "5432/tcp"]);
+    let db = format!("postgres://botseat_test:botseat_test@{address}/botseat_test");
+    botseat_db::validate_test_database_url(&db).unwrap();
+    docker(&[
+        "exec",
+        &project,
+        "sh",
+        "-c",
+        "echo live > /workspace/test.txt; for i in $(seq 1 100); do pg_isready -h 127.0.0.1 -U botseat_test && exit 0; sleep .2; done; exit 1",
+    ]);
+    let source = botseat_db::PgPoolFactory::connect_test(&db).await.unwrap();
+    sqlx::raw_sql(r#"CREATE TABLE botseat_user (id text PRIMARY KEY, name text, email text, username text, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now());
+        CREATE TABLE botseat_account (id text PRIMARY KEY, "userId" text, password text);
+        INSERT INTO botseat_user(id,name,email,username) VALUES ('owner-id','Alice','alice@example.com','alice');"#).execute(&source).await.unwrap();
+    sqlx::query("INSERT INTO botseat_account VALUES ('a','owner-id',$1)")
+        .bind(hash_password_legacy_scrypt("OldSecretPass123!").unwrap())
+        .execute(&source)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".env"),format!("COMPOSE_PROJECT_NAME={project}\nPOSTGRES_USER=botseat_test\nPOSTGRES_DB=botseat_test\nPOSTGRES_PASSWORD=botseat_test\nBOTSEAT_AUTH_SECRET=test-only-source-secret-123456789\n")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = botseat_server::build_api_router(app.state.clone());
+    // No trusted loopback ConnectInfo on this listener, so requests must use the remote code.
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let code = setup_code(&app).await;
+    let mut migration = json!({"sourceKind":"local","installDir":dir.path(),"composeProject":project,"stopSourceServices":true});
+    // An optional, isolated loopback SSH fixture can expose the same test Docker daemon.
+    if let Ok(port) = std::env::var("BOTSEAT_TEST_SOURCE_SSH_PORT") {
+        migration["sourceKind"] = "ssh".into();
+        migration["ssh"] = json!({
+            "host":"127.0.0.1", "username":"fixture", "port":port.parse::<u16>().unwrap(),
+            "auth":{"kind":"key","keyPath":std::env::var("BOTSEAT_TEST_SOURCE_SSH_KEY").unwrap()},
+            "remoteDir":dir.path()
+        });
+    }
+    let local = TestApp::new_personal().await;
+    let mut db = url::Url::parse(&std::env::var("TEST_DATABASE_URL").unwrap()).unwrap();
+    let name: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&local.pool)
+        .await
+        .unwrap();
+    db.set_path(&name);
+    botseat_db::validate_test_database_url(db.as_str()).unwrap();
+    let root = local._tmp_dir.path();
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let existing = workspace.join("test.txt");
+    std::fs::write(&existing, "keep").unwrap();
+    let run = async |args: &[&str], payload: &serde_json::Value, success: bool| {
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new(&cli)
+            .args(["--dir", root.to_str().unwrap(), "migrate"])
+            .args(args)
+            .env_remove("DATABASE_URL")
+            .env(
+                "BOTSEAT_AUTH_SECRET",
+                std::str::from_utf8(&local.state.config.auth_secret).unwrap(),
+            )
+            .env("NO_PROXY", "127.0.0.1")
+            .env_remove("BOTSEAT_HOME")
+            .env_remove("OUTCOMEGO_HOME")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            child.wait_with_output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), success, "{stdout} {stderr}");
+        for output in [&stdout[..], &stderr[..]] {
+            assert!(!output.contains(&code) && !output.contains("test-only-source-secret"));
+        }
+        stdout
+    };
+    let pull = [
+        "pull",
+        "--database-url",
+        db.as_str(),
+        "--workspace-root",
+        workspace.to_str().unwrap(),
+        "--json-progress",
+    ];
+    run(&pull, &migration, false).await;
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep");
+    let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&local.pool)
+        .await
+        .unwrap();
+    assert_eq!(users, 0);
+    std::fs::remove_file(&existing).unwrap();
+    run(&pull, &migration, true).await;
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "live\n");
+    let owner: String = sqlx::query_scalar("SELECT username FROM users")
+        .fetch_one(&local.pool)
+        .await
+        .unwrap();
+    assert_eq!(owner, "alice");
+
+    let payload = json!({"targetUrl":url,"setupCode":code,"migration":migration});
+    let stdout = run(&["push"], &payload, true).await;
+    let last: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(last["result"]["username"], "alice");
+    assert_eq!(last["result"]["url"], url);
+    assert_eq!(
+        std::fs::read_to_string(app._tmp_dir.path().join("os-sandbox/test.txt")).unwrap(),
+        "live\n"
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let login = client
+        .post(format!("{url}/api/auth/login"))
+        .json(&json!({"username":"alice","password":"OldSecretPass123!"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(login.status().is_success());
+    task.abort();
+
+    // Recreate the synthetic source without a published port to exercise bridge recovery.
+    source.close().await;
+    docker(&["stop", &project]);
+    docker(&[
+        "run",
+        "--rm",
+        "-d",
+        "--name",
+        &project,
+        "--label",
+        &format!("com.docker.compose.project={project}"),
+        "--label",
+        "com.docker.compose.service=postgres",
+        "-v",
+        &format!("{pg}:/var/lib/postgresql/data"),
+        "postgres:17-alpine",
+    ]);
+    // A non-executable daemon fixture forces startup to fail *after* import.
+    let install = tempfile::tempdir().unwrap();
+    let daemon = install.path().join("test-daemon");
+    std::fs::write(&daemon, b"not an executable").unwrap();
+    let pool = common::create_isolated_test_pool().await;
+    let name: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    db.set_path(&name);
+    botseat_db::validate_test_database_url(db.as_str()).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let command = || {
+        let mut cmd = tokio::process::Command::new(&cli);
+        cmd.arg("--dir")
+            .arg(install.path())
+            .env("DATABASE_URL", db.as_str())
+            .env("BOTSEAT_DB_MODE", "external")
+            .env("BOTSEAT_SERVER_KIND", "personal")
+            .env("BOTSEAT_DAEMON_BIN", &daemon)
+            .env_remove("BOTSEAT_HOME")
+            .env_remove("OUTCOMEGO_HOME")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    };
+    let mut child = command()
+        .args([
+            "bootstrap",
+            "--json-progress",
+            "--engine",
+            "native",
+            "--sandbox",
+            "none",
+            "--api-port",
+            &port,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use tokio::io::AsyncWriteExt;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({"schemaVersion":1,"migration":migration})
+                .to_string()
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    let logs = String::from_utf8(output.stdout).unwrap();
+    assert!(!output.status.success());
+    assert!(logs.contains("Migration committed"), "{logs}");
+    if !cfg!(target_os = "linux") || migration["sourceKind"] == "local" {
+        assert!(
+            logs.contains("source_stopped") && logs.contains("postgres"),
+            "{logs}"
+        );
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(install.path().join("installation.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["ownerUsername"], "alice");
+    assert!(install.path().join(".env").is_file());
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("data/os-sandbox/test.txt")).unwrap(),
+        "live\n"
+    );
+    let retry = command().arg("start").output().await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&retry.stderr).contains("Failed to spawn native"),
+        "{:?}",
+        retry
+    );
+}

@@ -59,6 +59,7 @@ pub struct ServerConfig {
     pub pi_bridge_socket_path: PathBuf,
     pub pi_bridge_idle_timeout_secs: u64,
     pub asset_root: PathBuf,
+    pub workspace_root: PathBuf,
     pub plugin_state_root: PathBuf,
     pub plugin_media_root: PathBuf,
     pub voice_models_dir: PathBuf,
@@ -104,6 +105,17 @@ impl ServerConfig {
             .filter(|p| !p.as_os_str().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/data"));
+        let workspace_root = env_non_empty("BOTSEAT_OS_SANDBOX_WORKSPACE_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                if data_parent == std::path::Path::new("/data")
+                    && std::path::Path::new("/workspace").exists()
+                {
+                    PathBuf::from("/workspace")
+                } else {
+                    data_parent.join("os-sandbox")
+                }
+            });
         let plugin_state_root = env_non_empty("BOTSEAT_PLUGIN_STATE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| data_parent.join("plugin-state"));
@@ -245,6 +257,7 @@ impl ServerConfig {
             inference_probe_url,
             pi_bridge_socket_path,
             pi_bridge_idle_timeout_secs,
+            workspace_root,
             asset_root,
             plugin_state_root,
             plugin_media_root,
@@ -273,6 +286,7 @@ impl ServerConfig {
             .filter(|p| !p.as_os_str().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| asset_root.clone());
+        let workspace_root = data_parent.join("os-sandbox");
         let plugin_state_root = data_parent.join("plugin-state");
         let plugin_media_root = data_parent.join("plugin-media");
         let voice_models_dir = data_parent.join("voice-models");
@@ -315,6 +329,7 @@ impl ServerConfig {
             inference_probe_url: None,
             pi_bridge_socket_path: PathBuf::from(DEFAULT_PI_BRIDGE_SOCKET),
             pi_bridge_idle_timeout_secs: DEFAULT_PI_BRIDGE_IDLE_TIMEOUT_SECS,
+            workspace_root,
             asset_root,
             plugin_state_root,
             plugin_media_root,

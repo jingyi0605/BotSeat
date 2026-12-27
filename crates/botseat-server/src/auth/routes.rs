@@ -25,6 +25,8 @@ use crate::state::AppState;
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+    #[serde(rename = "setupCode")]
+    pub setup_code: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,6 +81,7 @@ pub async fn auth_config(
             .await?
     {
         let ip = peer.map(|Extension(ConnectInfo(addr))| addr.ip());
+        body["setupVersion"] = json!(1);
         body["ownerSetup"] = json!(if is_local_setup(&headers, ip) {
             "local"
         } else {
@@ -89,7 +92,7 @@ pub async fn auth_config(
     Ok(Json(body))
 }
 
-fn is_local_setup(headers: &HeaderMap, peer: Option<IpAddr>) -> bool {
+pub(super) fn is_local_setup(headers: &HeaderMap, peer: Option<IpAddr>) -> bool {
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
@@ -115,16 +118,7 @@ pub async fn setup_owner(
     Json(payload): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     let ip = peer.map(|Extension(ConnectInfo(addr))| addr.ip());
-    if state.config.is_enterprise()
-        || state.config.effective_auth_mode() != AuthMode::Required
-        || !is_local_setup(&headers, ip)
-    {
-        return Err(ApiError::forbidden(
-            "local_setup_required",
-            "Initialize on the server machine",
-        ));
-    }
-    validate_effective_origin(&headers, ip, &state.config)?;
+    super::setup::authorize(&state, &headers, ip, payload.setup_code.as_deref())?;
     let username = payload.username.trim();
     let id =
         super::credentials::create_first_owner(&state.pool, username, &payload.password).await?;

@@ -7,6 +7,7 @@ pub mod internal;
 pub mod origin;
 pub mod routes;
 pub mod session;
+pub(crate) mod setup;
 
 use botseat_core::enums::{SessionSource, SpaceType};
 use botseat_core::{SpaceContext, SpacePolicyState};

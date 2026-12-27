@@ -55,7 +55,7 @@ async fn insert_owner(
 }
 
 // A row lock cannot serialize two first-time requests when no user exists yet.
-async fn lock_owner_setup(conn: &mut sqlx::PgConnection) -> ApiResult<()> {
+pub(super) async fn lock_owner_setup(conn: &mut sqlx::PgConnection) -> ApiResult<()> {
     sqlx::query("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")
         .execute(conn)
         .await?;
