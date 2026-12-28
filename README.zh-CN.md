@@ -23,68 +23,53 @@
 
 ## 能做什么
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
 ### 自带一台电脑
 
 每个 AI 员工都有真桌面、真浏览器。屏幕实时可看，扫码登录这类事随时点「接管」自己来。
 
-<img src="docs/assets/readme/zh/computer.png" alt="实时查看 AI 员工的屏幕，遇到扫码登录可点右上角「接管控制」" width="100%" />
-
-</td>
-<td width="50%" valign="top">
+<p align="center">
+  <img src="docs/assets/readme/zh/computer.png" alt="实时查看 AI 员工的屏幕，遇到扫码登录可点右上角「接管控制」" width="100%" />
+</p>
 
 ### 只在要紧时打扰你
 
 平时在后台安静干活，只有需要你批准或拍板时，才弹出一张决策卡片。
 
-<img src="docs/assets/readme/zh/decisions.png" alt="群聊里的决策卡片：每个 AI 员工对外发送前都先等你批准" width="100%" />
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
+<p align="center">
+  <img src="docs/assets/readme/zh/decisions.png" alt="群聊里的决策卡片：每个 AI 员工对外发送前都先等你批准" width="100%" />
+</p>
 
 ### 交成果，不交聊天记录
 
 交回来的是带图表、带出处、能直接预览的成果，不用翻几百条对话找答案。
 
-<img src="docs/assets/readme/zh/outcomes.png" alt="交回来的用量汇总：每日明细表、柱状图和要点结论" width="100%" />
-
-</td>
-<td width="50%" valign="top">
+<p align="center">
+  <img src="docs/assets/readme/zh/outcomes.png" alt="交回来的用量汇总：每日明细表、柱状图和要点结论" width="100%" />
+</p>
 
 ### 一群 AI 员工协作
 
 拉个群让它们分工接力，再排上定时任务，7×24 小时不停工。
 
-<img src="docs/assets/readme/zh/team.png" alt="多个 AI 员工在群聊里分工推进同一个目标，右侧排着定时任务" width="100%" />
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
+<p align="center">
+  <img src="docs/assets/readme/zh/team.png" alt="多个 AI 员工在群聊里分工推进同一个目标，右侧排着定时任务" width="100%" />
+</p>
 
 ### 一键接入企业
 
 勾选「连接到企业」，模型、费用、可用工具和离职交接全由 IT 统一管。
 
-<img src="docs/assets/readme/zh/enterprise.png" alt="由企业统一托管的「工具与审批」：只读展示，每个工具设为放行、询问或禁止" width="100%" />
-
-</td>
-<td width="50%" valign="top">
+<p align="center">
+  <img src="docs/assets/readme/zh/enterprise.png" alt="由企业统一托管的「工具与权限」：只读展示与统一合规管控" width="100%" />
+</p>
 
 ### 哪块屏幕都能用
 
 浏览器打开就用，也有桌面端（macOS / Windows / Linux）和手机端（iOS / Android）。
 
-<img src="docs/assets/readme/zh/everywhere.png" alt="BotSeat 桌面端、手机端，以及常驻桌面的悬浮坞" width="100%" />
-
-</td>
-</tr>
-</table>
+<p align="center">
+  <img src="docs/assets/readme/zh/everywhere.png" alt="BotSeat 桌面端、手机端，以及常驻桌面的悬浮坞" width="100%" />
+</p>
 
 ## 对你，对公司
 
@@ -169,28 +154,21 @@ docker compose up -d --build
 
 **50+ 模型服务商 · 45 个内置插件 · 119,000+ 全网开放 MCP 应用 · 标准插件开放协议**
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
 ### 45 个内置插件，开箱即用
 
 在插件中心一键安装并配对即时通讯、网盘 NAS、办公协作、消息推送与账号安全工具。
 
-<img src="docs/assets/readme/plugins-featured.jpg" alt="BotSeat 插件中心精选推荐：内置 45 个开箱即用插件，覆盖即时通讯、办公协作、文件存储与账号安全" width="100%" />
-
-</td>
-<td width="50%" valign="top">
+<p align="center">
+  <img src="docs/assets/readme/zh/plugins-featured.png" alt="BotSeat 插件中心精选推荐：覆盖即时通讯、办公协作、文件存储与账号安全" width="100%" />
+</p>
 
 ### 通过 MCP 接入全网 11.9 万+ 开放应用
 
-在线市场聚合 MCP Registry（10 万+）、魔搭社区（1.3 万+）、Pipedream（3,200+）、Composio（2,300+）与 GitHub 社区，搜到即装。
+在线市场聚合 MCP Registry（10 万+）、魔搭社区（1.3 万+）、Pipedream（3,200+）、Composio（2,300+）与 GitHub 社区，按指引快速安装。
 
-<img src="docs/assets/readme/plugins-marketplace.jpg" alt="BotSeat 在线市场：聚合 MCP Registry、魔搭社区、Pipedream、Composio 与 GitHub 社区共 119,182+ 开放应用" width="100%" />
-
-</td>
-</tr>
-</table>
+<p align="center">
+  <img src="docs/assets/readme/zh/plugins-marketplace.png" alt="BotSeat 在线市场：聚合 MCP Registry、魔搭社区、GitHub 社区、Pipedream 与 Composio 共 119,182+ 开放应用" width="100%" />
+</p>
 
 - **模型支持**：DeepSeek、通义千问、Kimi、智谱 GLM、MiniMax、阶跃星辰、火山方舟、硅基流动，以及 OpenAI、Anthropic、Gemini、xAI；本地可接 Ollama、vLLM、LM Studio。
 - **内置插件（45 个）**：微信 iLink、飞书、钉钉、企业微信、WhatsApp、Signal、Slack、Telegram、邮件、阿里云盘、百度网盘、飞牛 NAS、群晖、Nextcloud、S3、AList、思源笔记、高德地图、GitHub、Notion、Home Assistant、1Password、Bitwarden 等。

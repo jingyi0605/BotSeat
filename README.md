@@ -23,68 +23,53 @@ Give every AI teammate its own seat and its own computer — on your hardware, u
 
 ## What you get
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
 ### Its own computer
 
 Each bot gets a real desktop and browser. Watch its screen live; click **Take Over** anytime to sign in yourself.
 
-<img src="docs/assets/readme/en/computer.png" alt="Watching a bot's live screen as it reaches a QR-code sign-in, with the Take Over button in the corner" width="100%" />
-
-</td>
-<td width="50%" valign="top">
+<p align="center">
+  <img src="docs/assets/readme/en/computer.png" alt="Watching a bot's live screen as it reaches a QR-code sign-in, with the Take Over button in the corner" width="100%" />
+</p>
 
 ### Decisions, not noise
 
 Bots work quietly in the background and pop a Decision Card only when you need to approve or decide.
 
-<img src="docs/assets/readme/en/decisions.png" alt="Decision Cards in a group chat: each bot waits for your approval before anything goes out" width="100%" />
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
+<p align="center">
+  <img src="docs/assets/readme/en/decisions.png" alt="Decision Cards in a group chat: each bot waits for your approval before anything goes out" width="100%" />
+</p>
 
 ### Finished work, not transcripts
 
 Get finished work with charts, sources, and file previews — not endless chat logs.
 
-<img src="docs/assets/readme/en/outcomes.png" alt="A finished usage summary with a daily table, a bar chart, and key takeaways" width="100%" />
-
-</td>
-<td width="50%" valign="top">
+<p align="center">
+  <img src="docs/assets/readme/en/outcomes.png" alt="A finished usage summary with a daily table, a bar chart, and key takeaways" width="100%" />
+</p>
 
 ### A team of bots
 
 Bots share a group room, hand off tasks, and run scheduled routines around the clock.
 
-<img src="docs/assets/readme/en/team.png" alt="Several bots splitting one shared goal in a group chat, with scheduled tasks on the side" width="100%" />
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
+<p align="center">
+  <img src="docs/assets/readme/en/team.png" alt="Several bots splitting one shared goal in a group chat, with scheduled tasks on the side" width="100%" />
+</p>
 
 ### Enterprise with one switch
 
 Tick "Connect to Enterprise" and IT manages models, spending, approved tools, and offboarding.
 
-<img src="docs/assets/readme/en/enterprise.png" alt="Tools & Approvals managed centrally by the company: read-only, with each tool set to allow, ask, or block" width="100%" />
-
-</td>
-<td width="50%" valign="top">
+<p align="center">
+  <img src="docs/assets/readme/en/enterprise.png" alt="Tools & Permissions managed centrally by the company Hub: read-only enterprise policy controls" width="100%" />
+</p>
 
 ### On every screen
 
 Use it in your browser, on desktop (macOS, Windows, Linux), or on mobile (iOS, Android).
 
-<img src="docs/assets/readme/en/everywhere.png" alt="BotSeat on desktop and phone, plus the always-on floating dock" width="100%" />
-
-</td>
-</tr>
-</table>
+<p align="center">
+  <img src="docs/assets/readme/en/everywhere.png" alt="BotSeat on desktop and phone, plus the always-on floating dock" width="100%" />
+</p>
 
 ## For you, and for your company
 
@@ -169,28 +154,21 @@ Then open **http://127.0.0.1:8787**.
 
 **50+ model providers · 45 built-in plugins · 119,000+ open MCP apps · Standard plugin protocol**
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
 ### 45 built-in plugins, ready to use
 
 Connect messaging, cloud drives, NAS, calendars, and password managers right from Plugin Center.
 
-<img src="docs/assets/readme/plugins-featured.jpg" alt="BotSeat Plugin Center showing 45 built-in plugins across messaging, collaboration, notifications, storage, and security" width="100%" />
-
-</td>
-<td width="50%" valign="top">
+<p align="center">
+  <img src="docs/assets/readme/en/plugins-featured.png" alt="BotSeat Plugin Center showing built-in plugins across messaging, collaboration, notifications, storage, and security" width="100%" />
+</p>
 
 ### 119,000+ open apps via MCP
 
-Search and one-click install from MCP Registry (100,000+), ModelScope (13,600+), Pipedream (3,200+), Composio (2,300+), and GitHub.
+Search and install with guided setup from MCP Registry (100,000+), ModelScope (13,600+), Pipedream (3,200+), Composio (2,300+), and GitHub Community.
 
-<img src="docs/assets/readme/plugins-marketplace.jpg" alt="BotSeat Online Marketplace aggregating 119,182+ open apps from MCP Registry, ModelScope, Pipedream, Composio, and GitHub" width="100%" />
-
-</td>
-</tr>
-</table>
+<p align="center">
+  <img src="docs/assets/readme/en/plugins-marketplace.png" alt="BotSeat Online Marketplace aggregating 119,182+ open apps from MCP Registry, ModelScope, GitHub Community, Pipedream, and Composio" width="100%" />
+</p>
 
 - **Models:** OpenAI, Anthropic, Google Gemini, xAI, Mistral, OpenRouter, DeepSeek, Qwen, Kimi, Zhipu GLM, MiniMax — or local with Ollama, vLLM, LM Studio.
 - **Built-in plugins (45):** WeChat iLink, WhatsApp, Signal, Slack, Discord, Telegram, Email, Feishu / Lark, DingTalk, WeCom, Google Drive, OneDrive, Dropbox, S3, Synology, fnOS NAS, Nextcloud, Aliyun Drive, GitHub, Notion, Home Assistant, 1Password, Bitwarden, and more.
