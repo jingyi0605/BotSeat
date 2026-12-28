@@ -1,37 +1,41 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
-  AlertTriangle,
   Check,
   CheckCircle2,
-  ChevronDown,
+  CircleCheck,
   Download,
   LoaderCircle,
   Server,
   ShieldAlert,
   ShieldCheck,
+  TriangleAlert,
   Wifi,
 } from "lucide-react";
-import { Badge, Banner, Button, MarkdownText, SegmentedControl } from "../../components/ui";
-import { translate, translateVars, type AppMessageKey } from "../../i18n";
+import { Badge, Banner, Button } from "../../components/ui";
+import type { AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import { cn } from "../../lib/cn";
 import {
   formatDesktopError,
   hostBridge,
   type CliVersionReconcileStatusView,
-  type DesktopUpdateChangedEvent,
-  type DesktopUpdateCheckView,
-  type DesktopUpdateStatusView,
   type HostBridge,
 } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
 import type { BusyBotEntry, ServerUpdateView, SystemVersionView } from "../../lib/types";
 import { botSeatCompatibility, compareBotSeatVersions } from "../../lib/version-compatibility";
-import { selectLocalizedReleaseNotes } from "./release-notes";
 import {
-  formatBusyBotsNotice,
-  localizeServerUpdateMessage,
-  resolveServerUpdateMilestone,
-} from "./server-update-message";
+  checkDesktopUpdate,
+  clientUpdateFailure,
+  localizeDesktopUpdateMessage,
+  requestDesktopUpdateRestart,
+  translator,
+  useDesktopUpdateSnapshot,
+  type Translator,
+} from "../updates/desktopUpdate";
+import { ReleaseNotesButton } from "./ReleaseNotesDialog";
+import { localizeServerUpdateMessage, resolveServerUpdateMilestone } from "./server-update-message";
+import { settingsPrimaryButton, settingsSecondaryButton } from "./settingsButtons";
 import { SectionLabel, SettingsGroup, SettingsRow } from "./SettingsUi";
 
 export interface UpdatesSectionProps {
@@ -47,67 +51,63 @@ export interface UpdatesSectionProps {
 const UPDATE_ROW_CLASS =
   "py-1.5 [overflow-wrap:anywhere] @max-[360px]:flex-col @max-[360px]:items-start @max-[360px]:gap-2";
 
-const FAILURE_KEY_MAP: Record<string, AppMessageKey> = {
-  "service-unavailable": "updatesErrServiceUnavailable",
-  "feed-http-status": "updatesErrFeedHttpStatus",
-  "feed-malformed": "updatesErrFeedMalformed",
-  "signature-invalid": "updatesErrSignatureInvalid",
-  "download-failed": "updatesErrDownloadFailed",
-  "apply-unsupported": "updatesErrApplyUnsupported",
-  unknown: "updatesErrUnknown",
-};
-
 const UPDATE_STEP_KEYS: readonly AppMessageKey[] = [
-  "settingsUpdatesStepPrepare",
-  "settingsUpdatesStepDownload",
-  "settingsUpdatesStepBackup",
-  "settingsUpdatesStepRestart",
-  "settingsUpdatesStepVerify",
+  "serverUpdStepPrepare",
+  "serverUpdStepDownload",
+  "serverUpdStepBackup",
+  "serverUpdStepRestart",
+  "serverUpdStepVerify",
 ] as const;
 
 const CONFIRM_RESET_MS = 3_000;
+const BUSY_POLL_MS = 2_000;
 
-function ConfirmActionButton({
+function LoadingSpinner() {
+  return <LoaderCircle aria-hidden className="size-3.5 animate-spin motion-reduce:animate-none" />;
+}
+
+/** A button that asks for a second click within 3 s before it acts. */
+function ConfirmButton({
   label,
-  confirmLabel,
+  pendingLabel,
   pending = false,
   disabled = false,
   onConfirm,
+  t,
 }: {
   label: string;
-  confirmLabel: string;
+  pendingLabel?: string;
   pending?: boolean;
   disabled?: boolean;
   onConfirm: () => void;
+  t: Translator;
 }) {
   const [armed, setArmed] = useState(false);
-
   useEffect(() => {
     if (!armed) return;
-    const timer = window.setTimeout(() => setArmed(false), CONFIRM_RESET_MS);
-    return () => window.clearTimeout(timer);
+    const reset = window.setTimeout(() => setArmed(false), CONFIRM_RESET_MS);
+    return () => window.clearTimeout(reset);
   }, [armed]);
-
   const confirming = armed && !pending && !disabled;
   return (
-    <Button
-      size="xs"
-      variant={confirming ? "danger" : "secondary"}
-      loading={pending}
-      disabled={pending || disabled}
+    <button
+      aria-label={confirming ? t("serverUpdConfirmAria", { label }) : label}
+      className={cn(
+        settingsSecondaryButton,
+        confirming && "bg-red-500/15 text-red-600 [[data-theme=dark]_&]:bg-red-500/20 [[data-theme=dark]_&]:text-red-400",
+      )}
       data-confirming={confirming || undefined}
+      disabled={pending || disabled}
       onClick={() => {
         if (pending || disabled) return;
-        if (!armed) {
-          setArmed(true);
-          return;
-        }
+        if (!armed) return setArmed(true);
         setArmed(false);
         onConfirm();
       }}
+      type="button"
     >
-      {confirming ? confirmLabel : label}
-    </Button>
+      {pending && pendingLabel ? pendingLabel : confirming ? t("serverUpdConfirm") : label}
+    </button>
   );
 }
 
@@ -119,6 +119,21 @@ function serverAddress(url: string): string {
   }
 }
 
+/** "Scout is still working" / "Scout, Orion and Nova are still working"; separators follow the locale. */
+function stillWorking(names: readonly string[], t: Translator): string {
+  const known = names.map((name) => name.trim()).filter(Boolean);
+  const list =
+    known.length < 2
+      ? (known[0] ?? "")
+      : t("serverUpdNamesAnd", {
+          names: known.slice(0, -1).join(t("serverUpdNameSeparator")),
+          last: known[known.length - 1] ?? "",
+        });
+  return known.length < 2
+    ? t("serverUpdStillWorkingOne", { names: list })
+    : t("serverUpdStillWorkingMany", { names: list });
+}
+
 export function UpdatesSection({
   api = null,
   locale,
@@ -128,51 +143,49 @@ export function UpdatesSection({
   serverInstanceVersion,
   bridge = hostBridge,
 }: UpdatesSectionProps) {
-  const t = (key: AppMessageKey) => translate(locale, key);
+  const t = translator(locale);
+  const { snapshot: clientUpdate, setSnapshot: setClientUpdate } = useDesktopUpdateSnapshot(
+    bridge,
+    !isHostedWeb,
+  );
 
-  const [status, setStatus] = useState<
-    (DesktopUpdateStatusView & { downloadedVersion?: string | null }) | null
-  >(null);
   const [sysVersion, setSysVersion] = useState<SystemVersionView | null>(null);
   const [serverUpdate, setServerUpdate] = useState<ServerUpdateView | null>(null);
+  const [serverLoading, setServerLoading] = useState(Boolean(api));
   const [serverReconnecting, setServerReconnecting] = useState(false);
-  const [busyBots, setBusyBots] = useState<BusyBotEntry[]>([]);
-  const [stoppingBotId, setStoppingBotId] = useState<string | null>(null);
-  const [serverUpdating, setServerUpdating] = useState(false);
+  const [serverObservedAt, setServerObservedAt] = useState<number | null>(null);
   const [serverStartedAt, setServerStartedAt] = useState<number | null>(null);
-  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
+  const [now, setNow] = useState(() => Date.now());
+  const [busyBots, setBusyBots] = useState<BusyBotEntry[]>([]);
+  const [starting, setStarting] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [serverError, setServerError] = useState<string | null>(null);
   const [channelSaving, setChannelSaving] = useState(false);
-  const [localTrack, setLocalTrack] = useState<"stable" | "beta">("stable");
   const [serverChannel, setServerChannel] = useState<"stable" | "beta" | null>(null);
-  const [checking, setChecking] = useState(false);
-  const [downloading, setDownloading] = useState(false);
-  const [installing, setInstalling] = useState(false);
-  const [downloadedVersion, setDownloadedVersion] = useState<string | null>(null);
-  const [downloadProgress, setDownloadProgress] = useState<DesktopUpdateChangedEvent | null>(null);
-  const [lastCheck, setLastCheck] = useState<DesktopUpdateCheckView | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [cliReconcile, setCliReconcile] = useState<CliVersionReconcileStatusView | null>(null);
   const [reconcilingCli, setReconcilingCli] = useState(false);
   const [cliSyncedNotice, setCliSyncedNotice] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
-  const effectiveChannel: "stable" | "beta" = serverChannel ?? localTrack;
-  const checkResult = lastCheck?.track === effectiveChannel ? lastCheck : null;
-  const desktopVersion = status?.currentVersion ?? lastCheck?.currentVersion;
+  const clientVersion = clientUpdate?.currentVersion ?? null;
+  const effectiveChannel: "stable" | "beta" =
+    serverChannel ?? (clientUpdate?.track === "beta" ? "beta" : "stable");
   const serverHost = serverUrl ? serverAddress(serverUrl) : isHostedWeb ? window.location.host : "";
 
-  const refreshServerState = useCallback(async () => {
+  const refreshServer = useCallback(async () => {
     if (!api) return;
-    const [ver, srvUpd, ch, busy] = await Promise.all([
+    const [ver, srvUpd, ch] = await Promise.all([
       api.getSystemVersion?.().catch(() => null) ?? Promise.resolve(null),
       api.getSystemUpdate?.().catch(() => null) ?? Promise.resolve(null),
       api.getUpdateChannel?.().catch(() => null) ?? Promise.resolve(null),
-      api.getBusyBots?.().catch(() => null) ?? Promise.resolve(null),
     ]);
+    setServerLoading(false);
     if (!ver && !srvUpd) {
       setServerReconnecting(true);
       return;
     }
     setServerReconnecting(false);
+    setServerObservedAt(Date.now());
     if (ver) {
       setSysVersion(ver);
       if (ver.updateChannel === "beta" || ver.updateChannel === "stable") {
@@ -181,214 +194,169 @@ export function UpdatesSection({
     }
     if (srvUpd) setServerUpdate(srvUpd);
     if (ch) setServerChannel(ch.channel);
-    if (busy) setBusyBots(busy.bots ?? []);
+  }, [api]);
+
+  const refreshBusy = useCallback(async () => {
+    const next = await (api?.getBusyBots?.().catch(() => null) ?? Promise.resolve(null));
+    if (next) setBusyBots(next.bots ?? []);
+    return next?.bots ?? [];
   }, [api]);
 
   useEffect(() => {
     if (isHostedWeb) return;
     let active = true;
     void bridge
-      .desktopUpdateStatus?.()
-      .then((res) => {
-        if (!active) return;
-        setStatus(res);
-        setLocalTrack(res.track);
-        setDownloadedVersion(res.downloadedVersion ?? null);
-      })
-      .catch(() => {});
-
-    void bridge
       .localDeployCliReconcileStatus?.()
       .then((res) => {
         if (active) setCliReconcile(res);
       })
       .catch(() => {});
-
-    const unsub = bridge.subscribeDesktopUpdateChanged?.((ev) => {
-      if (!active) return;
-      setDownloadProgress(ev);
-      if (ev.phase === "ready-to-install" && ev.version) {
-        setDownloadedVersion(ev.version);
-      }
-    });
-
     return () => {
       active = false;
-      unsub?.();
     };
   }, [bridge, isHostedWeb]);
 
   useEffect(() => {
     if (!api) return;
-    void refreshServerState();
-  }, [api, refreshServerState]);
+    void refreshServer();
+  }, [api, refreshServer]);
 
-  const isServerUpdating =
+  const serverUpdating =
     serverUpdate?.status === "updating" ||
     serverUpdate?.request?.status === "queued" ||
     serverUpdate?.request?.status === "running";
 
   useEffect(() => {
-    if (!isServerUpdating) {
-      setServerStartedAt(null);
-      setElapsedSeconds(0);
-      return;
-    }
-    const started = serverStartedAt ?? Date.now();
-    if (serverStartedAt === null) {
-      setServerStartedAt(started);
-    }
-    const tick = window.setInterval(() => {
-      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - started) / 1000)));
-    }, 1_000);
-    return () => window.clearInterval(tick);
-  }, [isServerUpdating, serverStartedAt]);
-
-  useEffect(() => {
-    if (!api || (!isServerUpdating && !serverReconnecting)) return;
+    if (!api) return;
     const interval = window.setInterval(
-      () => void refreshServerState(),
-      isServerUpdating ? 1_500 : 5_000,
+      () => void refreshServer(),
+      serverUpdating ? 1_500 : serverReconnecting ? 5_000 : 60_000,
     );
     return () => window.clearInterval(interval);
-  }, [api, isServerUpdating, serverReconnecting, refreshServerState]);
+  }, [api, serverUpdating, serverReconnecting, refreshServer]);
 
-  const serverCurrentVersion =
-    sysVersion?.releaseVersion ?? serverUpdate?.currentVersion ?? serverInstanceVersion;
+  useEffect(() => {
+    if (!serverUpdating) {
+      setServerStartedAt(null);
+      return;
+    }
+    setServerStartedAt((prev) => prev ?? Date.now());
+    const tick = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(tick);
+  }, [serverUpdating]);
 
-  const compatibility =
-    !isHostedWeb && desktopVersion && sysVersion
+  const serverVersion =
+    (sysVersion?.releaseVersion ?? serverUpdate?.currentVersion ?? serverInstanceVersion)?.replace(
+      /^v/i,
+      "",
+    ) || null;
+
+  const compatibility = isHostedWeb
+    ? ("compatible" as const)
+    : clientVersion
       ? botSeatCompatibility(
-          desktopVersion,
-          sysVersion.releaseVersion,
-          sysVersion.apiProtocolVersion,
+          clientVersion,
+          sysVersion?.releaseVersion ?? null,
+          sysVersion?.apiProtocolVersion ?? null,
           {
-            minimumClientVersion: sysVersion.minimumClientVersion,
-            maximumClientVersionExclusive: sysVersion.maximumClientVersionExclusive,
-            recommendedClientVersion: sysVersion.recommendedClientVersion,
+            minimumClientVersion: sysVersion?.minimumClientVersion,
+            maximumClientVersionExclusive: sysVersion?.maximumClientVersionExclusive,
+            recommendedClientVersion: sysVersion?.recommendedClientVersion,
           },
         )
       : null;
 
+  // The server stack follows the desktop: a newer desktop moves the server to its version.
   const serverTarget =
-    !isHostedWeb &&
-    desktopVersion &&
-    sysVersion &&
+    clientVersion &&
     (compatibility === "server-update-required" ||
       (compatibility === "update-recommended" &&
-        (compareBotSeatVersions(desktopVersion, sysVersion.releaseVersion) ?? 0) > 0))
-      ? desktopVersion
+        sysVersion?.releaseVersion &&
+        (compareBotSeatVersions(clientVersion, sysVersion.releaseVersion) ?? 0) > 0))
+      ? clientVersion
       : null;
+  const serverNeedsUpdate =
+    !serverLoading &&
+    Boolean(sysVersion || serverUpdate) &&
+    (compatibility === "server-update-required" || serverTarget !== null);
 
-  const handleChannelChange = async (next: "stable" | "beta") => {
-    if (channelSaving) return;
-    const prevLocal = localTrack;
-    const prevServer = serverChannel;
-    setChannelSaving(true);
-    setLocalTrack(next);
-    setServerChannel(next);
-    setError(null);
+  const pending = serverNeedsUpdate && !serverUpdating;
+  useEffect(() => {
+    if (!pending || isEnterprise) return;
+    void refreshBusy();
+    const interval = window.setInterval(() => void refreshBusy(), BUSY_POLL_MS);
+    return () => window.clearInterval(interval);
+  }, [pending, isEnterprise, refreshBusy]);
+
+  // ---- Desktop client ----
+  const clientStatus = clientUpdate?.status;
+  const clientUpdating = clientStatus === "downloading" || clientStatus === "installing";
+  const clientNeedsUpdate =
+    compatibility === "client-update-required" ||
+    ["available", "downloading", "downloaded", "installing"].includes(clientStatus ?? "");
+
+  const check = async () => {
+    setActionError(null);
+    setClientUpdate((current) =>
+      current ? { ...current, status: "checking", message: null } : current,
+    );
     try {
-      await Promise.all([
-        !isHostedWeb ? bridge.desktopUpdateSetTrack?.(next) : Promise.resolve(),
-        !isEnterprise ? api?.putUpdateChannel?.(next) : Promise.resolve(),
-      ]);
-      await refreshServerState();
-    } catch (err) {
-      setLocalTrack(prevLocal);
-      setServerChannel(prevServer);
-      setError(formatDesktopError(err));
-      void refreshServerState();
-    } finally {
-      setChannelSaving(false);
+      const next = await checkDesktopUpdate(bridge);
+      if (next) setClientUpdate(next);
+      await refreshServer();
+    } catch (error) {
+      const message = formatDesktopError(error) || t("updatesCheckFailed");
+      setActionError(localizeDesktopUpdateMessage(message, locale) ?? message);
     }
   };
 
-  const handleTriggerServerUpdate = async () => {
-    if (!api?.triggerSystemUpdate || isEnterprise) return;
-    setServerUpdating(true);
-    setError(null);
+  const updateClient = async () => {
+    setActionError(null);
     try {
-      const latestBusy = await (api.getBusyBots?.().catch(() => null) ?? Promise.resolve(null));
-      if (latestBusy && latestBusy.bots.length > 0) {
-        setBusyBots(latestBusy.bots);
+      if (clientUpdate?.status === "downloaded") {
+        requestDesktopUpdateRestart(clientUpdate);
         return;
       }
-      const next = await api.triggerSystemUpdate(serverTarget ?? undefined);
-      setServerStartedAt(Date.now());
-      setElapsedSeconds(0);
-      setServerUpdate(next);
-    } catch (err) {
-      setError(formatDesktopError(err));
-    } finally {
-      setServerUpdating(false);
+      if (clientUpdating) return;
+      let next = clientUpdate;
+      if (next?.status !== "available") {
+        next = (await checkDesktopUpdate(bridge)) ?? next;
+        if (next) setClientUpdate(next);
+      }
+      if (next?.status === "available" && bridge.desktopUpdateDownload) {
+        await bridge.desktopUpdateDownload();
+      } else {
+        throw new Error(t("updatesNoNewerRelease"));
+      }
+    } catch (error) {
+      const message = formatDesktopError(error) || t("updatesOpenClientFailed");
+      setActionError(localizeDesktopUpdateMessage(message, locale) ?? message);
     }
   };
 
-  const handleStopBusyBot = async (botId: string) => {
-    if (!api?.stopBot) return;
-    setStoppingBotId(botId);
-    setError(null);
+  const handleChannelChange = async (channel: "stable" | "beta") => {
+    if (channelSaving || channel === effectiveChannel) return;
+    setChannelSaving(true);
+    setActionError(null);
     try {
-      await api.stopBot(botId);
-      const latestBusy = await (api.getBusyBots?.().catch(() => null) ?? Promise.resolve(null));
-      if (latestBusy) setBusyBots(latestBusy.bots ?? []);
-    } catch (err) {
-      setError(formatDesktopError(err));
-    } finally {
-      setStoppingBotId(null);
-    }
-  };
-
-  const handleCheck = async () => {
-    if (!bridge.desktopUpdateCheck) return;
-    setChecking(true);
-    setLastCheck(null);
-    setError(null);
-    try {
-      const [res] = await Promise.all([
-        bridge.desktopUpdateCheck(effectiveChannel),
-        refreshServerState(),
+      await Promise.all([
+        !isEnterprise ? api?.putUpdateChannel?.(channel) : Promise.resolve(),
+        !isHostedWeb ? bridge.desktopUpdateSetTrack?.(channel) : Promise.resolve(),
       ]);
-      setLastCheck(res);
-    } catch (err) {
-      setError(formatDesktopError(err));
+      setServerChannel(channel);
+      await refreshServer();
+    } catch {
+      setActionError(t("updatesChannelFailed"));
+      void refreshServer();
     } finally {
-      setChecking(false);
-    }
-  };
-
-  const handleDownload = async () => {
-    if (!bridge.desktopUpdateDownload) return;
-    setDownloading(true);
-    setError(null);
-    try {
-      const ver = await bridge.desktopUpdateDownload(effectiveChannel);
-      if (ver) setDownloadedVersion(ver);
-    } catch (err) {
-      setError(formatDesktopError(err));
-    } finally {
-      setDownloading(false);
-    }
-  };
-
-  const handleInstall = async () => {
-    if (!bridge.desktopUpdateInstall) return;
-    setInstalling(true);
-    setError(null);
-    try {
-      await bridge.desktopUpdateInstall(effectiveChannel);
-    } catch (err) {
-      setError(formatDesktopError(err));
-    } finally {
-      setInstalling(false);
+      setChannelSaving(false);
     }
   };
 
   const handleReconcileCli = async () => {
     if (!bridge.localDeployReconcileCli) return;
     setReconcilingCli(true);
-    setError(null);
+    setActionError(null);
     setCliSyncedNotice(false);
     try {
       await bridge.localDeployReconcileCli();
@@ -396,94 +364,154 @@ export function UpdatesSection({
       const next = await bridge.localDeployCliReconcileStatus?.().catch(() => null);
       if (next) setCliReconcile(next);
     } catch (err) {
-      setError(formatDesktopError(err));
+      setActionError(formatDesktopError(err));
     } finally {
       setReconcilingCli(false);
     }
   };
 
-  const localizedFailure = (kind?: string | null): string => {
-    const key = kind ? FAILURE_KEY_MAP[kind] : undefined;
-    return t(key ?? "updatesErrUnknown");
+  const mismatchMessage = isHostedWeb
+    ? null
+    : compatibility === "server-update-required"
+      ? t("updatesMismatchServerRequired", { server: serverVersion ?? "", desktop: clientVersion ?? "" })
+      : compatibility === "client-update-required"
+        ? t("updatesMismatchClientRequired", { desktop: clientVersion ?? "", server: serverVersion ?? "" })
+        : compatibility === "unknown" && !serverLoading && api
+          ? t("updatesMismatchUnknown")
+          : null;
+
+  const clientDescription =
+    clientStatus === "available"
+      ? t("updatesDesktopAvailable", { version: clientUpdate?.latestVersion ?? "" })
+      : clientStatus === "up-to-date"
+        ? (localizeDesktopUpdateMessage(clientUpdate?.message, locale) ?? t("updatesDesktopRowUpToDate"))
+        : clientStatus === "downloading" || clientStatus === "downloaded" || clientStatus === "installing"
+          ? (localizeDesktopUpdateMessage(clientUpdate?.message, locale) ??
+            (clientStatus === "downloaded"
+              ? t("clientUpdateRestartToUpdate")
+              : t("clientUpdateCardDownloading")))
+          : clientStatus === "error" && clientUpdate
+            ? clientUpdateFailure(clientUpdate, locale)
+            : t("updatesDesktopIdle");
+
+  // ---- Connected server ----
+  const serverStatusError = serverUpdate?.status === "error" || serverUpdate?.request?.status === "error";
+  const updaterAvailable = serverUpdate?.updaterAvailable ?? serverUpdate?.agentAvailable ?? false;
+  const updating = starting || serverUpdating;
+  const state =
+    !api || serverLoading
+      ? "loading"
+      : updating
+        ? "updating"
+        : serverReconnecting ||
+            !serverVersion ||
+            compatibility === "unknown" ||
+            (serverNeedsUpdate && !updaterAvailable) ||
+            (!serverNeedsUpdate && serverStatusError)
+          ? "unavailable"
+          : !serverNeedsUpdate
+            ? "up-to-date"
+            : busyBots.length > 0
+              ? "busy"
+              : "ready";
+  const stopTarget = state === "busy" ? busyBots[0] : undefined;
+
+  const updateServer = async () => {
+    if (!api?.triggerSystemUpdate || !serverTarget) return;
+    setServerError(null);
+    setStarting(true);
+    try {
+      // The busy list can lag the server by a poll; never start over a turn that just began.
+      if ((await refreshBusy()).length > 0) return;
+      const next = await api.triggerSystemUpdate(serverTarget);
+      setServerStartedAt(Date.now());
+      setServerUpdate(next);
+      await refreshServer();
+    } catch (cause) {
+      const message = formatDesktopError(cause);
+      setServerError(localizeServerUpdateMessage(message, locale) ?? t("serverUpdFailed"));
+    } finally {
+      setStarting(false);
+    }
   };
 
-  const activePhase = serverUpdate?.phase ?? serverUpdate?.request?.phase ?? null;
-  const rawActiveMessage = serverUpdate?.message ?? serverUpdate?.request?.message ?? null;
-  const activeMessage = localizeServerUpdateMessage(rawActiveMessage, locale);
-  const serverProgress = resolveServerUpdateMilestone(activePhase, rawActiveMessage, locale);
-  const agentOnline = serverUpdate?.updaterAvailable ?? serverUpdate?.agentAvailable ?? false;
+  const stopBot = async (botId: string) => {
+    if (!api?.stopBot) return;
+    setStopping(true);
+    try {
+      await api.stopBot(botId).catch(() => undefined);
+      await refreshBusy();
+    } finally {
+      setStopping(false);
+    }
+  };
 
-  const showDesktopDetails = checkResult && (checkResult.failureKind || checkResult.available);
-  const desktopStatus = checking
-    ? t("settingsUpdatesDesktopChecking")
-    : checkResult
-      ? t("updatesDesktopUpToDate")
-      : t("settingsUpdatesDesktopUnchecked");
-  const serverError = serverUpdate?.status === "error" || serverUpdate?.request?.status === "error";
-  const serverMatches =
-    compatibility === "compatible" && !serverReconnecting && !isServerUpdating && !serverError;
-  const matchLabel = serverMatches && desktopVersion && (
-    <>
-      <CheckCircle2 size={14} className="shrink-0" aria-hidden="true" />
-      {translateVars(locale, "settingsUpdatesServerMatch", {
-        version: desktopVersion.replace(/^v/, ""),
-      })}
-    </>
+  const rawServerMessage = serverUpdate?.message ?? serverUpdate?.request?.message ?? null;
+  const failure = serverError ?? (serverStatusError ? rawServerMessage : null);
+  const failureText = failure ? (localizeServerUpdateMessage(failure, locale) ?? failure) : null;
+  const extraCopy: ReactNode =
+    state === "loading" ? (
+      t("serverUpdChecking")
+    ) : state === "busy" ? (
+      t("serverUpdBusy", { status: stillWorking(busyBots.map((bot) => bot.name), t) })
+    ) : state === "updating" ? (
+      (localizeServerUpdateMessage(rawServerMessage, locale) ?? t("serverUpdUpdating"))
+    ) : state === "unavailable" ? (
+      serverReconnecting ? (
+        t("serverUpdUnreachable")
+      ) : (
+        (localizeServerUpdateMessage(rawServerMessage, locale) ?? t("serverUpdUnverified"))
+      )
+    ) : failure && state !== "up-to-date" ? (
+      <>
+        {t("serverUpdFailed")}
+        <span className="block text-[var(--text-tertiary)]">{failureText}</span>
+      </>
+    ) : state === "ready" && serverTarget ? (
+      t("serverUpdTargetAvailable", { version: serverTarget })
+    ) : null;
+
+  const progress = resolveServerUpdateMilestone(
+    starting ? "checking" : (serverUpdate?.phase ?? serverUpdate?.request?.phase ?? null),
+    rawServerMessage,
+    locale,
   );
-  const serverControls = (
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      {serverUpdate && (
-        <span className="text-caption text-[var(--text-secondary)]">
-          {agentOnline
-            ? t("settingsUpdatesServerAgentOnline")
-            : t("settingsUpdatesServerAgentOffline")}
-          {serverUpdate.request ? ` · ${serverUpdate.request.status}` : ""}
-        </span>
-      )}
-      {isEnterprise ? (
-        <Badge tone="enterprise">{t("settingsUpdatesEnterpriseReadonly")}</Badge>
-      ) : api?.triggerSystemUpdate && !isServerUpdating ? (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {busyBots.length > 0 && api.stopBot && (
-            <ConfirmActionButton
-              label={`${t("updatesStopBotPrefix")} ${busyBots[0].name}`}
-              confirmLabel={t("updatesClickAgainToConfirm")}
-              pending={stoppingBotId === busyBots[0].botId}
-              disabled={stoppingBotId !== null}
-              onConfirm={() => void handleStopBusyBot(busyBots[0].botId)}
-            />
-          )}
-          <ConfirmActionButton
-            label={t("settingsUpdatesServerTriggerBtn")}
-            confirmLabel={t("updatesClickAgainToConfirm")}
-            pending={serverUpdating}
-            disabled={(!!serverUpdate && !agentOnline) || busyBots.length > 0}
-            onConfirm={() => void handleTriggerServerUpdate()}
-          />
-        </div>
-      ) : null}
-    </div>
-  );
+  const elapsed =
+    serverStartedAt === null ? null : Math.max(0, Math.floor((now - serverStartedAt) / 1000));
 
   return (
-    <div className="@container space-y-3" data-testid="settings-updates-panel">
-      {error && (
-        <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
-          {error}
-        </Banner>
-      )}
+    <div className="@container" data-testid="settings-updates-panel">
+      {mismatchMessage ? (
+        <div
+          className="mb-6 flex items-start gap-2 rounded-xl border border-amber-500/20 bg-amber-500/10 px-3.5 py-3 text-[12.5px] text-amber-950 [[data-theme=dark]_&]:text-amber-100"
+          role="alert"
+          data-testid="settings-updates-mismatch"
+        >
+          <TriangleAlert className="mt-0.5 size-4 shrink-0" />
+          <span>{mismatchMessage}</span>
+        </div>
+      ) : null}
 
-      {(compatibility === "client-update-required" ||
-        compatibility === "server-update-required") && (
-        <Banner tone="warning" icon={<AlertTriangle strokeWidth={1.75} />}>
-          {compatibility === "client-update-required"
-            ? t("versionMismatchClientRequiredDesc")
-            : t("versionMismatchServerRequiredDesc")}
-        </Banner>
-      )}
+      {compatibility === "update-recommended" && !isHostedWeb ? (
+        <p className="mb-4 px-2 text-[12.5px] text-[var(--text-secondary)]">
+          {serverNeedsUpdate ? t("updatesRecommendedServer") : t("updatesRecommendedClient")}{" "}
+          <a
+            className="text-[var(--accent-text)] hover:underline"
+            href={serverNeedsUpdate ? "#server-update" : "#update-status"}
+            onClick={(event) => {
+              event.preventDefault();
+              document
+                .querySelector(`[data-settings-anchor="${serverNeedsUpdate ? "server-update" : "update-status"}"]`)
+                ?.scrollIntoView({ behavior: "smooth", block: "center" });
+            }}
+          >
+            {t("updatesViewUpdate")}
+          </a>
+        </p>
+      ) : null}
 
       {!isHostedWeb && cliReconcile?.needsReconcile && (
-        <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
+        <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />} className="mb-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>
               {t("updatesCliSyncNeeded")} (CLI v{cliReconcile.installedVersion} → v
@@ -504,343 +532,262 @@ export function UpdatesSection({
       )}
 
       {cliSyncedNotice && (
-        <Banner tone="success" icon={<CheckCircle2 strokeWidth={1.75} />}>
+        <Banner tone="success" icon={<CheckCircle2 strokeWidth={1.75} />} className="mb-4">
           {t("updatesCliSynced")}
         </Banner>
       )}
 
       {(!isEnterprise || !isHostedWeb) && (
-        <section className="pt-2">
-          <SectionLabel>{t("settingsUpdatesTitle")}</SectionLabel>
-          <SettingsGroup className="border-0">
+        <>
+          <SectionLabel>{t("updatesSectionTitle")}</SectionLabel>
+          <SettingsGroup>
             {!isEnterprise && (
-              <div data-testid="settings-update-channel-row">
+              <div data-testid="settings-update-channel-row" data-settings-anchor="update-channel">
                 <SettingsRow
                   className={UPDATE_ROW_CLASS}
-                  title={t("settingsUpdatesChannelTitle")}
+                  title={t("updatesChannelTitle")}
                   description={
                     effectiveChannel === "beta"
-                      ? t("settingsUpdatesChannelBetaDesc")
-                      : t("settingsUpdatesChannelStableDesc")
+                      ? t("updatesChannelBetaDesc")
+                      : t("updatesChannelStableDesc")
                   }
                   control={
-                    <SegmentedControl<"stable" | "beta">
-                      ariaLabel={t("settingsUpdatesChannelTitle")}
-                      className="w-32 shadow-none"
-                      fullWidth
-                      size="xs"
-                      value={effectiveChannel}
-                      onChange={(val) => void handleChannelChange(val)}
-                      options={[
-                        { value: "stable", label: t("settingsUpdatesChannelStable") },
-                        { value: "beta", label: t("settingsUpdatesChannelBeta") },
-                      ]}
-                    />
+                    <div className="flex gap-1 rounded-lg bg-[var(--bg-surface-subtle,rgba(0,0,0,0.05))] p-0.5">
+                      {(["stable", "beta"] as const).map((channel) => (
+                        <button
+                          key={channel}
+                          type="button"
+                          disabled={channelSaving || serverLoading}
+                          onClick={() => void handleChannelChange(channel)}
+                          className={cn(
+                            "rounded-md px-3 py-1 text-[12px] font-medium transition-colors",
+                            effectiveChannel === channel
+                              ? "bg-[var(--bg-surface-card)] text-[var(--text-primary)] shadow-sm"
+                              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+                          )}
+                          aria-pressed={effectiveChannel === channel}
+                        >
+                          {channel === "stable" ? t("updatesChannelStable") : t("updatesChannelBeta")}
+                        </button>
+                      ))}
+                    </div>
                   }
                 />
               </div>
             )}
-
             {!isHostedWeb && (
-              <>
+              <div data-settings-anchor="update-status" data-testid="settings-desktop-update-row">
                 <SettingsRow
                   className={UPDATE_ROW_CLASS}
-                  title={
-                    <>
-                      {t("settingsUpdatesDesktopTitle")} {desktopVersion?.replace(/^v/, "")}
-                    </>
-                  }
-                  description={
-                    !showDesktopDetails && <span role="status">{desktopStatus}</span>
-                  }
+                  title={t("updatesDesktopRowTitle", { version: clientVersion ?? "" })}
+                  description={<span role="status">{clientDescription}</span>}
                   control={
-                    <Button
-                      size="sm"
-                      className="border-transparent px-3 text-[12px] shadow-none"
-                      loading={checking}
-                      disabled={channelSaving}
-                      onClick={() => void handleCheck()}
-                    >
-                      {t("updatesDesktopCheckBtn")}
-                    </Button>
-                  }
-                />
-
-                {downloadProgress?.phase === "downloading" && (
-                  <div className="pb-2 text-micro font-mono text-[var(--text-secondary)]">
-                    {(downloadProgress.downloadedBytes / (1024 * 1024)).toFixed(1)} MB
-                    {downloadProgress.totalBytes
-                      ? ` / ${(downloadProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB (${Math.min(
-                          100,
-                          Math.round(
-                            (downloadProgress.downloadedBytes / downloadProgress.totalBytes) * 100,
-                          ),
-                        )}%)`
-                      : ""}
-                  </div>
-                )}
-
-                {showDesktopDetails && (
-                  <div className="border-t border-[var(--border-hairline)] py-3">
-                    {checkResult.failureKind ? (
-                      <div role="status" className="flex items-start gap-2 text-caption text-[var(--status-warning-fg)]">
-                        <ShieldAlert size={15} className="shrink-0" aria-hidden="true" />
-                        <span>
-                          {t("updatesDesktopFailurePrefix")} {localizedFailure(checkResult.failureKind)}
-                        </span>
+                    clientNeedsUpdate ? (
+                      <div className="flex items-center gap-2">
+                        {clientUpdate?.latestVersion ? (
+                          <ReleaseNotesButton
+                            bridge={bridge}
+                            locale={locale}
+                            version={clientUpdate.latestVersion}
+                          />
+                        ) : null}
+                        <button
+                          className={settingsPrimaryButton}
+                          disabled={clientUpdating}
+                          onClick={() => void updateClient()}
+                          type="button"
+                        >
+                          {clientUpdating ? <LoadingSpinner /> : null}
+                          {clientStatus === "downloaded"
+                            ? t("clientUpdateRestartToUpdate")
+                            : clientStatus === "downloading"
+                              ? t("updatesDesktopDownloadingPercent", {
+                                  percent: Math.round(clientUpdate?.progress ?? 0),
+                                })
+                              : clientStatus === "installing"
+                                ? t("clientUpdateRestarting")
+                                : t("updatesDesktopUpdateBtn")}
+                        </button>
                       </div>
                     ) : (
-                      <div className="space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <Badge tone="success" dot>
-                              {t("updatesDesktopAvailablePrefix")} {checkResult.version}
-                            </Badge>
-                            {checkResult.pubDate && (
-                              <span className="text-micro text-[var(--text-tertiary)]">
-                                {checkResult.pubDate}
-                              </span>
-                            )}
-                          </div>
-                          {(bridge.desktopUpdateDownload || bridge.desktopUpdateInstall) && (
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {downloadedVersion === checkResult.version ? (
-                                <Button
-                                  variant="primary"
-                                  size="xs"
-                                  loading={installing}
-                                  leftIcon={<Download strokeWidth={1.75} />}
-                                  onClick={() => void handleInstall()}
-                                >
-                                  {t("updatesDesktopReadyInstallBtn")}
-                                </Button>
-                              ) : (
-                                <>
-                                  {bridge.desktopUpdateDownload && (
-                                    <Button
-                                      variant="secondary"
-                                      size="xs"
-                                      loading={downloading}
-                                      leftIcon={<Download strokeWidth={1.75} />}
-                                      onClick={() => void handleDownload()}
-                                    >
-                                      {t("updatesDesktopDownloadBtn")}
-                                    </Button>
-                                  )}
-                                  {bridge.desktopUpdateInstall && (
-                                    <Button
-                                      variant="primary"
-                                      size="xs"
-                                      loading={installing}
-                                      onClick={() => void handleInstall()}
-                                    >
-                                      {t("updatesDesktopInstallBtn")}
-                                    </Button>
-                                  )}
-                                </>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                        {checkResult.notes && (() => {
-                          const localizedNotes = selectLocalizedReleaseNotes(
-                            checkResult.notes,
-                            locale,
-                          );
-                          if (!localizedNotes) return null;
-                          return (
-                            <details
-                              className="group pt-1"
-                              data-testid="desktop-release-notes-details"
-                            >
-                              <summary className="flex cursor-pointer list-none items-center gap-1.5 text-micro text-[var(--text-secondary)] hover:text-[var(--text-primary)] [&::-webkit-details-marker]:hidden">
-                                <span>{t("updatesDesktopNotesTitle")}</span>
-                                <ChevronDown
-                                  size={14}
-                                  className="shrink-0 transition-transform group-open:rotate-180"
-                                  aria-hidden="true"
-                                />
-                              </summary>
-                              <div className="pt-2">
-                                <MarkdownText
-                                  content={localizedNotes}
-                                  compact
-                                  className="max-h-[220px] overflow-auto"
-                                />
-                                {checkResult.notesTruncated && (
-                                  <div className="mt-1 text-micro text-[var(--text-tertiary)]">
-                                    {t("updatesDesktopNotesTruncated")}
-                                  </div>
-                                )}
-                              </div>
-                            </details>
-                          );
-                        })()}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </>
+                      <button
+                        className={settingsSecondaryButton}
+                        disabled={clientStatus === "checking"}
+                        onClick={() => void check()}
+                        type="button"
+                      >
+                        {clientStatus === "checking" ? <LoadingSpinner /> : null}
+                        {clientStatus === "checking" ? t("updatesChecking") : t("updatesCheckBtn")}
+                      </button>
+                    )
+                  }
+                />
+              </div>
             )}
           </SettingsGroup>
-        </section>
+          {actionError ? (
+            <p className="mt-3 px-2 text-[12.5px] text-[var(--status-danger-fg)]" role="alert">
+              {actionError}
+            </p>
+          ) : null}
+        </>
       )}
 
-      <section className="pt-4 first:pt-2">
-        <SectionLabel>{t("settingsUpdatesServerSection")}</SectionLabel>
-        <SettingsGroup testId="settings-server-update-card" className="border-0 py-2.5">
-          <div className="flex items-start gap-3 text-[var(--text-secondary)]">
-            <Server size={16} strokeWidth={1.75} className="mt-0.5 shrink-0" aria-hidden="true" />
-            <div className="min-w-0 flex-1 text-[12px] leading-[17px] [overflow-wrap:anywhere]">
-              <div className="text-[13px] font-semibold leading-[18px] text-[var(--text-primary)]">
-                {t("settingsUpdatesServerTitle")} {serverCurrentVersion?.replace(/^v/, "")}
+      <SectionLabel>{t("serverUpdSection")}</SectionLabel>
+      <SettingsGroup testId="settings-server-update-card">
+        <div className="min-h-[52px] py-2" data-settings-anchor="server-update" data-update-state={state}>
+          <div className="flex flex-wrap items-center gap-3">
+            <Server aria-hidden className="mt-1 size-4 shrink-0 self-start text-[var(--text-secondary)]" />
+            <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+              <div className="text-[13px] font-medium leading-5 text-[var(--text-primary)]">
+                {t("serverUpdTitle", { version: serverVersion ?? t("serverUpdVersionUnknown") })}
               </div>
-              {serverHost && <div className="mt-0.5">{serverHost}</div>}
-              {matchLabel && !isEnterprise && (serverUpdate || api?.triggerSystemUpdate) ? (
-                <details className="group mt-2">
-                  <summary className="flex cursor-pointer list-none items-center gap-1.5 hover:text-[var(--text-primary)] [&::-webkit-details-marker]:hidden">
-                    {matchLabel}
-                    <ChevronDown
-                      size={14}
-                      className="ml-auto shrink-0 group-open:rotate-180"
-                      aria-hidden="true"
-                    />
-                  </summary>
-                  <div className="pt-2">{serverControls}</div>
-                </details>
-              ) : (
-                <div className="mt-2 space-y-2">
-                  {matchLabel && <div className="flex items-center gap-1.5">{matchLabel}</div>}
-                  {serverReconnecting && !isServerUpdating && <div>{t("reconnecting")}</div>}
-                  {serverTarget && !isServerUpdating && (
-                    <div>{t("settingsUpdatesServerTargetAvailable")} {serverTarget}</div>
-                  )}
-                  {serverControls}
+              {serverHost ? (
+                <div className="mt-px text-[12px] leading-4 text-[var(--text-secondary)]">{serverHost}</div>
+              ) : null}
+              {extraCopy && state !== "updating" ? (
+                <div aria-live="polite" className="mt-px max-w-[440px] text-[12px] leading-4 text-[var(--text-secondary)]">
+                  {extraCopy}
                 </div>
-              )}
-              {busyBots.length > 0 && !isServerUpdating && (
-                <div className="mt-2 text-[var(--status-warning-fg)]">
-                  {formatBusyBotsNotice(
-                    busyBots.map((b) => b.name),
-                    locale,
-                  )}
+              ) : null}
+              {state === "up-to-date" ? (
+                <div className="mt-2 flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]" role="status">
+                  <CircleCheck aria-hidden className="size-3.5" />
+                  {compatibility === "client-update-required"
+                    ? t("serverUpdNeedsDesktop")
+                    : compatibility === "update-recommended"
+                      ? t("serverUpdNewerThanDesktop")
+                      : t("serverUpdMatches", { version: clientVersion ?? serverVersion ?? "" })}
                 </div>
-              )}
+              ) : null}
             </div>
+            {state === "up-to-date" || state === "updating" ? null : isEnterprise ? (
+              <Badge tone="enterprise">{t("settingsUpdatesEnterpriseReadonly")}</Badge>
+            ) : (
+              <div className="flex shrink-0 items-center gap-2">
+                {serverNeedsUpdate && serverTarget ? (
+                  <ReleaseNotesButton bridge={bridge} locale={locale} version={serverTarget} />
+                ) : null}
+                {stopTarget ? (
+                  <ConfirmButton
+                    key={stopTarget.botId}
+                    label={t("serverUpdStop", { name: stopTarget.name })}
+                    onConfirm={() => void stopBot(stopTarget.botId)}
+                    pending={stopping}
+                    t={t}
+                  />
+                ) : null}
+                <ConfirmButton
+                  disabled={state !== "ready"}
+                  label={t("serverUpdUpdateBtn")}
+                  onConfirm={() => void updateServer()}
+                  pending={starting}
+                  pendingLabel={t("serverUpdUpdatingBtn")}
+                  t={t}
+                />
+              </div>
+            )}
           </div>
-
-          {!isServerUpdating && serverError && activeMessage && (
+          {state === "updating" ? (
             <div
-              role="alert"
-              className="mt-2.5 flex items-start gap-2 border-t border-[var(--border-hairline)] pt-2.5 text-caption text-[var(--status-danger-fg)]"
-            >
-              <ShieldAlert size={15} className="shrink-0" aria-hidden="true" />
-              <span className="[overflow-wrap:anywhere]">{activeMessage}</span>
-            </div>
-          )}
-
-          {isServerUpdating && (
-            <div
-              className="mt-2.5 pt-2.5 border-t border-[var(--border-hairline)] space-y-2.5"
+              className={cn(
+                "mt-3 border-t pt-3",
+                progress.rollingBack ? "border-amber-500/20" : "border-[var(--border-hairline)]",
+              )}
+              data-server-update-progress=""
               data-testid="server-update-progress"
               aria-live="polite"
             >
-              <div className="flex items-center justify-between gap-2 text-micro font-medium text-[var(--text-tertiary)]">
-                <span
-                  className={
-                    serverProgress.rollingBack
-                      ? "text-[var(--status-warning-fg)]"
-                      : "text-[var(--accent)]"
-                  }
-                >
-                  {serverProgress.rollingBack
-                    ? t("updatesRecoveringSafely")
-                    : serverProgress.step === null
-                      ? t("updatesLiveProgress")
-                      : translateVars(locale, "updatesStepProgress", {
-                          current: String(Math.min(serverProgress.step + 1, 5)),
-                          total: "5",
-                        })}
+              <div className="mb-2.5 flex items-center justify-between gap-3 text-[11px] font-medium text-[var(--text-secondary)]">
+                <span className={progress.rollingBack ? "text-amber-600" : "bs-update-card-accent"}>
+                  {progress.rollingBack
+                    ? t("serverUpdRecovering")
+                    : progress.step === null
+                      ? t("serverUpdLive")
+                      : t("serverUpdStep", { current: Math.min(progress.step + 1, 5), total: 5 })}
                 </span>
-                {serverStartedAt !== null && (
-                  <span className="tabular-nums">
-                    {Math.floor(elapsedSeconds / 60)}:
-                    {String(elapsedSeconds % 60).padStart(2, "0")} {t("updatesElapsed")}
+                {elapsed === null ? null : (
+                  <span className="tabular-nums" aria-live="off" aria-label={t("serverUpdElapsedAria")}>
+                    {Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, "0")} {t("serverUpdElapsed")}
                   </span>
                 )}
               </div>
-              <div className="flex gap-1" aria-hidden="true">
-                {UPDATE_STEP_KEYS.map((stepKey, idx) => (
+              <div className="mb-3 flex gap-1" aria-hidden="true">
+                {UPDATE_STEP_KEYS.map((key, index) => (
                   <div
-                    key={stepKey}
-                    className={`h-1 flex-1 rounded-full ${
-                      serverProgress.step !== null && idx <= serverProgress.step
-                        ? "bg-[var(--accent)]"
-                        : "bg-[var(--border-hairline)]"
-                    } ${serverProgress.step === idx ? "animate-pulse" : ""}`}
+                    key={key}
+                    className={cn(
+                      "h-1 flex-1 rounded-full",
+                      progress.step !== null && index <= progress.step
+                        ? "bg-blue-500"
+                        : "bg-black/[0.08] [[data-theme=dark]_&]:bg-white/10",
+                      progress.step === index && "animate-pulse motion-reduce:animate-none",
+                    )}
                   />
                 ))}
               </div>
-              <div className="flex items-center gap-2 text-caption font-medium text-[var(--text-primary)]">
-                <LoaderCircle className="w-3.5 h-3.5 shrink-0 animate-spin" strokeWidth={1.75} />
-                <span>
-                  {serverReconnecting
-                    ? t("settingsUpdatesServerReconnecting")
-                    : serverProgress.title}
-                </span>
+              <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)]">
+                <LoaderCircle
+                  className={cn(
+                    "size-3.5 shrink-0 animate-spin motion-reduce:animate-none",
+                    progress.rollingBack ? "text-amber-600" : "text-blue-500",
+                  )}
+                />
+                {serverReconnecting ? t("serverUpdReconnectingTitle") : progress.title}
               </div>
-              {activeMessage && activeMessage !== serverProgress.title && (
-                <div className="text-micro text-[var(--text-secondary)] [overflow-wrap:anywhere]">
-                  {activeMessage}
-                </div>
-              )}
-              {!serverProgress.rollingBack && (
-                <div className="flex flex-wrap gap-3 text-micro text-[var(--text-tertiary)]">
-                  {UPDATE_STEP_KEYS.map((stepKey, idx) => {
-                    const done = serverProgress.step !== null && idx < serverProgress.step;
-                    const active = serverProgress.step === idx;
-                    return (
-                      <span
-                        key={stepKey}
-                        className={`inline-flex items-center gap-1 ${
-                          active ? "font-medium text-[var(--text-primary)]" : ""
-                        }`}
-                      >
-                        {done && (
-                          <Check
-                            className="w-3 h-3 shrink-0 text-[var(--status-success-fg)]"
-                            strokeWidth={2}
-                            aria-hidden="true"
-                          />
-                        )}
-                        {t(stepKey)}
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
-              <div className="flex items-center gap-1.5 text-micro text-[var(--text-tertiary)]">
+              {serverReconnecting || rawServerMessage ? (
+                <p className="mt-1 text-[12px] leading-4 text-[var(--text-secondary)]">
+                  {serverReconnecting
+                    ? t("serverUpdLastSeen", { title: progress.title })
+                    : localizeServerUpdateMessage(rawServerMessage, locale)}
+                </p>
+              ) : null}
+              {progress.step !== null && !progress.rollingBack ? (
+                <ol className="mt-3 flex flex-wrap gap-x-4 gap-y-2 text-[11px]" aria-label={t("serverUpdStages")}>
+                  {UPDATE_STEP_KEYS.map((key, index) => (
+                    <li
+                      key={key}
+                      aria-current={index === progress.step ? "step" : undefined}
+                      className={cn(
+                        "flex items-center gap-1",
+                        index === progress.step
+                          ? "bs-update-card-accent font-medium"
+                          : "text-[var(--text-secondary)]",
+                      )}
+                    >
+                      {index < (progress.step ?? 0) ? (
+                        <Check className="size-3 text-emerald-600" />
+                      ) : (
+                        <span className="size-1.5 rounded-full bg-current opacity-40" />
+                      )}
+                      {t(key)}
+                    </li>
+                  ))}
+                </ol>
+              ) : null}
+              <p className="mt-3 flex items-start gap-1.5 text-[11px] leading-4 text-[var(--text-secondary)]">
                 {serverReconnecting ? (
-                  <Wifi className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  <Wifi className="mt-px size-3 shrink-0" />
                 ) : (
-                  <ShieldCheck
-                    className="w-3.5 h-3.5 shrink-0"
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
+                  <ShieldCheck className="mt-px size-3 shrink-0" />
                 )}
-                <span>
-                  {serverReconnecting
-                    ? t("reconnecting")
-                    : serverUpdate?.safeToCloseDesktop
-                      ? t("settingsUpdatesServerSafeToClose")
-                      : t("updatesKeepScreenOpen")}
-                </span>
-              </div>
+                {serverReconnecting
+                  ? serverObservedAt === null
+                    ? t("serverUpdReconnectingAuto")
+                    : t("serverUpdReconnectingAt", {
+                        time: new Date(serverObservedAt).toLocaleTimeString(locale, {
+                          hour: "numeric",
+                          minute: "2-digit",
+                        }),
+                      })
+                  : serverUpdate?.safeToCloseDesktop
+                    ? t("serverUpdSafeToClose")
+                    : t("serverUpdKeepOpen")}
+              </p>
             </div>
-          )}
-        </SettingsGroup>
-      </section>
+          ) : null}
+        </div>
+      </SettingsGroup>
     </div>
   );
 }

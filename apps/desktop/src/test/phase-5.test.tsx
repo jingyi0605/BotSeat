@@ -248,6 +248,11 @@ function createMockBridge(overrides: Partial<HostBridge> = {}): HostBridge {
     }),
     desktopUpdateDownload: vi.fn().mockResolvedValue("0.2.0"),
     desktopUpdateInstall: vi.fn().mockResolvedValue(true),
+    desktopUpdateReleaseNotes: vi.fn().mockResolvedValue({
+      version: "0.2.0",
+      notes: "## Highlights\n- Liquid Glass improvements",
+      url: "https://github.com/jingyi0605/BotSeat/releases/tag/v0.2.0",
+    }),
     subscribeDesktopUpdateChanged: vi.fn().mockReturnValue(() => {}),
     tailscaleStatus: vi.fn().mockResolvedValue({
       ok: false,
@@ -1199,23 +1204,21 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
       />,
     );
 
-    const match = await screen.findByText("你的服务器与桌面端 0.1.0 匹配。");
+    expect(await screen.findByText("你的服务器与桌面端 0.1.0 匹配。")).toBeVisible();
     expect(screen.getByText("example.test:8787")).toBeVisible();
     expect(screen.getByText("服务器 0.1.0")).toBeVisible();
     expect(screen.getByText("桌面应用 0.1.0")).toBeVisible();
-    expect(screen.getByText("尚未检查更新")).toBeVisible();
+    expect(screen.getByText("检查是否有更新的桌面版本。")).toBeVisible();
+    // A matching server offers no update action, as in OutcomeGo.
+    expect(screen.queryByRole("button", { name: "更新" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
     expect(await screen.findByText("已是最新版本")).toBeVisible();
-    fireEvent.click(screen.getByRole("radio", { name: "开发版" }));
+    fireEvent.click(screen.getByRole("button", { name: "开发版" }));
     expect(bridge.desktopUpdateSetTrack).toHaveBeenCalledWith("beta");
-    expect(screen.queryByText("已是最新版本")).toBeNull();
-    await waitFor(() => expect(screen.getByRole("button", { name: "检查更新" })).toBeEnabled());
-    expect(screen.getByRole("radio", { name: "开发版" })).toBeChecked();
-
-    fireEvent.click(match);
-    fireEvent.click(screen.getByRole("button", { name: "触发服务端更新" }));
-    fireEvent.click(screen.getByRole("button", { name: "再次点击确认" }));
-    expect(await screen.findByTestId("server-update-progress")).toBeVisible();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "开发版" })).toHaveAttribute("aria-pressed", "true"),
+    );
+    expect(screen.getByText("除稳定版更新外，还会接收 beta.x 预发布版本。")).toBeVisible();
   });
 
   it("keeps required server actions visible and never reports a failed check as current", async () => {
@@ -1227,6 +1230,8 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
       status: "error",
       message: "Server update interrupted",
     });
+    vi.spyOn(api, "getBusyBots").mockResolvedValue({ bots: [] });
+    const trigger = vi.spyOn(api, "triggerSystemUpdate");
     const bridge = createMockBridge({
       desktopUpdateCheck: vi.fn().mockResolvedValue({
         currentVersion: "0.1.0",
@@ -1246,14 +1251,17 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
       />,
     );
 
-    expect(await screen.findByText("Update available: 0.1.0")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Update server" })).toBeEnabled();
+    expect(await screen.findByText("The server update failed. Try again.")).toBeVisible();
+    expect(screen.getByText("Server update interrupted")).toBeVisible();
+    const update = screen.getByRole("button", { name: "Update" });
+    expect(update).toBeEnabled();
+    fireEvent.click(update);
+    fireEvent.click(screen.getByRole("button", { name: "Click Again to Confirm: Update" }));
+    await waitFor(() => expect(trigger).toHaveBeenCalledWith("0.1.0"));
+
     fireEvent.click(screen.getByRole("button", { name: "Check for Updates" }));
-    expect(await screen.findByText(/Update service unreachable/)).toBeVisible();
-    expect(screen.getByText("Server update interrupted").closest('[role="alert"]')).toBeVisible();
-    const updates = screen.getByTestId("settings-updates-panel");
-    expect(updates.querySelector(".bs-settings-group .bs-banner")).toBeNull();
-    expect(screen.queryByText("Up to date")).toBeNull();
+    expect(await screen.findByText("The update service is currently unreachable.")).toBeVisible();
+    expect(screen.queryByText("You’re up to date")).toBeNull();
   });
 
   it("shows only the read-only connected server in enterprise web settings", async () => {
@@ -1266,10 +1274,10 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
         serverUrl="https://hub.example.test"
       />,
     );
-    expect(await screen.findByText("Update agent online")).toBeVisible();
-    expect(screen.getByText("Enterprise Read-Only")).toBeVisible();
-    expect(screen.queryByText("BotSeat updates")).toBeNull();
-    expect(screen.queryByRole("radiogroup")).toBeNull();
+    expect(await screen.findByText("Connected server")).toBeVisible();
+    expect(await screen.findByText("hub.example.test")).toBeVisible();
+    expect(screen.queryByText("BotSeat Updates")).toBeNull();
+    expect(screen.queryByText("Update channel")).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();
   });
 
@@ -1284,20 +1292,20 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
         bridge={bridge}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /Check for Updates/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Check for Updates/i }));
     await waitFor(() => {
-      expect(screen.getByText(/0\.2\.0/)).toBeTruthy();
-      expect(screen.getByRole("button", { name: /Download update/i })).toBeTruthy();
+      expect(screen.getByText("Desktop 0.2.0 is available")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Update desktop" })).toBeTruthy();
     });
     const updates = screen.getByTestId("settings-updates-panel");
     expect(updates.querySelectorAll(".bs-settings-group")).toHaveLength(2);
     expect(updates.querySelector(".bs-card, .bs-settings-group .bs-settings-group")).toBeNull();
-    const notesDetails = screen.getByTestId("desktop-release-notes-details");
-    expect(notesDetails).not.toHaveAttribute("open");
-    fireEvent.click(screen.getByText("View release notes"));
-    const notes = screen.getByText("Highlights").closest(".bs-markdown");
+    fireEvent.click(screen.getByRole("button", { name: "View release notes" }));
+    expect(await screen.findByText("Release notes")).toBeVisible();
+    expect(screen.getByText("Version 0.2.0")).toBeVisible();
+    const notes = (await screen.findByText("Highlights")).closest(".bs-markdown");
     expect(notes).toBeVisible();
-    expect(notes?.closest('[class*="rounded-"]')).toBeNull();
+    expect(bridge.desktopUpdateReleaseNotes).toHaveBeenCalledWith("0.2.0");
 
     const bytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
     render(<AssetActions fileName="report.pdf" bytes={bytes} locale="en-US" bridge={bridge} />);
@@ -1325,7 +1333,7 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     });
   });
 
-  it("shows only locale-matching release notes collapsed by default and keeps update actions visible even when configured is false", async () => {
+  it("shows only locale-matching release notes in the release notes dialog and keeps update actions visible even when configured is false", async () => {
     const bilingualNotes = [
       "## English",
       "### Highlights",
@@ -1333,13 +1341,13 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
       "",
       "---",
       "",
-      "## 中文",
-      "### 重点变更",
-      "- 中文更新要点",
+      "## \u4e2d\u6587",
+      "### \u91cd\u70b9\u53d8\u66f4",
+      "- \u4e2d\u6587\u66f4\u65b0\u8981\u70b9",
       "",
       "---",
       "",
-      "## Client Downloads / 客户端下载",
+      "## Client Downloads / \u5ba2\u6237\u7aef\u4e0b\u8f7d",
       "| Platform | Download |",
     ].join("\n");
 
@@ -1360,6 +1368,11 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
         notes: bilingualNotes,
         notesTruncated: false,
       }),
+      desktopUpdateReleaseNotes: vi.fn().mockResolvedValue({
+        version: "0.1.0-beta.5",
+        notes: bilingualNotes,
+        url: "https://github.com/jingyi0605/BotSeat/releases/tag/v0.1.0-beta.5",
+      }),
     });
 
     const { rerender } = render(
@@ -1374,14 +1387,12 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     await waitFor(() => expect(bridge.desktopUpdateStatus).toHaveBeenCalled());
     fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
     await waitFor(() => {
-      expect(screen.getByText(/发现新版本 0\.1\.0-beta\.5/)).toBeTruthy();
-      expect(screen.getByRole("button", { name: "下载更新" })).toBeTruthy();
+      expect(screen.getByText("桌面端 0.1.0-beta.5 可用")).toBeTruthy();
       expect(screen.getByRole("button", { name: "更新桌面端" })).toBeTruthy();
     });
 
-    const zhDetails = screen.getByTestId("desktop-release-notes-details");
-    expect(zhDetails).not.toHaveAttribute("open");
-    expect(screen.getByText("中文更新要点")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "查看更新内容" }));
+    expect(await screen.findByText("中文更新要点")).toBeInTheDocument();
     expect(screen.queryByText("English feature bullet")).toBeNull();
     expect(screen.queryByText(/Client Downloads/)).toBeNull();
 
@@ -1394,7 +1405,7 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
         bridge={bridge}
       />,
     );
-    expect(screen.getByText("English feature bullet")).toBeInTheDocument();
+    expect(await screen.findByText("English feature bullet")).toBeInTheDocument();
     expect(screen.queryByText("中文更新要点")).toBeNull();
   });
 

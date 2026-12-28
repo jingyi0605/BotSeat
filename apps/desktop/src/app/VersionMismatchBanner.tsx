@@ -4,7 +4,13 @@ import { AlertTriangle, Check, Copy, Download, RefreshCw } from "lucide-react";
 import { Button } from "../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../i18n";
 import type { WorkspaceApi } from "../lib/api-client";
-import type { HostBridge } from "../lib/host-bridge";
+import type { DesktopUpdateSnapshot, HostBridge } from "../lib/host-bridge";
+import {
+  checkDesktopUpdate,
+  localizeDesktopUpdateMessage,
+  requestDesktopUpdateRestart,
+  snapshotFromStatus,
+} from "../features/updates/desktopUpdate";
 import type { Locale } from "../lib/theme";
 import type { ServerUpdateView, SystemVersionView } from "../lib/types";
 import {
@@ -117,23 +123,31 @@ function DesktopVersionMismatchBanner({
     setActing(true);
     setFeedback(null);
     try {
+      setFeedback({ kind: "info", text: t("versionMismatchStarting") });
       if (compatibility === "client-update-required") {
-        if (!bridge.desktopUpdateCheck || !bridge.desktopUpdateInstall) {
+        if (!bridge.desktopUpdateStatus || !bridge.desktopUpdateDownload) {
           throw new Error(t("versionMismatchDesktopUpdaterUnavailable"));
         }
-        const preferredTrack =
-          sysVersion?.updateChannel === "beta" ? "beta" : "stable";
-        const check = await bridge.desktopUpdateCheck(preferredTrack);
-        if (check.failureKind) {
-          throw new Error(check.errorMessage || t("versionMismatchNoRelease"));
+        // The compatible release follows the server's update channel.
+        const preferredTrack = sysVersion?.updateChannel === "beta" ? "beta" : "stable";
+        let update: DesktopUpdateSnapshot | null = snapshotFromStatus(
+          await bridge.desktopUpdateStatus(),
+        );
+        if (update.status === "downloaded") {
+          requestDesktopUpdateRestart(update);
+          setFeedback({ kind: "info", text: t("versionMismatchUpdateStarted") });
+          return;
         }
-        if (!check.available) {
-          throw new Error(t("versionMismatchNoRelease"));
+        if (update.status !== "available" || update.track !== preferredTrack) {
+          update = await checkDesktopUpdate(bridge, preferredTrack);
         }
-        if (bridge.desktopUpdateDownload) {
-          await bridge.desktopUpdateDownload(preferredTrack);
+        if (update?.status !== "available") {
+          throw new Error(
+            localizeDesktopUpdateMessage(update?.message, locale) || t("versionMismatchNoRelease"),
+          );
         }
-        await bridge.desktopUpdateInstall(preferredTrack);
+        // The restart dialog opens by itself once the download finishes.
+        await bridge.desktopUpdateDownload(preferredTrack);
         setFeedback({ kind: "info", text: t("versionMismatchUpdateStarted") });
       } else if (canUpdateServer) {
         const next = await api.triggerSystemUpdate!(clientVersion ?? undefined);
@@ -148,9 +162,12 @@ function DesktopVersionMismatchBanner({
         setTimeout(() => setCopied(false), 3000);
       }
     } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
       setFeedback({
         kind: "error",
-        text: err instanceof Error ? err.message : String(err),
+        text: `${t("versionMismatchStartFailed")}${locale.startsWith("zh") ? "：" : ": "}${
+          detail || t("versionMismatchRetryFromSettings")
+        }`,
       });
     } finally {
       actingRef.current = false;
