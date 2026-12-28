@@ -15,6 +15,7 @@
     "windows": [
       {
         "label": "main",
+        "backgroundThrottling": "throttle",
         "title": "BotSeat",
         "width": 1320,
         "height": 840,

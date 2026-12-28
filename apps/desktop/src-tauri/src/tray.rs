@@ -363,6 +363,29 @@ fn create_macos_monochrome_template_icon() -> Image<'static> {
     Image::new_owned(rgba, SIZE, SIZE)
 }
 
+#[cfg(target_os = "macos")]
+fn unread_title(count: u32) -> String {
+    match count {
+        0 => String::new(),
+        n => n.to_string(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub fn tray_set_unread_count(
+    window: tauri::WebviewWindow,
+    count: u32,
+) -> crate::error::DesktopResult<()> {
+    crate::window::ensure_main_window(&window, "tray_set_unread_count")?;
+    if let Some(tray) = window.app_handle().tray_by_id(TRAY_ID) {
+        // On macOS None leaves the previous title in place. Clear it explicitly.
+        tray.set_title(Some(unread_title(count)))
+            .map_err(|err| crate::error::DesktopError::internal(err.to_string()))?;
+    }
+    Ok(())
+}
+
 pub fn init_system_tray(app: &AppHandle) {
     let (locale, stop_on_quit) = app
         .try_state::<PrefsStore>()
@@ -910,5 +933,13 @@ mod tests {
             cfg!(target_os = "macos")
         );
         assert!(should_hide_main_on_close(false, || true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn menu_bar_shows_exact_unread_count_and_clears_at_zero() {
+        assert_eq!(unread_title(1), "1");
+        assert_eq!(unread_title(123), "123");
+        assert_eq!(unread_title(0), "");
     }
 }
