@@ -4,8 +4,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
-#[cfg(target_os = "macos")]
-use tauri::image::Image;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
@@ -334,35 +332,6 @@ fn build_native_tray_menu(
     builder.build()
 }
 
-/// Generates a clean monochrome 18x18 RGBA template icon for the macOS menu bar
-/// so macOS automatically adapts tinting across light/dark wallpapers.
-#[cfg(target_os = "macos")]
-fn create_macos_monochrome_template_icon() -> Image<'static> {
-    const SIZE: u32 = 18;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            // Rounded square badge outline with crisp center dot
-            let in_outer = (2..=15).contains(&x) && (2..=15).contains(&y);
-            let corner = (x == 2 || x == 15) && (y == 2 || y == 15);
-            let on_border =
-                x == 2 || x == 3 || x == 14 || x == 15 || y == 2 || y == 3 || y == 14 || y == 15;
-            let in_center = (7..=10).contains(&x) && (7..=10).contains(&y);
-            let alpha = if (in_outer && !corner && on_border) || in_center {
-                255u8
-            } else {
-                0u8
-            };
-            let idx = ((y * SIZE + x) * 4) as usize;
-            rgba[idx] = 0;
-            rgba[idx + 1] = 0;
-            rgba[idx + 2] = 0;
-            rgba[idx + 3] = alpha;
-        }
-    }
-    Image::new_owned(rgba, SIZE, SIZE)
-}
-
 #[cfg(target_os = "macos")]
 fn unread_title(count: u32) -> String {
     match count {
@@ -448,7 +417,8 @@ pub fn init_system_tray(app: &AppHandle) {
     {
         builder = builder
             .show_menu_on_left_click(false)
-            .icon(create_macos_monochrome_template_icon())
+            // BotSeat PlanetMark at 2x. The eyes and ring gap stay transparent under system tinting.
+            .icon(tauri::include_image!("icons/menu-bar-template.png"))
             .icon_as_template(true);
     }
     #[cfg(not(target_os = "macos"))]
