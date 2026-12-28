@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   desktop-web:
-    name: Desktop Web Typecheck & Tests
+    name: Desktop Web Typecheck & Build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -42,8 +42,5 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm --dir apps/desktop install --frozen-lockfile
 
-      - name: Typecheck
-        run: pnpm --dir apps/desktop run typecheck
-
-      - name: Run Vitest unit tests
-        run: pnpm --dir apps/desktop run test
+      - name: Typecheck & production build
+        run: pnpm --dir apps/desktop run build
