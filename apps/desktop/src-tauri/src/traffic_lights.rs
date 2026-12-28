@@ -1,19 +1,27 @@
-//! Keeps the macOS traffic lights at the configured `trafficLightPosition`.
+//! Keeps the macOS traffic lights centered on the desktop title bar row.
 //!
-//! tao and wry apply the inset only from their views' `drawRect:`, which a layer-backed
-//! WKWebView covering the window rarely triggers. AppKit, meanwhile, re-lays out the title bar
-//! at its stock size on its own: for example when macOS shows or removes the purple "window is
-//! being shared" capsule during a screen capture, it shrinks the title bar container back to
-//! 32pt and moves the buttons to x = 9, without any frame-change notification and often
-//! without a following event. The lights then stayed out of line with the sidebar toolbar.
-//! A run-loop observer re-checks the layout at the end of each main run-loop pass, right
-//! before Core Animation commits, and restores it when AppKit moved it.
+//! tao and wry apply `trafficLightPosition` only from `drawRect:` by resizing
+//! `NSTitlebarContainerView` to `button_height + y` and setting each button's `origin.x`,
+//! leaving `origin.y` to AppKit's stock titlebar layout. That produces different vertical
+//! centers across macOS SDKs (e.g. 26pt on macOS 15 SDK vs 22pt on macOS 26 SDK for the
+//! same `y = 24`) and drifts whenever AppKit resets the titlebar (such as window resizes
+//! or the purple "window is being shared" capsule during screen capture). A run-loop
+//! observer re-checks the layout at the end of each main run-loop pass, right before Core
+//! Animation commits, and pins each button's vertical center to `center_y` points below
+//! the top edge of the window.
 
 use tauri::WebviewWindow;
 
-/// Pins `window`'s traffic lights at `(x, y)` (logical points, same meaning as Tauri's
-/// `trafficLightPosition`). No-op on non-macOS platforms.
-pub fn keep_traffic_lights_inset(window: &WebviewWindow, x: f64, y: f64) {
+/// Vertical center (in logical points from the top edge of the window) of the macOS
+/// desktop titlebar controls. Matches `--bs-titlebar-center: 22px` in
+/// `apps/desktop/src/styles/tokens.css`.
+pub const MACOS_TITLEBAR_CENTER_Y: f64 = 22.0;
+
+/// Pins `window`'s traffic lights horizontally at `x` (logical points, same meaning as
+/// Tauri's `trafficLightPosition.x`), keeps the titlebar container tall enough for `y`
+/// and `center_y`, and centers the buttons vertically at `center_y` points below the top
+/// edge of the window. No-op on non-macOS platforms.
+pub fn keep_traffic_lights_inset(window: &WebviewWindow, x: f64, y: f64, center_y: f64) {
     #[cfg(target_os = "macos")]
     {
         let win = window.clone();
@@ -28,14 +36,33 @@ pub fn keep_traffic_lights_inset(window: &WebviewWindow, x: f64, y: f64) {
             else {
                 return;
             };
-            macos::observe(ns_window, x, y);
+            macos::observe(ns_window, x, y, center_y);
         });
         if let Err(err) = result {
             tracing::warn!("Failed to schedule traffic light inset: {err}");
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (window, x, y);
+    let _ = (window, x, y, center_y);
+}
+
+/// Computes the titlebar container height matching tao's `close.height + y`, while
+/// ensuring enough vertical room so buttons centered at `center_y` are never clipped.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn target_container_height(close_height: f64, y: f64, center_y: f64) -> f64 {
+    let min_height = center_y + close_height / 2.0 + 4.0;
+    (close_height + y).max(min_height)
+}
+
+/// Computes the window-space `(bottom_y, top_y)` span of a button of height
+/// `button_height` whose vertical center sits `center_y` points below the top edge of a
+/// window of height `window_height` (AppKit window coordinates have `y = 0` at bottom).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn window_y_span_for_center(window_height: f64, center_y: f64, button_height: f64) -> (f64, f64) {
+    let half = button_height / 2.0;
+    let bottom_y = window_height - (center_y + half);
+    let top_y = window_height - (center_y - half);
+    (bottom_y, top_y)
 }
 
 #[cfg(target_os = "macos")]
@@ -48,11 +75,15 @@ mod macos {
     };
     use objc2_foundation::NSPoint;
 
+    use super::{target_container_height, window_y_span_for_center};
+
     const BUTTONS: [NSWindowButton; 3] = [
         NSWindowButton::CloseButton,
         NSWindowButton::MiniaturizeButton,
         NSWindowButton::ZoomButton,
     ];
+
+    const FALLBACK_BUTTON_SPACING: f64 = 20.0;
 
     /// After AppKit's display observer (1_999_000) and before the Core Animation commit
     /// (2_000_000), so a corrected layout lands in the same frame.
@@ -66,59 +97,81 @@ mod macos {
     }
 
     /// Same container geometry as tao's `inset_traffic_lights`: the title bar container
-    /// spans `button height + y` from the top of the window.
-    fn apply_container(window: &NSWindow, y: f64) {
+    /// spans `button height + y` (or enough to cover `center_y`) from the top of the window.
+    fn apply_container(window: &NSWindow, y: f64, center_y: f64) {
         let (Some(close), Some(container)) = (
             window.standardWindowButton(NSWindowButton::CloseButton),
             button_container(window),
         ) else {
             return;
         };
-        let height = close.frame().size.height + y;
+        let height = target_container_height(close.frame().size.height, y, center_y);
         let origin_y = window.frame().size.height - height;
         let mut frame = container.frame();
-        if (frame.size.height - height).abs() > 0.5 || (frame.origin.y - origin_y).abs() > 0.5 {
+        if (frame.size.height - height).abs() > 0.25 || (frame.origin.y - origin_y).abs() > 0.25 {
             frame.size.height = height;
             frame.origin.y = origin_y;
             container.setFrame(frame);
         }
     }
 
-    fn button_origins(window: &NSWindow) -> Option<[NSPoint; 3]> {
-        let mut origins = [NSPoint::new(0.0, 0.0); 3];
-        for (slot, kind) in origins.iter_mut().zip(BUTTONS) {
-            *slot = window.standardWindowButton(kind)?.frame().origin;
+    fn detect_spacing(window: &NSWindow) -> f64 {
+        let (Some(close), Some(mini)) = (
+            window.standardWindowButton(NSWindowButton::CloseButton),
+            window.standardWindowButton(NSWindowButton::MiniaturizeButton),
+        ) else {
+            return FALLBACK_BUTTON_SPACING;
+        };
+        let delta = mini.frame().origin.x - close.frame().origin.x;
+        if delta > 1.0 {
+            delta
+        } else {
+            FALLBACK_BUTTON_SPACING
         }
-        Some(origins)
     }
 
-    pub(super) fn observe(window: Retained<NSWindow>, x: f64, y: f64) {
-        // tao has already inset the lights while building the window. Remember where they
-        // ended up (x from the config, y from AppKit's layout in the enlarged title bar).
-        apply_container(&window, y);
-        let Some(mut wanted) = button_origins(&window) else {
-            return;
-        };
-        let spacing = wanted[1].x - wanted[0].x;
-        for (i, origin) in wanted.iter_mut().enumerate() {
-            origin.x = x + i as f64 * spacing;
+    /// Places each traffic light at `(x + i * spacing)` horizontally and vertically centered
+    /// at `center_y` points below the top edge of `window`, converting directly from window
+    /// coordinates into each button's superview so macOS SDK differences and flipped views
+    /// never shift the controls off the titlebar centerline.
+    fn apply_buttons(window: &NSWindow, x: f64, spacing: f64, center_y: f64) {
+        let window_height = window.frame().size.height;
+        for (i, kind) in BUTTONS.into_iter().enumerate() {
+            let Some(button) = window.standardWindowButton(kind) else {
+                continue;
+            };
+            // SAFETY: plain view-hierarchy read on the main thread.
+            let Some(superview) = (unsafe { button.superview() }) else {
+                continue;
+            };
+            let current = button.frame();
+            let target_x = x + i as f64 * spacing;
+            let (win_bottom_y, win_top_y) =
+                window_y_span_for_center(window_height, center_y, current.size.height);
+            let p_bottom =
+                superview.convertPoint_fromView(NSPoint::new(target_x, win_bottom_y), None);
+            let p_top = superview.convertPoint_fromView(NSPoint::new(target_x, win_top_y), None);
+            let target = NSPoint::new(p_bottom.x, p_bottom.y.min(p_top.y));
+            if (current.origin.x - target.x).abs() > 0.25
+                || (current.origin.y - target.y).abs() > 0.25
+            {
+                button.setFrameOrigin(target);
+            }
         }
+    }
+
+    pub(super) fn observe(window: Retained<NSWindow>, x: f64, y: f64, center_y: f64) {
+        let spacing = detect_spacing(&window);
+        apply_container(&window, y, center_y);
+        apply_buttons(&window, x, spacing, center_y);
 
         let block = RcBlock::new(move |_: *mut CFRunLoopObserver, _: CFRunLoopActivity| {
             // Full screen hosts the buttons in its own title bar; leave that layout alone.
             if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
                 return;
             }
-            apply_container(&window, y);
-            for (kind, origin) in BUTTONS.into_iter().zip(wanted) {
-                let Some(button) = window.standardWindowButton(kind) else {
-                    continue;
-                };
-                let current = button.frame().origin;
-                if (current.x - origin.x).abs() > 0.5 || (current.y - origin.y).abs() > 0.5 {
-                    button.setFrameOrigin(origin);
-                }
-            }
+            apply_container(&window, y, center_y);
+            apply_buttons(&window, x, spacing, center_y);
         });
         // SAFETY: the observer is added to the main run loop and its block only runs there.
         let observer = unsafe {
@@ -137,5 +190,40 @@ mod macos {
         let modes = unsafe { kCFRunLoopCommonModes };
         run_loop.add_observer(Some(&observer), modes);
         // The run loop retains the observer; the main window lives for the whole session.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MACOS_TITLEBAR_CENTER_Y, target_container_height, window_y_span_for_center};
+
+    #[test]
+    fn centers_traffic_lights_on_22pt_for_both_macos_15_and_26_button_heights() {
+        let window_h = 840.0;
+        // macOS 26 SDK: 14pt button, 38pt container
+        let container_26 = target_container_height(14.0, 24.0, MACOS_TITLEBAR_CENTER_Y);
+        assert_eq!(container_26, 38.0);
+        let (bottom_26, top_26) = window_y_span_for_center(window_h, MACOS_TITLEBAR_CENTER_Y, 14.0);
+        // Non-flipped titlebar view origin at window_h - container_26 = 802.0
+        let local_y_26 = bottom_26 - (window_h - container_26);
+        assert_eq!(local_y_26, 9.0);
+        assert_eq!(window_h - (bottom_26 + top_26) / 2.0, 22.0);
+
+        // macOS 15 SDK / compat mode: 16pt button, 40pt container
+        let container_15 = target_container_height(16.0, 24.0, MACOS_TITLEBAR_CENTER_Y);
+        assert_eq!(container_15, 40.0);
+        let (bottom_15, top_15) = window_y_span_for_center(window_h, MACOS_TITLEBAR_CENTER_Y, 16.0);
+        // Non-flipped titlebar view origin at window_h - container_15 = 800.0
+        let local_y_15 = bottom_15 - (window_h - container_15);
+        assert_eq!(local_y_15, 10.0);
+        assert_eq!(window_h - (bottom_15 + top_15) / 2.0, 22.0);
+    }
+
+    #[test]
+    fn container_height_never_clips_buttons_when_y_is_small() {
+        assert_eq!(
+            target_container_height(16.0, 8.0, MACOS_TITLEBAR_CENTER_Y),
+            34.0
+        );
     }
 }
