@@ -2744,7 +2744,7 @@
             "type": "boolean"
           },
           "name": {
-            "description": "Identifier of the secret requested when type is 'secret'.",
+            "description": "Target environment variable name for the secret when type is 'secret' (uppercase ASCII letters, digits, and '_', starting with a letter or '_', e.g. 'UNRAID_ROOT_PASSWORD'; lowercase names are normalized to uppercase and reserved runtime variables are rejected).",
             "type": "string"
           },
           "options": {

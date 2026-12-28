@@ -16,8 +16,9 @@ use botseat_core::bot::{
     resolve_bot_look,
 };
 use botseat_core::chat::{
-    SilentReplyResult, UserFormSpec, presentation_fallback_text, resolve_and_validate_presentation,
-    sanitize_silent_reply_text, validate_user_form_remap, validate_user_form_spec,
+    SilentReplyResult, UserFormSpec, normalize_process_secret_name, presentation_fallback_text,
+    resolve_and_validate_presentation, sanitize_silent_reply_text, validate_user_form_remap,
+    validate_user_form_spec,
 };
 use botseat_core::enums::{
     BotStatus, BotTodoStatus, ChannelKind, EnterpriseLifecycle, GroupMode, GroupTaskStatus,
@@ -3077,11 +3078,13 @@ pub async fn post_internal_tool_call(
                     super::delivery::send(&state, &bot, &ch, req.run_id, &req.arguments).await
                 }
                 "secret" => {
-                    let secret_name = req
+                    let raw_secret_name = req
                         .arguments
                         .get("name")
                         .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
                         .unwrap_or("SECRET_VALUE");
+                    let secret_name = normalize_process_secret_name(raw_secret_name)?;
                     let prompt = req
                         .arguments
                         .get("prompt")
@@ -3106,6 +3109,7 @@ pub async fn post_internal_tool_call(
                     state.wakeup.notify();
                     Ok(Json(json!({
                         "ok": true,
+                        "name": secret_name,
                         "message": msg,
                         "duplicate": dup,
                     })))

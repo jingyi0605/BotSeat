@@ -20,7 +20,7 @@ pub use presentation::{
     PresentationRoute, extract_place_references_from_plugin_json, presentation_fallback_text,
     resolve_and_validate_presentation,
 };
-pub use process_secrets::validate_process_secret_name;
+pub use process_secrets::{normalize_process_secret_name, validate_process_secret_name};
 pub use question::{
     QuestionCardState, QuestionDismissalReason, QuestionMutationOutcome, evaluate_question_dismiss,
     evaluate_question_response,
