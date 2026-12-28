@@ -107,6 +107,16 @@ describe("BotSeat Design System (Phase 0.2)", () => {
     const overlayBlock = componentsCss.match(/\.bs-dialog-overlay\s*\{[^}]*\}/)?.[0] ?? "";
     expect(overlayBlock).not.toMatch(/backdrop-filter/);
 
+    // Modal body must use auto flex-basis inside `height: fit-content` column flex dialogs
+    // so WebKit does not collapse modal bodies to padding-only height, while header/footer
+    // stay non-shrinking when the body overflows `max-height`.
+    const dialogBodyBlock = componentsCss.match(/\.bs-dialog-body\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(dialogBodyBlock).toMatch(/flex\s*:\s*1\s+1\s+auto/);
+    expect(dialogBodyBlock).toMatch(/min-height\s*:\s*0/);
+    expect(dialogBodyBlock).toMatch(/overflow-y\s*:\s*auto/);
+    const dialogFooterBlock = componentsCss.match(/\.bs-dialog-footer\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(dialogFooterBlock).toMatch(/flex-shrink\s*:\s*0/);
+
     // Sidebar footer blur layer must not combine backdrop-filter with mask-image
     // (Chromium/WebView2 on Windows drops backdrop-filter when masked).
     const sidebarFooterBlurBlock =
