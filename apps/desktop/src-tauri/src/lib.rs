@@ -129,7 +129,12 @@ pub fn run() {
                     .find(|w| w.label == window::MAIN_WINDOW_LABEL)
                     .and_then(|w| w.traffic_light_position.as_ref())
                 {
-                    traffic_lights::keep_traffic_lights_inset(&main_win, position.x, position.y);
+                    traffic_lights::keep_traffic_lights_inset(
+                        &main_win,
+                        position.x,
+                        position.y,
+                        traffic_lights::MACOS_TITLEBAR_CENTER_Y,
+                    );
                 }
                 // Honor `--minimized` autostart launch flag cleanly
                 if std::env::args().any(|a| a == "--minimized") {
