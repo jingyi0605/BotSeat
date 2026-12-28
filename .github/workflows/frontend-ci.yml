@@ -1,0 +1,46 @@
+name: Frontend CI
+
+on:
+  pull_request:
+    paths:
+      - "apps/desktop/src/**"
+      - "apps/desktop/public/**"
+      - "apps/desktop/*.html"
+      - "apps/desktop/package.json"
+      - "apps/desktop/pnpm-lock.yaml"
+      - "apps/desktop/tsconfig*.json"
+      - "apps/desktop/vite.config.*"
+      - "apps/desktop/vitest.config.*"
+      - ".github/workflows/frontend-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  desktop-web:
+    name: Desktop Web Typecheck & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.12.1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Typecheck & production build
+        run: pnpm --dir apps/desktop run build
