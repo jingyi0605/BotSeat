@@ -149,7 +149,8 @@ describe("Spec 016 Tasks 6.1 & 6.2 — Real server metadata mapping & typed card
     expect(sCard?.kind).toBe("secret_input");
     if (sCard?.kind === "secret_input") {
       expect(sCard.status).toBe("submitted");
-      expect(sCard.redactedReceipt).toContain("OPENAI_KEY");
+      expect(sCard.stored).toBe(true);
+      expect(sCard.secretName).toBe("OPENAI_KEY");
     }
 
     // 4. external-draft with cardState=unknown
@@ -260,7 +261,7 @@ describe("Spec 016 Tasks 6.1 & 6.2 — Real server metadata mapping & typed card
       />,
     );
     expect(screen.getByTestId("user-form-pending-host-fill")).toHaveTextContent(
-      "已提交，等待宿主填充",
+      "已收到你的信息，正在等待设备填入表单。",
     );
 
     // 2. user_form 409 conflict refreshes state instead of blind retry
@@ -391,5 +392,76 @@ describe("Spec 016 Tasks 6.1 & 6.2 — Real server metadata mapping & typed card
     );
     expect(screen.getByTestId("imessage-refresh-only-bar")).toBeInTheDocument();
     expect(screen.queryByTestId("imessage-send-btn")).toBeNull();
+  });
+});
+
+describe("Chat card translations", () => {
+  const mapCard = (meta: Record<string, unknown>) =>
+    mapMetadataToInteractiveCard(meta, "message", "bot", "bot-1")!;
+
+  it("translates a submission error in place without exposing sensitive details", async () => {
+    const card = mapCard({ type: "secret", secretRequest: { name: "API_KEY" } });
+    const submit = vi.fn().mockRejectedValue(new Error("test-value"));
+    const { rerender } = render(<ChatCardRenderer card={card} locale="zh-CN" onSubmitSecret={submit} />);
+    fireEvent.change(screen.getByPlaceholderText("请输入 API 密钥"), { target: { value: "test-value" } });
+    fireEvent.click(screen.getByRole("button", { name: "安全提交" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("未能提交");
+    rerender(<ChatCardRenderer card={card} locale="en-US" onSubmitSecret={submit} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t submit");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("test-value");
+  });
+
+  it.each(["unraid_root_password", "UNRAID_ROOT_PASSWORD"])(
+    "localizes %s without changing the submitted name or showing the value",
+    async (name) => {
+      const secretRequest = { name, prompt: "Prompt from the bot" };
+      const pending = mapCard({ type: "secret", secretRequest });
+      const submit = vi.fn().mockResolvedValue(undefined);
+      const { rerender } = render(
+        <ChatCardRenderer card={pending} locale="zh-CN" onSubmitSecret={submit} />,
+      );
+      expect(screen.getByText("Unraid root 密码")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "显示输入内容" })).toBeInTheDocument();
+      const input = screen.getByPlaceholderText("请输入密码");
+      fireEvent.change(input, { target: { value: "test-value" } });
+      rerender(<ChatCardRenderer card={pending} locale="en-US" onSubmitSecret={submit} />);
+      expect(screen.getByText("Unraid root password")).toBeInTheDocument();
+      expect(screen.getByPlaceholderText("Enter your password")).toHaveValue("test-value");
+      fireEvent.click(screen.getByRole("button", { name: "Submit securely" }));
+      expect(submit).toHaveBeenCalledWith({ name, value: "test-value", protected: true, botId: "bot-1" });
+      await waitFor(() => expect(input).toHaveValue(""));
+
+      const saved = mapCard({
+        type: "secret", secretRequest,
+        secretReceipt: { name: name.toUpperCase(), stored: true, value: "test-value" },
+      });
+      expect(JSON.stringify(saved)).not.toContain("test-value");
+      rerender(<ChatCardRenderer card={saved} locale="en-US" />);
+      expect(screen.getByText(/Saved securely/)).toBeInTheDocument();
+      rerender(<ChatCardRenderer card={saved} locale="zh-CN" />);
+      expect(screen.getByText(/已安全保存/)).toBeInTheDocument();
+      expect(screen.getByText("Prompt from the bot")).toBeInTheDocument();
+      expect(screen.getByTestId("card-secret-input")).not.toHaveTextContent(/unraid_root_password|stored|test-value/i);
+
+      const submitted = mapCard({ type: "secret", secretRequest, secretReceipt: { stored: false } });
+      rerender(<ChatCardRenderer card={submitted} locale="zh-CN" />);
+      expect(screen.getByTestId("card-secret-input")).not.toHaveTextContent(/保存|submitted/);
+      rerender(<ChatCardRenderer card={submitted} locale="en-US" />);
+      expect(screen.getByTestId("card-secret-input")).not.toHaveTextContent(/saved|stored/i);
+      expect(screen.getByText(/Submitted securely\./)).toBeInTheDocument();
+    },
+  );
+
+  it.each([
+    [{ type: "user-form", userForm: { fields: [{ id: "email" }, {}, { id: "ssh_private_key", secret: true }] } },
+      ["请填写表单", "邮箱地址", "第 2 项", "SSH 私钥"], ["Fill in the form", "Email address", "Field 2", "SSH private key"]],
+    [{ type: "question", widget: { options: ["A", "B"], multiSelect: true } },
+      ["可选择多项", "A", "B"], ["Select all that apply", "A", "B"]],
+  ] as const)("switches the labels for %o in place", (meta, zh, en) => {
+    const card = mapCard(meta);
+    const { rerender, container } = render(<ChatCardRenderer card={card} locale="zh-CN" />);
+    for (const text of zh) expect(container).toHaveTextContent(text);
+    rerender(<ChatCardRenderer card={card} locale="en-US" />);
+    for (const text of en) expect(container).toHaveTextContent(text);
   });
 });

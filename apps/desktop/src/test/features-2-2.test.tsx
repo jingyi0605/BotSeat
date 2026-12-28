@@ -37,7 +37,7 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
 
     // Wait for channel messages including external_draft approval card & secret_input card
     await screen.findByText(/即将通过 飞书项目群 发送外部消息/);
-    expect(screen.getByText(/安全凭据直交（不留明文）/)).toBeInTheDocument();
+    expect(screen.getByText(/ERP 供应商 API 令牌/)).toBeInTheDocument();
 
     // Verify Markdown bold & GFM table rendered cleanly (no raw "**" markers)
     const boldProgress = screen.getByText("78%", { selector: "strong" });
@@ -59,11 +59,11 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     // 2. Submit secret_input: verify real `/secret` payload transmits secretName + value,
     //    and plaintext is wiped immediately without appearing in DOM history
     const secretSpy = vi.spyOn(api, "submitChannelSecret");
-    const secretField = screen.getByPlaceholderText(/输入敏感令牌或密码/);
+    const secretField = screen.getByPlaceholderText(/请输入 API 令牌/);
     fireEvent.change(secretField, { target: { value: "super-secret-erp-token-9981" } });
     fireEvent.click(screen.getByRole("button", { name: "安全提交" }));
 
-    await screen.findByText(/ERP_VENDOR_API_TOKEN/);
+    await screen.findByText(/已安全保存/);
     expect(secretSpy).toHaveBeenCalledWith("chan-atlas", "msg-101b", {
       name: "ERP_VENDOR_API_TOKEN",
       value: "super-secret-erp-token-9981",
@@ -184,7 +184,7 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
 
     await screen.findByText(/多 Bot 接力中 · 当前：财务分析师 Ledger/);
     expect(screen.getByText(/本周五前完成星河 ERP 升级终验交付包/)).toBeInTheDocument();
-    expect(await screen.findByText(/人工登录接管（Computer Handoff）/)).toBeInTheDocument();
+    expect(await screen.findByText(/请在电脑上登录/)).toBeInTheDocument();
     expect(screen.getByText(/星河中心 T2 · 18F 作战室/)).toBeInTheDocument();
 
     // Stop active multi-Bot relay branch
@@ -196,8 +196,8 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     await screen.findByText(/你的选择：动用 10% 预备金/);
 
     // Complete computer handoff
-    fireEvent.click(screen.getByRole("button", { name: "我已完成登录，交回 Bot 继续" }));
-    await screen.findByText("已交回继续");
+    fireEvent.click(screen.getByRole("button", { name: "已登录，让机器人继续" }));
+    await screen.findByText("机器人已接手");
 
     // Verify 6th interactive card: user_form in chan-ledger
     rerender(
@@ -214,7 +214,7 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     );
     await screen.findByText("终验发票开具信息确认");
     fireEvent.click(screen.getByRole("button", { name: "提交表单" }));
-    expect((await screen.findAllByText(/已提交，等待宿主填充/)).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText(/已收到你的信息，正在等待设备填入表单。/)).length).toBeGreaterThan(0);
   });
 
   it("supports Outcome intake, contract approval, human-action receipt, evidence pre-approval and Decision Inbox", async () => {
@@ -511,7 +511,7 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
       );
 
       // Right-clicking inside an input inside a chat card must not open the message context menu
-      const secretField = screen.getByPlaceholderText(/输入敏感令牌或密码/);
+      const secretField = screen.getByPlaceholderText(/请输入 API 令牌/);
       fireEvent.contextMenu(secretField, { clientX: 120, clientY: 240 });
       expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     } finally {

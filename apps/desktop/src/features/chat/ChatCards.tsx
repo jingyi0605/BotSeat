@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import { Badge, Button, Card, Input, PasswordInput, Select, Textarea } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
-import { translateRich } from "../../i18n/rich";
+import { translateRich, type RichMessageKey } from "../../i18n/rich";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import type {
@@ -25,6 +25,7 @@ import type {
   ExternalDraftCardState,
   ExternalDraftContent,
 } from "../../lib/types";
+import { credentialLabels, formFieldLabel } from "./cardLabels";
 import { SharedTemplateCard } from "./SharedTemplateCard";
 
 export interface SecretSubmissionPayload {
@@ -69,11 +70,6 @@ function getErrorStatus(err: unknown): number | null {
   return null;
 }
 
-function getErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof Error && err.message) return err.message;
-  return fallback;
-}
-
 /**
  * Renders BotSeat conversational interactive cards (Spec 016 Tasks 6.1 & 6.2):
  * - `question`: single-select, multiSelect (`string[]`), free text, and dismiss
@@ -102,9 +98,10 @@ export function ChatCardRenderer({
   onRefreshWorkspace,
 }: ChatCardRendererProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
-  const tr = (key: Parameters<typeof translateRich>[1]) => translateRich(locale, key);
+  const tr = (key: RichMessageKey) => translateRich(locale, key);
   const [busy, setBusy] = useState(false);
-  const [errorText, setErrorText] = useState<string | null>(null);
+  const [error, setError] = useState<{ key: RichMessageKey; detail?: string } | null>(null);
+  const errorText = error && [tr(error.key), error.detail].filter(Boolean).join(" ");
 
   // Question state (single, multi, or free-text)
   const [selectedOption, setSelectedOption] = useState<string>(
@@ -136,7 +133,7 @@ export function ChatCardRenderer({
         ),
       );
     }
-    setErrorText(null);
+    setError(null);
   }, [card.cardId]);
 
   // Secret input state (plaintext wiped immediately on submit)
@@ -159,11 +156,11 @@ export function ChatCardRenderer({
 
   const runGuarded = async (fn: () => Promise<void>) => {
     setBusy(true);
-    setErrorText(null);
+    setError(null);
     try {
       await fn();
     } catch (err) {
-      setErrorText(getErrorMessage(err, "Request failed"));
+      setError({ key: "richRequestFailed", detail: err instanceof Error ? err.message : undefined });
     } finally {
       setBusy(false);
     }
@@ -664,7 +661,7 @@ export function ChatCardRenderer({
       : freeTextAnswer.trim();
 
     const formattedAnswer = Array.isArray(card.answer)
-      ? card.answer.join(", ")
+      ? card.answer.join(locale === "zh-CN" ? "、" : ", ")
       : card.answer;
 
     return (
@@ -674,7 +671,7 @@ export function ChatCardRenderer({
             <span className="bs-card-icon" data-tone="info">
               <HelpCircle strokeWidth={1.75} />
             </span>
-            <div className="text-h3 text-[var(--text-primary)]">{card.prompt}</div>
+            <div className="text-h3 text-[var(--text-primary)]">{card.prompt || t("cardQuestionTitle")}</div>
           </div>
           <Badge tone={card.status === "pending" ? "info" : "success"} dot>
             {card.status === "pending"
@@ -689,6 +686,7 @@ export function ChatCardRenderer({
           <>
             {hasOptions ? (
               <div className="flex flex-wrap gap-2">
+                {isMulti && <span className="text-caption">{t("cardQuestionMultiple")}</span>}
                 {card.options.map((opt) => {
                   const active = isMulti
                     ? selectedMulti.includes(opt)
@@ -747,7 +745,7 @@ export function ChatCardRenderer({
         ) : (
           <div className="text-body-sm text-[var(--text-secondary)]">
             {formattedAnswer
-              ? `${t("cardQuestionChoicePrefix")}${formattedAnswer}`
+              ? `${t(hasOptions ? "cardQuestionChoicePrefix" : "cardQuestionAnswer")}${formattedAnswer}`
               : t("cardQuestionDismissedText")}
           </div>
         )}
@@ -769,7 +767,7 @@ export function ChatCardRenderer({
             (typeof val === "string" && val.trim().length === 0) ||
             val === false;
           if (empty) {
-            setErrorText(tr("richFormRequiredHint"));
+            setError({ key: "richFormRequiredHint" });
             return;
           }
         }
@@ -788,7 +786,7 @@ export function ChatCardRenderer({
       }
 
       setBusy(true);
-      setErrorText(null);
+      setError(null);
       try {
         await onSubmitUserForm?.(payloadValues);
         // Never echo secret field values after submit
@@ -803,10 +801,15 @@ export function ChatCardRenderer({
         });
       } catch (err) {
         if (getErrorStatus(err) === 409) {
-          setErrorText(tr("richFormAlreadySubmitted"));
+          setError({ key: "richFormAlreadySubmitted" });
           await onRefreshCard?.();
         } else {
-          setErrorText(getErrorMessage(err, tr("richFormSubmitFailed")));
+          setError({
+            key: "richFormSubmitFailed",
+            detail: err instanceof Error && !card.fields.some((field) => field.secret || field.type === "password")
+              ? err.message
+              : undefined,
+          });
         }
       } finally {
         setBusy(false);
@@ -821,7 +824,7 @@ export function ChatCardRenderer({
               <FormInput strokeWidth={1.75} />
             </span>
             <div>
-              <div className="text-h3 text-[var(--text-primary)]">{card.title}</div>
+              <div className="text-h3 text-[var(--text-primary)]">{card.title || t("cardFormTitle")}</div>
               {(card.instruction || card.reason) && (
                 <div className="text-caption text-[var(--text-secondary)]">
                   {card.instruction || card.reason}
@@ -842,7 +845,7 @@ export function ChatCardRenderer({
             {card.status === "submitted"
               ? t("cardFormSubmitted")
               : card.status === "pending_host_fill"
-                ? tr("richFormPendingHostFill")
+                ? t("cardFormWaiting")
                 : t("cardFormPending")}
           </Badge>
         </div>
@@ -857,9 +860,10 @@ export function ChatCardRenderer({
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {card.fields.map((field) => {
+            {card.fields.map((field, index) => {
               const fid = field.id ?? field.key;
-              const fieldLabel = field.required ? `${field.label} *` : field.label;
+              const label = formFieldLabel(locale, field, index);
+              const fieldLabel = field.required ? `${label} *` : label;
               const rawVal = formValues[fid];
 
               if (field.secret || field.type === "password") {
@@ -867,6 +871,8 @@ export function ChatCardRenderer({
                   <PasswordInput
                     key={fid}
                     label={fieldLabel}
+                    showLabel={t("cardSecretShow")}
+                    hideLabel={t("cardSecretHide")}
                     placeholder={field.placeholder}
                     value={typeof rawVal === "string" ? rawVal : ""}
                     disabled={isLocked || disabled || busy}
@@ -905,7 +911,7 @@ export function ChatCardRenderer({
                       value={typeof rawVal === "string" ? rawVal : ""}
                       disabled={isLocked || disabled || busy}
                       options={[
-                        { value: "", label: "--" },
+                        { value: "", label: field.placeholder || t("cardFormSelect") },
                         ...field.options.map((opt) => ({ value: opt, label: opt })),
                       ]}
                       onValueChange={(nextVal) =>
@@ -980,10 +986,13 @@ export function ChatCardRenderer({
   }
 
   if (card.kind === "secret_input") {
+    const labels = credentialLabels(locale, card.secretName);
+    const title = card.title && card.title !== card.secretName ? card.title : labels.title;
+    const fieldLabel = card.fieldLabel && card.fieldLabel !== card.secretName ? card.fieldLabel : labels.label;
     const handleSecretSubmit = async () => {
       if (!secretValue.trim()) return;
       setBusy(true);
-      setErrorText(null);
+      setError(null);
       try {
         const valueToSend = secretValue;
         await onSubmitSecret?.({
@@ -993,8 +1002,8 @@ export function ChatCardRenderer({
           protected: card.protected ?? true,
         });
         setSecretValue("");
-      } catch (err) {
-        setErrorText(getErrorMessage(err, "Secret submission failed"));
+      } catch {
+        setError({ key: "richSecretFailed" });
       } finally {
         setBusy(false);
       }
@@ -1008,8 +1017,10 @@ export function ChatCardRenderer({
               <KeyRound strokeWidth={1.75} />
             </span>
             <div>
-              <div className="text-h3 text-[var(--text-primary)]">{card.title}</div>
-              <div className="text-caption text-[var(--text-secondary)]">{card.hint}</div>
+              <div className="text-h3 text-[var(--text-primary)] break-words">{title}</div>
+              {(card.hint || card.status === "pending") && (
+                <div className="text-caption text-[var(--text-secondary)]">{card.hint || t("cardSecretHint")}</div>
+              )}
             </div>
           </div>
           <Badge tone={card.status === "submitted" ? "success" : "danger"} dot>
@@ -1027,8 +1038,10 @@ export function ChatCardRenderer({
         {card.status === "pending" ? (
           <div className="flex flex-col sm:flex-row items-end gap-2">
             <PasswordInput
-              label={card.fieldLabel}
-              placeholder={t("cardSecretPlaceholder")}
+              label={fieldLabel}
+              showLabel={t("cardSecretShow")}
+              hideLabel={t("cardSecretHide")}
+              placeholder={labels.placeholder}
               value={secretValue}
               disabled={disabled || busy}
               onChange={(e) => setSecretValue(e.target.value)}
@@ -1046,7 +1059,7 @@ export function ChatCardRenderer({
         ) : (
           <div className="flex items-center gap-2 text-body-sm text-[var(--status-success-fg)]">
             <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-            <span>{card.redactedReceipt || t("cardSecretDefaultReceipt")}</span>
+            <span>{t(card.stored ? "cardSecretStored" : "cardSecretDefaultReceipt")}</span>
           </div>
         )}
       </Card>
@@ -1062,7 +1075,7 @@ export function ChatCardRenderer({
               <Monitor strokeWidth={1.75} />
             </span>
             <div>
-              <div className="text-h3 text-[var(--text-primary)]">{card.title}</div>
+              <div className="text-h3 text-[var(--text-primary)]">{card.title || t("cardHandoffTitle")}</div>
               <div className="text-caption text-[var(--text-secondary)]">{card.reason}</div>
             </div>
           </div>
@@ -1219,7 +1232,7 @@ export function ChatCardRenderer({
             <MapPin strokeWidth={1.75} />
           </span>
           <div>
-            <div className="text-h3 text-[var(--text-primary)]">{card.placeName}</div>
+            <div className="text-h3 text-[var(--text-primary)]">{card.placeName || t("cardLocationTitle")}</div>
             <div className="text-caption text-[var(--text-secondary)]">{card.address}</div>
           </div>
         </div>

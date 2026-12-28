@@ -339,9 +339,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
               secretName: "ERP_VENDOR_API_TOKEN",
               botId: "bot-atlas",
               protected: true,
-              title: "安全凭据直交（不留明文）",
-              hint: "密文仅直传给本次授权工具执行，绝不写入对话历史与日志。",
-              fieldLabel: "供应商对账 API Token",
+              hint: "",
               status: "pending",
             },
           },
@@ -399,9 +397,9 @@ export class DemoWorkspaceApi implements WorkspaceApi {
             card: {
               kind: "computer_handoff",
               cardId: "handoff-bank",
-              title: "人工登录接管（Computer Handoff）",
+              title: "",
               targetUrl: "https://finance.xinghe.internal/reconcile",
-              reason: "触发 UKey / 扫码二次验证，完成后点「我已完成，交回 Bot」继续执行。",
+              reason: "请使用 UKey 或扫码完成验证，再让机器人继续。",
               status: "waiting_human",
             },
           },
@@ -1915,7 +1913,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     if (msg?.card && msg.card.kind === "secret_input") {
       // Security invariant: accept value over direct /secret channel, discard plaintext immediately
       msg.card.status = "submitted";
-      msg.card.redactedReceipt = `${payload.name} · encrypted & stored in vault (no plaintext in history)`;
+      msg.card.stored = true;
     }
     return structuredClone(snap);
   }
