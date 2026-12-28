@@ -2,7 +2,7 @@ name: CLI Installer & Release Scripts
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
     paths:
       - "crates/botseat-cli/**"
       - "deploy/compose.yaml"
@@ -22,6 +22,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: cli-installer-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   installer-regression:

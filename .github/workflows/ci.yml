@@ -4,6 +4,22 @@ on:
   push:
     branches: [main]
   pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "deny.toml"
+      - "apps/desktop/src-tauri/**"
+      - "apps/desktop/package.json"
+      - "apps/mobile/pubspec.yaml"
+      - "services/pi-model-bridge/package.json"
+      - "deploy/compose.yaml"
+      - "engine-assets/**"
+      - "THIRD-PARTY-NOTICES"
+      - "scripts/release/**"
+      - "scripts/test-db.sh"
+      - ".github/workflows/ci.yml"
   workflow_call:
   workflow_dispatch:
 
