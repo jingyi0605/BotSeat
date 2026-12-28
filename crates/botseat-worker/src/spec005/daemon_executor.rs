@@ -1726,6 +1726,26 @@ impl CustomToolHandler for ChannelSendToUserHandler {
             .await
             .map(|opt| opt.map(ToolExecutionOutput::text))
     }
+
+    async fn resolve_process_secrets_env(
+        &self,
+        _cfg: &AgentTurnConfig,
+    ) -> BTreeMap<String, String> {
+        let Some(client) = &self.internal_client else {
+            return BTreeMap::new();
+        };
+        match client.read_process_secrets(&self.internal_ctx).await {
+            Ok(env) => env,
+            Err(err) => {
+                tracing::warn!(
+                    bot_id = %self.internal_ctx.bot_id,
+                    error = %err,
+                    "Failed loading process secrets for sandbox Shell env injection"
+                );
+                BTreeMap::new()
+            }
+        }
+    }
 }
 
 fn is_allowed_connector_transfer_sandbox_path(path: &str) -> bool {

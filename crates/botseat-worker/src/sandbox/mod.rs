@@ -478,6 +478,7 @@ pub(crate) async fn read_binary_via_shell_fallback<D: SandboxExecutionDriver + ?
                 timeout_ms: Some(20_000),
                 channel_id: None,
                 title: None,
+                env: std::collections::BTreeMap::new(),
             },
         )
         .await?;
@@ -588,6 +589,7 @@ pub(crate) async fn write_binary_via_shell_fallback<D: SandboxExecutionDriver + 
                     timeout_ms: Some(20_000),
                     channel_id: None,
                     title: None,
+                    env: std::collections::BTreeMap::new(),
                 },
             )
             .await?;

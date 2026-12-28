@@ -543,7 +543,7 @@ async fn post_sandbox_exec(
     );
     match state
         .shells
-        .run_command_with_context(
+        .run_command_with_env(
             req.bot_id,
             req.run_id,
             req.channel_id,
@@ -551,6 +551,7 @@ async fn post_sandbox_exec(
             req.title,
             cwd,
             timeout,
+            req.env,
         )
         .await
     {
