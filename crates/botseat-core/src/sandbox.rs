@@ -108,6 +108,10 @@ pub struct SandboxExecRequest {
     pub channel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Ephemeral process-secret environment variables injected into the spawned shell process
+    /// strictly in memory (never persisted to shell receipts, events, or logs).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// Result returned by a sandbox command execution.

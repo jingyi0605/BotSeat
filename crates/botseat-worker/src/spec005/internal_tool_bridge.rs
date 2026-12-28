@@ -1148,6 +1148,35 @@ impl InternalToolsHttpClient {
         Ok((out, sha_header))
     }
 
+    /// Read decrypted `process_secrets` (`ENV_NAME -> value`) for the active bot strictly in
+    /// memory via `ReadProcessSecrets` for sandbox `Shell` env injection. Never log or persist
+    /// the returned values.
+    pub async fn read_process_secrets(
+        &self,
+        ctx: &InternalToolTurnContext,
+    ) -> Result<BTreeMap<String, String>, CoreError> {
+        let raw = self
+            .call_tool(ctx, "ReadProcessSecrets", &json!({}))
+            .await?;
+        let parsed: Value = serde_json::from_str(&raw).map_err(|_| {
+            CoreError::unavailable(
+                "process_secrets_invalid_response",
+                "Invalid JSON from ReadProcessSecrets",
+            )
+        })?;
+        let mut out = BTreeMap::new();
+        if let Some(env_obj) = parsed.get("env").and_then(Value::as_object) {
+            for (k, v) in env_obj {
+                if let Some(val) = v.as_str()
+                    && let Ok(valid_name) = botseat_core::chat::validate_process_secret_name(k)
+                {
+                    out.insert(valid_name, val.to_owned());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Resolve opaque `$BOTSEAT_CREDENTIAL_*` secure-fill references strictly in memory from
     /// `botseat-server` (`POST /api/internal/secure-fill/resolve`). Never logs or persists values.
     pub async fn resolve_secure_fill(

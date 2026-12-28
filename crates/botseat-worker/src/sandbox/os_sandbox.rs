@@ -285,10 +285,16 @@ impl SandboxExecutionDriver for OsSandboxDriver {
 
         let cwd = self.resolve_cwd(&ws, req.cwd.as_deref())?;
         let policy = self.build_policy(&ws);
+        let mut extra_env = BTreeMap::new();
+        for (k, v) in &req.env {
+            if let Ok(valid_key) = botseat_core::chat::validate_process_secret_name(k) {
+                extra_env.insert(valid_key, v.clone());
+            }
+        }
         let spec = OsSandboxSpawnSpec {
             command: req.command.clone(),
             cwd: Some(cwd),
-            extra_env: BTreeMap::new(),
+            extra_env,
             policy,
         };
 
@@ -1042,6 +1048,7 @@ mod tests {
                     timeout_ms: Some(5_000),
                     channel_id: Some("ch-1".to_owned()),
                     title: None,
+                    env: BTreeMap::new(),
                 },
             )
             .await
@@ -1067,6 +1074,7 @@ mod tests {
                     timeout_ms: Some(100),
                     channel_id: Some("ch-1".to_owned()),
                     title: Some("slow-build".to_owned()),
+                    env: BTreeMap::new(),
                 },
             )
             .await

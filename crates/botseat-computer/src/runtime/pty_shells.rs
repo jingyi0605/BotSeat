@@ -472,6 +472,33 @@ impl PtyShellManager {
         cwd: Option<PathBuf>,
         inline_timeout: Duration,
     ) -> Result<ShellExecResult, String> {
+        self.run_command_with_env(
+            bot_id,
+            run_id,
+            channel_id,
+            command,
+            title,
+            cwd,
+            inline_timeout,
+            std::collections::BTreeMap::new(),
+        )
+        .await
+    }
+
+    /// Execute a command inside a real PTY with ephemeral validated environment variables injected
+    /// strictly into the spawned child process (NEVER stored in `ShellEntry`, receipts, or logs).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_command_with_env(
+        &self,
+        bot_id: String,
+        run_id: Option<String>,
+        channel_id: Option<String>,
+        command: String,
+        title: Option<String>,
+        cwd: Option<PathBuf>,
+        inline_timeout: Duration,
+        env: std::collections::BTreeMap<String, String>,
+    ) -> Result<ShellExecResult, String> {
         let shell_id = format!("sh-{}", Uuid::now_v7());
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -488,6 +515,11 @@ impl PtyShellManager {
         cmd.arg(&command);
         if let Some(dir) = cwd {
             cmd.cwd(dir);
+        }
+        for (k, v) in env {
+            if let Ok(valid_key) = botseat_core::chat::validate_process_secret_name(&k) {
+                cmd.env(valid_key, v);
+            }
         }
 
         let mut child = pair
@@ -1136,5 +1168,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(orphan_check.status, "stopped");
+    }
+
+    #[tokio::test]
+    async fn run_command_with_env_injects_validated_secrets_without_persisting_to_receipt() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("shell-jobs");
+        let mgr = PtyShellManager::open(dir.clone()).unwrap();
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "UNRAID_ROOT_PASSWORD".to_owned(),
+            "TopSecretPass9988!".to_owned(),
+        );
+        // Reserved system env var must be silently ignored
+        env.insert("LD_PRELOAD".to_owned(), "/tmp/evil.so".to_owned());
+
+        let res = mgr
+            .run_command_with_env(
+                "bot-1".into(),
+                Some("run-sec".into()),
+                None,
+                r#"if [ "$UNRAID_ROOT_PASSWORD" = "TopSecretPass9988!" ] && [ -z "$LD_PRELOAD" ]; then echo ENV_OK; else echo ENV_BAD; fi"#.into(),
+                Some("check-secret-env".into()),
+                None,
+                Duration::from_secs(5),
+                env,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status, "completed");
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.output.contains("ENV_OK"), "got: {}", res.output);
+
+        // Verify zero secret plaintext persisted in any receipt file on disk
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let content = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            assert!(
+                !content.contains("TopSecretPass9988!"),
+                "Receipt file leaked secret plaintext!"
+            );
+        }
     }
 }

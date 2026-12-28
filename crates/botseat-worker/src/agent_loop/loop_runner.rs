@@ -801,6 +801,16 @@ pub trait CustomToolHandler: Send + Sync {
             .await
             .map(|opt| opt.map(ToolExecutionOutput::text))
     }
+
+    /// Optional decrypted `process_secrets` (`ENV_NAME -> value`) injected strictly in memory
+    /// into sandbox `Shell` execution (never persisted to `run_items`, receipts, or logs, and
+    /// scrubbed from `Shell` / `AwaitShell` output). Defaults to empty.
+    async fn resolve_process_secrets_env(
+        &self,
+        _cfg: &AgentTurnConfig,
+    ) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1931,7 +1941,13 @@ impl NativeAgentLoop {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
 
-                let resp = self
+                let process_env = if let Some(handler) = &self.custom_tools {
+                    handler.resolve_process_secrets_env(cfg).await
+                } else {
+                    BTreeMap::new()
+                };
+
+                let mut resp = match self
                     .sandbox
                     .execute_command(
                         handle,
@@ -1943,9 +1959,19 @@ impl NativeAgentLoop {
                             timeout_ms,
                             channel_id: cfg.channel_id.clone(),
                             title: title.clone(),
+                            env: process_env.clone(),
                         },
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err) => return Err(scrub_core_error(err, &process_env)),
+                };
+
+                if !process_env.is_empty() {
+                    resp.stdout = scrub_process_secrets_text(&resp.stdout, &process_env);
+                    resp.stderr = scrub_process_secrets_text(&resp.stderr, &process_env);
+                }
 
                 let is_bg = matches!(resp.status.as_str(), "running" | "background");
                 if is_bg && let Some(ref sid) = resp.shell_id {
@@ -2064,15 +2090,32 @@ impl NativeAgentLoop {
                     block_until_ms: Some(block_ms),
                     pattern,
                 };
-                let resp = tokio::select! {
+                let process_env = if let Some(handler) = &self.custom_tools {
+                    handler.resolve_process_secrets_env(cfg).await
+                } else {
+                    BTreeMap::new()
+                };
+                let mut resp = tokio::select! {
                     _ = cancel.cancelled() => {
                         return Err(CoreError::unavailable(
                             "await_shell_cancelled",
                             "AwaitShell was interrupted before completion",
                         ));
                     }
-                    res = self.sandbox.await_shell(handle, &await_req) => res?,
+                    res = self.sandbox.await_shell(handle, &await_req) => match res {
+                        Ok(r) => r,
+                        Err(err) => return Err(scrub_core_error(err, &process_env)),
+                    },
                 };
+                if !process_env.is_empty() {
+                    resp.output = scrub_process_secrets_text(&resp.output, &process_env);
+                    resp.error = resp
+                        .error
+                        .map(|e| scrub_process_secrets_text(&e, &process_env));
+                    resp.regex_match = resp
+                        .regex_match
+                        .map(|m| scrub_process_secrets_text(&m, &process_env));
+                }
 
                 if matches!(resp.status.as_str(), "completed" | "failed" | "stopped") {
                     self.mark_background_shell_awaited(
@@ -2725,6 +2768,64 @@ fn is_length_finish_reason(reason: Option<&str>) -> bool {
     )
 }
 
+/// Scrub decrypted `process_secrets` values (length >= 4, raw and base64 variants) from sandbox
+/// `Shell` / `AwaitShell` outputs or errors so secrets injected into child processes never leak
+/// back into LLM context, `run_items`, or chat history.
+fn scrub_process_secrets_text(text: &str, secrets: &BTreeMap<String, String>) -> String {
+    if text.is_empty() || secrets.is_empty() {
+        return text.to_owned();
+    }
+    let mut variants: Vec<String> = Vec::new();
+    let mut push_unique = |cand: String| {
+        if cand.len() >= 4 && !variants.contains(&cand) {
+            variants.push(cand);
+        }
+    };
+    for val in secrets.values() {
+        if val.len() < 4 {
+            continue;
+        }
+        push_unique(val.clone());
+        push_unique(B64.encode(val.as_bytes()));
+        push_unique(base64::engine::general_purpose::STANDARD_NO_PAD.encode(val.as_bytes()));
+        push_unique(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(val.as_bytes()));
+    }
+    if variants.is_empty() {
+        return text.to_owned();
+    }
+    variants.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let mut out = text.to_owned();
+    for v in &variants {
+        out = out.replace(v, "[REDACTED]");
+    }
+    out
+}
+
+fn scrub_core_error(err: CoreError, secrets: &BTreeMap<String, String>) -> CoreError {
+    if secrets.is_empty() {
+        return err;
+    }
+    let scrub = |m: String| scrub_process_secrets_text(&m, secrets);
+    match err {
+        CoreError::Validation { code, message, .. } => CoreError::validation(code, scrub(message)),
+        CoreError::Unauthorized { code, message, .. } => {
+            CoreError::unauthorized(code, scrub(message))
+        }
+        CoreError::Forbidden { code, message, .. } => CoreError::forbidden(code, scrub(message)),
+        CoreError::NotFound { code, message, .. } => CoreError::not_found(code, scrub(message)),
+        CoreError::Conflict { code, message, .. } => CoreError::conflict(code, scrub(message)),
+        CoreError::Unprocessable { code, message, .. } => {
+            CoreError::unprocessable(code, scrub(message))
+        }
+        CoreError::UpgradeRequired { code, message, .. } => {
+            CoreError::upgrade_required(code, scrub(message))
+        }
+        CoreError::Unavailable { code, message, .. } => {
+            CoreError::unavailable(code, scrub(message))
+        }
+    }
+}
+
 #[cfg(test)]
 mod avatar_vision_tests {
     use super::*;
@@ -3346,5 +3447,23 @@ mod avatar_vision_tests {
         assert!(msgs[0].images.is_empty());
         assert!(msgs[1].images.is_empty());
         assert!(msgs[2..].iter().all(|m| m.images.len() == 1));
+    }
+
+    #[test]
+    fn scrub_process_secrets_text_redacts_raw_and_base64_values() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "UNRAID_ROOT_PASSWORD".to_owned(),
+            "MyUnraidPass#2026".to_owned(),
+        );
+        env.insert("SHORT_IGNORED".to_owned(), "ok".to_owned());
+
+        let b64 = B64.encode(b"MyUnraidPass#2026");
+        let raw = format!("status=ok pwd=MyUnraidPass#2026 encoded={b64}");
+        let scrubbed = scrub_process_secrets_text(&raw, &env);
+        assert!(!scrubbed.contains("MyUnraidPass#2026"));
+        assert!(!scrubbed.contains(&b64));
+        assert!(scrubbed.contains("status=ok"));
+        assert_eq!(scrubbed.matches("[REDACTED]").count(), 2);
     }
 }
