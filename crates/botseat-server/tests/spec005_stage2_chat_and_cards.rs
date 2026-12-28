@@ -604,6 +604,65 @@ async fn stage2_user_forms_process_secrets_zero_plaintext_and_presentation_refer
         .await;
     assert_eq!(bad_sec.status(), StatusCode::BAD_REQUEST);
 
+    let bad_card_req = app
+        .send(internal_tool_req(json!({
+            "toolName": "SendToUser",
+            "botId": bot_id,
+            "channelId": dm_id,
+            "arguments": {
+                "type": "secret",
+                "name": "ld_preload",
+                "prompt": "Should be rejected"
+            }
+        })))
+        .await;
+    assert_eq!(bad_card_req.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response_json(bad_card_req).await["error"]["code"],
+        "process_secret_name_invalid"
+    );
+
+    // Lowercase secret name in SendToUser(type='secret') is normalized to uppercase POSIX env var
+    let lower_secret_card = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "SendToUser",
+            "botId": bot_id,
+            "channelId": dm_id,
+            "arguments": {
+                "type": "secret",
+                "name": "unraid_root_password",
+                "prompt": "Enter Unraid root password"
+            }
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(lower_secret_card["name"], "UNRAID_ROOT_PASSWORD");
+    assert_eq!(
+        lower_secret_card["message"]["metadata"]["secretRequest"]["name"],
+        "UNRAID_ROOT_PASSWORD"
+    );
+    let lower_secret_mid = lower_secret_card["message"]["id"].as_str().unwrap();
+
+    // Legacy cards submitting lowercase `name` also normalize cleanly to uppercase on `/secret`
+    let unraid_secret_val = "unraid-SUPER-SECRET-XYZ999";
+    let lower_sec_resp = app
+        .send(json_req(
+            "POST",
+            &format!("/api/v0/channel-messages/{lower_secret_mid}/secret"),
+            json!({
+                "name": "unraid_root_password",
+                "value": unraid_secret_val,
+                "botId": bot_id,
+                "protected": true
+            }),
+        ))
+        .await;
+    assert_eq!(lower_sec_resp.status(), StatusCode::ACCEPTED);
+    let lower_sec_body = response_json(lower_sec_resp).await;
+    assert_eq!(lower_sec_body["name"], "UNRAID_ROOT_PASSWORD");
+    assert_eq!(lower_sec_body["stored"], true);
+
     // Assert ZERO plaintext leakage across `channel_messages` AND `events`!
     let leaked_in_msgs: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM channel_messages WHERE content LIKE '%998877%' OR metadata::text LIKE '%998877%' OR content LIKE '%XYZ999%' OR metadata::text LIKE '%XYZ999%'",
@@ -680,6 +739,7 @@ async fn stage2_user_forms_process_secrets_zero_plaintext_and_presentation_refer
     )
     .await;
     assert_eq!(read_sec["env"]["VENDOR_API_TOKEN"], secret_val);
+    assert_eq!(read_sec["env"]["UNRAID_ROOT_PASSWORD"], unraid_secret_val);
 
     // 3. Presentation card resolving plugin JSON place/route index from `run_items` (`FP-032`)
     let run_id = Uuid::now_v7();

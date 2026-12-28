@@ -934,7 +934,7 @@ impl JobHandler for BotWakeQueueHandler {
                     self.process_subagent_job(sid).await?;
                 }
             }
-            "user_turn" | "question_answered" => {
+            "user_turn" | "question_answered" | "secret_submitted" => {
                 let bot_id = job
                     .payload
                     .get("botId")

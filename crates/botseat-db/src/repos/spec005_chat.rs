@@ -1691,18 +1691,20 @@ impl Spec005ChatRepo {
 
         if let Some(mid) = card_message_id
             && let Some(row) = sqlx::query(
-                "SELECT channel_id, metadata FROM channel_messages WHERE id = $1 FOR UPDATE",
+                "SELECT channel_id, sender_bot_id, metadata FROM channel_messages WHERE id = $1 FOR UPDATE",
             )
             .bind(mid)
             .fetch_optional(&mut *tx)
             .await?
         {
             let ch_id: Uuid = row.try_get("channel_id")?;
+            let sender_bot_id: Option<Uuid> = row.try_get("sender_bot_id")?;
             let mut meta = row
                 .try_get::<Value, _>("metadata")?
                 .as_object()
                 .cloned()
                 .unwrap_or_default();
+            let stored_at = Utc::now();
             // Redacted receipt ONLY — plaintext value NEVER stored in channel_messages or events!
             meta.insert(
                 "secretReceipt".to_owned(),
@@ -1710,7 +1712,7 @@ impl Spec005ChatRepo {
                     "name": name,
                     "stored": true,
                     "protected": protected,
-                    "storedAt": Utc::now(),
+                    "storedAt": stored_at,
                 }),
             );
             sqlx::query(
@@ -1735,6 +1737,42 @@ impl Spec005ChatRepo {
                 },
             )
             .await?;
+
+            // Atomically enqueue `BotWake` (`kind = "secret_submitted"`) inside the same
+            // transaction so the requesting bot immediately resumes its task with the stored
+            // process secret (ZERO plaintext in job payload!).
+            let wake_bot_id = match bot_id.or(sender_bot_id) {
+                Some(bid) => Some(bid),
+                None => {
+                    sqlx::query_scalar::<_, Uuid>(
+                        "SELECT bot_id FROM channel_members WHERE channel_id = $1 ORDER BY ordinal ASC LIMIT 1",
+                    )
+                    .bind(ch_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                }
+            };
+            if let Some(wake_bot_id) = wake_bot_id {
+                let mut wake_job = EnqueueJob::new(
+                    JobQueueName::BotWake,
+                    json!({
+                        "kind": "secret_submitted",
+                        "channelId": ch_id,
+                        "messageId": mid,
+                        "botId": wake_bot_id,
+                        "secretName": name,
+                        "replacePrompt": true,
+                        "prompt": format!(
+                            "<system_reminder>\nThe user has securely submitted secret `{name}` via the encrypted secret card. Its value is encrypted in process secrets (never shown in chat or logs) and is automatically injected as environment variable `${name}` in your sandbox `Shell` commands. Do not ask the user for `{name}` again and never print or echo its plaintext value; continue your task directly using `${name}`.\n</system_reminder>"
+                        ),
+                    }),
+                );
+                wake_job.dedupe_key = Some(format!(
+                    "secret-submitted:{mid}:{}",
+                    stored_at.timestamp_millis()
+                ));
+                let _ = JobQueueRepo::enqueue_in_tx(&mut tx, &wake_job).await?;
+            }
         }
 
         tx.commit().await?;

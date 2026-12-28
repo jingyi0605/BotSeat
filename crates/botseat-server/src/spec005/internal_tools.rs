@@ -6088,7 +6088,7 @@ pub async fn post_internal_tool_call(
             let observable: Vec<Value> = page
                 .into_iter()
                 .map(|m| {
-                    let text: String = if m.content.chars().count() > 2000 {
+                    let mut text: String = if m.content.chars().count() > 2000 {
                         let head: String = m.content.chars().take(1200).collect();
                         let tail: String = m
                             .content
@@ -6103,14 +6103,35 @@ pub async fn post_internal_tool_call(
                     } else {
                         m.content
                     };
-                    json!({
+                    let secret_receipt = m
+                        .metadata
+                        .get("secretReceipt")
+                        .and_then(Value::as_object)
+                        .filter(|r| r.get("stored").and_then(Value::as_bool) == Some(true))
+                        .and_then(|r| r.get("name").and_then(Value::as_str))
+                        .map(|name| {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&format!(
+                                "[Secret submitted: {name} is securely stored and injected as ${name} in sandbox Shell commands]"
+                            ));
+                            json!({ "name": name, "stored": true })
+                        });
+                    let mut row = json!({
                         "id": m.id,
                         "sequence": m.sequence,
                         "senderKind": m.sender_kind.as_str(),
                         "senderBotId": m.sender_bot_id,
                         "content": text,
                         "createdAt": m.created_at,
-                    })
+                    });
+                    if let Some(receipt) = secret_receipt
+                        && let Some(obj) = row.as_object_mut()
+                    {
+                        obj.insert("secretReceipt".to_owned(), receipt);
+                    }
+                    row
                 })
                 .collect();
             Ok(Json(json!({
