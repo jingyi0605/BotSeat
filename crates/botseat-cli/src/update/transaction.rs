@@ -298,7 +298,7 @@ pub async fn run_update_frontend(
         )?;
 
         let job_id = Uuid::new_v4().to_string();
-        let exe = std::env::current_exe().map_err(|e| {
+        let exe = crate::process::current_exe_path().map_err(|e| {
             CliError::unknown(format!("Cannot resolve current botseat binary: {e}"))
         })?;
 
@@ -528,7 +528,7 @@ pub async fn run_update_worker(
         if promote_env
             .get("BOTSEAT_CLI_UPDATE_TARGET")
             .is_none_or(|s| s.trim().is_empty())
-            && let Ok(cur_exe) = std::env::current_exe()
+            && let Ok(cur_exe) = crate::process::current_exe_path()
         {
             promote_env.insert(
                 "BOTSEAT_CLI_UPDATE_TARGET".to_owned(),
