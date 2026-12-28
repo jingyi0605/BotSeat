@@ -10,7 +10,7 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use botseat_core::chat::{
-    UserFormReceiptStatus, UserFormSpec, parse_user_form_receipt, validate_process_secret_name,
+    UserFormReceiptStatus, UserFormSpec, normalize_process_secret_name, parse_user_form_receipt,
     validate_user_form_spec,
 };
 use botseat_core::enums::{
@@ -1489,7 +1489,7 @@ pub async fn post_message_secret(
     Path(message_id): Path<Uuid>,
     Json(req): Json<SubmitProcessSecretRequest>,
 ) -> ApiResult<Response> {
-    let valid_name = validate_process_secret_name(&req.name)?;
+    let valid_name = normalize_process_secret_name(&req.name)?;
     if req.value.is_empty() {
         return Err(ApiError::bad_request(
             "invalid_request",

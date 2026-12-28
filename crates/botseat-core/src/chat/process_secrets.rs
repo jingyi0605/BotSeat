@@ -92,6 +92,36 @@ pub fn validate_process_secret_name(raw: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_owned())
 }
 
+/// Normalize a caller-provided secret identifier into a canonical POSIX environment variable name
+/// (trimming whitespace, mapping `-`, `.`, and ASCII whitespace runs to `_`, and uppercasing ASCII
+/// letters), then validate it with [`validate_process_secret_name`].
+pub fn normalize_process_secret_name(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    let mut normalized = String::with_capacity(trimmed.len());
+    let mut prev_sep = false;
+    for c in trimmed.chars() {
+        if c == '-' || c == '.' || c.is_ascii_whitespace() {
+            if !prev_sep {
+                normalized.push('_');
+                prev_sep = true;
+            }
+        } else {
+            normalized.push(c.to_ascii_uppercase());
+            prev_sep = c == '_';
+        }
+    }
+    if !normalized.is_empty()
+        && normalized.chars().all(|c| c == '_')
+        && trimmed.chars().any(|c| c != '_')
+    {
+        return Err(CoreError::validation(
+            "process_secret_name_invalid",
+            "Secret env var name must contain at least one ASCII letter or digit",
+        ));
+    }
+    validate_process_secret_name(&normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,6 +151,45 @@ mod tests {
             assert!(
                 validate_process_secret_name(bad).is_err(),
                 "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_common_secret_names_while_preserving_security_guards() {
+        assert_eq!(
+            normalize_process_secret_name("unraid_root_password").unwrap(),
+            "UNRAID_ROOT_PASSWORD"
+        );
+        assert_eq!(
+            normalize_process_secret_name("  unraid-root.password  ").unwrap(),
+            "UNRAID_ROOT_PASSWORD"
+        );
+        assert_eq!(
+            normalize_process_secret_name("Unraid  Root--Password 2").unwrap(),
+            "UNRAID_ROOT_PASSWORD_2"
+        );
+        assert_eq!(
+            normalize_process_secret_name("_private_token").unwrap(),
+            "_PRIVATE_TOKEN"
+        );
+        for bad in [
+            "",
+            "   ",
+            "---",
+            " . - ",
+            "1starts_digit",
+            "path",
+            "ld_preload",
+            "ld-preload",
+            "botseat_auth_secret",
+            "database-url",
+            "bad$char",
+            "中文密码",
+        ] {
+            assert!(
+                normalize_process_secret_name(bad).is_err(),
+                "expected '{bad}' to be rejected after normalization"
             );
         }
     }

@@ -594,7 +594,7 @@ async fn stage2_user_forms_process_secrets_zero_plaintext_and_presentation_refer
         .await;
     assert_eq!(sec_resp.status(), StatusCode::ACCEPTED);
 
-    // Invalid system env var rejected
+    // Invalid system env var rejected (uppercase & lowercase)
     let bad_sec = app
         .send(json_req(
             "POST",
@@ -620,6 +620,54 @@ async fn stage2_user_forms_process_secrets_zero_plaintext_and_presentation_refer
     .await
     .unwrap();
     assert_eq!(leaked_in_events, 0);
+
+    // Submitting a secret card atomically enqueues a `secret_submitted` BotWake job with ZERO plaintext!
+    let wake_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT payload->>'secretName', payload::text FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'secret_submitted' AND payload->>'messageId' = $1",
+    )
+    .bind(lower_secret_mid)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        wake_rows.len(),
+        1,
+        "Exactly 1 `secret_submitted` BotWake job must be enqueued for the secret card submission"
+    );
+    assert_eq!(wake_rows[0].0, "UNRAID_ROOT_PASSWORD");
+    assert!(
+        !wake_rows[0].1.contains("XYZ999") && !wake_rows[0].1.contains(unraid_secret_val),
+        "BotWake payload must NEVER contain plaintext secret values"
+    );
+
+    // ReadTranscript surfaces redacted secretReceipt status (ZERO plaintext) so the bot knows the card was submitted
+    let transcript = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "ReadTranscript",
+            "botId": bot_id,
+            "channelId": dm_id,
+            "arguments": { "limit": 20 }
+        })))
+        .await,
+    )
+    .await;
+    let transcript_rows = transcript["rows"].as_array().unwrap();
+    let secret_row = transcript_rows
+        .iter()
+        .find(|r| r["id"].as_str() == Some(lower_secret_mid))
+        .expect("secret card message must appear in ReadTranscript");
+    assert_eq!(secret_row["secretReceipt"]["name"], "UNRAID_ROOT_PASSWORD");
+    assert_eq!(secret_row["secretReceipt"]["stored"], true);
+    assert!(
+        secret_row["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("UNRAID_ROOT_PASSWORD")
+    );
+    assert!(
+        !transcript.to_string().contains("XYZ999"),
+        "ReadTranscript must NEVER contain plaintext secret values"
+    );
 
     // Runtime tool ReadProcessSecrets decrypts cleanly from `71 process_secrets`
     let read_sec = response_json(
