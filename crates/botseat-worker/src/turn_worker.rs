@@ -878,6 +878,7 @@ impl JobHandler for BotWakeMultiplexHandler {
                 | "subagent_run"
                 | "user_turn"
                 | "question_answered"
+                | "secret_submitted"
                 | "imessage_send_settled"
                 | "shell_completion"
                 | "voice_digest_silent"

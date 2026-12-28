@@ -507,6 +507,17 @@ impl DaemonBotRunExecutor {
                     content.push_str(&format!("[Attached files: {}]", summaries.join(", ")));
                 }
             }
+            if let Some(receipt) = metadata.get("secretReceipt").and_then(Value::as_object)
+                && receipt.get("stored").and_then(Value::as_bool) == Some(true)
+                && let Some(secret_name) = receipt.get("name").and_then(Value::as_str)
+            {
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str(&format!(
+                    "[Secret submitted: {secret_name} is securely stored and injected as ${secret_name} in sandbox Shell commands]"
+                ));
+            }
             let is_peer = sender == "agent"
                 && peer_view_bot_id.is_some()
                 && sender_bot_id.is_some()
