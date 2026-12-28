@@ -98,6 +98,7 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
       existingLive?.pushAndShare.setOnDeepLinkHandler(_handleWarmDeepLink);
       return;
     }
+    _controller.startAppUpdateChecks();
     final live = LiveBackendService(controller: _controller);
     _liveService = live;
     LiveBackendService.attach(_controller, live);
@@ -198,6 +199,7 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
       // Persist any pending debounced composer drafts before suspension or exit.
       unawaited(ChatDraftStore.instance.flush());
     }
+    if (state == AppLifecycleState.resumed) unawaited(_controller.appUpdates.checkIfDue());
     final live = _liveService ?? LiveBackendService.maybeOf(_controller);
     if (live == null || !_controller.isLive) return;
     final isForeground = state == AppLifecycleState.resumed;

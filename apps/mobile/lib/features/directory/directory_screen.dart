@@ -1,6 +1,10 @@
+import 'dart:async';
+
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/conversation/conversation_layout_store.dart';
+import 'package:botseat_mobile/features/settings/settings_screen.dart' show showAppUpdatesSheet;
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
+import 'package:botseat_mobile/features/updates/update_indicator.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
@@ -22,6 +26,9 @@ class DirectoryScreen extends StatefulWidget {
 
 class _DirectoryScreenState extends State<DirectoryScreen> {
   final ScrollController _scroll = ScrollController();
+
+  /// Tip key of the update bubble the user dismissed; a changed key shows it again.
+  String? _dismissedUpdateTipKey;
   final Set<String> _collapsedSectionIds = <String>{};
 
   @override
@@ -112,6 +119,21 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
                   ),
                   Positioned(top: 0, left: 0, right: 0, child: _buildTopBar(context, controller)),
                   Positioned(left: 0, right: 0, bottom: 0, child: _buildBottomBar(context, controller)),
+                  if (controller.updateIndicator.hasAnyUpdate &&
+                      _dismissedUpdateTipKey != controller.updateIndicator.tipKey)
+                    Positioned(
+                      left: BotSeatMetrics.barSideInset,
+                      bottom: MediaQuery.paddingOf(context).bottom +
+                          BotSeatMetrics.bottomBarSafeGap +
+                          BotSeatMetrics.bottomBarHeight +
+                          2,
+                      child: _DirectoryUpdateTipBubble(
+                        key: const ValueKey<String>('directory-update-tip'),
+                        indicator: controller.updateIndicator,
+                        onPressed: () => unawaited(showAppUpdatesSheet(context)),
+                        onDismiss: () => setState(() => _dismissedUpdateTipKey = controller.updateIndicator.tipKey),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -291,10 +313,17 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
         Expanded(
           child: Align(
             alignment: Alignment.centerLeft,
-            child: _DirectoryAccountCapsule(
-              key: const ValueKey<String>('directory-settings'),
-              controller: controller,
-              onPressed: () => _push(AppRoutes.settings),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Flexible(
+                  child: _DirectoryAccountCapsule(
+                    key: const ValueKey<String>('directory-settings'),
+                    controller: controller,
+                    onPressed: () => _push(AppRoutes.settings),
+                  ),
+                ),
+              ],
             ),
           ),
         ),
@@ -573,6 +602,119 @@ class _MiniProgress extends StatelessWidget {
   }
 }
 
+/// Dismissable tip above the bottom bar, pointing at the account capsule's update dot.
+/// Mirrors OutcomeGo's `SettingsUpdateTipBubble`: icon + tip label + close button.
+class _DirectoryUpdateTipBubble extends StatelessWidget {
+  const _DirectoryUpdateTipBubble({
+    super.key,
+    required this.indicator,
+    required this.onPressed,
+    required this.onDismiss,
+  });
+
+  final UpdateIndicatorState indicator;
+  final VoidCallback onPressed;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = BotSeatTheme.of(context);
+    final p = theme.palette;
+    final s = S.of(context);
+    final accent = indicator.isUpdating ? p.link : p.danger;
+    final label = indicator.tipLabel(isZh: s.isZh);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        LiquidGlassSurface(
+          tier: GlassTier.floating,
+          height: 34,
+          debugLabel: 'directory-update-tip',
+          padding: const EdgeInsets.only(left: 10, right: 4),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: onPressed,
+                child: Semantics(
+                  button: true,
+                  label: label,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Container(
+                        width: 18,
+                        height: 18,
+                        decoration: BoxDecoration(color: accent.withValues(alpha: 0.16), shape: BoxShape.circle),
+                        child: Icon(BotSeatIcons.arrowUp, size: 12, color: accent),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        label,
+                        key: const ValueKey<String>('directory-update-tip-label'),
+                        maxLines: 1,
+                        style: theme.typography.caption.copyWith(
+                          fontSize: 12,
+                          height: 1.1,
+                          fontWeight: FontWeight.w600,
+                          color: p.text,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              GestureDetector(
+                key: const ValueKey<String>('directory-update-tip-dismiss'),
+                behavior: HitTestBehavior.opaque,
+                onTap: onDismiss,
+                child: Semantics(
+                  button: true,
+                  label: s.tr('关闭更新提示', 'Dismiss update tip'),
+                  child: SizedBox(
+                    width: 28,
+                    height: 34,
+                    child: Center(child: Icon(BotSeatIcons.close, size: 13, color: p.muted)),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        // Pointer centered over the 34px avatar (6px capsule padding + 17px - half the 10px tip).
+        Padding(
+          padding: const EdgeInsets.only(left: 18),
+          child: CustomPaint(
+            size: const Size(10, 6),
+            painter: _TipPointerPainter(color: p.surface),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _TipPointerPainter extends CustomPainter {
+  const _TipPointerPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = Path()
+      ..moveTo(0, 0)
+      ..lineTo(size.width, 0)
+      ..lineTo(size.width / 2, size.height)
+      ..close();
+    canvas.drawPath(path, Paint()..color = color);
+  }
+
+  @override
+  bool shouldRepaint(_TipPointerPainter oldDelegate) => oldDelegate.color != color;
+}
+
 /// Desktop-aligned bottom-left account capsule (avatar + status dot + username
 /// + space label) replacing the standalone settings gear button.
 class _DirectoryAccountCapsule extends StatelessWidget {
@@ -586,6 +728,7 @@ class _DirectoryAccountCapsule extends StatelessWidget {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
     final s = S.of(context);
+    final indicator = controller.updateIndicator;
     final user = controller.user;
     final activeSpace = controller.activeSpace;
     final displayName = user?.displayName.trim().isNotEmpty == true
@@ -599,7 +742,9 @@ class _DirectoryAccountCapsule extends StatelessWidget {
 
     return GlassPressable(
       onPressed: onPressed,
-      semanticLabel: '${s.settings} · $displayName',
+      semanticLabel: indicator.hasAnyUpdate
+          ? '${s.settings} · $displayName, ${indicator.tipLabel(isZh: s.isZh)}'
+          : '${s.settings} · $displayName',
       pressedScale: 0.97,
       builder: (context, boost) => LiquidGlassSurface(
         tier: GlassTier.floating,
@@ -635,6 +780,21 @@ class _DirectoryAccountCapsule extends StatelessWidget {
                       ),
                     ),
                   ),
+                  if (indicator.hasAnyUpdate)
+                    Positioned(
+                      right: -2,
+                      top: -2,
+                      child: Container(
+                        key: const ValueKey<String>('directory-update-dot'),
+                        width: 11,
+                        height: 11,
+                        decoration: BoxDecoration(
+                          color: indicator.isUpdating ? p.link : p.danger,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: p.background, width: 1.5),
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),

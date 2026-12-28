@@ -39,6 +39,19 @@ class AppUpdateBridge(
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "getAppVersion" -> {
+                runCatching {
+                    val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
+                    val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        info.longVersionCode
+                    } else {
+                        @Suppress("DEPRECATION")
+                        info.versionCode.toLong()
+                    }
+                    mapOf("versionName" to (info.versionName ?: ""), "versionCode" to code)
+                }.onSuccess { result.success(it) }
+                    .onFailure { result.error("version_unavailable", it.message, null) }
+            }
             "canInstallApk" -> {
                 val allowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
                     activity.packageManager.canRequestPackageInstalls()

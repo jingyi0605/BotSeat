@@ -1099,6 +1099,7 @@ class AppSettingsValues {
     this.tokenThisMonthLabel = '4.2M',
     this.serverVersion = '0.1.0-beta.2',
     this.serverUpdateVersion,
+    this.serverUpdating = false,
     this.updateChannel = 'stable',
     this.appVersion = '0.1.0-beta.2 (68)',
     this.botNotifications = true,
@@ -1125,6 +1126,7 @@ class AppSettingsValues {
         tokenThisMonthLabel = '—',
         serverVersion = '—',
         serverUpdateVersion = null,
+        serverUpdating = false,
         updateChannel = 'stable',
         appVersion = '0.1.0-beta.2 (68)',
         botNotifications = true,
@@ -1148,6 +1150,9 @@ class AppSettingsValues {
   final String tokenThisMonthLabel;
   final String serverVersion;
   final String? serverUpdateVersion;
+
+  /// True while the connected server reports an update in progress.
+  final bool serverUpdating;
   final String updateChannel;
   final String appVersion;
   final bool botNotifications;
@@ -1171,8 +1176,10 @@ class AppSettingsValues {
     String? realtimeVoiceLabel,
     int? webSearchProviders,
     String? tokenThisMonthLabel,
+    String? appVersion,
     String? serverVersion,
     String? serverUpdateVersion,
+    bool? serverUpdating,
     String? updateChannel,
     bool clearServerUpdateVersion = false,
     bool? botNotifications,
@@ -1198,8 +1205,9 @@ class AppSettingsValues {
       tokenThisMonthLabel: tokenThisMonthLabel ?? this.tokenThisMonthLabel,
       serverVersion: serverVersion ?? this.serverVersion,
       serverUpdateVersion: clearServerUpdateVersion ? null : (serverUpdateVersion ?? this.serverUpdateVersion),
+      serverUpdating: serverUpdating ?? this.serverUpdating,
       updateChannel: updateChannel ?? this.updateChannel,
-      appVersion: appVersion,
+      appVersion: appVersion ?? this.appVersion,
       botNotifications: botNotifications ?? this.botNotifications,
       botMessageNotifyLevel: botMessageNotifyLevel ?? this.botMessageNotifyLevel,
       streamReplies: streamReplies ?? this.streamReplies,

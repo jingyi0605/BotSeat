@@ -2,6 +2,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../design_system/bot_avatar.dart';
+import '../features/updates/app_update_service.dart';
+import '../features/updates/update_indicator.dart';
 import '../design_system/glass_quality_controller.dart';
 import '../design_system/haptics.dart';
 import '../design_system/theme_tokens.dart';
@@ -25,7 +27,9 @@ class AppController extends ChangeNotifier {
     bool reduceGlass = false,
     ConnectionMode connectionMode = ConnectionMode.preview,
     bool signedIn = true,
+    MobileAppUpdateService? appUpdates,
   })  : _themePreference = themePreference,
+        appUpdates = appUpdates ?? MobileAppUpdateService(),
         _accent = accent,
         _hapticsEnabled = hapticsEnabled,
         _connectionMode = connectionMode,
@@ -63,10 +67,46 @@ class AppController extends ChangeNotifier {
     Haptics.instance.enabled = hapticsEnabled;
     localeController.addListener(notifyListeners);
     glassQuality.addListener(notifyListeners);
+    this.appUpdates.addListener(_onAppUpdatesChanged);
   }
+
+  String? _appUpdateSignature;
+
+  /// Rebuilds app-wide listeners only when the visible update answer changes,
+  /// not on every download progress tick.
+  void _onAppUpdatesChanged() {
+    final next = updateIndicator.tipKey;
+    if (next == _appUpdateSignature) return;
+    _appUpdateSignature = next;
+    notifyListeners();
+  }
+
+  /// Aggregated app + server update indicator for the lower-left dot, tip bubble and
+  /// the Settings entry.
+  UpdateIndicatorState get updateIndicator => computeUpdateIndicator(
+        appUpdates: appUpdates,
+        settings: _settings,
+        serverConnected: isLive && !isEnterprise,
+      );
 
   /// Locale lives in its own notifier so string-only rebuilds stay cheap.
   final AppLocaleController localeController;
+
+  /// Android client update state shared by the lower-left tag and the Updates sheet.
+  final MobileAppUpdateService appUpdates;
+
+  /// Starts background client update checks (Android only; no-op elsewhere).
+  void startAppUpdateChecks() {
+    appUpdates.start(
+      channel: () => _settings.updateChannel,
+      fallbackVersion: () => _settings.appVersion,
+      onInstalledVersion: (version) {
+        if (_settings.appVersion != version) {
+          updateSettings((cur) => cur.copyWith(appVersion: version));
+        }
+      },
+    );
+  }
 
   /// User-controlled inputs of the glass quality decision.
   final GlassQualityController glassQuality;
@@ -619,6 +659,8 @@ class AppController extends ChangeNotifier {
     glassQuality.removeListener(notifyListeners);
     localeController.dispose();
     glassQuality.dispose();
+    appUpdates.removeListener(_onAppUpdatesChanged);
+    appUpdates.dispose();
     super.dispose();
   }
 }
