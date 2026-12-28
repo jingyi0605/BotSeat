@@ -525,13 +525,40 @@ export interface BackgroundPrefsView {
   stopServiceOnQuit: boolean;
 }
 
-export interface DesktopUpdateChangedEvent {
-  phase: string;
-  version?: string | null;
-  downloadedBytes: number;
-  totalBytes?: number | null;
-  failureKind?: string | null;
-  errorMessage?: string | null;
+export type DesktopUpdateFailureKind =
+  | "service-unavailable"
+  | "feed-http-status"
+  | "feed-malformed"
+  | "signature-invalid"
+  | "download-failed"
+  | "apply-unsupported"
+  | "unknown";
+
+/** The desktop updater state the host publishes on every change (`desktop-update:changed`). */
+export interface DesktopUpdateSnapshot {
+  currentVersion: string;
+  latestVersion: string | null;
+  status:
+    | "idle"
+    | "checking"
+    | "up-to-date"
+    | "available"
+    | "downloading"
+    | "downloaded"
+    | "installing"
+    | "error";
+  progress: number | null;
+  message: string | null;
+  failureKind: DesktopUpdateFailureKind | null;
+  track: "stable" | "beta";
+}
+
+export interface DesktopReleaseNotesView {
+  version: string;
+  /** Markdown as published on the release, or null when the release has no notes. */
+  notes: string | null;
+  notesTruncated?: boolean;
+  url: string;
 }
 
 export interface PluginOAuthCallbackEvent {
@@ -570,6 +597,13 @@ export interface DesktopUpdateStatusView {
   track: "stable" | "beta";
   configured: boolean;
   endpoint?: string | null;
+  downloadedVersion?: string | null;
+  /** Latest successful check (background or manual) recorded by the native updater. */
+  lastCheck?: DesktopUpdateCheckView | null;
+  /** Unix epoch milliseconds of `lastCheck`. */
+  lastCheckedAt?: number | null;
+  /** Current updater state; older hosts omit it. */
+  snapshot?: DesktopUpdateSnapshot;
 }
 
 export interface DesktopUpdateCheckView {
@@ -923,7 +957,8 @@ export interface HostBridge {
   desktopUpdateCheck?(trackOverride?: "stable" | "beta"): Promise<DesktopUpdateCheckView>;
   desktopUpdateDownload?(trackOverride?: "stable" | "beta"): Promise<string | null>;
   desktopUpdateInstall?(trackOverride?: "stable" | "beta"): Promise<boolean>;
-  subscribeDesktopUpdateChanged?(cb: (event: DesktopUpdateChangedEvent) => void): () => void;
+  desktopUpdateReleaseNotes?(version: string): Promise<DesktopReleaseNotesView | null>;
+  subscribeDesktopUpdateChanged?(cb: (snapshot: DesktopUpdateSnapshot) => void): () => void;
   tailscaleStatus?(serverUrl: string): Promise<CliCommandOutcome>;
   tailscaleEnable?(serverUrl: string, httpsPort?: number): Promise<CliCommandOutcome>;
   tailscaleDisable?(serverUrl: string): Promise<CliCommandOutcome>;
@@ -1871,11 +1906,16 @@ export const hostBridge: HostBridge = {
     return invoke<boolean>("desktop_update_install", { trackOverride });
   },
 
+  async desktopUpdateReleaseNotes(version: string): Promise<DesktopReleaseNotesView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<DesktopReleaseNotesView | null>("desktop_update_release_notes", { version });
+  },
+
   subscribeDesktopUpdateChanged(cb): () => void {
     if (!isTauriDesktop()) return () => {};
     let disposed = false;
     let unsub: (() => void) | null = null;
-    void listen<DesktopUpdateChangedEvent>("desktop-update:changed", (ev) => {
+    void listen<DesktopUpdateSnapshot>("desktop-update:changed", (ev) => {
       if (!disposed) cb(ev.payload);
     }).then((u) => {
       if (disposed) u();

@@ -6,6 +6,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -72,6 +73,12 @@ import {
 import { translate, type AppMessageKey } from "../i18n";
 import { ChatView } from "../features/chat/ChatView";
 import type { DeepLinkRouteEvent } from "../lib/host-bridge";
+import { useAccountMenuUpdate } from "../features/updates/desktopUpdate";
+import {
+  DesktopUpdateBadge,
+  DesktopUpdateCard,
+  DesktopUpdateDialog,
+} from "../features/updates/DesktopUpdateNotice";
 import { readPersonalSpaceName, usePersonalSpaceName } from "../lib/space-names";
 import { QuickCapture } from "../features/outcomes/QuickCapture";
 import { useGoalBadge } from "../features/outcomes/useGoalBadge";
@@ -1145,6 +1152,9 @@ export function WorkspaceShell({
   const [featureSettingsSeq, setFeatureSettingsSeq] = useState(0);
   const [deepLinkSettingsTab, setDeepLinkSettingsTab] = useState<SettingsTabId | null>(null);
   const [deepLinkSettingsPanel, setDeepLinkSettingsPanel] = useState<string | null>(null);
+  const desktopUpdatesEnabled = bridge.isDesktop && !isHostedWeb;
+  const desktopUpdate = useAccountMenuUpdate(bridge, desktopUpdatesEnabled, locale);
+  const desktopUpdateDescriptionId = useId();
   const [trayNoticeOpen, setTrayNoticeOpen] = useState(false);
   const [createBotOpen, setCreateBotOpen] = useState(false);
   const [newBotName, setNewBotName] = useState("");
@@ -2102,13 +2112,14 @@ export function WorkspaceShell({
             data-connect-expanded={connectExpanded ? "true" : undefined}
           >
             <div className="bs-sidebar-footer-bar">
-              <DropdownMenu>
+              <DropdownMenu open={desktopUpdate.menuOpen} onOpenChange={desktopUpdate.onOpenChange}>
                 <DropdownMenuTrigger asChild>
                   <button
                     type="button"
                     data-testid="sidebar-account-trigger"
                     aria-label={accountDisplayName}
-                    title={accountDisplayName}
+                    aria-describedby={desktopUpdate.hasUpdate ? desktopUpdateDescriptionId : undefined}
+                    data-account-update={desktopUpdate.hasUpdate || undefined}
                     className="bs-sidebar-account-btn bs-glass-capsule bs-touch-target"
                   >
                     <span className="bs-sidebar-account-avatar">
@@ -2129,9 +2140,21 @@ export function WorkspaceShell({
                         {accountSubtitle}
                       </span>
                     </span>
+                    <DesktopUpdateBadge
+                      snapshot={desktopUpdate.snapshot}
+                      locale={locale}
+                      descriptionId={desktopUpdateDescriptionId}
+                      description={desktopUpdate.description}
+                    />
                   </button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="start" side="top" sideOffset={8} className="w-[264px] max-w-[calc(100vw-16px)]">
+                <DropdownMenuContent
+                  align="start"
+                  side="top"
+                  sideOffset={8}
+                  className="w-[264px] max-w-[calc(100vw-16px)]"
+                  onCloseAutoFocus={desktopUpdate.onCloseAutoFocus}
+                >
                   <DropdownMenuLabel className="mb-1 flex items-center gap-2 rounded-lg bg-surface-subtle">
                     <UserAvatar
                       name={accountDisplayName}
@@ -2143,6 +2166,19 @@ export function WorkspaceShell({
                       <span className="mt-0.5 block truncate font-normal">{accountSubtitle}</span>
                     </span>
                   </DropdownMenuLabel>
+                  {desktopUpdate.hasUpdate && desktopUpdate.snapshot ? (
+                    <DesktopUpdateCard
+                      snapshot={desktopUpdate.snapshot}
+                      locale={locale}
+                      startingDownload={desktopUpdate.startingDownload}
+                      onUpdate={() => void desktopUpdate.download()}
+                    />
+                  ) : null}
+                  {desktopUpdate.error ? (
+                    <p className="px-2 py-1 text-[12px] text-[var(--status-danger-fg)]" role="alert">
+                      {desktopUpdate.error}
+                    </p>
+                  ) : null}
                   <DropdownMenuItem
                     disabled={busy}
                     icon={<Settings strokeWidth={1.75} />}
@@ -2698,6 +2734,8 @@ export function WorkspaceShell({
           setSettingsOpen(true);
         }}
       />
+
+      <DesktopUpdateDialog bridge={bridge} locale={locale} enabled={desktopUpdatesEnabled} />
 
       {/* Floating Settings Modal */}
       {settingsOpen && (

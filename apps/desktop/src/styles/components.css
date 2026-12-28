@@ -2570,6 +2570,132 @@
     padding-right: 4px;
     gap: 0;
   }
+  /* Client update tag inside the lower-left account capsule. */
+  /* Desktop update badge: OutcomeGo's blue pill (blue-600 / dark blue-400) with a ring in
+     the sidebar colour so it reads as a tag sitting on the account capsule. */
+  .bs-sidebar-update-badge {
+    pointer-events: none;
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 20px;
+    margin-left: auto;
+    margin-right: -6px;
+    padding: 0 6px;
+    border-radius: 9999px;
+    background: #2563eb;
+    color: #fff;
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    box-shadow: 0 0 0 2px var(--bg-surface-card);
+    transition:
+      opacity 160ms ease-out 130ms,
+      transform 440ms var(--footer-spring);
+  }
+  [data-theme="dark"] .bs-sidebar-update-badge {
+    background: #60a5fa;
+    color: #10243a;
+  }
+  .bs-sidebar-footer[data-connect-expanded="true"] .bs-sidebar-update-badge {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    padding: 0;
+  }
+  .bs-sidebar-footer[data-connect-expanded="true"] .bs-sidebar-update-badge-label {
+    display: none;
+  }
+
+  .bs-update-card {
+    margin-bottom: 8px;
+    padding: 12px;
+    border-radius: 11px;
+    border: 1px solid rgb(59 130 246 / 0.15);
+    background: linear-gradient(to bottom right, rgb(59 130 246 / 0.07), rgb(59 130 246 / 0.02));
+  }
+  [data-theme="dark"] .bs-update-card {
+    border-color: rgb(96 165 250 / 0.15);
+    background: linear-gradient(to bottom right, rgb(96 165 250 / 0.12), rgb(96 165 250 / 0.04));
+  }
+  .bs-update-card-icon {
+    display: grid;
+    flex-shrink: 0;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    background: #fff;
+    color: #2563eb;
+    box-shadow:
+      0 1px 2px rgb(0 0 0 / 0.05),
+      0 0 0 1px rgb(59 130 246 / 0.1);
+  }
+  [data-theme="dark"] .bs-update-card-icon {
+    background: rgb(96 165 250 / 0.1);
+    color: #93c5fd;
+    box-shadow: 0 0 0 1px rgb(96 165 250 / 0.15);
+  }
+  .bs-update-card-accent {
+    color: #2563eb;
+  }
+  [data-theme="dark"] .bs-update-card-accent {
+    color: #93c5fd;
+  }
+  .bs-update-card-track {
+    height: 4px;
+    overflow: hidden;
+    border-radius: 9999px;
+    background: rgb(59 130 246 / 0.1);
+  }
+  [data-theme="dark"] .bs-update-card-track {
+    background: rgb(147 197 253 / 0.1);
+  }
+  .bs-update-card-fill {
+    height: 100%;
+    border-radius: 9999px;
+    background: #3b82f6;
+    transition: width 300ms;
+  }
+  [data-theme="dark"] .bs-update-card-fill {
+    background: #60a5fa;
+  }
+  .bs-update-card-button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    height: 32px;
+    margin-top: 12px;
+    padding: 0 8px;
+    border-radius: 7px;
+    background: #2563eb;
+    color: #fff;
+    font-size: 12px;
+    font-weight: 500;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.05);
+    transition: background-color 150ms;
+  }
+  .bs-update-card-button:hover {
+    background: #1d4ed8;
+  }
+  .bs-update-card-button:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px #3b82f6;
+  }
+  [data-theme="dark"] .bs-update-card-button {
+    background: #3b82f6;
+  }
+  [data-theme="dark"] .bs-update-card-button:hover {
+    background: #60a5fa;
+  }
   .bs-sidebar-footer[data-connect-expanded="true"] .bs-sidebar-account-meta {
     opacity: 0;
     filter: blur(3px);
