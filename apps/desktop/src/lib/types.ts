@@ -371,11 +371,11 @@ export type ChatInteractiveCard =
       secretName: string;
       botId?: string | null;
       protected?: boolean;
-      title: string;
+      title?: string;
       hint: string;
-      fieldLabel: string;
+      fieldLabel?: string;
       status: "pending" | "submitted";
-      redactedReceipt?: string;
+      stored?: boolean;
     }
   | {
       kind: "location_card";

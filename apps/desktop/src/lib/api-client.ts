@@ -344,7 +344,7 @@ export function mapMetadataToInteractiveCard(
     return {
       kind: "user_form",
       cardId: messageId,
-      title: typeof form.title === "string" ? form.title : "Form",
+      title: typeof form.title === "string" ? form.title : "",
       instruction: typeof form.instruction === "string" ? form.instruction : undefined,
       reason: typeof form.reason === "string" ? form.reason : undefined,
       submitAfterFill: Boolean(form.submitAfterFill),
@@ -362,20 +362,17 @@ export function mapMetadataToInteractiveCard(
     const prompt = typeof req.prompt === "string" ? req.prompt : "";
     const receipt = asOptionalRecord(meta.secretReceipt);
     const submitted = Boolean(receipt);
-    const redactedReceipt = receipt
-      ? `${String(receipt.name ?? secretName)} (${receipt.stored ? "stored" : "submitted"})`
-      : undefined;
     return {
       kind: "secret_input",
       cardId: messageId,
       secretName,
       botId: senderBotId,
       protected: true,
-      title: secretName,
+      title: typeof req.title === "string" ? req.title : undefined,
       hint: prompt,
-      fieldLabel: secretName,
+      fieldLabel: typeof req.fieldLabel === "string" ? req.fieldLabel : undefined,
       status: submitted ? "submitted" : "pending",
-      redactedReceipt,
+      stored: receipt?.stored === true,
     };
   }
 
