@@ -36,7 +36,7 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     );
 
     // Wait for channel messages including external_draft approval card & secret_input card
-    await screen.findByText(/即将通过 飞书项目群 发送外部消息/);
+    await screen.findByText(/发往 飞书项目群 的消息/);
     expect(screen.getByText(/ERP 供应商 API 令牌/)).toBeInTheDocument();
 
     // Verify Markdown bold & GFM table rendered cleanly (no raw "**" markers)
@@ -100,7 +100,7 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
       </TooltipProvider>,
     );
 
-    await screen.findByText(/即将通过 飞书项目群 发送外部消息/);
+    await screen.findByText(/发往 飞书项目群 的消息/);
     const initialCalls = detailSpy.mock.calls.length;
 
     rerender(

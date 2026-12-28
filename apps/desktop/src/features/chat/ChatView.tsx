@@ -125,6 +125,7 @@ import {
   PendingMessageAttachments,
   type AttachmentLabels,
 } from "./ChatAttachments";
+import { isCardCaption } from "./cardLabels";
 import type { SecretSubmissionPayload } from "./ChatCards";
 
 const LazyChatCardRenderer = lazyWithRetry(() =>
@@ -2134,7 +2135,9 @@ export function ChatView({
       options.interactive && msg.senderKind === "bot" && api && msg.metadata?.desktopJob != null,
     );
     const isStandaloneBotTemplate = Boolean(msg.card?.kind === "bot_template");
-    const caption = attachmentCaption(msg.content, msg.attachments);
+    const caption = msg.card && isCardCaption(msg.card, msg.content)
+      ? ""
+      : attachmentCaption(msg.content, msg.attachments);
     const hasBubble =
       hasPresentation || (!showDesktopJob && !isStandaloneBotTemplate && Boolean(caption));
     const attachments =

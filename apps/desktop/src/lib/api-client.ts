@@ -406,8 +406,8 @@ export function mapMetadataToInteractiveCard(
       connectionId: typeof meta.connectionId === "string" ? meta.connectionId : null,
       cardState,
       draft,
-      channelLabel: typeof meta.channelLabel === "string" ? meta.channelLabel : "External",
-      toolName: typeof meta.toolName === "string" ? meta.toolName : "external-draft",
+      channelLabel: typeof meta.channelLabel === "string" ? meta.channelLabel : "",
+      toolName: typeof meta.toolName === "string" ? meta.toolName : "",
       recipients: toList.join(", "),
       preview: draft.body,
       pausedSteps: 0,
@@ -441,14 +441,14 @@ export function mapMetadataToInteractiveCard(
     const recipientLabel =
       typeof rawIm?.recipientLabel === "string" && rawIm.recipientLabel
         ? rawIm.recipientLabel
-        : recipientName ?? to ?? "Group chat";
+        : recipientName ?? to ?? "";
     const rawAtts = Array.isArray(rawIm?.attachments) ? rawIm.attachments : [];
     const attachments = rawAtts
       .map((a) => asOptionalRecord(a))
       .filter((a): a is Record<string, unknown> => Boolean(a))
       .map((a) => ({
         assetId: typeof a.assetId === "string" ? a.assetId : "",
-        fileName: typeof a.fileName === "string" ? a.fileName : "attachment",
+        fileName: typeof a.fileName === "string" ? a.fileName : "",
         byteSize: typeof a.byteSize === "number" ? a.byteSize : 0,
       }));
     return {
@@ -507,7 +507,7 @@ export function mapMetadataToInteractiveCard(
       approvalId: typeof meta.approvalId === "string" ? meta.approvalId : null,
       connectionId: typeof meta.connectionId === "string" ? meta.connectionId : null,
       pluginKey: typeof meta.pluginKey === "string" ? meta.pluginKey : null,
-      toolName: typeof meta.toolName === "string" ? meta.toolName : "storage_write",
+      toolName: typeof meta.toolName === "string" ? meta.toolName : "",
       botId: typeof meta.botId === "string" ? meta.botId : senderBotId,
       storageSummary: summaryText,
       argumentsPreview: argsPreview,

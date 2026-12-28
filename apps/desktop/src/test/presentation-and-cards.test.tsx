@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { isCardCaption } from "../features/chat/cardLabels";
 import { ChatCardRenderer } from "../features/chat/ChatCards";
 import { PresentationView } from "../features/rich/PresentationView";
 import {
@@ -399,6 +400,17 @@ describe("Chat card translations", () => {
   const mapCard = (meta: Record<string, unknown>) =>
     mapMetadataToInteractiveCard(meta, "message", "bot", "bot-1")!;
 
+  it("localizes the server storage summary and preserves custom captions and paths", () => {
+    const summary = "Storage approval required on 'Team': storage_delete (/files/Q4 (final).pdf)";
+    const card = mapCard({ cardType: "plugin-tool-write", toolName: "storage_delete", summary });
+    expect(isCardCaption(card, summary)).toBe(true);
+    expect(isCardCaption(card, "Check this path before approving.")).toBe(false);
+    const { rerender } = render(<ChatCardRenderer card={card} locale="zh-CN" />);
+    expect(screen.getByText("Team · 删除文件或文件夹 · /files/Q4 (final).pdf")).toBeInTheDocument();
+    rerender(<ChatCardRenderer card={card} locale="en-US" />);
+    expect(screen.getByText("Team · Delete a file or folder · /files/Q4 (final).pdf")).toBeInTheDocument();
+  });
+
   it("translates a submission error in place without exposing sensitive details", async () => {
     const card = mapCard({ type: "secret", secretRequest: { name: "API_KEY" } });
     const submit = vi.fn().mockRejectedValue(new Error("test-value"));
@@ -457,6 +469,12 @@ describe("Chat card translations", () => {
       ["请填写表单", "邮箱地址", "第 2 项", "SSH 私钥"], ["Fill in the form", "Email address", "Field 2", "SSH private key"]],
     [{ type: "question", widget: { options: ["A", "B"], multiSelect: true } },
       ["可选择多项", "A", "B"], ["Select all that apply", "A", "B"]],
+    [{ type: "imessage-send", imessage: { recipientLabel: "Group chat", attachments: [{}], text: "Hello!" } },
+      ["群聊", "附件", "Hello!"], ["Group chat", "Attachment", "Hello!"]],
+    [{ type: "external-draft", draft: { body: "Body as written" } },
+      ["外部消息", "Body as written"], ["External message", "Body as written"]],
+    [{ type: "plugin-tool-write", toolName: "storage_delete" },
+      ["删除文件或文件夹"], ["Delete a file or folder"]],
   ] as const)("switches the labels for %o in place", (meta, zh, en) => {
     const card = mapCard(meta);
     const { rerender, container } = render(<ChatCardRenderer card={card} locale="zh-CN" />);
