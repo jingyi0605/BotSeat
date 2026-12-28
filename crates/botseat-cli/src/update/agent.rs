@@ -3,21 +3,23 @@
 //! (macOS LaunchAgent, Linux systemd user unit, Windows hidden Task Scheduler / detached runner).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::args::UpdateArgs;
-use crate::config::atomic::{ensure_dir_0700, write_atomic_0600};
+use crate::config::atomic::{append_line_0600, ensure_dir_0700, write_atomic_0600};
 use crate::config::env::read_env_file;
 use crate::config::manifest::InstallationManifest;
 use crate::config::paths::InstallationPaths;
 use crate::control_api::{ControlApiClient, ServerUpdateRequest};
-use crate::errors::CliResult;
+use crate::errors::{CliError, CliResult};
 use crate::guards::lock::is_pid_alive;
-use crate::process::{CommandRunner, CommandSpec};
+use crate::process::{
+    CommandRunner, CommandSpec, current_exe_path, reap_exited_child, running_exe_deleted,
+};
 use crate::update::durable::{PersistedUpdateState, UpdateJobStatus};
 use crate::update::transaction::run_update_frontend;
 
@@ -140,6 +142,14 @@ pub async fn run_update_agent(
 
     let mut handled: Option<ServerUpdateRequest> = None;
 
+    // A long-running agent keeps executing the binary it was started from. Once an update
+    // promotes a new CLI binary, restart onto it so later updates spawn a valid executable and
+    // run current update logic.
+    let restart_on_replace = !once && runner.supports_detached_worker();
+    let self_exe = current_exe_path().ok();
+    let exe_baseline = self_exe.as_deref().and_then(exe_fingerprint);
+    let mut restart_attempted = false;
+
     loop {
         if let Ok(manifest) = InstallationManifest::read(&paths.manifest_file())
             && manifest.uninstalled_at.is_none()
@@ -161,6 +171,9 @@ pub async fn run_update_agent(
             };
             if let Ok(client) = client_res {
                 let accepted = read_accepted_request(paths);
+                if let Some(pid) = accepted.as_ref().and_then(|a| a.spawned_pid) {
+                    reap_exited_child(pid);
+                }
                 let heartbeat = build_update_agent_heartbeat(paths, accepted.as_ref());
                 if let Ok(Some(req)) = client.poll_update_agent(&heartbeat).await {
                     let is_pending = req
@@ -264,11 +277,119 @@ pub async fn run_update_agent(
         if once {
             break;
         }
+
+        if restart_on_replace
+            && !restart_attempted
+            && let Some(exe) = self_exe.as_deref()
+            && agent_binary_replaced(exe, exe_baseline.as_ref())
+            && !update_job_active(paths)
+        {
+            restart_attempted = true;
+            let _ = append_line_0600(
+                &paths.update_log_file(),
+                &format!(
+                    "UpdateAgent binary {} was replaced; restarting onto the new binary",
+                    exe.display()
+                ),
+            );
+            match restart_update_agent(paths, exe, &pid_file, runner) {
+                // Windows: the replacement agent now owns the lock dir; exit without removing it.
+                Ok(()) => return Ok(handled),
+                Err(err) => {
+                    let _ = append_line_0600(&paths.update_log_file(), &err.message);
+                }
+            }
+        }
+
         tokio::time::sleep(UPDATE_AGENT_POLL_INTERVAL).await;
     }
 
     let _ = std::fs::remove_dir_all(paths.update_agent_lock_dir());
     Ok(handled)
+}
+
+/// Identity of the on-disk binary used to detect that an update replaced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExeFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+    inode: Option<u64>,
+}
+
+fn exe_fingerprint(path: &Path) -> Option<ExeFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.ino())
+    };
+    #[cfg(not(unix))]
+    let inode = None;
+    Some(ExeFingerprint {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        inode,
+    })
+}
+
+/// Whether the binary this agent runs from was replaced since startup.
+fn agent_binary_replaced(exe: &Path, baseline: Option<&ExeFingerprint>) -> bool {
+    if running_exe_deleted() {
+        return true;
+    }
+    match (baseline, exe_fingerprint(exe)) {
+        (Some(before), Some(now)) => *before != now,
+        _ => false,
+    }
+}
+
+fn update_job_active(paths: &InstallationPaths) -> bool {
+    PersistedUpdateState::read_optional(&paths.update_state_file())
+        .ok()
+        .flatten()
+        .is_some_and(|p| p.is_active())
+}
+
+/// Replace this agent with the binary now installed at `exe`, keeping the original arguments.
+/// Unix `exec`s in place (same PID, so systemd/launchd supervision and the PID lock stay valid).
+#[cfg(unix)]
+fn restart_update_agent(
+    _paths: &InstallationPaths,
+    exe: &Path,
+    _pid_file: &Path,
+    _runner: &dyn CommandRunner,
+) -> CliResult<()> {
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    Err(CliError::unknown(format!(
+        "Failed to restart UpdateAgent on {}: {err}",
+        exe.display()
+    )))
+}
+
+/// Windows has no `exec`: hand the lock to a detached replacement agent, then let this one exit.
+#[cfg(not(unix))]
+fn restart_update_agent(
+    paths: &InstallationPaths,
+    exe: &Path,
+    pid_file: &Path,
+    runner: &dyn CommandRunner,
+) -> CliResult<()> {
+    let _ = std::fs::remove_file(pid_file);
+    let spec = CommandSpec::new(exe.display().to_string())
+        .args(std::env::args().skip(1))
+        .cwd(paths.root.clone());
+    if let Err(err) = runner.spawn_detached(&spec, &paths.update_log_file()) {
+        let _ = write_atomic_0600(pid_file, std::process::id().to_string().as_bytes());
+        return Err(CliError::unknown(format!(
+            "Failed to restart UpdateAgent on {}: {}",
+            exe.display(),
+            err.message
+        )));
+    }
+    Ok(())
 }
 
 fn spawn_detached_update_for_agent(
@@ -279,7 +400,7 @@ fn spawn_detached_update_for_agent(
     process_env: &BTreeMap<String, String>,
     runner: &dyn CommandRunner,
 ) -> CliResult<u32> {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("botseat"));
+    let exe = current_exe_path().unwrap_or_else(|_| PathBuf::from("botseat"));
     let mut args = vec![
         "--dir".to_owned(),
         paths.root.display().to_string(),
@@ -342,7 +463,7 @@ pub fn install_update_agent_service(
     if !manage_os_services {
         return;
     }
-    let exe = std::env::current_exe()
+    let exe = current_exe_path()
         .unwrap_or_else(|_| PathBuf::from("botseat"))
         .display()
         .to_string();
@@ -454,6 +575,29 @@ pub fn uninstall_update_agent_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_agent_binary_replaced_by_cli_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("botseat");
+        std::fs::write(&exe, b"botseat 0.1.0-beta.6").unwrap();
+        let baseline = exe_fingerprint(&exe);
+        assert!(baseline.is_some());
+        assert!(!agent_binary_replaced(&exe, baseline.as_ref()));
+
+        // Promotion renames a staged binary over the installed path.
+        let staged = dir.path().join("botseat.staged");
+        std::fs::write(&staged, b"botseat 0.1.0-beta.7 (new)").unwrap();
+        std::fs::rename(&staged, &exe).unwrap();
+        assert!(agent_binary_replaced(&exe, baseline.as_ref()));
+
+        // Missing baseline or a binary mid-swap never triggers a restart.
+        assert!(!agent_binary_replaced(&exe, None));
+        assert!(!agent_binary_replaced(
+            &dir.path().join("missing"),
+            baseline.as_ref()
+        ));
+    }
 
     #[test]
     fn builds_windows_hidden_update_agent_specs() {

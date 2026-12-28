@@ -19,6 +19,67 @@ pub const TIMEOUT_COMPOSE_UP_WAIT: Duration = Duration::from_secs(240);
 pub const TIMEOUT_COMPOSE_PULL: Duration = Duration::from_secs(1800);
 pub const TIMEOUT_COMPOSE_DOWN: Duration = Duration::from_secs(120);
 
+/// Suffix Linux appends to `/proc/self/exe` once the running binary was replaced or removed.
+const LINUX_DELETED_EXE_SUFFIX: &str = " (deleted)";
+
+/// Resolve the path of the running `botseat` binary for re-spawning itself.
+///
+/// On Linux `std::env::current_exe()` reads `/proc/self/exe`, which turns into
+/// `<path> (deleted)` after an update promotes a new CLI binary over the running one; spawning
+/// that literal path fails with `ENOENT`. Strip the marker so callers launch the binary that now
+/// lives at the original install path.
+pub fn current_exe_path() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(strip_deleted_exe_suffix)
+}
+
+fn strip_deleted_exe_suffix(path: PathBuf) -> PathBuf {
+    if path.exists() {
+        return path;
+    }
+    match path
+        .to_str()
+        .and_then(|s| s.strip_suffix(LINUX_DELETED_EXE_SUFFIX))
+    {
+        Some(stripped) => PathBuf::from(stripped),
+        None => path,
+    }
+}
+
+/// Whether the kernel reports that the running binary was replaced on disk (Linux only).
+pub fn running_exe_deleted() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link("/proc/self/exe").is_ok_and(|p| {
+            p.to_str()
+                .is_some_and(|s| s.ends_with(LINUX_DELETED_EXE_SUFFIX))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Reap a detached child if it has already exited so it does not linger as a zombie
+/// (a zombie still answers `kill(pid, 0)` and would look alive). No-op for non-children.
+pub fn reap_exited_child(pid: u32) {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return;
+        }
+        let mut status: libc::c_int = 0;
+        // SAFETY: non-blocking waitpid on a specific pid; ECHILD for non-children is ignored.
+        unsafe {
+            libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
 /// Specification for executing a subprocess.
 #[derive(Debug, Clone)]
 pub struct CommandSpec {
@@ -413,5 +474,34 @@ impl CommandRunner for MockCommandRunner {
         let mut pid = self.next_detached_pid.lock().unwrap();
         *pid += 1;
         Ok(*pid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_linux_deleted_marker_from_replaced_exe_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("botseat");
+        let stale = PathBuf::from(format!("{} (deleted)", installed.display()));
+        assert_eq!(strip_deleted_exe_suffix(stale), installed);
+        // Existing paths are returned untouched.
+        std::fs::write(&installed, b"bin").unwrap();
+        assert_eq!(strip_deleted_exe_suffix(installed.clone()), installed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaps_exited_detached_child_so_it_no_longer_looks_alive() {
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        std::mem::forget(child);
+        std::thread::sleep(Duration::from_millis(300));
+        // An unreaped zombie still answers kill(pid, 0).
+        assert!(crate::guards::lock::is_pid_alive(pid));
+        reap_exited_child(pid);
+        assert!(!crate::guards::lock::is_pid_alive(pid));
     }
 }
