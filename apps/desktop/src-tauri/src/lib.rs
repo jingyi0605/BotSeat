@@ -155,6 +155,7 @@ pub fn run() {
             app.manage(plugin_oauth);
             app.manage(deep_link_state);
             app.manage(updater_state);
+            updater::spawn_background_update_checks(app.handle().clone());
             app.manage(host_bridge_manager);
 
             // Initialize system tray (macOS monochrome template icon / Windows taskbar + shutdown hook)
