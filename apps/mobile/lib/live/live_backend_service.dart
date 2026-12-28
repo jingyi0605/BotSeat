@@ -3940,6 +3940,7 @@ class LiveBackendService extends ChangeNotifier {
           updateChannel: (channel == 'stable' || channel == 'beta') ? channel : cur.updateChannel,
           serverUpdateVersion: hasUpdate ? target : null,
           clearServerUpdateVersion: !hasUpdate,
+          serverUpdating: decoded['status']?.toString() == 'updating',
         ),
       );
       return decoded;

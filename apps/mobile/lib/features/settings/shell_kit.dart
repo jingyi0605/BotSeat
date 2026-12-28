@@ -441,6 +441,7 @@ Future<bool> showShellConfirmSheet(
   required String message,
   required String confirmLabel,
   bool destructive = true,
+  String? cancelLabel,
 }) async {
   final result = await showLiquidGlassSheet<bool>(
     context: context,
@@ -467,7 +468,7 @@ Future<bool> showShellConfirmSheet(
             const SizedBox(height: 4),
             PrimaryActionPill(
               key: const ValueKey<String>('confirm-sheet-cancel'),
-              label: s.cancel,
+              label: cancelLabel ?? s.cancel,
               secondary: true,
               expand: true,
               onPressed: () => Navigator.of(sheetContext).pop(false),

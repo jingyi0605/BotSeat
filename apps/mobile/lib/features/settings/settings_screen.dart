@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/features/settings/updates_sheet.dart';
+import 'package:botseat_mobile/features/updates/app_update_service.dart' show normalizeInstalledVersion;
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_router.dart';
@@ -84,6 +85,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final p = theme.palette;
     final settings = controller.settings;
     final enterprise = controller.isEnterprise;
+    final updateIndicator = controller.updateIndicator;
 
     final live = LiveBackendService.maybeOf(controller);
     final appearanceRows = AppearanceRows.build(context, controller);
@@ -337,17 +339,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       ),
       (
-        s.tr('应用与服务端更新', 'App & server updates'),
+        s.tr('应用与服务端更新', 'App and server updates'),
         GroupedRow(
           key: const ValueKey<String>('settings-updates'),
           icon: BotSeatIcons.arrowUp,
-          title: s.tr('应用与服务端更新', 'App & server updates'),
-          subtitle: settings.serverUpdateVersion == null
-              ? s.tr('已是最新版本', 'Up to date')
-              : s.tr('服务端 ${settings.serverUpdateVersion} 可更新', 'Server ${settings.serverUpdateVersion} available'),
-          trailing: settings.serverUpdateVersion == null
-              ? null
-              : StatusPill(label: s.tr('新版本', 'New'), tone: StatusTone.pendingApproval),
+          title: s.tr('应用与服务端更新', 'App and server updates'),
+          subtitle: updateIndicator.settingsSummary(
+            currentAppVersion: normalizeInstalledVersion(settings.appVersion) ?? settings.appVersion,
+            currentServerVersion: controller.isLive && !enterprise ? normalizeInstalledVersion(settings.serverVersion) : null,
+            isZh: s.isZh,
+          ),
+          trailing: updateIndicator.hasAnyUpdate
+              ? StatusPill(
+                  key: const ValueKey<String>('settings-updates-badge'),
+                  label: updateIndicator.badgeLabel(isZh: s.isZh),
+                  tone: StatusTone.pendingApproval,
+                )
+              : null,
           showChevron: true,
           onTap: () => _showServerFeature(context, _ServerFeature.updates),
         ),
@@ -734,6 +742,15 @@ class AccentDots extends StatelessWidget {
 }
 
 enum _ServerFeature { imageGeneration, realtimeVoice, webSearch, updates }
+
+/// Opens the App & server updates sheet (used by the lower-left update tag).
+Future<void> showAppUpdatesSheet(BuildContext context) {
+  return showLiquidGlassSheet<void>(
+    context: context,
+    detents: const <double>[0.58, 0.86],
+    builder: (sheetContext) => const _ServerFeatureSheet(feature: _ServerFeature.updates),
+  );
+}
 
 /// Personal-space server feature sheet (image / voice / web search / updates),
 /// wired directly to real backend endpoints in live mode.
