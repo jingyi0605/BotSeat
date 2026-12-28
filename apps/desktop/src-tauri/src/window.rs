@@ -79,9 +79,18 @@ pub fn is_overlay_window_label(label: &str) -> bool {
     label != MAIN_WINDOW_LABEL && is_registered_window_label(label)
 }
 
-/// Restores and focuses the existing `main` window (used by single-instance activation).
+/// Restore the same webview for Dock, tray, and single-instance activation.
 pub fn focus_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if app
+        .try_state::<crate::tray::TrayController>()
+        .is_some_and(|ctrl| ctrl.is_quitting())
+    {
+        return;
+    }
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        #[cfg(target_os = "macos")]
+        let _ = app.show();
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();

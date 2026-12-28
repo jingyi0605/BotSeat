@@ -369,6 +369,11 @@ pub fn run() {
         .expect("error while building BotSeat desktop application");
 
     app.run(|app_handle, event| {
+        // Floating panels can remain visible after the main window is closed.
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Reopen { .. } = event {
+            window::focus_main_window(app_handle);
+        }
         if let RunEvent::ExitRequested { .. } = event {
             if let Some(ctrl) = app_handle.try_state::<tray::TrayController>() {
                 ctrl.mark_quitting();

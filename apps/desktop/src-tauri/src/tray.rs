@@ -424,6 +424,7 @@ pub fn init_system_tray(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
         builder = builder
+            .show_menu_on_left_click(false)
             .icon(create_macos_monochrome_template_icon())
             .icon_as_template(true);
     }
@@ -600,11 +601,8 @@ async fn detect_tray_state(app: &AppHandle) -> (TrayMode, TrayAutostartInfo) {
 
 /// Decides whether closing the main window should hide to tray instead of exiting.
 /// Always returns `false` when `is_quitting` is set (OS shutdown, updater restart, explicit Quit).
-pub fn should_hide_main_on_close(is_quitting: bool, local_installed: bool) -> bool {
-    if is_quitting {
-        return false;
-    }
-    local_installed
+fn should_hide_main_on_close(is_quitting: bool, local_installed: impl FnOnce() -> bool) -> bool {
+    !is_quitting && (cfg!(target_os = "macos") || local_installed())
 }
 
 /// Handles `WindowEvent::CloseRequested` on the `main` window cleanly without blocking OS shutdown.
@@ -615,10 +613,10 @@ pub fn handle_main_close_requested(app: &AppHandle) -> bool {
         .try_state::<TrayController>()
         .map(|c| c.is_quitting())
         .unwrap_or(false);
-    let local_installed = app
-        .try_state::<LocalDeployManager>()
-        .map(|m| m.load_meta().installed)
-        .unwrap_or(false);
+    let local_installed = || {
+        app.try_state::<LocalDeployManager>()
+            .is_some_and(|m| m.load_meta().installed)
+    };
 
     if !should_hide_main_on_close(is_quitting, local_installed) {
         return false;
@@ -905,8 +903,12 @@ mod tests {
 
     #[test]
     fn shutdown_and_quit_never_intercepted_by_close_to_tray() {
-        assert!(!should_hide_main_on_close(true, true));
-        assert!(!should_hide_main_on_close(false, false));
-        assert!(should_hide_main_on_close(false, true));
+        assert!(!should_hide_main_on_close(true, || true));
+        assert!(!should_hide_main_on_close(true, || false));
+        assert_eq!(
+            should_hide_main_on_close(false, || false),
+            cfg!(target_os = "macos")
+        );
+        assert!(should_hide_main_on_close(false, || true));
     }
 }
