@@ -75,7 +75,7 @@ export function Modal({
             }
           }}
         >
-          <div className="flex items-start gap-3 px-5 pt-5">
+          <div className="flex shrink-0 items-start gap-3 px-5 pt-5">
             {icon && (
               <span className="bs-card-icon mt-px" aria-hidden="true">
                 {icon}
@@ -104,7 +104,7 @@ export function Modal({
               </div>
             )}
           </div>
-          <div className={cn("min-h-0 flex-1 overflow-y-auto px-5 pt-4", footer ? "pb-5" : "pb-6")}>
+          <div className={cn("bs-dialog-body px-5 pt-4", footer ? "pb-5" : "pb-6")}>
             {children}
           </div>
           {footer && <div className="bs-dialog-footer">{footer}</div>}

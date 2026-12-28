@@ -1075,8 +1075,17 @@
   .bs-dialog[data-state="closed"] {
     animation: bs-dialog-out 160ms var(--ease-exit) forwards;
   }
+  .bs-dialog-body {
+    min-height: 0;
+    /* Keep auto flex-basis so WebKit does not collapse modal bodies to 0px
+     * inside `height: fit-content` column flex dialogs while still allowing
+     * them to shrink and scroll when clamped by `max-height`. */
+    flex: 1 1 auto;
+    overflow-y: auto;
+  }
   .bs-dialog-footer {
     display: flex;
+    flex-shrink: 0;
     align-items: center;
     justify-content: flex-end;
     gap: 8px;

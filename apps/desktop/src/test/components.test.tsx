@@ -285,6 +285,11 @@ describe("Overlays", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open" }));
     const dialog = await screen.findByRole("dialog", { name: "Switch space" });
     expect(dialog).toHaveAccessibleDescription("Clears caches");
+    const body = dialog.querySelector(".bs-dialog-body");
+    expect(body).not.toBeNull();
+    expect(body?.className).not.toMatch(/\bflex-1\b/);
+    expect(body).toHaveTextContent("Body");
+    expect(dialog.firstElementChild?.className).toContain("shrink-0");
     expect(dialog.contains(document.activeElement)).toBe(true);
     fireEvent.keyDown(dialog, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
