@@ -1317,6 +1317,16 @@ export function WorkspaceShell({
     );
   }, [snapshot, unreadByChannel]);
 
+  // Use the roster before pinning or filtering so each unmuted conversation counts once.
+  const trayUnread = rosterItems.reduce((sum, item) => sum + (item.muted ? 0 : item.unread), 0);
+  useEffect(() => {
+    if (desktopHost) void bridge.setTrayUnreadCount?.(trayUnread).catch(() => {});
+  }, [bridge, desktopHost, trayUnread]);
+
+  useEffect(() => () => {
+    if (desktopHost) void bridge.setTrayUnreadCount?.(0).catch(() => {});
+  }, [bridge, desktopHost]);
+
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const pinnedRosterItems = useMemo(() => {
     const byId = new Map(rosterItems.map((item) => [item.id, item]));

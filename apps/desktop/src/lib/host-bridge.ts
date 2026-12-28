@@ -937,6 +937,7 @@ export interface HostBridge {
   }): Promise<{ path: string; mode: string }>;
   takePendingDeepLink?(): Promise<DeepLinkRouteEvent | null>;
   subscribeDeepLink?(cb: (route: DeepLinkRouteEvent) => void): () => void;
+  setTrayUnreadCount?(count: number): Promise<void>;
   subscribeTrayFirstHide?(cb: () => void): () => void;
   // Spec 013.1 — Desktop Host Bridge, Browser Network Sharing & Local Screen Control
   configureHostBridge?(req: {
@@ -1930,6 +1931,11 @@ export const hostBridge: HostBridge = {
       disposed = true;
       unsub?.();
     };
+  },
+
+  async setTrayUnreadCount(count): Promise<void> {
+    if (!isTauriDesktop() || detectShortcutPlatform() !== "macos") return;
+    await invoke<void>("tray_set_unread_count", { count });
   },
 
   subscribeTrayFirstHide(cb): () => void {

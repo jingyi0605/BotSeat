@@ -240,6 +240,8 @@ pub fn run() {
             shortcuts::shortcuts_set_recording,
             notifications::notification_show,
             notifications::notification_route_click,
+            #[cfg(target_os = "macos")]
+            tray::tray_set_unread_count,
             durable_send::durable_send_read,
             durable_send::durable_send_write,
             durable_send::durable_send_stage_file,
