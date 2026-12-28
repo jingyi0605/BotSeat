@@ -16,7 +16,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { Badge, Button, Card, Input, PasswordInput, Select, Textarea } from "../../components/ui";
-import { translate, type AppMessageKey } from "../../i18n";
+import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import { translateRich, type RichMessageKey } from "../../i18n/rich";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -25,7 +25,7 @@ import type {
   ExternalDraftCardState,
   ExternalDraftContent,
 } from "../../lib/types";
-import { credentialLabels, formFieldLabel } from "./cardLabels";
+import { credentialLabels, formFieldLabel, messageSendError, pluginSummary } from "./cardLabels";
 import { SharedTemplateCard } from "./SharedTemplateCard";
 
 export interface SecretSubmissionPayload {
@@ -98,6 +98,8 @@ export function ChatCardRenderer({
   onRefreshWorkspace,
 }: ChatCardRendererProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
+  const tv = (key: AppMessageKey, vars: Record<string, string | number>) =>
+    translateVars(locale, key, vars);
   const tr = (key: RichMessageKey) => translateRich(locale, key);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ key: RichMessageKey; detail?: string } | null>(null);
@@ -167,7 +169,6 @@ export function ChatCardRenderer({
   };
 
   if (card.kind === "imessage_send") {
-    const isZh = locale === "zh-CN";
     const state = card.cardState;
     const isPending = state === "pending";
     const isSending = state === "sending";
@@ -181,31 +182,18 @@ export function ChatCardRenderer({
           : isSending
             ? "info"
             : "warning";
-    const badgeLabel = isPending
-      ? isZh
-        ? "待发送确认"
-        : "Pending approval"
-      : isSending
-        ? isZh
-          ? "发送中…"
-          : "Sending…"
-        : isSent
-          ? isZh
-            ? "已发送"
-            : "Sent"
-          : state === "dismissed"
-            ? isZh
-              ? "已丢弃"
-              : "Discarded"
-            : state === "failed"
-              ? isZh
-                ? "未发送"
-                : "Not sent"
-              : isZh
-                ? "结果未确认"
-                : "Unconfirmed";
+    const badgeLabel = {
+      pending: t("cardDraftPending"),
+      sending: tr("richDraftSending"),
+      sent: tr("richDraftSent"),
+      dismissed: t("cardMessageDiscarded"),
+      failed: tr("richDraftFailed"),
+      unknown: t("cardMessageUnconfirmed"),
+    }[state];
 
-    const displayName = card.recipientName || card.recipientLabel;
+    const sendError = messageSendError(locale, card.machineLabel, card.sendError);
+    const displayName = card.recipientName ||
+      (card.recipientLabel && card.recipientLabel !== "Group chat" ? card.recipientLabel : t("cardMessageGroup"));
     const firstLine =
       card.text
         .split("\n")
@@ -223,39 +211,34 @@ export function ChatCardRenderer({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-body-sm font-medium text-[var(--text-primary)]">
               <MessageCircle className="w-4 h-4 text-emerald-500 shrink-0" strokeWidth={2.25} />
-              <span>{isZh ? "信息" : "Messages"}</span>
+              <span>{t("cardMessageApp")}</span>
             </div>
             <Badge tone={badgeTone} dot={state !== "unknown"}>
               {badgeLabel}
             </Badge>
           </div>
-          <div className="text-body-sm text-[var(--text-secondary)] truncate">
-            {state === "unknown"
-              ? isZh
-                ? `发送被中断——请在 ${card.machineLabel} 的「信息」应用中确认是否已发出`
-                : `Delivery status is unconfirmed — inspect the Messages app on ${card.machineLabel} before retrying`
-              : `${isSent ? (isZh ? "已发送给" : "Sent to") : isZh ? "收件人" : "To"} ${displayName}${
-                  firstLine ? ` — “${firstLine}”` : ""
-                }`}
+          <div className="text-body-sm text-[var(--text-secondary)] break-words">
+            {state === "unknown" ? tv("cardMessageCheck", { device: card.machineLabel }) : (
+              <>
+                {isSent ? tv("cardMessageSentTo", { name: displayName }) : `${t("cardMessageTo")} ${displayName}`}
+                {firstLine && ` — “${firstLine}”`}
+              </>
+            )}
           </div>
           {isSent && (card.allowedRecipient || card.sentUnder) ? (
             <div className="text-caption text-[var(--text-tertiary)]">
               {card.allowedRecipient
-                ? isZh
-                  ? `之后从此电脑发给 ${displayName} 的消息将不再询问`
-                  : `Later messages to ${displayName} from this Mac won't ask`
-                : isZh
-                  ? `已按 ${card.machineLabel} 上的免确认规则直接发送`
-                  : `Delivered automatically under the allowlist configured on ${card.machineLabel}`}
+                ? tv("cardMessageAllowed", { name: displayName })
+                : tv("cardMessageAutoSent", { device: card.machineLabel })}
             </div>
           ) : null}
-          {state === "failed" && card.sendError ? (
+          {state === "failed" && sendError ? (
             <div
               className="flex items-center gap-1.5 text-caption text-[var(--status-danger-fg)]"
               role="alert"
             >
               <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-              <span>{card.sendError}</span>
+              <span>{sendError}</span>
             </div>
           ) : null}
           {state === "unknown" ? (
@@ -268,7 +251,7 @@ export function ChatCardRenderer({
                 leftIcon={<RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />}
                 onClick={() => void runGuarded(async () => onActOnIMessageSend?.("refresh"))}
               >
-                {isZh ? "刷新状态" : "Refresh status"}
+                {tr("richDraftRefreshStatus")}
               </Button>
             </div>
           ) : null}
@@ -292,7 +275,7 @@ export function ChatCardRenderer({
           <div className="flex items-center gap-2 min-w-0">
             <MessageCircle className="w-5 h-5 text-emerald-500 shrink-0" strokeWidth={2.25} />
             <div className="text-h3 text-[var(--text-primary)] truncate">
-              {isZh ? "确认发送这条信息？" : "Send this message?"}
+              {t("cardMessageConfirm")}
             </div>
           </div>
           <Badge tone={badgeTone} dot>
@@ -302,7 +285,7 @@ export function ChatCardRenderer({
 
         <div className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-3 text-body-sm space-y-2">
           <div className="flex items-baseline gap-2">
-            <span className="text-[var(--text-tertiary)] shrink-0">{isZh ? "发给" : "To"}</span>
+            <span className="text-[var(--text-tertiary)] shrink-0">{t("cardMessageTo")}</span>
             <span className="font-medium text-[var(--text-primary)]">{displayName}</span>
             {card.recipientName && card.to ? (
               <span className="text-caption text-[var(--text-secondary)] font-mono" dir="ltr">
@@ -328,26 +311,24 @@ export function ChatCardRenderer({
                   className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-caption text-[var(--text-secondary)]"
                 >
                   <Paperclip className="w-3 h-3 shrink-0" />
-                  <span className="truncate max-w-[180px]">{att.fileName}</span>
+                  <span className="truncate max-w-[180px]">{att.fileName || t("cardMessageAttachment")}</span>
                 </span>
               ))}
             </div>
           ) : null}
 
           <div className="text-caption text-[var(--text-tertiary)]">
-            {isZh
-              ? `将通过 ${card.machineLabel} 发送`
-              : `Outbound delivery will run through ${card.machineLabel}`}
+            {tv("cardMessageDevice", { device: card.machineLabel })}
           </div>
         </div>
 
-        {(errorText || card.sendError) && (
+        {(errorText || sendError) && (
           <div
             className="flex items-center gap-1.5 text-caption text-[var(--status-danger-fg)]"
             role="alert"
           >
             <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-            <span>{errorText || card.sendError}</span>
+            <span>{errorText || sendError}</span>
           </div>
         )}
 
@@ -361,7 +342,7 @@ export function ChatCardRenderer({
             onClick={() => void runGuarded(async () => onActOnIMessageSend?.("send"))}
             data-testid="imessage-send-btn"
           >
-            {isSending ? (isZh ? "发送中…" : "Sending…") : isZh ? "发送" : "Send"}
+            {isSending ? tr("richDraftSending") : tr("richDraftSend")}
           </Button>
           {card.allowable && card.to ? (
             <Button
@@ -371,7 +352,7 @@ export function ChatCardRenderer({
               onClick={() => void runGuarded(async () => onActOnIMessageSend?.("allow"))}
               data-testid="imessage-allow-btn"
             >
-              {isZh ? `始终允许 ${displayName}` : `Always allow ${displayName}`}
+              {tv("cardMessageAlways", { name: displayName })}
             </Button>
           ) : null}
           <Button
@@ -381,7 +362,7 @@ export function ChatCardRenderer({
             onClick={() => void runGuarded(async () => onActOnIMessageSend?.("cancel"))}
             data-testid="imessage-cancel-btn"
           >
-            {isZh ? "丢弃" : "Discard"}
+            {t("cardMessageDiscard")}
           </Button>
         </div>
       </Card>
@@ -397,9 +378,10 @@ export function ChatCardRenderer({
           ? "dismissed"
           : (card.status as ExternalDraftCardState));
 
-    const titleText = t("cardDraftTitleSuffix")
-      ? `${t("cardDraftTitlePrefix")} ${card.channelLabel} ${t("cardDraftTitleSuffix")}`
-      : `${t("cardDraftTitlePrefix")} ${card.channelLabel}`;
+    const channel = card.channelLabel;
+    const titleText = /^e?mail$/i.test(channel)
+      ? t("cardDraftEmail")
+      : channel ? tv("cardDraftChannel", { channel }) : t("cardDraftTitle");
 
     const buildFullDraft = (): ExternalDraftContent => ({
       from: card.draft?.from ?? "",
@@ -449,7 +431,7 @@ export function ChatCardRenderer({
             : state === "failed"
               ? tr("richDraftFailed")
               : state === "unknown"
-                ? tr("richDraftUnknown")
+                ? t("cardMessageUnconfirmed")
                 : tr("richDraftDismissed");
 
     return (
@@ -461,9 +443,11 @@ export function ChatCardRenderer({
             </span>
             <div className="min-w-0">
               <div className="text-h3 text-[var(--text-primary)]">{titleText}</div>
-              <div className="text-caption text-[var(--text-secondary)] font-mono">
-                {card.toolName} · {t("cardDraftSubtitle")}
-              </div>
+              {(state === "pending" || state === "unknown") && (
+                <div className="text-caption text-[var(--text-secondary)]" title={card.toolName}>
+                  {state === "unknown" ? tr("richDraftUnknown") : t("cardDraftSubtitle")}
+                </div>
+              )}
             </div>
           </div>
           <Badge tone={badgeTone} dot>
@@ -599,7 +583,9 @@ export function ChatCardRenderer({
             </div>
             {card.pausedSteps > 0 && (
               <span className="text-micro text-[var(--text-tertiary)] tabular-nums">
-                {t("cardDraftPausedPrefix")} {card.pausedSteps} {t("cardDraftPausedSuffix")}
+                {card.pausedSteps === 1
+                  ? t("cardDraftPausedOne")
+                  : tv("cardDraftPausedMany", { count: card.pausedSteps })}
               </span>
             )}
           </div>
@@ -1122,6 +1108,8 @@ export function ChatCardRenderer({
             ? t("cardPluginWriteFailed")
             : t("cardPluginWritePending");
 
+    const summary = pluginSummary(locale, card);
+
     const handleWriteDecision = async (action: "approve_once" | "approve_always" | "deny") => {
       if (!card.approvalId || !onActOnPluginWrite) return;
       await runGuarded(async () => {
@@ -1142,9 +1130,11 @@ export function ChatCardRenderer({
                   ? t("cardPluginWriteStorageTitle")
                   : t("cardPluginWriteGenericTitle")}
               </div>
-              <div className="text-caption text-[var(--text-secondary)]">
-                {card.storageSummary || `${card.pluginKey ? `${card.pluginKey}:` : ""}${card.toolName}`}
-              </div>
+              {summary && (
+                <div className="text-caption text-[var(--text-secondary)]" title={card.toolName}>
+                  {summary}
+                </div>
+              )}
             </div>
           </div>
           <Badge tone={statusTone} dot>
@@ -1185,6 +1175,7 @@ export function ChatCardRenderer({
                 size="sm"
                 loading={busy}
                 disabled={disabled || !onActOnPluginWrite}
+                className="max-w-full whitespace-normal h-auto py-1"
                 onClick={() => void handleWriteDecision("approve_always")}
               >
                 {t("cardPluginWriteApproveAlwaysStorage")}

@@ -1,6 +1,6 @@
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { Locale } from "../../lib/theme";
-import type { UserFormFieldSpec } from "../../lib/types";
+import type { ChatInteractiveCard, UserFormFieldSpec } from "../../lib/types";
 
 // Match the longest suffix first so a service name can precede the credential type.
 const credentialTypes: [string, AppMessageKey][] = [
@@ -70,4 +70,59 @@ export function formFieldLabel(locale: Locale, field: UserFormFieldSpec, index: 
   const message = formLabels.get(key);
   if (message) return translate(locale, message);
   return readableName(locale, key);
+}
+
+const storageActions = new Map<string, AppMessageKey>([
+  ["storage_write", "cardStorageWrite"],
+  ["storage_write_overwrite", "cardStorageOverwrite"],
+  ["storage_mkdir", "cardStorageMkdir"],
+  ["storage_move", "cardStorageMove"],
+  ["storage_delete", "cardStorageDelete"],
+]);
+
+// The server also sends plain-text summaries for clients that cannot display cards.
+// Only skip a known generated caption when the card itself presents its contents.
+export function isCardCaption(card: ChatInteractiveCard, text: string) {
+  switch (card.kind) {
+    case "user_form":
+      return text === `Form request: ${card.title} — ${card.instruction ?? ""}`;
+    case "external_draft":
+      return text === `External email draft: ${card.draft?.subject ?? ""}`;
+    case "imessage_send":
+      return text === "Send this message?";
+    case "plugin_tool_write":
+      return text === card.storageSummary ||
+        text === `Approval required for plugin tool ${card.pluginKey}:${card.toolName}`;
+    default:
+      return false;
+  }
+}
+
+export function pluginSummary(locale: Locale, card: Extract<ChatInteractiveCard, { kind: "plugin_tool_write" }>) {
+  const { toolName, storageSummary, pluginKey } = card;
+  const key = storageActions.get(toolName);
+  const action = key ? translate(locale, key) : toolName;
+  if (!storageSummary) return [pluginKey, action].filter(Boolean).join(" · ");
+
+  // Match format_storage_approval_summary, preserving arbitrary account and target text.
+  const match = /^Storage approval required on '(.*)': (storage_\w+) \((.*)\)$/s.exec(storageSummary);
+  if (!match || match[2] !== toolName || !key) return storageSummary;
+  const target = match[3] === "(target)" ? translate(locale, "cardStorageUnknown") : match[3];
+  return [match[1], action, target].join(" · ");
+}
+
+export function messageSendError(locale: Locale, device: string, error?: string | null) {
+  switch (error) {
+    case `Messages integration is disabled on ${device}. Enable it under BotSeat Settings -> Computer -> Messages on that Mac, then retry.`:
+      return translateVars(locale, "cardMessageDisabled", { device });
+    case `${device} requires macOS Automation permission for Messages. Grant it in BotSeat Settings -> Computer -> Messages on that Mac, then retry.`:
+      return translateVars(locale, "cardMessagePermission", { device });
+    case `Upgrade the BotSeat desktop client on ${device} to support attachment delivery.`:
+      return translateVars(locale, "cardMessageUpgrade", { device });
+    case "Frozen attachment snapshot could not be loaded":
+    case "Frozen attachment digest mismatch":
+      return translate(locale, "cardMessageAttachmentFailed");
+    default:
+      return error;
+  }
 }

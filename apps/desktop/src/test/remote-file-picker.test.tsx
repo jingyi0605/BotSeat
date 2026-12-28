@@ -504,7 +504,7 @@ describe("Spec 017 Stage 5 — RemoteFilePickerModal, StorageAccessBlock & plugi
 
     fireEvent.click(
       screen.getByRole("button", {
-        name: "Approve & skip future write approvals for this bot/drive",
+        name: "Always allow this bot to write to or delete from this drive",
       }),
     );
     await waitFor(() =>
