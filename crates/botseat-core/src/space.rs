@@ -9,16 +9,9 @@ use crate::enums::{EnterpriseLifecycle, MemoryVisibility, SpacePolicyState, Spac
 use crate::error::CoreError;
 use crate::ids::UserId;
 
-/// Mandatory client capabilities enforced for all enterprise sessions.
-pub const MANDATORY_ENTERPRISE_CLIENT_CAPABILITIES: &[&str] = &[
-    "space_isolation_v1",
-    "hide_model_settings_v1",
-    "enterprise_disconnect_fail_closed_v1",
-    "bot_ownership_guard_v1",
-];
-
-/// Additional mandatory client capability when an enterprise space is expiring or exiting.
-pub const ENTERPRISE_EXIT_NOTICE_CAPABILITY: &str = "enterprise_exit_notice_v1";
+pub use botseat_hub_protocol::capabilities::{
+    ENTERPRISE_EXIT_NOTICE_CAPABILITY, MANDATORY_ENTERPRISE_CLIENT_CAPABILITIES,
+};
 
 /// Execution space context evaluated by `SpacePolicyGuard`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

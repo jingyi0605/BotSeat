@@ -19,7 +19,11 @@ use botseat_core::models::{
     EnterpriseAsset, EnterpriseCollabEvent, EnterpriseDelegation, EnterpriseDelegationRule,
     NewEvent,
 };
-use botseat_db::{EventLogRepo, Spec011AssetsRepo, Spec011CollabRepo};
+use botseat_db::{EventLogRepo, HubDelegationSyncOutcome, Spec011AssetsRepo, Spec011CollabRepo};
+pub use botseat_hub_protocol::collab::{
+    InboundCollabEventType, InboundCollabEventsBatch, InboundHubCollabEvent,
+    InboundRevocationRequest,
+};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -1324,26 +1328,77 @@ pub async fn flush_collab_outbox(
 // Internal Hub Callbacks (`/api/internal/enterprise/collab/{events,revocations}`)
 // ============================================================================
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InboundHubCollabEvent {
-    pub hub_event_id: String,
-    pub event_type: String,
-    #[serde(default)]
-    pub hub_delegation_id: Option<String>,
-    #[serde(default)]
-    pub hub_channel_id: Option<String>,
-    #[serde(default)]
-    pub payload: Value,
+fn extract_hub_delegation_id(item: &InboundHubCollabEvent) -> Option<String> {
+    item.hub_delegation_id
+        .clone()
+        .or_else(|| {
+            item.payload
+                .get("hubDelegationId")
+                .or_else(|| item.payload.get("delegationId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|s| !s.trim().is_empty())
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InboundCollabEventsBatch {
-    #[serde(default)]
-    pub events: Vec<InboundHubCollabEvent>,
-    #[serde(flatten)]
-    pub single: Option<InboundHubCollabEvent>,
+fn build_hub_lifecycle_payload_patch(item: &InboundHubCollabEvent) -> Value {
+    let mut patch = Map::new();
+    patch.insert(
+        "lastHubEvent".to_owned(),
+        json!({
+            "hubEventId": item.hub_event_id,
+            "eventType": item.event_type,
+        }),
+    );
+    if let Some(obj) = item.payload.as_object() {
+        for key in [
+            "delivery",
+            "deliverySummary",
+            "authorizedEvidenceRefs",
+            "progressSummary",
+            "percentComplete",
+            "latestProgress",
+            "narrowedScope",
+            "executorBotId",
+            "decision",
+            "reason",
+            "reworkReason",
+            "feedback",
+            "forwardedToUserId",
+            "childHubDelegationId",
+        ] {
+            if let Some(val) = obj.get(key) {
+                patch.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    Value::Object(patch)
+}
+
+fn event_topic_for_inbound_collab(kind: InboundCollabEventType) -> &'static str {
+    match kind {
+        InboundCollabEventType::DelegationReceived => event_topics::ENTERPRISE_DELEGATION_RECEIVED,
+        InboundCollabEventType::DelegationAccepted => event_topics::ENTERPRISE_DELEGATION_ACCEPTED,
+        InboundCollabEventType::DelegationDelivered => {
+            event_topics::ENTERPRISE_DELEGATION_DELIVERED
+        }
+        InboundCollabEventType::DelegationForwarded => {
+            event_topics::ENTERPRISE_DELEGATION_FORWARDED
+        }
+        InboundCollabEventType::DelegationReworkRequested => {
+            event_topics::ENTERPRISE_DELEGATION_REWORK_RECEIVED
+        }
+        InboundCollabEventType::DelegationRevokedAborted => {
+            event_topics::ENTERPRISE_DELEGATION_REVOKED_ABORTED
+        }
+        InboundCollabEventType::DelegationRejected
+        | InboundCollabEventType::DelegationProgress
+        | InboundCollabEventType::DelegationPausedPolicy
+        | InboundCollabEventType::DelegationVerifiedAccepted
+        | InboundCollabEventType::DelegationCancelled => {
+            event_topics::ENTERPRISE_DELEGATION_DECIDED
+        }
+    }
 }
 
 /// `POST /api/internal/enterprise/collab/events`
@@ -1365,6 +1420,8 @@ pub async fn internal_ingest_collab_events(
     let mut processed = 0usize;
     let mut deduplicated = 0usize;
     let mut auto_accepted = Vec::new();
+    let mut updated_delegations = Vec::new();
+    let mut late_receipts = Vec::new();
 
     for item in list {
         let now = Utc::now();
@@ -1390,148 +1447,191 @@ pub async fn internal_ingest_collab_events(
             continue;
         }
 
-        // Handle inbound `delegation.received` + auto-accept rule evaluation
-        if item.event_type == "delegation.received" {
-            let hub_del_id = item
-                .hub_delegation_id
-                .clone()
-                .or_else(|| {
-                    item.payload
-                        .get("hubDelegationId")
-                        .or_else(|| item.payload.get("delegationId"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| format!("hub-in-{}", new_uuid_v7()));
-            let sender = item
-                .payload
-                .get("senderUserId")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
-            let recipient = item
-                .payload
-                .get("recipientUserId")
-                .and_then(Value::as_str)
-                .or(state.config.enterprise_owner_user_id.as_deref())
-                .unwrap_or("unknown")
-                .to_owned();
-            let origin_initiator = item
-                .payload
-                .get("originChain")
-                .and_then(|c| c.get("originInitiatorUserId"))
-                .and_then(Value::as_str)
-                .unwrap_or(&sender)
-                .to_owned();
-            let origin_outcome_ref = item
-                .payload
-                .get("originChain")
-                .and_then(|c| c.get("originOutcomeRef"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let origin_scope = item
-                .payload
-                .get("originChain")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let risk_level = item
-                .payload
-                .get("riskLevel")
-                .and_then(Value::as_str)
-                .unwrap_or("medium");
-            let project_id = item
-                .payload
-                .get("originChain")
-                .and_then(|c| c.get("originScopeCeiling"))
-                .and_then(|s| s.get("projectId"))
-                .and_then(Value::as_str);
+        match InboundCollabEventType::parse(&item.event_type) {
+            Some(InboundCollabEventType::DelegationReceived) => {
+                let hub_del_id = extract_hub_delegation_id(&item)
+                    .unwrap_or_else(|| format!("hub-in-{}", new_uuid_v7()));
+                let sender = item
+                    .payload
+                    .get("senderUserId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let recipient = item
+                    .payload
+                    .get("recipientUserId")
+                    .and_then(Value::as_str)
+                    .or(state.config.enterprise_owner_user_id.as_deref())
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let origin_initiator = item
+                    .payload
+                    .get("originChain")
+                    .and_then(|c| c.get("originInitiatorUserId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&sender)
+                    .to_owned();
+                let origin_outcome_ref = item
+                    .payload
+                    .get("originChain")
+                    .and_then(|c| c.get("originOutcomeRef"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let origin_scope = item
+                    .payload
+                    .get("originChain")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let risk_level = item
+                    .payload
+                    .get("riskLevel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("medium");
+                let project_id = item
+                    .payload
+                    .get("originChain")
+                    .and_then(|c| c.get("originScopeCeiling"))
+                    .and_then(|s| s.get("projectId"))
+                    .and_then(Value::as_str);
 
-            // Check Hub auto-accept policy (Fail-Closed: if Hub forbids or unreachable -> manual pending_acceptance)
-            let mut initial_status = "pending_acceptance".to_owned();
-            let mut matched_rule_id: Option<Uuid> = None;
-            if risk_level == "low"
-                && let Ok(policy) = state
-                    .enterprise
-                    .hub_client
-                    .get_collab_json(
-                        &state.config,
-                        &recipient,
-                        "/api/v1/collab/auto-accept-policy",
-                    )
-                    .await
-                && policy
-                    .get("autoAcceptEnabled")
-                    .or_else(|| policy.get("allowed"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                && let Some(rule) = repo
-                    .find_and_record_matching_auto_accept_rule(
-                        &ent_id, &recipient, &sender, project_id, risk_level,
-                    )
-                    .await?
-            {
-                // Notify Hub of automatic acceptance
-                if state
-                    .enterprise
-                    .hub_client
-                    .post_collab_json(
-                        &state.config,
-                        &recipient,
-                        &format!("/api/v1/collab/delegations/{hub_del_id}/decision"),
-                        &json!({
-                            "decision": "accept",
-                            "autoAccepted": true,
-                            "ruleId": rule.id,
-                            "executorBotId": rule.executor_bot_id,
-                        }),
-                        None,
-                    )
-                    .await
-                    .is_ok()
+                // Check Hub auto-accept policy (Fail-Closed: if Hub forbids or unreachable -> manual pending_acceptance)
+                let mut initial_status = "pending_acceptance".to_owned();
+                let mut matched_rule_id: Option<Uuid> = None;
+                if risk_level == "low"
+                    && let Ok(policy) = state
+                        .enterprise
+                        .hub_client
+                        .get_collab_json(
+                            &state.config,
+                            &recipient,
+                            "/api/v1/collab/auto-accept-policy",
+                        )
+                        .await
+                    && policy
+                        .get("autoAcceptEnabled")
+                        .or_else(|| policy.get("allowed"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    && let Some(rule) = repo
+                        .find_and_record_matching_auto_accept_rule(
+                            &ent_id, &recipient, &sender, project_id, risk_level,
+                        )
+                        .await?
                 {
-                    initial_status = "accepted".to_owned();
-                    matched_rule_id = Some(rule.id);
-                    auto_accepted.push(hub_del_id.clone());
+                    // Notify Hub of automatic acceptance
+                    if state
+                        .enterprise
+                        .hub_client
+                        .post_collab_json(
+                            &state.config,
+                            &recipient,
+                            &format!("/api/v1/collab/delegations/{hub_del_id}/decision"),
+                            &json!({
+                                "decision": "accept",
+                                "autoAccepted": true,
+                                "ruleId": rule.id,
+                                "executorBotId": rule.executor_bot_id,
+                            }),
+                            None,
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        initial_status = "accepted".to_owned();
+                        matched_rule_id = Some(rule.id);
+                        auto_accepted.push(hub_del_id.clone());
+                    }
+                }
+
+                let del = EnterpriseDelegation {
+                    id: new_uuid_v7(),
+                    hub_delegation_id: hub_del_id.clone(),
+                    direction: CollabDirection::Inbound,
+                    idempotency_key: format!("in-{}", item.hub_event_id),
+                    enterprise_id: ent_id.clone(),
+                    outcome_id: None,
+                    work_item_id: None,
+                    contract_revision_id: None,
+                    origin_initiator_user_id: origin_initiator,
+                    origin_outcome_ref,
+                    origin_scope_ceiling: origin_scope,
+                    parent_delegation_id: None,
+                    sender_user_id: sender,
+                    recipient_user_id: recipient,
+                    status: initial_status.clone(),
+                    acceptance_lock_version: 1,
+                    payload: json!({
+                        "raw": item.payload,
+                        "autoAcceptedRuleId": matched_rule_id,
+                    }),
+                    created_at: now,
+                    updated_at: now,
+                };
+                let _ = repo.upsert_delegation(&del).await?;
+
+                let _ = ev_repo
+                    .append(&NewEvent {
+                        topic: if initial_status == "accepted" {
+                            event_topics::ENTERPRISE_DELEGATION_ACCEPTED.to_owned()
+                        } else {
+                            event_topics::ENTERPRISE_DELEGATION_RECEIVED.to_owned()
+                        },
+                        entity_id: Some(hub_del_id),
+                        payload: json!({ "status": initial_status, "autoAcceptedRuleId": matched_rule_id }),
+                    })
+                    .await;
+            }
+            Some(kind) => {
+                if let Some(hub_del_id) = extract_hub_delegation_id(&item) {
+                    let hub_lock_ver = item
+                        .payload
+                        .get("acceptanceLockVersion")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok());
+                    let patch = build_hub_lifecycle_payload_patch(&item);
+                    match repo
+                        .sync_delegation_from_hub_event(
+                            &ent_id,
+                            &hub_del_id,
+                            kind.target_delegation_status(),
+                            hub_lock_ver,
+                            Some(&patch),
+                        )
+                        .await?
+                    {
+                        HubDelegationSyncOutcome::Updated(updated) => {
+                            updated_delegations.push(hub_del_id.clone());
+                            let _ = ev_repo
+                                .append(&NewEvent {
+                                    topic: event_topic_for_inbound_collab(kind).to_owned(),
+                                    entity_id: Some(hub_del_id),
+                                    payload: json!({
+                                        "status": updated.status,
+                                        "acceptanceLockVersion": updated.acceptance_lock_version,
+                                        "eventType": item.event_type,
+                                    }),
+                                })
+                                .await;
+                        }
+                        HubDelegationSyncOutcome::LateReceipt(current) => {
+                            late_receipts.push(hub_del_id.clone());
+                            let _ = ev_repo
+                                .append(&NewEvent {
+                                    topic: event_topics::ENTERPRISE_DELEGATION_LATE_RECEIPT
+                                        .to_owned(),
+                                    entity_id: Some(hub_del_id),
+                                    payload: json!({
+                                        "currentStatus": current.status,
+                                        "ignoredEventType": item.event_type,
+                                    }),
+                                })
+                                .await;
+                        }
+                        HubDelegationSyncOutcome::NotFound => {}
+                    }
                 }
             }
-
-            let del = EnterpriseDelegation {
-                id: new_uuid_v7(),
-                hub_delegation_id: hub_del_id.clone(),
-                direction: CollabDirection::Inbound,
-                idempotency_key: format!("in-{}", item.hub_event_id),
-                enterprise_id: ent_id.clone(),
-                outcome_id: None,
-                work_item_id: None,
-                contract_revision_id: None,
-                origin_initiator_user_id: origin_initiator,
-                origin_outcome_ref,
-                origin_scope_ceiling: origin_scope,
-                parent_delegation_id: None,
-                sender_user_id: sender,
-                recipient_user_id: recipient,
-                status: initial_status.clone(),
-                acceptance_lock_version: 1,
-                payload: json!({
-                    "raw": item.payload,
-                    "autoAcceptedRuleId": matched_rule_id,
-                }),
-                created_at: now,
-                updated_at: now,
-            };
-            let _ = repo.upsert_delegation(&del).await?;
-
-            let _ = ev_repo
-                .append(&NewEvent {
-                    topic: if initial_status == "accepted" {
-                        event_topics::ENTERPRISE_DELEGATION_ACCEPTED.to_owned()
-                    } else {
-                        event_topics::ENTERPRISE_DELEGATION_RECEIVED.to_owned()
-                    },
-                    entity_id: Some(hub_del_id),
-                    payload: json!({ "status": initial_status, "autoAcceptedRuleId": matched_rule_id }),
-                })
-                .await;
+            None => {}
         }
 
         repo.mark_collab_event_processed(record.id).await?;
@@ -1546,22 +1646,9 @@ pub async fn internal_ingest_collab_events(
         "processed": processed,
         "deduplicated": deduplicated,
         "autoAccepted": auto_accepted,
+        "updatedDelegations": updated_delegations,
+        "lateReceipts": late_receipts,
     })))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InboundRevocationRequest {
-    pub revocation_id: String,
-    pub revocation_type: String, // "member.revoked" | "project.member_removed" | "member.offboarded" | "delegation.revoked"
-    #[serde(default)]
-    pub target_user_id: Option<String>,
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    pub hub_delegation_id: Option<String>,
-    #[serde(default)]
-    pub reason: Option<String>,
 }
 
 /// `POST /api/internal/enterprise/collab/revocations`

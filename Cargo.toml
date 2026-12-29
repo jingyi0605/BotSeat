@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/botseat-hub-protocol",
     "crates/botseat-core",
     "crates/botseat-sigstore",
     "crates/botseat-os-sandbox",
@@ -23,6 +24,7 @@ rust-version = "1.86"
 license = "MIT"
 
 [workspace.dependencies]
+botseat-hub-protocol = { version = "0.1.0-beta.7", path = "crates/botseat-hub-protocol" }
 botseat-core = { version = "0.1.0-beta.7", path = "crates/botseat-core" }
 botseat-sigstore = { version = "0.1.0-beta.7", path = "crates/botseat-sigstore" }
 botseat-os-sandbox = { version = "0.1.0-beta.7", path = "crates/botseat-os-sandbox" }

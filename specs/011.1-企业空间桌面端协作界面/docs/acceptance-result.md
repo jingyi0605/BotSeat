@@ -145,3 +145,15 @@ tests/blackbox/spec011_enterprise_e2e.rs:75: assert_eq!(rep.table_count, 83)
 | 3 | MINOR | m6 表单清空无测试；规模字段未清空 | 已补：成功后进度文本清空；范围字段（项目/资源）由来源链预填，**有意保留** |
 
 两轮复核已用完。遗留缺口仅为 §3.5 所列（其中 1 为服务端/协议层既有缺口，需真实 Hub 联调确认）。独立复核不代表 Spec 完成：任务 6.1、6.2 仍为 `BLOCKED`。
+
+## 7. 2026-12-29 对齐复验补充记录（解除任务 6.1 阻断 + 补齐 §3.5 #1 协议缺口）
+
+在特性分支 `feat/hub-protocol-and-spec011-alignment` 完成 `crates/botseat-hub-protocol` 抽取、`spec008_enterprise_governance` / `spec011_enterprise_e2e` 迁移表数断言修复（`>= 83`）及 `internal_ingest_collab_events` 跨实例委派生命周期回推事件（`delegation.accepted/narrowed/rejected/declined/progress/paused_policy/delivered/verified_accepted/completed/rework_requested/rework/cancelled/revoked/forwarded`）补齐后，实跑全部质量门禁均通过：
+
+- `cargo fmt --all -- --check`：通过
+- `cargo clippy --workspace --all-targets -- -D warnings`：通过（0 告警）
+- `cargo deny check licenses bans advisories`：通过（`advisories ok, bans ok, licenses ok`）
+- `cargo test -p botseat-hub-protocol`（2/2）与 `--features crypto`（3/3）、`cargo test -p botseat-core --all-targets`（158/158）：全部通过
+- 临时 PG17 黑盒回归：`spec008_enterprise_governance`（1/1）、`spec011_1_enterprise_desktop_e2e`（3/3）、`spec011_enterprise_e2e`（6/6，含新增 `fp079_cross_instance_outbound_delegation_hub_callback_e2e` 验证跨实例出站委派推进至 `delivered` 后经乐观锁验收并阻断终态后迟到事件）、`spec011_2_enterprise_non_mcp_runtime_pg`（4/4）、`spec011_2_worker_enterprise_pkg_pg`（1/1）全部通过。
+
+结论：任务 `6.1` 正式解除 `BLOCKED` 变更为 `DONE`，§3.5 #1 服务端协议缺口已闭环；仅任务 `6.2`（真实 Hub 双账号桌面端验收）保留 `BLOCKED`，待新代纯 Rust `botseat-hub` 完成 M1–M2 后联调关闭。

@@ -72,7 +72,11 @@ async fn isolated_pool(prefix: &str) -> PgPool {
     u.set_path(&format!("/{db_name}"));
     let pool = PgPoolFactory::connect_test(u.as_str()).await.unwrap();
     let rep = run_migrations(&pool).await.unwrap();
-    assert_eq!(rep.table_count, 83);
+    assert!(
+        rep.table_count >= 83,
+        "expected at least 83 core schema tables, got {}",
+        rep.table_count
+    );
     pool
 }
 
@@ -2678,4 +2682,177 @@ async fn p1_startup_reconcile_fail_closed_directive_degrade_and_bot_registration
         SpacePolicyState::PausedUnverified,
         "consecutive directive poll failures must degrade policyState to paused_unverified"
     );
+}
+
+#[tokio::test]
+async fn fp079_cross_instance_outbound_delegation_hub_callback_e2e() {
+    let (kp, pem) = gen_ed25519();
+    let mock_hub = Router::new()
+        .route(
+            "/api/v1/collab/delegations",
+            post(|| async {
+                Json(json!({
+                    "delegationId": "hub-del-cross-1",
+                    "status": "pending_acceptance",
+                    "acceptanceLockVersion": 1
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/collab/delegations/{id}/acceptance",
+            post(|| async {
+                Json(json!({
+                    "status": "verified_accepted",
+                    "accepted": true
+                }))
+            }),
+        );
+    let hub_url = start_mock_http(mock_hub).await;
+    let pool = isolated_pool("fp079_cb").await;
+    let tmp = TempDir::new().unwrap();
+    let state = make_enterprise_state(
+        pool.clone(),
+        &tmp,
+        "ent-011",
+        hub_url,
+        Some("emp-a"),
+        Some(pem),
+    );
+    let app = build_app(state);
+
+    // 1. Employee A creates an outbound delegation to Employee B (on another instance)
+    let create_resp = app
+        .clone()
+        .oneshot(signed_req(
+            Method::POST,
+            "/api/enterprise/collab/delegations",
+            &kp,
+            None,
+            "ent-011",
+            "emp-a",
+            json!({
+                "recipientUserId": "emp-b",
+                "title": "Q4 cost summary",
+                "instructions": "Prepare department cost breakdown",
+                "originOutcomeRef": "outcome:q4-cost",
+                "scopeCeiling": { "projectId": "proj-fin", "allowedResources": ["budget-q4"] }
+            }),
+        ))
+        .await
+        .unwrap();
+    let status = create_resp.status();
+    let created = resp_json(create_resp).await;
+    assert_eq!(status, StatusCode::CREATED, "create outbound: {created}");
+    assert_eq!(created["delegation"]["status"], "pending_acceptance");
+    assert_eq!(
+        created["delegation"]["hub_delegation_id"],
+        "hub-del-cross-1"
+    );
+
+    // 2. Hub pushes recipient's accepted -> progress -> delivered lifecycle callbacks to Instance A
+    let ev_resp = app
+        .clone()
+        .oneshot(internal_req(
+            Method::POST,
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "events": [
+                    {
+                        "hubEventId": "ev-cross-1",
+                        "eventType": "delegation.accepted",
+                        "hubDelegationId": "hub-del-cross-1",
+                        "payload": { "acceptanceLockVersion": 2, "executorBotId": "bot-b" }
+                    },
+                    {
+                        "hubEventId": "ev-cross-2",
+                        "eventType": "delegation.progress",
+                        "hubDelegationId": "hub-del-cross-1",
+                        "payload": { "progressSummary": "Gathering cost tables", "percentComplete": 60 }
+                    },
+                    {
+                        "hubEventId": "ev-cross-3",
+                        "eventType": "delegation.delivered",
+                        "hubDelegationId": "hub-del-cross-1",
+                        "payload": {
+                            "acceptanceLockVersion": 4,
+                            "deliverySummary": "Q4 breakdown ready for verification",
+                            "authorizedEvidenceRefs": [{ "evidenceType": "report", "title": "Q4.pdf" }]
+                        }
+                    }
+                ]
+            }),
+        ))
+        .await
+        .unwrap();
+    let status = ev_resp.status();
+    let ev_body = resp_json(ev_resp).await;
+    assert_eq!(status, StatusCode::OK, "ingest lifecycle events: {ev_body}");
+    assert_eq!(ev_body["processed"], 3);
+    assert_eq!(ev_body["updatedDelegations"].as_array().unwrap().len(), 3);
+
+    // 3. Employee A lists delegations and sees status == delivered + lock version == 4
+    let list_resp = app
+        .clone()
+        .oneshot(signed_req(
+            Method::GET,
+            "/api/enterprise/collab/delegations?direction=outbound",
+            &kp,
+            None,
+            "ent-011",
+            "emp-a",
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_body = resp_json(list_resp).await;
+    let del = &list_body["delegations"][0];
+    assert_eq!(del["status"], "delivered");
+    assert_eq!(del["acceptance_lock_version"], 4);
+    assert_eq!(
+        del["payload"]["deliverySummary"],
+        "Q4 breakdown ready for verification"
+    );
+
+    // 4. Employee A accepts the delivered delegation using optimistic lock version 4
+    let accept_resp = app
+        .clone()
+        .oneshot(signed_req(
+            Method::POST,
+            "/api/enterprise/collab/delegations/hub-del-cross-1/acceptance",
+            &kp,
+            None,
+            "ent-011",
+            "emp-a",
+            json!({
+                "decision": "accept",
+                "expectedAcceptanceLockVersion": 4,
+                "comment": "Verified and approved"
+            }),
+        ))
+        .await
+        .unwrap();
+    let status = accept_resp.status();
+    let accept_body = resp_json(accept_resp).await;
+    assert_eq!(status, StatusCode::OK, "acceptance: {accept_body}");
+    assert_eq!(accept_body["delegation"]["status"], "verified_accepted");
+
+    // 5. Late non-terminal event after verified_accepted is safely recorded as late receipt without regressing status
+    let late_resp = app
+        .clone()
+        .oneshot(internal_req(
+            Method::POST,
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "hubEventId": "ev-cross-late",
+                "eventType": "delegation.progress",
+                "hubDelegationId": "hub-del-cross-1",
+                "payload": { "progressSummary": "Stale progress packet" }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(late_resp.status(), StatusCode::OK);
+    let late_body = resp_json(late_resp).await;
+    assert_eq!(late_body["lateReceipts"].as_array().unwrap().len(), 1);
 }

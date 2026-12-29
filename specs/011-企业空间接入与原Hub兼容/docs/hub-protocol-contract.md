@@ -83,7 +83,7 @@
 | BotSeat → Hub | `GET /api/v1/collab/auto-accept-policy`、`PUT /api/v1/collab/auto-accept-rules` | 校验低风险自动接单策略并同步规则 |
 | BotSeat → Hub | `PUT/GET /api/v1/collab/handover-manifests/:outcomeRef` | 同步/拉取离职最小交接清单 |
 | BotSeat → Hub | `POST /api/v1/collab/revocations/abort-ack` | 回传撤权中止回执（失败入 outbox 持久重试） |
-| Hub → BotSeat | `POST /api/internal/enterprise/collab/{events,revocations}` | 落 `82 enterprise_collab_events` 按 `(direction, enterprise_id, dedupe_key)` 去重 |
+| Hub → BotSeat | `POST /api/internal/enterprise/collab/{events,revocations}` | 落 `82 enterprise_collab_events` 按 `(direction, enterprise_id, dedupe_key)` 去重；支持 `delegation.received` 及跨实例委派生命周期回推事件（`delegation.accepted`/`narrowed`/`rejected`/`declined`/`progress`/`paused_policy`/`delivered`/`verified_accepted`/`completed`/`rework_requested`/`rework`/`cancelled`/`revoked`/`forwarded`），自动同步本地 `80 enterprise_delegations` 状态与乐观锁版本（终态拒绝回退并记 `late_receipt`） |
 | Client → BotSeat | `/api/enterprise/collab/*` | 个人模式恒返 `403 enterprise_collab_disabled`；出站必经 `OutboundCollabSanitizer`（违规返 `400 outbound_privacy_violation`） |
 
 ---

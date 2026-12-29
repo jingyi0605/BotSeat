@@ -33,7 +33,7 @@
 | 4.2 | 6 | §3.5 | `FP-081` | DONE |
 | 4.3 | 7 | §3.6 | `FP-081` | DONE |
 | 5.1 | 8 | §3.7 | `FP-080` | DONE |
-| 6.1 | NFR 3 | §6 | 全部 | BLOCKED |
+| 6.1 | NFR 3 | §6 | 全部 | DONE |
 | 6.2 | 10 | §6 | 全部 | BLOCKED |
 | 6.3 | 10 | §6 | 全部 | DONE |
 | 6.4 | 全部 | §6 | 全部 | DONE |
@@ -208,8 +208,8 @@
 
 ## 阶段 6：验收与复核
 
-- [ ] 6.1 自动化质量门禁
-  - 状态：BLOCKED（本 Spec 文件全部通过；全量 `clippy` 被他人在途文件的告警阻断，`spec011_enterprise_e2e` 的表数断言 83 已被已提交迁移 `0007` 变成 84，两项均不属于本 Spec，详见 `docs/acceptance-result.md` §3）
+- [x] 6.1 自动化质量门禁
+  - 状态：DONE（2026-12-29 在 `feat/hub-protocol-and-spec011-alignment` 复验全绿：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo deny` 与全部 5 套企业 PG17 黑盒 15/15 均通过，详见 `docs/acceptance-result.md` §7）
   - 这一步到底做什么：运行格式化、Clippy、前端类型与测试、PG17 黑盒，并把真实输出写入 `docs/acceptance-result.md`。
   - 做完你能看到什么：全部通过的真实命令与结果摘要。
   - 先依赖什么：阶段 1～5

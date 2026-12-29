@@ -1,6 +1,6 @@
 # 需求文档 - 企业空间接入与新代 BotSeat Hub 协作（2026-12-22 废止旧 Hub 兼容）
 
-状态：IN_REVIEW（2026-12-22 架构收敛实施完成）
+状态：DONE（2026-12-22 架构收敛实施与复核通过；2026-12-29 补齐跨实例委派回推事件）
 
 > **2026-12-22 变更摘要**：依据 [路线图文档](../../docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md) 决议 1，**不再考虑旧版 OutcomeGo Hub 兼容过渡（后续 Hub 将按新代纯 Rust 架构重写）**。本 Spec 正式将 `FP-097` 中的 `OUTCOMEGO_*` / `x-outcomego-*` 双前缀、双发模式、`native → pi` 上报映射及旧 TS 跨代交接标记为**免实现（`CANCELLED`）**；仅保留面向新代 BotSeat Hub 的唯一标准单前缀（`BOTSEAT_*` / `x-botseat-hub-*`）Ed25519 验签、Shadow Session、企业零启内嵌 PG17 与企业零启 `pi-model-bridge` 约束。
 

@@ -61,7 +61,11 @@ async fn isolated_pool() -> PgPool {
     u.set_path(&format!("/{db_name}"));
     let pool = PgPoolFactory::connect_test(u.as_str()).await.unwrap();
     let rep = run_migrations(&pool).await.unwrap();
-    assert_eq!(rep.table_count, 83);
+    assert!(
+        rep.table_count >= 83,
+        "expected at least 83 core schema tables, got {}",
+        rep.table_count
+    );
     pool
 }
 

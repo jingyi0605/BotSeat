@@ -11,6 +11,7 @@ axum = { workspace = true }
 base64 = { workspace = true }
 botseat-core = { workspace = true }
 botseat-db = { workspace = true }
+botseat-hub-protocol = { workspace = true, features = ["crypto"] }
 botseat-messaging = { workspace = true }
 botseat-os-sandbox = { workspace = true }
 botseat-plugins = { workspace = true }

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+botseat-hub-protocol = { workspace = true }
 chrono = { workspace = true }
 hex = { workspace = true }
 schemars = { workspace = true }
