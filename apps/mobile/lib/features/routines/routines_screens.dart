@@ -20,11 +20,89 @@ class RoutinesScreen extends StatefulWidget {
 }
 
 class _RoutinesScreenState extends State<RoutinesScreen> {
+  bool _initialized = false;
+  bool _loading = false;
   String? _statusNote;
+  bool _statusIsError = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_initialized) return;
+    _initialized = true;
+    final controller = AppScope.read(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (controller.isLive && live != null) {
+      unawaited(_refreshLive(live));
+    }
+  }
+
+  Future<void> _refreshLive(LiveBackendService live) async {
+    setState(() => _loading = true);
+    try {
+      await live.refreshRoutines();
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _toggleRoutine(AppController controller, LiveBackendService? live, RoutineItem r, bool next) async {
+    final s = S.of(context);
+    if (!controller.isLive || live == null) {
+      controller.toggleRoutine(r.id);
+      return;
+    }
+    setState(() {
+      _statusNote = null;
+      _statusIsError = false;
+    });
+    try {
+      await live.setRoutineEnabled(r.id, next);
+    } catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _statusNote = s.tr('切换状态失败：$err', 'Failed to update routine: $err');
+        _statusIsError = true;
+      });
+    }
+  }
+
+  Future<void> _testRunRoutine(AppController controller, LiveBackendService? live, RoutineItem r) async {
+    final s = S.of(context);
+    if (!controller.isLive || live == null) {
+      setState(() {
+        _statusNote = s.tr('已触发试跑：${r.title.zh}', 'Triggered test run: ${r.title.en}');
+        _statusIsError = false;
+      });
+      return;
+    }
+    try {
+      await live.testRunRoutine(r.id);
+      if (!mounted) return;
+      setState(() {
+        _statusNote = s.tr('已触发试跑：${r.title.zh}', 'Triggered test run: ${r.title.en}');
+        _statusIsError = false;
+      });
+    } catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _statusNote = s.tr('触发试跑失败：$err', 'Failed to test run: $err');
+        _statusIsError = true;
+      });
+    }
+  }
+
+  String? _resolveBotLabel(AppController controller, RoutineItem r, AppLocale locale) {
+    final bot = controller.botById(r.botId);
+    final label = bot?.name.resolve(locale) ?? r.botName?.resolve(locale);
+    if (label != null && label.trim().isNotEmpty) return label.trim();
+    return null;
+  }
 
   @override
   Widget build(BuildContext context) {
     final controller = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(controller);
     final s = S.of(context);
     final theme = BotSeatTheme.of(context);
 
@@ -42,61 +120,95 @@ class _RoutinesScreenState extends State<RoutinesScreen> {
         if (_statusNote != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(18, 4, 18, 8),
-            child: Text(_statusNote!, style: theme.typography.caption.copyWith(color: theme.palette.link)),
+            child: Text(
+              _statusNote!,
+              style: theme.typography.caption.copyWith(
+                color: _statusIsError ? theme.palette.danger : theme.palette.link,
+              ),
+            ),
           ),
-        GroupedSection(
-          header: s.tr('全部例行任务（${controller.routines.length}）', 'ALL ROUTINES (${controller.routines.length})'),
-          children: <Widget>[
-            for (final r in controller.routines)
-              Padding(
-                key: ValueKey<String>('routine-${r.id}'),
-                padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Row(
-                      children: <Widget>[
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+        if (controller.routines.isEmpty)
+          GroupedSection(
+            header: s.tr('全部例行任务（0）', 'ALL ROUTINES (0)'),
+            children: <Widget>[
+              GroupedRow(
+                key: const ValueKey<String>('routines-empty-row'),
+                icon: BotSeatIcons.clock,
+                title:
+                    _loading ? s.tr('正在加载定时任务…', 'Loading scheduled tasks…') : s.tr('暂无定时任务', 'No scheduled tasks yet'),
+                subtitle: _loading
+                    ? null
+                    : s.tr('点击右上角 + 为任意机器人创建定时任务', 'Tap + in the top right to create a scheduled task for any bot'),
+              ),
+            ],
+          )
+        else
+          GroupedSection(
+            header: s.tr('全部例行任务（${controller.routines.length}）', 'ALL ROUTINES (${controller.routines.length})'),
+            children: <Widget>[
+              for (final r in controller.routines)
+                Builder(
+                  builder: (context) {
+                    final botLabel = _resolveBotLabel(controller, r, s.locale);
+                    return Padding(
+                      key: ValueKey<String>('routine-${r.id}'),
+                      padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Row(
                             children: <Widget>[
-                              Text(r.title.resolve(s.locale), style: theme.typography.rowTitle),
-                              const SizedBox(height: 2),
-                              Text(r.schedule.resolve(s.locale), style: theme.typography.caption),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    Text(r.title.resolve(s.locale), style: theme.typography.rowTitle),
+                                    if (botLabel != null) ...<Widget>[
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        s.tr('所属机器人：$botLabel', 'Bot: $botLabel'),
+                                        key: ValueKey<String>('routine-bot-${r.id}'),
+                                        style: theme.typography.caption.copyWith(color: theme.palette.muted),
+                                      ),
+                                    ],
+                                    const SizedBox(height: 2),
+                                    Text(r.schedule.resolve(s.locale), style: theme.typography.caption),
+                                  ],
+                                ),
+                              ),
+                              CapsuleToggle(
+                                key: ValueKey<String>('routine-toggle-${r.id}'),
+                                value: r.enabled,
+                                onChanged: (v) => unawaited(_toggleRoutine(controller, live, r, v)),
+                              ),
                             ],
                           ),
-                        ),
-                        CapsuleToggle(
-                          key: ValueKey<String>('routine-toggle-${r.id}'),
-                          value: r.enabled,
-                          onChanged: (_) => controller.toggleRoutine(r.id),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: <Widget>[
-                        ChipPill(
-                          key: ValueKey<String>('routine-test-run-${r.id}'),
-                          label: s.tr('立即试跑', 'Test Run'),
-                          selected: false,
-                          onTap: () => setState(
-                              () => _statusNote = s.tr('已触发试跑：${r.title.zh}', 'Triggered test run: ${r.title.en}')),
-                        ),
-                        const SizedBox(width: 8),
-                        ChipPill(
-                          label: s.tr('编辑', 'Edit'),
-                          selected: false,
-                          onTap: () => Navigator.of(context)
-                              .pushNamed(AppRoutes.routineEditorPath(routineId: r.id, botId: r.botId)),
-                        ),
-                      ],
-                    ),
-                  ],
+                          const SizedBox(height: 8),
+                          Row(
+                            children: <Widget>[
+                              ChipPill(
+                                key: ValueKey<String>('routine-test-run-${r.id}'),
+                                label: s.tr('立即试跑', 'Test Run'),
+                                selected: false,
+                                onTap: () => unawaited(_testRunRoutine(controller, live, r)),
+                              ),
+                              const SizedBox(width: 8),
+                              ChipPill(
+                                key: ValueKey<String>('routine-edit-${r.id}'),
+                                label: s.tr('编辑', 'Edit'),
+                                selected: false,
+                                onTap: () => Navigator.of(context)
+                                    .pushNamed(AppRoutes.routineEditorPath(routineId: r.id, botId: r.botId)),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  },
                 ),
-              ),
-          ],
-        ),
+            ],
+          ),
       ],
     );
   }
@@ -116,27 +228,194 @@ class RoutineEditorScreen extends StatefulWidget {
 class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
   final TextEditingController _title = TextEditingController();
   final TextEditingController _expr = TextEditingController(text: '0 9 * * 1-5');
+  final TextEditingController _prompt = TextEditingController();
   String _trigger = 'cron';
+  String? _selectedBotId;
+  bool _initialized = false;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_initialized) return;
+    _initialized = true;
+    final controller = AppScope.read(context);
+    final live = LiveBackendService.maybeOf(controller);
+    _selectedBotId = widget.botId ?? controller.bots.firstOrNull?.id;
+    final existing =
+        widget.routineId == null ? null : controller.routines.where((r) => r.id == widget.routineId).firstOrNull;
+    if (existing != null) {
+      _applyRoutine(existing);
+    }
+    if (widget.routineId != null && controller.isLive && live != null) {
+      unawaited(_loadDetail(live, widget.routineId!));
+    }
+  }
+
+  void _applyRoutine(RoutineItem item) {
+    _title.text = item.title.en;
+    _trigger = item.scheduleKind;
+    if (item.scheduleKind == 'cron' && item.cronExpression != null && item.cronExpression!.isNotEmpty) {
+      _expr.text = item.cronExpression!;
+    } else if (item.scheduleKind == 'interval' && item.intervalSeconds != null) {
+      _expr.text = '${item.intervalSeconds}';
+    } else if (item.schedule.en.isNotEmpty) {
+      _expr.text = item.schedule.en;
+    }
+    if (item.prompt.isNotEmpty) {
+      _prompt.text = item.prompt;
+    }
+    if (item.botId.isNotEmpty) {
+      _selectedBotId = item.botId;
+    }
+  }
+
+  Future<void> _loadDetail(LiveBackendService live, String routineId) async {
+    try {
+      final detail = await live.fetchRoutineDetail(routineId);
+      if (!mounted || detail == null) return;
+      setState(() => _applyRoutine(detail));
+    } catch (_) {}
+  }
+
+  Future<void> _save(AppController controller, LiveBackendService? live) async {
+    final s = S.of(context);
+    final name = _title.text.trim();
+    final expr = _expr.text.trim();
+    final prompt = _prompt.text.trim();
+    final botId = _selectedBotId ?? widget.botId ?? controller.bots.firstOrNull?.id ?? '';
+
+    if (!controller.isLive || live == null) {
+      if (name.isNotEmpty && botId.isNotEmpty) {
+        final existing =
+            widget.routineId == null ? null : controller.routines.where((r) => r.id == widget.routineId).firstOrNull;
+        final intervalSecs = _trigger == 'interval' ? int.tryParse(expr) : null;
+        final scheduleLabel = _trigger == 'interval' && intervalSecs != null && intervalSecs > 0
+            ? LiveBackendService.formatRoutineInterval(intervalSecs)
+            : LocalizedText.same(expr.isNotEmpty ? expr : '—');
+        controller.upsertRoutine(
+          RoutineItem(
+            id: widget.routineId ?? 'rt-local-${DateTime.now().microsecondsSinceEpoch}',
+            botId: botId,
+            botName: controller.botById(botId)?.name,
+            title: LocalizedText.same(name),
+            schedule: scheduleLabel,
+            scheduleKind: _trigger,
+            cronExpression: _trigger == 'cron' ? expr : null,
+            intervalSeconds: intervalSecs,
+            prompt: prompt,
+            enabled: existing?.enabled ?? true,
+          ),
+        );
+      }
+      if (mounted) await Navigator.of(context).maybePop();
+      return;
+    }
+
+    if (name.isEmpty) {
+      setState(() => _error = s.tr('请输入例行任务名称', 'Please enter a routine name'));
+      return;
+    }
+    if (prompt.isEmpty) {
+      setState(() => _error = s.tr('请输入任务执行提示词', 'Please enter a prompt for this routine'));
+      return;
+    }
+    if (botId.isEmpty) {
+      setState(() => _error = s.tr('请选择所属机器人', 'Please select a bot'));
+      return;
+    }
+    final intervalSecs = _trigger == 'interval' ? int.tryParse(expr) : null;
+    if (_trigger == 'interval' && (intervalSecs == null || intervalSecs <= 0)) {
+      setState(() => _error = s.tr('请输入有效的间隔秒数', 'Please enter a valid interval in seconds'));
+      return;
+    }
+
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await live.saveRoutine(
+        routineId: widget.routineId,
+        botId: botId,
+        name: name,
+        prompt: prompt,
+        scheduleKind: _trigger,
+        cronExpression: _trigger == 'cron' ? expr : null,
+        intervalSeconds: intervalSecs,
+      );
+      if (mounted) await Navigator.of(context).maybePop();
+    } catch (err) {
+      if (mounted) setState(() => _error = err.toString());
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
 
   @override
   void dispose() {
     _title.dispose();
     _expr.dispose();
+    _prompt.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final controller = AppScope.of(context);
+    final live = LiveBackendService.maybeOf(controller);
     final s = S.of(context);
+    final theme = BotSeatTheme.of(context);
+    final bots = controller.bots;
+    final activeBotId = _selectedBotId ?? widget.botId ?? bots.firstOrNull?.id;
+    final activeBot = activeBotId == null ? null : controller.botById(activeBotId);
+
     return ShellPage(
       title: widget.routineId == null ? s.tr('新建例行任务', 'New Routine') : s.tr('编辑例行任务', 'Edit Routine'),
       trailing: <Widget>[
         GlassTextCapsuleButton(
-          label: s.save,
-          onPressed: () => Navigator.of(context).maybePop(),
+          key: const ValueKey<String>('routine-editor-save'),
+          label: _saving ? s.tr('保存中…', 'Saving…') : s.save,
+          onPressed: _saving ? null : () => unawaited(_save(controller, live)),
         ),
       ],
       children: <Widget>[
+        if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
+        if (widget.routineId == null && bots.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(s.tr('所属机器人', 'BOT'), style: theme.typography.sectionHeader),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    for (final bot in bots)
+                      ChipPill(
+                        key: ValueKey<String>('routine-editor-bot-${bot.id}'),
+                        label: bot.name.resolve(s.locale),
+                        selected: bot.id == activeBotId,
+                        onTap: () => setState(() => _selectedBotId = bot.id),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          )
+        else if (activeBot != null)
+          GroupedSection(
+            children: <Widget>[
+              GroupedRow(
+                icon: BotSeatIcons.sparkle,
+                title: s.tr('所属机器人', 'Bot'),
+                value: activeBot.name.resolve(s.locale),
+              ),
+            ],
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
           child: GlassSegmentedControl<String>(
@@ -157,10 +436,16 @@ class _RoutineEditorScreenState extends State<RoutineEditorScreen> {
         ShellTextField(
           label: _trigger == 'cron'
               ? s.tr('Cron 表达式', 'CRON EXPRESSION')
-              : (_trigger == 'interval' ? s.tr('间隔', 'INTERVAL') : s.tr('事件', 'EVENT')),
+              : (_trigger == 'interval' ? s.tr('间隔（秒）', 'INTERVAL (SECONDS)') : s.tr('事件', 'EVENT')),
           controller: _expr,
-          placeholder: '0 9 * * 1-5',
+          placeholder: _trigger == 'interval' ? '3600' : '0 9 * * 1-5',
           mono: true,
+        ),
+        ShellTextField(
+          label: s.tr('执行指令', 'PROMPT'),
+          controller: _prompt,
+          placeholder: s.tr('描述每次触发时机器人需要执行的内容', 'Describe what the bot should do when triggered'),
+          maxLines: 4,
         ),
       ],
     );

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart' show MaterialApp;
@@ -83,7 +85,7 @@ abstract final class AppRouter {
         return SymmetricDrawerPageRoute<void>(
           settings: settings,
           side: DrawerSide.settings,
-          builder: (_) => const SettingsScreen(),
+          builder: (_) => const _SettingsRouteRefreshHost(child: SettingsScreen()),
         );
 
       case AppRoutes.outcomes:
@@ -303,4 +305,35 @@ abstract final class AppRouter {
         );
     }
   }
+}
+
+/// Refreshes account preferences (including `streamBotReplies`) and all-bot
+/// routines whenever `/settings` opens, without modifying `SettingsScreen`.
+class _SettingsRouteRefreshHost extends StatefulWidget {
+  const _SettingsRouteRefreshHost({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_SettingsRouteRefreshHost> createState() => _SettingsRouteRefreshHostState();
+}
+
+class _SettingsRouteRefreshHostState extends State<_SettingsRouteRefreshHost> {
+  bool _refreshed = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_refreshed) return;
+    _refreshed = true;
+    final controller = AppScope.maybeOf(context);
+    final live = controller == null ? null : LiveBackendService.maybeOf(controller);
+    if (controller != null && controller.isLive && live != null) {
+      unawaited(live.refreshPreferences());
+      unawaited(live.refreshRoutines());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

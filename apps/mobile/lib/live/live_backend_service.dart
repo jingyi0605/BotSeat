@@ -84,17 +84,31 @@ class LiveBackendService extends ChangeNotifier {
     return hs;
   }
 
+  /// Authenticated API request wrapper (overridable in unit tests).
+  @visibleForTesting
+  Future<String> apiRequest({
+    required String method,
+    required String apiPath,
+    String? bodyJson,
+  }) =>
+      ffi.apiRequest(method: method, apiPath: apiPath, bodyJson: bodyJson);
+
   late final DeviceAppearance appearance = DeviceAppearance(controller);
-  int _preferencesGeneration = 0;
+  int _preferencesWriteGeneration = 0;
   int _notificationGeneration = 0;
   int _zoneGeneration = 0;
+  int _routinesGeneration = 0;
+  Map<String, dynamic> _confirmedPreferences = <String, dynamic>{};
   Future<void> _preferenceWrites = Future<void>.value();
 
   void _resetPreferences() {
-    _preferencesGeneration++;
+    _preferencesWriteGeneration++;
     _notificationGeneration++;
     _zoneGeneration++;
+    _routinesGeneration++;
+    _confirmedPreferences = <String, dynamic>{};
     controller.resetAccountPreferences();
+    controller.applyRoutines(const <RoutineItem>[]);
     appearance.reset();
   }
 
@@ -104,29 +118,122 @@ class LiveBackendService extends ChangeNotifier {
   }
 
   Future<void> _syncPreferences() async {
-    final generation = ++_preferencesGeneration;
     final scope = controller.activeSpace?.id;
+    // Read write generation without bumping it so concurrent reads (e.g. SSE
+    // echo of our own PATCH) never drop an in-flight savePreferences response.
+    final generation = _preferencesWriteGeneration;
     await _preferenceWrites;
-    if (generation != _preferencesGeneration || scope != controller.activeSpace?.id) return;
+    if (generation != _preferencesWriteGeneration || scope != controller.activeSpace?.id || !controller.isSignedIn) {
+      return;
+    }
+    Map<String, dynamic>? prefs;
     try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/user-preferences');
-      if (generation == _preferencesGeneration && scope == controller.activeSpace?.id) {
-        controller.applyAccountPreferences(jsonDecode(raw) as Map<String, dynamic>);
+      final raw = await apiRequest(method: 'GET', apiPath: '/api/v0/user-preferences');
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        prefs = Map<String, dynamic>.of(decoded);
       }
     } catch (_) {
-      // Keep the last confirmed values when temporarily disconnected.
+      // Fall back to /api/v0/feature-settings below (mirrors desktop GeneralSection).
     }
+    if (prefs == null || !prefs.containsKey('streamBotReplies')) {
+      try {
+        final featRaw = await apiRequest(method: 'GET', apiPath: '/api/v0/feature-settings');
+        final featDecoded = jsonDecode(featRaw);
+        if (featDecoded is Map<String, dynamic> && featDecoded.containsKey('streamBotReplies')) {
+          prefs ??= <String, dynamic>{};
+          prefs['streamBotReplies'] = featDecoded['streamBotReplies'];
+        }
+      } catch (_) {
+        // Keep the last confirmed values when temporarily disconnected.
+      }
+    }
+    if (prefs != null &&
+        generation == _preferencesWriteGeneration &&
+        scope == controller.activeSpace?.id &&
+        controller.isSignedIn) {
+      _confirmedPreferences = <String, dynamic>{..._confirmedPreferences, ...prefs};
+      controller.applyAccountPreferences(prefs);
+    }
+  }
+
+  Future<Map<String, dynamic>> _patchPreferencesOnServer(Map<String, Object> patch) async {
+    try {
+      final raw = await apiRequest(
+        method: 'PATCH',
+        apiPath: '/api/v0/user-preferences',
+        bodyJson: jsonEncode(patch),
+      );
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return decoded;
+      }
+      throw const FormatException('Invalid user-preferences response');
+    } catch (err) {
+      // Mirror desktop GeneralSection: if /api/v0/user-preferences is unavailable on
+      // an older server when toggling streamBotReplies, fall back to /api/v0/feature-settings.
+      if (patch.length == 1 && patch.containsKey('streamBotReplies') && _shouldFallbackToFeatureSettings(err)) {
+        final featRaw = await apiRequest(
+          method: 'PATCH',
+          apiPath: '/api/v0/feature-settings',
+          bodyJson: jsonEncode(<String, Object>{'streamBotReplies': patch['streamBotReplies']!}),
+        );
+        final featDecoded = jsonDecode(featRaw);
+        if (featDecoded is Map<String, dynamic> && featDecoded.containsKey('streamBotReplies')) {
+          return <String, dynamic>{'streamBotReplies': featDecoded['streamBotReplies']};
+        }
+      }
+      rethrow;
+    }
+  }
+
+  bool _shouldFallbackToFeatureSettings(Object err) {
+    if (err is ffi_err.MobileError) {
+      final status = err.httpStatus;
+      return status == 404 || status == 405 || status == 501;
+    }
+    final msg = err.toString();
+    return msg.contains('404') || msg.contains('405') || msg.contains('501');
   }
 
   Future<void> savePreferences(Map<String, Object> patch) {
     final scope = controller.activeSpace?.id;
-    final generation = ++_preferencesGeneration;
+    if (scope == null || !controller.isSignedIn) return Future<void>.value();
+    final generation = ++_preferencesWriteGeneration;
+    final baseline = <String, dynamic>{
+      'accent': _confirmedPreferences.containsKey('accent') ? _confirmedPreferences['accent'] : controller.accent.name,
+      'spaceName': _confirmedPreferences.containsKey('spaceName')
+          ? _confirmedPreferences['spaceName']
+          : controller.personalSpaceName,
+      'streamBotReplies': _confirmedPreferences.containsKey('streamBotReplies')
+          ? _confirmedPreferences['streamBotReplies']
+          : controller.settings.streamReplies,
+    };
+    controller.applyAccountPreferences(Map<String, dynamic>.of(patch));
+
     final task = _preferenceWrites.then((_) async {
-      if (scope == null || scope != controller.activeSpace?.id || !controller.isSignedIn) return;
-      final raw =
-          await ffi.apiRequest(method: 'PATCH', apiPath: '/api/v0/user-preferences', bodyJson: jsonEncode(patch));
-      if (generation == _preferencesGeneration && scope == controller.activeSpace?.id) {
-        controller.applyAccountPreferences(jsonDecode(raw) as Map<String, dynamic>);
+      if (scope != controller.activeSpace?.id || !controller.isSignedIn) return;
+      try {
+        final confirmed = await _patchPreferencesOnServer(patch);
+        if (scope != controller.activeSpace?.id || !controller.isSignedIn) return;
+        _confirmedPreferences = <String, dynamic>{..._confirmedPreferences, ...confirmed};
+        if (generation == _preferencesWriteGeneration) {
+          controller.applyAccountPreferences(confirmed);
+        }
+      } catch (_) {
+        if (generation == _preferencesWriteGeneration && scope == controller.activeSpace?.id && controller.isSignedIn) {
+          final revert = <String, dynamic>{
+            for (final key in patch.keys)
+              if (_confirmedPreferences.containsKey(key))
+                key: _confirmedPreferences[key]
+              else if (baseline.containsKey(key))
+                key: baseline[key],
+          };
+          if (revert.isNotEmpty) {
+            controller.applyAccountPreferences(revert);
+          }
+        }
+        rethrow;
       }
     });
     _preferenceWrites = task.catchError((Object _) {});
@@ -308,6 +415,11 @@ class LiveBackendService extends ChangeNotifier {
             unawaited(_syncNotificationPreferences());
           } else if (delta.topic == 'settings.time_zone.updated') {
             unawaited(_syncTimeZone());
+          } else if (delta.topic.startsWith('routine.')) {
+            unawaited(_syncRoutines());
+            if (activity) {
+              _scheduleRefresh(activity: true, full: false);
+            }
           } else if (delta.topic == 'snapshot.required') {
             _scheduleRefresh(full: true);
           } else if (delta.topic.startsWith('message.') ||
@@ -3533,25 +3645,289 @@ class LiveBackendService extends ChangeNotifier {
     await _syncPlugins();
   }
 
+  /// Parses a server `Routine` JSON object (`GET /api/v0/bots/{id}/routines`,
+  /// `GET /api/v0/routines/{id}`, etc.) into a [RoutineItem].
+  static RoutineItem? parseRoutineItem(
+    Map<dynamic, dynamic> raw, {
+    required String fallbackBotId,
+    LocalizedText? fallbackBotName,
+  }) {
+    final id = (raw['id'] ?? '').toString().trim();
+    if (id.isEmpty) return null;
+
+    final rawBotId =
+        (raw['bot_id'] ?? raw['botId'] ?? raw['executor_bot_id'] ?? raw['executorBotId'] ?? '').toString().trim();
+    final botId = rawBotId.isNotEmpty ? rawBotId : fallbackBotId;
+    final rawBotName = (raw['botName'] ?? raw['bot_name'] ?? '').toString().trim();
+    final botName = rawBotName.isNotEmpty ? LocalizedText.same(rawBotName) : fallbackBotName;
+
+    final name = (raw['name'] ?? raw['title'] ?? '例行任务').toString().trim();
+    final rawKind = (raw['schedule_kind'] ?? raw['scheduleKind'] ?? 'cron').toString().trim().toLowerCase();
+    final scheduleKind = (rawKind == 'interval' || rawKind == 'event') ? rawKind : 'cron';
+
+    final triggerConfig = raw['trigger_config'] is Map
+        ? raw['trigger_config'] as Map
+        : (raw['triggerConfig'] is Map ? raw['triggerConfig'] as Map : const <dynamic, dynamic>{});
+    final rawSchedules = triggerConfig['schedules'];
+    final schedules = <String>[
+      if (rawSchedules is List)
+        for (final entry in rawSchedules)
+          if (entry is String && entry.trim().isNotEmpty) entry.trim(),
+    ];
+    final singleCron = (raw['cron_expression'] ?? raw['cronExpression'] ?? raw['cronExpr'] ?? '').toString().trim();
+    if (schedules.isEmpty && singleCron.isNotEmpty) {
+      schedules.add(singleCron);
+    }
+
+    final intervalRaw = raw['interval_seconds'] ?? raw['intervalSeconds'];
+    final intervalSeconds = intervalRaw is num ? intervalRaw.toInt() : int.tryParse('${intervalRaw ?? ''}');
+
+    final LocalizedText schedule;
+    if (scheduleKind == 'cron' && schedules.isNotEmpty) {
+      schedule = LocalizedText.same(schedules.join(', '));
+    } else if (scheduleKind == 'interval' && intervalSeconds != null && intervalSeconds > 0) {
+      schedule = formatRoutineInterval(intervalSeconds);
+    } else if (scheduleKind == 'event') {
+      final eventType = (triggerConfig['type'] ?? '').toString().trim();
+      schedule = eventType.isNotEmpty
+          ? LocalizedText('事件：$eventType', 'Event: $eventType')
+          : const LocalizedText('事件触发', 'Event trigger');
+    } else {
+      final fallbackSchedule = (raw['schedule'] ?? '').toString().trim();
+      schedule = LocalizedText.same(fallbackSchedule.isNotEmpty ? fallbackSchedule : '—');
+    }
+
+    final nextRunRaw = (raw['next_run_at'] ?? raw['nextRunAt'] ?? '').toString().trim();
+    final nextRun = nextRunRaw.isNotEmpty ? _formatIsoShort(nextRunRaw) : null;
+
+    return RoutineItem(
+      id: id,
+      botId: botId,
+      botName: botName,
+      title: LocalizedText.same(name.isEmpty ? '例行任务' : name),
+      schedule: schedule,
+      scheduleKind: scheduleKind,
+      cronExpression: schedules.isNotEmpty ? schedules.join(', ') : (singleCron.isNotEmpty ? singleCron : null),
+      intervalSeconds: intervalSeconds,
+      prompt: (raw['prompt'] ?? '').toString(),
+      nextRun: nextRun,
+      enabled: raw['paused'] != true && raw['enabled'] != false,
+    );
+  }
+
+  static LocalizedText formatRoutineInterval(int seconds) {
+    if (seconds % 3600 == 0) {
+      final h = seconds ~/ 3600;
+      return LocalizedText('每 $h 小时', 'Every ${h}h');
+    }
+    if (seconds % 60 == 0) {
+      final m = seconds ~/ 60;
+      return LocalizedText('每 $m 分钟', 'Every ${m}m');
+    }
+    return LocalizedText('每 $seconds 秒', 'Every ${seconds}s');
+  }
+
+  /// Refreshes scheduled routines across all bots owned by the user in the active space.
+  Future<void> refreshRoutines() async {
+    if (!controller.isLive || !controller.isSignedIn) return;
+    await _syncRoutines();
+  }
+
   Future<void> _syncRoutines() async {
+    final generation = ++_routinesGeneration;
+    final scope = controller.activeSpace?.id;
     try {
-      final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/routines');
-      final decoded = jsonDecode(raw);
-      final list = decoded is Map
-          ? (decoded['routines'] as List? ?? decoded['items'] as List? ?? const <dynamic>[])
-          : (decoded is List ? decoded : const <dynamic>[]);
-      final routines = <RoutineItem>[
-        for (final r in list.whereType<Map>())
-          RoutineItem(
-            id: (r['id'] ?? '').toString(),
-            botId: (r['botId'] ?? '').toString(),
-            title: LocalizedText.same((r['name'] ?? r['title'] ?? '例行任务').toString()),
-            schedule: LocalizedText.same((r['cronExpr'] ?? r['schedule'] ?? '').toString()),
-            enabled: r['paused'] != true && r['enabled'] != false,
-          ),
+      var roster = <({String id, LocalizedText name})>[
+        for (final bot in controller.bots) (id: bot.id, name: bot.name),
       ];
-      controller.applyRoutines(routines);
+      if (roster.isEmpty) {
+        try {
+          final botsRaw = await apiRequest(method: 'GET', apiPath: '/api/v0/bots');
+          final botsDecoded = jsonDecode(botsRaw);
+          final botsList = botsDecoded is Map
+              ? (botsDecoded['bots'] as List? ?? botsDecoded['items'] as List? ?? const <dynamic>[])
+              : (botsDecoded is List ? botsDecoded : const <dynamic>[]);
+          roster = <({String id, LocalizedText name})>[
+            for (final b in botsList.whereType<Map>())
+              if ((b['id'] ?? '').toString().trim().isNotEmpty)
+                (
+                  id: (b['id'] ?? '').toString().trim(),
+                  name: LocalizedText.same((b['name'] ?? b['id'] ?? '').toString().trim()),
+                ),
+          ];
+        } catch (_) {}
+      }
+
+      if (generation != _routinesGeneration || scope != controller.activeSpace?.id || !controller.isSignedIn) return;
+      if (roster.isEmpty) {
+        controller.applyRoutines(const <RoutineItem>[]);
+        return;
+      }
+
+      final perBotResults = await Future.wait<List<RoutineItem>?>(
+        roster.map((bot) async {
+          try {
+            final raw = await apiRequest(
+              method: 'GET',
+              apiPath: '/api/v0/bots/${Uri.encodeComponent(bot.id)}/routines',
+            );
+            final decoded = jsonDecode(raw);
+            final list = decoded is Map
+                ? (decoded['routines'] as List? ?? decoded['items'] as List? ?? const <dynamic>[])
+                : (decoded is List ? decoded : const <dynamic>[]);
+            return <RoutineItem>[
+              for (final item in list.whereType<Map>())
+                if (parseRoutineItem(item, fallbackBotId: bot.id, fallbackBotName: bot.name) case final parsed?) parsed,
+            ];
+          } catch (_) {
+            return null;
+          }
+        }),
+      );
+
+      if (generation != _routinesGeneration || scope != controller.activeSpace?.id || !controller.isSignedIn) return;
+      final anySucceeded = perBotResults.any((list) => list != null);
+      if (!anySucceeded) return;
+
+      final aggregated = <RoutineItem>[];
+      final seenIds = <String>{};
+      for (final list in perBotResults) {
+        if (list == null) continue;
+        for (final r in list) {
+          if (seenIds.add(r.id)) {
+            aggregated.add(r);
+          }
+        }
+      }
+      controller.applyRoutines(aggregated);
     } catch (_) {}
+  }
+
+  /// Pauses or resumes a routine via `POST /api/v0/routines/{id}/{pause|resume}`
+  /// with optimistic update, server reconciliation, and revert on failure.
+  Future<RoutineItem?> setRoutineEnabled(String routineId, bool enabled) async {
+    if (!controller.isLive || !controller.isSignedIn) return null;
+    final existing = controller.routines.where((r) => r.id == routineId).firstOrNull;
+    final previous = existing?.enabled ?? !enabled;
+    final scope = controller.activeSpace?.id;
+    controller.setRoutineEnabled(routineId, enabled);
+    try {
+      final raw = await apiRequest(
+        method: 'POST',
+        apiPath: '/api/v0/routines/${Uri.encodeComponent(routineId)}/${enabled ? 'resume' : 'pause'}',
+      );
+      if (scope != controller.activeSpace?.id || !controller.isSignedIn) return null;
+      final decoded = jsonDecode(raw);
+      final routineMap = decoded is Map && decoded['routine'] is Map ? decoded['routine'] as Map : null;
+      if (routineMap != null) {
+        final fallbackBotId = existing?.botId ?? '';
+        final fallbackBotName = existing?.botName ?? controller.botById(fallbackBotId)?.name;
+        final parsed = parseRoutineItem(
+          routineMap,
+          fallbackBotId: fallbackBotId,
+          fallbackBotName: fallbackBotName,
+        );
+        if (parsed != null) {
+          controller.upsertRoutine(parsed);
+          return parsed;
+        }
+      }
+      return controller.routines.where((r) => r.id == routineId).firstOrNull;
+    } catch (_) {
+      if (scope == controller.activeSpace?.id && controller.isSignedIn) {
+        controller.setRoutineEnabled(routineId, previous);
+      }
+      rethrow;
+    }
+  }
+
+  /// Triggers an immediate test execution via `POST /api/v0/routines/{id}/test`.
+  Future<void> testRunRoutine(String routineId) async {
+    if (!controller.isLive || !controller.isSignedIn) return;
+    await apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/routines/${Uri.encodeComponent(routineId)}/test',
+    );
+  }
+
+  /// Fetches full routine details via `GET /api/v0/routines/{id}`.
+  Future<RoutineItem?> fetchRoutineDetail(String routineId) async {
+    if (!controller.isLive || !controller.isSignedIn) {
+      return controller.routines.where((r) => r.id == routineId).firstOrNull;
+    }
+    final raw = await apiRequest(
+      method: 'GET',
+      apiPath: '/api/v0/routines/${Uri.encodeComponent(routineId)}',
+    );
+    final decoded = jsonDecode(raw);
+    final map =
+        decoded is Map && decoded['routine'] is Map ? decoded['routine'] as Map : (decoded is Map ? decoded : null);
+    if (map == null) return null;
+    final existing = controller.routines.where((r) => r.id == routineId).firstOrNull;
+    final fallbackBotId = existing?.botId ?? '';
+    final botId = (map['bot_id'] ?? map['botId'] ?? map['executor_bot_id'] ?? fallbackBotId).toString().trim();
+    final parsed = parseRoutineItem(
+      map,
+      fallbackBotId: botId,
+      fallbackBotName: controller.botById(botId)?.name ?? existing?.botName,
+    );
+    if (parsed != null) {
+      controller.upsertRoutine(parsed);
+    }
+    return parsed;
+  }
+
+  /// Creates (`POST /api/v0/bots/{botId}/routines`) or updates (`PATCH /api/v0/routines/{id}`)
+  /// a routine on the live server and reconciles [AppController.routines].
+  Future<RoutineItem?> saveRoutine({
+    String? routineId,
+    required String botId,
+    required String name,
+    required String prompt,
+    required String scheduleKind,
+    String? cronExpression,
+    int? intervalSeconds,
+  }) async {
+    if (!controller.isLive || !controller.isSignedIn) return null;
+    final body = <String, Object?>{
+      'name': name.trim(),
+      'prompt': prompt.trim(),
+      'scheduleKind': scheduleKind,
+      if (scheduleKind == 'cron' && cronExpression != null && cronExpression.trim().isNotEmpty) ...<String, Object?>{
+        'cronExpression': cronExpression.trim(),
+        'schedules': cronExpression.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toList(growable: false),
+      },
+      if (scheduleKind == 'interval' && intervalSeconds != null) 'intervalSeconds': intervalSeconds,
+    };
+    final String raw;
+    if (routineId == null || routineId.isEmpty) {
+      raw = await apiRequest(
+        method: 'POST',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/routines',
+        bodyJson: jsonEncode(body),
+      );
+    } else {
+      raw = await apiRequest(
+        method: 'PATCH',
+        apiPath: '/api/v0/routines/${Uri.encodeComponent(routineId)}',
+        bodyJson: jsonEncode(body),
+      );
+    }
+    final decoded = jsonDecode(raw);
+    final map = decoded is Map && decoded['routine'] is Map ? decoded['routine'] as Map : null;
+    final parsed = map == null
+        ? null
+        : parseRoutineItem(
+            map,
+            fallbackBotId: botId,
+            fallbackBotName: controller.botById(botId)?.name,
+          );
+    if (parsed != null) {
+      controller.upsertRoutine(parsed);
+    } else {
+      await _syncRoutines();
+    }
+    return parsed;
   }
 
   Future<Map<String, dynamic>?> fetchServerSettingsRaw() async {
