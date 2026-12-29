@@ -254,7 +254,7 @@ describe("Goal connections", () => {
       />,
     );
     await screen.findByText("Compile client");
-    expect(screen.getByText("DSH-WEB · Desktop")).toBeInTheDocument();
+    expect(screen.getByText("DSH Web · Desktop")).toBeInTheDocument();
     expect(screen.queryByText("Duplicate")).toBeNull();
     expect(screen.queryByText("Seen")).toBeNull();
     expect(screen.queryByText("Finished task")).toBeNull();

@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { Badge, Button, Select, Switch } from "../../components/ui";
+import { translate } from "../../i18n";
 import { tVoice, tVoiceVars, type VoiceMessageKey } from "../../i18n/voice";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { HostBridge } from "../../lib/host-bridge";
@@ -1341,7 +1342,7 @@ export function VoiceSection({ api, bridge, locale, isEnterprise }: VoiceSection
           ) : null}
           {draft.localOnly && !saved.routing?.localOnly ? (
             <div className="border-t border-[var(--border-hairline)] px-4 py-2.5">
-              <div className="flex items-center gap-2 rounded-[8px] bg-amber-500/12 px-2.5 py-2 text-[12px] text-amber-800 dark:text-amber-200">
+              <div className="flex items-center gap-2 rounded-[var(--radius-sm)] bg-[var(--status-warning-bg)] px-2.5 py-2 text-[12px] text-[var(--status-warning-fg)]">
                 <ShieldAlert className="size-4 shrink-0" />
                 <span>{tv("secLocalOnlyWarn")}</span>
               </div>
@@ -1792,7 +1793,19 @@ export function VoiceSection({ api, bridge, locale, isEnterprise }: VoiceSection
               ) : null}
               {filteredModels.map((item) => {
                 const title = item.displayName || item.name || item.id;
-                const roleTag = (item.task || item.stage || "stt").toUpperCase();
+                const rawRole = (item.task || item.stage || "stt").toLowerCase();
+                const roleTag =
+                  rawRole === "stt" || rawRole === "asr"
+                    ? translate(locale, "voiceModelRoleStt")
+                    : rawRole === "tts"
+                      ? translate(locale, "voiceModelRoleTts")
+                      : rawRole === "vad"
+                        ? translate(locale, "voiceModelRoleVad")
+                        : rawRole === "turn"
+                          ? translate(locale, "voiceModelRoleTurn")
+                          : rawRole === "punct" || rawRole === "punctuation"
+                            ? translate(locale, "voiceModelRolePunct")
+                            : rawRole;
                 const pct =
                   item.sizeBytes && item.sizeBytes > 0
                     ? Math.min(100, Math.round(((item.downloadedBytes ?? 0) / item.sizeBytes) * 100))
