@@ -2713,6 +2713,9 @@ export const EN_US: Record<AppMessageKey, string> = {
   // Group Inspector Members & Settings
   groupMembersCount: "Members",
   groupAddMember: "Add Member",
+  groupAddMemberShort: "Add",
+  groupMembersShowAll: "Show All",
+  groupMembersShowLess: "Show Less",
   groupOpenBotChat: "Open {name}'s chat",
   groupRemoveMember: "Remove {name}",
   groupRemoveMemberTitle: "Remove {name} from this conversation?",

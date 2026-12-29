@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Crown, Plus, UserRound, X } from "lucide-react";
+import { ChevronDown, Crown, Plus, UserRound, X } from "lucide-react";
 import { BotAvatar } from "../../components/brand/BotAvatar";
 import {
   Badge,
@@ -18,6 +18,9 @@ import type { BotSummary } from "../../lib/types";
 
 export const RELAY_GROUP_MEMBER_LIMIT = 5;
 export const COORDINATED_GROUP_MEMBER_LIMIT = 12;
+
+/** Maximum grid tiles shown before collapsing behind "Show All" (3 rows x 4 columns). */
+const COLLAPSED_GRID_SLOTS = 12;
 
 export function groupMemberLimit(groupMode?: string | null): number {
   return groupMode === "coordinated" ? COORDINATED_GROUP_MEMBER_LIMIT : RELAY_GROUP_MEMBER_LIMIT;
@@ -53,6 +56,7 @@ export function GroupMembersSection({
   const [mutating, setMutating] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<BotSummary | null>(null);
+  const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
     if (!api?.getGroupMemberBotIds) {
@@ -63,6 +67,7 @@ export function GroupMembersSection({
     setMemberIds(undefined);
     setMutationError(null);
     setRemoveTarget(null);
+    setExpanded(false);
     void api
       .getGroupMemberBotIds(channelId, controller.signal)
       .then((ids) => {
@@ -122,8 +127,15 @@ export function GroupMembersSection({
     );
   }
 
+  const hasAddTile = Boolean(api?.updateGroupMembers);
+  const totalSlots = 1 + memberIds.length + (hasAddTile ? 1 : 0);
+  const canCollapse = totalSlots > COLLAPSED_GRID_SLOTS;
+  const maxVisibleBots = COLLAPSED_GRID_SLOTS - 1 - (hasAddTile ? 1 : 0);
+  const visibleMemberIds =
+    canCollapse && !expanded ? memberIds.slice(0, maxVisibleBots) : memberIds;
+
   return (
-    <section aria-label={t("inspectorMembers")} className="flex flex-col gap-2">
+    <section aria-label={t("inspectorMembers")} className="flex flex-col gap-2.5">
       <div className="flex flex-wrap items-center gap-2 px-1 text-caption text-[var(--text-secondary)]">
         <span className="font-medium">{t("groupMembersCount")}</span>
         <span className="tabular-nums text-[var(--text-tertiary)]">
@@ -137,45 +149,60 @@ export function GroupMembersSection({
         )}
       </div>
 
-      <ul aria-label={t("inspectorMembers")} className="flex flex-col gap-0.5">
-        <li className="flex h-10 items-center gap-2.5 rounded-[var(--radius-md)] px-2 text-body-sm text-[var(--text-secondary)]">
-          <span className="grid size-7 shrink-0 place-items-center rounded-full bg-[var(--bg-surface-subtle)]">
-            <UserRound size={15} strokeWidth={1.75} />
+      <ul
+        aria-label={t("inspectorMembers")}
+        className="grid grid-cols-4 gap-x-2 gap-y-3.5 px-1 pt-0.5"
+        data-testid="group-members-grid"
+      >
+        <li className="flex min-w-0 flex-col items-center gap-1.5">
+          <span className="grid size-[54px] shrink-0 place-items-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]">
+            <UserRound size={24} strokeWidth={1.6} />
           </span>
-          <span className="min-w-0 flex-1 truncate">{t("inspectorYou")}</span>
+          <span
+            title={t("inspectorYou")}
+            className="w-full truncate text-center text-[12px] leading-[1.35] text-[var(--text-secondary)]"
+          >
+            {t("inspectorYou")}
+          </span>
         </li>
 
-        {memberIds.map((id) => {
+        {visibleMemberIds.map((id) => {
           const bot = botById.get(id);
           const name = bot?.name || t("groupBotFallback");
           const isCoordinator = groupMode === "coordinated" && coordinatorBotId === id;
           return (
-            <li
-              key={id}
-              className="group flex h-10 items-center gap-1 rounded-[var(--radius-md)] px-1 transition-colors hover:bg-[var(--bg-surface-subtle)]"
-            >
+            <li key={id} className="group relative flex min-w-0 flex-col items-center">
               <button
                 type="button"
                 aria-label={tv("groupOpenBotChat", { name })}
                 onClick={() => bot && onSelectBot?.(bot.id)}
-                className="flex min-w-0 flex-1 items-center gap-2.5 rounded-[var(--radius-sm)] px-1 py-1 text-left outline-none focus-visible:shadow-[var(--shadow-focus)]"
+                className="flex w-full min-w-0 flex-col items-center gap-1.5 rounded-[var(--radius-sm)] outline-none focus-visible:shadow-[var(--shadow-focus)]"
               >
-                <BotAvatar
-                  size={28}
-                  icon={bot?.icon}
-                  color={bot?.color}
-                  avatarUrl={bot?.avatarUrl}
-                  fallbackName={name}
-                />
-                <span className="min-w-0 flex-1 truncate text-body-sm text-[var(--text-primary)]">
+                <span className="relative grid size-[54px] shrink-0 place-items-center overflow-hidden rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] transition-transform duration-150 group-hover:scale-[1.02] [&_svg.bs-bot-avatar]:size-[42px]">
+                  <BotAvatar
+                    size={54}
+                    icon={bot?.icon}
+                    color={bot?.color}
+                    avatarUrl={bot?.avatarUrl}
+                    fallbackName={name}
+                    className="!rounded-none"
+                  />
+                  {isCoordinator && (
+                    <span
+                      title={t("groupCoordinatorBadge")}
+                      aria-label={t("groupCoordinatorBadge")}
+                      className="absolute right-0.5 bottom-0.5 grid size-4 place-items-center rounded-full bg-[var(--accent)] text-[var(--accent-fg)] shadow-xs ring-1 ring-[var(--bg-canvas-elevated)]"
+                    >
+                      <Crown size={9} strokeWidth={2.2} aria-hidden="true" />
+                    </span>
+                  )}
+                </span>
+                <span
+                  title={name}
+                  className="w-full truncate text-center text-[12px] leading-[1.35] text-[var(--text-secondary)] transition-colors group-hover:text-[var(--text-primary)]"
+                >
                   {name}
                 </span>
-                {isCoordinator && (
-                  <Badge tone="accent" className="shrink-0 gap-1">
-                    <Crown size={10} aria-hidden="true" />
-                    {t("groupCoordinatorBadge")}
-                  </Badge>
-                )}
               </button>
 
               {api?.updateGroupMembers && (
@@ -183,55 +210,82 @@ export function GroupMembersSection({
                   type="button"
                   aria-label={tv("groupRemoveMember", { name })}
                   disabled={memberIds.length <= 1 || mutating}
-                  onClick={() => bot && setRemoveTarget(bot)}
-                  className="mr-0.5 grid size-6 shrink-0 place-items-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] opacity-0 transition-opacity hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] focus:opacity-100 group-hover:opacity-100 disabled:pointer-events-none disabled:opacity-0"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (bot) setRemoveTarget(bot);
+                  }}
+                  className="absolute -top-1.5 right-[calc(50%-33px)] z-10 grid size-[18px] place-items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas-elevated)] text-[var(--text-secondary)] opacity-0 shadow-xs transition-opacity hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--status-danger-text)] focus:opacity-100 group-hover:opacity-100 disabled:pointer-events-none disabled:opacity-0"
                 >
-                  <X size={13} strokeWidth={1.8} />
+                  <X size={11} strokeWidth={2.2} />
                 </button>
               )}
             </li>
           );
         })}
+
+        {hasAddTile && (
+          <li className="flex min-w-0 flex-col items-center">
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  aria-label={t("groupAddMember")}
+                  disabled={memberIds.length >= limit || addableBots.length === 0 || mutating}
+                  className="group flex w-full min-w-0 flex-col items-center gap-1.5 rounded-[var(--radius-sm)] text-[var(--text-secondary)] outline-none transition-colors hover:text-[var(--text-primary)] focus-visible:shadow-[var(--shadow-focus)] disabled:cursor-not-allowed disabled:opacity-45"
+                  data-testid="group-add-member-btn"
+                >
+                  <span className="grid size-[54px] shrink-0 place-items-center rounded-[10px] border-[1.5px] border-dashed border-[var(--border-strong)] transition-colors group-hover:border-[var(--text-tertiary)] group-hover:bg-[var(--bg-surface-subtle)] group-disabled:hover:border-[var(--border-strong)] group-disabled:hover:bg-transparent">
+                    <Plus size={22} strokeWidth={1.6} />
+                  </span>
+                  <span className="w-full truncate text-center text-[12px] leading-[1.35]">
+                    {t("groupAddMemberShort")}
+                  </span>
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-60">
+                {addableBots.map((candidate) => (
+                  <DropdownMenuItem
+                    key={candidate.id}
+                    disabled={mutating}
+                    onSelect={() =>
+                      void applyMembers(
+                        [...memberIds, candidate.id],
+                        t("groupMemberAddFailed"),
+                      )
+                    }
+                    className="flex items-center gap-2.5"
+                  >
+                    <BotAvatar
+                      size={24}
+                      icon={candidate.icon}
+                      color={candidate.color}
+                      avatarUrl={candidate.avatarUrl}
+                      fallbackName={candidate.name}
+                    />
+                    <span className="min-w-0 flex-1 truncate">{candidate.name}</span>
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </li>
+        )}
       </ul>
 
-      {api?.updateGroupMembers && (
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <button
-              type="button"
-              disabled={memberIds.length >= limit || addableBots.length === 0 || mutating}
-              className="bs-inspector-action-row text-[var(--text-secondary)] disabled:opacity-45"
-              data-testid="group-add-member-btn"
-            >
-              <Plus size={15} strokeWidth={1.75} />
-              <span>{t("groupAddMember")}</span>
-            </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="w-60">
-            {addableBots.map((candidate) => (
-              <DropdownMenuItem
-                key={candidate.id}
-                disabled={mutating}
-                onSelect={() =>
-                  void applyMembers(
-                    [...memberIds, candidate.id],
-                    t("groupMemberAddFailed"),
-                  )
-                }
-                className="flex items-center gap-2.5"
-              >
-                <BotAvatar
-                  size={24}
-                  icon={candidate.icon}
-                  color={candidate.color}
-                  avatarUrl={candidate.avatarUrl}
-                  fallbackName={candidate.name}
-                />
-                <span className="min-w-0 flex-1 truncate">{candidate.name}</span>
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
+      {canCollapse && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="mx-auto inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2.5 py-1 text-caption text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-subtle)] hover:text-[var(--text-primary)] focus-visible:shadow-[var(--shadow-focus)]"
+          data-testid="group-members-toggle-all"
+        >
+          <span>{expanded ? t("groupMembersShowLess") : t("groupMembersShowAll")}</span>
+          <ChevronDown
+            size={14}
+            strokeWidth={1.8}
+            className={expanded ? "rotate-180 transition-transform" : "transition-transform"}
+            aria-hidden="true"
+          />
+        </button>
       )}
 
       {mutationError && (
