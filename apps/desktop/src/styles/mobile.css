@@ -10,6 +10,7 @@
     height: 100dvh;
     height: var(--app-vh, 100dvh);
     min-height: 0;
+    overscroll-behavior: none;
     padding-top: calc(var(--frame-gap) + env(safe-area-inset-top, 0px));
     padding-right: calc(var(--frame-gap) + env(safe-area-inset-right, 0px));
     padding-bottom: calc(var(--frame-gap) + env(safe-area-inset-bottom, 0px));

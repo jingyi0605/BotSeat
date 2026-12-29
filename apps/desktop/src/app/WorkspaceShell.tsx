@@ -1906,7 +1906,7 @@ export function WorkspaceShell({
             {/* Unified scrollable roster (Pinned Grid + 1:1 Bot List) */}
             <nav
               aria-label={t("appName")}
-              className="bs-sidebar-nav flex-1 min-h-0 overflow-y-auto flex flex-col pr-0.5 pb-[calc(57px+env(safe-area-inset-bottom,0px))]"
+              className="bs-sidebar-nav flex-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain flex flex-col pr-0.5 pb-[calc(57px+env(safe-area-inset-bottom,0px))]"
             >
               {/* Pinned Bots Grid (OutcomeGo-style circular avatars with centered names) */}
               {pinnedRosterItems.length > 0 && (
