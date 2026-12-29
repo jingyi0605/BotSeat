@@ -405,6 +405,10 @@ jobs:
         if: runner.os == 'Windows'
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
+          # Optimize only the static Windows CLI for the 15 MiB distribution limit.
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "z"
+          CARGO_PROFILE_RELEASE_LTO: "fat"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
         run: cargo build --release -p botseat-cli --target ${{ matrix.cli_target }}
 
       - name: Verify CLI size <= 15 MiB and cold start < 20 ms (POSIX)
