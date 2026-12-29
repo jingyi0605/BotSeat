@@ -395,13 +395,167 @@ pub async fn refresh_oauth_token(
     )
     .await?;
 
-    parse_oauth_token_response(
+    let mut refreshed = parse_oauth_token_response(
         cfg,
         &val,
         Some(existing.refresh.as_str()),
         existing.dpop_key.clone(),
         final_nonce.or_else(|| existing.dpop_nonce.clone()),
-    )
+    )?;
+    if refreshed.scope.is_none() {
+        refreshed.scope = existing.scope.clone();
+    }
+    if refreshed.chatgpt_account_id.is_none() {
+        refreshed.chatgpt_account_id = existing.chatgpt_account_id.clone();
+    }
+    Ok(refreshed)
+}
+
+/// Parsed stored OAuth credentials from `inference_providers.credentials_enc`, compatible with
+/// both BotSeat's `OAuthTokenBundle` (`expiresAt` RFC3339) and PI Agent migrated entries
+/// (numeric `expires` in Unix seconds or milliseconds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOAuthCredentials {
+    pub bundle: OAuthTokenBundle,
+    pub has_expiry: bool,
+}
+
+impl StoredOAuthCredentials {
+    /// Returns `true` when the stored expiry timestamp is known and within the refresh window.
+    pub fn needs_proactive_refresh(&self, now: DateTime<Utc>) -> bool {
+        self.has_expiry && self.bundle.expires_at <= now + ChronoDuration::seconds(60)
+    }
+}
+
+fn parse_expiry_value(val: &Value) -> Option<DateTime<Utc>> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+                return Some(dt.with_timezone(&Utc));
+            }
+            if let Ok(num) = trimmed.parse::<i64>() {
+                return parse_unix_timestamp(num);
+            }
+            None
+        }
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .and_then(parse_unix_timestamp),
+        _ => None,
+    }
+}
+
+fn parse_unix_timestamp(raw: i64) -> Option<DateTime<Utc>> {
+    if raw <= 0 {
+        return None;
+    }
+    if raw >= 100_000_000_000 {
+        DateTime::from_timestamp_millis(raw)
+    } else {
+        DateTime::from_timestamp(raw, 0)
+    }
+}
+
+/// Extract a refreshable OAuth token bundle from a decrypted `credentials_enc` JSON object.
+/// Returns `None` when the payload does not contain a non-empty refresh token.
+pub fn parse_stored_oauth_credentials(creds: &Value) -> Option<StoredOAuthCredentials> {
+    let obj = creds.as_object()?;
+    let refresh = obj
+        .get("refresh")
+        .or_else(|| obj.get("refreshToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let access = obj
+        .get("access")
+        .or_else(|| obj.get("accessToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let parsed_expiry = obj
+        .get("expiresAt")
+        .and_then(parse_expiry_value)
+        .or_else(|| obj.get("expires").and_then(parse_expiry_value));
+    let scope = obj
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let token_type = obj
+        .get("tokenType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let chatgpt_account_id = obj
+        .get("chatgptAccountId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let dpop_key = obj
+        .get("dpopKey")
+        .and_then(|v| serde_json::from_value::<DpopJwk>(v.clone()).ok());
+    let dpop_nonce = obj
+        .get("dpopNonce")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Some(StoredOAuthCredentials {
+        bundle: OAuthTokenBundle {
+            kind: "oauth".to_owned(),
+            access,
+            refresh,
+            expires_at: parsed_expiry.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+            scope,
+            token_type,
+            chatgpt_account_id,
+            dpop_key,
+            dpop_nonce,
+        },
+        has_expiry: parsed_expiry.is_some(),
+    })
+}
+
+/// Merge a refreshed `OAuthTokenBundle` back into an existing `credentials_enc` JSON object,
+/// preserving unrelated metadata such as `accountSlots`, `email`, and `accountId`.
+pub fn merge_refreshed_oauth_credentials(existing: &Value, refreshed: &OAuthTokenBundle) -> Value {
+    let mut map = existing.as_object().cloned().unwrap_or_default();
+    map.insert("kind".to_owned(), json!("oauth"));
+    map.insert("access".to_owned(), json!(refreshed.access));
+    map.remove("accessToken");
+    map.insert("refresh".to_owned(), json!(refreshed.refresh));
+    map.remove("refreshToken");
+    map.insert("expiresAt".to_owned(), json!(refreshed.expires_at));
+    map.remove("expires");
+    if let Some(scope) = &refreshed.scope {
+        map.insert("scope".to_owned(), json!(scope));
+    }
+    if let Some(token_type) = &refreshed.token_type {
+        map.insert("tokenType".to_owned(), json!(token_type));
+    }
+    if let Some(acct) = &refreshed.chatgpt_account_id {
+        map.insert("chatgptAccountId".to_owned(), json!(acct));
+    }
+    if let Some(dpop_key) = &refreshed.dpop_key
+        && let Ok(v) = serde_json::to_value(dpop_key)
+    {
+        map.insert("dpopKey".to_owned(), v);
+    }
+    if let Some(nonce) = &refreshed.dpop_nonce {
+        map.insert("dpopNonce".to_owned(), json!(nonce));
+    }
+    Value::Object(map)
 }
 
 async fn post_oauth_token_request(
@@ -537,7 +691,9 @@ fn parse_oauth_token_response(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    if let Some(req_scope) = cfg.required_scope.as_deref() {
+    if let Some(req_scope) = cfg.required_scope.as_deref()
+        && (fallback_refresh.is_none() || scope.is_some())
+    {
         let granted = scope.as_deref().unwrap_or_default();
         if !granted.contains(req_scope) {
             return Err(format!(
@@ -745,5 +901,57 @@ mod tests {
         assert!(google.use_dpop);
         assert_eq!(google.required_scope.as_deref(), Some("peruserquota"));
         assert!(default_oauth_provider_config("unknown-provider").is_err());
+    }
+
+    #[test]
+    fn parses_stored_oauth_expiry_formats_and_merges_refreshed_bundle() {
+        let now = Utc::now();
+        let past_ms = (now - ChronoDuration::minutes(5)).timestamp_millis();
+        let future_sec = (now + ChronoDuration::minutes(30)).timestamp();
+        let jwk = generate_dpop_jwk().unwrap();
+
+        let legacy_ms = json!({
+            "access": "ya29.old",
+            "refresh": "1//ref",
+            "expires": past_ms,
+            "email": "u@example.com",
+            "accountSlots": [{"profileId": "default"}],
+            "dpopKey": jwk,
+        });
+        let parsed = parse_stored_oauth_credentials(&legacy_ms).unwrap();
+        assert!(parsed.has_expiry);
+        assert!(parsed.needs_proactive_refresh(now));
+        assert!(parsed.bundle.dpop_key.is_some());
+
+        let legacy_sec = json!({
+            "access": "ya29.fresh",
+            "refresh": "1//ref",
+            "expires": future_sec,
+        });
+        let parsed_sec = parse_stored_oauth_credentials(&legacy_sec).unwrap();
+        assert!(parsed_sec.has_expiry);
+        assert!(!parsed_sec.needs_proactive_refresh(now));
+
+        let refreshed = OAuthTokenBundle {
+            kind: "oauth".to_owned(),
+            access: "ya29.new".to_owned(),
+            refresh: "1//ref-new".to_owned(),
+            expires_at: now + ChronoDuration::hours(1),
+            scope: Some("openid peruserquota".to_owned()),
+            token_type: Some("DPoP".to_owned()),
+            chatgpt_account_id: None,
+            dpop_key: parsed.bundle.dpop_key.clone(),
+            dpop_nonce: Some("nonce-2".to_owned()),
+        };
+        let merged = merge_refreshed_oauth_credentials(&legacy_ms, &refreshed);
+        assert_eq!(merged["access"], "ya29.new");
+        assert_eq!(merged["refresh"], "1//ref-new");
+        assert_eq!(merged["email"], "u@example.com");
+        assert_eq!(merged["accountSlots"][0]["profileId"], "default");
+        assert_eq!(merged["dpopNonce"], "nonce-2");
+        assert!(merged.get("expires").is_none());
+        assert!(merged.get("expiresAt").is_some());
+        let reparsed = parse_stored_oauth_credentials(&merged).unwrap();
+        assert!(!reparsed.needs_proactive_refresh(now));
     }
 }

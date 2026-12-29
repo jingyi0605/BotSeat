@@ -36,9 +36,10 @@ pub use gateway::{
     UsageMetrics, build_hub_usage_reports_payload, post_hub_usage_reports,
 };
 pub use oauth_dpop::{
-    DpopJwk, OAuthProviderConfig, OAuthTokenBundle, PkcePair, build_oauth_authorize_url,
-    default_oauth_provider_config, exchange_oauth_authorization_code, generate_dpop_jwk,
-    generate_pkce_pair, refresh_oauth_token, sign_dpop_proof,
+    DpopJwk, OAuthProviderConfig, OAuthTokenBundle, PkcePair, StoredOAuthCredentials,
+    build_oauth_authorize_url, default_oauth_provider_config, exchange_oauth_authorization_code,
+    generate_dpop_jwk, generate_pkce_pair, merge_refreshed_oauth_credentials,
+    parse_stored_oauth_credentials, refresh_oauth_token, sign_dpop_proof,
     validate_imported_subscription_credentials,
 };
 pub use pi_bridge_client::{BridgeLeaseHandle, PiBridgeGateway, PiBridgeLeaseProvider};

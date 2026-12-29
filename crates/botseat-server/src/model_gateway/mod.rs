@@ -10,6 +10,7 @@ pub mod transcription;
 pub mod usage;
 pub mod web_providers;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -18,8 +19,11 @@ use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, patch, post};
 use botseat_messaging::web_tools::{WebFetchEndpoints, WebSearchEndpoints};
 use botseat_messaging::{
-    AuthSessionManager, PiBridgeGateway, PiBridgeLeaseProvider, PureRustGateway, RoutedLlmGateway,
+    AuthSessionManager, BridgeLeaseHandle, PiBridgeGateway, PiBridgeLeaseProvider, PureRustGateway,
+    RoutedLlmGateway,
 };
+use chrono::{DateTime, Utc};
+use tokio::sync::Mutex;
 
 use crate::model_gateway::hub_client::HubModelClient;
 use crate::model_gateway::transcription::TranscriptionRuntime;
@@ -30,10 +34,23 @@ pub use hub_client::HubModelClient as EnterpriseHubModelClient;
 pub use image_generation::{execute_enterprise_image_generation, store_generated_image_as_asset};
 pub use transcription::{decode_audio_to_pcm_chunks_whitelisted, pcm_s16le_to_wav_bytes};
 
+/// Active Pi-bridge-backed OAuth login session (e.g. `google-ai-ultra`), holding an optional
+/// RAII `BridgeLeaseHandle` so the idle reaper does not terminate `pi-model-bridge` while the
+/// user completes browser sign-in.
+pub struct BridgeOAuthSessionRecord {
+    pub provider_id: String,
+    pub bridge_session_id: String,
+    pub profile_name: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub persisted: bool,
+    pub lease: Option<Box<dyn BridgeLeaseHandle>>,
+}
+
 /// Shared state for Spec 008 services mounted inside `AppState`.
 #[derive(Clone)]
 pub struct ModelGatewayState {
     pub auth_sessions: AuthSessionManager,
+    pub bridge_oauth_sessions: Arc<Mutex<HashMap<String, BridgeOAuthSessionRecord>>>,
     pub hub_client: Arc<HubModelClient>,
     pub routed_gateway: Arc<RoutedLlmGateway>,
     pub transcription: TranscriptionRuntime,
@@ -63,6 +80,7 @@ impl ModelGatewayState {
         ));
         Self {
             auth_sessions: AuthSessionManager::new(),
+            bridge_oauth_sessions: Arc::new(Mutex::new(HashMap::new())),
             hub_client: Arc::new(HubModelClient::new()),
             routed_gateway,
             transcription: TranscriptionRuntime::new(),

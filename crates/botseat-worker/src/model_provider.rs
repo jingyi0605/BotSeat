@@ -17,16 +17,18 @@ use botseat_core::execution_env::SendToUserSpeechChunker;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::inference::{
     BOTSEAT_NO_AUTH_KEY, InferenceApiFormat, ModelErrorCategory, OPENCODE_SESSION_HEADER,
-    ReasoningLevel, is_opencode_provider,
+    ReasoningLevel, is_opencode_provider, provider_template_id,
 };
 use botseat_core::models::{EnqueueJob, InferenceProvider};
 use botseat_db::{InferenceProviderRepo, JobQueueRepo, ModelSettingsRepo};
 use botseat_messaging::{
-    AccountPool, AccountSlot, ChatMessage, EnterpriseHubLease, InferenceRequest,
-    InferenceStreamEvent, MessageToolCall, ModelStreamGateway, PiBridgeGateway,
+    AccountHealthState, AccountPool, AccountSlot, ChatMessage, EnterpriseHubLease,
+    InferenceRequest, InferenceStreamEvent, MessageToolCall, ModelStreamGateway, PiBridgeGateway,
     PiBridgeLeaseProvider, PromptCacheHints, ProviderAuthMaterial, PureRustGateway,
     ResolvedCredential, RoutedLlmGateway, ToolDefinition, UsageMetrics,
-    compute_uncached_input_tokens, resolve_credential_ref,
+    compute_uncached_input_tokens, default_oauth_provider_config,
+    merge_refreshed_oauth_credentials, parse_stored_oauth_credentials, refresh_oauth_token,
+    resolve_credential_ref,
 };
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -781,7 +783,7 @@ impl RoutedModelTurnProvider {
                 )
             })?;
 
-        let provider = provider_repo
+        let mut provider = provider_repo
             .get(&provider_id)
             .await
             .map_err(|e| e.to_core_error())?
@@ -834,8 +836,29 @@ impl RoutedModelTurnProvider {
             estimated_prompt_tokens,
         );
 
-        let (mut account_pool, base_auth) =
+        let mut refreshed_oauth = false;
+        let proactive_auth = maybe_refresh_worker_provider_oauth(
+            &self.runtime.http,
+            self.runtime.routed_gateway.pi_bridge(),
+            &provider_repo,
+            &self.runtime.auth_secret,
+            &mut provider,
+            false,
+        )
+        .await;
+        let (mut account_pool, mut base_auth) =
             load_provider_account_pool(&self.runtime.auth_secret, &provider)?;
+        if let Some(fresh_auth) = proactive_auth {
+            refreshed_oauth = true;
+            base_auth = fresh_auth;
+            recover_worker_default_slots_after_oauth_refresh(
+                &provider_repo,
+                &provider.id,
+                &self.runtime.auth_secret,
+                &mut account_pool,
+            )
+            .await;
+        }
         let mut tried = HashSet::new();
         let mut last_err: Option<CoreError> = None;
 
@@ -847,6 +870,8 @@ impl RoutedModelTurnProvider {
             Utc::now(),
         ) {
             tried.insert(slot.profile_id.clone());
+            let is_default_slot =
+                slot.credential_ref.trim().is_empty() || slot.credential_ref.trim() == "default";
             let auth = match resolve_slot_auth_material(&base_auth, &slot) {
                 Ok(a) => a,
                 Err(e) => {
@@ -903,6 +928,26 @@ impl RoutedModelTurnProvider {
                             self.runtime.routed_gateway.stream_turn(text_only_req).await
                         {
                             return Ok((stream, provider.id, model_id, api_format));
+                        }
+                    }
+                    if err.classification.category == ModelErrorCategory::AuthInvalid
+                        && is_default_slot
+                        && !refreshed_oauth
+                    {
+                        refreshed_oauth = true;
+                        if let Some(fresh_auth) = maybe_refresh_worker_provider_oauth(
+                            &self.runtime.http,
+                            self.runtime.routed_gateway.pi_bridge(),
+                            &provider_repo,
+                            &self.runtime.auth_secret,
+                            &mut provider,
+                            true,
+                        )
+                        .await
+                        {
+                            base_auth = fresh_auth;
+                            tried.remove(&slot.profile_id);
+                            continue;
                         }
                     }
                     if matches!(
@@ -1256,6 +1301,142 @@ fn resolve_slot_auth_material(
         }
     }
     Ok(out)
+}
+
+async fn maybe_refresh_worker_provider_oauth(
+    http: &reqwest::Client,
+    pi_bridge: Option<&PiBridgeGateway>,
+    provider_repo: &InferenceProviderRepo,
+    auth_secret: &[u8],
+    provider: &mut InferenceProvider,
+    force_refresh: bool,
+) -> Option<ProviderAuthMaterial> {
+    let creds = InferenceProviderRepo::decrypt_credentials_json(auth_secret, provider)
+        .ok()
+        .flatten()?;
+    let stored = parse_stored_oauth_credentials(&creds)?;
+    if !force_refresh && !stored.needs_proactive_refresh(Utc::now()) {
+        return None;
+    }
+    if provider_template_id(&provider.id) == "google-ai-ultra"
+        && let Some(bridge) = pi_bridge
+    {
+        match bridge
+            .oauth_refresh(&json!({
+                "providerId": "google-ai-ultra",
+                "credentials": creds,
+            }))
+            .await
+        {
+            Ok(resp) => {
+                let refreshed = resp.get("credentials").unwrap_or(&resp);
+                let mut merged_map = creds.as_object().cloned().unwrap_or_default();
+                if let Some(obj) = refreshed.as_object() {
+                    for (k, v) in obj {
+                        merged_map.insert(k.clone(), v.clone());
+                    }
+                    merged_map.remove("expiresAt");
+                }
+                let merged = Value::Object(merged_map);
+                if let Ok(updated) = provider_repo
+                    .save_credentials_json(&provider.id, auth_secret, &merged)
+                    .await
+                {
+                    *provider = updated;
+                }
+                return extract_provider_auth(auth_secret, provider).ok();
+            }
+            Err(err) => {
+                warn!(
+                    provider_id = %provider.id,
+                    force_refresh,
+                    error = %err.message,
+                    "Pi bridge worker OAuth token refresh failed"
+                );
+                return None;
+            }
+        }
+    }
+    let cfg = match default_oauth_provider_config(&provider.id) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            warn!(
+                provider_id = %provider.id,
+                error = %err,
+                "Skipping automatic OAuth refresh for unsupported provider"
+            );
+            return None;
+        }
+    };
+    match refresh_oauth_token(http, &cfg, &stored.bundle).await {
+        Ok(refreshed) => {
+            let merged = merge_refreshed_oauth_credentials(&creds, &refreshed);
+            match provider_repo
+                .save_credentials_json(&provider.id, auth_secret, &merged)
+                .await
+            {
+                Ok(updated) => {
+                    *provider = updated;
+                }
+                Err(err) => {
+                    warn!(
+                        provider_id = %provider.id,
+                        error = %err,
+                        "Refreshed worker OAuth token but failed persisting updated credentials"
+                    );
+                }
+            }
+            let mut mat = extract_provider_auth(auth_secret, provider).unwrap_or_default();
+            mat.oauth_access_token = Some(refreshed.access);
+            if refreshed.chatgpt_account_id.is_some() {
+                mat.chatgpt_account_id = refreshed.chatgpt_account_id;
+            }
+            if refreshed.dpop_key.is_some() {
+                mat.dpop_key = refreshed.dpop_key;
+            }
+            if refreshed.dpop_nonce.is_some() {
+                mat.dpop_nonce = refreshed.dpop_nonce;
+            }
+            Some(mat)
+        }
+        Err(err) => {
+            warn!(
+                provider_id = %provider.id,
+                force_refresh,
+                error = %err,
+                "Automatic worker OAuth token refresh failed"
+            );
+            None
+        }
+    }
+}
+
+async fn recover_worker_default_slots_after_oauth_refresh(
+    repo: &InferenceProviderRepo,
+    provider_id: &str,
+    auth_secret: &[u8],
+    pool: &mut AccountPool,
+) {
+    let mut updated_slots = pool.slots().to_vec();
+    let mut changed = false;
+    for slot in &mut updated_slots {
+        let is_default =
+            slot.credential_ref.trim().is_empty() || slot.credential_ref.trim() == "default";
+        if is_default && slot.health_state != AccountHealthState::Healthy {
+            slot.health_state = AccountHealthState::Healthy;
+            slot.cooldown_until = None;
+            slot.last_error = None;
+            changed = true;
+        }
+    }
+    if changed {
+        *pool = AccountPool::new(updated_slots.clone());
+        if let Ok(slots_val) = serde_json::to_value(&updated_slots) {
+            let _ = repo
+                .save_account_slots_json(provider_id, auth_secret, slots_val)
+                .await;
+        }
+    }
 }
 
 #[cfg(test)]
