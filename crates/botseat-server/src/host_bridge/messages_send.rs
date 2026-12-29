@@ -1412,6 +1412,28 @@ async fn settle_imessage_send(
 
     let mut run_id: Option<Uuid> = None;
     if wake && let Some(bid) = sender_bot_id {
+        let recipient_part = metadata
+            .get("recipientDisplay")
+            .or_else(|| metadata.get("recipient"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| format!(" (recipient: {r})"))
+            .unwrap_or_default();
+        let prompt = match card_state {
+            "sent" => format!(
+                "<system_reminder>\nThe owner approved and sent your iMessage card{recipient_part} (cardState: sent). Do NOT send this message again; confirm completion or continue your task.\n</system_reminder>"
+            ),
+            "dismissed" => format!(
+                "<system_reminder>\nThe owner cancelled/dismissed your iMessage card{recipient_part} (cardState: dismissed). Do NOT resend this message; acknowledge briefly and ask how the user would like to proceed.\n</system_reminder>"
+            ),
+            "unknown" => format!(
+                "<system_reminder>\nYour iMessage send card{recipient_part} settled in state `unknown` (delivery status unconfirmed). Do NOT blindly resend to avoid duplicate messages; inform the user and verify if needed.\n</system_reminder>"
+            ),
+            other => format!(
+                "<system_reminder>\nYour iMessage send card{recipient_part} settled with status `{other}`. Do NOT automatically resend; inform the user of the outcome and continue accordingly.\n</system_reminder>"
+            ),
+        };
         let queue = JobQueueRepo::new(state.pool.clone());
         let mut job = EnqueueJob::new(
             JobQueueName::BotWake,
@@ -1421,11 +1443,14 @@ async fn settle_imessage_send(
                 "channelId": channel_id,
                 "messageId": message_id,
                 "cardState": card_state,
+                "replacePrompt": true,
+                "prompt": prompt,
             }),
         );
         job.dedupe_key = Some(format!("imessage-send:{message_id}:outcome"));
         if let Ok(Some(enq)) = queue.enqueue_deduped(&job).await {
             run_id = Some(enq.id);
+            state.wakeup.notify();
         }
     }
 

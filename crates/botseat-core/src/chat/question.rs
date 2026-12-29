@@ -123,6 +123,70 @@ pub fn evaluate_question_dismiss(
     }
 }
 
+/// Format a non-secret Question Card `respondedValue` (`string`, `string[]`, or JSON scalar)
+/// into a compact, human-readable summary for Bot wake prompts and transcript history.
+pub fn format_question_response_value(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .map(|item| match item {
+                    Value::String(s) => s.trim().to_owned(),
+                    other => other.to_string(),
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            parts.join(", ")
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Build strictly redacted, allowlisted status annotations for settled interactive cards
+/// stored in `channel_messages.metadata` (Question, Approval, External Draft, iMessage Send).
+/// Never includes plaintext secrets, credentials, or raw form values.
+pub fn format_card_status_annotations(metadata: &Value) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(resp) = metadata
+        .get("widget")
+        .and_then(|w| w.get("respondedValue"))
+        .filter(|v| !v.is_null())
+    {
+        let formatted = format_question_response_value(resp);
+        if !formatted.is_empty() {
+            notes.push(format!("[Question answered: {formatted}]"));
+        }
+    }
+    if let Some(card_state) = metadata
+        .get("cardState")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "pending")
+    {
+        let card_type = metadata
+            .get("cardType")
+            .or_else(|| metadata.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if card_type == "external-draft" {
+            notes.push(format!("[External draft status: {card_state}]"));
+        } else if card_type == "imessage-send" {
+            notes.push(format!("[iMessage send status: {card_state}]"));
+        } else if let Some(approval_id) = metadata
+            .get("approvalId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            notes.push(format!(
+                "[Approval card status: {card_state} (approvalId: {approval_id})]"
+            ));
+        }
+    }
+    notes
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -162,6 +226,56 @@ mod tests {
         assert_eq!(
             late_resp.new_state,
             QuestionCardState::Dismissed(QuestionDismissalReason::Dismissed)
+        );
+    }
+
+    #[test]
+    fn formats_question_values_and_card_status_annotations() {
+        assert_eq!(
+            format_question_response_value(&json!("  Option A  ")),
+            "Option A"
+        );
+        assert_eq!(
+            format_question_response_value(&json!(["Opt A", "Opt B"])),
+            "Opt A, Opt B"
+        );
+
+        assert_eq!(
+            format_card_status_annotations(&json!({
+                "widget": { "respondedValue": ["Opt A", "Opt B"] }
+            })),
+            vec!["[Question answered: Opt A, Opt B]"]
+        );
+        assert_eq!(
+            format_card_status_annotations(&json!({
+                "type": "credential-read-approval",
+                "approvalId": "01999999-0000-7000-8000-000000000001",
+                "cardState": "approved"
+            })),
+            vec![
+                "[Approval card status: approved (approvalId: 01999999-0000-7000-8000-000000000001)]"
+            ]
+        );
+        assert_eq!(
+            format_card_status_annotations(&json!({
+                "cardType": "external-draft",
+                "cardState": "sent"
+            })),
+            vec!["[External draft status: sent]"]
+        );
+        assert_eq!(
+            format_card_status_annotations(&json!({
+                "cardType": "imessage-send",
+                "cardState": "dismissed"
+            })),
+            vec!["[iMessage send status: dismissed]"]
+        );
+        assert!(
+            format_card_status_annotations(&json!({
+                "cardType": "external-draft",
+                "cardState": "pending"
+            }))
+            .is_empty()
         );
     }
 }
