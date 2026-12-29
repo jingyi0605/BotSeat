@@ -29,6 +29,7 @@ use botseat_core::enums::{
 use botseat_core::group::{
     DelegationAssignmentInput, GroupGoalReviewDecision, GroupGoalStatus, GroupTaskAction,
     WakePolicy, is_coordinator_only_tool, requires_group_task_claim,
+    resolve_coordinated_responder_ids, resolve_relay_responder_ids,
 };
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::memory::{
@@ -3726,17 +3727,37 @@ pub async fn post_internal_tool_call(
         }
 
         "SendToAgent" => {
-            let to_bot_id = req
+            let target_id = req
                 .arguments
-                .get("toBotId")
+                .get("target_id")
+                .or_else(|| req.arguments.get("toBotId"))
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .and_then(|s| Uuid::parse_str(s).ok())
-                .ok_or_else(|| ApiError::bad_request("invalid_request", "toBotId required"))?;
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "target_id required"))?;
             let content = req
                 .arguments
-                .get("content")
+                .get("message")
+                .or_else(|| req.arguments.get("content"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let priority = req
+                .arguments
+                .get("priority")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let images: Vec<Value> = req
+                .arguments
+                .get("images")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if content.trim().is_empty() && images.is_empty() {
+                return Err(ApiError::bad_request(
+                    "invalid_request",
+                    "SendToAgent requires non-empty 'message'",
+                ));
+            }
             let workspace_refs: Vec<String> = req
                 .arguments
                 .get("workspaceRefs")
@@ -3749,11 +3770,111 @@ pub async fn post_internal_tool_call(
                 })
                 .unwrap_or_default();
             let group_repo = Spec005GroupRepo::new(state.pool.clone());
+
+            if let Some(target_ch) = chat_repo.get_channel(target_id).await?
+                && target_ch.kind == ChannelKind::Group
+                && target_ch.archived_at.is_none()
+            {
+                let ch_owner = target_ch
+                    .metadata
+                    .get("ownerUserId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let members = group_repo.list_channel_members(target_ch.id).await?;
+                if ch_owner != bot.owner_user_id || !members.iter().any(|m| m.bot_id == bot.id) {
+                    return Err(ApiError::not_found(
+                        "channel_not_found",
+                        format!("Group channel {target_id} not found"),
+                    ));
+                }
+
+                let mut msg_meta = json!({
+                    "via": "SendToAgent",
+                    "fromBotId": bot.id,
+                    "priority": priority,
+                });
+                if !workspace_refs.is_empty()
+                    && let Some(obj) = msg_meta.as_object_mut()
+                {
+                    obj.insert("workspaceRefs".to_owned(), json!(workspace_refs));
+                }
+                let (posted_msg, was_duplicate) = chat_repo
+                    .append_agent_message(
+                        target_ch.id,
+                        Some(bot.id),
+                        req.run_id,
+                        content,
+                        None,
+                        msg_meta,
+                    )
+                    .await?;
+
+                let mut round_id = None;
+                let mut responder_ids = Vec::new();
+                if !was_duplicate {
+                    let other_members: Vec<_> = members
+                        .iter()
+                        .filter(|m| m.bot_id != bot.id)
+                        .cloned()
+                        .collect();
+                    if !other_members.is_empty() {
+                        responder_ids = match target_ch.group_mode {
+                            GroupMode::Relay => {
+                                resolve_relay_responder_ids(content, &other_members)
+                            }
+                            GroupMode::Coordinated => {
+                                let coord_id = target_ch
+                                    .metadata
+                                    .get("coordinatorBotId")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| Uuid::parse_str(s).ok())
+                                    .or_else(|| members.first().map(|m| m.bot_id))
+                                    .unwrap_or_else(Uuid::nil);
+                                let wake_policy = target_ch
+                                    .metadata
+                                    .get("wakePolicy")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| WakePolicy::parse(s).ok())
+                                    .unwrap_or(WakePolicy::ChiefFirst);
+                                resolve_coordinated_responder_ids(
+                                    content,
+                                    &other_members,
+                                    coord_id,
+                                    wake_policy,
+                                )
+                            }
+                        };
+                        responder_ids.retain(|id| *id != bot.id);
+                    }
+                    if !responder_ids.is_empty() {
+                        let (round, _) = group_repo
+                            .create_round_with_deliveries(
+                                target_ch.id,
+                                posted_msg.id,
+                                None,
+                                None,
+                                &responder_ids,
+                            )
+                            .await?;
+                        round_id = Some(round.id);
+                    }
+                }
+                state.wakeup.notify();
+                return Ok(Json(json!({
+                    "ok": true,
+                    "targetKind": "group",
+                    "channelId": target_ch.id,
+                    "messageId": posted_msg.id,
+                    "roundId": round_id,
+                    "responderBotIds": responder_ids,
+                })));
+            }
+
             let (ch_id, msg_id) = group_repo
                 .send_agent_dm_message(
                     &bot.owner_user_id,
                     bot.id,
-                    to_bot_id,
+                    target_id,
                     req.run_id,
                     content,
                     &workspace_refs,
@@ -3762,8 +3883,10 @@ pub async fn post_internal_tool_call(
             state.wakeup.notify();
             Ok(Json(json!({
                 "ok": true,
+                "targetKind": "agent",
                 "channelId": ch_id,
                 "messageId": msg_id,
+                "priority": priority,
             })))
         }
 
