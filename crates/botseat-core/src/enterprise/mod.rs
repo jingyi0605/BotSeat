@@ -13,8 +13,8 @@ pub mod space;
 pub mod template_sanitizer;
 
 pub use delegation_origin::{
-    DelegationScope, ForwardDelegationInput, OriginChain, validate_delegation_transition,
-    validate_forward_delegation_origin_chain,
+    DelegationScope, ForwardDelegationInput, OriginChain, is_terminal_delegation_status,
+    validate_delegation_transition, validate_forward_delegation_origin_chain,
 };
 pub use handover_bundle::{
     HANDOVER_BUNDLE_FORBIDDEN_PROFILE_KEYS, HANDOVER_BUNDLE_FORBIDDEN_TOP_KEYS,

@@ -75,7 +75,7 @@ pub use spec010_plugins::{
     ConsumeCredentialApprovalOutcome, InboundReceiptOutcome, Spec010PluginRepo,
 };
 pub use spec011_assets::Spec011AssetsRepo;
-pub use spec011_collab::Spec011CollabRepo;
+pub use spec011_collab::{HubDelegationSyncOutcome, Spec011CollabRepo};
 pub use spec011_handover::{
     FinalizeSourceCleanupReport, FreezeBotReport, HubAuthoritativeBotRecord,
     IncomingHandoverRecord, OwnershipReconcileReport, RetiredAgentRecord, Spec011HandoverRepo,

@@ -9,95 +9,13 @@ use serde_json::{Value, json};
 
 use crate::error::CoreError;
 
-pub const MIN_ENTERPRISE_PLUGIN_POLICY_TTL_MS: u64 = 5_000;
-pub const MAX_ENTERPRISE_PLUGIN_POLICY_TTL_MS: u64 = 60_000;
-pub const DEFAULT_ENTERPRISE_PLUGIN_POLICY_TTL_MS: u64 = 30_000;
-
-/// Plugins blocked by default in enterprise mode unless explicitly allowed by Hub policy (`FP-082`).
-pub const DEFAULT_BLOCKED_ENTERPRISE_PLUGINS: &[&str] =
-    &["codex-host", "dsh-web", "t3-code", "x-search"];
-
-pub fn clamp_plugin_policy_ttl_ms(raw_ms: Option<u64>) -> u64 {
-    raw_ms
-        .unwrap_or(DEFAULT_ENTERPRISE_PLUGIN_POLICY_TTL_MS)
-        .clamp(
-            MIN_ENTERPRISE_PLUGIN_POLICY_TTL_MS,
-            MAX_ENTERPRISE_PLUGIN_POLICY_TTL_MS,
-        )
-}
-
-pub fn normalize_enterprise_plugin_key(key: &str) -> String {
-    key.trim().to_ascii_lowercase()
-}
-
-pub fn is_default_blocked_enterprise_plugin(key: &str) -> bool {
-    let norm = normalize_enterprise_plugin_key(key);
-    DEFAULT_BLOCKED_ENTERPRISE_PLUGINS.contains(&norm.as_str())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum EnterprisePluginPolicyStatus {
-    Synced,
-    Unavailable,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct EnterpriseMcpConfig {
-    pub endpoint: String,
-    #[serde(default = "default_http_transport")]
-    pub transport: String,
-    #[serde(default = "default_mcp_auth")]
-    pub auth: String,
-    #[serde(default)]
-    pub headers: BTreeMap<String, String>,
-}
-
-fn default_http_transport() -> String {
-    "http".to_owned()
-}
-
-fn default_mcp_auth() -> String {
-    "none".to_owned()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct HubEffectivePluginItem {
-    pub plugin_key: String,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub display_name_zh: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub description_zh: Option<String>,
-    #[serde(default)]
-    pub version: Option<String>,
-    #[serde(default)]
-    pub category: Option<String>,
-    /// `"builtin"` | `"enterprise_custom"` | `"enterprise_mcp"`
-    #[serde(default = "default_source_origin")]
-    pub source_origin: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub package_download_path: Option<String>,
-    #[serde(default)]
-    pub package_sha256: Option<String>,
-    #[serde(default)]
-    pub mcp_config: Option<EnterpriseMcpConfig>,
-}
-
-fn default_source_origin() -> String {
-    "builtin".to_owned()
-}
-
-fn default_true() -> bool {
-    true
-}
+pub use botseat_hub_protocol::policy::{
+    DEFAULT_BLOCKED_ENTERPRISE_PLUGINS, DEFAULT_ENTERPRISE_PLUGIN_POLICY_TTL_MS,
+    EnterpriseMcpConfig, EnterprisePluginPolicyStatus, HubEffectivePluginItem,
+    MAX_ENTERPRISE_PLUGIN_POLICY_TTL_MS, MIN_ENTERPRISE_PLUGIN_POLICY_TTL_MS,
+    clamp_plugin_policy_ttl_ms, is_default_blocked_enterprise_plugin,
+    normalize_enterprise_plugin_key,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

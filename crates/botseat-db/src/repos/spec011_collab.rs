@@ -5,7 +5,7 @@
 //! - `82 enterprise_collab_events` (compound unique `(direction, enterprise_id, dedupe_key)` idempotency & outbox)
 
 use botseat_core::CoreError;
-use botseat_core::enterprise::validate_delegation_transition;
+use botseat_core::enterprise::{is_terminal_delegation_status, validate_delegation_transition};
 use botseat_core::enums::CollabDirection;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{
@@ -17,6 +17,17 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::DbError;
+
+/// Result of applying an authoritative Hub lifecycle event to a local delegation record.
+#[derive(Debug, Clone)]
+pub enum HubDelegationSyncOutcome {
+    /// Local delegation transitioned or merged payload idempotently.
+    Updated(EnterpriseDelegation),
+    /// Event arrived out-of-order or after a terminal state; local state preserved.
+    LateReceipt(EnterpriseDelegation),
+    /// No local delegation matches `(enterprise_id, hub_delegation_id)`.
+    NotFound,
+}
 
 #[derive(Debug, Clone)]
 pub struct Spec011CollabRepo {
@@ -425,6 +436,125 @@ impl Spec011CollabRepo {
 
         tx.commit().await?;
         row_to_delegation(&updated_row)
+    }
+
+    /// Synchronize a local outbound/inbound delegation from an authoritative Hub lifecycle event.
+    ///
+    /// - Never regresses a terminal state (`verified_accepted`, `rejected`, `cancelled`, `revoked_aborted`).
+    /// - Supports idempotent same-state payload updates (e.g., repeated `in_progress` updates).
+    /// - Allows Hub-authoritative forward catch-up from `pending_acceptance` if an intermediate
+    ///   `delegation.accepted` event was missed or delivered out-of-order.
+    pub async fn sync_delegation_from_hub_event(
+        &self,
+        enterprise_id: &str,
+        hub_delegation_id: &str,
+        next_status: Option<&str>,
+        hub_lock_version: Option<i32>,
+        payload_patch: Option<&Value>,
+    ) -> Result<HubDelegationSyncOutcome, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query(
+            r#"
+            SELECT id, hub_delegation_id, direction, idempotency_key, enterprise_id, outcome_id,
+                   work_item_id, contract_revision_id, origin_initiator_user_id, origin_outcome_ref,
+                   origin_scope_ceiling, parent_delegation_id, sender_user_id, recipient_user_id,
+                   status, acceptance_lock_version, payload, created_at, updated_at
+            FROM enterprise_delegations
+            WHERE enterprise_id = $1 AND hub_delegation_id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(enterprise_id)
+        .bind(hub_delegation_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(HubDelegationSyncOutcome::NotFound);
+        };
+
+        let current = row_to_delegation(&row)?;
+
+        if is_terminal_delegation_status(&current.status) {
+            if next_status.is_some_and(|s| s != current.status) {
+                return Ok(HubDelegationSyncOutcome::LateReceipt(current));
+            }
+            if next_status.is_none() {
+                return Ok(HubDelegationSyncOutcome::LateReceipt(current));
+            }
+        }
+
+        let (final_status, next_lock) = match next_status {
+            None => {
+                let lock = hub_lock_version
+                    .map(|v| v.max(current.acceptance_lock_version))
+                    .unwrap_or(current.acceptance_lock_version);
+                (current.status.clone(), lock)
+            }
+            Some(target) if target == current.status => {
+                let lock = hub_lock_version
+                    .map(|v| v.max(current.acceptance_lock_version))
+                    .unwrap_or(current.acceptance_lock_version);
+                (current.status.clone(), lock)
+            }
+            Some(target)
+                if validate_delegation_transition(&current.status, target).is_ok()
+                    || (current.status == "pending_acceptance"
+                        && matches!(
+                            target,
+                            "in_progress"
+                                | "delivered"
+                                | "paused_policy"
+                                | "rework_requested"
+                                | "verified_accepted"
+                        )) =>
+            {
+                let bumped = current.acceptance_lock_version + 1;
+                let lock = hub_lock_version.map(|v| v.max(bumped)).unwrap_or(bumped);
+                (target.to_owned(), lock)
+            }
+            Some(_) => {
+                return Ok(HubDelegationSyncOutcome::LateReceipt(current));
+            }
+        };
+
+        let mut merged_payload = current.payload.clone();
+        if let Some(patch) = payload_patch {
+            if let (Some(base_obj), Some(patch_obj)) =
+                (merged_payload.as_object_mut(), patch.as_object())
+            {
+                for (k, v) in patch_obj {
+                    base_obj.insert(k.clone(), v.clone());
+                }
+            } else {
+                merged_payload = patch.clone();
+            }
+        }
+
+        let updated_row = sqlx::query(
+            r#"
+            UPDATE enterprise_delegations
+            SET status = $2,
+                acceptance_lock_version = $3,
+                payload = $4,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, hub_delegation_id, direction, idempotency_key, enterprise_id, outcome_id,
+                      work_item_id, contract_revision_id, origin_initiator_user_id, origin_outcome_ref,
+                      origin_scope_ceiling, parent_delegation_id, sender_user_id, recipient_user_id,
+                      status, acceptance_lock_version, payload, created_at, updated_at
+            "#,
+        )
+        .bind(current.id)
+        .bind(&final_status)
+        .bind(next_lock)
+        .bind(&merged_payload)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(HubDelegationSyncOutcome::Updated(row_to_delegation(
+            &updated_row,
+        )?))
     }
 
     /// Abort all active delegations affected by a member/project/delegation revocation.

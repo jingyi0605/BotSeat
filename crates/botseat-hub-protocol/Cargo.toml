@@ -1,0 +1,22 @@
+[package]
+name = "botseat-hub-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-IO canonical HTTP/JSON and Ed25519 wire contract shared between BotSeat employee instances and BotSeat Hub."
+
+[features]
+default = []
+crypto = ["dep:ring", "dep:base64"]
+
+[dependencies]
+chrono = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+# Optional cryptographic helpers for Hub Ed25519 proxy context signing & verification
+base64 = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }

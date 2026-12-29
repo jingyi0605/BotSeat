@@ -1,7 +1,6 @@
 //! Enterprise space model governance pure guard (`403 enterprise_model_managed_by_hub`),
 //! view desensitization, and strict 8-field employee read-only token usage whitelist.
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -9,32 +8,9 @@ use crate::enums::SpaceType;
 use crate::error::CoreError;
 use crate::subagent::TaskConfiguration;
 
-/// Exact 8 JSON keys permitted in `PersonalEnterpriseTokenUsageView`.
-pub const ENTERPRISE_TOKEN_USAGE_ALLOWED_KEYS: [&str; 8] = [
-    "spaceMode",
-    "spaceId",
-    "status",
-    "totalTokens",
-    "inputTokens",
-    "outputTokens",
-    "windowLabel",
-    "updatedAt",
-];
-
-/// Strictly typed 8-field employee read-only token usage view.
-/// By construction, NEVER contains providerId, modelId, account, cost, budget, quota, or peer data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct PersonalEnterpriseTokenUsageView {
-    pub space_mode: String,
-    pub space_id: String,
-    pub status: String,
-    pub total_tokens: Option<i64>,
-    pub input_tokens: Option<i64>,
-    pub output_tokens: Option<i64>,
-    pub window_label: String,
-    pub updated_at: Option<String>,
-}
+pub use botseat_hub_protocol::model_gateway::{
+    ENTERPRISE_TOKEN_USAGE_ALLOWED_KEYS, PersonalEnterpriseTokenUsageView, WorkspaceModelPolicyView,
+};
 
 /// Sanitize arbitrary upstream Hub or local JSON into the strict 8-field whitelist struct.
 pub fn sanitize_personal_enterprise_token_usage_view(
@@ -84,18 +60,6 @@ pub fn sanitize_personal_enterprise_token_usage_view(
         window_label,
         updated_at,
     }
-}
-
-/// Workspace model policy returned by `GET /api/v0/workspace/model-policy`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceModelPolicyView {
-    pub space_mode: String,
-    pub model_source_mode: String,
-    pub allow_model_configuration: bool,
-    pub hide_model_settings: bool,
-    pub policy_confirmed: bool,
-    pub enabled_capabilities: Vec<String>,
 }
 
 /// Desensitized `GET /api/v0/server-settings` view for enterprise spaces.

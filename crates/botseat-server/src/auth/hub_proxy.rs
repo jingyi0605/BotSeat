@@ -12,42 +12,25 @@ use botseat_core::enums::{PasswordAlgo, SessionSource};
 use botseat_core::ids::sha256_hex;
 use botseat_core::models::{Session, User};
 use botseat_db::IdentityRepo;
+use botseat_hub_protocol::headers::{
+    HEADER_HUB_CONTEXT, HEADER_HUB_INTERNAL_TOKEN, HEADER_HUB_KEY_ID, HEADER_HUB_SIGNATURE,
+    HUB_PROXY_HEADER_PREFIX,
+};
+use botseat_hub_protocol::proxy_auth::HUB_PROXY_CLOCK_SKEW_SECS;
+pub use botseat_hub_protocol::proxy_auth::HubProxyContext;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ED25519, UnparsedPublicKey};
-use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::sync::Mutex;
 
 use crate::config::ServerConfig;
 use crate::error::{ApiError, ApiResult};
 
-const CLOCK_SKEW_SECS: i64 = 5 * 60;
+const CLOCK_SKEW_SECS: i64 = HUB_PROXY_CLOCK_SKEW_SECS;
 const PUBLIC_KEY_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const SHADOW_SESSION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const SHADOW_SESSION_LIFETIME_HOURS: i64 = 24;
-
-/// Decoded JSON payload carried in `x-botseat-hub-context`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HubProxyContext {
-    pub enterprise_id: String,
-    pub member_id: String,
-    pub session_id: String,
-    #[serde(default)]
-    pub auth_version: Option<serde_json::Value>,
-    #[serde(default)]
-    pub member_type: Option<String>,
-    #[serde(default)]
-    pub trace_id: Option<String>,
-    pub issued_at: String,
-    #[serde(default)]
-    pub username: Option<String>,
-    #[serde(default)]
-    pub display_name: Option<String>,
-    #[serde(default)]
-    pub email: Option<String>,
-}
 
 /// Extracted homogeneous Hub proxy header group.
 #[derive(Debug, Clone)]
@@ -70,9 +53,9 @@ pub fn extract_hub_proxy_headers(headers: &HeaderMap) -> ApiResult<Option<HubPro
             .map(str::to_owned)
     };
 
-    let bs_ctx = get("x-botseat-hub-context");
-    let bs_sig = get("x-botseat-hub-signature");
-    let bs_kid = get("x-botseat-hub-key-id");
+    let bs_ctx = get(HEADER_HUB_CONTEXT);
+    let bs_sig = get(HEADER_HUB_SIGNATURE);
+    let bs_kid = get(HEADER_HUB_KEY_ID);
     let any_bs = bs_ctx.is_some() || bs_sig.is_some() || bs_kid.is_some();
 
     if !any_bs {
@@ -81,7 +64,7 @@ pub fn extract_hub_proxy_headers(headers: &HeaderMap) -> ApiResult<Option<HubPro
 
     match (bs_ctx, bs_sig) {
         (Some(context_b64), Some(signature_b64)) => Ok(Some(HubProxyHeaders {
-            prefix: "x-botseat-hub",
+            prefix: HUB_PROXY_HEADER_PREFIX,
             context_b64,
             signature_b64,
             key_id: bs_kid,
@@ -160,7 +143,7 @@ impl HubPublicKeyCache {
         );
         let mut req = self.http.get(&url);
         if let Some(tok) = config.space_env.hub_instance_token.as_deref() {
-            req = req.header("x-hub-internal-token", tok);
+            req = req.header(HEADER_HUB_INTERNAL_TOKEN, tok);
         }
         let resp = req.send().await.map_err(|_| {
             ApiError::unavailable(

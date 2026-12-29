@@ -578,6 +578,7 @@ dependencies = [
 name = "botseat-core"
 version = "0.1.0-beta.7"
 dependencies = [
+ "botseat-hub-protocol",
  "chrono",
  "hex",
  "proptest",
@@ -683,6 +684,19 @@ dependencies = [
  "url",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "botseat-hub-protocol"
+version = "0.1.0-beta.7"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "ring",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -827,6 +841,7 @@ dependencies = [
  "botseat-core",
  "botseat-db",
  "botseat-host-bridge",
+ "botseat-hub-protocol",
  "botseat-messaging",
  "botseat-os-sandbox",
  "botseat-plugins",
