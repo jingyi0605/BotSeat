@@ -423,6 +423,14 @@ export const EN_US: Record<AppMessageKey, string> = {
     "BotSeat Hub is currently unreachable. Affected tasks are safely halted and will never fall back to personal servers or personal models.",
   enterprisePausedBannerDesc: "Tasks safely paused",
   enterpriseRetryBtn: "Reconnect Enterprise Hub",
+  enterpriseInstanceUnassignedTitle: "No Enterprise Employee Instance Assigned",
+  enterpriseInstanceUnassignedDesc:
+    "No enterprise employee instance is currently assigned to your account. Stay in the enterprise space and contact your administrator.",
+  enterpriseInstanceUnassignedHint:
+    "Your enterprise account is signed in. Once your administrator provisions an employee instance in Hub Admin Console, check again to enter the workspace.",
+  enterpriseCheckAgainBtn: "Check Again",
+  enterpriseInstanceUnassignedOrg: "Enterprise",
+  enterpriseInstanceUnassignedAccount: "Signed-in account",
   enterpriseSimulateDisconnect: "Simulate Hub Outage",
   enterpriseRestoreConnect: "Restore Hub Link",
   enterpriseModelHiddenNotice:

@@ -46,6 +46,45 @@ export function isDemoModeAvailable(): boolean {
 
 const AUTO_RECONNECT_INTERVAL_MS = 1_500;
 
+const INSTANCE_UNASSIGNED_TEXT =
+  /No enterprise employee instance is currently assigned to your account|No active employee instance is bound|当前账号尚未分配企业员工实例/i;
+
+/**
+ * Returns true when an enterprise Hub error indicates that the authenticated
+ * employee has not yet been assigned an active enterprise employee instance.
+ */
+export function isEmployeeInstanceUnassignedError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  const code =
+    "code" in err && typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code.trim().toLowerCase()
+      : "";
+  const details =
+    "details" in err && (err as { details?: unknown }).details && typeof (err as { details?: unknown }).details === "object"
+      ? ((err as { details: Record<string, unknown> }).details)
+      : null;
+  const hubCode =
+    details && typeof details.hubErrorCode === "string"
+      ? details.hubErrorCode.trim().toLowerCase()
+      : "";
+  if (
+    code === "employee_instance_unassigned" ||
+    code === "instance_unassigned" ||
+    code === "employee_instance_unbound" ||
+    hubCode === "instance_unassigned" ||
+    hubCode === "employee_instance_unassigned"
+  ) {
+    return true;
+  }
+  const message =
+    "message" in err && typeof (err as { message?: unknown }).message === "string"
+      ? (err as { message: string }).message
+      : "";
+  return INSTANCE_UNASSIGNED_TEXT.test(message);
+}
+
 function isAuthRejectionError(err: unknown): boolean {
   if (!(err instanceof BotSeatApiError)) {
     return false;
@@ -72,6 +111,7 @@ export type AuthPhase =
   | "credentials"
   | "setup"
   | "enterprise_paused_offline"
+  | "enterprise_instance_unassigned"
   | "authenticated";
 
 export interface ActiveSession {
@@ -91,6 +131,7 @@ export interface AuthContextValue {
   session: ActiveSession | null;
   probedConfig: AuthConfigResponse | null;
   probedServerUrl: string;
+  pendingUser: UserSummary | null;
   errorCode: string | null;
   errorMessage: string | null;
   busy: boolean;
@@ -109,6 +150,7 @@ export interface AuthContextValue {
   switchServer: () => void;
   resetToWelcome: () => void;
   setEnterprisePaused: (paused: boolean) => void;
+  markEnterpriseInstanceUnassigned: (err: unknown) => void;
   handleUnauthorized: () => void;
   /**
    * Defer automatic sign-out on 401 while an action that intentionally invalidates the session
@@ -132,6 +174,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
   const [session, setSession] = useState<ActiveSession | null>(null);
   const [probedConfig, setProbedConfig] = useState<AuthConfigResponse | null>(null);
   const [probedServerUrl, setProbedServerUrl] = useState<string>("");
+  const [pendingUser, setPendingUser] = useState<UserSummary | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -222,6 +265,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       sessionRef.current = null;
       setErrorCode(reason === "unauthorized" ? "unauthorized" : null);
       setErrorMessage(null);
+      setPendingUser(null);
       setBusy(false);
       setEnterprisePaused(false);
       setSession(null);
@@ -345,6 +389,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         user: params.user,
         authMode: params.config.mode,
       });
+      setPendingUser(null);
       setErrorCode(null);
       setErrorMessage(null);
       setPhase("authenticated");
@@ -428,6 +473,15 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
             if (gen !== authGenRef.current) return;
             if (isAuthRejectionError(err)) {
               await clearStoredScopes([tokenScope]);
+            } else if (
+              config.space.spaceKind === "enterprise" &&
+              isEmployeeInstanceUnassignedError(err)
+            ) {
+              setEnterprisePaused(false);
+              setErrorCode("employee_instance_unassigned");
+              setErrorMessage(err instanceof Error ? err.message : null);
+              setPhase("enterprise_instance_unassigned");
+              return;
             } else {
               // Preserve the saved credential during transient 5xx/network errors.
               if (config.space.spaceKind === "enterprise") {
@@ -613,6 +667,18 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
               return;
             }
 
+            if (
+              config.space.spaceKind === "enterprise" &&
+              isEmployeeInstanceUnassignedError(err)
+            ) {
+              setEnterprisePaused(false);
+              setPendingUser(saved.user ?? null);
+              setErrorCode("employee_instance_unassigned");
+              setErrorMessage(err instanceof Error ? err.message : null);
+              setPhase("enterprise_instance_unassigned");
+              return;
+            }
+
             // Transient outage during bootstrap verification: keep stored credential intact
             if (config.space.spaceKind === "enterprise") {
               setErrorCode(err instanceof BotSeatApiError ? err.code : "network_unreachable");
@@ -772,6 +838,36 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         });
         // Persist under unified server session scope so probe and sign-out/401 operate on the exact same key
         await bridge.writeAuthToken(sessionScope, res.token).catch(() => {});
+
+        if (probedConfig.space.spaceKind === "enterprise") {
+          try {
+            await verifySession(probedServerUrl, res.token);
+            if (gen !== authGenRef.current) return;
+          } catch (verifyErr) {
+            if (gen !== authGenRef.current) return;
+            if (isEmployeeInstanceUnassignedError(verifyErr)) {
+              const pendingProfile: SavedConnectionProfile = {
+                serverUrl: probedServerUrl,
+                connectToEnterprise: true,
+                spaceKind: "enterprise",
+                enterpriseId: probedConfig.space.enterpriseId ?? null,
+                enterpriseName: probedConfig.space.enterpriseName ?? null,
+                mode: "live",
+                authMode: probedConfig.mode,
+                user: res.user,
+              };
+              if (!bridge.isHostedWeb) setSavedSpaces(rememberSpace(pendingProfile));
+              bridge.writeLastProfile(pendingProfile);
+              setEnterprisePaused(false);
+              setPendingUser(res.user);
+              setErrorCode("employee_instance_unassigned");
+              setErrorMessage(verifyErr instanceof Error ? verifyErr.message : null);
+              setPhase("enterprise_instance_unassigned");
+              return;
+            }
+          }
+        }
+
         await activateAuthenticatedSession({
           mode: "live",
           serverUrl: probedServerUrl,
@@ -842,7 +938,62 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
 
   const signOut = useCallback(async () => {
     const active = sessionRef.current;
-    if (!active) return;
+    if (!active) {
+      if (!probedServerUrl || !probedConfig) return;
+      const spaceKind = probedConfig.space.spaceKind;
+      const stored = await readStoredSessionToken({
+        spaceKind,
+        serverUrl: probedServerUrl,
+        enterpriseId: probedConfig.space.enterpriseId,
+        userId: pendingUser?.id,
+      });
+      if (stored.token) {
+        try {
+          await makeLiveApi(probedServerUrl, () => {}, stored.token).signOut();
+        } catch {
+          // Local sign-out must still complete if Hub is unreachable.
+        }
+      }
+      const sessionScope = buildAuthScope({
+        spaceKind,
+        serverUrl: probedServerUrl,
+        enterpriseId: probedConfig.space.enterpriseId,
+        userId: "session",
+      });
+      const scopes = [sessionScope, stored.scope];
+      if (pendingUser?.id) {
+        scopes.push(
+          buildAuthScope({
+            spaceKind,
+            serverUrl: probedServerUrl,
+            enterpriseId: probedConfig.space.enterpriseId,
+            userId: pendingUser.id,
+          }),
+        );
+      }
+      await clearStoredScopes(scopes);
+      for (const s of scopes) {
+        clearWorkspaceCacheForScope(s);
+      }
+      const saved = bridge.readLastProfile();
+      if (saved && saved.mode === "live") {
+        bridge.writeLastProfile({
+          serverUrl: saved.serverUrl,
+          connectToEnterprise: saved.connectToEnterprise,
+          spaceKind: saved.spaceKind,
+          enterpriseId: saved.enterpriseId ?? null,
+          enterpriseName: saved.enterpriseName ?? null,
+          mode: saved.mode,
+        });
+      }
+      authGenRef.current += 1;
+      setPendingUser(null);
+      setErrorCode(null);
+      setErrorMessage(null);
+      setEnterprisePaused(false);
+      setPhase("credentials");
+      return;
+    }
     if (active.mode === "live") {
       // Keep the server address for "Last used", but clear cached user/authMode so next launch stays signed out.
       const saved = bridge.readLastProfile();
@@ -858,7 +1009,17 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       }
     }
     await endSession("signOut", api);
-  }, [api, bridge, endSession]);
+  }, [
+    api,
+    bridge,
+    clearStoredScopes,
+    endSession,
+    makeLiveApi,
+    pendingUser?.id,
+    probedConfig,
+    probedServerUrl,
+    readStoredSessionToken,
+  ]);
 
   const updateSessionUser = useCallback(
     (patch: Partial<UserSummary>) => {
@@ -922,9 +1083,25 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     makeLiveApi, readStoredSessionToken, verifySession,
   ]);
 
+  const markEnterpriseInstanceUnassigned = useCallback((err: unknown) => {
+    const active = sessionRef.current;
+    authGenRef.current += 1;
+    sessionRef.current = null;
+    if (active?.user) {
+      setPendingUser(active.user);
+    }
+    setEnterprisePaused(false);
+    setSession(null);
+    setDemoApis({});
+    setErrorCode("employee_instance_unassigned");
+    setErrorMessage(err instanceof Error ? err.message : null);
+    setPhase("enterprise_instance_unassigned");
+  }, []);
+
   const switchServer = useCallback(() => {
     authGenRef.current += 1;
     sessionRef.current = null;
+    setPendingUser(null);
     setEnterprisePaused(false);
     setSession(null);
     setDemoApis({});
@@ -935,6 +1112,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
 
   const resetToWelcome = useCallback(() => {
     authGenRef.current += 1;
+    setPendingUser(null);
     setErrorCode(null);
     setErrorMessage(null);
     setEnterprisePaused(false);
@@ -1051,6 +1229,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       session,
       probedConfig,
       probedServerUrl,
+      pendingUser,
       errorCode,
       errorMessage,
       busy,
@@ -1069,6 +1248,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       switchServer,
       resetToWelcome,
       setEnterprisePaused,
+      markEnterpriseInstanceUnassigned,
       handleUnauthorized,
       holdUnauthorized,
       updateSessionUser,
@@ -1078,6 +1258,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       session,
       probedConfig,
       probedServerUrl,
+      pendingUser,
       errorCode,
       errorMessage,
       busy,
@@ -1094,6 +1275,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       switchSpace,
       switchServer,
       resetToWelcome,
+      markEnterpriseInstanceUnassigned,
       handleUnauthorized,
       holdUnauthorized,
       updateSessionUser,
