@@ -156,6 +156,10 @@ pub fn mount_model_gateway_routes(router: Router<AppState>) -> Router<AppState> 
             "/api/server-settings/tasks",
             get(task_settings::get_task_settings).patch(task_settings::patch_task_settings),
         )
+        .route(
+            "/api/server-settings/tasks/builtin-tools",
+            get(task_settings::get_builtin_tools),
+        )
         // 5-state OAuth / API Key auth sessions (`FP-062`)
         .route(
             "/api/inference-providers/{id}/auth-sessions",

@@ -10,7 +10,10 @@ use botseat_core::inference::{
     validate_compaction_threshold_percent, validate_context_window_limit, validate_reasoning_level,
 };
 use botseat_core::model_governance::WorkspaceModelGuard;
-use botseat_core::subagent::{ExecutorProfile, parse_task_configuration};
+use botseat_core::subagent::{
+    ExecutorProfile, canonical_tool_identifier, parse_task_configuration,
+};
+use botseat_core::tool_contracts::ToolContractRegistry;
 use botseat_db::{InferenceProviderRepo, TaskSettingsRepo};
 use botseat_messaging::DiscoveredModel;
 use serde_json::{Value, json};
@@ -77,6 +80,121 @@ async fn verify_executor_profile(
     }
 
     Ok(())
+}
+
+/// Platform plumbing tools hidden from user-facing built-in switches (still blockable by ID).
+const HIDDEN_BUILTIN_TOOLS: &[&str] = &["CallTool", "FindTools", "SendToUser", "AwaitShell"];
+
+fn classify_builtin_tool_group(name: &str) -> (&'static str, bool) {
+    if name.starts_with("browser_") {
+        return ("browser", false);
+    }
+    if name.contains("Enterprise") {
+        return ("enterprise", true);
+    }
+    match name {
+        "Shell" | "ReadFile" | "Read" | "WriteFile" | "ListDir" | "CopyToBox" | "CopyFromBox"
+        | "DownloadFile" | "UploadFile" => ("files", false),
+        "WebSearch" | "WebFetch" => ("web", false),
+        "Computer"
+        | "Screenshot"
+        | "HostScreen"
+        | "request_box_help"
+        | "ListMachines"
+        | "UpdateComputerNetworkPolicy" => ("screen", false),
+        "Task" | "CheckSubagent" | "MessageSubagent" | "StopSubagent" | "WakeParent"
+        | "ReadTranscript" | "SendToAgent" | "ListAgents" | "ReadAgentActivity" | "CreateAgent"
+        | "UpdateAgent" | "CreateGroupTask" | "ListGroupTasks" | "ClaimGroupTask"
+        | "UpdateGroupTask" | "DelegateGroupWork" | "ReportGroupWork" | "ReviewGroupStage"
+        | "SetGroupGoal" | "UpdateGroupMemory" => ("helpers", false),
+        "ReactToMessage"
+        | "ReadChannelAttachment"
+        | "DraftExternalMessage"
+        | "RequestUserForm"
+        | "RemapUserFormTargets"
+        | "CreateChannel"
+        | "UpdateChannel"
+        | "DisconnectChannel"
+        | "ListSections" => ("messages", false),
+        "CheckIMessagePermissions"
+        | "FindIMessageChats"
+        | "ChatItems"
+        | "SearchIMessages"
+        | "IMessageActivity"
+        | "FetchIMessageAttachment"
+        | "SendIMessage"
+        | "FindContacts" => ("imessage", false),
+        "RecallMemory" | "UpdateMemory" | "ListMemory" | "RetireMemory" | "ReadSkill"
+        | "UpdateSkill" | "UpdateRoutine" | "UpdateProfile" | "UpdateAvatar"
+        | "CreateBotShareJson" => ("memory", false),
+        "CreateOutcome" | "UpdateOutcome" | "CloseOutcome" | "QueryOutcomes" | "TrackOutcome"
+        | "CreateTodo" | "SuggestTodo" | "TodoWrite" => ("goals", false),
+        "SearchPlugins"
+        | "GetPlugin"
+        | "InstallPlugin"
+        | "UninstallPlugin"
+        | "AddMcpServer"
+        | "UninstallMcpServer"
+        | "AuthenticateMcpServer"
+        | "GetMcpServerStatus"
+        | "RestartMcpServers"
+        | "SetMcpInstructions"
+        | "RenameMcpAccount"
+        | "RemoveMcpAccount" => ("plugins", false),
+        "GetCredentialProviderStatus"
+        | "ListCredentials"
+        | "RequestCredentialReadApproval"
+        | "ReadCredential"
+        | "RequestCookieOriginApproval"
+        | "GetUserLocation"
+        | "GetTokenUsage" => ("privacy", false),
+        _ => ("other", false),
+    }
+}
+
+fn short_contract_description(desc: &str) -> String {
+    let compact: String = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+    let first = compact
+        .split_once(". ")
+        .map(|(head, _)| format!("{head}."))
+        .unwrap_or(compact);
+    if first.chars().count() > 160 {
+        let mut s: String = first.chars().take(157).collect();
+        s.push('…');
+        s
+    } else {
+        first
+    }
+}
+
+/// `GET /api/server-settings/tasks/builtin-tools` (and `/api/v0/server-settings/tasks/builtin-tools`).
+///
+/// Serves the authoritative built-in tool list directly from `ToolContractRegistry::global()`
+/// so clients never duplicate static tool contracts.
+pub async fn get_builtin_tools(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let is_enterprise = state.config.is_enterprise();
+    let registry = ToolContractRegistry::global();
+    let mut tools = Vec::new();
+    for (name, contract) in registry.all_contracts() {
+        if HIDDEN_BUILTIN_TOOLS.contains(&name.as_str()) {
+            continue;
+        }
+        let (group, enterprise_only) = classify_builtin_tool_group(name);
+        if enterprise_only && !is_enterprise {
+            continue;
+        }
+        tools.push(json!({
+            "name": name,
+            "identifier": canonical_tool_identifier(name),
+            "description": short_contract_description(&contract.description),
+            "group": group,
+            "enterpriseOnly": enterprise_only,
+        }));
+    }
+    Ok(Json(json!({
+        "revision": registry.revision(),
+        "tools": tools,
+    })))
 }
 
 /// `GET /api/server-settings/tasks` (and `/api/v0/server-settings/tasks`).
