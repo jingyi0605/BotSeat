@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/features/settings/provider_logo.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
@@ -168,12 +169,40 @@ class _ModelSettingsScreenState extends State<ModelSettingsScreen> {
     }
   }
 
-  String _resolveProviderDisplay(AppController controller, AppSettingsValues settings) {
+  ModelProviderSummary? _resolveActiveProvider(AppController controller, AppSettingsValues settings) {
     final pid = settings.defaultProviderId;
     if (pid != null && pid.isNotEmpty) {
       for (final p in controller.providers) {
-        if (p.id == pid) return p.name;
+        if (p.id == pid) return p;
       }
+      for (final p in _added) {
+        if (p.id == pid) return p;
+      }
+    }
+    return null;
+  }
+
+  BotModelCatalogEntry? _resolveActiveCatalogEntry(AppSettingsValues settings) {
+    final pid = settings.defaultProviderId;
+    if (pid != null && pid.isNotEmpty) {
+      for (final c in _catalog) {
+        if (c.providerId == pid && c.modelId == settings.defaultModel) return c;
+      }
+      for (final c in _catalog) {
+        if (c.providerId == pid) return c;
+      }
+    }
+    for (final c in _catalog) {
+      if (c.modelId == settings.defaultModel) return c;
+    }
+    return null;
+  }
+
+  String _resolveProviderDisplay(AppController controller, AppSettingsValues settings) {
+    final active = _resolveActiveProvider(controller, settings);
+    if (active != null) return active.name;
+    final pid = settings.defaultProviderId;
+    if (pid != null && pid.isNotEmpty) {
       for (final c in _catalog) {
         if (c.providerId == pid) return c.providerName;
       }
@@ -182,7 +211,7 @@ class _ModelSettingsScreenState extends State<ModelSettingsScreen> {
     if (settings.defaultModel.isEmpty || settings.defaultModel == '未配置') {
       return controller.isLive ? '—' : 'Ollama';
     }
-    return _providerOf(settings.defaultModel);
+    return _providerOf(settings.defaultModel) ?? (controller.isLive ? '—' : 'Ollama');
   }
 
   @override
@@ -204,7 +233,10 @@ class _ModelSettingsScreenState extends State<ModelSettingsScreen> {
         controller.isLive ? controller.providers : <ModelProviderSummary>[...controller.providers, ..._added];
     final quick = _quickModel ?? settings.quickModel;
     final showQuickModel = !controller.isLive || quick.isNotEmpty;
+    final activeProvider = _resolveActiveProvider(controller, settings);
+    final activeCatalog = _resolveActiveCatalogEntry(settings);
     final providerDisplay = _resolveProviderDisplay(controller, settings);
+    final quickProviderName = _providerOf(quick);
 
     final String testStatusLabel = switch (_test) {
       _TestState.idle => s.tr('尚未测试当前模型连通性', 'Not tested yet'),
@@ -233,7 +265,16 @@ class _ModelSettingsScreenState extends State<ModelSettingsScreen> {
             children: <Widget>[
               Row(
                 children: <Widget>[
-                  ProviderMark(name: providerDisplay, size: 40),
+                  ProviderMark(
+                    name: providerDisplay,
+                    providerId: activeProvider?.id ?? settings.defaultProviderId ?? activeCatalog?.providerId,
+                    presetId: activeProvider?.presetId,
+                    icon: activeProvider?.icon ?? activeCatalog?.providerIcon,
+                    apiFormat: activeProvider?.apiFormat,
+                    model: settings.defaultModel,
+                    local: activeProvider?.local ?? false,
+                    size: 40,
+                  ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Column(
@@ -243,11 +284,15 @@ class _ModelSettingsScreenState extends State<ModelSettingsScreen> {
                           settings.defaultModel,
                           key: const ValueKey<String>('model-default-name'),
                           style: theme.typography.rowTitle.copyWith(fontSize: 16.5),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
                         const SizedBox(height: 2),
                         Text(
                           s.tr('$providerDisplay · 所有机器人的默认模型', '$providerDisplay · default for every bot'),
                           style: theme.typography.caption,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ],
                     ),
@@ -314,9 +359,16 @@ class _ModelSettingsScreenState extends State<ModelSettingsScreen> {
                     decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(12)),
                     child: Row(
                       children: <Widget>[
-                        ProviderMark(name: _providerOf(quick), size: 26),
+                        ProviderMark(name: quickProviderName ?? '', model: quick, size: 26),
                         const SizedBox(width: 10),
-                        Expanded(child: Text(quick, style: theme.typography.rowTitle.copyWith(fontSize: 14))),
+                        Expanded(
+                          child: Text(
+                            quick,
+                            style: theme.typography.rowTitle.copyWith(fontSize: 14),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
                         Icon(BotSeatIcons.chevronUpDown, size: 14, color: p.muted),
                       ],
                     ),
@@ -374,7 +426,15 @@ class _ModelSettingsScreenState extends State<ModelSettingsScreen> {
             for (final provider in providers)
               GroupedRow(
                 key: ValueKey<String>('provider-${provider.id}'),
-                leading: ProviderMark(name: provider.name, size: 28, local: provider.local),
+                leading: ProviderMark(
+                  name: provider.name,
+                  providerId: provider.id,
+                  presetId: provider.presetId,
+                  icon: provider.icon,
+                  apiFormat: provider.apiFormat,
+                  size: 28,
+                  local: provider.local,
+                ),
                 title: provider.local ? s.tr('本地模型 · ${provider.name}', 'Local · ${provider.name}') : provider.name,
                 subtitle: s.text(provider.detail),
                 trailing: provider.warning
@@ -407,14 +467,7 @@ class _ModelSettingsScreenState extends State<ModelSettingsScreen> {
     );
   }
 
-  static String _providerOf(String model) {
-    final m = model.toLowerCase();
-    if (m.contains('claude')) return 'Anthropic';
-    if (m.contains('gpt')) return 'OpenAI';
-    if (m.contains('gemini')) return 'Google';
-    if (m.contains('deepseek')) return 'DeepSeek';
-    return 'Ollama';
-  }
+  static String? _providerOf(String model) => inferProviderNameFromModel(model);
 
   Future<void> _pickDefaultModel(BuildContext context, AppController controller, LiveBackendService? live) async {
     if (!controller.isLive || live == null) {
@@ -447,17 +500,29 @@ class _ModelSettingsScreenState extends State<ModelSettingsScreen> {
             else
               GroupedSection(children: <Widget>[
                 for (final entry in catalog)
-                  GroupedRow(
-                    key: ValueKey<String>('model-option-${entry.providerId}-${entry.modelId}'),
-                    leading: ProviderMark(name: entry.providerName, size: 26),
-                    title: entry.modelName,
-                    subtitle: entry.providerName,
-                    trailing: entry.modelId == currentModel &&
-                            (currentProvider == null || currentProvider == entry.providerId)
-                        ? Icon(BotSeatIcons.check, size: 18, color: p.link)
-                        : null,
-                    onTap: () => Navigator.of(sheetContext).pop(entry),
-                  ),
+                  Builder(builder: (context) {
+                    final matched = controller.providers.where((pr) => pr.id == entry.providerId).firstOrNull;
+                    return GroupedRow(
+                      key: ValueKey<String>('model-option-${entry.providerId}-${entry.modelId}'),
+                      leading: ProviderMark(
+                        name: entry.providerName,
+                        providerId: entry.providerId,
+                        presetId: matched?.presetId,
+                        icon: entry.providerIcon ?? matched?.icon,
+                        apiFormat: matched?.apiFormat,
+                        model: entry.modelId,
+                        local: matched?.local ?? false,
+                        size: 26,
+                      ),
+                      title: entry.modelName,
+                      subtitle: entry.providerName,
+                      trailing: entry.modelId == currentModel &&
+                              (currentProvider == null || currentProvider == entry.providerId)
+                          ? Icon(BotSeatIcons.check, size: 18, color: p.link)
+                          : null,
+                      onTap: () => Navigator.of(sheetContext).pop(entry),
+                    );
+                  }),
               ]),
           ],
         );
@@ -488,7 +553,7 @@ class _ModelSettingsScreenState extends State<ModelSettingsScreen> {
               for (final m in _previewModels)
                 GroupedRow(
                   key: ValueKey<String>('model-option-$m'),
-                  leading: ProviderMark(name: _providerOf(m), size: 26),
+                  leading: ProviderMark(name: _providerOf(m) ?? '', model: m, size: 26),
                   title: m,
                   subtitle: _providerOf(m),
                   trailing: m == current ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
@@ -510,7 +575,15 @@ class _ModelSettingsScreenState extends State<ModelSettingsScreen> {
       builder: (sheetContext) => ShellSheetBody(
         title: provider.name,
         subtitle: s.text(provider.detail),
-        leading: ProviderMark(name: provider.name, size: 34, local: provider.local),
+        leading: ProviderMark(
+          name: provider.name,
+          providerId: provider.id,
+          presetId: provider.presetId,
+          icon: provider.icon,
+          apiFormat: provider.apiFormat,
+          size: 34,
+          local: provider.local,
+        ),
         children: <Widget>[
           if (provider.warning)
             ShellNotice(
@@ -595,6 +668,7 @@ class _AddProviderSheetState extends State<AddProviderSheet> {
     final controller = AppScope.of(context);
     final live = LiveBackendService.maybeOf(controller);
     if (!controller.isLive || live == null) {
+      final (presetId, apiFormat) = _presetMapping();
       Navigator.of(context).pop(ModelProviderSummary(
         id: 'custom-${_preset.toLowerCase().replaceAll(' ', '-')}-${DateTime.now().microsecondsSinceEpoch}',
         name: _custom && _name.text.trim().isNotEmpty ? _name.text.trim() : _preset,
@@ -602,6 +676,8 @@ class _AddProviderSheetState extends State<AddProviderSheet> {
             ? LocalizedText('本地 · ${displayHost(_baseUrl.text.trim())}', 'Local · ${displayHost(_baseUrl.text.trim())}')
             : const LocalizedText('API Key · 待测试', 'API Key · untested'),
         local: _local,
+        presetId: presetId,
+        apiFormat: apiFormat,
       ));
       return;
     }
@@ -703,43 +779,40 @@ class _AddProviderSheetState extends State<AddProviderSheet> {
   }
 }
 
-/// Square provider monogram ("A", "O", "G", "D") or a CPU glyph for local.
+/// Provider brand mark backed by desktop-aligned SVG assets with a neutral fallback.
 class ProviderMark extends StatelessWidget {
-  const ProviderMark({super.key, required this.name, this.size = 28, this.local = false});
+  const ProviderMark({
+    super.key,
+    required this.name,
+    this.providerId,
+    this.presetId,
+    this.icon,
+    this.apiFormat,
+    this.model,
+    this.size = 28,
+    this.local = false,
+  });
 
   final String name;
+  final String? providerId;
+  final String? presetId;
+  final String? icon;
+  final String? apiFormat;
+  final String? model;
   final double size;
   final bool local;
 
-  static List<Color> gradientFor(String name) {
-    final n = name.toLowerCase();
-    if (n.contains('anthropic')) return const <Color>[Color(0xFFD97757), Color(0xFFB4532F)];
-    if (n.contains('openai')) return const <Color>[Color(0xFF3A3A3C), Color(0xFF111111)];
-    if (n.contains('google') || n.contains('gemini')) return const <Color>[Color(0xFF4285F4), Color(0xFF1A56C4)];
-    if (n.contains('deepseek')) return const <Color>[Color(0xFF5B7CFA), Color(0xFF3451D1)];
-    return const <Color>[Color(0xFF9A9AA3), Color(0xFF5E5E66)];
-  }
-
   @override
   Widget build(BuildContext context) {
-    final isLocal = local || name.toLowerCase().contains('ollama');
-    return Container(
-      width: size,
-      height: size,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: gradientFor(name)),
-        borderRadius: BorderRadius.circular(size * 0.28),
-      ),
-      child: isLocal
-          ? Icon(BotSeatIcons.cpu, size: size * 0.52, color: const Color(0xFFFFFFFF))
-          : Text(
-              name.isEmpty ? '?' : name.substring(0, 1).toUpperCase(),
-              style: BotSeatTheme.of(context)
-                  .typography
-                  .rowTitle
-                  .copyWith(color: const Color(0xFFFFFFFF), fontSize: size * 0.46),
-            ),
+    return ProviderLogo(
+      icon: icon,
+      providerId: providerId,
+      presetId: presetId,
+      name: name,
+      apiFormat: apiFormat,
+      model: model,
+      size: size,
+      local: local,
     );
   }
 }

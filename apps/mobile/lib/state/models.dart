@@ -1042,6 +1042,7 @@ class BotModelCatalogEntry {
     required this.modelId,
     required this.modelName,
     this.reasoningLevels = const <String>[],
+    this.providerIcon,
   });
 
   final String providerId;
@@ -1049,18 +1050,30 @@ class BotModelCatalogEntry {
   final String modelId;
   final String modelName;
   final List<String> reasoningLevels;
+  final String? providerIcon;
 }
 
 @immutable
 class ModelProviderSummary {
-  const ModelProviderSummary(
-      {required this.id, required this.name, required this.detail, this.warning = false, this.local = false});
+  const ModelProviderSummary({
+    required this.id,
+    required this.name,
+    required this.detail,
+    this.warning = false,
+    this.local = false,
+    this.icon,
+    this.presetId,
+    this.apiFormat,
+  });
 
   final String id;
   final String name;
   final LocalizedText detail;
   final bool warning;
   final bool local;
+  final String? icon;
+  final String? presetId;
+  final String? apiFormat;
 }
 
 /// Personal token usage (enterprise read-only view). Null fields render as
