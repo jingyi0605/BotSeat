@@ -47,6 +47,13 @@ impl SidebarLayout {
         }
     }
 
+    /// Section a bot or group channel is filed under, keyed by its id as stored in
+    /// `sectionByChannel` (bot DM entries use the bot id).
+    pub fn section_of(&self, id: &str) -> Option<&SidebarSection> {
+        let section_id = self.section_by_channel.get(id)?.as_str()?;
+        self.sections.iter().find(|s| s.id == section_id)
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "version": 2,

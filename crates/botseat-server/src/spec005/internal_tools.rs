@@ -631,9 +631,13 @@ pub async fn post_internal_tool_call(
         "ListAgents" => {
             let repo = BotRepo::new(state.pool.clone());
             let bots = repo.list_active_bots_by_owner(&bot.owner_user_id).await?;
+            let layout =
+                crate::settings::sidebar_layout::load_layout(&state.pool, &bot.owner_user_id)
+                    .await?;
             let items: Vec<Value> = bots
                 .into_iter()
                 .map(|b| {
+                    let section = layout.section_of(&b.id.to_string());
                     json!({
                         "id": b.id,
                         "name": b.name,
@@ -642,6 +646,8 @@ pub async fn post_internal_tool_call(
                         "isPrimary": b.is_primary,
                         "status": b.status.as_str(),
                         "isSelf": b.id == bot.id,
+                        "sectionId": section.map(|s| s.id.as_str()),
+                        "sectionName": section.map(|s| s.name.as_str()),
                     })
                 })
                 .collect();
@@ -888,6 +894,47 @@ pub async fn post_internal_tool_call(
                 .await?;
             let mem_repo = Spec005MemoryRepo::new(state.pool.clone());
             let memories = mem_repo.list_bot_memories(bot.id, false, 50, 0).await?;
+            let layout =
+                crate::settings::sidebar_layout::load_layout(&state.pool, &bot.owner_user_id)
+                    .await?;
+            // Each user-defined section with the bots and group chats filed under it, in
+            // sidebar order; bots without a section are listed under `unsectionedBots`.
+            let sections: Vec<Value> = layout
+                .sections
+                .iter()
+                .map(|s| {
+                    let members: Vec<Value> = active_bots
+                        .iter()
+                        .filter(|b| {
+                            layout
+                                .section_of(&b.id.to_string())
+                                .is_some_and(|x| x.id == s.id)
+                        })
+                        .map(|b| json!({ "id": b.id, "name": b.name, "title": b.title }))
+                        .collect();
+                    let group_chats: Vec<Value> = channels
+                        .iter()
+                        .filter(|c| c.kind.as_str() == "group")
+                        .filter(|c| {
+                            layout
+                                .section_of(&c.id.to_string())
+                                .is_some_and(|x| x.id == s.id)
+                        })
+                        .map(|c| json!({ "id": c.id, "name": c.name }))
+                        .collect();
+                    json!({
+                        "id": s.id,
+                        "name": s.name,
+                        "bots": members,
+                        "groupChats": group_chats,
+                    })
+                })
+                .collect();
+            let unsectioned_bots: Vec<Value> = active_bots
+                .iter()
+                .filter(|b| layout.section_of(&b.id.to_string()).is_none())
+                .map(|b| json!({ "id": b.id, "name": b.name, "title": b.title }))
+                .collect();
             let active_bot_count = active_bots.len();
             Ok(Json(json!({
                 "ok": true,
@@ -897,20 +944,31 @@ pub async fn post_internal_tool_call(
                     "title": bot.title,
                     "description": bot.description,
                 },
+                "sections": sections,
+                "unsectionedBots": unsectioned_bots,
                 "activeBotCount": active_bot_count,
-                "bots": active_bots.into_iter().map(|b| json!({
-                    "id": b.id,
-                    "name": b.name,
-                    "title": b.title,
-                    "description": b.description,
-                    "isPrimary": b.is_primary,
-                })).collect::<Vec<_>>(),
-                "channels": channels.into_iter().map(|c| json!({
-                    "id": c.id,
-                    "kind": c.kind.as_str(),
-                    "name": c.name,
-                    "groupMode": c.group_mode.as_str(),
-                })).collect::<Vec<_>>(),
+                "bots": active_bots.into_iter().map(|b| {
+                    let section = layout.section_of(&b.id.to_string());
+                    json!({
+                        "id": b.id,
+                        "name": b.name,
+                        "title": b.title,
+                        "description": b.description,
+                        "isPrimary": b.is_primary,
+                        "sectionId": section.map(|s| s.id.as_str()),
+                        "sectionName": section.map(|s| s.name.as_str()),
+                    })
+                }).collect::<Vec<_>>(),
+                "channels": channels.into_iter().map(|c| {
+                    let section = layout.section_of(&c.id.to_string());
+                    json!({
+                        "id": c.id,
+                        "kind": c.kind.as_str(),
+                        "name": c.name,
+                        "groupMode": c.group_mode.as_str(),
+                        "sectionId": section.map(|s| s.id.as_str()),
+                    })
+                }).collect::<Vec<_>>(),
                 "todoCount": todos.len(),
                 "activeMemoryCount": memories.len(),
             })))
