@@ -530,4 +530,53 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
       vi.useRealTimers();
     }
   });
+
+  it("removes overlay scrollbars immediately when their container closes or unmounts", async () => {
+    const cleanup = installScrollbarHoverObserver({ dwellMs: 140, idleHideMs: 3000, fadeOutMs: 300 });
+    const makeScroller = () => {
+      const scroller = document.createElement("div");
+      scroller.style.overflowY = "auto";
+      Object.defineProperty(scroller, "scrollHeight", { value: 800, configurable: true });
+      Object.defineProperty(scroller, "clientHeight", { value: 300, configurable: true });
+      scroller.getBoundingClientRect = () =>
+        ({ left: 0, top: 0, right: 200, bottom: 300, width: 200, height: 300 } as DOMRect);
+      return scroller;
+    };
+    const nextFrame = () => new Promise((resolve) => window.requestAnimationFrame(() => resolve(null)));
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.dataset.state = "open";
+    dialog.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, right: 400, bottom: 400, width: 400, height: 400 } as DOMRect);
+    const dialogScroller = makeScroller();
+    dialog.appendChild(dialogScroller);
+    const panelScroller = makeScroller();
+    document.body.append(dialog, panelScroller);
+
+    try {
+      // Dialog entering its exit animation (Radix data-state="closed") drops its bar at once
+      dialogScroller.dispatchEvent(new Event("scroll"));
+      expect(document.querySelector(".bs-overlay-scrollbar")).not.toBeNull();
+      dialog.dataset.state = "closed";
+      await nextFrame();
+      await nextFrame();
+      expect(document.querySelector(".bs-overlay-scrollbar")).toBeNull();
+
+      // Scrolling a closing container never resurrects its bar
+      dialogScroller.dispatchEvent(new Event("scroll"));
+      expect(document.querySelector(".bs-overlay-scrollbar")).toBeNull();
+
+      // Unmounted container drops its bar without waiting for the 3s idle timer
+      panelScroller.dispatchEvent(new Event("scroll"));
+      expect(document.querySelector(".bs-overlay-scrollbar")).not.toBeNull();
+      panelScroller.remove();
+      await nextFrame();
+      await nextFrame();
+      expect(document.querySelector(".bs-overlay-scrollbar")).toBeNull();
+    } finally {
+      cleanup();
+      dialog.remove();
+      panelScroller.remove();
+    }
+  });
 });
