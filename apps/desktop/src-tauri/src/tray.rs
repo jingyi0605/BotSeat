@@ -47,6 +47,10 @@ pub struct TrayController {
     refresh_gen: AtomicU64,
     last_mode: Mutex<TrayMode>,
     last_autostart: Mutex<TrayAutostartInfo>,
+    /// macOS keeps the tray menu detached from the status item and only attaches it while
+    /// presenting on right click; this holds the latest rebuilt menu.
+    #[cfg(target_os = "macos")]
+    detached_menu: Mutex<Option<tauri::menu::Menu<tauri::Wry>>>,
 }
 
 impl Default for TrayController {
@@ -56,6 +60,8 @@ impl Default for TrayController {
             refresh_gen: AtomicU64::new(0),
             last_mode: Mutex::new(TrayMode::Remote),
             last_autostart: Mutex::new(TrayAutostartInfo::default()),
+            #[cfg(target_os = "macos")]
+            detached_menu: Mutex::new(None),
         }
     }
 }
@@ -102,6 +108,18 @@ impl TrayController {
         if let Ok(mut g) = self.last_autostart.lock() {
             *g = info;
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_detached_menu(&self, menu: tauri::menu::Menu<tauri::Wry>) {
+        if let Ok(mut g) = self.detached_menu.lock() {
+            *g = Some(menu);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn detached_menu(&self) -> Option<tauri::menu::Menu<tauri::Wry>> {
+        self.detached_menu.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -391,9 +409,10 @@ pub fn init_system_tray(app: &AppHandle) {
         return;
     };
 
+    // Left click always opens the main window; the menu only appears on right click.
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .menu(&menu)
         .tooltip("BotSeat")
+        .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| match event {
             TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -407,6 +426,8 @@ pub fn init_system_tray(app: &AppHandle) {
                 button_state: MouseButtonState::Down,
                 ..
             } => {
+                #[cfg(target_os = "macos")]
+                present_detached_menu(tray);
                 // Trigger non-blocking state refresh so external start/stop never goes stale
                 schedule_tray_refresh(tray.app_handle().clone());
             }
@@ -415,14 +436,20 @@ pub fn init_system_tray(app: &AppHandle) {
 
     #[cfg(target_os = "macos")]
     {
+        // tray-icon 0.24 keeps an attached NSMenu on the status item, and macOS 27 then
+        // swallows every click and pops the menu even on left click. Keep the menu detached
+        // and attach it only while presenting on right click (same as tray-icon 0.25.1).
+        if let Some(ctrl) = app.try_state::<TrayController>() {
+            ctrl.set_detached_menu(menu);
+        }
         builder = builder
-            .show_menu_on_left_click(false)
             // BotSeat PlanetMark at 2x. The eyes and ring gap stay transparent under system tinting.
             .icon(tauri::include_image!("icons/menu-bar-template.png"))
             .icon_as_template(true);
     }
     #[cfg(not(target_os = "macos"))]
     {
+        builder = builder.menu(&menu);
         if let Some(icon) = app.default_window_icon().cloned() {
             builder = builder.icon(icon);
         }
@@ -517,11 +544,43 @@ pub fn schedule_tray_refresh(app: AppHandle) {
             .try_state::<LocalDeployManager>()
             .map(|m| m.is_busy())
             .unwrap_or(false);
-        if let Some(tray) = app.tray_by_id(TRAY_ID) {
-            if let Ok(menu) =
-                build_native_tray_menu(&app, mode, autostart, &locale, stop_on_quit, busy)
-            {
+        if let Ok(menu) = build_native_tray_menu(&app, mode, autostart, &locale, stop_on_quit, busy)
+        {
+            #[cfg(target_os = "macos")]
+            if let Some(ctrl) = app.try_state::<TrayController>() {
+                ctrl.set_detached_menu(menu);
+            }
+            #[cfg(not(target_os = "macos"))]
+            if let Some(tray) = app.tray_by_id(TRAY_ID) {
                 let _ = tray.set_menu(Some(menu));
+            }
+        }
+    });
+}
+
+/// Attaches the cached menu, pops it under the status item, then detaches it again so
+/// subsequent left clicks reach the app instead of the system menu tracking.
+#[cfg(target_os = "macos")]
+fn present_detached_menu(tray: &tauri::tray::TrayIcon) {
+    let Some(menu) = tray
+        .app_handle()
+        .try_state::<TrayController>()
+        .and_then(|ctrl| ctrl.detached_menu())
+    else {
+        return;
+    };
+    if let Err(err) = tray.set_menu(Some(menu)) {
+        tracing::warn!("Failed to attach tray menu: {err}");
+        return;
+    }
+    // `show_menu` runs AppKit menu tracking and returns after the menu closes.
+    let _ = tray.with_inner_tray_icon(|inner| {
+        inner.show_menu();
+        inner.set_menu(None);
+        if let (Some(item), Some(mtm)) = (inner.ns_status_item(), objc2::MainThreadMarker::new()) {
+            if let Some(button) = item.button(mtm) {
+                // tray-icon highlights on right mouse down but only clears on left mouse up.
+                button.highlight(false);
             }
         }
     });
