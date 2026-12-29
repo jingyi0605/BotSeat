@@ -584,13 +584,35 @@ impl DynamicToolCatalog {
             );
         }
 
-        // 3. Keyword / catalog summary search (compact descriptions <= 200 chars)
-        let needle = req_query.map(|q| q.to_lowercase());
+        // 3. Keyword / catalog summary search (compact descriptions <= 200 chars).
+        // Supports pipe-separated OR alternatives (e.g. `note|memo|笔记`) and space-separated multi-term AND matching.
+        let query_alts: Vec<Vec<String>> = req_query
+            .map(|q| {
+                q.to_lowercase()
+                    .split('|')
+                    .map(|alt| {
+                        alt.split_whitespace()
+                            .filter(|tok| !tok.is_empty())
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|tokens| !tokens.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let matches_query = |haystack: &str| -> bool {
+            if query_alts.is_empty() {
+                return true;
+            }
+            query_alts
+                .iter()
+                .any(|tokens| tokens.iter().all(|tok| haystack.contains(tok.as_str())))
+        };
+
         let mut matches = Vec::new();
         for (ns, meta) in &self.lazy_namespace_meta {
-            let ns_matches = needle.as_deref().is_none_or(|q| {
-                ns.to_lowercase().contains(q) || meta.description.to_lowercase().contains(q)
-            });
+            let ns_haystack = format!("{} {}", ns.to_lowercase(), meta.description.to_lowercase());
+            let ns_matches = matches_query(&ns_haystack);
             if meta.status != "ready" {
                 if ns_matches {
                     matches.push(json!({
@@ -603,11 +625,14 @@ impl DynamicToolCatalog {
                 continue;
             }
             for t in eligible_in(ns) {
-                let tool_hit = ns_matches
-                    || needle.as_deref().is_none_or(|q| {
-                        t.name.to_lowercase().contains(q)
-                            || t.description.to_lowercase().contains(q)
-                    });
+                let tool_hit = ns_matches || {
+                    let combined = format!(
+                        "{ns_haystack} {} {}",
+                        t.name.to_lowercase(),
+                        t.description.to_lowercase()
+                    );
+                    matches_query(&combined)
+                };
                 if tool_hit {
                     matches.push(json!({
                         "namespace": ns,
@@ -3465,5 +3490,41 @@ mod avatar_vision_tests {
         assert!(!scrubbed.contains(&b64));
         assert!(scrubbed.contains("status=ok"));
         assert_eq!(scrubbed.matches("[REDACTED]").count(), 2);
+    }
+
+    #[test]
+    fn find_tools_supports_pipe_alternation_and_multi_term_queries() {
+        let mut catalog = DynamicToolCatalog::with_defaults();
+        catalog.register_lazy_category(
+            "builtin",
+            "Built-in workspace and Outcome tools",
+            vec![default_contract_tool(
+                "QueryOutcomes",
+                "builtin",
+                false,
+                false,
+            )],
+        );
+        let visible = BTreeMap::new();
+
+        // Pipe-separated OR query (matches "note" inside QueryOutcomes description)
+        let (raw_pipe, _) =
+            catalog.handle_find_tools(&json!({ "query": "note|memo|笔记" }), false, None, &visible);
+        let parsed_pipe: Value = serde_json::from_str(&raw_pipe).unwrap();
+        let pipe_matches = parsed_pipe["matches"].as_array().unwrap();
+        assert!(
+            pipe_matches.iter().any(|m| m["tool"] == "QueryOutcomes"),
+            "pipe query must match QueryOutcomes: {parsed_pipe}"
+        );
+
+        // Space-separated AND query across tool name + description
+        let (raw_multi, _) =
+            catalog.handle_find_tools(&json!({ "query": "query note" }), false, None, &visible);
+        let parsed_multi: Value = serde_json::from_str(&raw_multi).unwrap();
+        let multi_matches = parsed_multi["matches"].as_array().unwrap();
+        assert!(
+            multi_matches.iter().any(|m| m["tool"] == "QueryOutcomes"),
+            "multi-term query must match QueryOutcomes: {parsed_multi}"
+        );
     }
 }
