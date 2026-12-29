@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::browser::cdp_client::NativeCdpClient;
+use crate::browser::cdp_helpers::{
+    build_find_elements_script, build_locate_target_script, build_run_code_expression,
+    build_select_option_script, build_wait_for_check_script, extract_target_arg, parse_key_combo,
+    parse_modifiers_bitmask, parse_numeric_node_id,
+};
 
 /// Canonical list of all 18 `browser_*` tools mandated by `Spec 007` Requirement 5.1.
 pub const ALL_18_BROWSER_TOOLS: &[&str] = &[
@@ -346,6 +351,133 @@ impl<'a> BrowserToolExecutor<'a> {
         Self { cdp }
     }
 
+    async fn resolve_backend_node_center(&self, backend_node_id: i64) -> Option<(f64, f64)> {
+        let resolved = self
+            .cdp
+            .send_command(
+                "DOM.resolveNode",
+                json!({ "backendNodeId": backend_node_id }),
+            )
+            .await
+            .ok()?;
+        let object_id = resolved
+            .get("object")
+            .and_then(|o| o.get("objectId"))
+            .and_then(Value::as_str)?;
+        let eval = self
+            .cdp
+            .send_command(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object_id,
+                    "functionDeclaration": "function() { if (typeof this.scrollIntoView === 'function') this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); const r = this.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }; }",
+                    "returnByValue": true
+                }),
+            )
+            .await
+            .ok()?;
+        let val = eval.get("result").and_then(|r| r.get("value"))?;
+        let width = val.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+        let height = val.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        Some((val.get("x")?.as_f64()?, val.get("y")?.as_f64()?))
+    }
+
+    async fn focus_backend_node(&self, backend_node_id: i64) -> bool {
+        let Ok(resolved) = self
+            .cdp
+            .send_command(
+                "DOM.resolveNode",
+                json!({ "backendNodeId": backend_node_id }),
+            )
+            .await
+        else {
+            return false;
+        };
+        let Some(object_id) = resolved
+            .get("object")
+            .and_then(|o| o.get("objectId"))
+            .and_then(Value::as_str)
+        else {
+            return false;
+        };
+        self.cdp
+            .send_command(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object_id,
+                    "functionDeclaration": "function() { if (typeof this.scrollIntoView === 'function') this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); if (typeof this.focus === 'function') { this.focus(); return true; } return false; }",
+                    "returnByValue": true
+                }),
+            )
+            .await
+            .ok()
+            .and_then(|e| e.get("result").and_then(|r| r.get("value")).and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
+    async fn resolve_target_center(&self, target: &str) -> Result<(f64, f64), String> {
+        if let Some(node_id) = parse_numeric_node_id(target)
+            && let Some(pt) = self.resolve_backend_node_center(node_id).await
+        {
+            return Ok(pt);
+        }
+        let expr = build_locate_target_script(target);
+        let eval = self
+            .cdp
+            .send_command(
+                "Runtime.evaluate",
+                json!({ "expression": expr, "returnByValue": true }),
+            )
+            .await?;
+        let Some(val) = eval.get("result").and_then(|r| r.get("value")) else {
+            return Err(format!(
+                "browser_target_not_found: could not locate target '{target}'"
+            ));
+        };
+        if !val.get("found").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(format!(
+                "browser_target_not_found: could not locate target '{target}'"
+            ));
+        }
+        let width = val.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+        let height = val.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+        if width <= 0.0 || height <= 0.0 {
+            return Err(format!(
+                "browser_target_not_visible: target '{target}' has zero rendered size"
+            ));
+        }
+        let x = val.get("x").and_then(Value::as_f64).ok_or_else(|| {
+            format!("browser_target_not_found: missing x coordinate for '{target}'")
+        })?;
+        let y = val.get("y").and_then(Value::as_f64).ok_or_else(|| {
+            format!("browser_target_not_found: missing y coordinate for '{target}'")
+        })?;
+        Ok((x, y))
+    }
+
+    async fn read_page_location_and_title(&self) -> (Option<String>, Option<String>) {
+        if let Ok(eval) = self
+            .cdp
+            .send_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "({ url: location.href, title: document.title })",
+                    "returnByValue": true
+                }),
+            )
+            .await
+            && let Some(val) = eval.get("result").and_then(|r| r.get("value"))
+        {
+            let url = val.get("url").and_then(Value::as_str).map(str::to_owned);
+            let title = val.get("title").and_then(Value::as_str).map(str::to_owned);
+            return (url, title);
+        }
+        (None, None)
+    }
+
     async fn verify_expected_hostname(&self, args: &Value) -> Result<(), String> {
         let Some(expected) = check_hostname_policy(args)? else {
             return Ok(());
@@ -503,25 +635,79 @@ impl<'a> BrowserToolExecutor<'a> {
                     .await?
             }
             "browser_click" => {
-                let x = req.args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let y = req.args.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let target = extract_target_arg(&req.args, "target");
+                let (x, y) = if let Some(sel) = target {
+                    self.resolve_target_center(sel).await?
+                } else {
+                    let x = req.args.get("x").and_then(Value::as_f64);
+                    let y = req.args.get("y").and_then(Value::as_f64);
+                    match (x, y) {
+                        (Some(x), Some(y)) => (x, y),
+                        _ => {
+                            return Err(
+                                "browser_click requires 'target' (selector/ref) or numeric 'x'/'y' coordinates"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                };
                 let button = req
                     .args
                     .get("button")
                     .and_then(|v| v.as_str())
                     .unwrap_or("left");
+                let double_click = req
+                    .args
+                    .get("doubleClick")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let modifiers = parse_modifiers_bitmask(&req.args);
                 self.cdp
                     .send_command(
                         "Input.dispatchMouseEvent",
-                        json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": 1 }),
+                        json!({ "type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers }),
                     )
                     .await?;
                 self.cdp
                     .send_command(
                         "Input.dispatchMouseEvent",
-                        json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": 1 }),
+                        json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": 1, "modifiers": modifiers }),
                     )
-                    .await?
+                    .await?;
+                self.cdp
+                    .send_command(
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": 1, "modifiers": modifiers }),
+                    )
+                    .await?;
+                if double_click {
+                    self.cdp
+                        .send_command(
+                            "Input.dispatchMouseEvent",
+                            json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": 2, "modifiers": modifiers }),
+                        )
+                        .await?;
+                    self.cdp
+                        .send_command(
+                            "Input.dispatchMouseEvent",
+                            json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": 2, "modifiers": modifiers }),
+                        )
+                        .await?;
+                }
+                if target.is_some() {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                let (url, title) = self.read_page_location_and_title().await;
+                let mut out = json!({ "clicked": true, "x": x, "y": y });
+                if let Some(obj) = out.as_object_mut() {
+                    if let Some(u) = url {
+                        obj.insert("url".to_owned(), Value::String(u));
+                    }
+                    if let Some(t) = title {
+                        obj.insert("title".to_owned(), Value::String(t));
+                    }
+                }
+                out
             }
             "browser_type" => {
                 self.verify_expected_hostname(&req.args).await?;
@@ -545,24 +731,31 @@ impl<'a> BrowserToolExecutor<'a> {
                     .args
                     .get("selector")
                     .or_else(|| req.args.get("ref"))
+                    .or_else(|| req.args.get("target"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let focus_expr = build_focus_script(target_sel);
-                    let focus_eval = self
-                        .cdp
-                        .send_command(
-                            "Runtime.evaluate",
-                            json!({ "expression": focus_expr, "returnByValue": true }),
-                        )
-                        .await
-                        .map_err(|e| {
-                            format!(
-                                "browser_type_focus_failed: failed evaluating focus selector: {e}"
+                    let focused_by_node = match parse_numeric_node_id(target_sel) {
+                        Some(node_id) => self.focus_backend_node(node_id).await,
+                        None => false,
+                    };
+                    if !focused_by_node {
+                        let focus_expr = build_focus_script(target_sel);
+                        let focus_eval = self
+                            .cdp
+                            .send_command(
+                                "Runtime.evaluate",
+                                json!({ "expression": focus_expr, "returnByValue": true }),
                             )
-                        })?;
-                    check_focus_eval_result(&focus_eval, target_sel)?;
+                            .await
+                            .map_err(|e| {
+                                format!(
+                                    "browser_type_focus_failed: failed evaluating focus selector: {e}"
+                                )
+                            })?;
+                        check_focus_eval_result(&focus_eval, target_sel)?;
+                    }
                 }
                 let raw = self
                     .cdp
@@ -574,20 +767,16 @@ impl<'a> BrowserToolExecutor<'a> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                 {
+                    let enter = parse_key_combo("Enter");
                     let _ = self
                         .cdp
-                        .send_command(
-                            "Input.dispatchKeyEvent",
-                            json!({ "type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
-                        )
+                        .send_command("Input.dispatchKeyEvent", enter.key_down_params())
                         .await;
                     let _ = self
                         .cdp
-                        .send_command(
-                            "Input.dispatchKeyEvent",
-                            json!({ "type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
-                        )
+                        .send_command("Input.dispatchKeyEvent", enter.key_up_params())
                         .await;
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
                 if secret_fill {
                     json!({ "typed": true, "secretFill": true })
@@ -601,18 +790,18 @@ impl<'a> BrowserToolExecutor<'a> {
                     .get("key")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "browser_press_key requires 'key'".to_owned())?;
+                let spec = parse_key_combo(key);
                 self.cdp
-                    .send_command(
-                        "Input.dispatchKeyEvent",
-                        json!({ "type": "keyDown", "key": key }),
-                    )
+                    .send_command("Input.dispatchKeyEvent", spec.key_down_params())
                     .await?;
-                self.cdp
-                    .send_command(
-                        "Input.dispatchKeyEvent",
-                        json!({ "type": "keyUp", "key": key }),
-                    )
-                    .await?
+                let res = self
+                    .cdp
+                    .send_command("Input.dispatchKeyEvent", spec.key_up_params())
+                    .await?;
+                if spec.key == "Enter" {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                res
             }
             "browser_fill_form" => {
                 self.verify_expected_hostname(&req.args).await?;
@@ -652,26 +841,52 @@ impl<'a> BrowserToolExecutor<'a> {
                     .unwrap_or(eval)
             }
             "browser_select_option" => {
-                let selector = req
-                    .args
-                    .get("selector")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("select");
-                let value = req.args.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                let expr = format!(
-                    "(() => {{ const el = document.querySelector({:?}); if (el) {{ el.value = {:?}; el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }} return false; }})()",
-                    selector, value
-                );
-                self.cdp
+                let target = extract_target_arg(&req.args, "target").unwrap_or("select");
+                let values: Vec<String> =
+                    if let Some(arr) = req.args.get("values").and_then(Value::as_array) {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    } else if let Some(v) = req.args.get("value").and_then(Value::as_str) {
+                        vec![v.to_owned()]
+                    } else {
+                        Vec::new()
+                    };
+                let expr = build_select_option_script(target, &values);
+                let eval = self
+                    .cdp
                     .send_command(
                         "Runtime.evaluate",
                         json!({ "expression": expr, "returnByValue": true }),
                     )
-                    .await?
+                    .await?;
+                if let Some(val) = eval.get("result").and_then(|r| r.get("value")) {
+                    if val.get("found").and_then(Value::as_bool) == Some(false) {
+                        return Err(format!(
+                            "browser_target_not_found: could not locate select target '{target}'"
+                        ));
+                    }
+                    val.clone()
+                } else {
+                    eval
+                }
             }
             "browser_hover" => {
-                let x = req.args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let y = req.args.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let (x, y) = if let Some(sel) = extract_target_arg(&req.args, "target") {
+                    self.resolve_target_center(sel).await?
+                } else {
+                    let x = req.args.get("x").and_then(Value::as_f64);
+                    let y = req.args.get("y").and_then(Value::as_f64);
+                    match (x, y) {
+                        (Some(x), Some(y)) => (x, y),
+                        _ => {
+                            return Err(
+                                "browser_hover requires 'target' (selector/ref) or numeric 'x'/'y' coordinates"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                };
                 self.cdp
                     .send_command(
                         "Input.dispatchMouseEvent",
@@ -680,18 +895,40 @@ impl<'a> BrowserToolExecutor<'a> {
                     .await?
             }
             "browser_drag" => {
-                let fx = req
+                let (fx, fy) = if let Some(start) = req
                     .args
-                    .get("fromX")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                let fy = req
+                    .get("startTarget")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.resolve_target_center(start).await?
+                } else {
+                    (
+                        req.args.get("fromX").and_then(Value::as_f64).unwrap_or(0.0),
+                        req.args.get("fromY").and_then(Value::as_f64).unwrap_or(0.0),
+                    )
+                };
+                let (tx, ty) = if let Some(end) = req
                     .args
-                    .get("fromY")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                let tx = req.args.get("toX").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let ty = req.args.get("toY").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    .get("endTarget")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.resolve_target_center(end).await?
+                } else {
+                    (
+                        req.args.get("toX").and_then(Value::as_f64).unwrap_or(0.0),
+                        req.args.get("toY").and_then(Value::as_f64).unwrap_or(0.0),
+                    )
+                };
+                self.cdp
+                    .send_command(
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseMoved", "x": fx, "y": fy }),
+                    )
+                    .await?;
                 self.cdp
                     .send_command(
                         "Input.dispatchMouseEvent",
@@ -712,10 +949,37 @@ impl<'a> BrowserToolExecutor<'a> {
                     .await?
             }
             "browser_find" => {
-                let query = req.args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                self.cdp
-                    .send_command("DOM.performSearch", json!({ "query": query }))
-                    .await?
+                let text = req
+                    .args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let regex = req
+                    .args
+                    .get("regex")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if text.is_some() || regex.is_some() {
+                    let expr = build_find_elements_script(text, regex);
+                    let eval = self
+                        .cdp
+                        .send_command(
+                            "Runtime.evaluate",
+                            json!({ "expression": expr, "returnByValue": true }),
+                        )
+                        .await?;
+                    eval.get("result")
+                        .and_then(|r| r.get("value"))
+                        .cloned()
+                        .unwrap_or(eval)
+                } else {
+                    let query = req.args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    self.cdp
+                        .send_command("DOM.performSearch", json!({ "query": query }))
+                        .await?
+                }
             }
             "browser_file_upload" => {
                 let node_id = req.args.get("nodeId").and_then(|v| v.as_i64()).unwrap_or(1);
@@ -751,9 +1015,69 @@ impl<'a> BrowserToolExecutor<'a> {
                 json!({ "messages": msgs })
             }
             "browser_wait_for" => {
-                let ms = req.args.get("ms").and_then(|v| v.as_u64()).unwrap_or(100);
-                tokio::time::sleep(std::time::Duration::from_millis(ms.min(30_000))).await;
-                json!({ "waitedMs": ms.min(30_000) })
+                let text = req
+                    .args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let text_gone = req
+                    .args
+                    .get("textGone")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let time_ms = req
+                    .args
+                    .get("time")
+                    .and_then(Value::as_f64)
+                    .filter(|t| *t >= 0.0)
+                    .map(|secs| (secs * 1000.0).round() as u64);
+                let explicit_ms = req.args.get("ms").and_then(Value::as_u64);
+
+                if text.is_some() || text_gone.is_some() {
+                    let timeout_ms = time_ms.or(explicit_ms).unwrap_or(10_000).min(30_000);
+                    let start = tokio::time::Instant::now();
+                    let check_expr = build_wait_for_check_script(text, text_gone);
+                    let mut last_url = String::new();
+                    let mut last_title = String::new();
+                    loop {
+                        if let Ok(eval) = self
+                            .cdp
+                            .send_command(
+                                "Runtime.evaluate",
+                                json!({ "expression": check_expr, "returnByValue": true }),
+                            )
+                            .await
+                            && let Some(val) = eval.get("result").and_then(|r| r.get("value"))
+                        {
+                            if let Some(u) = val.get("url").and_then(Value::as_str) {
+                                last_url = u.to_owned();
+                            }
+                            if let Some(t) = val.get("title").and_then(Value::as_str) {
+                                last_title = t.to_owned();
+                            }
+                            if val.get("matched").and_then(Value::as_bool).unwrap_or(false) {
+                                break json!({
+                                    "matched": true,
+                                    "waitedMs": start.elapsed().as_millis() as u64,
+                                    "url": last_url,
+                                    "title": last_title,
+                                });
+                            }
+                        }
+                        if start.elapsed().as_millis() as u64 >= timeout_ms {
+                            return Err(format!(
+                                "browser_wait_timeout: condition not met within {timeout_ms}ms (url='{last_url}', title='{last_title}')"
+                            ));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                } else {
+                    let ms = time_ms.or(explicit_ms).unwrap_or(100).min(30_000);
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    json!({ "waitedMs": ms })
+                }
             }
             "browser_take_screenshot" => {
                 let format = req
@@ -777,12 +1101,24 @@ impl<'a> BrowserToolExecutor<'a> {
                             .to_owned(),
                     );
                 }
-                self.cdp
+                let expr = build_run_code_expression(code);
+                let eval = self
+                    .cdp
                     .send_command(
                         "Runtime.evaluate",
-                        json!({ "expression": code, "awaitPromise": true, "returnByValue": true }),
+                        json!({ "expression": expr, "awaitPromise": true, "returnByValue": true }),
                     )
-                    .await?
+                    .await?;
+                if let Some(exc) = eval.get("exceptionDetails") {
+                    let msg = exc
+                        .get("exception")
+                        .and_then(|e| e.get("description"))
+                        .and_then(Value::as_str)
+                        .or_else(|| exc.get("text").and_then(Value::as_str))
+                        .unwrap_or("JavaScript execution failed");
+                    return Err(format!("browser_run_code_failed: {msg}"));
+                }
+                eval
             }
             other => {
                 return Err(format!("Unsupported browser tool '{other}'"));
