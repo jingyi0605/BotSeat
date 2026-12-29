@@ -30,6 +30,10 @@ pub enum ImageAdapterKind {
     Codex,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageCandidateModel {
@@ -37,6 +41,8 @@ pub struct ImageCandidateModel {
     pub name: String,
     pub text_to_image: bool,
     pub editing: bool,
+    #[serde(default = "default_true")]
+    pub likely_image: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_input_images: Option<usize>,
 }
@@ -83,6 +89,137 @@ pub fn resolve_adapter_kind(
     }
 }
 
+/// Heuristic classification of whether a model entry from an OpenAI-compatible `/models`
+/// catalog is likely an image generation / editing model.
+pub fn is_likely_image_model(id: &str, name: &str, item: Option<&Value>) -> bool {
+    if let Some(obj) = item {
+        for key in ["output_modalities", "outputModalities", "modalities"] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array)
+                && arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|m| m.eq_ignore_ascii_case("image"))
+            {
+                return true;
+            }
+        }
+        for key in ["type", "kind", "task", "pipeline_tag", "category"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str)
+                && s.to_ascii_lowercase().contains("image")
+            {
+                return true;
+            }
+        }
+        if obj
+            .pointer("/capabilities/image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || obj
+                .pointer("/capabilities/image_generation")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+
+    let haystack = format!("{} {}", id.to_ascii_lowercase(), name.to_ascii_lowercase());
+    const IMAGE_KEYWORDS: &[&str] = &[
+        "image",
+        "dall-e",
+        "dalle",
+        "flux",
+        "imagen",
+        "seedream",
+        "wanx",
+        "wan-",
+        "wan2",
+        "cogview",
+        "kolors",
+        "ideogram",
+        "recraft",
+        "sdxl",
+        "sd3",
+        "stable-diffusion",
+        "midjourney",
+        "jimeng",
+        "nano-banana",
+        "hidream",
+        "kontext",
+        "bagel",
+        "kandinsky",
+        "kling",
+        "playground-v",
+        "t2i",
+        "i2i",
+        "img2img",
+    ];
+    IMAGE_KEYWORDS.iter().any(|kw| haystack.contains(kw))
+}
+
+/// Parse an OpenAI-compatible `/models` JSON payload into candidate image models.
+///
+/// Unlike strict whitelisting, this keeps all discovered models (so OpenAI-compatible
+/// gateways with custom or unfamiliar image model IDs remain selectable) and stably sorts
+/// likely image models first.
+pub fn parse_openai_image_models_payload(val: &Value) -> Vec<ImageCandidateModel> {
+    let items: &[Value] = if let Some(arr) = val.get("data").and_then(Value::as_array) {
+        arr.as_slice()
+    } else if let Some(arr) = val.get("models").and_then(Value::as_array) {
+        arr.as_slice()
+    } else if let Some(arr) = val.as_array() {
+        arr.as_slice()
+    } else {
+        &[]
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut likely = Vec::new();
+    let mut other = Vec::new();
+
+    for item in items {
+        let Some(raw_id) = item
+            .get("id")
+            .or_else(|| item.get("slug"))
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let id = raw_id.trim();
+        if id.is_empty() || !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let display_name = item
+            .get("name")
+            .or_else(|| item.get("display_name"))
+            .or_else(|| item.get("displayName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+
+        let lc = id.to_ascii_lowercase();
+        let is_likely = is_likely_image_model(id, display_name, Some(item));
+        let candidate = ImageCandidateModel {
+            id: id.to_owned(),
+            name: display_name.to_owned(),
+            text_to_image: true,
+            editing: !lc.contains("dall-e-3"),
+            likely_image: is_likely,
+            max_input_images: Some(16),
+        };
+        if is_likely {
+            likely.push(candidate);
+        } else {
+            other.push(candidate);
+        }
+    }
+
+    likely.extend(other);
+    likely
+}
+
 /// Discover image-capable candidate models for a supported provider (`FP-064` §4.2).
 pub async fn discover_image_models(
     client: &reqwest::Client,
@@ -97,6 +234,7 @@ pub async fn discover_image_models(
             name: "GPT Image 2".to_owned(),
             text_to_image: true,
             editing: true,
+            likely_image: true,
             max_input_images: Some(16),
         }]),
         ImageAdapterKind::Openrouter => {
@@ -152,6 +290,7 @@ pub async fn discover_image_models(
                         .to_owned(),
                     text_to_image: true,
                     editing: max_refs.is_some_and(|m| m > 0),
+                    likely_image: true,
                     max_input_images: max_refs,
                 });
             }
@@ -159,23 +298,45 @@ pub async fn discover_image_models(
         }
         ImageAdapterKind::Openai => {
             let tok = auth.api_key.as_deref().unwrap_or(BOTSEAT_NO_AUTH_KEY);
-            // Try `/models?kind=image` first, fall back to `/models`
-            let primary = client
+            // Try `/models?kind=image` first; only accept it if it returns a non-empty list,
+            // otherwise fall back to the provider's full `/models` (and `/v1/models` if needed).
+            if let Ok(r) = client
                 .get(format!("{base}/models?kind=image"))
                 .bearer_auth(tok)
                 .timeout(Duration::from_secs(10))
                 .send()
-                .await;
-            let resp = match primary {
-                Ok(r) if r.status().is_success() => r,
-                _ => client
-                    .get(format!("{base}/models"))
+                .await
+                && r.status().is_success()
+                && let Ok(val) = r.json::<Value>().await
+            {
+                let parsed = parse_openai_image_models_payload(&val);
+                if !parsed.is_empty() {
+                    return Ok(parsed);
+                }
+            }
+
+            let models_url = format!("{base}/models");
+            let mut resp = client
+                .get(&models_url)
+                .bearer_auth(tok)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .map_err(|e| format!("OpenAI image models error: {e}"))?;
+
+            if !resp.status().is_success()
+                && !base.ends_with("/v1")
+                && let Ok(alt) = client
+                    .get(format!("{base}/v1/models"))
                     .bearer_auth(tok)
                     .timeout(Duration::from_secs(10))
                     .send()
                     .await
-                    .map_err(|e| format!("OpenAI image models error: {e}"))?,
-            };
+                && alt.status().is_success()
+            {
+                resp = alt;
+            }
+
             if !resp.status().is_success() {
                 return Err(format!(
                     "OpenAI image models returned HTTP {}",
@@ -186,32 +347,7 @@ pub async fn discover_image_models(
                 .json()
                 .await
                 .map_err(|e| format!("Invalid OpenAI models JSON: {e}"))?;
-            let items = val
-                .get("data")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let mut out = Vec::new();
-            for item in items {
-                let Some(id) = item.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let lc = id.to_ascii_lowercase();
-                if lc.contains("image")
-                    || lc.contains("dall-e")
-                    || lc.contains("flux")
-                    || lc.contains("imagen")
-                {
-                    out.push(ImageCandidateModel {
-                        id: id.to_owned(),
-                        name: id.to_owned(),
-                        text_to_image: true,
-                        editing: !lc.contains("dall-e-3"),
-                        max_input_images: Some(16),
-                    });
-                }
-            }
-            Ok(out)
+            Ok(parse_openai_image_models_payload(&val))
         }
     }
 }
@@ -466,4 +602,116 @@ async fn download_bounded_image(
         out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn openai_compatible_payload_sorts_likely_image_models_first_and_keeps_unknowns() {
+        let payload = json!({
+            "data": [
+                { "id": "gpt-4o" },
+                { "id": "my-custom-alias-v1" },
+                { "id": "qwen-image-21/qwen-image-2.1-turbo" },
+                { "id": "doubao-seedream-3-0-t2i" },
+                { "id": "wanx2.1-t2i-turbo" },
+                { "id": "cogview-4" },
+                { "id": "black-forest-labs/FLUX.1-pro" },
+                { "id": "dall-e-3" },
+                { "id": "imagen-4.0-generate-001" },
+                { "id": "custom-with-modality", "output_modalities": ["image"] }
+            ]
+        });
+
+        let models = parse_openai_image_models_payload(&payload);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids.len(), 10);
+
+        // First 8 entries are the likely image models in original relative order.
+        assert_eq!(
+            &ids[..8],
+            &[
+                "qwen-image-21/qwen-image-2.1-turbo",
+                "doubao-seedream-3-0-t2i",
+                "wanx2.1-t2i-turbo",
+                "cogview-4",
+                "black-forest-labs/FLUX.1-pro",
+                "dall-e-3",
+                "imagen-4.0-generate-001",
+                "custom-with-modality",
+            ]
+        );
+        assert!(models[..8].iter().all(|m| m.likely_image));
+        // Non-classified models are still preserved at the end so OpenAI-compatible gateways
+        // with unfamiliar model names remain selectable.
+        assert_eq!(&ids[8..], &["gpt-4o", "my-custom-alias-v1"]);
+        assert!(models[8..].iter().all(|m| !m.likely_image));
+        // dall-e-3 does not support editing, others default to editing = true.
+        assert!(!models.iter().find(|m| m.id == "dall-e-3").unwrap().editing);
+        assert!(
+            models
+                .iter()
+                .find(|m| m.id == "qwen-image-21/qwen-image-2.1-turbo")
+                .unwrap()
+                .editing
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_image_models_falls_back_when_kind_image_returns_empty() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("kind=image") {
+                    r#"{"data":[]}"#
+                } else {
+                    r#"{"data":[{"id":"claude-sonnet"},{"id":"qwen-image-21/qwen-image-2.1-turbo"},{"id":"seedream-3"}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let models = discover_image_models(
+            &client,
+            ImageAdapterKind::Openai,
+            &format!("http://{addr}/v1"),
+            &ImageProviderAuth {
+                api_key: Some("test-key".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "qwen-image-21/qwen-image-2.1-turbo",
+                "seedream-3",
+                "claude-sonnet"
+            ]
+        );
+        assert!(models[0].likely_image);
+        assert!(models[1].likely_image);
+        assert!(!models[2].likely_image);
+    }
 }

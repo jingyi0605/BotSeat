@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Query, State};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use botseat_core::enums::{AccountingStatus, SpaceType};
@@ -18,8 +18,8 @@ use botseat_core::model_governance::WorkspaceModelGuard;
 use botseat_core::models::ModelUsageRecord;
 use botseat_db::{InferenceProviderRepo, ModelSettingsRepo, ModelUsageRepo};
 use botseat_messaging::image_generation::{
-    ImageAdapterRequest, ImageProviderAuth, ValidatedInputImage, generate_or_edit_image,
-    resolve_adapter_kind,
+    ImageAdapterRequest, ImageProviderAuth, ValidatedInputImage, discover_image_models,
+    generate_or_edit_image, parse_openai_image_models_payload, resolve_adapter_kind,
 };
 use bytes::Bytes;
 use chrono::Utc;
@@ -41,6 +41,40 @@ const SAMPLE_1X1_PNG: &[u8] = &[
     0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
     0x42, 0x60, 0x82,
 ];
+
+async fn build_personal_image_generation_view(
+    state: &AppState,
+    cfg: &ImageGenerationSettings,
+) -> ApiResult<Value> {
+    let provider_repo = InferenceProviderRepo::new(state.pool.clone());
+    let all_providers = provider_repo.list().await?;
+
+    let mut supported_providers = Vec::new();
+    for p in all_providers {
+        let api = InferenceApiFormat::parse(&p.api_format)
+            .unwrap_or(InferenceApiFormat::OpenaiCompletions);
+        if resolve_adapter_kind(&p.id, api).is_some()
+            && p.enabled
+            && (p.credentials_enc.is_some() || p.auth_kind == "none")
+        {
+            supported_providers.push(json!({
+                "id": p.id,
+                "displayName": p.display_name,
+                "apiFormat": p.api_format,
+            }));
+        }
+    }
+
+    Ok(json!({
+        "enterpriseManaged": false,
+        "enabled": cfg.enabled,
+        "model": cfg.model,
+        "editModel": cfg.edit_model,
+        "effectiveEditModel": cfg.effective_edit_model(),
+        "maxCallsPerTurn": cfg.max_calls_per_turn,
+        "providers": supported_providers,
+    }))
+}
 
 /// `GET /api/v0/server-settings/image-generation`
 pub async fn get_image_generation_settings(
@@ -67,39 +101,16 @@ pub async fn get_image_generation_settings(
     }
 
     let settings_repo = ModelSettingsRepo::new(state.pool.clone());
-    let provider_repo = InferenceProviderRepo::new(state.pool.clone());
     let cfg = settings_repo.get_image_generation().await?;
-    let all_providers = provider_repo.list().await?;
-
-    let mut supported_providers = Vec::new();
-    for p in all_providers {
-        let api = InferenceApiFormat::parse(&p.api_format)
-            .unwrap_or(InferenceApiFormat::OpenaiCompletions);
-        if resolve_adapter_kind(&p.id, api).is_some()
-            && p.enabled
-            && (p.credentials_enc.is_some() || p.auth_kind == "none")
-        {
-            supported_providers.push(json!({
-                "id": p.id,
-                "displayName": p.display_name,
-                "apiFormat": p.api_format,
-            }));
-        }
-    }
-
-    Ok(Json(json!({
-        "enterpriseManaged": false,
-        "model": cfg.model,
-        "editModel": cfg.edit_model,
-        "effectiveEditModel": cfg.effective_edit_model(),
-        "maxCallsPerTurn": cfg.max_calls_per_turn,
-        "providers": supported_providers,
-    })))
+    Ok(Json(
+        build_personal_image_generation_view(&state, &cfg).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PutImageGenerationRequest {
+    pub enabled: Option<bool>,
     pub model: Option<ImageModelRef>,
     pub edit_model: Option<ImageModelRef>,
     pub max_calls_per_turn: Option<i32>,
@@ -118,15 +129,18 @@ pub async fn put_image_generation_settings(
     let settings_repo = ModelSettingsRepo::new(state.pool.clone());
     let existing = settings_repo.get_image_generation().await?;
 
+    let enabled = req.enabled.unwrap_or_else(|| req.model.is_some());
     // Clearing `model` automatically clears `edit_model` unless caller explicitly sent an editModel with null model
     let next = if req.model.is_none() && req.edit_model.is_none() {
         ImageGenerationSettings {
+            enabled,
             model: None,
             edit_model: None,
             max_calls_per_turn: req.max_calls_per_turn,
         }
     } else {
         ImageGenerationSettings {
+            enabled,
             model: req.model,
             edit_model: req.edit_model,
             max_calls_per_turn: req.max_calls_per_turn,
@@ -160,11 +174,70 @@ pub async fn put_image_generation_settings(
     }
 
     let saved = settings_repo.save_image_generation(&next).await?;
+    Ok(Json(
+        build_personal_image_generation_view(&state, &saved).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListImageModelsQuery {
+    pub provider_id: String,
+}
+
+/// `GET /api/v0/server-settings/image-generation/models?providerId=<id>`
+pub async fn list_image_generation_models(
+    State(state): State<AppState>,
+    Query(query): Query<ListImageModelsQuery>,
+) -> ApiResult<Json<Value>> {
+    WorkspaceModelGuard::require_personal_surface(
+        state.config.space_env.space_type,
+        "image_generation_models",
+    )?;
+
+    let provider_id = query.provider_id.trim();
+    if provider_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_image_generation_settings",
+            "providerId is required",
+        ));
+    }
+
+    let provider_repo = InferenceProviderRepo::new(state.pool.clone());
+    let prov = provider_repo.get(provider_id).await?.ok_or_else(|| {
+        ApiError::bad_request(
+            "image_provider_unavailable",
+            format!("Image provider '{provider_id}' is not connected"),
+        )
+    })?;
+    let api = InferenceApiFormat::parse(&prov.api_format)?;
+    let adapter = resolve_adapter_kind(&prov.id, api).ok_or_else(|| {
+        ApiError::bad_request(
+            "image_provider_unavailable",
+            format!("Provider '{}' does not support image generation", prov.id),
+        )
+    })?;
+    let auth_mat = extract_provider_auth(&state.config.auth_secret, &prov)?;
+    let mut models = discover_image_models(
+        state.model_gateway.hub_client.http_client(),
+        adapter,
+        &prov.base_url,
+        &ImageProviderAuth {
+            api_key: auth_mat.api_key,
+            oauth_access_token: auth_mat.oauth_access_token,
+            chatgpt_account_id: auth_mat.chatgpt_account_id,
+        },
+    )
+    .await
+    .map_err(|msg| ApiError::bad_request("image_model_discovery_failed", msg))?;
+
+    if models.is_empty() && !prov.models_json.is_null() {
+        models = parse_openai_image_models_payload(&prov.models_json);
+    }
+
     Ok(Json(json!({
-        "model": saved.model,
-        "editModel": saved.edit_model,
-        "effectiveEditModel": saved.effective_edit_model(),
-        "maxCallsPerTurn": saved.max_calls_per_turn,
+        "providerId": prov.id,
+        "models": models,
     })))
 }
 
@@ -174,6 +247,8 @@ pub struct TestImageGenerationRequest {
     #[serde(default = "default_mode")]
     pub mode: String,
     pub model: Option<ImageModelRef>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
 }
 
 fn default_mode() -> String {
@@ -203,8 +278,16 @@ pub async fn test_image_generation(
 
     let settings_repo = ModelSettingsRepo::new(state.pool.clone());
     let saved = settings_repo.get_image_generation().await?;
+    let inline_model = match (req.provider_id, req.model_id) {
+        (Some(p), Some(m)) if !p.trim().is_empty() && !m.trim().is_empty() => Some(ImageModelRef {
+            provider_id: p.trim().to_owned(),
+            model_id: m.trim().to_owned(),
+        }),
+        _ => None,
+    };
     let target = req
         .model
+        .or(inline_model)
         .or_else(|| {
             if is_edit {
                 saved.effective_edit_model().cloned()
