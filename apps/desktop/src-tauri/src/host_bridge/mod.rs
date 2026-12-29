@@ -4,13 +4,10 @@
 //! - Wires `ChromeCookieCollector` (macOS Keychain / Windows DPAPI / Linux Secret Service)
 //! - Wires `ScreenController` + native `DesktopHostScreenPlatform` + capture-proof overlays/confirm
 //! - Runs `BrowserNetworkProviderEngine` + `NetworkConsentStore` + 5s `DesktopNetworkWatcher`
-//! - Exposes optional local HTTP bridge (`BOTSEAT_HOST_BRIDGE_PORT`) for manual bridge testing
 //! - Immediately aborts shell process trees, file transfers, browser tunnel & screen control on sign-out/revoke/quit.
 
 pub mod cookies;
-pub mod local_bridge;
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,7 +38,6 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use self::cookies::DesktopCookieKeyProvider;
-use self::local_bridge::{LocalBridgeConfig, spawn_local_bridge_server};
 use crate::error::{DesktopError, DesktopResult};
 use crate::host_screen::DesktopHostScreenPlatform;
 use crate::prefs::{DesktopPrefsPatch, PrefsStore};
@@ -219,7 +215,7 @@ impl DesktopHostBridgeManager {
             *msg_slot_init.write().await = Some(snap);
         });
 
-        let manager = Self {
+        Self {
             app: app.clone(),
             identity,
             default_label,
@@ -239,58 +235,7 @@ impl DesktopHostBridgeManager {
                 active_conn: None,
                 screen_enabled: initial_screen_enabled,
             })),
-        };
-
-        // Optional local HTTP manual bridge listener (enabled only if explicitly requested via env)
-        if let Ok(port_str) = std::env::var("BOTSEAT_HOST_BRIDGE_PORT")
-            && let Ok(port) = port_str.trim().parse::<u16>()
-            && port > 0
-        {
-            let token = std::env::var("BOTSEAT_HOST_BRIDGE_TOKEN")
-                .or_else(|_| std::env::var("BOTSEAT_CONTROL_TOKEN"))
-                .unwrap_or_default();
-            let host = std::env::var("BOTSEAT_HOST_BRIDGE_HOST")
-                .unwrap_or_else(|_| "127.0.0.1".to_owned());
-            if let Ok(addr) = format!("{host}:{port}").parse::<SocketAddr>() {
-                let dummy_client =
-                    MachineEnrollmentClient::new("http://127.0.0.1:9").expect("valid dummy url");
-                let dispatcher = manager.build_dispatcher(false);
-                let worker = Arc::new(
-                    HostBridgeWorker::new(
-                        dummy_client,
-                        manager.identity.machine_id,
-                        manager.default_label.clone(),
-                        dispatcher,
-                    )
-                    .with_screen_controller(Arc::clone(&manager.screen_controller)),
-                );
-                let mid = manager.identity.machine_id;
-                let lbl = manager.default_label.clone();
-                tauri::async_runtime::spawn(async move {
-                    match spawn_local_bridge_server(
-                        LocalBridgeConfig {
-                            bind_addr: addr,
-                            bearer_token: token,
-                            machine_id: mid,
-                            label: lbl,
-                        },
-                        worker,
-                        CancellationToken::new(),
-                    )
-                    .await
-                    {
-                        Ok(bound) => {
-                            tracing::info!("Local manual host bridge listening on http://{bound}");
-                        }
-                        Err(e) => {
-                            tracing::warn!("Failed starting local manual host bridge: {e}");
-                        }
-                    }
-                });
-            }
         }
-
-        manager
     }
 
     pub fn machine_id(&self) -> Uuid {
