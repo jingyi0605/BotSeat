@@ -330,7 +330,9 @@ async fn storage_summary_and_all_three_cleanups_work_end_to_end() {
         send_resp.status()
     );
 
-    // Seed a finished run + memory fact for bot1 and a memory fact for bot2.
+    // Seed a finished run + memory fact for bot1, a hidden subagent/routine-session child bot
+    // linked to bot1 via `subagents.child_bot_id` (whose runs MUST roll up into bot1 and MUST NOT
+    // appear as a standalone bot row), and a memory fact for bot2.
     let run_id = new_uuid_v7();
     sqlx::query(
         r#"
@@ -344,11 +346,62 @@ async fn storage_summary_and_all_three_cleanups_work_end_to_end() {
     .execute(&app.pool)
     .await
     .unwrap();
+
+    let child_bot_id = new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO bots (id, owner_user_id, name, status, onboarding_status, space_type, enterprise_lifecycle, environment_mode, preferences)
+        VALUES ($1, $2, 'Routine Session Child Bot', 'active', 'completed', 'personal', 'active', 'default_shared', '{"hidden_from_sidebar": true}'::jsonb)
+        "#,
+    )
+    .bind(child_bot_id)
+    .bind(&owner_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO subagents (id, parent_bot_id, child_bot_id, parent_run_id, launch_call_id, subagent_type, prompt, status)
+        VALUES ($1, $2, $3, $4, 'call-sub-1', 'executor', 'run scheduled scan', 'completed')
+        "#,
+    )
+    .bind(new_uuid_v7())
+    .bind(bot1_id)
+    .bind(child_bot_id)
+    .bind(run_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let child_run_id = new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO runs (id, bot_id, origin, status)
+        VALUES ($1, $2, 'subagent', 'completed')
+        "#,
+    )
+    .bind(child_run_id)
+    .bind(child_bot_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO run_items (id, run_id, sequence, kind, status, payload)
+        VALUES ($1, $2, 1, 'tool', 'completed', $3)
+        "#,
+    )
+    .bind(new_uuid_v7())
+    .bind(child_run_id)
+    .bind(json!({ "output": "x".repeat(4096) }))
+    .execute(&app.pool)
+    .await
+    .unwrap();
     sqlx::query(
         r#"
         INSERT INTO memory_facts (id, bot_id, owner_user_id, namespace, scope, tier, visibility_class, fact, fact_hash, logical_id, origin)
         VALUES ($1, $3, $2, 'default', 'agent', 'note', 'personal_private', 'User prefers concise summaries', 'hash1', 'log1', 'manual'),
-               ($4, $5, $2, 'default', 'agent', 'note', 'personal_private', 'Helper remembers project name', 'hash2', 'log2', 'manual')
+               ($4, $5, $2, 'default', 'agent', 'note', 'personal_private', 'Helper remembers project name', 'hash2', 'log2', 'manual'),
+               ($6, $7, $2, 'default', 'agent', 'note', 'personal_private', 'Child session learned scan checkpoint', 'hash3', 'log3', 'manual')
         "#,
     )
     .bind(new_uuid_v7())
@@ -356,6 +409,8 @@ async fn storage_summary_and_all_three_cleanups_work_end_to_end() {
     .bind(bot1_id)
     .bind(new_uuid_v7())
     .bind(bot2_id)
+    .bind(new_uuid_v7())
+    .bind(child_bot_id)
     .execute(&app.pool)
     .await
     .unwrap();
@@ -448,13 +503,20 @@ async fn storage_summary_and_all_three_cleanups_work_end_to_end() {
     assert_eq!(summary["attachmentsSummary"]["tempUploadBytes"], 512 + 256);
 
     let bots = summary["bots"].as_array().unwrap();
+    // Hidden subagent / routine-session child bot MUST NOT appear as a standalone entry.
+    assert!(
+        bots.iter().all(|b| b["botId"] != child_bot_id.to_string()),
+        "hidden child session bot must not be listed standalone"
+    );
     let b1 = bots
         .iter()
         .find(|b| b["botId"] == bot1_id.to_string())
         .unwrap();
     assert_eq!(b1["messageCount"], 1);
-    assert!(b1["runCount"].as_u64().unwrap() >= 1);
-    assert_eq!(b1["memoryCount"], 1);
+    // Includes bot1's own run + the rolled-up child session run (>= 2) and child run_items payload (>= 4096 bytes).
+    assert!(b1["runCount"].as_u64().unwrap() >= 2);
+    assert!(b1["estimatedBytes"].as_u64().unwrap() >= 4096);
+    assert_eq!(b1["memoryCount"], 2);
     assert_eq!(b1["attachmentCount"], 2);
     assert_eq!(b1["attachmentBytes"], 2048 + 430);
 
@@ -536,8 +598,15 @@ async fn storage_summary_and_all_three_cleanups_work_end_to_end() {
     let bot_clean = response_json(resp).await;
     assert_eq!(bot_clean["cleanedBotCount"], 1);
     assert_eq!(bot_clean["deletedMessages"], 1);
-    assert!(bot_clean["deletedRuns"].as_u64().unwrap() >= 1);
+    // Both bot1's own run and its rolled-up child session bot's run must be deleted.
+    assert!(bot_clean["deletedRuns"].as_u64().unwrap() >= 2);
     assert_eq!(bot_clean["deletedMemories"], 0);
+    let child_runs_left: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE bot_id = $1")
+        .bind(child_bot_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(child_runs_left, 0);
     // Memory fact of bot1 MUST remain when includeMemories=false.
     let b1_mem_left: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM memory_facts WHERE bot_id = $1 AND deleted_at IS NULL",
@@ -548,7 +617,8 @@ async fn storage_summary_and_all_three_cleanups_work_end_to_end() {
     .unwrap();
     assert_eq!(b1_mem_left, 1);
 
-    // 5. Verify POST /api/storage/cleanup/bots (all bots + includeMemories=true).
+    // Verify two-step cleanup: after Step 4 (includeMemories=false), Step 5 (allBots=true,
+    // includeMemories=true) MUST still reach child_bot_id via preserved lineage and clean all 3 memories.
     let resp = app
         .send(json_req(
             Method::POST,
@@ -560,13 +630,23 @@ async fn storage_summary_and_all_three_cleanups_work_end_to_end() {
     assert_eq!(resp.status(), StatusCode::OK);
     let all_bot_clean = response_json(resp).await;
     assert_eq!(all_bot_clean["cleanedBotCount"], 2);
-    assert_eq!(all_bot_clean["deletedMemories"], 2);
-    // Bot entities themselves MUST remain active.
-    let bot_count: i64 = sqlx::query_scalar("SELECT count(*) FROM bots WHERE owner_user_id = $1")
-        .bind(&owner_id)
-        .fetch_one(&app.pool)
-        .await
-        .unwrap();
+    assert_eq!(all_bot_clean["deletedMemories"], 3);
+    let child_mem_left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM memory_facts WHERE bot_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(child_bot_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(child_mem_left, 0);
+    // Bot entities themselves MUST remain active (2 visible bots).
+    let bot_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM bots WHERE owner_user_id = $1 AND COALESCE((preferences->>'hidden_from_sidebar')::boolean, false) = false",
+    )
+    .bind(&owner_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
     assert_eq!(bot_count, 2);
 
     // 6. Verify POST /api/storage/cleanup/logs (retainDays = 7, then retainDays = 0).

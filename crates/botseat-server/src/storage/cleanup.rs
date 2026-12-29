@@ -121,6 +121,12 @@ pub async fn cleanup_bots(
             WHERE owner_user_id = $1
               AND archived_at IS NULL
               AND status <> 'archived'
+              AND preferences->'hidden_from_sidebar' IS DISTINCT FROM 'true'::jsonb
+              AND NOT EXISTS (
+                  SELECT 1 FROM subagents s
+                  WHERE s.child_bot_id = bots.id
+                    AND s.child_bot_id <> s.parent_bot_id
+              )
               AND (space_type <> 'enterprise' OR enterprise_lifecycle = 'active')
             ORDER BY created_at ASC
             "#,
@@ -214,7 +220,66 @@ async fn execute_bots_cleanup(
     let mut total_deleted_memories = 0u64;
     let mut total_reset_context_sessions = 0u64;
 
-    for &bot_id in target_bot_ids {
+    // Expand each targeted top-level bot to include all descendant child session bots linked via
+    // `subagents.child_bot_id` (while deduplicating across requests and keeping `cleaned_bot_count`
+    // equal to the number of requested top-level bots).
+    let mut seen_member_bots = HashSet::new();
+    let mut member_bot_ids = Vec::new();
+    for &root_bot_id in target_bot_ids {
+        let family_ids: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            WITH RECURSIVE child_parent AS (
+                SELECT DISTINCT ON (s.child_bot_id)
+                       s.child_bot_id,
+                       s.parent_bot_id
+                FROM subagents s
+                WHERE s.child_bot_id IS NOT NULL
+                  AND s.child_bot_id <> s.parent_bot_id
+                ORDER BY s.child_bot_id, s.created_at ASC, s.id ASC
+            ),
+            bot_family (member_bot_id) AS (
+                SELECT $1::uuid
+                UNION
+                SELECT cp.child_bot_id
+                FROM bot_family bf
+                JOIN child_parent cp ON cp.parent_bot_id = bf.member_bot_id
+                JOIN bots cb ON cb.id = cp.child_bot_id
+                WHERE cb.owner_user_id = $2
+                  AND (cb.space_type <> 'enterprise' OR cb.enterprise_lifecycle = 'active')
+            )
+            SELECT member_bot_id FROM bot_family
+            "#,
+        )
+        .bind(root_bot_id)
+        .bind(&auth.user_id)
+        .fetch_all(&state.pool)
+        .await?;
+
+        for id in family_ids {
+            if !seen_member_bots.insert(id) {
+                continue;
+            }
+            if id != root_bot_id {
+                let Ok(Some(child_bot)) = bot_repo.get_bot(id).await else {
+                    continue;
+                };
+                if crate::enterprise::enforce_bot_ownership_with_audit(
+                    &state.pool,
+                    auth,
+                    &child_bot,
+                    "storage.cleanup_bots",
+                )
+                .await
+                .is_err()
+                {
+                    continue;
+                }
+            }
+            member_bot_ids.push(id);
+        }
+    }
+
+    for &bot_id in &member_bot_ids {
         // 1. Clear DM channel history (cancels active runs, deletes rounds/messages/notifications,
         //    resets context_sessions, emits `channel_cleared`).
         if let Some(channel_id) = bot_repo.find_primary_dm_channel(bot_id).await?
@@ -289,8 +354,29 @@ async fn execute_bots_cleanup(
         .execute(&mut *tx)
         .await?;
 
+        // Delete finished subagents without child_bot_id; for subagents that link a child session
+        // bot, preserve the lightweight lineage edge while clearing bulky prompt/result payloads
+        // so subsequent cleanups (e.g. includeMemories: true) can still reach the child bot.
         sqlx::query(
-            "DELETE FROM subagents WHERE parent_bot_id = $1 AND status NOT IN ('queued', 'running')",
+            "DELETE FROM subagents WHERE parent_bot_id = $1 AND child_bot_id IS NULL AND status NOT IN ('queued', 'running')",
+        )
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE subagents
+            SET prompt = '',
+                description = NULL,
+                attempts_json = '[]'::jsonb,
+                result = NULL,
+                error = NULL,
+                updated_at = now()
+            WHERE parent_bot_id = $1
+              AND child_bot_id IS NOT NULL
+              AND status NOT IN ('queued', 'running')
+            "#,
         )
         .bind(bot_id)
         .execute(&mut *tx)
