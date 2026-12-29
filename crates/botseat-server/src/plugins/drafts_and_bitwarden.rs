@@ -3,7 +3,7 @@
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use botseat_core::PluginPolicyAction;
 use botseat_core::enums::{
@@ -960,6 +960,20 @@ pub async fn list_credentials_core(
     query: Option<&str>,
     provider_filter: Option<&str>,
 ) -> ApiResult<Value> {
+    list_credentials_core_for_bot(state, auth, None, site, query, provider_filter).await
+}
+
+/// Bot-aware unified credential metadata search: additionally annotates items already covered by
+/// an active short-term or permanent chat grant for `bot_id` (`preAuthorized: true`) so the bot
+/// can invoke `ReadCredential` directly without re-prompting the owner (ZERO secrets).
+pub async fn list_credentials_core_for_bot(
+    state: &AppState,
+    auth: &AuthContext,
+    bot_id: Option<Uuid>,
+    site: Option<&str>,
+    query: Option<&str>,
+    provider_filter: Option<&str>,
+) -> ApiResult<Value> {
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let providers_to_scan: Vec<&str> = match provider_filter.map(str::trim) {
         Some("bitwarden") => vec!["bitwarden"],
@@ -1099,6 +1113,66 @@ pub async fn list_credentials_core(
                     }
                 },
                 _ => {}
+            }
+        }
+    }
+
+    if let Some(bid) = bot_id
+        && let Ok(active_grants) = repo
+            .list_routine_credential_grants(&auth.user_id, Some(bid), None)
+            .await
+    {
+        let chat_grants: Vec<_> = active_grants
+            .into_iter()
+            .filter(|g| g.allow_in_chat && g.connection_status.as_deref() == Some("ready"))
+            .collect();
+        if !chat_grants.is_empty() {
+            for item in &mut matches {
+                let conn_id_str = item
+                    .get("connectionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let item_id_str = item.get("itemId").and_then(Value::as_str).unwrap_or("");
+                let vault_id_str = item.get("vaultId").and_then(Value::as_str).unwrap_or("");
+                let matching_grants: Vec<_> = chat_grants
+                    .iter()
+                    .filter(|g| {
+                        g.connection_id.to_string() == conn_id_str
+                            && g.item_id == item_id_str
+                            && (g.vault_id.is_empty() || g.vault_id == vault_id_str)
+                    })
+                    .collect();
+                if !matching_grants.is_empty()
+                    && let Some(obj) = item.as_object_mut()
+                {
+                    let mut union_fields: Vec<String> = Vec::new();
+                    for g in &matching_grants {
+                        for f in &g.allowed_fields {
+                            if !union_fields.contains(f) {
+                                union_fields.push(f.clone());
+                            }
+                        }
+                    }
+                    union_fields.sort();
+                    let has_permanent = matching_grants.iter().any(|g| g.expires_at.is_none());
+                    let latest_exp = if has_permanent {
+                        None
+                    } else {
+                        matching_grants.iter().filter_map(|g| g.expires_at).max()
+                    };
+                    obj.insert("preAuthorized".to_owned(), Value::Bool(true));
+                    obj.insert("preAuthorizedFields".to_owned(), json!(union_fields));
+                    obj.insert(
+                        "preAuthorizedHostname".to_owned(),
+                        Value::String(matching_grants[0].target_hostname.clone()),
+                    );
+                    if let Some(exp) = latest_exp {
+                        obj.insert(
+                            "preAuthorizedExpiresAt".to_owned(),
+                            Value::String(exp.to_rfc3339()),
+                        );
+                    }
+                }
             }
         }
     }
@@ -1358,7 +1432,95 @@ pub async fn request_credential_approval_core(
 
     let now = Utc::now();
     let ttl = req.ttl_seconds.unwrap_or(300).clamp(1, 1800);
+
+    // Spec 010.4.1+: If this bot already has an active short-term or permanent chat grant covering
+    // the exact (connection, item, vault, targetHostname, fields), do NOT spam a duplicate DM card;
+    // return `alreadyApproved: true` so the bot calls `ReadCredential` immediately.
+    if let Some(bot_id) = req.bot_id
+        && let Ok(Some(existing_grant)) = repo
+            .find_matching_credential_grant(
+                &auth.user_id,
+                bot_id,
+                conn.id,
+                &req.item_id,
+                req.vault_id.as_deref(),
+                Some(&target_hostname),
+                &req.fields,
+                false,
+                false,
+            )
+            .await
+    {
+        return Ok(json!({
+            "ok": true,
+            "status": "approved",
+            "alreadyApproved": true,
+            "preAuthorized": true,
+            "routineGrantId": existing_grant.id,
+            "allowInRoutines": existing_grant.allow_in_routines,
+            "grantExpiresAt": existing_grant.expires_at,
+            "provider": conn.plugin_key,
+            "accountLabel": conn.account_label,
+            "itemTitle": req.item_title,
+            "targetHostname": target_hostname,
+            "fields": req.fields,
+            "taskScopeId": task_scope_id,
+            "message": "Already covered by an active approval-free grant; call ReadCredential directly without asking the user again.",
+        }));
+    }
+
     let approval_id = new_uuid_v7();
+
+    // Best-effort lookup of authoritative non-secret item metadata (URIs, real title, vault name)
+    // so the approval card lets the user verify the exact vault item (e.g. among many ports on one IP)
+    // without ever decrypting or exposing username/password/totp.
+    let mut item_uris: Vec<String> = Vec::new();
+    let mut vault_item_title: Option<String> = None;
+    let mut vault_name: Option<String> = None;
+    let vault_account: Option<String> = conn
+        .config
+        .get("values")
+        .and_then(|v| v.get("BW_EMAIL"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Ok(secrets) = repo
+        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+        .await
+    {
+        let meta_lookup = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            match conn.plugin_key.as_str() {
+                "bitwarden" => {
+                    let client = build_bitwarden_client_for_connection(&conn, &secrets).ok()?;
+                    let meta = client.fetch_login_item_metadata(&req.item_id).await.ok()?;
+                    Some((meta.title, meta.uris, None::<String>))
+                }
+                "1password" => {
+                    let client = build_onepassword_client_for_connection(&conn, &secrets).ok()?;
+                    let meta = client
+                        .fetch_login_item_metadata(
+                            req.vault_id.as_deref().unwrap_or(""),
+                            &req.item_id,
+                        )
+                        .await
+                        .ok()?;
+                    let vn = (!meta.vault_name.trim().is_empty()).then_some(meta.vault_name);
+                    Some((meta.title, meta.uris, vn))
+                }
+                _ => None,
+            }
+        })
+        .await;
+        if let Ok(Some((real_title, uris, vname))) = meta_lookup {
+            if !real_title.trim().is_empty() {
+                vault_item_title = Some(real_title);
+            }
+            item_uris = uris;
+            vault_name = vname;
+        }
+    }
 
     // Optionally publish an interactive approval card into the owner's DM channel
     let mut card_channel_id = req.channel_id;
@@ -1372,15 +1534,20 @@ pub async fn request_credential_approval_core(
         if let Some(ch_id) = card_channel_id {
             let msg_id = new_uuid_v7();
             let card_meta = json!({
+                "type": "credential-read-approval",
                 "cardKind": "credential_read_approval",
                 "cardState": "pending",
                 "approvalId": approval_id,
                 "provider": conn.plugin_key,
                 "accountLabel": conn.account_label,
+                "vaultAccount": vault_account,
+                "vaultName": vault_name,
                 "connectionId": conn.id,
                 "itemId": req.item_id,
                 "vaultId": req.vault_id,
                 "itemTitle": req.item_title,
+                "vaultItemTitle": vault_item_title,
+                "itemUris": item_uris,
                 "targetHostname": target_hostname,
                 "fields": req.fields,
             });
@@ -1500,8 +1667,388 @@ pub struct BitwardenReadRequest {
     pub task_scope_id: String,
     #[serde(default)]
     pub read_lease_digest: String,
+    #[serde(default)]
+    pub target_hostname: Option<String>,
     pub bot_id: Option<Uuid>,
     pub run_id: Option<Uuid>,
+}
+
+struct IssuedSecureFillBatch {
+    first_ref: String,
+    first_handle: String,
+    references_map: serde_json::Map<String, Value>,
+}
+
+/// Shared zero-plaintext vault decryption helper for both interactive per-read approvals
+/// and pre-authorized routine credential grants (`Spec 010.4` / `Spec 010.4.1`).
+#[allow(clippy::too_many_arguments)]
+async fn decrypt_fields_into_secure_fill(
+    state: &AppState,
+    repo: &Spec010PluginRepo,
+    conn: &PluginConnection,
+    owner_user_id: &str,
+    bot_id: Option<Uuid>,
+    run_id: Option<Uuid>,
+    approval_id: Option<Uuid>,
+    item_id: &str,
+    approved_vault_id: &str,
+    target_hostname: &str,
+    requested_fields: &[String],
+) -> ApiResult<IssuedSecureFillBatch> {
+    let secrets = repo
+        .decrypt_connection_secrets(conn, &state.config.auth_secret)
+        .await
+        .unwrap_or_else(|_| json!({}));
+
+    let now = Utc::now();
+    let mut references_map = serde_json::Map::new();
+    let mut first_ref = String::new();
+    let mut first_handle = String::new();
+
+    match conn.plugin_key.as_str() {
+        "bitwarden" => {
+            let vault_client = build_bitwarden_client_for_connection(conn, &secrets)?;
+            for f in requested_fields {
+                let fetched = vault_client.fetch_approved_login_field(item_id, f).await?;
+                let suffix = &Uuid::new_v4().simple().to_string()[..16];
+                let reference = format!("$BOTSEAT_CREDENTIAL_{}_{suffix}", f.to_ascii_uppercase());
+                let handle = format!("bwfill_{}", Uuid::new_v4().simple());
+                state.plugins.insert_secure_fill_lease(SecureFillLease {
+                    reference: reference.clone(),
+                    handle: handle.clone(),
+                    owner_user_id: owner_user_id.to_owned(),
+                    bot_id,
+                    run_id,
+                    approval_id,
+                    provider: "bitwarden".to_owned(),
+                    connection_id: conn.id,
+                    item_id: fetched.item_id.clone(),
+                    target_hostname: target_hostname.to_owned(),
+                    field: fetched.field.clone(),
+                    value: fetched.value.clone(),
+                    expires_at: now + Duration::seconds(DEFAULT_SECURE_FILL_TTL_SECS),
+                });
+                if first_ref.is_empty() {
+                    first_ref = reference.clone();
+                    first_handle = handle.clone();
+                }
+                references_map.insert(
+                    f.clone(),
+                    json!({
+                        "browserReference": reference,
+                        "secureFillHandle": handle,
+                    }),
+                );
+            }
+        }
+        "1password" => {
+            let op_client = build_onepassword_client_for_connection(conn, &secrets)?;
+            for f in requested_fields {
+                let fetched = op_client
+                    .fetch_approved_login_field(approved_vault_id, item_id, f)
+                    .await?;
+                let suffix = &Uuid::new_v4().simple().to_string()[..16];
+                let reference = format!("$BOTSEAT_CREDENTIAL_{}_{suffix}", f.to_ascii_uppercase());
+                let handle = format!("opfill_{}", Uuid::new_v4().simple());
+                state.plugins.insert_secure_fill_lease(SecureFillLease {
+                    reference: reference.clone(),
+                    handle: handle.clone(),
+                    owner_user_id: owner_user_id.to_owned(),
+                    bot_id,
+                    run_id,
+                    approval_id,
+                    provider: "1password".to_owned(),
+                    connection_id: conn.id,
+                    item_id: fetched.item_id.clone(),
+                    target_hostname: target_hostname.to_owned(),
+                    field: fetched.field.clone(),
+                    value: fetched.value.clone(),
+                    expires_at: now + Duration::seconds(DEFAULT_SECURE_FILL_TTL_SECS),
+                });
+                if first_ref.is_empty() {
+                    first_ref = reference.clone();
+                    first_handle = handle.clone();
+                }
+                references_map.insert(
+                    f.clone(),
+                    json!({
+                        "browserReference": reference,
+                        "secureFillHandle": handle,
+                    }),
+                );
+            }
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_credential_provider",
+                "Unsupported credential provider",
+            ));
+        }
+    }
+
+    Ok(IssuedSecureFillBatch {
+        first_ref,
+        first_handle,
+        references_map,
+    })
+}
+
+/// Routine-scoped `ListCredentials` (`Spec 010.4.1`): returns ONLY non-secret metadata for
+/// pre-authorized `routine_credential_grants` belonging to `bot_id` whose backing connection is
+/// `ready`. Fails closed (`403`) if the bot has no active routine grants.
+pub async fn list_routine_granted_credentials_core(
+    state: &AppState,
+    auth: &AuthContext,
+    bot_id: Uuid,
+    site: Option<&str>,
+    query: Option<&str>,
+    provider_filter: Option<&str>,
+) -> ApiResult<Value> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let raw_grants = repo
+        .list_routine_credential_grants(&auth.user_id, Some(bot_id), None)
+        .await?;
+    let mut grants = Vec::new();
+    for g in raw_grants {
+        if !g.allow_in_routines
+            || g.connection_status.as_deref() != Some("ready")
+            || g.allowed_fields.is_empty()
+        {
+            continue;
+        }
+        let Ok(Some(conn)) = repo.get_connection(g.connection_id).await else {
+            continue;
+        };
+        if ensure_connection_owner(&conn, auth).is_err()
+            || !is_credential_provider_key(&conn.plugin_key)
+            || conn.status != PluginConnectionStatus::Ready
+        {
+            continue;
+        }
+        if state
+            .plugins
+            .check_policy(auth, Some(&g.provider), PluginPolicyAction::InvokeTool)
+            .is_err()
+        {
+            continue;
+        }
+        grants.push(g);
+    }
+
+    if grants.is_empty() {
+        return Err(ApiError::forbidden(
+            "credential_tool_forbidden",
+            "Background automation runs cannot list saved credentials without pre-authorized routine grants",
+        ));
+    }
+
+    let site_host = site.and_then(extract_normalized_hostname);
+    let query_lower = query
+        .map(|q| q.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let provider_lower = provider_filter
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut items = Vec::new();
+    for g in grants {
+        if let Some(ref pf) = provider_lower
+            && g.provider != *pf
+        {
+            continue;
+        }
+        if let Some(ref sh) = site_host {
+            let gh = g.target_hostname.to_ascii_lowercase();
+            let host_matches =
+                gh == *sh || gh.ends_with(&format!(".{sh}")) || sh.ends_with(&format!(".{gh}"));
+            if !host_matches {
+                continue;
+            }
+        }
+        if let Some(ref ql) = query_lower {
+            let matched = g.item_title.to_ascii_lowercase().contains(ql)
+                || g.target_hostname.to_ascii_lowercase().contains(ql)
+                || g.account_label.to_ascii_lowercase().contains(ql)
+                || g.provider.contains(ql);
+            if !matched {
+                continue;
+            }
+        }
+        let mut entry = json!({
+            "provider": g.provider,
+            "connectionId": g.connection_id,
+            "accountLabel": g.account_label,
+            "itemId": g.item_id,
+            "title": g.item_title,
+            "uris": [format!("https://{}", g.target_hostname)],
+            "hostnames": [g.target_hostname],
+            "allowedFields": g.allowed_fields,
+            "routineGrantId": g.id,
+            "routinePreAuthorized": true,
+        });
+        if !g.vault_id.is_empty()
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert("vaultId".to_owned(), Value::String(g.vault_id));
+        }
+        items.push(entry);
+    }
+
+    Ok(json!({
+        "ok": true,
+        "items": items,
+        "requiresUserChoice": false,
+        "routinePreAuthorized": true,
+    }))
+}
+
+/// Pre-authorized `ReadCredential` (`Spec 010.4.1`): strictly verifies a persisted
+/// `routine_credential_grants` record matching `(owner, bot_id, connection_id, item_id, vault_id,
+/// target_hostname?, requested_fields ⊆ allowed_fields)` on a `ready` connection (and matching
+/// `for_routine` scope + non-expired `expires_at`), then decrypts directly into an ephemeral
+/// `SecureFillLease` bound to `grant.target_hostname` (ZERO plaintext).
+pub async fn read_credential_via_grant_core(
+    state: &AppState,
+    auth: &AuthContext,
+    bot_id: Uuid,
+    req: BitwardenReadRequest,
+    lease_run_id: Option<Uuid>,
+    for_routine: bool,
+) -> ApiResult<Value> {
+    let mut requested_fields: Vec<String> = Vec::new();
+    if let Some(ref single) = req.field {
+        let trimmed = single.trim();
+        if !trimmed.is_empty() {
+            requested_fields.push(trimmed.to_owned());
+        }
+    }
+    for f in &req.fields {
+        let trimmed = f.trim();
+        if !trimmed.is_empty() && !requested_fields.iter().any(|x| x == trimmed) {
+            requested_fields.push(trimmed.to_owned());
+        }
+    }
+    if requested_fields.is_empty() {
+        return Err(ApiError::forbidden(
+            "bitwarden_action_forbidden",
+            "At least one read-only Login field (username, password, totp) is required",
+        ));
+    }
+    for f in &requested_fields {
+        if !matches!(f.as_str(), "username" | "password" | "totp") {
+            return Err(ApiError::forbidden(
+                "bitwarden_action_forbidden",
+                "Only read-only Login fields (username, password, totp) are permitted",
+            ));
+        }
+    }
+
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo
+        .get_connection(req.connection_id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "plugin_connection_unavailable",
+                "Credential provider instance connection not found",
+            )
+        })?;
+    ensure_connection_owner(&conn, auth)?;
+    if !is_credential_provider_key(&conn.plugin_key) || conn.status != PluginConnectionStatus::Ready
+    {
+        return Err(ApiError::conflict(
+            "plugin_connection_not_ready",
+            "Credential provider instance must be a ready Bitwarden or 1Password connection",
+        ));
+    }
+    state
+        .plugins
+        .check_policy(auth, Some(&conn.plugin_key), PluginPolicyAction::InvokeTool)?;
+
+    let req_host = match req
+        .target_hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(extract_normalized_hostname(raw).ok_or_else(|| {
+            ApiError::forbidden(
+                "credential_tool_forbidden",
+                "Invalid targetHostname for pre-authorized credential read",
+            )
+        })?),
+        None => None,
+    };
+
+    let grant = repo
+        .find_matching_credential_grant(
+            &auth.user_id,
+            bot_id,
+            req.connection_id,
+            &req.item_id,
+            req.vault_id.as_deref(),
+            req_host.as_deref(),
+            &requested_fields,
+            for_routine,
+            true,
+        )
+        .await?
+        .ok_or_else(|| {
+            ApiError::forbidden(
+                if for_routine {
+                    "credential_tool_forbidden"
+                } else {
+                    "bitwarden_approval_required"
+                },
+                "Credential read requires an active approval or matching pre-authorized grant for this bot, connection, item, vault, hostname, and field(s)",
+            )
+        })?;
+
+    let issued = decrypt_fields_into_secure_fill(
+        state,
+        &repo,
+        &conn,
+        &auth.user_id,
+        Some(bot_id),
+        lease_run_id.or(req.run_id),
+        grant.source_approval_id,
+        &req.item_id,
+        &grant.vault_id,
+        &grant.target_hostname,
+        &requested_fields,
+    )
+    .await?;
+
+    let primary_field = requested_fields.first().cloned().unwrap_or_default();
+    Ok(json!({
+        "ok": true,
+        "provider": conn.plugin_key,
+        "deliveredToSecureFill": true,
+        "browserReference": issued.first_ref,
+        "secureFillHandle": issued.first_handle,
+        "references": Value::Object(issued.references_map),
+        "ttlSeconds": DEFAULT_SECURE_FILL_TTL_SECS,
+        "expiresInSeconds": DEFAULT_SECURE_FILL_TTL_SECS,
+        "field": primary_field,
+        "fields": requested_fields,
+        "targetHostname": grant.target_hostname,
+        "vaultVerified": true,
+        "preAuthorized": true,
+        "routinePreAuthorized": for_routine,
+        "routineGrantId": grant.id,
+        "grantExpiresAt": grant.expires_at,
+    }))
+}
+
+/// Routine-scoped wrapper for [`read_credential_via_grant_core`].
+pub async fn read_credential_via_routine_grant_core(
+    state: &AppState,
+    auth: &AuthContext,
+    bot_id: Uuid,
+    req: BitwardenReadRequest,
+    lease_run_id: Option<Uuid>,
+) -> ApiResult<Value> {
+    read_credential_via_grant_core(state, auth, bot_id, req, lease_run_id, true).await
 }
 
 /// Core approved credential reader for both Bitwarden (pure-Rust EncString decryption + TOTP)
@@ -1689,107 +2236,29 @@ pub async fn read_credential_core(
         ));
     }
 
-    let secrets = repo
-        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
-        .await
-        .unwrap_or_else(|_| json!({}));
-
-    let now = Utc::now();
-    let mut references_map = serde_json::Map::new();
-    let mut first_ref = String::new();
-    let mut first_handle = String::new();
-
-    match conn.plugin_key.as_str() {
-        "bitwarden" => {
-            let vault_client = build_bitwarden_client_for_connection(&conn, &secrets)?;
-            for f in &requested_fields {
-                let fetched = vault_client
-                    .fetch_approved_login_field(&req.item_id, f)
-                    .await?;
-                let suffix = &Uuid::new_v4().simple().to_string()[..16];
-                let reference = format!("$BOTSEAT_CREDENTIAL_{}_{suffix}", f.to_ascii_uppercase());
-                let handle = format!("bwfill_{}", Uuid::new_v4().simple());
-                state.plugins.insert_secure_fill_lease(SecureFillLease {
-                    reference: reference.clone(),
-                    handle: handle.clone(),
-                    owner_user_id: auth.user_id.clone(),
-                    bot_id: req.bot_id.or(approval.bot_id),
-                    run_id: lease_run_id.or(req.run_id),
-                    approval_id: Some(approval.id),
-                    provider: "bitwarden".to_owned(),
-                    connection_id: req.connection_id,
-                    item_id: fetched.item_id.clone(),
-                    target_hostname: target_hostname.clone(),
-                    field: fetched.field.clone(),
-                    value: fetched.value.clone(),
-                    expires_at: now + Duration::seconds(DEFAULT_SECURE_FILL_TTL_SECS),
-                });
-                if first_ref.is_empty() {
-                    first_ref = reference.clone();
-                    first_handle = handle.clone();
-                }
-                references_map.insert(
-                    f.clone(),
-                    json!({
-                        "browserReference": reference,
-                        "secureFillHandle": handle,
-                    }),
-                );
-            }
-        }
-        "1password" => {
-            let op_client = build_onepassword_client_for_connection(&conn, &secrets)?;
-            for f in &requested_fields {
-                let fetched = op_client
-                    .fetch_approved_login_field(&approved_vault_id, &req.item_id, f)
-                    .await?;
-                let suffix = &Uuid::new_v4().simple().to_string()[..16];
-                let reference = format!("$BOTSEAT_CREDENTIAL_{}_{suffix}", f.to_ascii_uppercase());
-                let handle = format!("opfill_{}", Uuid::new_v4().simple());
-                state.plugins.insert_secure_fill_lease(SecureFillLease {
-                    reference: reference.clone(),
-                    handle: handle.clone(),
-                    owner_user_id: auth.user_id.clone(),
-                    bot_id: req.bot_id.or(approval.bot_id),
-                    run_id: lease_run_id.or(req.run_id),
-                    approval_id: Some(approval.id),
-                    provider: "1password".to_owned(),
-                    connection_id: req.connection_id,
-                    item_id: fetched.item_id.clone(),
-                    target_hostname: target_hostname.clone(),
-                    field: fetched.field.clone(),
-                    value: fetched.value.clone(),
-                    expires_at: now + Duration::seconds(DEFAULT_SECURE_FILL_TTL_SECS),
-                });
-                if first_ref.is_empty() {
-                    first_ref = reference.clone();
-                    first_handle = handle.clone();
-                }
-                references_map.insert(
-                    f.clone(),
-                    json!({
-                        "browserReference": reference,
-                        "secureFillHandle": handle,
-                    }),
-                );
-            }
-        }
-        _ => {
-            return Err(ApiError::bad_request(
-                "invalid_credential_provider",
-                "Unsupported credential provider",
-            ));
-        }
-    }
+    let issued = decrypt_fields_into_secure_fill(
+        state,
+        &repo,
+        &conn,
+        &auth.user_id,
+        req.bot_id.or(approval.bot_id),
+        lease_run_id.or(req.run_id),
+        Some(approval.id),
+        &req.item_id,
+        &approved_vault_id,
+        &target_hostname,
+        &requested_fields,
+    )
+    .await?;
 
     let primary_field = requested_fields.first().cloned().unwrap_or_default();
     Ok(json!({
         "ok": true,
         "provider": conn.plugin_key,
         "deliveredToSecureFill": true,
-        "browserReference": first_ref,
-        "secureFillHandle": first_handle,
-        "references": Value::Object(references_map),
+        "browserReference": issued.first_ref,
+        "secureFillHandle": issued.first_handle,
+        "references": Value::Object(issued.references_map),
         "ttlSeconds": DEFAULT_SECURE_FILL_TTL_SECS,
         "expiresInSeconds": DEFAULT_SECURE_FILL_TTL_SECS,
         "approvalId": approval.id,
@@ -1895,12 +2364,74 @@ pub async fn post_internal_secure_fill_purge(
     })))
 }
 
+/// Allowed short-term credential grant durations (30m / 1h / 8h / 24h).
+const ALLOWED_TEMP_GRANT_DURATION_SECS: &[i64] = &[1800, 3600, 28_800, 86_400];
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalDecisionBody {
     #[serde(default)]
     pub always_allow_tool: bool,
+    #[serde(default)]
+    pub allow_in_routines: bool,
+    #[serde(default)]
+    pub grant_mode: Option<String>,
+    #[serde(default)]
+    pub grant_duration_seconds: Option<i64>,
     pub note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListRoutineCredentialGrantsQuery {
+    pub bot_id: Option<Uuid>,
+    pub connection_id: Option<Uuid>,
+}
+
+/// `GET /api/credentials/routine-grants` (`Spec 010.4.1`)
+/// Lists non-secret metadata for the owner's remembered routine credential grants.
+pub async fn list_routine_credential_grants(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<ListRoutineCredentialGrantsQuery>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let grants = repo
+        .list_routine_credential_grants(&auth.user_id, query.bot_id, query.connection_id)
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "grants": grants,
+    })))
+}
+
+/// `DELETE /api/credentials/routine-grants/{id}` (`Spec 010.4.1`)
+/// Revokes a remembered routine credential grant and immediately purges active secure-fill leases
+/// for the associated credential connection.
+pub async fn revoke_routine_credential_grant(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let removed = repo
+        .delete_routine_credential_grant(&auth.user_id, id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "routine_credential_grant_not_found",
+                "Routine credential grant not found or not owned by user",
+            )
+        })?;
+    state.plugins.purge_connection_leases(removed.connection_id);
+    state.wakeup.notify();
+    Ok(Json(json!({
+        "ok": true,
+        "revoked": true,
+        "id": removed.id,
+        "botId": removed.bot_id,
+        "connectionId": removed.connection_id,
+    })))
 }
 
 /// `POST /api/approvals/:id/approve`
@@ -1926,9 +2457,53 @@ pub async fn approve_approval_request(
     }
     let lease_digest =
         sha256_hex_bytes(format!("{id}:{}:{}", auth.user_id, Uuid::new_v4()).as_bytes());
+    let resolved_grant_mode = match body
+        .as_ref()
+        .and_then(|b| b.grant_mode.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some("once") => "once",
+        Some("temporary") => "temporary",
+        Some("permanent") => "permanent",
+        Some(other) => {
+            return Err(ApiError::bad_request(
+                "invalid_grant_mode",
+                format!(
+                    "Unsupported grantMode '{other}'; expected 'once', 'temporary', or 'permanent'"
+                ),
+            ));
+        }
+        None => {
+            if body.as_ref().is_some_and(|b| b.allow_in_routines) {
+                "permanent"
+            } else {
+                "once"
+            }
+        }
+    };
+    let temp_duration_secs = if resolved_grant_mode == "temporary" {
+        let dur = body
+            .as_ref()
+            .and_then(|b| b.grant_duration_seconds)
+            .unwrap_or(3600);
+        if !ALLOWED_TEMP_GRANT_DURATION_SECS.contains(&dur) {
+            return Err(ApiError::bad_request(
+                "invalid_grant_duration",
+                "grantDurationSeconds must be one of 1800 (30m), 3600 (1h), 28800 (8h), or 86400 (24h)",
+            ));
+        }
+        Some(dur)
+    } else {
+        None
+    };
+    let allow_in_routines = resolved_grant_mode == "permanent";
     let decision = body.as_ref().map(|b| {
         json!({
             "alwaysAllowTool": b.always_allow_tool,
+            "allowInRoutines": allow_in_routines,
+            "grantMode": resolved_grant_mode,
+            "grantDurationSeconds": temp_duration_secs,
             "note": b.note,
         })
     });
@@ -2039,16 +2614,126 @@ pub async fn approve_approval_request(
         .await?;
     }
 
+    // Spec 010.4.1+: Persist a strictly-scoped credential grant when owner selects
+    // `temporary` (short-term interactive chat grant with explicit TTL) or `permanent`
+    // (long-term interactive chat + unattended routine grant).
+    let mut routine_grant = None;
+    if approved.kind == ApprovalKind::BitwardenRead
+        && resolved_grant_mode != "once"
+        && let Some(bot_id) = approved.bot_id
+    {
+        let provider = approved
+            .request_payload
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("bitwarden")
+            .trim()
+            .to_ascii_lowercase();
+        let conn_id_opt = approved
+            .request_payload
+            .get("connectionId")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s.trim()).ok());
+        let item_id = approved
+            .request_payload
+            .get("itemId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let vault_id = approved
+            .request_payload
+            .get("vaultId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let item_title = approved
+            .request_payload
+            .get("itemTitle")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let account_label = approved
+            .request_payload
+            .get("accountLabel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let target_hostname = approved
+            .request_payload
+            .get("targetHostname")
+            .and_then(Value::as_str)
+            .and_then(extract_normalized_hostname);
+        let fields: Vec<String> = approved
+            .request_payload
+            .get("fields")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| matches!(s.as_str(), "username" | "password" | "totp"))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let (Some(connection_id), Some(target_hostname)) = (conn_id_opt, target_hostname)
+            && is_credential_provider_key(&provider)
+            && !item_id.is_empty()
+            && !fields.is_empty()
+        {
+            let expires_at = temp_duration_secs.map(|secs| Utc::now() + Duration::seconds(secs));
+            let grant = repo
+                .upsert_routine_credential_grant(&botseat_db::UpsertRoutineCredentialGrantInput {
+                    owner_user_id: auth.user_id.clone(),
+                    bot_id,
+                    connection_id,
+                    provider,
+                    item_id,
+                    vault_id,
+                    item_title,
+                    account_label,
+                    target_hostname,
+                    allowed_fields: fields,
+                    allow_in_chat: true,
+                    allow_in_routines: resolved_grant_mode == "permanent",
+                    expires_at,
+                    source_approval_id: Some(approved.id),
+                })
+                .await?;
+            routine_grant = Some(grant);
+        }
+    }
+
     if let Some(msg_id) = approved.message_id {
+        let patch = if let Some(ref grant) = routine_grant {
+            json!({
+                "cardState": "approved",
+                "grantMode": resolved_grant_mode,
+                "allowInRoutines": grant.allow_in_routines,
+                "grantExpiresAt": grant.expires_at,
+                "routineGrantId": grant.id,
+            })
+        } else {
+            json!({
+                "cardState": "approved",
+                "grantMode": "once",
+                "allowInRoutines": false,
+            })
+        };
         let _ = sqlx::query(
             r#"
             UPDATE channel_messages
-            SET metadata = jsonb_set(metadata, '{cardState}', '"approved"'::jsonb, true),
+            SET metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb,
                 updated_at = now()
             WHERE id = $1
             "#,
         )
         .bind(msg_id)
+        .bind(patch)
         .execute(&state.pool)
         .await;
         if let Some(ch_id) = approved.channel_id {
@@ -2070,10 +2755,19 @@ pub async fn approve_approval_request(
     .await;
     state.wakeup.notify();
 
-    Ok(Json(json!({
+    let mut resp = json!({
         "approval": approved,
         "readLeaseDigest": lease_digest,
-    })))
+    });
+    if let Some(grant) = routine_grant
+        && let Some(obj) = resp.as_object_mut()
+    {
+        obj.insert(
+            "routineGrant".to_owned(),
+            serde_json::to_value(grant).unwrap_or(Value::Null),
+        );
+    }
+    Ok(Json(resp))
 }
 
 /// `POST /api/approvals/:id/deny`

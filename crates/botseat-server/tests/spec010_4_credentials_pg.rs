@@ -2618,3 +2618,810 @@ async fn spec010_4_enterprise_revocation_stop_paths_and_expiration_card_sync() {
             .unwrap();
     assert_eq!(exp2_card, "rejected");
 }
+
+/// `Spec 010.4.1`: End-to-end PG17 test for opt-in routine credential grants via approval card,
+/// field union merging, routine-scoped `ListCredentials` / `ReadCredential`, strict isolation,
+/// revocation + lease purge, and zero-plaintext audit.
+#[tokio::test]
+async fn spec010_4_1_routine_credential_grants_opt_in_read_and_revoke_pg() {
+    let app = TestApp::new_personal().await;
+    let (owner_id, cookie, bot_id, dm_channel_id) = setup_owner_and_bot(&app).await;
+    let (st_other, other_json) = send_authed_json(
+        &app,
+        Method::POST,
+        "/api/v0/bots",
+        &cookie,
+        Some(json!({ "name": "OtherBot", "description": "Isolated sibling bot" })),
+    )
+    .await;
+    assert_eq!(st_other, StatusCode::CREATED, "{other_json}");
+    let other_bot_id = Uuid::parse_str(other_json["bot"]["id"].as_str().unwrap()).unwrap();
+    let other_dm_channel_id = Uuid::parse_str(other_json["dmChannelId"].as_str().unwrap()).unwrap();
+
+    let unraid_user = "root";
+    let unraid_pass = "UnraidRoutineSecret!2026";
+    let bank_pass = "UltraSecretBankPass!9999";
+
+    let op_mock_url = spawn_mock(
+        Router::new()
+            .route(
+                "/v1/vaults",
+                get(|| async { Json(json!([{ "id": "vault-ops", "name": "Ops Vault" }])) }),
+            )
+            .route(
+                "/v1/vaults/vault-ops/items",
+                get(|| async {
+                    Json(json!([
+                        {
+                            "id": "op-item-unraid",
+                            "title": "Unraid Management",
+                            "category": "LOGIN",
+                            "vault": { "id": "vault-ops", "name": "Ops Vault" },
+                            "urls": [{ "href": "http://10.255.0.75/login" }]
+                        },
+                        {
+                            "id": "op-item-bank",
+                            "title": "Corporate Bank",
+                            "category": "LOGIN",
+                            "vault": { "id": "vault-ops", "name": "Ops Vault" },
+                            "urls": [{ "href": "https://bank.corp.test/login" }]
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/v1/vaults/vault-ops/items/op-item-unraid",
+                get(move || async move {
+                    Json(json!({
+                        "id": "op-item-unraid",
+                        "title": "Unraid Management",
+                        "category": "LOGIN",
+                        "vault": { "id": "vault-ops", "name": "Ops Vault" },
+                        "fields": [
+                            { "id": "username", "purpose": "USERNAME", "value": unraid_user },
+                            { "id": "password", "purpose": "PASSWORD", "value": unraid_pass },
+                            { "id": "otp", "type": "OTP", "value": "otpauth://totp/Unraid:root?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/vaults/vault-ops/items/op-item-bank",
+                get(move || async move {
+                    Json(json!({
+                        "id": "op-item-bank",
+                        "title": "Corporate Bank",
+                        "category": "LOGIN",
+                        "vault": { "id": "vault-ops", "name": "Ops Vault" },
+                        "fields": [
+                            { "id": "password", "purpose": "PASSWORD", "value": bank_pass }
+                        ]
+                    }))
+                }),
+            ),
+    )
+    .await;
+
+    let repo = Spec010PluginRepo::new(app.pool.clone());
+    let now = Utc::now();
+    let conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: conn_id,
+        plugin_key: "1password".to_owned(),
+        account_label: "Ops 1Password".to_owned(),
+        status: PluginConnectionStatus::NeedsAuth,
+        config: json!({
+            "ownerUserId": owner_id,
+            "values": {
+                "OP_CONNECT_HOST": op_mock_url,
+                "OP_ALLOW_LOCAL_TEST_HTTP": true
+            }
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    repo.set_connection_secrets(
+        conn_id,
+        &app.state.config.auth_secret,
+        &json!({ "OP_CONNECT_TOKEN": "op-tok-01041" }),
+    )
+    .await
+    .unwrap();
+    let (st_test, body_test) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/test"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_test, StatusCode::OK, "{body_test}");
+
+    // Helper for calling internal tools with explicit `runOrigin`
+    async fn call_tool_origin(
+        app: &TestApp,
+        bot_id: Uuid,
+        channel_id: Uuid,
+        run_origin: &str,
+        tool_name: &str,
+        arguments: Value,
+    ) -> (StatusCode, Value) {
+        let payload = json!({
+            "toolName": tool_name,
+            "botId": bot_id,
+            "channelId": channel_id,
+            "runOrigin": run_origin,
+            "arguments": arguments,
+        });
+        let resp = app
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/internal/tools/call")
+                    .header(
+                        "authorization",
+                        format!(
+                            "Bearer {}",
+                            app.state.config.control_token.as_deref().unwrap_or("")
+                        ),
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await;
+        let st = resp.status();
+        let json = response_json(resp).await;
+        (st, json)
+    }
+
+    // 1. Before any routine grant: routine ListCredentials & ReadCredential MUST return 403
+    let (st_pre_list, _) = call_tool_origin(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "routine",
+        "ListCredentials",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_pre_list, StatusCode::FORBIDDEN);
+    let (st_pre_read, pre_read_body) = call_tool_origin(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "routine",
+        "ReadCredential",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "field": "password"
+        }),
+    )
+    .await;
+    assert_eq!(st_pre_read, StatusCode::FORBIDDEN, "{pre_read_body}");
+
+    // 2. Request approval and approve WITHOUT allowInRoutines -> card has both type & cardKind, NO routine grant created
+    let (st_req1, req1) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "itemTitle": "Unraid Management",
+            "targetHostname": "10.255.0.75",
+            "fields": ["password"]
+        }),
+    )
+    .await;
+    assert_eq!(st_req1, StatusCode::OK, "{req1}");
+    let app1_id = req1["approvalId"].as_str().unwrap().to_owned();
+
+    let card1_meta: Value = sqlx::query_scalar(
+        "SELECT metadata FROM channel_messages WHERE metadata->>'approvalId' = $1",
+    )
+    .bind(&app1_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(card1_meta["type"], json!("credential-read-approval"));
+    assert_eq!(card1_meta["cardKind"], json!("credential_read_approval"));
+    assert_eq!(card1_meta["cardState"], json!("pending"));
+
+    let (st_ap1, ap1) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/approvals/{app1_id}/approve"),
+        &cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_ap1, StatusCode::OK, "{ap1}");
+    assert!(ap1.get("routineGrant").is_none());
+    assert!(
+        !repo
+            .has_active_routine_credential_grants(&owner_id, bot_id)
+            .await
+            .unwrap()
+    );
+
+    // 2b. Temporary short-term grant (`grantMode: "temporary"`, 30m = 1800s):
+    //     - rejects invalid durations (400)
+    //     - allows interactive chat ReadCredential + ListCredentials preAuthorized + skips duplicate approval card
+    //     - strictly blocks unattended `routine` runs (403)
+    //     - stops working once expired
+    let (st_req_tmp, req_tmp) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "itemTitle": "Unraid Management",
+            "targetHostname": "10.255.0.75",
+            "fields": ["password"]
+        }),
+    )
+    .await;
+    assert_eq!(st_req_tmp, StatusCode::OK, "{req_tmp}");
+    let app_tmp_id = req_tmp["approvalId"].as_str().unwrap().to_owned();
+
+    // Invalid duration rejected with 400
+    let (st_bad_dur, _) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/approvals/{app_tmp_id}/approve"),
+        &cookie,
+        Some(json!({ "grantMode": "temporary", "grantDurationSeconds": 999999 })),
+    )
+    .await;
+    assert_eq!(st_bad_dur, StatusCode::BAD_REQUEST);
+
+    // Valid 30m temporary grant succeeds
+    let (st_ap_tmp, ap_tmp) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/approvals/{app_tmp_id}/approve"),
+        &cookie,
+        Some(json!({ "grantMode": "temporary", "grantDurationSeconds": 1800 })),
+    )
+    .await;
+    assert_eq!(st_ap_tmp, StatusCode::OK, "{ap_tmp}");
+    assert_eq!(ap_tmp["routineGrant"]["allowInChat"], json!(true));
+    assert_eq!(ap_tmp["routineGrant"]["allowInRoutines"], json!(false));
+    assert!(ap_tmp["routineGrant"]["expiresAt"].is_string());
+    let temp_grant_id = ap_tmp["routineGrant"]["id"].as_str().unwrap().to_owned();
+
+    // Interactive ListCredentials annotates preAuthorized = true
+    let (st_list_chat, list_chat) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "ListCredentials",
+        json!({ "site": "10.255.0.75" }),
+    )
+    .await;
+    assert_eq!(st_list_chat, StatusCode::OK, "{list_chat}");
+    assert_eq!(list_chat["items"][0]["preAuthorized"], json!(true));
+
+    // Re-calling RequestCredentialReadApproval for covered fields returns alreadyApproved without creating a new DM card
+    let card_count_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM channel_messages WHERE channel_id = $1 AND metadata->>'cardKind' = 'credential_read_approval'",
+    )
+    .bind(dm_channel_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let (st_dup_req, dup_req) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "itemTitle": "Unraid Management",
+            "targetHostname": "10.255.0.75",
+            "fields": ["password"]
+        }),
+    )
+    .await;
+    assert_eq!(st_dup_req, StatusCode::OK, "{dup_req}");
+    assert_eq!(dup_req["alreadyApproved"], json!(true));
+    let card_count_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM channel_messages WHERE channel_id = $1 AND metadata->>'cardKind' = 'credential_read_approval'",
+    )
+    .bind(dm_channel_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        card_count_before, card_count_after,
+        "active chat grant must prevent duplicate DM cards"
+    );
+
+    // Consume prior single-use approvals first, then verify repeated interactive ReadCredential
+    // calls succeed purely via the active temporary grant (`preAuthorized: true`) without approvalId
+    for prior_app in [&app1_id, &app_tmp_id] {
+        let (st_c, body_c) = call_internal_tool(
+            &app,
+            bot_id,
+            dm_channel_id,
+            "ReadCredential",
+            json!({
+                "connectionId": conn_id,
+                "itemId": "op-item-unraid",
+                "vaultId": "vault-ops",
+                "approvalId": prior_app,
+                "field": "password"
+            }),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::OK, "{body_c}");
+    }
+    for _ in 0..2 {
+        let (st_chat_read, chat_read) = call_internal_tool(
+            &app,
+            bot_id,
+            dm_channel_id,
+            "ReadCredential",
+            json!({
+                "connectionId": conn_id,
+                "itemId": "op-item-unraid",
+                "vaultId": "vault-ops",
+                "field": "password"
+            }),
+        )
+        .await;
+        assert_eq!(st_chat_read, StatusCode::OK, "{chat_read}");
+        assert_eq!(chat_read["preAuthorized"], json!(true));
+        assert!(!chat_read.to_string().contains(unraid_pass));
+    }
+
+    // Temporary chat-only grant MUST NOT allow unattended routine reads!
+    assert!(
+        !repo
+            .has_active_routine_credential_grants(&owner_id, bot_id)
+            .await
+            .unwrap()
+    );
+    let (st_tmp_routine, _) = call_tool_origin(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "routine",
+        "ReadCredential",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "field": "password"
+        }),
+    )
+    .await;
+    assert_eq!(st_tmp_routine, StatusCode::FORBIDDEN);
+
+    // Expire the temporary grant and verify interactive ReadCredential immediately returns 403
+    sqlx::query("UPDATE routine_credential_grants SET expires_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(Uuid::parse_str(&temp_grant_id).unwrap())
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let (st_exp_read, _) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "ReadCredential",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "field": "password"
+        }),
+    )
+    .await;
+    assert_eq!(st_exp_read, StatusCode::FORBIDDEN);
+
+    // 2c. Cross-tier isolation regression:
+    //     Active Temporary(totp) + Permanent(username) MUST NOT promote `totp` into routines,
+    //     and Permanent(username) + Temporary(totp) MUST NOT leak `totp` into routines!
+    let (st_req_iso1, req_iso1) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "itemTitle": "Unraid Management",
+            "targetHostname": "10.255.0.75",
+            "fields": ["totp"]
+        }),
+    )
+    .await;
+    assert_eq!(st_req_iso1, StatusCode::OK, "{req_iso1}");
+    let iso1_app_id = req_iso1["approvalId"].as_str().unwrap().to_owned();
+    let (st_ap_iso1, ap_iso1) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/approvals/{iso1_app_id}/approve"),
+        &cookie,
+        Some(json!({ "grantMode": "temporary", "grantDurationSeconds": 1800 })),
+    )
+    .await;
+    assert_eq!(st_ap_iso1, StatusCode::OK, "{ap_iso1}");
+    assert_eq!(ap_iso1["routineGrant"]["allowInRoutines"], json!(false));
+    let iso_temp_grant_id = ap_iso1["routineGrant"]["id"].as_str().unwrap().to_owned();
+
+    // Now approve `username` as permanent -> MUST stay in its own `allow_in_routines=true` row
+    let (st_req_iso2, req_iso2) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "itemTitle": "Unraid Management",
+            "targetHostname": "10.255.0.75",
+            "fields": ["username"]
+        }),
+    )
+    .await;
+    assert_eq!(st_req_iso2, StatusCode::OK, "{req_iso2}");
+    let iso2_app_id = req_iso2["approvalId"].as_str().unwrap().to_owned();
+    let (st_ap_iso2, ap_iso2) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/approvals/{iso2_app_id}/approve"),
+        &cookie,
+        Some(json!({ "grantMode": "permanent" })),
+    )
+    .await;
+    assert_eq!(st_ap_iso2, StatusCode::OK, "{ap_iso2}");
+    assert_eq!(ap_iso2["routineGrant"]["allowInRoutines"], json!(true));
+    assert_eq!(
+        ap_iso2["routineGrant"]["allowedFields"],
+        json!(["username"])
+    );
+    let iso_perm_grant_id = ap_iso2["routineGrant"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(
+        iso_temp_grant_id, iso_perm_grant_id,
+        "temporary and permanent tiers must remain isolated rows"
+    );
+
+    // In routine runs, `totp` (temporary chat-only) MUST STILL be 403!
+    let (st_iso_routine_totp, _) = call_tool_origin(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "routine",
+        "ReadCredential",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "field": "totp"
+        }),
+    )
+    .await;
+    assert_eq!(st_iso_routine_totp, StatusCode::FORBIDDEN);
+
+    // Interactive ListCredentials unions both active chat tiers (`totp` + `username`)
+    let (st_iso_list, iso_list) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "ListCredentials",
+        json!({ "site": "10.255.0.75" }),
+    )
+    .await;
+    assert_eq!(st_iso_list, StatusCode::OK, "{iso_list}");
+    assert_eq!(
+        iso_list["items"][0]["preAuthorizedFields"],
+        json!(["totp", "username"])
+    );
+
+    // Clean up both isolation-test grants before proceeding to step 3
+    for gid in [&iso_temp_grant_id, &iso_perm_grant_id] {
+        let (st_d, _) = send_authed_json(
+            &app,
+            Method::DELETE,
+            &format!("/api/credentials/routine-grants/{gid}"),
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_d, StatusCode::OK);
+    }
+
+    // 3. Request approval and approve WITH allowInRoutines: true (permanent) for ["password"]
+    let (st_req2, req2) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "itemTitle": "Unraid Management",
+            "targetHostname": "10.255.0.75",
+            "fields": ["password"]
+        }),
+    )
+    .await;
+    assert_eq!(st_req2, StatusCode::OK, "{req2}");
+    let app2_id = req2["approvalId"].as_str().unwrap().to_owned();
+
+    let (st_ap2, ap2) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/approvals/{app2_id}/approve"),
+        &cookie,
+        Some(json!({ "allowInRoutines": true })),
+    )
+    .await;
+    assert_eq!(st_ap2, StatusCode::OK, "{ap2}");
+    let grant_id = ap2["routineGrant"]["id"]
+        .as_str()
+        .expect("routineGrant must be returned when allowInRoutines=true")
+        .to_owned();
+    assert_eq!(ap2["routineGrant"]["targetHostname"], json!("10.255.0.75"));
+    assert_eq!(ap2["routineGrant"]["allowedFields"], json!(["password"]));
+
+    // DM card metadata updated with allowInRoutines=true and routineGrantId
+    let card2_meta: Value = sqlx::query_scalar(
+        "SELECT metadata FROM channel_messages WHERE metadata->>'approvalId' = $1",
+    )
+    .bind(&app2_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(card2_meta["cardState"], json!("approved"));
+    assert_eq!(card2_meta["allowInRoutines"], json!(true));
+    assert_eq!(card2_meta["routineGrantId"], json!(grant_id));
+
+    // 4. GET /api/credentials/routine-grants lists grant with zero plaintext
+    let (st_grants, grants_body) = send_authed_json(
+        &app,
+        Method::GET,
+        &format!("/api/credentials/routine-grants?botId={bot_id}"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_grants, StatusCode::OK, "{grants_body}");
+    assert_eq!(grants_body["grants"].as_array().unwrap().len(), 1);
+    assert!(!grants_body.to_string().contains(unraid_pass));
+    assert!(!grants_body.to_string().contains(bank_pass));
+
+    // 5. Routine ListCredentials returns ONLY the granted Unraid item (never Corporate Bank)
+    let (st_rlist, rlist) = call_tool_origin(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "routine",
+        "ListCredentials",
+        json!({ "site": "10.255.0.75" }),
+    )
+    .await;
+    assert_eq!(st_rlist, StatusCode::OK, "{rlist}");
+    assert_eq!(rlist["routinePreAuthorized"], json!(true));
+    let ritems = rlist["items"].as_array().unwrap();
+    assert_eq!(ritems.len(), 1);
+    assert_eq!(ritems[0]["itemId"], json!("op-item-unraid"));
+    assert_eq!(ritems[0]["allowedFields"], json!(["password"]));
+    assert!(!rlist.to_string().contains("op-item-bank"));
+    assert!(!rlist.to_string().contains(unraid_pass));
+
+    // 6. Routine ReadCredential for granted `password` succeeds and resolves via SecureFillLease
+    let (st_rread, rread) = call_tool_origin(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "routine",
+        "ReadCredential",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "field": "password"
+        }),
+    )
+    .await;
+    assert_eq!(st_rread, StatusCode::OK, "{rread}");
+    assert_eq!(rread["routinePreAuthorized"], json!(true));
+    assert_eq!(rread["targetHostname"], json!("10.255.0.75"));
+    assert!(!rread.to_string().contains(unraid_pass));
+    let pw_ref = rread["browserReference"].as_str().unwrap().to_owned();
+    assert!(pw_ref.starts_with("$BOTSEAT_CREDENTIAL_PASSWORD_"));
+
+    let (st_res, res_body) = resolve_secure_fill(&app, bot_id, None, vec![pw_ref]).await;
+    assert_eq!(st_res, StatusCode::OK, "{res_body}");
+    let resolved_entry = res_body["resolved"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(resolved_entry["value"], json!(unraid_pass));
+    assert_eq!(resolved_entry["targetHostname"], json!("10.255.0.75"));
+
+    // 7. Strict boundaries: unapproved field (totp), ungranted item (bank), other bot, curation origin -> ALL 403
+    for (desc, target_bot, target_ch, origin, args) in [
+        (
+            "unapproved field totp",
+            bot_id,
+            dm_channel_id,
+            "routine",
+            json!({ "connectionId": conn_id, "itemId": "op-item-unraid", "vaultId": "vault-ops", "field": "totp" }),
+        ),
+        (
+            "ungranted item bank",
+            bot_id,
+            dm_channel_id,
+            "routine",
+            json!({ "connectionId": conn_id, "itemId": "op-item-bank", "vaultId": "vault-ops", "field": "password" }),
+        ),
+        (
+            "different bot",
+            other_bot_id,
+            other_dm_channel_id,
+            "routine",
+            json!({ "connectionId": conn_id, "itemId": "op-item-unraid", "vaultId": "vault-ops", "field": "password" }),
+        ),
+        (
+            "curation background origin",
+            bot_id,
+            dm_channel_id,
+            "curation",
+            json!({ "connectionId": conn_id, "itemId": "op-item-unraid", "vaultId": "vault-ops", "field": "password" }),
+        ),
+        (
+            "malformed targetHostname fails closed",
+            bot_id,
+            dm_channel_id,
+            "routine",
+            json!({ "connectionId": conn_id, "itemId": "op-item-unraid", "vaultId": "vault-ops", "targetHostname": "not a valid host://??", "field": "password" }),
+        ),
+    ] {
+        let (st, body) =
+            call_tool_origin(&app, target_bot, target_ch, origin, "ReadCredential", args).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{desc} must be 403 Forbidden, got {st}: {body}"
+        );
+    }
+
+    // 8. Second opt-in approval merges additional fields (username, totp) into the same grant
+    let (st_req3, req3) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "itemTitle": "Unraid Management",
+            "targetHostname": "10.255.0.75",
+            "fields": ["username", "totp"]
+        }),
+    )
+    .await;
+    assert_eq!(st_req3, StatusCode::OK, "{req3}");
+    let app3_id = req3["approvalId"].as_str().unwrap().to_owned();
+    let (st_ap3, ap3) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/approvals/{app3_id}/approve"),
+        &cookie,
+        Some(json!({ "allowInRoutines": true })),
+    )
+    .await;
+    assert_eq!(st_ap3, StatusCode::OK, "{ap3}");
+    assert_eq!(ap3["routineGrant"]["id"], json!(grant_id));
+    assert_eq!(
+        ap3["routineGrant"]["allowedFields"],
+        json!(["password", "totp", "username"])
+    );
+
+    let (st_rread_multi, rread_multi) = call_tool_origin(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "routine",
+        "ReadCredential",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "fields": ["username", "password", "totp"]
+        }),
+    )
+    .await;
+    assert_eq!(st_rread_multi, StatusCode::OK, "{rread_multi}");
+    assert!(!rread_multi.to_string().contains(unraid_pass));
+    let multi_pw_ref = rread_multi["references"]["password"]["browserReference"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 9. DELETE /api/credentials/routine-grants/{id} immediately revokes grant and purges active leases
+    let (st_del, del_body) = send_authed_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/credentials/routine-grants/{grant_id}"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK, "{del_body}");
+    assert_eq!(del_body["revoked"], json!(true));
+
+    // Active lease issued just before revoke MUST be purged immediately
+    let (st_post_res, post_res) = resolve_secure_fill(&app, bot_id, None, vec![multi_pw_ref]).await;
+    assert_eq!(st_post_res, StatusCode::OK, "{post_res}");
+    assert!(
+        post_res["resolved"].as_object().unwrap().is_empty(),
+        "active SecureFillLease must be purged when routine grant is revoked"
+    );
+
+    // Routine ListCredentials & ReadCredential immediately return 403 again
+    let (st_after_list, _) = call_tool_origin(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "routine",
+        "ListCredentials",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_after_list, StatusCode::FORBIDDEN);
+    let (st_after_read, _) = call_tool_origin(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "routine",
+        "ReadCredential",
+        json!({
+            "connectionId": conn_id,
+            "itemId": "op-item-unraid",
+            "vaultId": "vault-ops",
+            "field": "password"
+        }),
+    )
+    .await;
+    assert_eq!(st_after_read, StatusCode::FORBIDDEN);
+
+    // 10. Zero-plaintext audit across channel_messages
+    let leaked_msgs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM channel_messages WHERE content LIKE $1 OR metadata::text LIKE $1",
+    )
+    .bind(format!("%{unraid_pass}%"))
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        leaked_msgs, 0,
+        "plaintext password must NEVER appear in channel_messages"
+    );
+}

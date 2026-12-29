@@ -402,6 +402,135 @@ impl OnePasswordClient {
         Ok(results)
     }
 
+    /// Fetch non-secret metadata (`title`, `vault_id`, `vault_name`, `uris`, `hostnames`) for a
+    /// single 1Password Login item. NEVER reads or returns any credential field values.
+    pub async fn fetch_login_item_metadata(
+        &self,
+        vault_id: &str,
+        item_id: &str,
+    ) -> Result<OnePasswordLoginItemMeta, CoreError> {
+        let item_id = item_id.trim();
+        let vault_id = vault_id.trim();
+        if item_id.is_empty()
+            || item_id.starts_with('-')
+            || item_id.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err(CoreError::validation(
+                "onepassword_invalid_item",
+                "1Password itemId must be a non-empty identifier and cannot start with '-'",
+            ));
+        }
+        if !vault_id.is_empty()
+            && (vault_id.starts_with('-') || vault_id.bytes().any(|b| b < 0x20 || b == 0x7f))
+        {
+            return Err(CoreError::validation(
+                "onepassword_invalid_vault",
+                "1Password vaultId cannot start with '-' or contain control characters",
+            ));
+        }
+
+        let item = match &self.backend {
+            OnePasswordBackend::ServiceAccountCli { .. } => {
+                let mut args = vec!["item", "get", item_id, "--format", "json"];
+                if !vault_id.is_empty() {
+                    args.push("--vault");
+                    args.push(vault_id);
+                }
+                self.run_op_json(&args).await?
+            }
+            OnePasswordBackend::ConnectRest { host, token, http } => {
+                if vault_id.is_empty() {
+                    return Err(CoreError::validation(
+                        "onepassword_vault_required",
+                        "1Password Connect requires vaultId",
+                    ));
+                }
+                const PATH_SEG_SET: &percent_encoding::AsciiSet =
+                    &percent_encoding::NON_ALPHANUMERIC
+                        .remove(b'-')
+                        .remove(b'_')
+                        .remove(b'.')
+                        .remove(b'~');
+                let url = format!(
+                    "{}/v1/vaults/{}/items/{}",
+                    host.trim_end_matches('/'),
+                    percent_encoding::utf8_percent_encode(vault_id, PATH_SEG_SET),
+                    percent_encoding::utf8_percent_encode(item_id, PATH_SEG_SET)
+                );
+                let resp = http
+                    .get(&url)
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        CoreError::unavailable(
+                            "onepassword_upstream_error",
+                            redact_text(&e.to_string(), &[token.as_str()]),
+                        )
+                    })?;
+                if !resp.status().is_success() {
+                    return Err(CoreError::not_found(
+                        "onepassword_item_not_found",
+                        format!("1Password item '{item_id}' returned {}", resp.status()),
+                    ));
+                }
+                resp.json::<Value>().await.map_err(|e| {
+                    CoreError::unavailable(
+                        "onepassword_upstream_error",
+                        format!("Invalid 1Password item JSON: {e}"),
+                    )
+                })?
+            }
+        };
+
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let resolved_vault_id = item
+            .get("vault")
+            .and_then(|v| v.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or(vault_id)
+            .to_owned();
+        let vault_name = item
+            .get("vault")
+            .and_then(|v| v.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mut uris = Vec::new();
+        let mut hostnames = Vec::new();
+        if let Some(urls) = item.get("urls").and_then(Value::as_array) {
+            for u in urls {
+                if let Some(href) = u
+                    .get("href")
+                    .or_else(|| u.get("url"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(h) = extract_normalized_hostname(href)
+                        && !hostnames.contains(&h)
+                    {
+                        hostnames.push(h);
+                    }
+                    uris.push(href.to_owned());
+                }
+            }
+        }
+
+        Ok(OnePasswordLoginItemMeta {
+            item_id: item_id.to_owned(),
+            vault_id: resolved_vault_id,
+            vault_name,
+            title,
+            uris,
+            hostnames,
+        })
+    }
+
     /// Fetch a single approved Login field (`username`, `password`, or `totp`) from 1Password.
     pub async fn fetch_approved_login_field(
         &self,

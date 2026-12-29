@@ -7500,12 +7500,6 @@ pub async fn post_internal_tool_call(
                     "Credential listings are available only to the user-facing agent or computerUse subagent",
                 ));
             }
-            if is_background_automation_origin(effective_origin.as_deref()) {
-                return Err(ApiError::forbidden(
-                    "credential_tool_forbidden",
-                    "Background automation runs cannot list saved credentials",
-                ));
-            }
             let cred_auth = crate::auth::AuthContext {
                 user_id: bot.owner_user_id.clone(),
                 username: None,
@@ -7537,8 +7531,26 @@ pub async fn post_internal_tool_call(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let out = crate::plugins::drafts_and_bitwarden::list_credentials_core(
-                &state, &cred_auth, site, query, provider,
+            if is_background_automation_origin(effective_origin.as_deref()) {
+                if effective_origin.as_deref() == Some("routine") {
+                    let out = crate::plugins::drafts_and_bitwarden::list_routine_granted_credentials_core(
+                        &state, &cred_auth, bot.id, site, query, provider,
+                    )
+                    .await?;
+                    return Ok(Json(out));
+                }
+                return Err(ApiError::forbidden(
+                    "credential_tool_forbidden",
+                    "Background automation runs cannot list saved credentials",
+                ));
+            }
+            let out = crate::plugins::drafts_and_bitwarden::list_credentials_core_for_bot(
+                &state,
+                &cred_auth,
+                Some(bot.id),
+                site,
+                query,
+                provider,
             )
             .await?;
             Ok(Json(out))
@@ -7684,11 +7696,24 @@ pub async fn post_internal_tool_call(
                     "Credential reads are available only to the user-facing agent or computerUse subagent",
                 ));
             }
-            if is_background_automation_origin(effective_origin.as_deref()) {
+            let is_bg = is_background_automation_origin(effective_origin.as_deref());
+            let is_routine_bg = is_bg && effective_origin.as_deref() == Some("routine");
+            if is_bg && !is_routine_bg {
                 return Err(ApiError::forbidden(
                     "credential_tool_forbidden",
                     "Background automation runs cannot read credentials",
                 ));
+            }
+            if is_routine_bg {
+                let has_grants = botseat_db::Spec010PluginRepo::new(state.pool.clone())
+                    .has_active_routine_credential_grants(&bot.owner_user_id, bot.id)
+                    .await?;
+                if !has_grants {
+                    return Err(ApiError::forbidden(
+                        "credential_tool_forbidden",
+                        "Background automation runs cannot read credentials without pre-authorized routine grants",
+                    ));
+                }
             }
             let conn_id_str = req
                 .arguments
@@ -7774,19 +7799,74 @@ pub async fn post_internal_tool_call(
                     .map(|s| s.trim().to_owned())
                     .unwrap_or_default(),
                 read_lease_digest: String::new(),
+                target_hostname: req
+                    .arguments
+                    .get("targetHostname")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
                 bot_id: Some(bot.id),
                 // Interactive approvals are typically requested in Turn 1 (run_1) and consumed
                 // after owner approval in Turn 2 (run_2); scope is enforced by owner_user_id,
                 // bot_id, connection_id, item_id, approval_id/task_scope_id, TTL, and single-use.
                 run_id: None,
             };
-            // Internal authenticated worker calls verify PG17 approval (which already requires non-empty
-            // owner-stamped read_lease_digest) and consume only the requested field(s) so multi-field
-            // approvals (e.g. ["username", "password"]) can be read cleanly across calls or in one batch.
-            let out = crate::plugins::drafts_and_bitwarden::read_credential_core(
+            if is_routine_bg {
+                let out =
+                    crate::plugins::drafts_and_bitwarden::read_credential_via_routine_grant_core(
+                        &state, &cred_auth, bot.id, body, req.run_id,
+                    )
+                    .await?;
+                return Ok(Json(out));
+            }
+            // Internal authenticated worker calls first verify a single-use PG17 approval (if one
+            // exists), and if no fresh single-use approval is available, seamlessly fall back to an
+            // active short-term or permanent `allow_in_chat` grant for this exact bot/item/host/fields.
+            let body_for_grant = crate::plugins::drafts_and_bitwarden::BitwardenReadRequest {
+                connection_id: body.connection_id,
+                item_id: body.item_id.clone(),
+                vault_id: body.vault_id.clone(),
+                field: body.field.clone(),
+                fields: body.fields.clone(),
+                approval_id: None,
+                task_scope_id: String::new(),
+                read_lease_digest: String::new(),
+                target_hostname: body.target_hostname.clone(),
+                bot_id: body.bot_id,
+                run_id: body.run_id,
+            };
+            let out = match crate::plugins::drafts_and_bitwarden::read_credential_core(
                 &state, &cred_auth, body, false, false, req.run_id,
             )
-            .await?;
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let err_code = match &err {
+                        ApiError::Core(c) => c.code(),
+                        ApiError::Custom { code, .. } => code.as_str(),
+                        ApiError::RangeNotSatisfiable { .. } => "",
+                    };
+                    let is_approval_err = matches!(
+                        err_code,
+                        "bitwarden_approval_required" | "bitwarden_approval_expired"
+                    );
+                    if is_approval_err {
+                        crate::plugins::drafts_and_bitwarden::read_credential_via_grant_core(
+                            &state,
+                            &cred_auth,
+                            bot.id,
+                            body_for_grant,
+                            req.run_id,
+                            false,
+                        )
+                        .await
+                        .map_err(|_| err)?
+                    } else {
+                        return Err(err);
+                    }
+                }
+            };
             Ok(Json(out))
         }
 
