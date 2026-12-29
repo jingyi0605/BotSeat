@@ -212,6 +212,8 @@ void main() {
       expect(byKey('bot-thinking-slot'), findsOneWidget);
       expect(byKey('bot-thinking-open'), findsOneWidget);
       expect(find.descendant(of: byKey('bot-thinking-slot'), matching: find.text('正在搜索网络')), findsOneWidget);
+      expect(find.descendant(of: byKey('bot-thinking-slot'), matching: find.byType(BotAvatar)), findsOneWidget);
+      expect(find.descendant(of: byKey('bot-thinking-slot'), matching: find.byType(ActivePulseRing)), findsNothing);
       final slotBottom = tester.getBottomLeft(byKey('bot-thinking-slot')).dy;
       final composerTop = tester.getTopLeft(byKey('chat-composer-surface')).dy;
       expect(slotBottom, lessThanOrEqualTo(composerTop + 16));
