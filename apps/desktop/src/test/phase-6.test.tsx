@@ -124,6 +124,16 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
       syncMobileViewportMetrics();
       expect(document.documentElement.style.getPropertyValue("--app-vh")).toBe("100dvh");
       expect(document.documentElement.style.getPropertyValue("--keyboard-inset")).toBe("0px");
+
+      // Without an active soft keyboard (e.g. desktop window resize), stay on CSS `100dvh`
+      // so `.bs-app-viewport` never lags behind a frozen pixel height.
+      Object.defineProperty(window, "visualViewport", {
+        value: { height: 844, offsetTop: 0, scale: 1 },
+        configurable: true,
+      });
+      syncMobileViewportMetrics();
+      expect(document.documentElement.style.getPropertyValue("--app-vh")).toBe("100dvh");
+      expect(document.documentElement.style.getPropertyValue("--keyboard-inset")).toBe("0px");
     } finally {
       if (origInnerHeight) Object.defineProperty(window, "innerHeight", origInnerHeight);
       if (origVv) {
