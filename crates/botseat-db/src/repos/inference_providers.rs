@@ -1,6 +1,7 @@
 //! Repository for `inference_providers` with AES-256-GCM credentials and active-provider delete guard.
 
 use botseat_core::enums::SettingsNamespace;
+use botseat_core::inference::{InferenceApiFormat, find_builtin_provider, provider_template_id};
 use botseat_core::models::InferenceProvider;
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -258,7 +259,7 @@ impl InferenceProviderRepo {
 }
 
 fn row_to_provider(row: &sqlx::postgres::PgRow) -> Result<InferenceProvider, DbError> {
-    Ok(InferenceProvider {
+    let mut provider = InferenceProvider {
         id: row.try_get("id")?,
         display_name: row.try_get("display_name")?,
         api_format: row.try_get("api_format")?,
@@ -270,5 +271,137 @@ fn row_to_provider(row: &sqlx::postgres::PgRow) -> Result<InferenceProvider, DbE
         enabled: row.try_get("enabled")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
+    };
+    repair_legacy_provider_routing(&mut provider);
+    Ok(provider)
+}
+
+fn first_model_string_field<'a>(models_json: &'a Value, key: &str) -> Option<&'a str> {
+    models_json.as_array()?.iter().find_map(|m| {
+        m.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     })
+}
+
+/// Normalize legacy PI Agent migrated provider rows whose `api_format` or `base_url` were left
+/// defaulted (`openai-completions` / empty `base_url`, or `openai-codex` with `openai-responses`).
+fn repair_legacy_provider_routing(provider: &mut InferenceProvider) {
+    let template_id = provider_template_id(&provider.id);
+    let builtin = find_builtin_provider(template_id);
+    let empty_base_url = provider.base_url.trim().is_empty();
+
+    if empty_base_url
+        && let Some(url) = builtin
+            .map(|b| b.base_url)
+            .or_else(|| first_model_string_field(&provider.models_json, "baseUrl"))
+    {
+        provider.base_url = url.to_owned();
+    }
+
+    if let Some(spec) = builtin {
+        let default_api = spec.default_api.as_str();
+        let broken_google_ultra =
+            spec.id == "google-ai-ultra" && provider.api_format == "openai-completions";
+        let broken_codex = spec.id == "openai-codex"
+            && (provider.api_format == "openai-responses"
+                || (empty_base_url && provider.api_format == "openai-completions"));
+        let broken_empty_builtin = empty_base_url
+            && provider.api_format == "openai-completions"
+            && default_api != "openai-completions";
+
+        if broken_google_ultra || broken_codex || broken_empty_builtin {
+            provider.api_format = default_api.to_owned();
+        }
+
+        if provider.id == spec.id
+            && provider.is_custom
+            && (empty_base_url || broken_google_ultra || broken_codex)
+        {
+            provider.is_custom = false;
+            if provider.display_name == provider.id {
+                provider.display_name = spec.display_name.to_owned();
+            }
+        }
+    } else if empty_base_url
+        && provider.api_format == "openai-completions"
+        && let Some(model_api) = first_model_string_field(&provider.models_json, "api")
+        && InferenceApiFormat::parse(model_api).is_ok()
+    {
+        provider.api_format = model_api.to_owned();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use serde_json::json;
+
+    #[test]
+    fn repairs_legacy_migrated_google_ai_ultra_and_codex_rows() {
+        let now = Utc::now();
+        let mut ultra = InferenceProvider {
+            id: "google-ai-ultra".to_owned(),
+            display_name: "google-ai-ultra".to_owned(),
+            api_format: "openai-completions".to_owned(),
+            base_url: String::new(),
+            auth_kind: "oauth".to_owned(),
+            credentials_enc: None,
+            models_json: json!([{
+                "id": "gemini-4-hydrogen",
+                "api": "google-interactions",
+                "baseUrl": "https://generativelanguage.googleapis.com/v1beta"
+            }]),
+            is_custom: true,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        repair_legacy_provider_routing(&mut ultra);
+        assert_eq!(ultra.display_name, "Google AI Ultra");
+        assert_eq!(ultra.api_format, "google-interactions");
+        assert_eq!(ultra.base_url, "https://generativelanguage.googleapis.com");
+        assert!(!ultra.is_custom);
+
+        let mut codex = InferenceProvider {
+            id: "openai-codex".to_owned(),
+            display_name: "OpenAI Codex".to_owned(),
+            api_format: "openai-responses".to_owned(),
+            base_url: "https://chatgpt.com/backend-api/codex".to_owned(),
+            auth_kind: "oauth".to_owned(),
+            credentials_enc: None,
+            models_json: json!([]),
+            is_custom: false,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        repair_legacy_provider_routing(&mut codex);
+        assert_eq!(codex.api_format, "openai-codex-responses");
+        assert_eq!(codex.base_url, "https://chatgpt.com/backend-api/codex");
+
+        let mut custom = InferenceProvider {
+            id: "my-custom".to_owned(),
+            display_name: "My Custom".to_owned(),
+            api_format: "openai-completions".to_owned(),
+            base_url: String::new(),
+            auth_kind: "api_key".to_owned(),
+            credentials_enc: None,
+            models_json: json!([{
+                "id": "m1",
+                "api": "anthropic-messages",
+                "baseUrl": "https://custom.example/anthropic"
+            }]),
+            is_custom: true,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        repair_legacy_provider_routing(&mut custom);
+        assert_eq!(custom.api_format, "anthropic-messages");
+        assert_eq!(custom.base_url, "https://custom.example/anthropic");
+        assert!(custom.is_custom);
+    }
 }
