@@ -36,7 +36,7 @@ TMP_HEALTH="/tmp/botseat_smoke_health_${SUFFIX}.json"
 TMP_STUB_DIR="/tmp/botseat_smoke_bridge_stub_${SUFFIX}"
 
 cleanup() {
-  docker rm -f "$C_PERS" "$C_BRIDGE" "$C_NONE" "$C_ENT" "$C_EXTPG" >/dev/null 2>&1 || true
+  docker rm -fv "$C_PERS" "$C_BRIDGE" "$C_NONE" "$C_ENT" "$C_EXTPG" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   docker volume rm "$VOL_PG" "$VOL_BRIDGE" "$VOL_NONE" "$VOL_FC" >/dev/null 2>&1 || true
   docker rmi -f "$IMG" >/dev/null 2>&1 || true
@@ -256,6 +256,7 @@ echo "Files in /data/postgres after Fail-Closed: ${FC_FILES}"
 echo "=== [7/8] Enterprise External PG17 Mode (0 Embedded PG & 0 pi-model-bridge/bun Processes) ==="
 docker network create "$NET" >/dev/null
 docker run -d --name "$C_EXTPG" --network "$NET" \
+  --tmpfs /var/lib/postgresql/data \
   -e POSTGRES_USER=extuser -e POSTGRES_PASSWORD=extpass -e POSTGRES_DB=extdb \
   postgres:17-alpine >/dev/null
 

@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/../apps/desktop"
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR/apps/desktop"
+
+if [[ "${BOTSEAT_AUTO_PRUNE_TARGET:-1}" != "0" ]] && command -v node >/dev/null 2>&1 && [[ -f "$ROOT_DIR/scripts/prune-target.mjs" ]]; then
+  (cd "$ROOT_DIR" && node scripts/prune-target.mjs --quiet >/dev/null 2>&1 || true) &
+fi
 
 export VITE_DEV_API_PROXY=http://127.0.0.1:8985
 case "${1:-}" in

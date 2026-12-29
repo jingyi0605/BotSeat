@@ -10,7 +10,7 @@ CONTAINER_NAME="botseat-pg17-test-$$-$(date +%s)"
 START_TS=$(date +%s)
 
 cleanup() {
-  docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  docker rm -fv "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   if [[ "${BOTSEAT_AUTO_PRUNE_TARGET:-1}" != "0" ]] && command -v node >/dev/null 2>&1 && [[ -f "scripts/prune-target.mjs" ]]; then
     node scripts/prune-target.mjs --quiet || true
   fi
@@ -20,6 +20,7 @@ trap cleanup EXIT INT TERM
 echo "[test-db] Starting ephemeral PostgreSQL 17 container (${CONTAINER_NAME})..."
 docker run -d --rm \
   --name "${CONTAINER_NAME}" \
+  --tmpfs /var/lib/postgresql/data \
   -e "POSTGRES_USER=${DB_USER}" \
   -e "POSTGRES_PASSWORD=${DB_PASS}" \
   -e "POSTGRES_DB=${DB_NAME}" \
