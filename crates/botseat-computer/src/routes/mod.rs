@@ -1805,6 +1805,58 @@ async fn get_screen_stream(
         .into_response()
 }
 
+fn parse_screen_action_batch(raw_body: Value) -> Result<Vec<ScreenActionRequest>, CoreError> {
+    if let Some(arr) = raw_body.get("actions").and_then(|v| v.as_array()) {
+        let shared_control: Option<crate::screen::actions::ControlCredential> = raw_body
+            .get("control")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok());
+        let mut list = Vec::with_capacity(arr.len());
+        for item in arr {
+            let mut req: ScreenActionRequest =
+                serde_json::from_value(item.clone()).map_err(|e| {
+                    CoreError::validation(
+                        "invalid_screen_action",
+                        format!("Invalid action payload in batch: {e}"),
+                    )
+                })?;
+            if req.control.is_none() {
+                req.control = shared_control.clone();
+            }
+            list.push(req);
+        }
+        return Ok(list);
+    }
+
+    let then_items = raw_body
+        .get("then")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let primary: ScreenActionRequest = serde_json::from_value(raw_body).map_err(|e| {
+        CoreError::validation(
+            "invalid_screen_action",
+            format!("Invalid screen action payload: {e}"),
+        )
+    })?;
+    let shared_control = primary.control.clone();
+    let mut list = Vec::with_capacity(1 + then_items.len());
+    list.push(primary);
+    for item in then_items {
+        let mut req: ScreenActionRequest = serde_json::from_value(item).map_err(|e| {
+            CoreError::validation(
+                "invalid_screen_action",
+                format!("Invalid action payload in 'then' chain: {e}"),
+            )
+        })?;
+        if req.control.is_none() {
+            req.control = shared_control.clone();
+        }
+        list.push(req);
+    }
+    Ok(list)
+}
+
 async fn post_screen_actions(
     State(state): State<ComputerAppState>,
     Path(bot_id): Path<String>,
@@ -1815,40 +1867,10 @@ async fn post_screen_actions(
         return core_error_response(e);
     }
 
-    let batch_requests: Vec<ScreenActionRequest> =
-        if let Some(arr) = raw_body.get("actions").and_then(|v| v.as_array()) {
-            let shared_control: Option<crate::screen::actions::ControlCredential> = raw_body
-                .get("control")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok());
-            let mut list = Vec::with_capacity(arr.len());
-            for item in arr {
-                let mut req: ScreenActionRequest = match serde_json::from_value(item.clone()) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return core_error_response(CoreError::validation(
-                            "invalid_screen_action",
-                            format!("Invalid action payload in batch: {e}"),
-                        ));
-                    }
-                };
-                if req.control.is_none() {
-                    req.control = shared_control.clone();
-                }
-                list.push(req);
-            }
-            list
-        } else {
-            match serde_json::from_value::<ScreenActionRequest>(raw_body) {
-                Ok(r) => vec![r],
-                Err(e) => {
-                    return core_error_response(CoreError::validation(
-                        "invalid_screen_action",
-                        format!("Invalid screen action payload: {e}"),
-                    ));
-                }
-            }
-        };
+    let batch_requests = match parse_screen_action_batch(raw_body) {
+        Ok(list) => list,
+        Err(e) => return core_error_response(e),
+    };
 
     let is_agent = batch_requests.iter().all(|r| r.control.is_none());
     if is_agent && state.screens.is_agent_paused(&bot_id) {
@@ -2616,5 +2638,34 @@ mod archive_security_tests {
             fs::read_to_string(dest.join("fresh.txt")).unwrap(),
             "new-content"
         );
+    }
+
+    #[test]
+    fn parse_screen_action_batch_expands_then_chain_and_actions_array() {
+        let chained = parse_screen_action_batch(json!({
+            "action": "click",
+            "x": 400,
+            "y": 300,
+            "then": [
+                { "action": "type", "text": "hello" },
+                { "action": "key", "key": "Return" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(chained.len(), 3);
+        assert_eq!(chained[0].action, "click");
+        assert_eq!(chained[1].action, "type");
+        assert_eq!(chained[1].text.as_deref(), Some("hello"));
+        assert_eq!(chained[2].action, "key");
+
+        let batch = parse_screen_action_batch(json!({
+            "actions": [
+                { "action": "type", "text": "pw" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].action, "type");
+        assert_eq!(batch[0].text.as_deref(), Some("pw"));
     }
 }
