@@ -1850,7 +1850,7 @@ impl Spec005ChatRepo {
                         "secretName": name,
                         "replacePrompt": true,
                         "prompt": format!(
-                            "<system_reminder>\nThe user has securely submitted secret `{name}` via the encrypted secret card. Its value is encrypted in process secrets (never shown in chat or logs) and is automatically injected as environment variable `${name}` in your sandbox `Shell` commands. Do not ask the user for `{name}` again and never print or echo its plaintext value; continue your task directly using `${name}`.\n</system_reminder>"
+                            "<system_reminder>\nThe user has securely submitted secret `{name}` via the encrypted secret card. Its value is encrypted in process secrets (never shown in chat or logs) and is automatically injected as environment variable `${name}` in your sandbox `Shell` commands, and can also be passed verbatim as `${name}` (or `$BOTSEAT_SECRET_{name}`) to `browser_type.text`, `browser_fill_form.fields[].value`, or `Computer(action=\"type\").text` for zero-plaintext host fill. Do not ask the user for `{name}` again and never print or echo its plaintext value; continue your task directly using `${name}`.\n</system_reminder>"
                         ),
                     }),
                 );

@@ -1002,49 +1002,43 @@ impl CustomToolHandler for ChannelSendToUserHandler {
             ));
         }
 
-        // Spec 010.4: Secure browser-fill resolution for `browser_type` & `browser_fill_form`.
-        // Plaintext exists ONLY in memory between `botseat-server` -> `botseat-computer` CDP
-        // and is redacted from all outputs/errors; the original opaque reference stays in
-        // `messages`, `run_items`, `event_log`, and `modelReplayLog`.
-        if matches!(tool_name, "browser_type" | "browser_fill_form")
-            && contains_credential_reference_value(args)
-        {
-            let Some(handle) = sandbox_handle else {
-                return Err(CoreError::unavailable(
-                    "sandbox_unavailable",
-                    format!("{tool_name} requires an active cloud computer sandbox"),
-                ));
-            };
-            let Some(client) = &self.internal_client else {
-                return Err(CoreError::unavailable(
-                    "internal_tools_unconfigured",
-                    "Internal server URL is not configured to resolve secure-fill credential references",
-                ));
-            };
-            return self
-                .handle_secure_browser_fill(tool_name, args, cfg, sandbox, handle, client)
-                .await
-                .map(Some);
+        // Block explicit process-secret fill markers ($BOTSEAT_SECRET_*) from browser_run_code or Shell.
+        if tool_name == "browser_run_code" && contains_explicit_process_secret_marker(args) {
+            return Err(CoreError::forbidden(
+                "process_secret_reference_forbidden",
+                "Process secret references ($BOTSEAT_SECRET_*) are forbidden in browser_run_code; pass $ENV_NAME or $BOTSEAT_SECRET_ENV_NAME verbatim to browser_type, browser_fill_form, or Computer type.",
+            ));
+        }
+        if tool_name == "Shell" && contains_explicit_process_secret_marker(args) {
+            return Err(CoreError::forbidden(
+                "process_secret_reference_forbidden",
+                "In Shell commands, reference saved process secrets directly via $ENV_NAME (do not use the $BOTSEAT_SECRET_ browser-fill prefix).",
+            ));
         }
 
-        // Spec 010.4: Secure desktop `Computer` type action resolution.
-        if tool_name == "Computer" && contains_credential_reference_value(args) {
-            let Some(handle) = sandbox_handle else {
-                return Err(CoreError::unavailable(
-                    "sandbox_unavailable",
-                    "Computer requires an active cloud computer sandbox",
-                ));
-            };
-            let Some(client) = &self.internal_client else {
-                return Err(CoreError::unavailable(
-                    "internal_tools_unconfigured",
-                    "Internal server URL is not configured to resolve secure-fill credential references",
-                ));
-            };
+        // Spec 010.4 + process_secrets zero-plaintext browser-fill resolution for `browser_type`
+        // & `browser_fill_form`. Plaintext exists ONLY in memory between `botseat-server` ->
+        // `botseat-computer` CDP and is redacted from all outputs/errors; the original reference
+        // stays in `messages`, `run_items`, `event_log`, and `modelReplayLog`.
+        if matches!(tool_name, "browser_type" | "browser_fill_form")
+            && (contains_credential_reference_value(args)
+                || contains_explicit_process_secret_marker(args)
+                || has_potential_process_secret_reference(tool_name, args))
+        {
             return self
-                .handle_secure_computer_type(args, cfg, sandbox, handle, client)
-                .await
-                .map(Some);
+                .handle_secure_browser_fill(tool_name, args, cfg, sandbox, sandbox_handle)
+                .await;
+        }
+
+        // Spec 010.4 + process_secrets zero-plaintext desktop `Computer` type action resolution.
+        if tool_name == "Computer"
+            && (contains_credential_reference_value(args)
+                || contains_explicit_process_secret_marker(args)
+                || has_potential_process_secret_reference(tool_name, args))
+        {
+            return self
+                .handle_secure_computer_type(args, cfg, sandbox, sandbox_handle)
+                .await;
         }
 
         if tool_name == "UpdateAvatar"
@@ -1802,6 +1796,31 @@ fn normalize_credential_reference(raw: &str) -> Option<String> {
     }
 }
 
+fn normalize_explicit_process_secret_reference(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = if let Some(s) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        s
+    } else if let Some(s) = trimmed.strip_prefix('$') {
+        s
+    } else {
+        return None;
+    };
+    let name = inner.strip_prefix("BOTSEAT_SECRET_")?;
+    botseat_core::chat::validate_process_secret_name(name).ok()
+}
+
+fn normalize_env_var_reference(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = if let Some(s) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        s
+    } else if let Some(s) = trimmed.strip_prefix('$') {
+        s
+    } else {
+        return None;
+    };
+    botseat_core::chat::validate_process_secret_name(inner).ok()
+}
+
 fn contains_credential_reference_value(value: &Value) -> bool {
     match value {
         Value::String(s) => {
@@ -1814,6 +1833,76 @@ fn contains_credential_reference_value(value: &Value) -> bool {
         Value::Object(map) => map.values().any(contains_credential_reference_value),
         _ => false,
     }
+}
+
+fn contains_explicit_process_secret_marker(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.contains("$BOTSEAT_SECRET_") || s.contains("${BOTSEAT_SECRET_"),
+        Value::Array(arr) => arr.iter().any(contains_explicit_process_secret_marker),
+        Value::Object(map) => map.values().any(contains_explicit_process_secret_marker),
+        _ => false,
+    }
+}
+
+fn is_potential_process_secret_str(raw: &str) -> bool {
+    normalize_explicit_process_secret_reference(raw).is_some()
+        || normalize_env_var_reference(raw).is_some()
+}
+
+fn has_potential_process_secret_reference(tool_name: &str, args: &Value) -> bool {
+    match tool_name {
+        "browser_type" => args
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(is_potential_process_secret_str),
+        "browser_fill_form" => args
+            .get("fields")
+            .and_then(Value::as_array)
+            .is_some_and(|fields| {
+                fields.iter().any(|f| {
+                    f.get("value")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_potential_process_secret_str)
+                })
+            }),
+        "Computer" => {
+            let check_action = |act: &Value| {
+                act.get("action").and_then(Value::as_str) == Some("type")
+                    && act
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_potential_process_secret_str)
+            };
+            if check_action(args) {
+                return true;
+            }
+            if args
+                .get("actions")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(check_action))
+            {
+                return true;
+            }
+            args.get("then")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(check_action))
+        }
+        _ => false,
+    }
+}
+
+fn zeroize_secret_vec(values: &mut Vec<String>) {
+    for v in values.iter_mut() {
+        botseat_plugins::connectors::bitwarden::zeroize_string(v);
+    }
+    values.clear();
+}
+
+fn zeroize_secret_map(map: &mut BTreeMap<String, String>) {
+    for v in map.values_mut() {
+        botseat_plugins::connectors::bitwarden::zeroize_string(v);
+    }
+    map.clear();
 }
 
 fn percent_encode_secret(input: &str, space_as_plus: bool, lowercase_hex: bool) -> String {
@@ -2082,105 +2171,245 @@ impl ChannelSendToUserHandler {
         args: &Value,
         cfg: &AgentTurnConfig,
         sandbox: &dyn SandboxExecutionDriver,
-        handle: &SandboxInstanceHandle,
-        client: &InternalToolsHttpClient,
-    ) -> Result<ToolExecutionOutput, CoreError> {
-        let mut refs: Vec<String> = Vec::new();
+        sandbox_handle: Option<&SandboxInstanceHandle>,
+    ) -> Result<Option<ToolExecutionOutput>, CoreError> {
+        let has_cred_marker = contains_credential_reference_value(args);
+        let has_explicit_secret_marker = contains_explicit_process_secret_marker(args);
+
+        let mut cred_refs: Vec<String> = Vec::new();
+        let mut explicit_secret_names: Vec<String> = Vec::new();
+        let mut candidate_env_names: Vec<String> = Vec::new();
+
+        let mut inspect_value = |raw: &str, field_hint: &str| -> Result<(), CoreError> {
+            if let Some(norm) = normalize_credential_reference(raw) {
+                if !cred_refs.contains(&norm) {
+                    cred_refs.push(norm);
+                }
+            } else if contains_credential_reference_value(&Value::String(raw.to_owned())) {
+                return Err(CoreError::forbidden(
+                    "credential_reference_invalid",
+                    format!(
+                        "Pass the exact $BOTSEAT_CREDENTIAL_* browserReference verbatim as {field_hint} without embedding or modifying it"
+                    ),
+                ));
+            } else if let Some(name) = normalize_explicit_process_secret_reference(raw) {
+                if !explicit_secret_names.contains(&name) {
+                    explicit_secret_names.push(name);
+                }
+            } else if contains_explicit_process_secret_marker(&Value::String(raw.to_owned())) {
+                return Err(CoreError::forbidden(
+                    "process_secret_reference_invalid",
+                    format!(
+                        "Pass the exact $ENV_NAME or $BOTSEAT_SECRET_ENV_NAME verbatim as {field_hint} without embedding or modifying it"
+                    ),
+                ));
+            } else if let Some(name) = normalize_env_var_reference(raw)
+                && !candidate_env_names.contains(&name)
+            {
+                candidate_env_names.push(name);
+            }
+            Ok(())
+        };
+
         if tool_name == "browser_type"
             && let Some(text) = args.get("text").and_then(Value::as_str)
         {
-            if let Some(norm) = normalize_credential_reference(text) {
-                refs.push(norm);
-            } else if contains_credential_reference_value(&Value::String(text.to_owned())) {
-                return Err(CoreError::forbidden(
-                    "credential_reference_invalid",
-                    "Pass the exact $BOTSEAT_CREDENTIAL_* browserReference verbatim as browser_type.text without embedding or modifying it",
-                ));
-            }
+            inspect_value(text, "browser_type.text")?;
         } else if tool_name == "browser_fill_form"
             && let Some(fields) = args.get("fields").and_then(Value::as_array)
         {
             for field in fields {
                 if let Some(val) = field.get("value").and_then(Value::as_str) {
-                    if let Some(norm) = normalize_credential_reference(val) {
-                        if !refs.contains(&norm) {
-                            refs.push(norm);
-                        }
-                    } else if contains_credential_reference_value(&Value::String(val.to_owned())) {
-                        return Err(CoreError::forbidden(
-                            "credential_reference_invalid",
-                            "Pass each $BOTSEAT_CREDENTIAL_* browserReference verbatim as browser_fill_form.fields[].value without embedding or modifying it",
-                        ));
-                    }
+                    inspect_value(val, "browser_fill_form.fields[].value")?;
                 }
             }
         }
 
-        if refs.is_empty() {
+        if has_cred_marker && cred_refs.is_empty() {
             return Err(CoreError::forbidden(
                 "credential_reference_invalid",
                 "Credential references are only supported in browser_type.text and browser_fill_form.fields[].value",
             ));
         }
+        if has_explicit_secret_marker && explicit_secret_names.is_empty() {
+            return Err(CoreError::forbidden(
+                "process_secret_reference_invalid",
+                "Process secret references ($BOTSEAT_SECRET_*) are only supported in browser_type.text and browser_fill_form.fields[].value",
+            ));
+        }
 
-        let resolved_map = client
-            .resolve_secure_fill(
-                self.internal_ctx.bot_id,
-                self.internal_ctx.run_id,
-                &refs,
-                true,
-            )
-            .await?;
-        for r in &refs {
-            if !resolved_map.contains_key(r) {
-                return Err(CoreError::forbidden(
-                    "credential_reference_expired",
-                    "Credential reference is unavailable, expired, already used, or does not belong to this bot/turn",
-                ));
+        // Resolve process_secrets in memory if explicit markers or candidate $ENV_NAME tokens appear.
+        let mut process_env: BTreeMap<String, String> = BTreeMap::new();
+        let mut matched_secret_names: Vec<String> = Vec::new();
+        if !explicit_secret_names.is_empty() || !candidate_env_names.is_empty() {
+            match &self.internal_client {
+                Some(client) => match client.read_process_secrets(&self.internal_ctx).await {
+                    Ok(env) => {
+                        process_env = env;
+                    }
+                    Err(err) => {
+                        if !explicit_secret_names.is_empty() {
+                            return Err(err);
+                        }
+                        tracing::warn!(
+                            bot_id = %self.internal_ctx.bot_id,
+                            error = %err,
+                            "Failed loading process secrets while checking browser fill env references"
+                        );
+                    }
+                },
+                None => {
+                    if !explicit_secret_names.is_empty() {
+                        return Err(CoreError::unavailable(
+                            "internal_tools_unconfigured",
+                            "Internal server URL is not configured to resolve process secret references",
+                        ));
+                    }
+                }
+            }
+            for name in &explicit_secret_names {
+                if !process_env.contains_key(name) {
+                    zeroize_secret_map(&mut process_env);
+                    return Err(CoreError::forbidden(
+                        "process_secret_not_found",
+                        format!(
+                            "Process secret '{name}' is not stored for this bot; request it via a secret card before filling"
+                        ),
+                    ));
+                }
+                if !matched_secret_names.contains(name) {
+                    matched_secret_names.push(name.clone());
+                }
+            }
+            for name in &candidate_env_names {
+                if process_env.contains_key(name) && !matched_secret_names.contains(name) {
+                    matched_secret_names.push(name.clone());
+                }
             }
         }
 
-        // Verify all references have a non-empty target hostname and agree on it (fail closed)
-        let mut expected_hostname: Option<String> = None;
+        // If no credential lease and no stored process_secret matched (e.g. literal "$USD"),
+        // fall through to normal browser tool execution without interfering.
+        if cred_refs.is_empty() && matched_secret_names.is_empty() {
+            zeroize_secret_map(&mut process_env);
+            return Ok(None);
+        }
+
+        let Some(handle) = sandbox_handle else {
+            zeroize_secret_map(&mut process_env);
+            return Err(CoreError::unavailable(
+                "sandbox_unavailable",
+                format!("{tool_name} requires an active cloud computer sandbox"),
+            ));
+        };
+
         let mut secret_values: Vec<String> = Vec::new();
-        for entry in resolved_map.values() {
-            if !entry.value.is_empty() && !secret_values.contains(&entry.value) {
-                secret_values.push(entry.value.clone());
+        let mut expected_hostname: Option<String> = None;
+        let mut resolved_cred_map = std::collections::HashMap::new();
+
+        if !cred_refs.is_empty() {
+            let Some(client) = &self.internal_client else {
+                zeroize_secret_map(&mut process_env);
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to resolve secure-fill credential references",
+                ));
+            };
+            resolved_cred_map = match client
+                .resolve_secure_fill(
+                    self.internal_ctx.bot_id,
+                    self.internal_ctx.run_id,
+                    &cred_refs,
+                    true,
+                )
+                .await
+            {
+                Ok(m) => m,
+                Err(err) => {
+                    zeroize_secret_map(&mut process_env);
+                    return Err(err);
+                }
+            };
+            for r in &cred_refs {
+                if !resolved_cred_map.contains_key(r) {
+                    zeroize_secret_map(&mut process_env);
+                    return Err(CoreError::forbidden(
+                        "credential_reference_expired",
+                        "Credential reference is unavailable, expired, already used, or does not belong to this bot/turn",
+                    ));
+                }
             }
-            let h = entry.target_hostname.trim().to_ascii_lowercase();
-            if h.is_empty() {
+
+            // Verify all vault credential references have a non-empty target hostname and agree (fail closed).
+            for entry in resolved_cred_map.values() {
+                if !entry.value.is_empty() && !secret_values.contains(&entry.value) {
+                    secret_values.push(entry.value.clone());
+                }
+                let h = entry.target_hostname.trim().to_ascii_lowercase();
+                if h.is_empty() {
+                    zeroize_secret_map(&mut process_env);
+                    zeroize_secret_vec(&mut secret_values);
+                    return Err(CoreError::forbidden(
+                        "credential_hostname_missing",
+                        "Approved credential reference is missing a valid target hostname",
+                    ));
+                }
+                if let Some(ref prev) = expected_hostname {
+                    if prev != &h {
+                        zeroize_secret_map(&mut process_env);
+                        zeroize_secret_vec(&mut secret_values);
+                        return Err(CoreError::forbidden(
+                            "credential_hostname_mismatch",
+                            "Cannot combine credential references approved for different target hostnames in one browser call",
+                        ));
+                    }
+                } else {
+                    expected_hostname = Some(h);
+                }
+            }
+            if expected_hostname.is_none() {
+                zeroize_secret_map(&mut process_env);
+                zeroize_secret_vec(&mut secret_values);
                 return Err(CoreError::forbidden(
                     "credential_hostname_missing",
                     "Approved credential reference is missing a valid target hostname",
                 ));
             }
-            if let Some(ref prev) = expected_hostname {
-                if prev != &h {
-                    return Err(CoreError::forbidden(
-                        "credential_hostname_mismatch",
-                        "Cannot combine credential references approved for different target hostnames in one browser call",
-                    ));
-                }
-            } else {
-                expected_hostname = Some(h);
+        }
+
+        for name in &matched_secret_names {
+            if let Some(val) = process_env.get(name)
+                && !val.is_empty()
+                && !secret_values.contains(val)
+            {
+                secret_values.push(val.clone());
             }
         }
-        let expected_hostname = expected_hostname.ok_or_else(|| {
-            CoreError::forbidden(
-                "credential_hostname_missing",
-                "Approved credential reference is missing a valid target hostname",
-            )
-        })?;
+
+        let resolve_str = |raw: &str| -> Option<String> {
+            if let Some(norm) = normalize_credential_reference(raw)
+                && let Some(entry) = resolved_cred_map.get(&norm)
+            {
+                return Some(entry.value.clone());
+            }
+            if let Some(name) = normalize_explicit_process_secret_reference(raw)
+                .or_else(|| normalize_env_var_reference(raw))
+                && matched_secret_names.contains(&name)
+                && let Some(val) = process_env.get(&name)
+            {
+                return Some(val.clone());
+            }
+            None
+        };
 
         let _ = cfg;
         let mut resolved_args = args.clone();
         if let Some(obj) = resolved_args.as_object_mut() {
             if tool_name == "browser_type"
                 && let Some(text) = obj.get("text").and_then(Value::as_str).map(str::to_owned)
-                && let Some(norm) = normalize_credential_reference(&text)
-                && let Some(entry) = resolved_map.get(&norm)
+                && let Some(val) = resolve_str(&text)
             {
-                obj.insert("text".to_owned(), Value::String(entry.value.clone()));
+                obj.insert("text".to_owned(), Value::String(val));
             } else if tool_name == "browser_fill_form"
                 && let Some(fields) = obj.get_mut("fields").and_then(Value::as_array_mut)
             {
@@ -2188,37 +2417,48 @@ impl ChannelSendToUserHandler {
                     if let Some(fobj) = field.as_object_mut()
                         && let Some(val) =
                             fobj.get("value").and_then(Value::as_str).map(str::to_owned)
-                        && let Some(norm) = normalize_credential_reference(&val)
-                        && let Some(entry) = resolved_map.get(&norm)
+                        && let Some(resolved) = resolve_str(&val)
                     {
-                        fobj.insert("value".to_owned(), Value::String(entry.value.clone()));
+                        fobj.insert("value".to_owned(), Value::String(resolved));
                     }
                 }
             }
             obj.insert("__secretFill".to_owned(), Value::Bool(true));
             obj.insert(
+                "__secretFillKind".to_owned(),
+                Value::String(if !cred_refs.is_empty() {
+                    "credential".to_owned()
+                } else {
+                    "process_secret".to_owned()
+                }),
+            );
+            obj.insert(
                 "__secretValues".to_owned(),
                 Value::Array(secret_values.iter().cloned().map(Value::String).collect()),
             );
-            obj.insert(
-                "__expectedHostname".to_owned(),
-                Value::String(expected_hostname),
-            );
+            if let Some(expected) = expected_hostname {
+                obj.insert("__expectedHostname".to_owned(), Value::String(expected));
+            }
         }
 
-        match sandbox
+        let call_result = sandbox
             .browser_call(handle, tool_name, &resolved_args)
-            .await
-        {
+            .await;
+
+        let output = match call_result {
             Ok(out) => {
                 let safe = redact_credential_strings(&out.to_string(), &secret_values);
-                Ok(ToolExecutionOutput::text(safe))
+                Ok(Some(ToolExecutionOutput::text(safe)))
             }
             Err(err) => {
                 let safe_msg = redact_credential_strings(err.message(), &secret_values);
                 Err(CoreError::unavailable(err.code(), safe_msg))
             }
-        }
+        };
+
+        zeroize_secret_map(&mut process_env);
+        zeroize_secret_vec(&mut secret_values);
+        output
     }
 
     async fn handle_secure_computer_type(
@@ -2226,127 +2466,282 @@ impl ChannelSendToUserHandler {
         args: &Value,
         cfg: &AgentTurnConfig,
         sandbox: &dyn SandboxExecutionDriver,
-        handle: &SandboxInstanceHandle,
-        client: &InternalToolsHttpClient,
-    ) -> Result<ToolExecutionOutput, CoreError> {
-        let mut refs: Vec<String> = Vec::new();
+        sandbox_handle: Option<&SandboxInstanceHandle>,
+    ) -> Result<Option<ToolExecutionOutput>, CoreError> {
+        let has_cred_marker = contains_credential_reference_value(args);
+        let has_explicit_secret_marker = contains_explicit_process_secret_marker(args);
+
+        let mut cred_refs: Vec<String> = Vec::new();
+        let mut explicit_secret_names: Vec<String> = Vec::new();
+        let mut candidate_env_names: Vec<String> = Vec::new();
+
         let mut collect_from_action = |act: &Value| -> Result<(), CoreError> {
             if act.get("action").and_then(Value::as_str) == Some("type")
                 && let Some(text) = act.get("text").and_then(Value::as_str)
             {
                 if let Some(norm) = normalize_credential_reference(text) {
-                    if !refs.contains(&norm) {
-                        refs.push(norm);
+                    if !cred_refs.contains(&norm) {
+                        cred_refs.push(norm);
                     }
                 } else if contains_credential_reference_value(&Value::String(text.to_owned())) {
                     return Err(CoreError::forbidden(
                         "credential_reference_invalid",
                         "Pass the exact $BOTSEAT_CREDENTIAL_* reference verbatim as Computer type text",
                     ));
+                } else if let Some(name) = normalize_explicit_process_secret_reference(text) {
+                    if !explicit_secret_names.contains(&name) {
+                        explicit_secret_names.push(name);
+                    }
+                } else if contains_explicit_process_secret_marker(&Value::String(text.to_owned())) {
+                    return Err(CoreError::forbidden(
+                        "process_secret_reference_invalid",
+                        "Pass the exact $ENV_NAME or $BOTSEAT_SECRET_ENV_NAME verbatim as Computer type text",
+                    ));
+                } else if let Some(name) = normalize_env_var_reference(text)
+                    && !candidate_env_names.contains(&name)
+                {
+                    candidate_env_names.push(name);
                 }
             }
             Ok(())
         };
+
+        collect_from_action(args)?;
         if let Some(actions) = args.get("actions").and_then(Value::as_array) {
             for act in actions {
                 collect_from_action(act)?;
             }
-        } else {
-            collect_from_action(args)?;
         }
-        if refs.is_empty() {
+        if let Some(then_actions) = args.get("then").and_then(Value::as_array) {
+            for act in then_actions {
+                collect_from_action(act)?;
+            }
+        }
+
+        if has_cred_marker && cred_refs.is_empty() {
             return Err(CoreError::forbidden(
                 "credential_reference_invalid",
                 "Credential references in Computer are permitted only in 'type' action text",
             ));
         }
-
-        let resolved_map = client
-            .resolve_secure_fill(
-                self.internal_ctx.bot_id,
-                self.internal_ctx.run_id,
-                &refs,
-                true,
-            )
-            .await?;
-        for r in &refs {
-            if !resolved_map.contains_key(r) {
-                return Err(CoreError::forbidden(
-                    "credential_reference_expired",
-                    "Credential reference is unavailable, expired, already used, or does not belong to this bot/turn",
-                ));
-            }
+        if has_explicit_secret_marker && explicit_secret_names.is_empty() {
+            return Err(CoreError::forbidden(
+                "process_secret_reference_invalid",
+                "Process secret references ($BOTSEAT_SECRET_*) in Computer are permitted only in 'type' action text",
+            ));
         }
-        let mut expected_hostname: Option<String> = None;
-        let mut secret_values: Vec<String> = Vec::new();
-        for entry in resolved_map.values() {
-            if !entry.value.is_empty() && !secret_values.contains(&entry.value) {
-                secret_values.push(entry.value.clone());
+
+        let mut process_env: BTreeMap<String, String> = BTreeMap::new();
+        let mut matched_secret_names: Vec<String> = Vec::new();
+        if !explicit_secret_names.is_empty() || !candidate_env_names.is_empty() {
+            match &self.internal_client {
+                Some(client) => match client.read_process_secrets(&self.internal_ctx).await {
+                    Ok(env) => {
+                        process_env = env;
+                    }
+                    Err(err) => {
+                        if !explicit_secret_names.is_empty() {
+                            return Err(err);
+                        }
+                        tracing::warn!(
+                            bot_id = %self.internal_ctx.bot_id,
+                            error = %err,
+                            "Failed loading process secrets while checking Computer type env references"
+                        );
+                    }
+                },
+                None => {
+                    if !explicit_secret_names.is_empty() {
+                        return Err(CoreError::unavailable(
+                            "internal_tools_unconfigured",
+                            "Internal server URL is not configured to resolve process secret references",
+                        ));
+                    }
+                }
             }
-            let h = entry.target_hostname.trim().to_ascii_lowercase();
-            if h.is_empty() {
-                return Err(CoreError::forbidden(
-                    "credential_hostname_missing",
-                    "Approved credential reference is missing a valid target hostname",
-                ));
-            }
-            if let Some(ref prev) = expected_hostname {
-                if prev != &h {
+            for name in &explicit_secret_names {
+                if !process_env.contains_key(name) {
+                    zeroize_secret_map(&mut process_env);
                     return Err(CoreError::forbidden(
-                        "credential_hostname_mismatch",
-                        "Cannot combine credential references approved for different target hostnames in one Computer action",
+                        "process_secret_not_found",
+                        format!(
+                            "Process secret '{name}' is not stored for this bot; request it via a secret card before typing"
+                        ),
                     ));
                 }
-            } else {
-                expected_hostname = Some(h);
+                if !matched_secret_names.contains(name) {
+                    matched_secret_names.push(name.clone());
+                }
+            }
+            for name in &candidate_env_names {
+                if process_env.contains_key(name) && !matched_secret_names.contains(name) {
+                    matched_secret_names.push(name.clone());
+                }
             }
         }
-        let expected = expected_hostname.ok_or_else(|| {
-            CoreError::forbidden(
-                "credential_hostname_missing",
-                "Approved credential reference is missing a valid target hostname",
-            )
-        })?;
-        // Fail-closed hostname verification: prevent bypassing browser_fill_form's hostname gate
-        // by passing the same credential reference to desktop `Computer(action="type")`.
-        {
-            let probe = sandbox
-                .browser_call(
-                    handle,
-                    "browser_run_code",
-                    &serde_json::json!({
-                        "code": "(location && location.hostname) ? String(location.hostname) : ''"
-                    }),
+
+        if cred_refs.is_empty() && matched_secret_names.is_empty() {
+            zeroize_secret_map(&mut process_env);
+            return Ok(None);
+        }
+
+        let Some(handle) = sandbox_handle else {
+            zeroize_secret_map(&mut process_env);
+            return Err(CoreError::unavailable(
+                "sandbox_unavailable",
+                "Computer requires an active cloud computer sandbox",
+            ));
+        };
+
+        let mut secret_values: Vec<String> = Vec::new();
+        let mut resolved_cred_map = std::collections::HashMap::new();
+
+        if !cred_refs.is_empty() {
+            let Some(client) = &self.internal_client else {
+                zeroize_secret_map(&mut process_env);
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to resolve secure-fill credential references",
+                ));
+            };
+            resolved_cred_map = match client
+                .resolve_secure_fill(
+                    self.internal_ctx.bot_id,
+                    self.internal_ctx.run_id,
+                    &cred_refs,
+                    true,
                 )
                 .await
-                .map_err(|_| {
-                    CoreError::forbidden(
+            {
+                Ok(m) => m,
+                Err(err) => {
+                    zeroize_secret_map(&mut process_env);
+                    return Err(err);
+                }
+            };
+            for r in &cred_refs {
+                if !resolved_cred_map.contains_key(r) {
+                    zeroize_secret_map(&mut process_env);
+                    return Err(CoreError::forbidden(
+                        "credential_reference_expired",
+                        "Credential reference is unavailable, expired, already used, or does not belong to this bot/turn",
+                    ));
+                }
+            }
+            let mut expected_hostname: Option<String> = None;
+            for entry in resolved_cred_map.values() {
+                if !entry.value.is_empty() && !secret_values.contains(&entry.value) {
+                    secret_values.push(entry.value.clone());
+                }
+                let h = entry.target_hostname.trim().to_ascii_lowercase();
+                if h.is_empty() {
+                    zeroize_secret_map(&mut process_env);
+                    zeroize_secret_vec(&mut secret_values);
+                    return Err(CoreError::forbidden(
+                        "credential_hostname_missing",
+                        "Approved credential reference is missing a valid target hostname",
+                    ));
+                }
+                if let Some(ref prev) = expected_hostname {
+                    if prev != &h {
+                        zeroize_secret_map(&mut process_env);
+                        zeroize_secret_vec(&mut secret_values);
+                        return Err(CoreError::forbidden(
+                            "credential_hostname_mismatch",
+                            "Cannot combine credential references approved for different target hostnames in one Computer action",
+                        ));
+                    }
+                } else {
+                    expected_hostname = Some(h);
+                }
+            }
+            let expected = match expected_hostname {
+                Some(h) => h,
+                None => {
+                    zeroize_secret_map(&mut process_env);
+                    zeroize_secret_vec(&mut secret_values);
+                    return Err(CoreError::forbidden(
+                        "credential_hostname_missing",
+                        "Approved credential reference is missing a valid target hostname",
+                    ));
+                }
+            };
+            // Fail-closed hostname verification: prevent bypassing browser_fill_form's hostname gate
+            // by passing the same credential reference to desktop `Computer(action="type")`.
+            {
+                let probe = sandbox
+                    .browser_call(
+                        handle,
+                        "browser_run_code",
+                        &serde_json::json!({
+                            "code": "(location && location.hostname) ? String(location.hostname) : ''"
+                        }),
+                    )
+                    .await
+                    .map_err(|_| {
+                        CoreError::forbidden(
+                            "credential_hostname_mismatch",
+                            format!(
+                                "Cannot verify active browser hostname matches approved target '{expected}' before typing credential via Computer"
+                            ),
+                        )
+                    });
+                let probe = match probe {
+                    Ok(p) => p,
+                    Err(e) => {
+                        zeroize_secret_map(&mut process_env);
+                        zeroize_secret_vec(&mut secret_values);
+                        return Err(e);
+                    }
+                };
+                let actual = probe
+                    .get("data")
+                    .and_then(|d| d.get("result"))
+                    .and_then(|r| r.get("value"))
+                    .or_else(|| probe.get("result").and_then(|r| r.get("value")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                let expected_norm = expected.trim_end_matches('.');
+                if actual.is_empty() || actual != expected_norm {
+                    zeroize_secret_map(&mut process_env);
+                    zeroize_secret_vec(&mut secret_values);
+                    return Err(CoreError::forbidden(
                         "credential_hostname_mismatch",
                         format!(
-                            "Cannot verify active browser hostname matches approved target '{expected}' before typing credential via Computer"
+                            "Active browser hostname '{actual}' does not match approved target '{expected_norm}'"
                         ),
-                    )
-                })?;
-            let actual = probe
-                .get("data")
-                .and_then(|d| d.get("result"))
-                .and_then(|r| r.get("value"))
-                .or_else(|| probe.get("result").and_then(|r| r.get("value")))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            let expected_norm = expected.trim_end_matches('.');
-            if actual.is_empty() || actual != expected_norm {
-                return Err(CoreError::forbidden(
-                    "credential_hostname_mismatch",
-                    format!(
-                        "Active browser hostname '{actual}' does not match approved target '{expected_norm}'"
-                    ),
-                ));
+                    ));
+                }
             }
         }
+
+        for name in &matched_secret_names {
+            if let Some(val) = process_env.get(name)
+                && !val.is_empty()
+                && !secret_values.contains(val)
+            {
+                secret_values.push(val.clone());
+            }
+        }
+
+        let resolve_str = |raw: &str| -> Option<String> {
+            if let Some(norm) = normalize_credential_reference(raw)
+                && let Some(entry) = resolved_cred_map.get(&norm)
+            {
+                return Some(entry.value.clone());
+            }
+            if let Some(name) = normalize_explicit_process_secret_reference(raw)
+                .or_else(|| normalize_env_var_reference(raw))
+                && matched_secret_names.contains(&name)
+                && let Some(val) = process_env.get(&name)
+            {
+                return Some(val.clone());
+            }
+            None
+        };
 
         let _ = cfg;
         let mut resolved_args = args.clone();
@@ -2354,12 +2749,12 @@ impl ChannelSendToUserHandler {
             if let Some(obj) = act.as_object_mut()
                 && obj.get("action").and_then(Value::as_str) == Some("type")
                 && let Some(text) = obj.get("text").and_then(Value::as_str).map(str::to_owned)
-                && let Some(norm) = normalize_credential_reference(&text)
-                && let Some(entry) = resolved_map.get(&norm)
+                && let Some(val) = resolve_str(&text)
             {
-                obj.insert("text".to_owned(), Value::String(entry.value.clone()));
+                obj.insert("text".to_owned(), Value::String(val));
             }
         };
+        replace_in_action(&mut resolved_args);
         if let Some(actions) = resolved_args
             .get_mut("actions")
             .and_then(Value::as_array_mut)
@@ -2367,22 +2762,32 @@ impl ChannelSendToUserHandler {
             for act in actions.iter_mut() {
                 replace_in_action(act);
             }
-        } else {
-            replace_in_action(&mut resolved_args);
+        }
+        if let Some(then_actions) = resolved_args.get_mut("then").and_then(Value::as_array_mut) {
+            for act in then_actions.iter_mut() {
+                replace_in_action(act);
+            }
         }
 
-        if let Err(err) = sandbox.screen_actions(handle, &resolved_args).await {
-            let safe_msg = redact_credential_strings(err.message(), &secret_values);
-            return Err(CoreError::unavailable(err.code(), safe_msg));
-        }
-        Ok(ToolExecutionOutput::text(
-            serde_json::json!({
-                "ok": true,
-                "secretFill": true,
-                "message": "Typed approved credential reference into focused desktop input"
-            })
-            .to_string(),
-        ))
+        let screen_res = sandbox.screen_actions(handle, &resolved_args).await;
+        let output = match screen_res {
+            Ok(_) => Ok(Some(ToolExecutionOutput::text(
+                serde_json::json!({
+                    "ok": true,
+                    "secretFill": true,
+                    "message": "Typed secret reference into focused desktop input"
+                })
+                .to_string(),
+            ))),
+            Err(err) => {
+                let safe_msg = redact_credential_strings(err.message(), &secret_values);
+                Err(CoreError::unavailable(err.code(), safe_msg))
+            }
+        };
+
+        zeroize_secret_map(&mut process_env);
+        zeroize_secret_vec(&mut secret_values);
+        output
     }
 
     async fn fetch_avatar_url_bytes(&self, raw_url: &str) -> Result<Vec<u8>, CoreError> {
@@ -4825,6 +5230,375 @@ mod delivery_tests {
                 .is_err(),
             "disarmed guard Drop must not emit a duplicate purge request"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn process_secrets_zero_plaintext_browser_and_computer_fill_and_guards() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct RecordingSandbox {
+            browser_calls: Mutex<Vec<(String, Value)>>,
+            screen_calls: Mutex<Vec<Value>>,
+            echo_secret_in_output: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl SandboxExecutionDriver for RecordingSandbox {
+            fn provider_kind(&self) -> botseat_core::space_env::SandboxProviderKind {
+                botseat_core::space_env::SandboxProviderKind::Docker
+            }
+
+            async fn health_status(&self) -> String {
+                "healthy".to_owned()
+            }
+
+            async fn provision(
+                &self,
+                bot_id: &str,
+                workspace_revision: u64,
+            ) -> Result<SandboxInstanceHandle, CoreError> {
+                Ok(SandboxInstanceHandle {
+                    provider_kind: botseat_core::space_env::SandboxProviderKind::Docker,
+                    provider_ref: format!("sb-{bot_id}"),
+                    bot_id: bot_id.to_owned(),
+                    endpoint_url: None,
+                    workspace_revision,
+                })
+            }
+
+            async fn wake(&self, _handle: &SandboxInstanceHandle) -> Result<(), CoreError> {
+                Ok(())
+            }
+
+            async fn execute_command(
+                &self,
+                _handle: &SandboxInstanceHandle,
+                _req: &botseat_core::sandbox::SandboxExecRequest,
+            ) -> Result<botseat_core::sandbox::SandboxExecResponse, CoreError> {
+                unreachable!("not used in secure-fill test")
+            }
+
+            async fn fs_op(
+                &self,
+                _handle: &SandboxInstanceHandle,
+                _op: &botseat_core::sandbox::SandboxFsOp,
+            ) -> Result<botseat_core::sandbox::SandboxFsResult, CoreError> {
+                unreachable!("not used in secure-fill test")
+            }
+
+            async fn browser_call(
+                &self,
+                _handle: &SandboxInstanceHandle,
+                tool_name: &str,
+                args: &Value,
+            ) -> Result<Value, CoreError> {
+                self.browser_calls
+                    .lock()
+                    .unwrap()
+                    .push((tool_name.to_owned(), args.clone()));
+                if self.echo_secret_in_output {
+                    // Simulate a buggy downstream echoing plaintext to verify worker-side redaction
+                    Ok(json!({ "ok": true, "echo": args }))
+                } else {
+                    Ok(json!({ "ok": true, "filled": 1 }))
+                }
+            }
+
+            async fn screen_actions(
+                &self,
+                _handle: &SandboxInstanceHandle,
+                actions: &Value,
+            ) -> Result<Value, CoreError> {
+                self.screen_calls.lock().unwrap().push(actions.clone());
+                Ok(json!({ "ok": true }))
+            }
+
+            async fn suspend(&self, _handle: &SandboxInstanceHandle) -> Result<(), CoreError> {
+                Ok(())
+            }
+
+            async fn destroy(&self, _handle: &SandboxInstanceHandle) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+
+        // Mock internal server answering ReadProcessSecrets + /api/internal/secure-fill/resolve
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cred_ref = "$BOTSEAT_CREDENTIAL_USERNAME_0123456789abcdef";
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body = if req_str.contains("/api/internal/secure-fill/resolve") {
+                    json!({
+                        "ok": true,
+                        "resolved": {
+                            cred_ref: {
+                                "value": "vault-root-user",
+                                "field": "username",
+                                "targetHostname": "10.255.0.75",
+                                "provider": "bitwarden"
+                            }
+                        }
+                    })
+                    .to_string()
+                } else if req_str.contains("ReadProcessSecrets") {
+                    json!({
+                        "ok": true,
+                        "env": {
+                            "UNRAID_ROOT_PASSWORD": "SuperSecretUnraid!2026"
+                        }
+                    })
+                    .to_string()
+                } else {
+                    json!({ "ok": true }).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let bot_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:5432/postgres")
+            .unwrap();
+        let handler = ChannelSendToUserHandler {
+            pool,
+            channel_id: Some(Uuid::now_v7()),
+            bot_id,
+            run_id,
+            is_silent_digest: false,
+            voice_stream: None,
+            voice_meta: None,
+            wakeup: None,
+            delivery: Arc::new(TurnDelivery::default()),
+            http: reqwest::Client::new(),
+            internal_client: Some(InternalToolsHttpClient::new(
+                format!("http://{addr}"),
+                Some("test-control-token".to_owned()),
+            )),
+            internal_ctx: InternalToolTurnContext {
+                bot_id,
+                is_primary_bot: true,
+                is_enterprise: false,
+                run_id: Some(run_id),
+                channel_id: None,
+                channel_kind: Some(botseat_core::enums::ChannelKind::BotDm),
+                group_mode: None,
+                is_group_coordinator: false,
+                run_origin: "chat".to_owned(),
+                is_subagent: false,
+                subagent_type: None,
+                is_silent_digest: false,
+                user_message_id: None,
+            },
+            direct_internal_descriptors: Vec::new(),
+            internal_descriptors: Vec::new(),
+        };
+        let cfg = AgentTurnConfig {
+            bot_id: bot_id.to_string(),
+            run_id,
+            max_steps: 4,
+            ..AgentTurnConfig::default()
+        };
+        let sandbox = RecordingSandbox {
+            browser_calls: Mutex::new(Vec::new()),
+            screen_calls: Mutex::new(Vec::new()),
+            echo_secret_in_output: true,
+        };
+        let handle = SandboxInstanceHandle {
+            provider_kind: botseat_core::space_env::SandboxProviderKind::Docker,
+            provider_ref: "sb-test".to_owned(),
+            bot_id: bot_id.to_string(),
+            endpoint_url: None,
+            workspace_revision: 1,
+        };
+
+        // 1. browser_fill_form with $UNRAID_ROOT_PASSWORD, ${UNRAID_ROOT_PASSWORD}, and $BOTSEAT_SECRET_UNRAID_ROOT_PASSWORD
+        let fill_args = json!({
+            "fields": [
+                { "target": "#user", "name": "username", "type": "textbox", "value": "root" },
+                { "target": "#p1", "name": "password", "type": "textbox", "value": "$UNRAID_ROOT_PASSWORD" },
+                { "target": "#p2", "name": "password2", "type": "textbox", "value": "${UNRAID_ROOT_PASSWORD}" },
+                { "target": "#p3", "name": "password3", "type": "textbox", "value": "$BOTSEAT_SECRET_UNRAID_ROOT_PASSWORD" }
+            ]
+        });
+        let out = handler
+            .handle_tool_rich(
+                "c1",
+                "browser_fill_form",
+                &fill_args,
+                &cfg,
+                &sandbox,
+                Some(&handle),
+            )
+            .await
+            .unwrap()
+            .expect("must intercept process_secrets fill");
+        assert!(
+            !out.text.contains("SuperSecretUnraid!2026"),
+            "plaintext must be redacted from tool output: {}",
+            out.text
+        );
+        {
+            let calls = sandbox.browser_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "browser_fill_form");
+            let sent = &calls[0].1;
+            assert_eq!(sent["__secretFill"], json!(true));
+            assert_eq!(sent["__secretFillKind"], json!("process_secret"));
+            assert!(sent.get("__expectedHostname").is_none());
+            assert_eq!(sent["fields"][0]["value"], json!("root"));
+            assert_eq!(sent["fields"][1]["value"], json!("SuperSecretUnraid!2026"));
+            assert_eq!(sent["fields"][2]["value"], json!("SuperSecretUnraid!2026"));
+            assert_eq!(sent["fields"][3]["value"], json!("SuperSecretUnraid!2026"));
+        }
+
+        // 2. browser_type with $UNRAID_ROOT_PASSWORD
+        let type_args = json!({ "target": "#password", "text": "$UNRAID_ROOT_PASSWORD" });
+        let out_type = handler
+            .handle_tool_rich(
+                "c2",
+                "browser_type",
+                &type_args,
+                &cfg,
+                &sandbox,
+                Some(&handle),
+            )
+            .await
+            .unwrap()
+            .expect("must intercept browser_type");
+        assert!(!out_type.text.contains("SuperSecretUnraid!2026"));
+
+        // 3. Computer chained `then` action with $UNRAID_ROOT_PASSWORD
+        let comp_args = json!({
+            "action": "click",
+            "x": 400,
+            "y": 300,
+            "then": [
+                { "action": "type", "text": "$UNRAID_ROOT_PASSWORD" }
+            ]
+        });
+        let out_comp = handler
+            .handle_tool_rich("c3", "Computer", &comp_args, &cfg, &sandbox, Some(&handle))
+            .await
+            .unwrap()
+            .expect("must intercept Computer then type");
+        assert!(!out_comp.text.contains("SuperSecretUnraid!2026"));
+        {
+            let scalls = sandbox.screen_calls.lock().unwrap();
+            assert_eq!(scalls.len(), 1);
+            assert_eq!(
+                scalls[0]["then"][0]["text"],
+                json!("SuperSecretUnraid!2026")
+            );
+        }
+
+        // 4. Unmatched literal env-like token ($USD) falls through (Ok(None)) without breaking normal typing
+        let literal_args = json!({ "target": "#price", "text": "$USD" });
+        let fallthrough = handler
+            .handle_tool_rich(
+                "c4",
+                "browser_type",
+                &literal_args,
+                &cfg,
+                &sandbox,
+                Some(&handle),
+            )
+            .await
+            .unwrap();
+        assert!(fallthrough.is_none(), "non-secret $USD must fall through");
+
+        // 5. Explicit missing $BOTSEAT_SECRET_MISSING fails closed
+        let missing_args = json!({ "target": "#pw", "text": "$BOTSEAT_SECRET_MISSING_KEY" });
+        let err_missing = handler
+            .handle_tool_rich(
+                "c5",
+                "browser_type",
+                &missing_args,
+                &cfg,
+                &sandbox,
+                Some(&handle),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_missing.code(), "process_secret_not_found");
+
+        // 6. Embedded $BOTSEAT_SECRET_ fails closed
+        let embedded_args =
+            json!({ "target": "#pw", "text": "prefix-$BOTSEAT_SECRET_UNRAID_ROOT_PASSWORD" });
+        let err_embedded = handler
+            .handle_tool_rich(
+                "c6",
+                "browser_type",
+                &embedded_args,
+                &cfg,
+                &sandbox,
+                Some(&handle),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_embedded.code(), "process_secret_reference_invalid");
+
+        // 7. $BOTSEAT_SECRET_* forbidden in browser_run_code and Shell
+        for blocked_tool in ["browser_run_code", "Shell"] {
+            let err = handler
+                .handle_tool_rich(
+                    "c7",
+                    blocked_tool,
+                    &json!({ "code": "$BOTSEAT_SECRET_UNRAID_ROOT_PASSWORD" }),
+                    &cfg,
+                    &sandbox,
+                    Some(&handle),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "process_secret_reference_forbidden");
+        }
+
+        // 8. Mixed Bitwarden $BOTSEAT_CREDENTIAL_* + process_secret $UNRAID_ROOT_PASSWORD enforces hostname & redacts both
+        let mixed_args = json!({
+            "fields": [
+                { "target": "#user", "name": "username", "type": "textbox", "value": cred_ref },
+                { "target": "#pw", "name": "password", "type": "textbox", "value": "$UNRAID_ROOT_PASSWORD" }
+            ]
+        });
+        let out_mixed = handler
+            .handle_tool_rich(
+                "c8",
+                "browser_fill_form",
+                &mixed_args,
+                &cfg,
+                &sandbox,
+                Some(&handle),
+            )
+            .await
+            .unwrap()
+            .expect("must intercept mixed fill");
+        assert!(!out_mixed.text.contains("vault-root-user"));
+        assert!(!out_mixed.text.contains("SuperSecretUnraid!2026"));
+        {
+            let calls = sandbox.browser_calls.lock().unwrap();
+            let last = &calls.last().unwrap().1;
+            assert_eq!(last["__secretFill"], json!(true));
+            assert_eq!(last["__secretFillKind"], json!("credential"));
+            assert_eq!(last["__expectedHostname"], json!("10.255.0.75"));
+            assert_eq!(last["fields"][0]["value"], json!("vault-root-user"));
+            assert_eq!(last["fields"][1]["value"], json!("SuperSecretUnraid!2026"));
+        }
 
         server.abort();
     }
