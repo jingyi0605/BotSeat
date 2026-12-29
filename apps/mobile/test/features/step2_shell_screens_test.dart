@@ -1,6 +1,5 @@
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/dev/stage1_harness.dart';
-import 'package:botseat_mobile/features/conversation/conversation_layout_store.dart';
 import 'package:botseat_mobile/features/outcomes/outcomes_workspace_screen.dart';
 import 'package:botseat_mobile/features/settings/model_settings_screen.dart';
 import 'package:botseat_mobile/features/settings/settings_screen.dart';
@@ -315,6 +314,55 @@ void main() {
       await disposeApp(tester, controller);
     });
 
+    testWidgets('cleaned-up SettingsScreen omits removed entries and places updates in its own group', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.settings);
+
+      // Removed entries must not appear on the settings page.
+      for (final removedKey in const <String>[
+        'settings-sidebar',
+        'settings-bot-notifications-toggle',
+        'settings-plugins',
+        'settings-templates',
+        'settings-account',
+        'settings-outbox',
+      ]) {
+        expect(byKey(removedKey), findsNothing, reason: removedKey);
+      }
+
+      // Kept entries and top account card stay present.
+      expect(byKey('settings-account-card'), findsOneWidget);
+      expect(byKey('settings-notifications'), findsOneWidget);
+      expect(byKey('settings-timezone'), findsOneWidget);
+      expect(byKey('settings-calendar'), findsOneWidget);
+      expect(byKey('settings-routines'), findsOneWidget);
+      expect(byKey('settings-network-sharing'), findsOneWidget);
+
+      // Updates lives in its own standalone group with its own header.
+      final updatesGroup = byKey('settings-updates-group');
+      expect(updatesGroup, findsOneWidget);
+      expect(find.descendant(of: updatesGroup, matching: find.text('更新')), findsOneWidget);
+      expect(find.descendant(of: updatesGroup, matching: byKey('settings-updates')), findsOneWidget);
+      expect(find.descendant(of: updatesGroup, matching: find.byType(GroupedRow)), findsOneWidget);
+
+      // Settings search matches updates and does not surface removed entries.
+      await tapAndPump(tester, byKey('settings-search'));
+      await tester.enterText(byKey('settings-search-field'), '更新');
+      await pumpFrames(tester, frames: 2);
+      expect(byKey('settings-updates'), findsOneWidget);
+      expect(byKey('settings-notifications'), findsNothing);
+
+      for (final removedQuery in const <String>['整理会话', '插件', '角色模板', '消息发件箱', '账户与空间']) {
+        await tester.enterText(byKey('settings-search-field'), removedQuery);
+        await pumpFrames(tester, frames: 2);
+        expect(find.byType(GroupedRow), findsNothing, reason: removedQuery);
+      }
+
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
     testWidgets('Developer entry opens the Stage 1 harness route', (tester) async {
       useViewport(tester, logical: kTallViewport);
       final controller = makeController();
@@ -552,42 +600,7 @@ void main() {
     });
   });
 
-  group('Sidebar, search & account', () {
-    testWidgets('SidebarScreen pins, reorders and hides conversations', (tester) async {
-      useViewport(tester, logical: kTallViewport);
-      final controller = makeController();
-      final layout = ConversationLayoutStore.of(controller);
-      await pumpRoute(tester, controller, AppRoutes.sidebar);
-
-      // Unpin a pinned bot.
-      expect(controller.pinnedBots.map((b) => b.id), contains('bot-researcher'));
-      await tapAndPump(tester, _toggleIn(byKey('sidebar-pin-bot-researcher')));
-      expect(controller.pinnedBots.map((b) => b.id), isNot(contains('bot-researcher')));
-      expect(controller.pinnedBots, hasLength(4));
-
-      // Move the first Work conversation down one slot.
-      final before = controller.conversationsIn(ConversationSection.work).map((c) => c.id).toList();
-      expect(before.length, greaterThanOrEqualTo(2));
-      await tapAndPump(tester, byKey('sidebar-down-${before.first}'));
-      final after = controller.conversationsIn(ConversationSection.work).map((c) => c.id).toList();
-      expect(after[0], before[1]);
-      expect(after[1], before[0]);
-
-      // Move it back up.
-      await tapAndPump(tester, byKey('sidebar-up-${before.first}'));
-      expect(controller.conversationsIn(ConversationSection.work).map((c) => c.id).toList(), before);
-
-      // Hide a Life conversation from the directory.
-      final lifeId = controller.conversationsIn(ConversationSection.life).first.id;
-      expect(layout.isHidden(lifeId), isFalse);
-      await tapAndPump(tester, _toggleIn(byKey('sidebar-conv-$lifeId')));
-      expect(layout.isHidden(lifeId), isTrue);
-      expect(layout.visibleIn(controller, ConversationSection.life).map((c) => c.id), isNot(contains(lifeId)));
-      expect(find.descendant(of: byKey('sidebar-conv-$lifeId'), matching: find.text('已在首页隐藏')), findsOneWidget);
-      expect(tester.takeException(), isNull);
-      await disposeApp(tester, controller);
-    });
-
+  group('Search & account', () {
     testWidgets('MessageSearchScreen filters by query and scope', (tester) async {
       useViewport(tester, logical: kTallViewport);
       final controller = makeController();

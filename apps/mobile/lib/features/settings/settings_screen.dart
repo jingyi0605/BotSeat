@@ -126,17 +126,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       ),
       (
-        s.plugins,
-        GroupedRow(
-          key: const ValueKey<String>('settings-plugins'),
-          icon: BotSeatIcons.puzzle,
-          title: s.plugins,
-          value: s.tr('已安装 ${controller.installedPluginCount}', '${controller.installedPluginCount} installed'),
-          showChevron: true,
-          onTap: () => _push(AppRoutes.plugins),
-        ),
-      ),
-      (
         s.calendar,
         GroupedRow(
           key: const ValueKey<String>('settings-calendar'),
@@ -145,17 +134,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
           subtitle: s.tr('订阅链接与 CalDAV 同步账号', 'Subscriptions and CalDAV accounts'),
           showChevron: true,
           onTap: () => _push(AppRoutes.calendarSettings),
-        ),
-      ),
-      (
-        s.tr('整理会话', 'Organize conversations'),
-        GroupedRow(
-          key: const ValueKey<String>('settings-sidebar'),
-          icon: BotSeatIcons.sidebar,
-          title: s.tr('整理会话', 'Organize conversations'),
-          subtitle: s.tr('分区、排序与隐藏的会话', 'Sections, order and hidden conversations'),
-          showChevron: true,
-          onTap: () => _push(AppRoutes.sidebar),
         ),
       ),
     ];
@@ -230,17 +208,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     final bots = <(String, Widget)>[
       (
-        s.tr('角色模板', 'Role templates'),
-        GroupedRow(
-          key: const ValueKey<String>('settings-templates'),
-          icon: BotSeatIcons.grid,
-          title: s.tr('角色模板', 'Role templates'),
-          subtitle: s.tr('从角色市场创建或共享模板', 'Create from or share to the marketplace'),
-          showChevron: true,
-          onTap: () => _push(AppRoutes.marketplace),
-        ),
-      ),
-      (
         s.routines,
         GroupedRow(
           key: const ValueKey<String>('settings-routines'),
@@ -249,28 +216,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
           value: '${controller.routines.where((r) => r.enabled).length}',
           showChevron: true,
           onTap: () => _push(AppRoutes.routines),
-        ),
-      ),
-      (
-        s.tr('智能通知', 'Smart notifications'),
-        GroupedRow(
-          icon: BotSeatIcons.bell,
-          title: s.tr('智能通知', 'Smart notifications'),
-          subtitle: s.tr('使用桌面端时暂停手机后台通知', 'Pause background mobile alerts while active on desktop'),
-          trailing: CapsuleToggle(
-            key: const ValueKey<String>('settings-bot-notifications-toggle'),
-            value: settings.botNotifications,
-            semanticLabel: s.tr('智能通知', 'Smart notifications'),
-            onChanged: (v) {
-              if (controller.isLive && live != null) {
-                unawaited(live.saveSetting(() async {
-                  await live.patchNotificationPreferences(smartEnabled: v);
-                }));
-              } else {
-                controller.updateSettings((c) => c.copyWith(botNotifications: v));
-              }
-            },
-          ),
         ),
       ),
       (
@@ -327,18 +272,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           onTap: () => _push(AppRoutes.settingsNetwork),
         ),
       ),
-      (
-        s.outbox,
-        GroupedRow(
-          key: const ValueKey<String>('settings-outbox'),
-          icon: BotSeatIcons.outbox,
-          title: s.outbox,
-          subtitle: s.tr('重试未能送达的消息', 'Retry undelivered messages'),
-          trailing: settings.outboxPending > 0 ? CountBadge(count: settings.outboxPending) : null,
-          showChevron: true,
-          onTap: () => _push(AppRoutes.outbox),
-        ),
-      ),
+    ];
+
+    final updates = <(String, Widget)>[
       (
         s.tr('应用与服务端更新', 'App and server updates'),
         GroupedRow(
@@ -359,17 +295,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
               : null,
           showChevron: true,
           onTap: () => _showServerFeature(context, _ServerFeature.updates),
-        ),
-      ),
-      (
-        s.account,
-        GroupedRow(
-          key: const ValueKey<String>('settings-account'),
-          icon: BotSeatIcons.person,
-          title: s.account,
-          subtitle: s.tr('用户信息、切换或添加空间', 'Profile, switch or add spaces'),
-          showChevron: true,
-          onTap: () => _push(AppRoutes.account),
         ),
       ),
     ];
@@ -438,6 +363,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _group(s.directory, bots),
         _group(s.tr('连接', 'Connections'), connections),
         _group(s.tr('开发者', 'Developer'), developer),
+        _group(s.tr('更新', 'Updates'), updates, key: const ValueKey<String>('settings-updates-group')),
         const SizedBox(height: 18),
         if (_query.text.trim().isEmpty)
           Center(
