@@ -91,7 +91,6 @@ export interface AuthContextValue {
   session: ActiveSession | null;
   probedConfig: AuthConfigResponse | null;
   probedServerUrl: string;
-  connectToEnterprise: boolean;
   errorCode: string | null;
   errorMessage: string | null;
   busy: boolean;
@@ -100,7 +99,7 @@ export interface AuthContextValue {
   bridge: HostBridge;
   isHostedWeb: boolean;
   demoModeAvailable: boolean;
-  probeServer: (serverUrl: string, connectToEnterprise: boolean) => Promise<void>;
+  probeServer: (serverUrl: string, expectedSpace?: SpaceKind) => Promise<void>;
   retryRestore: () => Promise<void>;
   signIn: (username: string, password: string, setupCode?: string) => Promise<void>;
   enterDemoMode: (spaceKind: SpaceKind) => Promise<void>;
@@ -133,7 +132,6 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
   const [session, setSession] = useState<ActiveSession | null>(null);
   const [probedConfig, setProbedConfig] = useState<AuthConfigResponse | null>(null);
   const [probedServerUrl, setProbedServerUrl] = useState<string>("");
-  const [connectToEnterprise, setConnectToEnterprise] = useState(false);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -325,7 +323,6 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
 
         setProbedConfig(params.config);
         setProbedServerUrl(params.serverUrl);
-        setConnectToEnterprise(spaceKind === "enterprise");
 
         if (bridge.isDesktop && params.serverUrl) {
           void bridge
@@ -362,7 +359,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
   );
 
   const probeServer = useCallback(
-    async (rawServerUrl: string, wantEnterprise: boolean) => {
+    async (rawServerUrl: string, expectedSpace?: SpaceKind) => {
       const resolvedUrl = resolveServerUrl(rawServerUrl);
       if (!resolvedUrl || (!resolvedUrl.startsWith("http://") && !resolvedUrl.startsWith("https://"))) {
         setErrorCode("invalid_url");
@@ -381,21 +378,13 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         const config = await probeApi.getAuthConfig();
         if (gen !== authGenRef.current) return;
 
-        // Enforce explicit personal/enterprise separation on desktop welcome flow
-        if (!bridge.isHostedWeb) {
-          if (wantEnterprise && config.space.spaceKind !== "enterprise") {
-            setErrorCode("space_mismatch_enterprise");
-            return;
-          }
-          if (!wantEnterprise && config.space.spaceKind === "enterprise") {
-            setErrorCode("space_mismatch_personal");
-            return;
-          }
+        if (expectedSpace && config.space.spaceKind !== expectedSpace) {
+          setErrorCode("space_mismatch");
+          return;
         }
 
         setProbedConfig(config);
         setProbedServerUrl(resolvedUrl);
-        setConnectToEnterprise(config.space.spaceKind === "enterprise");
 
         if (config.mode === "disabled") {
           await activateAuthenticatedSession({
@@ -478,7 +467,6 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     },
     [
       activateAuthenticatedSession,
-      bridge,
       clearStoredScopes,
       makeLiveApi,
       readStoredSessionToken,
@@ -529,7 +517,6 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         const expectedSpace: SpaceKind =
           saved.spaceKind === "enterprise" || saved.connectToEnterprise ? "enterprise" : "personal";
         setProbedServerUrl(resolvedUrl);
-        setConnectToEnterprise(expectedSpace === "enterprise");
 
         const initialStored = await readStoredSessionToken({
           spaceKind: expectedSpace,
@@ -545,24 +532,15 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           const config = await probeApi.getAuthConfig();
           if (gen !== authGenRef.current) return;
 
-          if (!bridge.isHostedWeb) {
-            if (expectedSpace === "enterprise" && config.space.spaceKind !== "enterprise") {
-              setErrorCode("space_mismatch_enterprise");
-              setErrorMessage(null);
-              setPhase("welcome");
-              return;
-            }
-            if (expectedSpace === "personal" && config.space.spaceKind === "enterprise") {
-              setErrorCode("space_mismatch_personal");
-              setErrorMessage(null);
-              setPhase("welcome");
-              return;
-            }
+          if (!bridge.isHostedWeb && config.space.spaceKind !== expectedSpace) {
+            setErrorCode("space_mismatch");
+            setErrorMessage(null);
+            setPhase("welcome");
+            return;
           }
 
           setProbedConfig(config);
           setProbedServerUrl(resolvedUrl);
-          setConnectToEnterprise(config.space.spaceKind === "enterprise");
 
           if (config.mode === "disabled" && config.space.spaceKind === "personal") {
             await activateAuthenticatedSession({
@@ -746,7 +724,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         if (saved) {
           await restoreSavedProfile(saved, { silentIfSignedOut: false });
         } else {
-          await probeServer(origin, false);
+          await probeServer(origin);
         }
       }
       return;
@@ -757,12 +735,12 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       return;
     }
     if (probedServerUrl) {
-      await probeServer(probedServerUrl, connectToEnterprise);
+      await probeServer(probedServerUrl, probedConfig?.space.spaceKind);
     }
   }, [
     bridge,
-    connectToEnterprise,
     probeServer,
+    probedConfig,
     probedServerUrl,
     readHostedSavedProfile,
     restoreSavedProfile,
@@ -975,7 +953,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           if (saved) {
             await restoreSavedProfile(saved, { silentIfSignedOut: false });
           } else {
-            await probeServer(origin, false);
+            await probeServer(origin);
           }
           if (active && sessionRef.current === null) {
             setPhase((prev) => (prev === "checking" ? "credentials" : prev));
@@ -1073,7 +1051,6 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       session,
       probedConfig,
       probedServerUrl,
-      connectToEnterprise,
       errorCode,
       errorMessage,
       busy,
@@ -1101,7 +1078,6 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       session,
       probedConfig,
       probedServerUrl,
-      connectToEnterprise,
       errorCode,
       errorMessage,
       busy,

@@ -380,7 +380,6 @@ export const ZH_CN = {
   hostedWebLoginTitle: "登录当前工作区",
   hostedWebLoginSubtitle: "已自动锁定当前同源服务端，无需手动填写服务器地址。",
   entryConnectServer: "连接已有服务器",
-  entryConnectServerDesc: "输入个人自托管地址，或勾选「连接到企业」接入 BotSeat Hub。",
   entryLocalDeploy: "在这台电脑部署",
   entryLocalDeployDesc: "通过单静态 botseat CLI 一键部署（支持零沙箱 / Docker / 云沙箱，阶段 5 接入）。",
   entryLocalDeployTag: "阶段 5 接入",
@@ -389,11 +388,9 @@ export const ZH_CN = {
 
   serverUrlLabel: "服务器地址",
   serverUrlPlaceholder: "http://127.0.0.1:8787 或 https://botseat.example.com",
-  connectToEnterpriseLabel: "连接到企业",
   probeServerBtn: "继续",
   probingServer: "正在连接…",
-  serverSpaceMismatchEnterprise: "目标地址是个人服务器，但你勾选了「连接到企业」。请检查 Hub 地址或取消勾选。",
-  serverSpaceMismatchPersonal: "目标地址是企业空间，请勾选「连接到企业」后再登录。",
+  serverSpaceMismatch: "该地址的空间类型已变更，请核对服务器地址后重新连接。",
   serverUnreachable: "无法连接到服务器，请确认地址正确且服务已启动。",
 
   ownerSetupTitle: "创建管理员账号",

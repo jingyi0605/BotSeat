@@ -936,20 +936,6 @@
     transform: translateX(2px);
   }
 
-  .bs-entry-option-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 14px 16px;
-    border-radius: 16px;
-    cursor: pointer;
-    background: var(--entry-tile-bg);
-    box-shadow:
-      inset 0 0 0 1px var(--entry-tile-rim),
-      inset 0 1px 0 var(--entry-tile-rim-hi);
-  }
-
   /* ---------- Onboarding ---------- */
   .bs-onb {
     position: relative;
