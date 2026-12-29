@@ -7,12 +7,15 @@ use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use botseat_core::PluginPolicyAction;
 use botseat_core::enums::{
-    ApprovalKind, ApprovalStatus, ChannelKind, MessageSenderKind, MessageStatus,
+    ApprovalKind, ApprovalStatus, ChannelKind, JobQueueName, MessageSenderKind, MessageStatus,
     PluginConnectionStatus, PluginInvocationStatus,
 };
+use botseat_core::event_topics;
 use botseat_core::ids::new_uuid_v7;
-use botseat_core::models::{ApprovalRequest, PluginConnection, PluginInvocation};
-use botseat_db::{ConsumeCredentialApprovalOutcome, Spec010PluginRepo};
+use botseat_core::models::{
+    ApprovalRequest, EnqueueJob, NewEvent, PluginConnection, PluginInvocation,
+};
+use botseat_db::{ConsumeCredentialApprovalOutcome, EventLogRepo, JobQueueRepo, Spec010PluginRepo};
 use botseat_plugins::connectors::bitwarden::{
     BitwardenVaultClient, BitwardenVaultConfig, extract_normalized_hostname,
 };
@@ -250,11 +253,15 @@ pub async fn handle_external_draft_action(
     Path(mid): Path<Uuid>,
     Json(req): Json<ExternalDraftActionRequest>,
 ) -> ApiResult<Json<Value>> {
-    let row = sqlx::query("SELECT metadata FROM channel_messages WHERE id = $1")
-        .bind(mid)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| ApiError::not_found("message_not_found", "Draft message not found"))?;
+    let row = sqlx::query(
+        "SELECT channel_id, sender_bot_id, metadata FROM channel_messages WHERE id = $1",
+    )
+    .bind(mid)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError::not_found("message_not_found", "Draft message not found"))?;
+    let channel_id: Uuid = row.try_get("channel_id")?;
+    let sender_bot_id: Option<Uuid> = row.try_get("sender_bot_id")?;
     let mut metadata: Value = row.try_get("metadata")?;
     if metadata.get("type").and_then(Value::as_str) != Some("external-draft")
         && metadata.get("cardType").and_then(Value::as_str) != Some("external-draft")
@@ -320,6 +327,7 @@ pub async fn handle_external_draft_action(
             }
             metadata["cardState"] = json!("dismissed");
             update_message_metadata(&state, mid, &metadata).await?;
+            emit_card_state_event(&state.pool, channel_id, mid, "dismissed").await;
             if let Some(aid) = approval_id
                 && let Err(err) = repo
                     .deny_request(aid, &auth.user_id, Some(&json!({"cancelled": true})))
@@ -327,6 +335,17 @@ pub async fn handle_external_draft_action(
             {
                 tracing::warn!(approval_id = %aid, error = %err, "Failed marking external draft approval denied on cancel");
             }
+            enqueue_external_draft_wake(
+                &state.pool,
+                channel_id,
+                mid,
+                sender_bot_id,
+                &metadata,
+                "dismissed",
+                None,
+            )
+            .await;
+            state.wakeup.notify();
             Ok(Json(json!({ "messageId": mid, "cardState": "dismissed" })))
         }
         "refresh" => {
@@ -347,6 +366,18 @@ pub async fn handle_external_draft_action(
                     };
                     metadata["cardState"] = json!(resolved);
                     update_message_metadata(&state, mid, &metadata).await?;
+                    emit_card_state_event(&state.pool, channel_id, mid, resolved).await;
+                    enqueue_external_draft_wake(
+                        &state.pool,
+                        channel_id,
+                        mid,
+                        sender_bot_id,
+                        &metadata,
+                        resolved,
+                        None,
+                    )
+                    .await;
+                    state.wakeup.notify();
                     return Ok(Json(json!({
                         "messageId": mid,
                         "cardState": resolved,
@@ -399,6 +430,26 @@ pub async fn handle_external_draft_action(
             }
 
             let outcome = execute_verified_draft_send(&state, mid, conn_id, &draft_payload).await?;
+            let final_state = outcome
+                .get("cardState")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let err_detail = outcome
+                .get("errorMessage")
+                .or_else(|| outcome.get("error"))
+                .and_then(Value::as_str);
+            emit_card_state_event(&state.pool, channel_id, mid, final_state).await;
+            enqueue_external_draft_wake(
+                &state.pool,
+                channel_id,
+                mid,
+                sender_bot_id,
+                &metadata,
+                final_state,
+                err_detail,
+            )
+            .await;
+            state.wakeup.notify();
             Ok(Json(outcome))
         }
         _ => Err(ApiError::bad_request(
@@ -1900,22 +1951,80 @@ pub async fn approve_approval_request(
         == Some("storage_bot_write");
     if is_storage_approval {
         let always_allow = body.as_ref().is_some_and(|b| b.always_allow_tool);
-        let execution_result = crate::plugins::storage_service::execute_approved_storage_bot_write(
+        let note_str = body.as_ref().and_then(|b| b.note.as_deref());
+        let exec_res = crate::plugins::storage_service::execute_approved_storage_bot_write(
             &state,
             &auth,
             &approved,
             always_allow,
         )
-        .await?;
-        return Ok(Json(json!({
-            "approval": approved,
-            "readLeaseDigest": lease_digest,
-            "executionResult": execution_result,
-        })));
+        .await;
+        match exec_res {
+            Ok(execution_result) => {
+                let card_state = if always_allow {
+                    "approved_always"
+                } else {
+                    "approved_once"
+                };
+                if let (Some(ch_id), Some(msg_id)) = (approved.channel_id, approved.message_id) {
+                    emit_card_state_event(&state.pool, ch_id, msg_id, card_state).await;
+                }
+                let _ = enqueue_approval_decision_wake(
+                    &state.pool,
+                    ApprovalWakeContext {
+                        approval: &approved,
+                        decision: "approved",
+                        note: note_str,
+                        always_allow,
+                        storage_exec_outcome: Some(Ok(&execution_result)),
+                        dedupe_key_override: None,
+                        extra_payload: None,
+                    },
+                )
+                .await;
+                state.wakeup.notify();
+                return Ok(Json(json!({
+                    "approval": approved,
+                    "readLeaseDigest": lease_digest,
+                    "executionResult": execution_result,
+                })));
+            }
+            Err(err) => {
+                if let (Some(ch_id), Some(msg_id)) = (approved.channel_id, approved.message_id) {
+                    emit_card_state_event(&state.pool, ch_id, msg_id, "failed").await;
+                }
+                let (err_code, err_msg) = match &err {
+                    ApiError::Core(c) => (c.code().to_owned(), c.message().to_owned()),
+                    ApiError::Custom { code, message, .. } => (code.clone(), message.clone()),
+                    ApiError::RangeNotSatisfiable { .. } => (
+                        "range_not_satisfiable".to_owned(),
+                        "Range not satisfiable".to_owned(),
+                    ),
+                };
+                let _ = enqueue_approval_decision_wake(
+                    &state.pool,
+                    ApprovalWakeContext {
+                        approval: &approved,
+                        decision: "approved",
+                        note: note_str,
+                        always_allow,
+                        storage_exec_outcome: Some(Err((&err_code, &err_msg))),
+                        dedupe_key_override: None,
+                        extra_payload: None,
+                    },
+                )
+                .await;
+                state.wakeup.notify();
+                return Err(err);
+            }
+        }
     }
 
+    let always_allow = body.as_ref().is_some_and(|b| b.always_allow_tool);
+    let note_str = body.as_ref().and_then(|b| b.note.as_deref());
+
     // If user ticked "always allow this tool" on a non-storage plugin_tool_write approval card, persist Allow mode in PG17 (`P1-2`)
-    if body.as_ref().is_some_and(|b| b.always_allow_tool)
+    if always_allow
         && let Some(tool_id) = approved
             .request_payload
             .get("toolId")
@@ -1942,7 +2051,23 @@ pub async fn approve_approval_request(
         .bind(msg_id)
         .execute(&state.pool)
         .await;
+        if let Some(ch_id) = approved.channel_id {
+            emit_card_state_event(&state.pool, ch_id, msg_id, "approved").await;
+        }
     }
+    let _ = enqueue_approval_decision_wake(
+        &state.pool,
+        ApprovalWakeContext {
+            approval: &approved,
+            decision: "approved",
+            note: note_str,
+            always_allow,
+            storage_exec_outcome: None,
+            dedupe_key_override: None,
+            extra_payload: None,
+        },
+    )
+    .await;
     state.wakeup.notify();
 
     Ok(Json(json!({
@@ -1969,6 +2094,7 @@ pub async fn deny_approval_request(
         })?)
     };
     let repo = Spec010PluginRepo::new(state.pool.clone());
+    let note_owned = body.as_ref().and_then(|b| b.note.clone());
     let decision = body.map(|b| json!({ "note": b.note }));
     let denied = repo
         .deny_request(id, &auth.user_id, decision.as_ref())
@@ -1992,7 +2118,562 @@ pub async fn deny_approval_request(
         .bind(msg_id)
         .execute(&state.pool)
         .await;
+        if let Some(ch_id) = denied.channel_id {
+            emit_card_state_event(&state.pool, ch_id, msg_id, "rejected").await;
+        }
     }
+    let _ = enqueue_approval_decision_wake(
+        &state.pool,
+        ApprovalWakeContext {
+            approval: &denied,
+            decision: "denied",
+            note: note_owned.as_deref(),
+            always_allow: false,
+            storage_exec_outcome: None,
+            dedupe_key_override: None,
+            extra_payload: None,
+        },
+    )
+    .await;
     state.wakeup.notify();
     Ok(Json(json!({ "approval": denied })))
+}
+
+// =============================================================================
+// Unified Approval & External Draft Bot Wakeup Helpers (Zero Plaintext)
+// =============================================================================
+
+pub(crate) struct ApprovalWakeContext<'a> {
+    pub approval: &'a ApprovalRequest,
+    pub decision: &'a str,
+    pub note: Option<&'a str>,
+    pub always_allow: bool,
+    pub storage_exec_outcome: Option<Result<&'a Value, (&'a str, &'a str)>>,
+    pub dedupe_key_override: Option<String>,
+    pub extra_payload: Option<serde_json::Map<String, Value>>,
+}
+
+pub(crate) struct ApprovalPromptInput<'a> {
+    pub approval_id: Uuid,
+    pub kind: ApprovalKind,
+    pub request_payload: &'a Value,
+    pub source_call_id: Option<&'a str>,
+    pub decision: &'a str,
+    pub note: Option<&'a str>,
+    pub always_allow: bool,
+    pub storage_exec_outcome: Option<Result<&'a Value, (&'a str, &'a str)>>,
+}
+
+/// Build a zero-plaintext `<system_reminder>` wake prompt for any decided approval card
+/// (`BitwardenRead`, `storage_bot_write`, `plugin_tool_write`, `host_action`, etc.).
+pub(crate) fn build_approval_decision_prompt(input: &ApprovalPromptInput<'_>) -> String {
+    let approval_id = input.approval_id;
+    let kind = input.kind;
+    let request_payload = input.request_payload;
+    let source_call_id = input.source_call_id;
+    let decision = input.decision;
+    let note = input.note;
+    let always_allow = input.always_allow;
+    let storage_exec_outcome = input.storage_exec_outcome;
+    let approved = decision == "approved";
+    let note_part = note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|n| format!(" Owner note: {n}."))
+        .unwrap_or_default();
+    let always_part = if always_allow {
+        " (alwaysAllow: true)"
+    } else {
+        ""
+    };
+
+    if kind == ApprovalKind::BitwardenRead {
+        let provider = request_payload
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("bitwarden");
+        let conn_id = request_payload
+            .get("connectionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let item_id = request_payload
+            .get("itemId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let vault_id = request_payload
+            .get("vaultId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let item_title = request_payload
+            .get("itemTitle")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let target_hostname = request_payload
+            .get("targetHostname")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let task_scope_id = request_payload
+            .get("taskScopeId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let fields: Vec<&str> = request_payload
+            .get("fields")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let vault_part = if vault_id.is_empty() {
+            String::new()
+        } else {
+            format!(", vaultId: \"{vault_id}\"")
+        };
+        let scope_part = if task_scope_id.is_empty() {
+            String::new()
+        } else {
+            format!(", taskScopeId: \"{task_scope_id}\"")
+        };
+        if approved {
+            return format!(
+                "<system_reminder>\nThe owner has APPROVED your credential read request (approvalId: \"{approval_id}\", provider: \"{provider}\", item: \"{item_title}\", connectionId: \"{conn_id}\", itemId: \"{item_id}\"{vault_part}, targetHostname: \"{target_hostname}\", fields: [{}]{scope_part}).{note_part} Call `ReadCredential` now with this `approvalId`, `connectionId`, `itemId`, and requested `fields` to obtain opaque `$BOTSEAT_CREDENTIAL_*` browserReference handle(s) and continue your task on `{target_hostname}`. Do not ask the user to approve again and never expose or echo plaintext credentials.\n</system_reminder>",
+                fields.join(", ")
+            );
+        }
+        return format!(
+            "<system_reminder>\nThe owner has DENIED your credential read request (approvalId: \"{approval_id}\", provider: \"{provider}\", item: \"{item_title}\", targetHostname: \"{target_hostname}\", fields: [{}]).{note_part} Do not attempt to read this credential or re-request approval unless the user asks; acknowledge briefly and continue or ask how the user prefers to proceed.\n</system_reminder>",
+            fields.join(", ")
+        );
+    }
+
+    let approval_type = request_payload
+        .get("approvalType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    if approval_type == "storage_bot_write" {
+        let tool_name = request_payload
+            .get("toolName")
+            .and_then(Value::as_str)
+            .unwrap_or("storage_write");
+        let summary = request_payload
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if approved {
+            return match storage_exec_outcome {
+                Some(Ok(_)) => format!(
+                    "<system_reminder>\nThe owner has APPROVED your cloud storage write request (approvalId: \"{approval_id}\", tool: \"{tool_name}\", summary: \"{summary}\"){always_part}, and the server has ALREADY executed the write successfully.{note_part} Do NOT re-execute the same write; report completion or continue with your remaining steps.\n</system_reminder>"
+                ),
+                Some(Err((code, msg))) => format!(
+                    "<system_reminder>\nThe owner has APPROVED your cloud storage write request (approvalId: \"{approval_id}\", tool: \"{tool_name}\", summary: \"{summary}\"){always_part}, and the server attempted to execute it immediately, but execution failed ({code}: {msg}).{note_part} Inform the user honestly about the failure and do not silently retry destructive writes.\n</system_reminder>"
+                ),
+                None => format!(
+                    "<system_reminder>\nThe owner has APPROVED your cloud storage write request (approvalId: \"{approval_id}\", tool: \"{tool_name}\", summary: \"{summary}\"){always_part}.{note_part} Continue your task accordingly.\n</system_reminder>"
+                ),
+            };
+        }
+        return format!(
+            "<system_reminder>\nThe owner has DENIED your cloud storage write request (approvalId: \"{approval_id}\", tool: \"{tool_name}\", summary: \"{summary}\").{note_part} Do NOT retry this write; acknowledge briefly and ask how the user wants to proceed.\n</system_reminder>"
+        );
+    }
+
+    if approval_type == "plugin_tool_write" {
+        let tool_id = request_payload
+            .get("toolId")
+            .or_else(|| request_payload.get("toolName"))
+            .and_then(Value::as_str)
+            .unwrap_or("plugin_tool");
+        let conn_id = request_payload
+            .get("connectionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let call_part = source_call_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|c| format!(", callId: \"{c}\""))
+            .unwrap_or_default();
+        if approved {
+            return format!(
+                "<system_reminder>\nThe owner has APPROVED your plugin write tool request (approvalId: \"{approval_id}\", tool: \"{tool_id}\", connectionId: \"{conn_id}\"{call_part}){always_part}.{note_part} Proceed with executing the approved tool call (reusing the same `callId` if applicable) and continue your task without asking for approval again.\n</system_reminder>"
+            );
+        }
+        return format!(
+            "<system_reminder>\nThe owner has DENIED your plugin write tool request (approvalId: \"{approval_id}\", tool: \"{tool_id}\").{note_part} Do NOT retry this write tool call; acknowledge briefly and ask how the user wants to proceed.\n</system_reminder>"
+        );
+    }
+
+    if kind == ApprovalKind::HostAction
+        && let Some(capability) = request_payload.get("capability").and_then(Value::as_str)
+    {
+        let target_summary = request_payload
+            .get("targetSummary")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if approved {
+            return format!(
+                "<system_reminder>\nThe owner has APPROVED your host machine action request (approvalId: \"{approval_id}\", capability: \"{capability}\", target: \"{target_summary}\").{note_part} Proceed with the approved host action and continue your task.\n</system_reminder>"
+            );
+        }
+        return format!(
+            "<system_reminder>\nThe owner has DENIED your host machine action request (approvalId: \"{approval_id}\", capability: \"{capability}\", target: \"{target_summary}\").{note_part} Do NOT retry this host action; acknowledge briefly and ask how the user wants to proceed.\n</system_reminder>"
+        );
+    }
+
+    if approved {
+        format!(
+            "<system_reminder>\nThe owner has APPROVED your approval request (approvalId: \"{approval_id}\", kind: \"{}\"){always_part}.{note_part} Continue your task accordingly.\n</system_reminder>",
+            kind.as_str()
+        )
+    } else {
+        format!(
+            "<system_reminder>\nThe owner has DENIED your approval request (approvalId: \"{approval_id}\", kind: \"{}\").{note_part} Do not retry the denied action; acknowledge briefly and ask how the user wants to proceed.\n</system_reminder>",
+            kind.as_str()
+        )
+    }
+}
+
+/// Resolve the target `(bot_id, channel_id)` for a decided `ApprovalRequest` and enqueue
+/// a deduplicated, zero-plaintext `BotWake` job (`kind = "approval_decided"`).
+pub(crate) async fn enqueue_approval_decision_wake(
+    pool: &sqlx::PgPool,
+    ctx: ApprovalWakeContext<'_>,
+) -> Option<Uuid> {
+    let mut bot_id = ctx.approval.bot_id;
+    let mut channel_id = ctx.approval.channel_id;
+
+    if (bot_id.is_none() || channel_id.is_none())
+        && let Some(msg_id) = ctx.approval.message_id
+        && let Ok(Some(row)) =
+            sqlx::query("SELECT channel_id, sender_bot_id FROM channel_messages WHERE id = $1")
+                .bind(msg_id)
+                .fetch_optional(pool)
+                .await
+    {
+        if channel_id.is_none() {
+            channel_id = row.try_get("channel_id").ok();
+        }
+        if bot_id.is_none() {
+            bot_id = row
+                .try_get::<Option<Uuid>, _>("sender_bot_id")
+                .ok()
+                .flatten();
+        }
+    }
+
+    if bot_id.is_none()
+        && let Some(cid) = channel_id
+    {
+        bot_id = sqlx::query_scalar::<_, Uuid>(
+            "SELECT bot_id FROM channel_members WHERE channel_id = $1 ORDER BY ordinal ASC LIMIT 1",
+        )
+        .bind(cid)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    }
+
+    // For host_action approvals created without an explicit card channel_id, look up an existing
+    // owner DM channel for the bot (never creates a new channel).
+    if channel_id.is_none()
+        && let Some(bid) = bot_id
+    {
+        channel_id = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT c.id
+            FROM channels c
+            INNER JOIN channel_members cm ON cm.channel_id = c.id AND cm.bot_id = $1
+            WHERE c.kind = 'bot_dm'
+            ORDER BY c.created_at ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(bid)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    }
+
+    let (Some(bid), Some(cid)) = (bot_id, channel_id) else {
+        return None;
+    };
+
+    let prompt = build_approval_decision_prompt(&ApprovalPromptInput {
+        approval_id: ctx.approval.id,
+        kind: ctx.approval.kind,
+        request_payload: &ctx.approval.request_payload,
+        source_call_id: ctx.approval.source_call_id.as_deref(),
+        decision: ctx.decision,
+        note: ctx.note,
+        always_allow: ctx.always_allow,
+        storage_exec_outcome: ctx.storage_exec_outcome,
+    });
+
+    let mut payload = json!({
+        "kind": "approval_decided",
+        "decision": ctx.decision,
+        "approvalId": ctx.approval.id,
+        "approvalKind": ctx.approval.kind.as_str(),
+        "botId": bid,
+        "channelId": cid,
+        "messageId": ctx.approval.message_id,
+        "alwaysAllow": ctx.always_allow,
+        "replacePrompt": true,
+        "prompt": prompt,
+    });
+    if let Some(extra) = ctx.extra_payload
+        && let Some(obj) = payload.as_object_mut()
+    {
+        for (k, v) in extra {
+            obj.insert(k, v);
+        }
+    }
+
+    let mut wake_job = EnqueueJob::new(JobQueueName::BotWake, payload);
+    wake_job.dedupe_key = Some(
+        ctx.dedupe_key_override
+            .unwrap_or_else(|| format!("approval-decided:{}:{}", ctx.approval.id, ctx.decision)),
+    );
+    match JobQueueRepo::new(pool.clone())
+        .enqueue_deduped(&wake_job)
+        .await
+    {
+        Ok(Some(enq)) => Some(enq.id),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!(
+                approval_id = %ctx.approval.id,
+                error = %err,
+                "Failed enqueueing BotWake job for approval decision"
+            );
+            None
+        }
+    }
+}
+
+async fn emit_card_state_event(
+    pool: &sqlx::PgPool,
+    channel_id: Uuid,
+    message_id: Uuid,
+    card_state: &str,
+) {
+    let _ = EventLogRepo::new(pool.clone())
+        .append(&NewEvent {
+            topic: event_topics::CHANNEL_MESSAGE_UPDATED.to_owned(),
+            entity_id: Some(channel_id.to_string()),
+            payload: json!({
+                "channelId": channel_id,
+                "messageId": message_id,
+                "cardState": card_state,
+            }),
+        })
+        .await;
+}
+
+async fn enqueue_external_draft_wake(
+    pool: &sqlx::PgPool,
+    channel_id: Uuid,
+    message_id: Uuid,
+    sender_bot_id: Option<Uuid>,
+    metadata: &Value,
+    card_state: &str,
+    error_detail: Option<&str>,
+) {
+    let bot_id = match sender_bot_id {
+        Some(bid) => Some(bid),
+        None => sqlx::query_scalar::<_, Uuid>(
+            "SELECT bot_id FROM channel_members WHERE channel_id = $1 ORDER BY ordinal ASC LIMIT 1",
+        )
+        .bind(channel_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten(),
+    };
+    let Some(bid) = bot_id else {
+        return;
+    };
+
+    let subject = metadata
+        .get("draft")
+        .and_then(|d| d.get("subject"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let recipients: Vec<&str> = metadata
+        .get("draft")
+        .and_then(|d| d.get("to"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let draft_desc = format!("(subject: \"{subject}\", to: [{}])", recipients.join(", "));
+
+    let prompt = match card_state {
+        "sent" => format!(
+            "<system_reminder>\nThe owner approved and SENT your external email draft {draft_desc} (cardState: sent). Do NOT send this email again; confirm completion or continue your task.\n</system_reminder>"
+        ),
+        "dismissed" => format!(
+            "<system_reminder>\nThe owner CANCELLED/DISMISSED your external email draft {draft_desc} (cardState: dismissed). Do NOT send this email; acknowledge briefly and ask how the user would like to proceed.\n</system_reminder>"
+        ),
+        "unknown" => format!(
+            "<system_reminder>\nYour external email draft {draft_desc} settled in state `unknown` (delivery status unconfirmed after timeout/transport error). Do NOT blindly resend to avoid duplicate emails; inform the user and verify delivery before taking further action.\n</system_reminder>"
+        ),
+        other => {
+            let err_part = error_detail
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|e| format!(" Error: {e}."))
+                .unwrap_or_default();
+            format!(
+                "<system_reminder>\nThe owner approved your external email draft {draft_desc}, but sending ended with status `{other}`.{err_part} Do NOT silently resend; inform the user and decide next steps.\n</system_reminder>"
+            )
+        }
+    };
+
+    let mut wake_job = EnqueueJob::new(
+        JobQueueName::BotWake,
+        json!({
+            "kind": "external_draft_decided",
+            "botId": bid,
+            "channelId": channel_id,
+            "messageId": message_id,
+            "cardState": card_state,
+            "replacePrompt": true,
+            "prompt": prompt,
+        }),
+    );
+    wake_job.dedupe_key = Some(format!("external-draft-decided:{message_id}:{card_state}"));
+    if let Err(err) = JobQueueRepo::new(pool.clone())
+        .enqueue_deduped(&wake_job)
+        .await
+    {
+        tracing::warn!(
+            message_id = %message_id,
+            error = %err,
+            "Failed enqueueing BotWake job for external draft decision"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wake_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn builds_clear_zero_plaintext_prompts_for_every_approval_type() {
+        let approval_id = Uuid::nil();
+
+        // 1. BitwardenRead approved & denied
+        let bw_req = json!({
+            "provider": "bitwarden",
+            "connectionId": "conn-1",
+            "itemId": "item-42",
+            "vaultId": "vault-7",
+            "itemTitle": "Unraid Root",
+            "targetHostname": "10.255.0.75",
+            "fields": ["username", "password"],
+            "taskScopeId": "scope-1"
+        });
+        let bw_ok = build_approval_decision_prompt(&ApprovalPromptInput {
+            approval_id,
+            kind: ApprovalKind::BitwardenRead,
+            request_payload: &bw_req,
+            source_call_id: None,
+            decision: "approved",
+            note: None,
+            always_allow: false,
+            storage_exec_outcome: None,
+        });
+        assert!(bw_ok.contains("APPROVED"));
+        assert!(bw_ok.contains("ReadCredential"));
+        assert!(bw_ok.contains("item-42"));
+        assert!(bw_ok.contains("vault-7"));
+        assert!(bw_ok.contains("10.255.0.75"));
+
+        let bw_deny = build_approval_decision_prompt(&ApprovalPromptInput {
+            approval_id,
+            kind: ApprovalKind::BitwardenRead,
+            request_payload: &bw_req,
+            source_call_id: None,
+            decision: "denied",
+            note: Some("use staging instead"),
+            always_allow: false,
+            storage_exec_outcome: None,
+        });
+        assert!(bw_deny.contains("DENIED"));
+        assert!(bw_deny.contains("use staging instead"));
+
+        // 2. storage_bot_write approved (already executed) & failed & denied
+        let st_req = json!({
+            "approvalType": "storage_bot_write",
+            "toolName": "storage_write",
+            "summary": "Write /team/report.md"
+        });
+        let ok_val = json!({"ok": true});
+        let st_ok = build_approval_decision_prompt(&ApprovalPromptInput {
+            approval_id,
+            kind: ApprovalKind::HostAction,
+            request_payload: &st_req,
+            source_call_id: None,
+            decision: "approved",
+            note: None,
+            always_allow: true,
+            storage_exec_outcome: Some(Ok(&ok_val)),
+        });
+        assert!(st_ok.contains("ALREADY executed"));
+        assert!(st_ok.contains("Do NOT re-execute"));
+        assert!(st_ok.contains("alwaysAllow: true"));
+
+        let st_err = build_approval_decision_prompt(&ApprovalPromptInput {
+            approval_id,
+            kind: ApprovalKind::HostAction,
+            request_payload: &st_req,
+            source_call_id: None,
+            decision: "approved",
+            note: None,
+            always_allow: false,
+            storage_exec_outcome: Some(Err(("storage_quota", "quota exceeded"))),
+        });
+        assert!(st_err.contains("execution failed"));
+        assert!(st_err.contains("storage_quota"));
+
+        // 3. plugin_tool_write approved
+        let pt_req = json!({
+            "approvalType": "plugin_tool_write",
+            "toolId": "github:create_issue",
+            "connectionId": "conn-gh"
+        });
+        let pt_ok = build_approval_decision_prompt(&ApprovalPromptInput {
+            approval_id,
+            kind: ApprovalKind::HostAction,
+            request_payload: &pt_req,
+            source_call_id: Some("call-123"),
+            decision: "approved",
+            note: None,
+            always_allow: false,
+            storage_exec_outcome: None,
+        });
+        assert!(pt_ok.contains("github:create_issue"));
+        assert!(pt_ok.contains("call-123"));
+
+        // 4. host_action approved
+        let ha_req = json!({
+            "capability": "screen.click",
+            "targetSummary": "Click Submit button"
+        });
+        let ha_ok = build_approval_decision_prompt(&ApprovalPromptInput {
+            approval_id,
+            kind: ApprovalKind::HostAction,
+            request_payload: &ha_req,
+            source_call_id: None,
+            decision: "approved",
+            note: None,
+            always_allow: false,
+            storage_exec_outcome: None,
+        });
+        assert!(ha_ok.contains("screen.click"));
+        assert!(ha_ok.contains("Click Submit button"));
+    }
 }
