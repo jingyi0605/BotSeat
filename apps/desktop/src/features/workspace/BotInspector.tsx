@@ -41,6 +41,8 @@ export interface BotInspectorProps {
   onPreviewDocument?: (doc: PreviewDocumentTarget) => void;
   onSelectBot?: (botId: string) => void;
   onDeleteBot?: (bot: BotSummary) => void;
+  /** Opens the disband confirmation for a group chat. */
+  onDisbandGroup?: (group: { id: string; name: string }) => void;
   onWorkspaceChanged?: () => void;
   onClose: () => void;
 }
@@ -61,6 +63,7 @@ export function BotInspector({
   onPreviewDocument,
   onSelectBot,
   onDeleteBot,
+  onDisbandGroup,
   onWorkspaceChanged,
   onClose,
 }: BotInspectorProps) {
@@ -243,7 +246,9 @@ export function BotInspector({
               avatarUrl={groupTarget.avatarUrl}
               bots={bots}
               locale={locale}
+              disbandDisabled={enterprisePaused}
               onChanged={onWorkspaceChanged}
+              onDisband={onDisbandGroup}
             />
           ) : null
         ) : mode === "routine" ? (

@@ -1545,6 +1545,8 @@ export interface WorkspaceApi {
   ): Promise<void>;
   uploadGroupAvatar?(channelId: string, bytes: Uint8Array, mimeType?: string): Promise<void>;
   deleteGroupAvatar?(channelId: string): Promise<void>;
+  /** Disband a group chat: removes the group, its messages and group routines. */
+  deleteGroup?(channelId: string): Promise<void>;
   updateGroupMembers?(
     channelId: string,
     memberBotIds: string[],
@@ -5689,6 +5691,12 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         status: res.status,
       });
     }
+  }
+
+  async deleteGroup(channelId: string): Promise<void> {
+    await this.request(`/api/v0/channels/${encodeURIComponent(channelId)}`, {
+      method: "DELETE",
+    });
   }
 
   async deleteGroupAvatar(channelId: string): Promise<void> {
