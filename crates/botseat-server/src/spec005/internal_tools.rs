@@ -2,6 +2,7 @@
 //! with strict server-side permission boundaries, curation guardrails, place reference resolution
 //! (with 3-second short retry), coordinated group tool stratification, and subagent isolation.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use axum::Json;
@@ -681,32 +682,61 @@ pub async fn post_internal_tool_call(
             let description = req.arguments.get("description").and_then(Value::as_str);
             let mode: GroupMode = req
                 .arguments
-                .get("groupMode")
+                .get("group_mode")
+                .or_else(|| req.arguments.get("groupMode"))
                 .and_then(Value::as_str)
                 .unwrap_or("relay")
                 .parse()?;
-            let wake_policy = match req.arguments.get("wakePolicy").and_then(Value::as_str) {
+            let wake_policy = match req
+                .arguments
+                .get("wake_policy")
+                .or_else(|| req.arguments.get("wakePolicy"))
+                .and_then(Value::as_str)
+            {
                 Some(wp) => WakePolicy::parse(wp)?,
                 None => WakePolicy::ChiefFirst,
             };
-            let mut member_bot_ids: Vec<Uuid> = req
+            let raw_member_ids = req
                 .arguments
-                .get("memberBotIds")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .filter_map(|s| Uuid::parse_str(s).ok())
-                        .collect()
-                })
-                .unwrap_or_default();
+                .get("member_ids")
+                .or_else(|| req.arguments.get("memberBotIds"))
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_request",
+                        "CreateChannel requires non-empty 'member_ids'",
+                    )
+                })?;
+            let member_arr = raw_member_ids.as_array().ok_or_else(|| {
+                ApiError::bad_request(
+                    "invalid_request",
+                    "CreateChannel 'member_ids' must be an array of agent UUIDs",
+                )
+            })?;
+            let mut member_bot_ids = Vec::with_capacity(member_arr.len());
+            for item in member_arr {
+                let raw = item.as_str().map(str::trim).unwrap_or_default();
+                let uid = Uuid::parse_str(raw).map_err(|_| {
+                    ApiError::bad_request(
+                        "invalid_request",
+                        format!(
+                            "CreateChannel 'member_ids' contains invalid agent ID '{raw}'; supply agent UUIDs from ListAgents"
+                        ),
+                    )
+                })?;
+                member_bot_ids.push(uid);
+            }
             if member_bot_ids.is_empty() {
-                member_bot_ids.push(bot.id);
+                return Err(ApiError::bad_request(
+                    "invalid_request",
+                    "CreateChannel requires at least 1 agent ID in 'member_ids'",
+                ));
             }
             let coordinator_bot_id = req
                 .arguments
-                .get("coordinatorBotId")
+                .get("coordinator_bot_id")
+                .or_else(|| req.arguments.get("coordinatorBotId"))
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .and_then(|s| Uuid::parse_str(s).ok());
             let group_repo = Spec005GroupRepo::new(state.pool.clone());
             let (created_ch, members) = group_repo
@@ -751,16 +781,30 @@ pub async fn post_internal_tool_call(
                     "result": "refused: UpdateChannel is not allowed during background automation turns",
                 })));
             }
-            let target_cid = req
+            let raw_target_cid = req
                 .arguments
-                .get("channelId")
+                .get("channel_id")
+                .or_else(|| req.arguments.get("channelId"))
                 .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .or(effective_channel_id)
-                .ok_or_else(|| ApiError::bad_request("invalid_request", "channelId required"))?;
-            let existing_ch = chat_repo
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("invalid_request", "UpdateChannel requires 'channel_id'")
+                })?;
+            let target_cid = Uuid::parse_str(raw_target_cid)
+                .map_err(|_| ApiError::not_found("channel_not_found", "Channel not found"))?;
+            let existing_ch = match chat_repo
                 .verify_channel_owner(target_cid, &bot.owner_user_id)
-                .await?;
+                .await
+            {
+                Ok(ch) => ch,
+                Err(_) => {
+                    return Err(ApiError::not_found(
+                        "channel_not_found",
+                        "Channel not found",
+                    ));
+                }
+            };
             let name = req
                 .arguments
                 .get("name")
@@ -772,6 +816,49 @@ pub async fn post_internal_tool_call(
                 .get("description")
                 .and_then(Value::as_str)
                 .map(|s| Some(s.trim()));
+            let has_add = req.arguments.get("add_member_ids").is_some();
+            let has_remove = req.arguments.get("remove_member_ids").is_some();
+            let raw_replace = req
+                .arguments
+                .get("memberBotIds")
+                .or_else(|| req.arguments.get("member_ids"));
+            let new_coord = req
+                .arguments
+                .get("coordinator_bot_id")
+                .or_else(|| req.arguments.get("coordinatorBotId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .and_then(|s| Uuid::parse_str(s).ok());
+
+            if existing_ch.kind != ChannelKind::Group {
+                if has_add || has_remove || raw_replace.is_some() || new_coord.is_some() {
+                    return Err(ApiError::not_found(
+                        "channel_not_found",
+                        "Channel not found",
+                    ));
+                }
+                if name.is_none() && description.is_none() {
+                    return Err(ApiError::not_found(
+                        "channel_not_found",
+                        "Channel not found",
+                    ));
+                }
+            }
+
+            let group_repo = Spec005GroupRepo::new(state.pool.clone());
+            let current_members = if existing_ch.kind == ChannelKind::Group {
+                let members = group_repo.list_channel_members(target_cid).await?;
+                if !members.iter().any(|m| m.bot_id == bot.id) {
+                    return Err(ApiError::not_found(
+                        "channel_not_found",
+                        "Channel not found",
+                    ));
+                }
+                Some(members)
+            } else {
+                None
+            };
+
             let mut updated_ch = existing_ch;
             if (name.is_some() || description.is_some())
                 && let Some(ch) = chat_repo
@@ -780,42 +867,104 @@ pub async fn post_internal_tool_call(
             {
                 updated_ch = ch;
             }
-            let mut updated_members = None;
-            let new_coord = req
-                .arguments
-                .get("coordinatorBotId")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok());
-            if let Some(arr) = req.arguments.get("memberBotIds").and_then(Value::as_array) {
-                if updated_ch.kind != ChannelKind::Group {
-                    return Err(ApiError::bad_request(
-                        "invalid_request",
-                        "Cannot update memberBotIds on a non-group channel",
-                    ));
-                }
-                let ids: Vec<Uuid> = arr
+
+            let mut updated_members = current_members;
+            let mut skipped_member_ids: Vec<String> = Vec::new();
+            if has_add || has_remove {
+                let add_arr = match req.arguments.get("add_member_ids") {
+                    Some(v) => Some(v.as_array().ok_or_else(|| {
+                        ApiError::bad_request(
+                            "invalid_request",
+                            "UpdateChannel 'add_member_ids' must be an array",
+                        )
+                    })?),
+                    None => None,
+                };
+                let remove_arr = match req.arguments.get("remove_member_ids") {
+                    Some(v) => Some(v.as_array().ok_or_else(|| {
+                        ApiError::bad_request(
+                            "invalid_request",
+                            "UpdateChannel 'remove_member_ids' must be an array",
+                        )
+                    })?),
+                    None => None,
+                };
+
+                let remove_set: BTreeSet<Uuid> = remove_arr
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter_map(|s| Uuid::parse_str(s).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let mut next_ids: Vec<Uuid> = updated_members
+                    .as_deref()
+                    .unwrap_or(&[])
                     .iter()
-                    .filter_map(Value::as_str)
-                    .filter_map(|s| Uuid::parse_str(s).ok())
+                    .map(|m| m.bot_id)
+                    .filter(|id| !remove_set.contains(id))
                     .collect();
-                let group_repo = Spec005GroupRepo::new(state.pool.clone());
+
+                if let Some(arr) = add_arr {
+                    let active_owned_ids: BTreeSet<Uuid> = BotRepo::new(state.pool.clone())
+                        .list_active_bots_by_owner(&bot.owner_user_id)
+                        .await?
+                        .into_iter()
+                        .map(|b| b.id)
+                        .collect();
+                    for item in arr {
+                        let raw = item.as_str().map(str::trim).unwrap_or_default();
+                        match Uuid::parse_str(raw) {
+                            Ok(uid) if active_owned_ids.contains(&uid) => {
+                                if !remove_set.contains(&uid) && !next_ids.contains(&uid) {
+                                    next_ids.push(uid);
+                                }
+                            }
+                            _ => {
+                                if !raw.is_empty() {
+                                    skipped_member_ids.push(raw.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let (ch, members) = group_repo
+                    .update_group_members(target_cid, &bot.owner_user_id, &next_ids, new_coord)
+                    .await?;
+                updated_ch = ch;
+                updated_members = Some(members);
+            } else if let Some(raw_ids) = raw_replace {
+                let arr = raw_ids.as_array().ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_request",
+                        "UpdateChannel 'memberBotIds' must be an array",
+                    )
+                })?;
+                let mut ids = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let raw = item.as_str().map(str::trim).unwrap_or_default();
+                    let uid = Uuid::parse_str(raw).map_err(|_| {
+                        ApiError::bad_request(
+                            "invalid_request",
+                            format!("UpdateChannel contains invalid agent ID '{raw}'"),
+                        )
+                    })?;
+                    ids.push(uid);
+                }
                 let (ch, members) = group_repo
                     .update_group_members(target_cid, &bot.owner_user_id, &ids, new_coord)
                     .await?;
                 updated_ch = ch;
                 updated_members = Some(members);
             } else if let Some(coord_id) = new_coord {
-                if updated_ch.kind != ChannelKind::Group {
-                    return Err(ApiError::bad_request(
-                        "invalid_request",
-                        "Cannot update coordinatorBotId on a non-group channel",
-                    ));
-                }
-                let group_repo = Spec005GroupRepo::new(state.pool.clone());
-                let current_ids: Vec<Uuid> = group_repo
-                    .list_channel_members(target_cid)
-                    .await?
-                    .into_iter()
+                let current_ids: Vec<Uuid> = updated_members
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
                     .map(|m| m.bot_id)
                     .collect();
                 let (ch, members) = group_repo
@@ -830,7 +979,7 @@ pub async fn post_internal_tool_call(
                 updated_members = Some(members);
             }
             state.wakeup.notify();
-            Ok(Json(json!({
+            let mut resp = json!({
                 "ok": true,
                 "channel": {
                     "id": updated_ch.id,
@@ -842,7 +991,13 @@ pub async fn post_internal_tool_call(
                     "name": m.name,
                     "ordinal": m.ordinal,
                 })).collect::<Vec<_>>()),
-            })))
+            });
+            if !skipped_member_ids.is_empty()
+                && let Some(obj) = resp.as_object_mut()
+            {
+                obj.insert("skippedMemberIds".to_owned(), json!(skipped_member_ids));
+            }
+            Ok(Json(resp))
         }
 
         "DisconnectChannel" => {
