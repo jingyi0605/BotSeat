@@ -192,3 +192,29 @@ it("opens custom context window and compaction inputs on load when saved values 
   expect(screen.getByLabelText("Context window limit · Custom")).toHaveValue(100000);
   expect(screen.getByLabelText("Auto-compaction threshold · Custom")).toHaveValue(88);
 });
+
+it("picks dedicated models from configured provider profiles instead of free text", async () => {
+  const api = new DemoWorkspaceApi("personal");
+  const { id: providerId } = await api.connectInferenceProvider({ presetId: "deepseek-api", name: "DeepSeek", apiKey: "fixture" });
+  const patch = vi.spyOn(api, "patchFeatureSettings");
+  render(
+    <TooltipProvider>
+      <ModelSection api={api} settings={null} locale="en-US" onSettingsChange={vi.fn()} />
+    </TooltipProvider>,
+  );
+  const utilityProvider = await screen.findByLabelText("Background utility model · Provider");
+  await waitFor(() => expect(utilityProvider).toHaveTextContent("Use global model"));
+  await waitFor(() => expect(utilityProvider).toBeEnabled());
+  fireEvent.click(utilityProvider);
+  fireEvent.click(screen.getByRole("option", { name: /^DeepSeek/ }));
+  const utilityModel = await screen.findByLabelText("Background utility model · Model");
+  await waitFor(() => expect(utilityModel).toHaveTextContent("Demo Chat"));
+  expect(screen.queryByLabelText("Default routine model · Model")).toBeNull();
+  const group = within(utilityProvider.closest<HTMLElement>(".bs-settings-group")!);
+  fireEvent.click(group.getByRole("button", { name: "Save" }));
+  await group.findByText("Saved");
+  expect(patch).toHaveBeenCalledWith({
+    utilityModel: { providerId, modelId: "demo-chat" },
+    routineModel: null,
+  });
+});
