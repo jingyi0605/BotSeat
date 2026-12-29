@@ -94,6 +94,8 @@ struct ProgressEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     attempt: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     total: Option<u32>,
@@ -132,6 +134,16 @@ impl BootstrapEmitter {
     }
 
     fn emit_stage(&mut self, stage: &str, status: &str, message: &str) {
+        self.emit_stage_progress(stage, status, None, message);
+    }
+
+    fn emit_stage_progress(
+        &mut self,
+        stage: &str,
+        status: &str,
+        percent: Option<f64>,
+        message: &str,
+    ) {
         let safe_msg = self.redactor.redact(message);
         self.write_log(&format!("[stage:{stage}:{status}] {safe_msg}"));
         self.emit_event(ProgressEvent {
@@ -140,6 +152,7 @@ impl BootstrapEmitter {
             event_type: "stage".to_owned(),
             stage: Some(stage.to_owned()),
             status: Some(status.to_owned()),
+            percent: percent.map(f64::round),
             attempt: None,
             total: None,
             message: Some(safe_msg),
@@ -160,6 +173,7 @@ impl BootstrapEmitter {
             event_type: "log".to_owned(),
             stage: stage.map(ToOwned::to_owned),
             status: None,
+            percent: None,
             attempt: None,
             total: None,
             message: Some(safe_msg),
@@ -180,6 +194,7 @@ impl BootstrapEmitter {
             event_type: "pull-retry".to_owned(),
             stage: Some("pull".to_owned()),
             status: None,
+            percent: None,
             attempt: Some(attempt),
             total: Some(total),
             message: Some(safe_msg),
@@ -199,6 +214,7 @@ impl BootstrapEmitter {
             event_type: "action-required".to_owned(),
             stage: None,
             status: None,
+            percent: None,
             attempt: None,
             total: None,
             message: action.detail.clone(),
@@ -222,6 +238,7 @@ impl BootstrapEmitter {
             event_type: "error".to_owned(),
             stage: Some(stage.to_owned()),
             status: None,
+            percent: None,
             attempt: None,
             total: None,
             message: Some(safe_msg),
@@ -241,6 +258,7 @@ impl BootstrapEmitter {
             event_type: "result".to_owned(),
             stage: None,
             status: None,
+            percent: None,
             attempt: None,
             total: None,
             message: None,
@@ -744,11 +762,11 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                         &ctx.env,
                         &destinations,
                         &mut mig_redactor,
-                        |stage, status, msg| {
+                        |stage, status, percent, msg| {
                             if stage == "import_db" {
                                 publishing.set(true);
                             }
-                            emitter.emit_stage(stage, status, msg);
+                            emitter.emit_stage_progress(stage, status, percent, msg);
                         },
                         |owner| {
                             manifest.owner_username = Some(owner.to_owned());
@@ -1199,11 +1217,11 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                     &ctx.env,
                     &destinations,
                     &mut mig_redactor,
-                    |stage, status, msg| {
+                    |stage, status, percent, msg| {
                         if stage == "import_db" {
                             publishing.set(true);
                         }
-                        emitter.emit_stage(stage, status, msg);
+                        emitter.emit_stage_progress(stage, status, percent, msg);
                     },
                     |owner| {
                         manifest.owner_username = Some(owner.to_owned());

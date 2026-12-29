@@ -15,9 +15,11 @@ botseat-core = { workspace = true }
 botseat-sigstore = { workspace = true }
 botseat-db = { workspace = true }
 botseat-os-sandbox = { workspace = true }
+bytes = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 flate2 = { workspace = true }
+futures-util = { workspace = true }
 hex = { workspace = true }
 libc = { workspace = true }
 percent-encoding = { workspace = true }
