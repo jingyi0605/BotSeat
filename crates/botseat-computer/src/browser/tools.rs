@@ -204,6 +204,8 @@ fn contains_credential_ref_marker(text: &str) -> bool {
         || text.contains("${BOTSEAT_CREDENTIAL_")
         || text.contains("$BOTSEAT_BITWARDEN_")
         || text.contains("${BOTSEAT_BITWARDEN_")
+        || text.contains("$BOTSEAT_SECRET_")
+        || text.contains("${BOTSEAT_SECRET_")
 }
 
 fn check_hostname_policy(args: &Value) -> Result<Option<String>, String> {
@@ -211,13 +213,18 @@ fn check_hostname_policy(args: &Value) -> Result<Option<String>, String> {
         .get("__secretFill")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let secret_fill_kind = args
+        .get("__secretFillKind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("credential");
     let expected = args
         .get("__expectedHostname")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    if secret_fill && expected.is_none() {
+    if secret_fill && secret_fill_kind != "process_secret" && expected.is_none() {
         return Err(
             "credential_hostname_missing: secret fill requires a non-empty approved target hostname"
                 .to_owned(),
@@ -283,14 +290,20 @@ fn build_fill_form_script(fields: &Value, submit_form: bool) -> String {
                 if (f.id) {{
                     const e = document.getElementById(f.id); if (e) return e;
                 }}
-                if (f.name) {{
-                    const e = document.querySelector('[name=' + JSON.stringify(f.name) + ']'); if (e) return e;
+                if (f.target) {{
+                    try {{ const e = document.querySelector(f.target); if (e) return e; }} catch (_) {{}}
+                    const byId = document.getElementById(f.target); if (byId) return byId;
+                    const byName = document.querySelector('[name=' + JSON.stringify(f.target) + ']'); if (byName) return byName;
+                    const byAria = document.querySelector('[aria-label=' + JSON.stringify(f.target) + ']'); if (byAria) return byAria;
                 }}
                 if (f.ref) {{
                     try {{ const e = document.querySelector(f.ref); if (e) return e; }} catch (_) {{}}
                     const byId = document.getElementById(f.ref); if (byId) return byId;
                     const byName = document.querySelector('[name=' + JSON.stringify(f.ref) + ']'); if (byName) return byName;
                     const byAria = document.querySelector('[aria-label=' + JSON.stringify(f.ref) + ']'); if (byAria) return byAria;
+                }}
+                if (f.name) {{
+                    const e = document.querySelector('[name=' + JSON.stringify(f.name) + ']'); if (e) return e;
                 }}
                 if (f.label) {{
                     const lbl = Array.from(document.querySelectorAll('label')).find(
@@ -1193,7 +1206,61 @@ mod tests {
         assert!(contains_credential_ref_marker(
             "${BOTSEAT_BITWARDEN_PASSWORD_0000}"
         ));
+        assert!(contains_credential_ref_marker(
+            "$BOTSEAT_SECRET_UNRAID_ROOT_PASSWORD"
+        ));
+        assert!(contains_credential_ref_marker(
+            "${BOTSEAT_SECRET_UNRAID_ROOT_PASSWORD}"
+        ));
         assert!(!contains_credential_ref_marker("normal user text"));
+    }
+
+    #[test]
+    fn check_hostname_policy_enforces_credential_and_allows_process_secret_without_hostname() {
+        // Vault credential fill requires non-empty hostname by default
+        assert!(
+            check_hostname_policy(&json!({ "__secretFill": true }))
+                .unwrap_err()
+                .contains("credential_hostname_missing")
+        );
+        assert!(
+            check_hostname_policy(&json!({
+                "__secretFill": true,
+                "__secretFillKind": "credential"
+            }))
+            .unwrap_err()
+            .contains("credential_hostname_missing")
+        );
+        assert_eq!(
+            check_hostname_policy(&json!({
+                "__secretFill": true,
+                "__secretFillKind": "credential",
+                "__expectedHostname": "login.example.com"
+            }))
+            .unwrap()
+            .as_deref(),
+            Some("login.example.com")
+        );
+
+        // Process-secret fill allows omitted hostname while still honoring an explicit hostname
+        assert_eq!(
+            check_hostname_policy(&json!({
+                "__secretFill": true,
+                "__secretFillKind": "process_secret"
+            }))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            check_hostname_policy(&json!({
+                "__secretFill": true,
+                "__secretFillKind": "process_secret",
+                "__expectedHostname": "10.255.0.75"
+            }))
+            .unwrap()
+            .as_deref(),
+            Some("10.255.0.75")
+        );
     }
 
     #[test]
@@ -1213,6 +1280,11 @@ mod tests {
         assert!(fill.contains("requestSubmit"));
         assert!(fill.contains("new Event('input'"));
         assert!(fill.contains("if (true && lastEl && lastEl.form)"));
+        // Explicit `f.target` and `f.ref` must take precedence over descriptive `f.name`
+        let target_idx = fill.find("if (f.target)").expect("must check f.target");
+        let ref_idx = fill.find("if (f.ref)").expect("must check f.ref");
+        let name_idx = fill.find("if (f.name)").expect("must check f.name");
+        assert!(target_idx < name_idx && ref_idx < name_idx);
     }
 
     #[test]
