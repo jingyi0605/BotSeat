@@ -23,7 +23,7 @@ pub use presentation::{
 pub use process_secrets::{normalize_process_secret_name, validate_process_secret_name};
 pub use question::{
     QuestionCardState, QuestionDismissalReason, QuestionMutationOutcome, evaluate_question_dismiss,
-    evaluate_question_response,
+    evaluate_question_response, format_card_status_annotations, format_question_response_value,
 };
 pub use rich_content::{
     ChartDatum, ChartSeries, ChartSpec, ChartType, ColumnAlign, DEFAULT_RICH_SPEC_VERSION,

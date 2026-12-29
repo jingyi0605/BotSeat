@@ -529,6 +529,12 @@ impl DaemonBotRunExecutor {
                 }
                 content.push_str(&format!("[User form submitted: {summary}]"));
             }
+            for note in botseat_core::chat::format_card_status_annotations(&metadata) {
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str(&note);
+            }
             let is_peer = sender == "agent"
                 && peer_view_bot_id.is_some()
                 && sender_bot_id.is_some()

@@ -1469,6 +1469,17 @@ impl Spec005ChatRepo {
                 }
             };
             if let Some(bot_id) = target_bot_id {
+                let answer_summary =
+                    botseat_core::chat::format_question_response_value(&response_value);
+                let question_label = updated
+                    .metadata
+                    .get("widget")
+                    .and_then(|w| w.get("question").or_else(|| w.get("title")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|q| format!(" (\"{q}\")"))
+                    .unwrap_or_default();
                 let mut wake_job = EnqueueJob::new(
                     JobQueueName::BotWake,
                     json!({
@@ -1477,6 +1488,10 @@ impl Spec005ChatRepo {
                         "messageId": message_id,
                         "botId": bot_id,
                         "respondedValue": response_value,
+                        "replacePrompt": true,
+                        "prompt": format!(
+                            "<system_reminder>\nThe user has answered your question card{question_label}. User's answer: {answer_summary}. Continue your task based on this answer without asking the same question again.\n</system_reminder>"
+                        ),
                     }),
                 );
                 wake_job.dedupe_key = Some(format!("question-answered:{message_id}"));

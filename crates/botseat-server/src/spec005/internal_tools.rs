@@ -6136,6 +6136,12 @@ pub async fn post_internal_tool_call(
                             text.push_str(&format!("[User form submitted: {summary}]"));
                             serde_json::to_value(receipt).unwrap_or_else(|_| json!({}))
                         });
+                    for note in botseat_core::chat::format_card_status_annotations(&m.metadata) {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&note);
+                    }
                     let mut row = json!({
                         "id": m.id,
                         "sequence": m.sequence,
