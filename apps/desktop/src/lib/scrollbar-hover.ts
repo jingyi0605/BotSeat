@@ -6,6 +6,12 @@ const SCROLLBAR_MIN_OVERSCROLL_THUMB_PX = 14;
 const SCROLLBAR_DWELL_MS = 140;
 const SCROLLBAR_IDLE_HIDE_MS = 3000;
 const SCROLLBAR_FADE_OUT_MS = 300;
+// Containers inside a closing/collapsed surface (Radix dialogs/popovers/menus in their
+// exit animation, collapsed sidebars, exiting sheets). Radix triggers also carry
+// data-state="closed" but are marked with aria-expanded, so they are excluded.
+const DISMISSED_CONTAINER_SELECTOR =
+  '[data-state="closed"]:not([aria-expanded]), [data-state="exiting"]';
+const OVERLAY_TRACK_SELECTOR = ".bs-overlay-scrollbar";
 
 type Axis = "y" | "x";
 
@@ -76,6 +82,27 @@ function canScrollOnAxis(el: HTMLElement, axis: Axis): boolean {
   return axis === "y"
     ? el.scrollHeight > el.clientHeight + 1
     : el.scrollWidth > el.clientWidth + 1;
+}
+
+/**
+ * True when the scroll container has been removed, hidden, or is inside a surface
+ * that is closing, so its overlay scrollbar must disappear immediately instead of
+ * lingering until the idle auto-hide timer fires.
+ */
+function isDismissedContainer(el: HTMLElement): boolean {
+  if (!el.isConnected) return true;
+  if (el.closest(DISMISSED_CONTAINER_SELECTOR)) return true;
+  if (
+    typeof el.checkVisibility === "function" &&
+    !el.checkVisibility({ visibilityProperty: true, opacityProperty: true })
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isOverlayTrackNode(node: Node): boolean {
+  return node instanceof Element && node.closest(OVERLAY_TRACK_SELECTOR) !== null;
 }
 
 function getVisibleRect(el: HTMLElement): {
@@ -177,8 +204,20 @@ export function installScrollbarHoverObserver(
     startScroll: number;
   } | null = null;
 
+  let domObserver: MutationObserver | null = null;
+  let domCheckFrame: number | null = null;
+
   const getBar = (el: HTMLElement, axis: Axis): OverlayBarState | undefined =>
     bars.get(el)?.[axis];
+
+  const stopDomWatch = () => {
+    domObserver?.disconnect();
+    domObserver = null;
+    if (domCheckFrame !== null) {
+      window.cancelAnimationFrame(domCheckFrame);
+      domCheckFrame = null;
+    }
+  };
 
   const clearDwellTimer = () => {
     if (dwellTimer !== null) {
@@ -211,6 +250,9 @@ export function installScrollbarHoverObserver(
         bars.delete(bar.el);
       }
     }
+    if (bars.size === 0) {
+      stopDomWatch();
+    }
   };
 
   const scheduleHide = (bar: OverlayBarState) => {
@@ -231,7 +273,7 @@ export function installScrollbarHoverObserver(
 
   const updateBarGeometry = (bar: OverlayBarState): boolean => {
     const { el, axis, track, thumb } = bar;
-    if (!el.isConnected || !canScrollOnAxis(el, axis)) {
+    if (isDismissedContainer(el) || !canScrollOnAxis(el, axis)) {
       destroyBar(bar);
       return false;
     }
@@ -399,6 +441,7 @@ export function installScrollbarHoverObserver(
       bars.set(el, entry);
     }
     entry[axis] = bar;
+    startDomWatch();
 
     if (!updateBarGeometry(bar)) return null;
     // Flush initial opacity: 0 before toggling visible so fade-in transitions smoothly
@@ -429,6 +472,49 @@ export function installScrollbarHoverObserver(
       if (entry.x) updateBarGeometry(entry.x);
     }
   };
+
+  // While any overlay bar exists, watch DOM changes (unmounts, open/closed state flips,
+  // hidden/class/style toggles) and re-validate bars once per frame so a bar whose
+  // container was closed or removed disappears together with it.
+  const scheduleDomCheck = () => {
+    if (domCheckFrame !== null) return;
+    domCheckFrame = window.requestAnimationFrame(() => {
+      domCheckFrame = null;
+      refreshAllBars();
+    });
+  };
+
+  const onDomMutations = (records: MutationRecord[]) => {
+    for (const record of records) {
+      if (record.type === "attributes") {
+        if (!isOverlayTrackNode(record.target)) {
+          scheduleDomCheck();
+          return;
+        }
+        continue;
+      }
+      const touchesPage =
+        Array.from(record.addedNodes).some((node) => !isOverlayTrackNode(node)) ||
+        Array.from(record.removedNodes).some(
+          (node) => !(node instanceof Element && node.classList.contains("bs-overlay-scrollbar")),
+        );
+      if (touchesPage) {
+        scheduleDomCheck();
+        return;
+      }
+    }
+  };
+
+  function startDomWatch() {
+    if (domObserver || typeof MutationObserver === "undefined") return;
+    domObserver = new MutationObserver(onDomMutations);
+    domObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-state", "hidden", "class", "style", "open"],
+    });
+  }
 
   const onScroll = (event: Event) => {
     const target = event.target;
@@ -569,5 +655,6 @@ export function installScrollbarHoverObserver(
       if (entry.x) destroyBar(entry.x);
     }
     bars.clear();
+    stopDomWatch();
   };
 }
