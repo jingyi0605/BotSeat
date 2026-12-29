@@ -2,7 +2,6 @@ import { Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode }
 import {
   ArrowLeft,
   ArrowRight,
-  Building2,
   CirclePlay,
   HardDrive,
   Monitor,
@@ -16,7 +15,6 @@ import { Banner } from "../components/ui/Card";
 import { Button, IconButton } from "../components/ui/Button";
 import { ChunkErrorBoundary, lazyWithRetry } from "../components/ui/ChunkErrorBoundary";
 import { Input, PasswordInput } from "../components/ui/Input";
-import { Switch } from "../components/ui/Switch";
 import { BotMatrix, EntryChrome, EntryControls } from "../components/brand";
 import { translate, type AppMessageKey } from "../i18n";
 import type { AppearanceMode, Locale } from "../lib/theme";
@@ -62,7 +60,6 @@ export function SignInFlow(props: SignInFlowProps) {
     phase,
     probedConfig,
     probedServerUrl,
-    connectToEnterprise: initialEnterprise,
     errorCode,
     errorMessage,
     busy,
@@ -80,7 +77,6 @@ export function SignInFlow(props: SignInFlowProps) {
         ? window.location.origin
         : "http://127.0.0.1:8787"),
   );
-  const [wantEnterprise, setWantEnterprise] = useState(initialEnterprise);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirmation, setConfirmation] = useState("");
@@ -100,10 +96,6 @@ export function SignInFlow(props: SignInFlowProps) {
     }
   }, [probedServerUrl]);
 
-  useEffect(() => {
-    setWantEnterprise(initialEnterprise);
-  }, [initialEnterprise]);
-
   const t = (key: AppMessageKey) => translate(locale, key);
   const canDeployLocally = desktopHost && !isHostedWeb;
 
@@ -116,8 +108,7 @@ export function SignInFlow(props: SignInFlowProps) {
 
   const resolvedError = (() => {
     if (!errorCode) return null;
-    if (errorCode === "space_mismatch_enterprise") return t("serverSpaceMismatchEnterprise");
-    if (errorCode === "space_mismatch_personal") return t("serverSpaceMismatchPersonal");
+    if (errorCode === "space_mismatch") return t("serverSpaceMismatch");
     if (errorCode === "invalid_credentials" || errorCode === "unauthorized") {
       return t("invalidCredentials");
     }
@@ -132,7 +123,7 @@ export function SignInFlow(props: SignInFlowProps) {
 
   const handleProbeSubmit = (e: FormEvent) => {
     e.preventDefault();
-    void probeServer(serverUrl, wantEnterprise);
+    void probeServer(serverUrl);
   };
 
   const setup = phase === "setup";
@@ -232,7 +223,7 @@ export function SignInFlow(props: SignInFlowProps) {
           className="w-full"
           size="lg"
           loading={busy}
-          onClick={() => void probeServer(probedServerUrl || window.location.origin, false)}
+          onClick={() => void probeServer(probedServerUrl || window.location.origin, probedConfig?.space.spaceKind)}
         >
           {t("retry")}
         </Button>
@@ -255,11 +246,10 @@ export function SignInFlow(props: SignInFlowProps) {
                 onBusyChange={setInitializing}
                 onMigratedConnect={(targetUrl, migratedUsername) => {
                   setServerUrl(targetUrl);
-                  setWantEnterprise(false);
                   if (migratedUsername) {
                     setUsername(migratedUsername);
                   }
-                  void probeServer(targetUrl, false);
+                  void probeServer(targetUrl, "personal");
                 }}
               />
             </Suspense>
@@ -350,21 +340,6 @@ export function SignInFlow(props: SignInFlowProps) {
             autoFocus
             required
           />
-          <label className="bs-entry-option-row">
-            <span className="flex items-center gap-2.5 text-body-sm font-medium text-[var(--text-primary)]">
-              <Building2
-                className="w-4 h-4 shrink-0 text-[var(--status-enterprise-fg)]"
-                strokeWidth={1.75}
-                aria-hidden="true"
-              />
-              {t("connectToEnterpriseLabel")}
-            </span>
-            <Switch
-              checked={wantEnterprise}
-              onCheckedChange={setWantEnterprise}
-              ariaLabel={t("connectToEnterpriseLabel")}
-            />
-          </label>
           <Button
             type="submit"
             variant="primary"
@@ -395,8 +370,7 @@ export function SignInFlow(props: SignInFlowProps) {
                 onWorkModeChange={setWorkSelection}
                 onDeployedConnect={(localUrl, creds) => {
                   setServerUrl(localUrl);
-                  setWantEnterprise(false);
-                  void probeServer(localUrl, false).then(() => {
+                  void probeServer(localUrl, "personal").then(() => {
                     if (creds) {
                       setUsername(creds.username);
                       void signIn(creds.username, creds.password);

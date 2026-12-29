@@ -383,8 +383,6 @@ export const EN_US: Record<AppMessageKey, string> = {
   hostedWebLoginSubtitle:
     "Same-origin server is automatically locked for Hosted Web mode.",
   entryConnectServer: "Connect to Existing Server",
-  entryConnectServerDesc:
-    "Enter your self-hosted server URL, or check 'Connect to Enterprise' for BotSeat Hub.",
   entryLocalDeploy: "Deploy on This Computer",
   entryLocalDeployDesc:
     "One-click setup via the standalone botseat CLI (zero-sandbox / Docker / cloud sandbox, coming in Phase 5).",
@@ -395,13 +393,9 @@ export const EN_US: Record<AppMessageKey, string> = {
 
   serverUrlLabel: "Server URL",
   serverUrlPlaceholder: "http://127.0.0.1:8787 or https://botseat.example.com",
-  connectToEnterpriseLabel: "Connect to Enterprise",
   probeServerBtn: "Continue",
   probingServer: "Connecting…",
-  serverSpaceMismatchEnterprise:
-    "Target server is a Personal instance, but 'Connect to Enterprise' is checked. Verify your Hub URL or uncheck it.",
-  serverSpaceMismatchPersonal:
-    "Target server is an Enterprise space. Please check 'Connect to Enterprise' to proceed.",
+  serverSpaceMismatch: "The space type at this address has changed. Check the server URL and reconnect.",
   serverUnreachable: "Unable to reach the server. Verify the URL and ensure the service is running.",
 
   ownerSetupTitle: "Create admin account",
