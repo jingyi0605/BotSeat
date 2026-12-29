@@ -221,6 +221,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   private demoScreenGeneration = 0;
   private uploadedAssets = new Map<string, { meta: UploadedAssetMeta; bytes: Uint8Array }>();
   private deletedBotIds = new Set<string>();
+  private deletedGroupIds = new Set<string>();
   private clearedRunChannels = new Set<string>();
   /** Simulated live runs per channel (thinking -> tool -> typing -> reply). */
   private demoRuns: Record<string, ChannelActivityRun[]> = {};
@@ -1316,7 +1317,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           updatedAt: now,
         },
       ].filter((c) => {
-        if (c.kind === "group") return true;
+        if (c.kind === "group") return !this.deletedGroupIds.has(c.id);
         const botKey = `bot-${c.id.replace(/^chan-/, "")}`;
         return !this.deletedBotIds.has(botKey);
       }),
@@ -5894,6 +5895,12 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       ...(input.name !== undefined ? { name: input.name } : {}),
       ...(input.description !== undefined ? { description: input.description } : {}),
     });
+  }
+
+  async deleteGroup(channelId: string): Promise<void> {
+    this.deletedGroupIds.add(channelId);
+    this.demoGroupOverrides.delete(channelId);
+    delete this.channels[channelId];
   }
 
   async uploadGroupAvatar(channelId: string): Promise<void> {

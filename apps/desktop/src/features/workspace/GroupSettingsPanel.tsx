@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
-import { Crown } from "lucide-react";
+import { Crown, Trash2 } from "lucide-react";
 import { Badge, Button, Input, SegmentedControl, Select, Switch } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
@@ -41,7 +41,9 @@ export interface GroupSettingsPanelProps {
   avatarUrl?: string | null;
   bots: BotSummary[];
   locale: Locale;
+  disbandDisabled?: boolean;
   onChanged?: () => void;
+  onDisband?: (group: { id: string; name: string }) => void;
 }
 
 export function GroupSettingsPanel({
@@ -57,7 +59,9 @@ export function GroupSettingsPanel({
   avatarUrl,
   bots,
   locale,
+  disbandDisabled = false,
   onChanged,
+  onDisband,
 }: GroupSettingsPanelProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const tv = (key: AppMessageKey, vars: Record<string, string | number>) =>
@@ -485,6 +489,24 @@ export function GroupSettingsPanel({
           />
         </div>
       </div>
+
+      {onDisband && (
+        <div className="bs-inspector-settings-group flex flex-col gap-1">
+          <button
+            type="button"
+            disabled={disbandDisabled}
+            onClick={() => onDisband({ id: channelId, name: draft.name.trim() || name })}
+            className="bs-inspector-action-row text-[var(--status-danger-text)] disabled:opacity-45"
+            data-testid="group-disband-btn"
+          >
+            <Trash2 size={15} strokeWidth={1.75} />
+            <span>{t("disbandGroupMenu")}</span>
+          </button>
+          <p className="px-2 text-caption text-[var(--text-tertiary)]">
+            {t("disbandGroupSettingsHint")}
+          </p>
+        </div>
+      )}
     </div>
   );
 }

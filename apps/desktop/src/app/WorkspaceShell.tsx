@@ -1172,6 +1172,11 @@ export function WorkspaceShell({
   const [deleteBotTarget, setDeleteBotTarget] = useState<BotSummary | null>(null);
   const [deletingBot, setDeletingBot] = useState(false);
   const [deleteBotError, setDeleteBotError] = useState<string | null>(null);
+  const [disbandGroupTarget, setDisbandGroupTarget] = useState<{ id: string; name: string } | null>(
+    null,
+  );
+  const [disbandingGroup, setDisbandingGroup] = useState(false);
+  const [disbandGroupError, setDisbandGroupError] = useState<string | null>(null);
   const [libraryRefreshSeq, setLibraryRefreshSeq] = useState(0);
   const [contextMenu, setContextMenu] = useState<{
     itemId: string;
@@ -1617,6 +1622,40 @@ export function WorkspaceShell({
     }
   };
 
+  const requestDisbandGroup = (target: { id: string; name: string }) => {
+    setDisbandGroupError(null);
+    setDisbandGroupTarget(target);
+  };
+
+  const handleDisbandGroupConfirm = async () => {
+    if (!disbandGroupTarget || !api?.deleteGroup || disbandingGroup) return;
+    setDisbandingGroup(true);
+    setDisbandGroupError(null);
+    const targetId = disbandGroupTarget.id;
+    try {
+      await api.deleteGroup(targetId);
+      if (pinnedSet.has(targetId)) {
+        togglePinItem(targetId);
+      }
+      if (sectionByChannel[targetId]) {
+        sidebarLayout.moveToSection(targetId, null);
+      }
+      const wasSelected = selectedChannelId === targetId;
+      await refreshSnapshot();
+      setLibraryRefreshSeq((n) => n + 1);
+      if (wasSelected) {
+        const fallbackBot =
+          snapshot?.bots.find((b) => b.isPrimary) ?? snapshot?.bots[0] ?? null;
+        if (fallbackBot) selectBot(fallbackBot.id);
+      }
+      setDisbandGroupTarget(null);
+    } catch (err) {
+      setDisbandGroupError(err instanceof Error ? err.message : t("error"));
+    } finally {
+      setDisbandingGroup(false);
+    }
+  };
+
   const newBotPreviewLook = useMemo(
     () => robotLook(newBotName.trim() || t("appName")),
     [newBotName, locale],
@@ -1816,6 +1855,7 @@ export function WorkspaceShell({
         setActiveSection("chat");
       }}
       onDeleteBot={(b) => setDeleteBotTarget(b)}
+      onDisbandGroup={api?.deleteGroup ? requestDisbandGroup : undefined}
       onWorkspaceChanged={() => void refreshSnapshot()}
       onClose={() => {
         setRoutineFocus(null);
@@ -2979,6 +3019,29 @@ export function WorkspaceShell({
             )}
           {(() => {
             const targetItem = rosterItems.find((it) => it.id === contextMenu.itemId);
+            if (targetItem?.kind === "group" && api?.deleteGroup) {
+              return (
+                <>
+                  <div role="separator" className="bs-menu-separator" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-danger=""
+                    disabled={enterprisePaused}
+                    className="bs-menu-item w-full cursor-pointer hover:bg-[var(--menu-item-highlight)] disabled:opacity-50 disabled:cursor-not-allowed"
+                    onClick={() => {
+                      requestDisbandGroup({ id: targetItem.channelId, name: targetItem.name });
+                      setContextMenu(null);
+                    }}
+                  >
+                    <span className="bs-menu-item-icon">
+                      <Trash2 strokeWidth={1.75} />
+                    </span>
+                    <span>{t("disbandGroupMenu")}</span>
+                  </button>
+                </>
+              );
+            }
             if (!targetItem || targetItem.kind !== "bot" || !targetItem.bot) return null;
             const botTarget = targetItem.bot;
             return (
@@ -3122,6 +3185,57 @@ export function WorkspaceShell({
         {deleteBotError && (
           <p className="text-caption text-[var(--status-danger-fg)]" role="alert">
             {deleteBotError}
+          </p>
+        )}
+      </Modal>
+
+      {/* Disband Group Second-Confirmation Modal */}
+      <Modal
+        open={Boolean(disbandGroupTarget)}
+        onOpenChange={(open) => {
+          if (!open && !disbandingGroup) {
+            setDisbandGroupTarget(null);
+            setDisbandGroupError(null);
+          }
+        }}
+        size="sm"
+        icon={<AlertTriangle strokeWidth={1.75} />}
+        title={t("disbandGroupModalTitle")}
+        description={
+          disbandGroupTarget
+            ? `${t("disbandGroupModalDescPrefix")}${disbandGroupTarget.name}${t("disbandGroupModalDescSuffix")}`
+            : undefined
+        }
+        closeLabel={t("close")}
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={disbandingGroup}
+              onClick={() => {
+                setDisbandGroupTarget(null);
+                setDisbandGroupError(null);
+              }}
+            >
+              {t("cancel")}
+            </Button>
+            <Button
+              variant="danger-solid"
+              size="sm"
+              loading={disbandingGroup}
+              disabled={disbandingGroup || enterprisePaused}
+              onClick={() => void handleDisbandGroupConfirm()}
+              data-testid="disband-group-confirm-btn"
+            >
+              {disbandingGroup ? t("disbandGroupDisbanding") : t("disbandGroupConfirmBtn")}
+            </Button>
+          </>
+        }
+      >
+        {disbandGroupError && (
+          <p className="text-caption text-[var(--status-danger-fg)]" role="alert">
+            {disbandGroupError}
           </p>
         )}
       </Modal>
