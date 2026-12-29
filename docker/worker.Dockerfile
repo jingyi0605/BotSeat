@@ -14,6 +14,7 @@ FROM rust:1.93-alpine AS deps-manifests
 WORKDIR /manifests
 
 COPY Cargo.toml Cargo.lock ./
+COPY crates/botseat-hub-protocol/Cargo.toml crates/botseat-hub-protocol/Cargo.toml
 COPY crates/botseat-core/Cargo.toml crates/botseat-core/Cargo.toml
 COPY crates/botseat-sigstore/Cargo.toml crates/botseat-sigstore/Cargo.toml
 COPY crates/botseat-os-sandbox/Cargo.toml crates/botseat-os-sandbox/Cargo.toml
@@ -94,6 +95,7 @@ RUN set -eu; \
            target/release/build/botseat-* \
            target/release/botseat-daemon \
            target/release/botseat-worker-init \
+           crates/botseat-hub-protocol/src \
            crates/botseat-core/src \
            crates/botseat-os-sandbox/src \
            crates/botseat-db/src \
@@ -105,10 +107,11 @@ RUN set -eu; \
 
 FROM deps AS builder
 
-# Restore real release Cargo.toml / Cargo.lock and copy only the 8 workspace crates in
+# Restore real release Cargo.toml / Cargo.lock and copy only the workspace crates in
 # `botseat-daemon`'s runtime dependency closure so edits to CLI, desktop host bridge,
 # mobile FFI, sigstore, or computer crates never invalidate worker cache.
 COPY Cargo.toml Cargo.lock ./
+COPY crates/botseat-hub-protocol ./crates/botseat-hub-protocol
 COPY crates/botseat-core ./crates/botseat-core
 COPY crates/botseat-os-sandbox ./crates/botseat-os-sandbox
 COPY crates/botseat-db ./crates/botseat-db

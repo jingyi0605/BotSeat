@@ -285,6 +285,16 @@ test("version.mjs check passes on repository and set/check catches drift", () =>
   }
 });
 
+test("both Rust images stage the shared protocol manifest and build with its real sources", () => {
+  for (const image of ["worker", "computer"]) {
+    const recipe = readFileSync(join(REPO_ROOT, "docker", image + ".Dockerfile"), "utf8");
+    const manifests = copySources(extractStageRecipe(recipe, "deps-manifests"));
+    const builder = copySources(extractStageRecipe(recipe, "builder"));
+    assert.ok(manifests.includes("crates/botseat-hub-protocol/Cargo.toml"), image + " manifest");
+    assert.ok(builder.includes("crates/botseat-hub-protocol"), image + " sources");
+  }
+});
+
 test("image-inputs hashes worker, computer, and computer-base deterministically and fails closed on globs", () => {
   for (const kind of ["worker", "computer", "computer-base"]) {
     const hash = imageInputs(kind, REPO_ROOT);

@@ -11,6 +11,7 @@ FROM rust:1.93-bookworm AS deps-manifests
 WORKDIR /manifests
 
 COPY Cargo.toml Cargo.lock ./
+COPY crates/botseat-hub-protocol/Cargo.toml crates/botseat-hub-protocol/Cargo.toml
 COPY crates/botseat-core/Cargo.toml crates/botseat-core/Cargo.toml
 COPY crates/botseat-sigstore/Cargo.toml crates/botseat-sigstore/Cargo.toml
 COPY crates/botseat-os-sandbox/Cargo.toml crates/botseat-os-sandbox/Cargo.toml
@@ -90,15 +91,17 @@ RUN set -eu; \
            target/release/botseat-box-init \
            target/release/botseat-computer \
            target/release/botseat-installs \
+           crates/botseat-hub-protocol/src \
            crates/botseat-core/src \
            crates/botseat-computer/src
 
 FROM deps AS builder
 
-# Restore real release Cargo.toml / Cargo.lock and copy only `botseat-core` and
+# Restore real release Cargo.toml / Cargo.lock and copy only the protocol, core, and
 # `botseat-computer` so edits to server/worker/db/plugins/cli/mobile never invalidate
 # the computer image or its `image-inputs.mjs` content hash.
 COPY Cargo.toml Cargo.lock ./
+COPY crates/botseat-hub-protocol ./crates/botseat-hub-protocol
 COPY crates/botseat-core ./crates/botseat-core
 COPY crates/botseat-computer ./crates/botseat-computer
 
