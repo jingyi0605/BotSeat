@@ -448,7 +448,53 @@ export type ChatInteractiveCard =
       allowedRecipient?: string | null;
       sentUnder?: boolean;
       sendError?: string | null;
+    }
+  | {
+      kind: "credential_read_approval";
+      cardId: string;
+      approvalId?: string | null;
+      provider: "bitwarden" | "1password" | string;
+      accountLabel?: string | null;
+      vaultAccount?: string | null;
+      vaultName?: string | null;
+      connectionId?: string | null;
+      itemId?: string | null;
+      vaultId?: string | null;
+      itemTitle: string;
+      vaultItemTitle?: string | null;
+      itemUris?: string[];
+      targetHostname: string;
+      fields: string[];
+      cardState: "pending" | "approved" | "rejected" | "expired";
+      grantMode?: "once" | "temporary" | "permanent";
+      allowInRoutines?: boolean;
+      grantExpiresAt?: string | null;
+      routineGrantId?: string | null;
     };
+
+export type CredentialGrantMode = "once" | "temporary" | "permanent";
+
+export interface RoutineCredentialGrant {
+  id: string;
+  ownerUserId: string;
+  botId: string;
+  connectionId: string;
+  provider: string;
+  itemId: string;
+  vaultId: string;
+  itemTitle: string;
+  accountLabel: string;
+  targetHostname: string;
+  allowedFields: string[];
+  allowInChat: boolean;
+  allowInRoutines: boolean;
+  expiresAt?: string | null;
+  sourceApprovalId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastUsedAt?: string | null;
+  connectionStatus?: string | null;
+}
 
 export type BotTemplateCardState = "draft" | "published" | "unpublished";
 export type BotTemplateMutationAction = "import" | "publish" | "unpublish";

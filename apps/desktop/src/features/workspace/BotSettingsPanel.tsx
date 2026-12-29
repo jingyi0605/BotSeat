@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CalendarClock, CircleHelp, History, Plus, Share2, Trash2 } from "lucide-react";
-import { Button, IconButton, Input, Spinner, Switch, Tooltip } from "../../components/ui";
+import { CalendarClock, CircleHelp, History, KeyRound, Plus, Share2, Trash2 } from "lucide-react";
+import { Badge, Button, IconButton, Input, Spinner, Switch, Tooltip } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { downloadBotTemplateJson } from "../../lib/bot-template";
 import { hasIdentityDraftConflict } from "../../lib/memory-diff";
 import type { Locale } from "../../lib/theme";
-import type { BotRoutine, BotSummary, UpdateBotInput, VoiceSettingsFullView } from "../../lib/types";
+import type {
+  BotRoutine,
+  BotSummary,
+  RoutineCredentialGrant,
+  UpdateBotInput,
+  VoiceSettingsFullView,
+} from "../../lib/types";
 import { resolveBotVoicePickerState } from "../../lib/voice-catalog";
 import { BotProviderVoiceSelect } from "../voice/VoicePickers";
 import { BotAvatarPicker } from "./BotAvatarPicker";
@@ -691,6 +697,9 @@ export function BotSettingsPanel({
         )}
       </div>
 
+      {/* Spec 010.4.1 — Remembered routine credential grants (view & revoke) */}
+      <RoutineCredentialGrantsBlock api={api} botId={bot.id} locale={locale} />
+
       {/* Footer actions */}
       <div className="bs-inspector-settings-group flex flex-col gap-1">
         <button
@@ -725,6 +734,141 @@ export function BotSettingsPanel({
           </Tooltip>
         )}
       </div>
+    </div>
+  );
+}
+
+function RoutineCredentialGrantsBlock({
+  api,
+  botId,
+  locale,
+}: {
+  api: WorkspaceApi | null;
+  botId: string;
+  locale: Locale;
+}) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+  const tv = (key: AppMessageKey, vars: Record<string, string | number>) =>
+    translateVars(locale, key, vars);
+  const [grants, setGrants] = useState<RoutineCredentialGrant[] | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!api?.listRoutineCredentialGrants) {
+      setGrants([]);
+      return;
+    }
+    setGrants(null);
+    setErrorText(null);
+    api
+      .listRoutineCredentialGrants(botId)
+      .then((list) => {
+        if (!cancelled) setGrants(list);
+      })
+      .catch(() => {
+        if (!cancelled) setGrants([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, botId]);
+
+  const handleRevoke = async (grantId: string) => {
+    if (!api?.revokeRoutineCredentialGrant) return;
+    setRevokingId(grantId);
+    setErrorText(null);
+    try {
+      await api.revokeRoutineCredentialGrant(grantId);
+      setGrants((cur) => (cur ? cur.filter((g) => g.id !== grantId) : cur));
+    } catch {
+      setErrorText(t("botSettingsRoutineCredsRevokeFailed"));
+    } finally {
+      setRevokingId(null);
+    }
+  };
+
+  if (grants !== null && grants.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="bs-inspector-settings-group" data-testid="bot-routine-credential-grants">
+      <h3 className="bs-inspector-settings-heading">{t("botSettingsRoutineCredsHeading")}</h3>
+      {grants === null ? (
+        <div className="flex justify-center py-2 text-[var(--text-tertiary)]">
+          <Spinner size={14} />
+        </div>
+      ) : (
+        <ul className="flex flex-col gap-1.5">
+          {grants.map((grant) => {
+            const providerLabel =
+              grant.provider === "1password"
+                ? "1Password"
+                : grant.provider === "bitwarden"
+                  ? "Bitwarden"
+                  : grant.provider;
+            const notReady =
+              grant.connectionStatus && grant.connectionStatus !== "ready";
+            const expTime = grant.expiresAt
+              ? (() => {
+                  const d = new Date(grant.expiresAt);
+                  return Number.isNaN(d.getTime())
+                    ? null
+                    : d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+                })()
+              : null;
+            const scopeLabel = grant.expiresAt
+              ? expTime
+                ? tv("botSettingsRoutineCredsTagTemp", { time: expTime })
+                : t("cardCredApprovalTempBadgePlain")
+              : t("botSettingsRoutineCredsTagPermanent");
+            return (
+              <li
+                key={grant.id}
+                className="flex items-start justify-between gap-2 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-2"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                    <KeyRound size={13} strokeWidth={1.75} className="shrink-0 text-[var(--text-secondary)]" />
+                    <span className="truncate text-body-sm font-medium text-[var(--text-primary)]">
+                      {grant.itemTitle || grant.targetHostname}
+                    </span>
+                    <Badge tone={grant.allowInRoutines ? "info" : "neutral"} size="sm">
+                      {scopeLabel}
+                    </Badge>
+                    {notReady && (
+                      <Badge tone="warning" size="sm">
+                        {t("botSettingsRoutineCredsDisconnected")}
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="truncate text-caption text-[var(--text-tertiary)] font-mono">
+                    {[providerLabel, grant.targetHostname, grant.allowedFields.join(", ")]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </div>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  loading={revokingId === grant.id}
+                  disabled={revokingId !== null}
+                  onClick={() => void handleRevoke(grant.id)}
+                >
+                  {t("botSettingsRoutineCredsRevoke")}
+                </Button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {errorText && (
+        <p role="alert" className="text-caption text-[var(--status-danger-text)]">
+          {errorText}
+        </p>
+      )}
     </div>
   );
 }
