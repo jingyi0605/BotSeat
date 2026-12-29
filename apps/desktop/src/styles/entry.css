@@ -130,26 +130,29 @@
     display: none;
     flex-wrap: wrap;
     justify-content: center;
-    gap: 8px;
-    margin-top: 14px;
+    align-items: center;
+    gap: 10px;
+    margin-top: 12px;
   }
   .bs-entry-chip {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    height: 28px;
-    padding: 0 12px;
-    border-radius: var(--radius-pill);
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-secondary);
-    background: var(--bg-glass-control);
-    box-shadow: inset 0 0 0 1px var(--border-hairline);
+    gap: 5px;
+    font-size: 12.5px;
+    line-height: 18px;
+    font-weight: 450;
+    color: var(--text-tertiary);
+  }
+  .bs-entry-chip + .bs-entry-chip::before {
+    content: "·";
+    margin-right: 5px;
+    opacity: 0.45;
   }
   .bs-entry-chip svg {
     width: 13px;
     height: 13px;
     color: var(--text-tertiary);
+    opacity: 0.85;
   }
   @media (min-width: 920px) {
     .bs-entry-hero {
@@ -1213,10 +1216,6 @@
     bottom: 7%;
     text-align: center;
     max-width: 85%;
-  }
-  @media (prefers-reduced-motion: no-preference) {
-    .bs-ai-orbit::before { animation: bs-ai-rotate 80s linear infinite; }
-    @keyframes bs-ai-rotate { to { transform: rotate(360deg); } }
   }
 
   .bs-onb-select {
