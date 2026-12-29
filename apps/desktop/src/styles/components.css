@@ -2894,6 +2894,31 @@
     overflow-y: auto;
   }
 
+  /* Quiet space indicator in the settings rail header: tinted dot + muted label. */
+  .bs-settings-space-tag {
+    --space-dot: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    line-height: 1;
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    color: var(--text-tertiary);
+  }
+  .bs-settings-space-tag[data-space="enterprise"] {
+    --space-dot: var(--status-enterprise-dot);
+  }
+  .bs-settings-space-tag-dot {
+    width: 6px;
+    height: 6px;
+    flex-shrink: 0;
+    border-radius: 9999px;
+    background: var(--space-dot);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--space-dot) 16%, transparent);
+  }
+
   .bs-settings-nav-item {
     display: flex;
     align-items: center;

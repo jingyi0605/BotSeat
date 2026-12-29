@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
-import { Badge, IconButton, Spinner } from "../../components/ui";
+import { IconButton, Spinner } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import {
@@ -186,9 +186,14 @@ export function SettingsView({
           <span className="font-[var(--bs-font-display)] text-[13px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
             {t("navSettings")}
           </span>
-          <Badge tone={isEnterprise ? "enterprise" : "neutral"} size="sm">
-            {isEnterprise ? "Hub" : "Local"}
-          </Badge>
+          <span
+            className="bs-settings-space-tag"
+            data-space={isEnterprise ? "enterprise" : "personal"}
+            data-testid="settings-space-tag"
+          >
+            <span aria-hidden="true" className="bs-settings-space-tag-dot" />
+            {isEnterprise ? t("enterpriseSpace") : t("personalSpace")}
+          </span>
         </div>
 
         <nav aria-label={t("navSettings")} className="flex sm:flex-col gap-0.5">
