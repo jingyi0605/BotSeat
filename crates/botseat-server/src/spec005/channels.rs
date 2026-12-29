@@ -267,9 +267,22 @@ pub async fn delete_channel(
     Path(channel_id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     let chat_repo = Spec005ChatRepo::new(state.pool.clone());
-    let _ = chat_repo
+    let channel = chat_repo
         .verify_channel_access(channel_id, &auth.user_id, auth.actor_ownership_epoch)
         .await?;
+    if channel.kind != ChannelKind::Group {
+        return Err(ApiError::bad_request(
+            "not_a_group",
+            "Only group channels can be disbanded",
+        ));
+    }
+    // Disbanding a group stops any in-flight round before its rows disappear.
+    let _ = crate::stop::round_stop::stop_channel_round(
+        &state,
+        channel_id,
+        crate::stop::round_stop::StopChannelRoundRequest::default(),
+    )
+    .await;
     let group_repo = Spec005GroupRepo::new(state.pool.clone());
     let _ = group_repo.delete_channel(channel_id).await?;
     state.wakeup.notify();

@@ -386,6 +386,15 @@ impl Spec005GroupRepo {
             .bind(channel_id)
             .execute(&mut *tx)
             .await?;
+        // Rows referencing `channels(id)` without ON DELETE CASCADE
+        sqlx::query("DELETE FROM external_channel_mappings WHERE channel_id = $1")
+            .bind(channel_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM voice_sessions WHERE channel_id = $1")
+            .bind(channel_id)
+            .execute(&mut *tx)
+            .await?;
         let deleted = sqlx::query("DELETE FROM channels WHERE id = $1")
             .bind(channel_id)
             .execute(&mut *tx)
