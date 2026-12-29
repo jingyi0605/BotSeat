@@ -6,7 +6,6 @@ abstract final class AppRoutes {
   static const String directory = '/directory';
   static const String chat = '/chat/:id';
   static const String outbox = '/outbox';
-  static const String sidebar = '/sidebar';
   static const String messageSearch = '/message-search';
   static const String conversationCreate = '/conversation/create';
   static const String conversationProfile = '/conversation/:id/profile';
@@ -29,7 +28,6 @@ abstract final class AppRoutes {
   static const String routines = '/routines';
   static const String routineEditor = '/routines/editor';
   static const String calendarSettings = '/calendar-settings';
-  static const String marketplace = '/marketplace';
   static const String share = '/share';
   static const String mediaViewer = '/media-viewer';
   static const String documentViewer = '/document-viewer';
@@ -41,7 +39,6 @@ abstract final class AppRoutes {
     directory,
     chat,
     outbox,
-    sidebar,
     messageSearch,
     conversationCreate,
     conversationProfile,
@@ -64,7 +61,6 @@ abstract final class AppRoutes {
     routines,
     routineEditor,
     calendarSettings,
-    marketplace,
     share,
     mediaViewer,
     documentViewer,

@@ -124,7 +124,6 @@ class S {
   String get memory => tr('记忆', 'Memory');
   String get outbox => tr('消息发件箱', 'Outbox');
   String get account => tr('账户与空间', 'Account & spaces');
-  String get marketplace => tr('角色市场', 'Marketplace');
   String get pinned => tr('置顶', 'Pinned');
   String get work => tr('工作', 'Work');
   String get life => tr('生活', 'Life');
