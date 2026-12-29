@@ -2231,7 +2231,9 @@
     z-index: 4;
     display: inline-flex;
     pointer-events: none;
-    --count-ring: var(--bs-avatar-ring-bg, var(--bg-window));
+  }
+  .bs-avatar-unread .bs-count {
+    box-shadow: var(--count-sheen), 0 1px 3px rgba(0, 0, 0, 0.28);
   }
   .bs-avatar-unread[data-size="md"] {
     right: -6px;
