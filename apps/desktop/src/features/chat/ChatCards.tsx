@@ -238,7 +238,7 @@ export function ChatCardRenderer({
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-body-sm font-medium text-[var(--text-primary)]">
-              <MessageCircle className="w-4 h-4 text-emerald-500 shrink-0" strokeWidth={2.25} />
+              <MessageCircle className="w-4 h-4 text-[var(--status-success-dot)] shrink-0" strokeWidth={2} />
               <span>{t("cardMessageApp")}</span>
             </div>
             <Badge tone={badgeTone} dot={state !== "unknown"}>
@@ -301,7 +301,7 @@ export function ChatCardRenderer({
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
-            <MessageCircle className="w-5 h-5 text-emerald-500 shrink-0" strokeWidth={2.25} />
+            <MessageCircle className="w-5 h-5 text-[var(--status-success-dot)] shrink-0" strokeWidth={2} />
             <div className="text-h3 text-[var(--text-primary)] truncate">
               {t("cardMessageConfirm")}
             </div>
@@ -324,7 +324,7 @@ export function ChatCardRenderer({
 
           {card.text ? (
             <div
-              className="rounded-lg bg-emerald-500/12 border border-emerald-500/20 px-3 py-2 text-[var(--text-primary)] whitespace-pre-wrap"
+              className="rounded-[var(--radius-sm)] bg-[var(--status-success-bg)] border border-[var(--border-hairline)] px-3 py-2 text-[var(--text-primary)] whitespace-pre-wrap"
               dir="auto"
             >
               {card.text}

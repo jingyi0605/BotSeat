@@ -843,7 +843,6 @@
    * Card & Banner
    * ======================================================================== */
   .bs-card {
-    --card-stripe: transparent;
     position: relative;
     color: var(--text-primary);
     background-color: var(--bg-surface-card);
@@ -856,15 +855,14 @@
       box-shadow var(--duration-normal) var(--ease-standard),
       border-color var(--duration-fast) var(--ease-standard);
   }
-  .bs-card[data-stripe] {
-    background-image: linear-gradient(90deg, var(--card-stripe) 0, var(--card-stripe) 3px, transparent 3px);
+  /* Reserve subtle border tinting solely for pending attention / error states;
+   * status badges carry the semantic tone without stacked 3px left bars. */
+  .bs-card[data-stripe="warning"] {
+    border-color: color-mix(in srgb, var(--status-warning-dot) 28%, var(--border-subtle));
   }
-  .bs-card[data-stripe="warning"] { --card-stripe: var(--status-warning-dot); }
-  .bs-card[data-stripe="danger"] { --card-stripe: var(--status-danger-dot); }
-  .bs-card[data-stripe="info"] { --card-stripe: var(--status-info-dot); }
-  .bs-card[data-stripe="success"] { --card-stripe: var(--status-success-dot); }
-  .bs-card[data-stripe="enterprise"] { --card-stripe: var(--status-enterprise-dot); }
-  .bs-card[data-stripe="accent"] { --card-stripe: var(--accent); }
+  .bs-card[data-stripe="danger"] {
+    border-color: color-mix(in srgb, var(--status-danger-dot) 30%, var(--border-subtle));
+  }
 
   .bs-card[data-interactive] {
     cursor: pointer;
@@ -887,6 +885,7 @@
     box-shadow: var(--shadow-card), 0 0 0 1px var(--accent);
   }
 
+  /* Keep card category icons neutral so status badges carry the single semantic cue. */
   .bs-card-icon {
     display: inline-flex;
     align-items: center;
@@ -894,7 +893,7 @@
     flex-shrink: 0;
     width: 30px;
     height: 30px;
-    border-radius: 9px;
+    border-radius: var(--radius-sm);
     color: var(--text-secondary);
     background: var(--bg-surface-subtle);
     box-shadow: inset 0 0 0 1px var(--border-hairline);
@@ -902,31 +901,6 @@
   .bs-card-icon svg {
     width: 16px;
     height: 16px;
-  }
-  .bs-card-icon[data-tone="warning"] {
-    color: var(--status-warning-fg);
-    background: var(--status-warning-bg);
-    box-shadow: none;
-  }
-  .bs-card-icon[data-tone="danger"] {
-    color: var(--status-danger-fg);
-    background: var(--status-danger-bg);
-    box-shadow: none;
-  }
-  .bs-card-icon[data-tone="success"] {
-    color: var(--status-success-fg);
-    background: var(--status-success-bg);
-    box-shadow: none;
-  }
-  .bs-card-icon[data-tone="info"] {
-    color: var(--status-info-fg);
-    background: var(--status-info-bg);
-    box-shadow: none;
-  }
-  .bs-card-icon[data-tone="accent"] {
-    color: var(--accent-text);
-    background: var(--accent-soft);
-    box-shadow: none;
   }
 
   .bs-banner {
@@ -939,16 +913,8 @@
     padding: 10px 12px 10px 14px;
     border-radius: var(--radius-md);
     color: var(--text-primary);
-    background-color: var(--bg-canvas-elevated);
-    background-image: linear-gradient(
-      100deg,
-      color-mix(in srgb, var(--banner-dot) 13%, transparent) 0%,
-      color-mix(in srgb, var(--banner-dot) 6%, transparent) 100%
-    );
-    border: 1px solid color-mix(in srgb, var(--banner-dot) 24%, transparent);
-    box-shadow:
-      inset 0 1px 0 color-mix(in srgb, var(--glass-rim-top) 50%, transparent),
-      var(--shadow-xs);
+    background-color: color-mix(in srgb, var(--banner-dot) 8%, var(--bg-canvas-elevated));
+    border: 1px solid color-mix(in srgb, var(--banner-dot) 20%, var(--border-hairline));
     font-size: 13px;
     line-height: 19px;
   }

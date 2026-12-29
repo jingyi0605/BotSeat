@@ -5,7 +5,7 @@ import { cn } from "../../lib/cn";
 export type CardStripe = "none" | "warning" | "danger" | "info" | "success" | "enterprise" | "accent";
 
 export interface CardProps extends React.HTMLAttributes<HTMLDivElement> {
-  /** 3px leading tone stripe, clipped by the card's concentric radius. */
+  /** Subtle semantic tone hint (only warning/danger softly tint the border). */
   accentStripe?: CardStripe;
   padded?: boolean;
   /** Hover lift + press settle; adds button semantics when `onClick` is set. */
@@ -44,7 +44,7 @@ export const Card = React.forwardRef<HTMLDivElement, CardProps>(function Card(
           event.currentTarget.click();
         }
       }}
-      className={cn("bs-card", padded && "p-4", accentStripe !== "none" && padded && "pl-[19px]", className)}
+      className={cn("bs-card", padded && "p-4", className)}
       {...props}
     />
   );
