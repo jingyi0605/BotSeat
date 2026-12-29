@@ -9,7 +9,7 @@ import 'package:flutter/widgets.dart';
 /// Desktop-parity bottom dynamic bot status row (`ChatTranscript.tsx:BotThinkingSlot`),
 /// rendered at the bottom of the conversation thread right above the composer.
 ///
-/// Shows the bot's animated avatar (or group workers + readers), a shimmering live
+/// Shows the bot's avatar (or group workers + readers), a shimmering live
 /// activity caption (`正在思考`, `正在搜索网络`, `正在执行命令`, ...), optional elapsed
 /// minute badge, and a trailing chevron that opens the run log screen on tap.
 class BotThinkingSlot extends StatefulWidget {
@@ -113,13 +113,13 @@ class _BotThinkingSlotState extends State<BotThinkingSlot> with SingleTickerProv
     super.dispose();
   }
 
-  Widget _buildLeadingAvatar(BotProfile? targetBot, {double size = 22, bool active = true}) {
+  Widget _buildLeadingAvatar(BotProfile? targetBot, {double size = 22}) {
     final spec = targetBot?.avatar ?? const BotAvatarSpec(BotAvatarColor.slate, BotAvatarShape.round);
     final bytes = widget.avatarBytesResolver?.call(targetBot?.avatarUrl);
     return BotAvatar(
       spec: spec,
       size: size,
-      active: active,
+      active: false,
       imageBytes: bytes,
     );
   }
@@ -132,7 +132,7 @@ class _BotThinkingSlotState extends State<BotThinkingSlot> with SingleTickerProv
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         if (activeWorker != null) ...<Widget>[
-          _buildLeadingAvatar(activeWorker, size: 22, active: true),
+          _buildLeadingAvatar(activeWorker, size: 22),
           const SizedBox(width: 8),
         ],
         if (readers.isNotEmpty) ...<Widget>[
@@ -147,7 +147,7 @@ class _BotThinkingSlotState extends State<BotThinkingSlot> with SingleTickerProv
                     top: 0,
                     child: Opacity(
                       opacity: 0.72,
-                      child: _buildLeadingAvatar(readers[i], size: 18, active: false),
+                      child: _buildLeadingAvatar(readers[i], size: 18),
                     ),
                   ),
               ],
@@ -222,7 +222,7 @@ class _BotThinkingSlotState extends State<BotThinkingSlot> with SingleTickerProv
         if (group != null)
           _buildGroupAvatars(group)
         else ...<Widget>[
-          _buildLeadingAvatar(widget.bot, size: 22, active: true),
+          _buildLeadingAvatar(widget.bot, size: 22),
           const SizedBox(width: 8),
         ],
         Flexible(child: _buildShimmerCaption(context)),
