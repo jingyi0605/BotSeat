@@ -1691,7 +1691,7 @@ export const ZH_CN = {
   settingsModelNoSelection: "尚未选择模型，请先连接服务商并应用模型。",
   settingsModelSpecializedTitle: "专用模型",
   settingsModelUtilityTitle: "后台工具模型",
-  settingsModelUtilityDesc: "用于记忆提取、语音播报润色与后台摘要，留空则跟随全局模型。",
+  settingsModelUtilityDesc: "用于记忆提取、语音播报润色与后台摘要，未单独指定时跟随全局模型。",
   settingsModelRoutineTitle: "默认定时任务模型",
   settingsModelRoutineDesc: "定时与事件触发任务的默认模型，单个任务可单独覆盖。",
   settingsModelUseGlobal: "跟随全局模型",
