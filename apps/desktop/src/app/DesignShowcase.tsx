@@ -87,7 +87,7 @@ export function DesignShowcase() {
   return (
     <TooltipProvider>
       <div
-        className="relative min-h-screen w-full"
+        className="relative h-full w-full overflow-y-auto overscroll-contain"
         style={{
           background:
             desktopHost && !theme.glassDisabled ? "transparent" : "var(--wallpaper)",

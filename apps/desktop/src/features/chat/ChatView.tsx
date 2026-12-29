@@ -2403,7 +2403,7 @@ export function ChatView({
       <div
         ref={setScrollContainer}
         data-testid="chat-message-stream"
-        className="flex-1 min-h-0 overflow-y-auto px-5 pt-14 pb-28 bs-scroll-fade-top"
+        className="flex-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain px-5 pt-14 pb-28 bs-scroll-fade-top"
         style={composerDockHeight ? { paddingBottom: composerDockHeight + 24 } : undefined}
         onScroll={() => {
           stickToBottom.onScroll();

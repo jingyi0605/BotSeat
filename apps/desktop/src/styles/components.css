@@ -1082,6 +1082,7 @@
      * them to shrink and scroll when clamped by `max-height`. */
     flex: 1 1 auto;
     overflow-y: auto;
+    overscroll-behavior: contain;
   }
   .bs-dialog-footer {
     display: flex;
@@ -2270,6 +2271,8 @@
   /* Gently dissolve scrolled roster rows right as they glide behind the
    * floating footer, keeping rows above the buttons completely crisp. */
   .bs-sidebar-nav {
+    overflow-x: hidden;
+    overscroll-behavior: contain;
     -webkit-mask-image: linear-gradient(
       to bottom,
       #000 0,
