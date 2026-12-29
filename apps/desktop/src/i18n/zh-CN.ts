@@ -896,6 +896,7 @@ export const ZH_CN = {
   settingsTabUsage: "用量",
   settingsTabVoiceNotes: "语音备忘录",
   settingsTabServer: "服务器",
+  settingsTabToolManagement: "工具管理",
   settingsTabTools: "工具与权限",
   settingsTabProviders: "工具提供者",
   settingsTabNotifications: "通知",

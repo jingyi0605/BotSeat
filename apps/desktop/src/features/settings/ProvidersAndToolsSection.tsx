@@ -1,15 +1,17 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
-import { Badge, Button, Select } from "../../components/ui";
+import { Badge, Button, SegmentedControl, Select } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import type {
+  PluginCenterSnapshot,
   WebProvidersFullView,
   WebToolKind,
   WebToolStrategy,
 } from "../../lib/types";
 import { SettingsGroup, SettingsHeading, SettingsIntro, SettingsRow } from "./SettingsUi";
+import { ToolsPermissionsSection } from "./ToolsPermissionsSection";
 
 interface WebProviderCatalogEntry {
   id: string;
@@ -35,10 +37,12 @@ export function ProvidersSection({
   api,
   locale,
   isEnterprise,
+  embedded = false,
 }: {
   api: WorkspaceApi | null;
   locale: Locale;
   isEnterprise: boolean;
+  embedded?: boolean;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
 
@@ -67,7 +71,7 @@ export function ProvidersSection({
   if (isEnterprise) {
     return (
       <div data-testid="settings-providers-panel">
-        <SettingsHeading>{t("settingsTabProviders")}</SettingsHeading>
+        {embedded ? null : <SettingsHeading>{t("settingsTabProviders")}</SettingsHeading>}
         <SettingsIntro>{t("settingsProvidersEnterpriseIntro")}</SettingsIntro>
       </div>
     );
@@ -86,7 +90,7 @@ export function ProvidersSection({
   if (!page) {
     return (
       <div data-testid="settings-providers-panel">
-        <SettingsHeading>{t("settingsTabProviders")}</SettingsHeading>
+        {embedded ? null : <SettingsHeading>{t("settingsTabProviders")}</SettingsHeading>}
         <SettingsIntro>{t("settingsProvidersIntro")}</SettingsIntro>
         <SettingsGroup>
           {(["search", "fetch"] as const).map((tool) => {
@@ -170,24 +174,42 @@ export function ProvidersSection({
 
   return (
     <div data-testid="settings-providers-panel">
-      <SettingsHeading>
-        <button
-          type="button"
-          onClick={() => openPage(null)}
-          className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
-        >
-          {t("settingsProvidersBack")}
-        </button>
-        <ChevronRight
-          className="mx-1 inline size-4 align-[-2px] text-[var(--text-tertiary)]"
-          strokeWidth={1.75}
-        />
-        <span>
-          {page === "search"
-            ? t("settingsProvidersSearchTitle")
-            : t("settingsProvidersFetchTitle")}
-        </span>
-      </SettingsHeading>
+      {embedded ? (
+        <div className="-mt-1 mb-4 flex items-center gap-1 px-1 text-[13px] font-medium text-[var(--text-primary)]">
+          <button
+            type="button"
+            onClick={() => openPage(null)}
+            className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            {t("settingsProvidersBack")}
+          </button>
+          <ChevronRight className="size-3.5 text-[var(--text-tertiary)]" strokeWidth={1.75} />
+          <span>
+            {page === "search"
+              ? t("settingsProvidersSearchTitle")
+              : t("settingsProvidersFetchTitle")}
+          </span>
+        </div>
+      ) : (
+        <SettingsHeading>
+          <button
+            type="button"
+            onClick={() => openPage(null)}
+            className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            {t("settingsProvidersBack")}
+          </button>
+          <ChevronRight
+            className="mx-1 inline size-4 align-[-2px] text-[var(--text-tertiary)]"
+            strokeWidth={1.75}
+          />
+          <span>
+            {page === "search"
+              ? t("settingsProvidersSearchTitle")
+              : t("settingsProvidersFetchTitle")}
+          </span>
+        </SettingsHeading>
+      )}
 
       <SettingsGroup>
         <SettingsRow
@@ -317,6 +339,76 @@ export function ProvidersSection({
           {t("settingsSaveBtn")}
         </Button>
       </div>
+    </div>
+  );
+}
+
+export type ToolManagementSubTab = "providers" | "permissions";
+
+export function ToolManagementSection({
+  api,
+  locale,
+  isEnterprise,
+  enterprisePaused,
+  pluginTools,
+  onPluginToolsChange,
+  initialSubTab = null,
+}: {
+  api: WorkspaceApi | null;
+  locale: Locale;
+  isEnterprise: boolean;
+  enterprisePaused: boolean;
+  pluginTools: PluginCenterSnapshot | null;
+  onPluginToolsChange: (next: PluginCenterSnapshot) => void;
+  initialSubTab?: ToolManagementSubTab | null;
+}) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+  const resolveSubTab = (preferred: ToolManagementSubTab | null): ToolManagementSubTab => {
+    if (isEnterprise) return "permissions";
+    return preferred === "permissions" ? "permissions" : "providers";
+  };
+
+  const [subTab, setSubTab] = useState<ToolManagementSubTab>(() => resolveSubTab(initialSubTab));
+
+  useEffect(() => {
+    if (isEnterprise) {
+      setSubTab("permissions");
+    } else if (initialSubTab) {
+      setSubTab(initialSubTab);
+    }
+  }, [initialSubTab, isEnterprise]);
+
+  const effectiveTab: ToolManagementSubTab = isEnterprise ? "permissions" : subTab;
+
+  return (
+    <div data-testid="settings-tool-management">
+      {isEnterprise ? null : (
+        <div className="mb-6" data-testid="settings-tools-tabs">
+          <SegmentedControl<ToolManagementSubTab>
+            ariaLabel={t("settingsTabToolManagement")}
+            size="sm"
+            value={effectiveTab}
+            onChange={setSubTab}
+            options={[
+              { value: "providers", label: t("settingsTabProviders") },
+              { value: "permissions", label: t("settingsTabTools") },
+            ]}
+          />
+        </div>
+      )}
+
+      {effectiveTab === "providers" && !isEnterprise ? (
+        <ProvidersSection api={api} locale={locale} isEnterprise={isEnterprise} embedded />
+      ) : (
+        <ToolsPermissionsSection
+          api={api}
+          locale={locale}
+          isEnterprise={isEnterprise}
+          enterprisePaused={enterprisePaused}
+          pluginTools={pluginTools}
+          onPluginToolsChange={onPluginToolsChange}
+        />
+      )}
     </div>
   );
 }
