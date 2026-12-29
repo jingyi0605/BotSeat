@@ -364,17 +364,20 @@ impl RoutedLlmGateway {
         if self.is_enterprise || self.pi_bridge.is_none() {
             return GatewayRoutingBackend::PureRust;
         }
-        // RFC 9449 DPoP (`google-interactions`) runs in pure Rust with ring ECDSA P-256 signing
-        if req.api_format == InferenceApiFormat::GoogleInteractions {
-            return GatewayRoutingBackend::PureRust;
-        }
-        // Route subscription OAuth providers, cross-provider thinking histories, and built-in
-        // multi-vendor protocols through `pi-model-bridge` (wrapping MIT `@mariozechner/pi-ai`)
+        // Route subscription OAuth providers (including Google AI Ultra `google-interactions`),
+        // cross-provider thinking histories, and built-in multi-vendor protocols through
+        // `pi-model-bridge` (wrapping MIT `@earendil-works/pi-ai` & `@earendil-works/pi-coding-agent`).
         let has_cross_provider_thinking = Self::has_cross_provider_thinking(req);
         let is_subscription_or_builtin = matches!(
             provider_template_id(&req.provider_id),
-            "openai-codex" | "claude-code" | "anthropic" | "openai" | "openrouter"
-        );
+            "openai-codex"
+                | "claude-code"
+                | "google-ai-ultra"
+                | "anthropic"
+                | "openai"
+                | "openrouter"
+        ) || req.api_format
+            == InferenceApiFormat::GoogleInteractions;
         if has_cross_provider_thinking
             || is_subscription_or_builtin
             || req.auth.oauth_access_token.is_some()

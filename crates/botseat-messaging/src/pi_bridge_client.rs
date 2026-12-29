@@ -147,6 +147,104 @@ impl PiBridgeGateway {
         })
     }
 
+    /// Start a native Pi OAuth login session (`POST /v1/oauth/sessions`), returning the initial
+    /// session payload alongside the held bridge lease so the idle reaper cannot terminate the
+    /// bridge while the user completes browser authentication.
+    pub async fn oauth_session_start(
+        &self,
+        provider_id: &str,
+    ) -> Result<(Value, Option<Box<dyn BridgeLeaseHandle>>), GatewayError> {
+        let (sock, lease) = self.resolve_socket_and_lease().await?;
+        let body_bytes = serde_json::to_vec(&json!({
+            "providerId": provider_template_id(provider_id),
+        }))
+        .map_err(|e| GatewayError::simple(ModelErrorCategory::TransientNetwork, e.to_string()))?;
+        let (status, body) =
+            unix_http_request(&sock, "POST", "/v1/oauth/sessions", Some(&body_bytes)).await?;
+        if status >= 400 {
+            let txt = String::from_utf8_lossy(&body);
+            return Err(GatewayError::simple(
+                ModelErrorCategory::AuthInvalid,
+                format!("pi-model-bridge oauth/sessions start failed (HTTP {status}): {txt}"),
+            ));
+        }
+        let val = serde_json::from_slice(&body).map_err(|e| {
+            GatewayError::simple(
+                ModelErrorCategory::TransientNetwork,
+                format!("Invalid oauth/sessions start JSON: {e}"),
+            )
+        })?;
+        Ok((val, lease))
+    }
+
+    /// Poll a native Pi OAuth login session (`GET /v1/oauth/sessions/:sid`).
+    pub async fn oauth_session_get(&self, bridge_sid: &str) -> Result<Value, GatewayError> {
+        let (sock, _lease) = self.resolve_socket_and_lease().await?;
+        let path = format!("/v1/oauth/sessions/{bridge_sid}");
+        let (status, body) = unix_http_request(&sock, "GET", &path, None).await?;
+        if status >= 400 {
+            let txt = String::from_utf8_lossy(&body);
+            return Err(GatewayError::simple(
+                ModelErrorCategory::AuthInvalid,
+                format!("pi-model-bridge oauth/sessions get failed (HTTP {status}): {txt}"),
+            ));
+        }
+        serde_json::from_slice(&body).map_err(|e| {
+            GatewayError::simple(
+                ModelErrorCategory::TransientNetwork,
+                format!("Invalid oauth/sessions get JSON: {e}"),
+            )
+        })
+    }
+
+    /// Submit a manual callback URL / response to a native Pi OAuth login session
+    /// (`POST /v1/oauth/sessions/:sid/respond`).
+    pub async fn oauth_session_respond(
+        &self,
+        bridge_sid: &str,
+        value: &str,
+    ) -> Result<Value, GatewayError> {
+        let (sock, _lease) = self.resolve_socket_and_lease().await?;
+        let path = format!("/v1/oauth/sessions/{bridge_sid}/respond");
+        let body_bytes = serde_json::to_vec(&json!({ "value": value })).map_err(|e| {
+            GatewayError::simple(ModelErrorCategory::TransientNetwork, e.to_string())
+        })?;
+        let (status, body) = unix_http_request(&sock, "POST", &path, Some(&body_bytes)).await?;
+        if status >= 400 {
+            let txt = String::from_utf8_lossy(&body);
+            return Err(GatewayError::simple(
+                ModelErrorCategory::AuthInvalid,
+                format!("pi-model-bridge oauth/sessions respond failed (HTTP {status}): {txt}"),
+            ));
+        }
+        serde_json::from_slice(&body).map_err(|e| {
+            GatewayError::simple(
+                ModelErrorCategory::TransientNetwork,
+                format!("Invalid oauth/sessions respond JSON: {e}"),
+            )
+        })
+    }
+
+    /// Cancel a native Pi OAuth login session (`DELETE /v1/oauth/sessions/:sid`).
+    pub async fn oauth_session_cancel(&self, bridge_sid: &str) -> Result<Value, GatewayError> {
+        let (sock, _lease) = self.resolve_socket_and_lease().await?;
+        let path = format!("/v1/oauth/sessions/{bridge_sid}");
+        let (status, body) = unix_http_request(&sock, "DELETE", &path, None).await?;
+        if status >= 400 {
+            let txt = String::from_utf8_lossy(&body);
+            return Err(GatewayError::simple(
+                ModelErrorCategory::AuthInvalid,
+                format!("pi-model-bridge oauth/sessions cancel failed (HTTP {status}): {txt}"),
+            ));
+        }
+        serde_json::from_slice(&body).map_err(|e| {
+            GatewayError::simple(
+                ModelErrorCategory::TransientNetwork,
+                format!("Invalid oauth/sessions cancel JSON: {e}"),
+            )
+        })
+    }
+
     /// Call `POST /v1/oauth/start` on the Unix socket bridge.
     pub async fn oauth_start_metadata(
         &self,
