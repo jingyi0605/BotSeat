@@ -33,7 +33,10 @@ pub mod voice;
 pub use automation::AutomationRepo;
 pub use bot::BotRepo;
 pub use channel::ChannelRepo;
-pub use computers::{BoundBotPreservationInfo, ComputersRepo};
+pub use computers::{
+    BoundBotPreservationInfo, ComputersRepo, PersonalComputerRemovalOutcome,
+    RemovedComputerFallback,
+};
 pub use enterprise::EnterpriseRepo;
 pub use host_machine_grants::{
     CleanupMachinesOutcome, EnrollDedupOutcome, EnrollMachineInput, HostMachineGrantsRepo,
