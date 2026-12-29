@@ -59,3 +59,4 @@ pub use repos::{
     decrypt_voice_secret, encrypt_voice_secret, has_real_hardware_fingerprint,
     memory_revision_scope, normalize_skill_slug, release_bot_group_tasks_in_tx,
 };
+pub use repos::{RoutineCredentialGrant, UpsertRoutineCredentialGrantInput};

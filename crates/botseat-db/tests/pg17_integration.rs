@@ -2262,7 +2262,10 @@ async fn portable_archive_v1_full_119_models_field_parity_5_secrets_reencrypt_an
     )
     .await
     .expect("v2 83-table export");
-    assert_eq!(v2_export.manifest.jsonl_files.len(), 84);
+    assert_eq!(
+        v2_export.manifest.jsonl_files.len(),
+        EXPECTED_PHYSICAL_TABLE_COUNT as usize
+    );
     assert!(
         verify_workspace_digest(&v2_export.manifest, &src_workspace)
             .await

@@ -46,7 +46,10 @@ async fn setup_isolated_pool() -> PgPool {
         .await
         .expect("connect isolated");
     let report = run_migrations(&pool).await.expect("run migrations");
-    assert_eq!(report.table_count, 84);
+    assert_eq!(
+        report.table_count,
+        botseat_db::EXPECTED_PHYSICAL_TABLE_COUNT
+    );
     pool
 }
 

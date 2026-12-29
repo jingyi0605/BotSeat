@@ -173,7 +173,10 @@ impl TestApp {
         let report = run_migrations(&pool)
             .await
             .expect("run 83-table migrations");
-        assert_eq!(report.table_count, 84);
+        assert_eq!(
+            report.table_count,
+            botseat_db::EXPECTED_PHYSICAL_TABLE_COUNT
+        );
 
         let computer = Arc::new(MockComputerClient::healthy());
         let wakeup = Arc::new(EventWakeupHub::new());

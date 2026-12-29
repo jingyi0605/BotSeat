@@ -28,7 +28,10 @@ async fn migrate_export_and_import_with_secret_rotation_on_real_pg17() {
 
     let src_pool = PgPoolFactory::connect_test(&base_url).await.unwrap();
     let report = run_migrations(&src_pool).await.unwrap();
-    assert_eq!(report.table_count, 84);
+    assert_eq!(
+        report.table_count,
+        botseat_db::EXPECTED_PHYSICAL_TABLE_COUNT
+    );
 
     // Seed a user, an encrypted inference_provider secret, and an event row.
     let src_secret = "source-secret-0123456789abcdef0123456789abcdef";
@@ -106,7 +109,10 @@ async fn migrate_export_and_import_with_secret_rotation_on_real_pg17() {
         String::from_utf8_lossy(&export_out.stderr)
     );
     let export_json: serde_json::Value = serde_json::from_slice(&export_out.stdout).unwrap();
-    assert_eq!(export_json["tablesExported"], 84);
+    assert_eq!(
+        export_json["tablesExported"],
+        botseat_db::EXPECTED_PHYSICAL_TABLE_COUNT
+    );
     assert!(archive_path.is_file());
 
     // 2. Run REAL `botseat migrate import --source-secret-stdin` into fresh DB under DIFFERENT target secret.

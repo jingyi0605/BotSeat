@@ -107,6 +107,7 @@ pub const TOPOLOGICAL_TABLE_ORDER: &[&str] = &[
     "external_message_receipts",
     "external_outbound_deliveries",
     "approval_requests",
+    "routine_credential_grants",
     "process_secrets",
     // Domain 8
     "voice_sessions",
@@ -1031,9 +1032,12 @@ mod tests {
 
     #[test]
     fn topological_order_contains_exact_83_unique_tables() {
-        assert_eq!(TOPOLOGICAL_TABLE_ORDER.len(), 84);
+        assert_eq!(
+            TOPOLOGICAL_TABLE_ORDER.len(),
+            crate::EXPECTED_PHYSICAL_TABLE_COUNT as usize
+        );
         let unique: HashSet<&str> = TOPOLOGICAL_TABLE_ORDER.iter().copied().collect();
-        assert_eq!(unique.len(), 84);
+        assert_eq!(unique.len(), crate::EXPECTED_PHYSICAL_TABLE_COUNT as usize);
     }
 
     #[test]
