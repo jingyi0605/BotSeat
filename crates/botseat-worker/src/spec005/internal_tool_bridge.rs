@@ -234,6 +234,18 @@ pub fn build_internal_tool_plan_with_frozen(
     ctx: &InternalToolTurnContext,
     frozen: Option<&FrozenToolPlan>,
 ) -> InternalToolPlan {
+    build_internal_tool_plan_with_frozen_and_routine_grants(ctx, frozen, false)
+}
+
+/// Variant of [`build_internal_tool_plan_with_frozen`] for unattended `routine` runs that
+/// conditionally exposes ONLY `ListCredentials` and `ReadCredential` in Tier 3 `builtin` when
+/// the bot owns active pre-authorized `routine_credential_grants` (`Spec 010.4.1`).
+/// Top-level Tier 1 `tools` remains strictly immutable.
+pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
+    ctx: &InternalToolTurnContext,
+    frozen: Option<&FrozenToolPlan>,
+    has_routine_credential_grants: bool,
+) -> InternalToolPlan {
     let empty_disabled = BTreeSet::new();
     let disabled = frozen
         .map(|f| &f.disabled_tool_identifiers)
@@ -358,10 +370,24 @@ pub fn build_internal_tool_plan_with_frozen(
         if ctx.is_primary_bot && matches!(ctx.run_origin.as_str(), "routine" | "automation") {
             tools.push(contract_tool("GetTokenUsage", "core", false, false));
         }
+        let mut lazy_categories = Vec::new();
+        if ctx.run_origin == "routine" && has_routine_credential_grants {
+            let mut cred_tools = vec![
+                contract_tool("ListCredentials", "builtin", false, false),
+                contract_tool("ReadCredential", "builtin", false, false),
+            ];
+            cred_tools.sort_by(|a, b| a.name.cmp(&b.name));
+            lazy_categories.push(InternalToolCategory {
+                id: "builtin",
+                description: "Pre-authorized BotSeat saved credential tools for scheduled tasks (zero-plaintext secure fill)."
+                    .to_owned(),
+                tools: cred_tools,
+            });
+        }
         return filter_plan(InternalToolPlan {
             direct_tools: tools,
             tier2_preloaded: Vec::new(),
-            lazy_categories: Vec::new(),
+            lazy_categories,
         });
     }
 
@@ -485,7 +511,7 @@ pub fn build_internal_tool_plan_with_frozen(
     }
 
     // Saved credential providers (`Spec 010.4` — Tier 3 builtin, zero-plaintext).
-    // Strictly hidden from unattended routine/automation runs.
+    // Interactive turns receive all 4 credential tools; background automation returns early above.
     if !matches!(ctx.run_origin.as_str(), "routine" | "automation")
         && !ctx.is_background_automation()
     {
@@ -2182,5 +2208,78 @@ mod os_sandbox_prompt_tests {
 
         let without_html = rich_markdown_guidance(false);
         assert!(!without_html.contains("html-preview"));
+    }
+
+    #[test]
+    fn routine_credential_grants_tool_plan_exposes_only_list_and_read_in_tier3() {
+        let base_ctx = |origin: &str| InternalToolTurnContext {
+            bot_id: Uuid::now_v7(),
+            is_primary_bot: true,
+            is_enterprise: false,
+            run_id: Some(Uuid::now_v7()),
+            channel_id: Some(Uuid::now_v7()),
+            channel_kind: Some(ChannelKind::BotDm),
+            group_mode: None,
+            is_group_coordinator: false,
+            run_origin: origin.to_owned(),
+            is_subagent: false,
+            subagent_type: None,
+            is_silent_digest: false,
+            user_message_id: None,
+        };
+        let routine_ctx = base_ctx("routine");
+
+        // 1. Without pre-authorized routine grants: all 4 credential tools stay hidden
+        let plan_none =
+            build_internal_tool_plan_with_frozen_and_routine_grants(&routine_ctx, None, false);
+        let names_none: BTreeSet<String> =
+            plan_none.all_tools().into_iter().map(|t| t.name).collect();
+        for tool in [
+            "GetCredentialProviderStatus",
+            "ListCredentials",
+            "RequestCredentialReadApproval",
+            "ReadCredential",
+        ] {
+            assert!(
+                !names_none.contains(tool),
+                "routine without grants must hide {tool}"
+            );
+        }
+
+        // 2. With pre-authorized routine grants: ONLY ListCredentials & ReadCredential in Tier 3 builtin,
+        //    Tier 1 direct_tools stays 100% identical (prefix stability invariant)
+        let plan_granted =
+            build_internal_tool_plan_with_frozen_and_routine_grants(&routine_ctx, None, true);
+        assert_eq!(
+            plan_none.direct_tools, plan_granted.direct_tools,
+            "routine credential grants must NEVER alter top-level Tier 1 direct_tools"
+        );
+        let names_granted: BTreeSet<String> = plan_granted
+            .all_tools()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(names_granted.contains("ListCredentials"));
+        assert!(names_granted.contains("ReadCredential"));
+        assert!(!names_granted.contains("RequestCredentialReadApproval"));
+        assert!(!names_granted.contains("GetCredentialProviderStatus"));
+        assert!(
+            !plan_granted
+                .direct_tools
+                .iter()
+                .any(|t| t.name == "ListCredentials" || t.name == "ReadCredential")
+        );
+
+        // 3. Non-routine background origin (`curation`) MUST still hide all 4 even if flag is true
+        let curation_ctx = base_ctx("curation");
+        let plan_curation =
+            build_internal_tool_plan_with_frozen_and_routine_grants(&curation_ctx, None, true);
+        let names_curation: BTreeSet<String> = plan_curation
+            .all_tools()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(!names_curation.contains("ListCredentials"));
+        assert!(!names_curation.contains("ReadCredential"));
     }
 }

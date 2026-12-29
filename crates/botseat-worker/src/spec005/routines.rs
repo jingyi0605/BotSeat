@@ -215,7 +215,17 @@ impl JobHandler for AutomationQueueHandler {
         // Acquire `automation:<routineId>` scope lease (legally parallel with `foreground`!)
         let scope = BotLeaseScope::Automation(routine_id).as_scope_key();
         let run_id = new_uuid_v7();
-        let bot_id = routine.bot_id.or(routine.executor_bot_id);
+        let mut bot_id = routine.bot_id.or(routine.executor_bot_id);
+        if bot_id.is_none()
+            && let Some(cid) = routine.channel_id
+        {
+            bot_id = sqlx::query_scalar::<_, Uuid>(
+                "SELECT bot_id FROM channel_members WHERE channel_id = $1 ORDER BY ordinal ASC LIMIT 1",
+            )
+            .bind(cid)
+            .fetch_optional(&self.pool)
+            .await?;
+        }
         let lease = if let Some(bid) = bot_id {
             let Some(l) = runtime_repo
                 .acquire_bot_lease(
