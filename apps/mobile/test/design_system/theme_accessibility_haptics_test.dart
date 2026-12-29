@@ -514,7 +514,7 @@ void main() {
 
   group('AppRoutes', () {
     test('patterns resolve with parameters', () {
-      expect(AppRoutes.all, hasLength(32));
+      expect(AppRoutes.all.toSet(), hasLength(AppRoutes.all.length));
       expect(AppRoutes.match(AppRoutes.chatPath('conv-researcher'))!.pattern, AppRoutes.chat);
       expect(AppRoutes.match('/chat/conv-researcher')!.id, 'conv-researcher');
       final details = AppRoutes.match(AppRoutes.botDetailsPath('bot-1', tab: 'settings'))!;

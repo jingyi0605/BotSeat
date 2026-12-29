@@ -74,7 +74,7 @@ class ConversationLayoutStore extends ChangeNotifier {
       controller.conversationsIn(section).where((c) => !_hidden.contains(c.id)).toList(growable: false);
 }
 
-/// Conversation mutations shared by create / profile / sidebar screens. All
+/// Conversation mutations shared by create / profile screens. All
 /// changes go through [AppController.applyConversations] so every listening
 /// screen rebuilds immediately.
 abstract final class ConversationMutations {
@@ -115,23 +115,6 @@ abstract final class ConversationMutations {
   /// Inserts [conversation] at the top of its section.
   static void insert(AppController controller, ConversationSummary conversation) {
     controller.applyConversations(<ConversationSummary>[conversation, ...controller.conversations]);
-  }
-
-  /// Reorders inside one section; other sections keep their relative order.
-  static void reorderSection(AppController controller, ConversationSection section, int oldIndex, int newIndex) {
-    final inSection = controller.conversationsIn(section).toList();
-    if (oldIndex < 0 || oldIndex >= inSection.length) return;
-    var target = newIndex;
-    if (target > oldIndex) target -= 1;
-    target = target.clamp(0, inSection.length - 1);
-    if (target == oldIndex) return;
-    final moved = inSection.removeAt(oldIndex);
-    inSection.insert(target, moved);
-    final others = controller.conversations.where((c) => c.section != section);
-    final ordered = section == ConversationSection.work
-        ? <ConversationSummary>[...inSection, ...others]
-        : <ConversationSummary>[...others, ...inSection];
-    controller.applyConversations(ordered);
   }
 
   static LocalizedText memberCount(int n) => LocalizedText('$n 个机器人', '$n bots');

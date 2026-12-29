@@ -16,7 +16,6 @@ import '../features/chat/chat_screen.dart';
 import '../features/conversation/conversation_profile_screen.dart';
 import '../features/conversation/create_conversation_screen.dart';
 import '../features/directory/directory_screen.dart';
-import '../features/marketplace/marketplace_screen.dart';
 import '../features/outbox/outbox_screen.dart';
 import '../features/outcomes/goals_tab.dart';
 import '../features/outcomes/outcomes_workspace_screen.dart';
@@ -31,7 +30,6 @@ import '../features/settings/settings_screen.dart';
 import '../features/settings/sub_settings_screens.dart';
 import '../features/settings/token_usage_screen.dart';
 import '../features/share/share_target_screen.dart';
-import '../features/sidebar/sidebar_screen.dart';
 import '../live/live_backend_service.dart';
 import '../live/live_push_and_share_service.dart';
 import '../state/app_state.dart';
@@ -113,12 +111,6 @@ abstract final class AppRouter {
         return SpatialDepthPageRoute<void>(
           settings: settings,
           builder: (_) => const OutboxScreen(),
-        );
-
-      case AppRoutes.sidebar:
-        return SpatialDepthPageRoute<void>(
-          settings: settings,
-          builder: (_) => const SidebarScreen(),
         );
 
       case AppRoutes.messageSearch:
@@ -262,12 +254,6 @@ abstract final class AppRouter {
         return SpatialDepthPageRoute<void>(
           settings: settings,
           builder: (_) => const CalendarSettingsScreen(),
-        );
-
-      case AppRoutes.marketplace:
-        return SpatialDepthPageRoute<void>(
-          settings: settings,
-          builder: (_) => const MarketplaceScreen(),
         );
 
       case AppRoutes.share:

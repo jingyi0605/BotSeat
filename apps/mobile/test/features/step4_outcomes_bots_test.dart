@@ -1037,7 +1037,7 @@ void main() {
     });
   });
 
-  group('Memory, routines & marketplace', () {
+  group('Memory & routines', () {
     testWidgets('BotMemoryScreen Dream Review accepts and abandons proposals', (tester) async {
       useViewport(tester, logical: kTallViewport);
       final controller = makeController();
@@ -1080,23 +1080,6 @@ void main() {
 
       await tapAndPump(tester, byKey('routines-add-btn'), frames: 10);
       expect(find.byType(RoutineEditorScreen), findsOneWidget);
-      expect(tester.takeException(), isNull);
-      await disposeApp(tester, controller);
-    });
-
-    testWidgets('MarketplaceScreen installs a template as an owner-only bot', (tester) async {
-      useViewport(tester, logical: kTallViewport);
-      final controller = makeController();
-      await pumpRoute(tester, controller, AppRoutes.marketplace);
-
-      final before = controller.bots.length;
-      expect(byKey('marketplace-mkt-pm'), findsOneWidget);
-      await tapAndPump(tester, _chipIn('marketplace-mkt-pm', '安装'));
-      expect(controller.bots.length, before + 1);
-      expect(controller.bots.last.name.zh, '产品经理');
-      expect(controller.bots.last.privateToOwner, isTrue);
-      expect(_chipIn('marketplace-mkt-pm', '已安装'), findsOneWidget);
-      expect(_chipIn('marketplace-mkt-pm', '安装'), findsNothing);
       expect(tester.takeException(), isNull);
       await disposeApp(tester, controller);
     });
