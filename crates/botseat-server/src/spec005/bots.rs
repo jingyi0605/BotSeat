@@ -18,6 +18,7 @@ use botseat_core::enums::{
     SpaceType,
 };
 use botseat_core::event_topics;
+use botseat_core::execution_env::BotEnvironmentMode;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::memory::{
     DREAM_JOURNAL_LIMIT, DreamApplyMode, PRE_CURATION_SNAPSHOT_RETENTION_DAYS,
@@ -156,6 +157,7 @@ pub(crate) fn serialize_bot_view_with_ctx(
         obj.insert("updatedAt".to_owned(), json!(bot.updated_at));
         obj.insert("hasAvatar".to_owned(), json!(avatar_url.is_some()));
         obj.insert("avatarUrl".to_owned(), json!(avatar_url));
+        obj.insert("environmentMode".to_owned(), json!(bot.environment_mode));
         obj.insert("targetComputerId".to_owned(), json!(bot.target_computer_id));
         obj.insert(
             "assignedComputerId".to_owned(),
@@ -540,7 +542,28 @@ pub async fn patch_bot(
         None
     };
 
-    let target_computer_id = req.target_computer_id.or(req.assigned_computer_id);
+    let environment_mode = match req.environment_mode.as_deref().map(str::trim) {
+        None => None,
+        // Legacy creation default; routed as `default_shared` by the worker.
+        Some("box") => Some("box".to_owned()),
+        Some(raw) => Some(
+            BotEnvironmentMode::parse(raw)
+                .map_err(|_| {
+                    ApiError::bad_request(
+                        "invalid_environment_mode",
+                        format!("Unsupported environmentMode '{raw}'"),
+                    )
+                })?
+                .as_str()
+                .to_owned(),
+        ),
+    };
+    let target_computer_id = if environment_mode.as_deref() == Some("headless_only") {
+        // A bot without a cloud computer never keeps a dangling explicit binding.
+        Some(None)
+    } else {
+        req.target_computer_id.or(req.assigned_computer_id)
+    };
 
     let notify_level = req.notify_level.or_else(|| {
         req.notifications_enabled.map(|enabled| {
@@ -614,7 +637,7 @@ pub async fn patch_bot(
                 voice: req.voice,
                 icon: effective_icon,
                 color: effective_color,
-                environment_mode: req.environment_mode,
+                environment_mode,
                 target_computer_id,
                 default_working_directory: req.default_working_directory,
                 inference_config,

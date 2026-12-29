@@ -145,6 +145,64 @@ async fn spec005_1_bot_settings_identity_memory_and_group_contracts() {
     assert!(cleared["bot"]["model"].is_null());
     assert_eq!(cleared["bot"]["notificationsEnabled"], json!(true));
 
+    // Opt the bot out of any cloud computer: headless_only also drops an explicit binding.
+    let bind_resp = app
+        .send(json_req(
+            "PATCH",
+            &format!("/api/v0/bots/{bot_id}"),
+            json!({ "targetComputerId": fake_comp_id }),
+        ))
+        .await;
+    assert_eq!(bind_resp.status(), StatusCode::OK);
+    let none_resp = app
+        .send(json_req(
+            "PATCH",
+            &format!("/api/v0/bots/{bot_id}"),
+            json!({ "environmentMode": "headless_only", "targetComputerId": fake_comp_id }),
+        ))
+        .await;
+    assert_eq!(none_resp.status(), StatusCode::OK);
+    let none_bot = response_json(none_resp).await;
+    assert_eq!(none_bot["bot"]["environmentMode"], json!("headless_only"));
+    assert!(none_bot["bot"]["targetComputerId"].is_null());
+
+    let boot_resp = app
+        .send(
+            Request::builder()
+                .uri("/api/v0/client-bootstrap")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let boot = response_json(boot_resp).await;
+    let boot_bot = boot["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == json!(bot_id))
+        .expect("bot in bootstrap");
+    assert_eq!(boot_bot["environmentMode"], json!("headless_only"));
+
+    let bad_mode = app
+        .send(json_req(
+            "PATCH",
+            &format!("/api/v0/bots/{bot_id}"),
+            json!({ "environmentMode": "nope" }),
+        ))
+        .await;
+    assert_eq!(bad_mode.status(), StatusCode::BAD_REQUEST);
+
+    let restore_resp = app
+        .send(json_req(
+            "PATCH",
+            &format!("/api/v0/bots/{bot_id}"),
+            json!({ "environmentMode": "default_shared", "targetComputerId": null }),
+        ))
+        .await;
+    assert_eq!(restore_resp.status(), StatusCode::OK);
+    let restored = response_json(restore_resp).await;
+    assert_eq!(restored["bot"]["environmentMode"], json!("default_shared"));
+
     // 3. Verify identity timeline event has previousRevisionId & restore returns { revision, bot }
     let revs_resp = app
         .send(
