@@ -96,7 +96,7 @@ export function HandoverPanel({ client, t, locale, paused, refreshSeq, onOpenBot
         })}
       </div>
 
-      <h3 className="mb-2 mt-6 px-1 text-[12px] font-semibold uppercase tracking-wide text-[var(--text-tertiary)]">
+      <h3 className="mb-2 mt-6 px-1 text-[12px] font-medium text-[var(--text-tertiary)]">
         {t("manifestTitle")}
       </h3>
       <p className="mb-2 text-[12.5px] text-[var(--text-secondary)]">{t("manifestIntro")}</p>
