@@ -252,9 +252,9 @@ export function formatRosterTime(iso: string | null | undefined, locale: Locale,
   return zh ? `${years}年前` : `${years}y ago`;
 }
 
-/** Native glass strip widths: docked pane width plus margin so the strip edge stays under the opaque canvas. */
-const NATIVE_SIDEBAR_GLASS_WIDTH = 280;
-const NATIVE_INSPECTOR_GLASS_WIDTH = 384;
+/** Logical widths of docked panes backed by native glass (matches `.bs-sidebar-shell` / `.bs-inspector-shell`). */
+const NATIVE_SIDEBAR_GLASS_WIDTH = 256;
+const NATIVE_INSPECTOR_GLASS_WIDTH = 360;
 
 /**
  * Manages mount + enter/exit visual presence so sidebars animate smoothly on open
