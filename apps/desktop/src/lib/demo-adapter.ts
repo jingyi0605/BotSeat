@@ -5251,23 +5251,6 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     return structuredClone(this.demoMachines);
   }
 
-  async registerManualMachine(bridgeUrl: string): Promise<HostMachinePublicView> {
-    const trimmed = bridgeUrl.trim();
-    const parsed = new URL(trimmed);
-    const created: HostMachinePublicView = {
-      machineId: `demo-bridge-${Date.now()}`,
-      label: parsed.host,
-      deviceKind: "desktop",
-      transport: "bridge",
-      bridgeUrl: parsed.origin,
-      connected: true,
-      enabled: true,
-      lastSeenAt: new Date().toISOString(),
-    };
-    this.demoMachines = [...this.demoMachines, created];
-    return structuredClone(created);
-  }
-
   async patchMachine(machineId: string, enabled: boolean): Promise<HostMachinePublicView> {
     let found: HostMachinePublicView | null = null;
     this.demoMachines = this.demoMachines.map((m) => {

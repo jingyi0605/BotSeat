@@ -1343,7 +1343,6 @@ export interface WorkspaceApi {
   getPluginWebhookBaseUrl?(): Promise<PluginWebhookBaseUrlView>;
   putPluginWebhookBaseUrl?(baseUrl: string | null): Promise<PluginWebhookBaseUrlView>;
   listMachines?(): Promise<HostMachinePublicView[]>;
-  registerManualMachine?(bridgeUrl: string): Promise<HostMachinePublicView>;
   patchMachine?(machineId: string, enabled: boolean): Promise<HostMachinePublicView>;
   deleteMachine?(machineId: string): Promise<void>;
   cleanupMachines?(mode: "offline" | "duplicates"): Promise<void>;
@@ -4901,13 +4900,6 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       method: "GET",
     });
     return raw.machines ?? [];
-  }
-
-  async registerManualMachine(bridgeUrl: string): Promise<HostMachinePublicView> {
-    return this.request<HostMachinePublicView>("/api/v0/machines", {
-      method: "POST",
-      body: JSON.stringify({ bridgeUrl }),
-    });
   }
 
   async patchMachine(machineId: string, enabled: boolean): Promise<HostMachinePublicView> {

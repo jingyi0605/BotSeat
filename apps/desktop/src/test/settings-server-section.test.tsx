@@ -184,39 +184,56 @@ describe("Settings → Server", () => {
     await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
   });
 
-  it("adds a computer by bridge address from Devices and reports failures inline", async () => {
+  it("does not expose manual bridge address registration under Devices", async () => {
     const api = new DemoWorkspaceApi("personal");
-    const register = vi
-      .spyOn(api, "registerManualMachine")
-      .mockRejectedValueOnce(new Error("bridge unreachable"));
     renderServer(api);
 
     const devices = screen.getByTestId("settings-server-devices");
+    expect(await within(devices).findByText("MacBook Pro (Demo)")).toBeTruthy();
+    expect(within(devices).queryByTestId("settings-server-manual-add")).toBeNull();
+    expect(within(devices).queryByRole("button", { name: "Add manually" })).toBeNull();
     expect(within(devices).queryByLabelText("Computer bridge address")).toBeNull();
-    fireEvent.click(within(devices).getByRole("button", { name: "Add manually" }));
-    const input = within(devices).getByLabelText("Computer bridge address");
+  });
 
-    // Invalid addresses are rejected inline, without calling the server.
-    fireEvent.change(input, { target: { value: "lab.local:9100" } });
-    fireEvent.click(within(devices).getByRole("button", { name: "Add" }));
-    expect(
-      await within(devices).findByText("Enter a full address starting with http:// or https://."),
-    ).toBeTruthy();
-    fireEvent.change(input, { target: { value: "ftp://lab.local" } });
-    fireEvent.click(within(devices).getByRole("button", { name: "Add" }));
-    expect(within(devices).getByRole("alert")).toBeTruthy();
-    expect(register).not.toHaveBeenCalled();
+  it("merges device cleanup actions into a single cleanup menu button", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    vi.spyOn(api, "listMachines").mockResolvedValue([
+      {
+        machineId: "mach-online",
+        label: "Main Mac",
+        deviceKind: "desktop",
+        transport: "relay",
+        connected: true,
+        enabled: true,
+        lastSeenAt: new Date().toISOString(),
+      },
+      {
+        machineId: "mach-offline",
+        label: "Old Mac",
+        deviceKind: "desktop",
+        transport: "relay",
+        connected: false,
+        enabled: true,
+        lastSeenAt: new Date().toISOString(),
+      },
+    ]);
+    const cleanup = vi.spyOn(api, "cleanupMachines").mockResolvedValue(undefined);
+    renderServer(api);
 
-    fireEvent.change(input, { target: { value: "http://lab.local:9100" } });
-    fireEvent.click(within(devices).getByRole("button", { name: "Add" }));
-    expect(await within(devices).findByText("bridge unreachable")).toBeTruthy();
+    const devices = screen.getByTestId("settings-server-devices");
+    expect(await within(devices).findByText("Old Mac")).toBeTruthy();
 
-    fireEvent.click(within(devices).getByRole("button", { name: "Add" }));
-    await waitFor(() => expect(register).toHaveBeenCalledTimes(2));
-    // Success collapses the form and shows a transient confirmation.
-    expect(await within(devices).findByText("Added.")).toBeTruthy();
-    expect(within(devices).queryByLabelText("Computer bridge address")).toBeNull();
-    expect(await within(devices).findByText("lab.local:9100")).toBeTruthy();
+    // Only one top-level cleanup trigger button is rendered.
+    const trigger = within(devices).getByRole("button", { name: "Clean up devices" });
+    expect(within(devices).queryByRole("button", { name: "Remove duplicates" })).toBeNull();
+    expect(within(devices).queryByRole("button", { name: "Remove offline" })).toBeNull();
+
+    // Open menu via keyboard (Radix DropdownMenu opens reliably on ArrowDown/Enter in jsdom)
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const removeDuplicates = await screen.findByRole("menuitem", { name: "Remove duplicates" });
+    expect(screen.getByRole("menuitem", { name: "Remove offline" })).toBeTruthy();
+    fireEvent.click(removeDuplicates);
+    await waitFor(() => expect(cleanup).toHaveBeenCalledWith("duplicates"));
   });
 
   it("has no Advanced section and no server-level virtual computer resolution", async () => {
