@@ -21,7 +21,7 @@ import { GeneralSection } from "./GeneralSection";
 import { GoalsSection } from "./GoalsSection";
 import { KeyboardSection } from "./KeyboardSection";
 import { EnterpriseUsageSection, ModelSection } from "./ModelSection";
-import { ProvidersSection } from "./ProvidersAndToolsSection";
+import { ToolManagementSection } from "./ProvidersAndToolsSection";
 import { ServerSection } from "./ServerSection";
 import { StorageSection } from "./StorageSection";
 import {
@@ -29,7 +29,6 @@ import {
   type SettingsTabId,
 } from "./settingsNavigation";
 import { SettingsHeading } from "./SettingsUi";
-import { ToolsPermissionsSection } from "./ToolsPermissionsSection";
 import { UpdatesSection } from "./UpdatesSection";
 import { VoiceSection } from "./VoiceSection";
 
@@ -235,8 +234,7 @@ export function SettingsView({
             </div>
           ) : (
             <div key={activeTab} className="bs-settings-view-enter mx-auto max-w-[660px]">
-              {/* Providers renders its own breadcrumb heading */}
-              {activeTab !== "providers" && activeNavItem ? (
+              {activeNavItem ? (
                 <SettingsHeading>{t(activeNavItem.labelKey)}</SettingsHeading>
               ) : null}
 
@@ -351,18 +349,19 @@ export function SettingsView({
                 />
               ) : null}
 
-              {activeTab === "providers" && !isEnterprise ? (
-                <ProvidersSection api={api} locale={locale} isEnterprise={isEnterprise} />
-              ) : null}
-
               {activeTab === "tools" ? (
-                <ToolsPermissionsSection
+                <ToolManagementSection
                   api={api}
                   locale={locale}
                   isEnterprise={isEnterprise}
                   enterprisePaused={enterprisePaused}
                   pluginTools={pluginTools}
                   onPluginToolsChange={setPluginTools}
+                  initialSubTab={
+                    initialPanel === "providers" || initialPanel === "permissions"
+                      ? initialPanel
+                      : null
+                  }
                 />
               ) : null}
 

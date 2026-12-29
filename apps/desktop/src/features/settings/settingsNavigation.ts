@@ -3,7 +3,6 @@ import {
   BrainCircuit,
   CloudDownload,
   Cpu,
-  Globe,
   HardDrive,
   Keyboard,
   Server,
@@ -16,16 +15,15 @@ import type { AppMessageKey } from "../../i18n";
 
 export type SettingsTabId =
   | "general"
-  | "keyboard"
   | "model"
   | "usage"
   | "voice"
   | "cloud-computers"
-  | "goals"
+  | "keyboard"
   | "server"
-  | "storage"
-  | "providers"
+  | "goals"
   | "tools"
+  | "storage"
   | "updates";
 
 export interface SettingsNavItem {
@@ -36,23 +34,23 @@ export interface SettingsNavItem {
 
 const ALL_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
   { id: "general", labelKey: "settingsTabGeneral", icon: Settings },
-  { id: "keyboard", labelKey: "settingsTabKeyboard", icon: Keyboard },
   { id: "model", labelKey: "settingsTabModel", icon: BrainCircuit },
   { id: "usage", labelKey: "settingsTabUsage", icon: BarChart3 },
   { id: "voice", labelKey: "settingsTabVoice", icon: AudioLines },
   { id: "cloud-computers", labelKey: "settingsTabCloudComputers", icon: Cpu },
-  { id: "goals", labelKey: "settingsTabGoals", icon: Target },
+  { id: "keyboard", labelKey: "settingsTabKeyboard", icon: Keyboard },
   { id: "server", labelKey: "settingsTabServer", icon: Server },
+  { id: "goals", labelKey: "settingsTabGoals", icon: Target },
+  { id: "tools", labelKey: "settingsTabToolManagement", icon: Wrench },
   { id: "storage", labelKey: "settingsTabStorage", icon: HardDrive },
-  { id: "providers", labelKey: "settingsTabProviders", icon: Globe },
-  { id: "tools", labelKey: "settingsTabTools", icon: Wrench },
   { id: "updates", labelKey: "settingsTabUpdates", icon: CloudDownload },
 ];
 
 /**
  * Computes visible settings sections according to the Spec 012 space visibility matrix:
- * - Enterprise space NEVER mounts `model` or `providers` (shows read-only `usage` instead of `model`).
- * - Personal space shows `model` (which embeds Personal Token Usage card + details) and `providers`.
+ * - Enterprise space NEVER mounts `model` or tool providers (shows read-only `usage` instead of `model`,
+ *   and `tools` renders only Tools & Permissions without Tool Providers).
+ * - Personal space shows `model` (which embeds Personal Token Usage card + details) and both sub-tabs under `tools`.
  * - Hosted Web NEVER mounts `keyboard` (desktop host global/in-app shortcuts).
  */
 export function getVisibleSettingsTabs(params: {
@@ -60,19 +58,16 @@ export function getVisibleSettingsTabs(params: {
   isHostedWeb: boolean;
 }): SettingsTabId[] {
   const tabs: SettingsTabId[] = ["general"];
-  if (!params.isHostedWeb) {
-    tabs.push("keyboard");
-  }
   if (params.isEnterprise) {
     tabs.push("usage");
   } else {
     tabs.push("model");
   }
-  tabs.push("voice", "cloud-computers", "goals", "server", "storage");
-  if (!params.isEnterprise) {
-    tabs.push("providers");
+  tabs.push("voice", "cloud-computers");
+  if (!params.isHostedWeb) {
+    tabs.push("keyboard");
   }
-  tabs.push("tools", "updates");
+  tabs.push("server", "goals", "tools", "storage", "updates");
   return tabs;
 }
 
@@ -110,7 +105,6 @@ export function resolveDeepLinkTab(section?: string | null): SettingsTabId {
     case "goals":
       return "goals";
     case "providers":
-      return "providers";
     case "tasks":
     case "tools":
       return "tools";
@@ -119,4 +113,14 @@ export function resolveDeepLinkTab(section?: string | null): SettingsTabId {
     default:
       return "general";
   }
+}
+
+export function resolveDeepLinkPanel(
+  section?: string | null,
+  panel?: string | null,
+): string | null {
+  if (panel) return panel;
+  if (section === "providers") return "providers";
+  if (section === "tasks" || section === "tools") return "permissions";
+  return null;
 }

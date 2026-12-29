@@ -118,7 +118,10 @@ import { nextActivityFocusSeq } from "../features/activity/BotActivityLog";
 import { BotInspector } from "../features/workspace/BotInspector";
 import { SettingsModal, type SettingsTabId } from "../features/settings/SettingsView";
 import { VersionMismatchBanner } from "./VersionMismatchBanner";
-import { resolveDeepLinkTab } from "../features/settings/settingsNavigation";
+import {
+  resolveDeepLinkPanel,
+  resolveDeepLinkTab,
+} from "../features/settings/settingsNavigation";
 import type { PluginCenterView } from "../features/workspace/PluginsView";
 import { useEnterpriseBadge } from "../features/enterprise/useEnterpriseBadge";
 import { entTranslate } from "../i18n/enterprise";
@@ -1601,7 +1604,7 @@ export function WorkspaceShell({
     const handleRoute = (route: DeepLinkRouteEvent) => {
       if (route.route === "settings") {
         setDeepLinkSettingsTab(resolveDeepLinkTab(route.section));
-        setDeepLinkSettingsPanel(route.panel ?? null);
+        setDeepLinkSettingsPanel(resolveDeepLinkPanel(route.section, route.panel));
         setSettingsOpen(true);
       } else if (route.route === "chat") {
         if (route.channelId) selectChannel(route.channelId);
