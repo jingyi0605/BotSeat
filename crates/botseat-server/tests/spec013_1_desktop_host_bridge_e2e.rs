@@ -1,6 +1,6 @@
 //! Ephemeral PG17 end-to-end tests for Spec 013.1 (`FP-090`/`091`/`092`/`095`/`098`):
 //! Verifies every host capability end to end from a real bot tool invocation (`POST /api/internal/tools/call`)
-//! through `botseat-server` -> `HostBridgeWorker` / manual bridge -> host modules:
+//! through `botseat-server` -> `HostBridgeWorker` -> host modules:
 //! 1. Stable hardware-fingerprint `machineId` enrollment, heartbeat, and channel poll;
 //! 2. `ListMachines` returning live online/screen/grant capabilities with zero leaked hashes;
 //! 3. Host `Shell(machineId)` + `AwaitShell(machineId)` executing real OS commands;
@@ -8,10 +8,9 @@
 //! 5. Chrome cookie two-stage enumeration + `approval_requests(kind='host_action')` approval gate
 //!    + local decryption with zero cookie values persisted in DB or audit events;
 //! 6. Browser network provider (`BrowserNetworkProviderEngine` + `NetworkConsentStore`) live WS sharing;
-//! 7. Manual bridge address registration (`POST /api/v0/machines`), conflict rejection & direct forwarding;
-//! 8. Local screen control (`HostScreen` + `/v1/screen/{voice-session,sync-frame,ax-list}`) in Personal
+//! 7. Local screen control (`HostScreen` + `/v1/screen/{voice-session,sync-frame,ax-list}`) in Personal
 //!    space (including high-risk Fail-Closed confirmation) and hard `403 screen_space_unsupported` in Enterprise;
-//! 9. Revoking a `HostMachineGrant` (`DELETE /api/v0/host-machine-grants/{id}`) immediately terminates
+//! 8. Revoking a `HostMachineGrant` (`DELETE /api/v0/host-machine-grants/{id}`) immediately terminates
 //!    a running host shell process tree (`kill(-pgid, SIGKILL)`) and blocks further execution.
 
 mod common;
@@ -20,10 +19,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
-use axum::extract::State as AxumState;
 use axum::http::StatusCode;
-use axum::routing::{get, post};
 use base64::Engine as _;
 use botseat_core::enums::{HostDeviceKind, PasswordAlgo, ServerKind, SpaceType};
 use botseat_core::host_bridge::{
@@ -641,82 +637,18 @@ async fn spec013_1_full_chat_host_capabilities_and_grant_revocation_pg17() {
         .unwrap();
     assert_eq!(vs_resp.status(), reqwest::StatusCode::OK);
 
-    // 9. Manual bridge address registration (`POST /api/v0/machines`) + direct HTTP forwarding
-    let manual_mid = Uuid::now_v7();
-    let bridge_app = Router::new()
-        .route(
-            "/health",
-            get(|| async { axum::Json(json!({ "ok": true })) }),
-        )
-        .route(
-            "/v1/machines",
-            post(move |AxumState(mid): AxumState<Uuid>| async move {
-                axum::Json(json!({
-                    "machines": [{ "machineId": mid, "label": "Manual Bridge Box" }]
-                }))
-            }),
-        )
-        .route(
-            "/v1/shell",
-            post(move || async move {
-                axum::Json(json!({
-                    "jobId": Uuid::now_v7(),
-                    "machineId": manual_mid,
-                    "status": "completed",
-                    "exitCode": 0,
-                    "stdout": "manual-bridge-shell-ok",
-                    "stderr": "",
-                    "truncated": false
-                }))
-            }),
-        )
-        .with_state(manual_mid);
-    let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let bridge_addr = bridge_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(bridge_listener, bridge_app).await.unwrap();
-    });
-
-    // Reject invalid bridge URL with path/query
-    let bad_resp = http
+    // 9. Manual bridge registration (`POST /api/v0/machines`) has been retired (outbound relay only)
+    let retired_resp = http
         .post(format!("{base}/api/v0/machines"))
         .bearer_auth(&owner_tok)
-        .json(&json!({ "bridgeUrl": format!("http://{bridge_addr}/extra") }))
+        .json(&json!({ "bridgeUrl": "http://127.0.0.1:9100" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
-
-    // Register valid bridge origin
-    let reg_resp = http
-        .post(format!("{base}/api/v0/machines"))
-        .bearer_auth(&owner_tok)
-        .json(&json!({ "bridgeUrl": format!("http://{bridge_addr}") }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(reg_resp.status(), reqwest::StatusCode::OK);
-    let reg_val: Value = reg_resp.json().await.unwrap();
-    assert_eq!(reg_val["machineId"], manual_mid.to_string());
-    assert_eq!(reg_val["transport"], "bridge");
-    assert_eq!(reg_val["bridgeUrl"], format!("http://{bridge_addr}"));
-
-    // Invoke Shell targeting the manual bridge machine directly!
-    let (st, msh) = call_internal_tool(
-        &http,
-        &base,
-        &control_tok,
-        bot_id,
-        dm_id,
-        "Shell",
-        json!({
-            "machineId": manual_mid,
-            "command": "echo manual"
-        }),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "Manual bridge shell failed: {msh}");
-    assert_eq!(msh["result"]["stdout"], "manual-bridge-shell-ok");
+    assert_eq!(
+        retired_resp.status(),
+        reqwest::StatusCode::METHOD_NOT_ALLOWED
+    );
 
     // 10. Revoking a `HostMachineGrant` IMMEDIATELY kills a running OS host shell process tree!
     let grant_resp = http
