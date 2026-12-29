@@ -747,32 +747,79 @@ jobs:
             '
           fi
 
+      # Same secret/variable names as the OutcomeGo release pipeline, so the shared Developer ID
+      # certificate and App Store Connect API key can be reused verbatim.
+      - name: Restore macOS Developer ID signing and notarization credentials
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for var in MACOS_CERTIFICATE_BASE64 MACOS_CERTIFICATE_PASSWORD MACOS_SIGNING_IDENTITY \
+            APPLE_API_KEY_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            [ -n "${!var:-}" ] || missing+=("$var")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            if [ "${{ github.ref_type }}" = "tag" ]; then
+              echo "::error::Tagged releases must ship a Developer ID signed and notarized DMG; missing: ${missing[*]}"
+              exit 1
+            fi
+            echo "::warning::macOS signing/notarization not configured (missing: ${missing[*]}); dry run builds an unsigned DMG."
+            exit 0
+          fi
+          umask 077
+          kc_path="$RUNNER_TEMP/BotSeat-desktop-signing.keychain-db"
+          kc_pass="$(openssl rand -hex 32)"
+          cert_p12="$RUNNER_TEMP/BotSeat-desktop-signing.p12"
+          base64 --decode <<< "$MACOS_CERTIFICATE_BASE64" > "$cert_p12"
+          security create-keychain -p "$kc_pass" "$kc_path"
+          security set-keychain-settings -lut 21600 "$kc_path"
+          security unlock-keychain -p "$kc_pass" "$kc_path"
+          security import "$cert_p12" -k "$kc_path" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$kc_path"
+          prior_keychains="$(security list-keychains -d user | tr -d '"')"
+          security list-keychains -d user -s "$kc_path" $prior_keychains
+          rm -f "$cert_p12"
+          key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+          base64 --decode <<< "$APPLE_API_KEY_BASE64" > "$key_path"
+          {
+            echo "APPLE_SIGNING_IDENTITY=Developer ID Application: $MACOS_SIGNING_IDENTITY"
+            echo "APPLE_API_KEY_PATH=$key_path"
+            echo "BOTSEAT_MACOS_NOTARIZE=1"
+          } >> "$GITHUB_ENV"
+
       - name: Build Tauri v2 desktop bundle
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           BOTSEAT_RELEASE_PUBKEY_HEX: ${{ secrets.BOTSEAT_RELEASE_PUBKEY_HEX }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # Tauri signs the .app with APPLE_SIGNING_IDENTITY from the keychain restored above,
+          # then notarizes and staples it via the App Store Connect API key.
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
           set -euo pipefail
           # Tauri treats empty signing env vars as configured and fails pkcs12 import / signing.
           for var in \
             TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
-            BOTSEAT_RELEASE_PUBKEY_HEX \
-            APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
-            APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            BOTSEAT_RELEASE_PUBKEY_HEX
           do
             if [ -z "${!var:-}" ]; then
               unset "$var"
             fi
           done
+          if [ "${BOTSEAT_MACOS_NOTARIZE:-}" != "1" ]; then
+            unset APPLE_SIGNING_IDENTITY APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
+          fi
           OVERRIDE="$(pwd)/apps/desktop/src-tauri/tauri.release.override.json"
           if [ "${{ matrix.dual_macos }}" = "true" ]; then
             TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
@@ -792,6 +839,33 @@ jobs:
             if [ "$built" != "true" ]; then
               exit 1
             fi
+          done
+
+      - name: Sign, notarize & staple macOS DMGs and verify Gatekeeper acceptance
+        if: runner.os == 'macOS' && env.BOTSEAT_MACOS_NOTARIZE == '1'
+        shell: bash
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            BUNDLE_DIR="apps/desktop/src-tauri/target/${t}/release/bundle"
+            APP=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name "*.app" | head -n 1 || true)
+            DMG=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n 1 || true)
+            test -n "$APP" && test -n "$DMG" || { echo "Missing .app or .dmg in $BUNDLE_DIR" >&2; exit 1; }
+            codesign --verify --deep --strict --verbose=2 "$APP"
+            xcrun stapler validate "$APP"
+            spctl --assess --type execute --verbose=4 "$APP"
+            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
+            xcrun notarytool submit "$DMG" \
+              --key "$APPLE_API_KEY_PATH" \
+              --key-id "$APPLE_API_KEY_ID" \
+              --issuer "$APPLE_API_ISSUER" \
+              --wait --timeout 30m
+            xcrun stapler staple "$DMG"
+            xcrun stapler validate "$DMG"
+            spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
           done
 
       - name: Stage Desktop release artifacts (1 installer per platform/arch)
