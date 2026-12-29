@@ -201,7 +201,9 @@ export function ModelSection({
   const [selectedModelId, setSelectedModelId] = useState("");
   const [reasoning, setReasoning] = useState("medium");
   const [contextWindowLimit, setContextWindowLimit] = useState<string>("");
+  const [contextCustomMode, setContextCustomMode] = useState(false);
   const [compactionPercent, setCompactionPercent] = useState<string>("90");
+  const [compactionCustomMode, setCompactionCustomMode] = useState(false);
   const [infBusy, setInfBusy] = useState<"save" | "test" | null>(null);
   const [infFeedback, setInfFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -300,8 +302,14 @@ export function ModelSection({
       setInfView({ ...view, modelProviderId: id });
       setSelectedModelId(modelId);
       setReasoning(saved?.reasoning ?? defaultReasoning(levels));
-      setContextWindowLimit(saved?.contextWindowLimit?.toString() ?? "");
-      setCompactionPercent(saved?.compactionThresholdPercent?.toString() ?? "90");
+      const nextContextLimit = saved?.contextWindowLimit?.toString() ?? "";
+      setContextWindowLimit(nextContextLimit);
+      setContextCustomMode(
+        Boolean(nextContextLimit) && !CONTEXT_PRESETS.some((p) => String(p) === nextContextLimit),
+      );
+      const nextCompaction = saved?.compactionThresholdPercent?.toString() ?? "90";
+      setCompactionPercent(nextCompaction);
+      setCompactionCustomMode(!COMPACTION_PRESETS.some((p) => String(p) === nextCompaction));
     }).catch((err) => {
       if (!stale) setInfFeedback({ ok: false, text: err instanceof Error ? err.message : t("aiCatalogError") });
     }).finally(() => {
@@ -765,16 +773,15 @@ export function ModelSection({
             <div className="flex items-center gap-2">
               <Select
                 aria-label={t("settingsModelContextLimitTitle")}
-                value={
-                  CONTEXT_PRESETS.some((p) => String(p) === contextWindowLimit)
-                    ? contextWindowLimit
-                    : contextWindowLimit
-                      ? "custom"
-                      : ""
-                }
+                value={contextCustomMode ? "custom" : contextWindowLimit}
                 onValueChange={(next) => {
-                  if (next === "custom") setContextWindowLimit("128000");
-                  else setContextWindowLimit(next);
+                  if (next === "custom") {
+                    setContextCustomMode(true);
+                    if (!contextWindowLimit) setContextWindowLimit("128000");
+                  } else {
+                    setContextCustomMode(false);
+                    setContextWindowLimit(next);
+                  }
                 }}
                 className="w-[150px]"
                 options={[
@@ -786,9 +793,10 @@ export function ModelSection({
                   { value: "custom", label: t("settingsModelContextCustom") },
                 ]}
               />
-              {contextWindowLimit ? (
+              {contextCustomMode ? (
                 <input
                   type="number"
+                  aria-label={`${t("settingsModelContextLimitTitle")} · ${t("settingsModelContextCustom")}`}
                   min={8000}
                   step={1000}
                   value={contextWindowLimit}
@@ -808,13 +816,15 @@ export function ModelSection({
             <div className="flex items-center gap-2">
               <Select
                 aria-label={t("settingsModelCompactionTitle")}
-                value={
-                  COMPACTION_PRESETS.some((p) => String(p) === compactionPercent)
-                    ? compactionPercent
-                    : "custom"
-                }
+                value={compactionCustomMode ? "custom" : compactionPercent}
                 onValueChange={(next) => {
-                  if (next !== "custom") setCompactionPercent(next);
+                  if (next === "custom") {
+                    setCompactionCustomMode(true);
+                    if (!compactionPercent) setCompactionPercent("90");
+                  } else {
+                    setCompactionCustomMode(false);
+                    setCompactionPercent(next);
+                  }
                 }}
                 className="w-[120px]"
                 options={[
@@ -825,15 +835,20 @@ export function ModelSection({
                   { value: "custom", label: t("settingsModelContextCustom") },
                 ]}
               />
-              <input
-                type="number"
-                min={30}
-                max={98}
-                value={compactionPercent}
-                onChange={(e) => setCompactionPercent(e.target.value)}
-                className="bs-settings-input w-[72px] text-right tabular-nums"
-              />
-              <span className="text-[12px] text-[var(--text-tertiary)]">%</span>
+              {compactionCustomMode ? (
+                <>
+                  <input
+                    type="number"
+                    aria-label={`${t("settingsModelCompactionTitle")} · ${t("settingsModelContextCustom")}`}
+                    min={30}
+                    max={98}
+                    value={compactionPercent}
+                    onChange={(e) => setCompactionPercent(e.target.value)}
+                    className="bs-settings-input w-[72px] text-right tabular-nums"
+                  />
+                  <span className="text-[12px] text-[var(--text-tertiary)]">%</span>
+                </>
+              ) : null}
             </div>
           }
         />
