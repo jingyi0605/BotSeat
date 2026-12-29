@@ -18,9 +18,11 @@ use botseat_core::model_governance::WorkspaceModelGuard;
 use botseat_core::models::InferenceProvider;
 use botseat_db::{InferenceProviderRepo, InferenceSelectionSettings, ModelSettingsRepo};
 use botseat_messaging::{
-    AccountPool, AccountSlot, AuthMethod, ChatMessage, DiscoveredModel, InferenceRequest,
+    AccountHealthState, AccountPool, AccountSlot, AuthMethod, AuthNotice, AuthPrompt,
+    AuthSessionStatus, AuthSessionView, ChatMessage, DiscoveredModel, InferenceRequest,
     InferenceStreamEvent, ModelStreamGateway, ProviderAuthMaterial, ResolvedCredential,
-    discover_provider_models, resolve_credential_ref,
+    discover_provider_models, merge_refreshed_oauth_credentials, parse_stored_oauth_credentials,
+    resolve_credential_ref,
 };
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -28,6 +30,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::{ApiError, ApiResult};
+use crate::model_gateway::BridgeOAuthSessionRecord;
 use crate::state::AppState;
 
 /// `GET /api/v0/inference-provider-presets`
@@ -510,7 +513,7 @@ pub async fn test_inference_settings(
         })?;
 
     let provider_repo = InferenceProviderRepo::new(state.pool.clone());
-    let provider = provider_repo.get(&provider_id).await?.ok_or_else(|| {
+    let mut provider = provider_repo.get(&provider_id).await?.ok_or_else(|| {
         ApiError::bad_request(
             "provider_not_connected",
             format!("Inference provider '{provider_id}' not found"),
@@ -518,7 +521,22 @@ pub async fn test_inference_settings(
     })?;
 
     let api_format = InferenceApiFormat::parse(&provider.api_format)?;
-    let (mut pool, base_auth) = load_provider_account_pool(&state.config.auth_secret, &provider)?;
+    let mut refreshed_oauth = false;
+    let proactive_auth =
+        maybe_refresh_provider_oauth(&state, &provider_repo, &mut provider, false).await;
+    let (mut pool, mut base_auth) =
+        load_provider_account_pool(&state.config.auth_secret, &provider)?;
+    if let Some(fresh_auth) = proactive_auth {
+        refreshed_oauth = true;
+        base_auth = fresh_auth;
+        recover_default_slots_after_oauth_refresh(
+            &provider_repo,
+            &provider_id,
+            &state.config.auth_secret,
+            &mut pool,
+        )
+        .await;
+    }
     let reasoning = req
         .reasoning
         .as_deref()
@@ -532,6 +550,8 @@ pub async fn test_inference_settings(
 
     while let Some(slot) = pool.select_slot(&provider_id, Some("chat"), false, &tried, Utc::now()) {
         tried.insert(slot.profile_id.clone());
+        let is_default_slot =
+            slot.credential_ref.trim().is_empty() || slot.credential_ref.trim() == "default";
         let auth = match resolve_slot_auth_material(&base_auth, &slot) {
             Ok(mat) => mat,
             Err(err) => {
@@ -603,6 +623,22 @@ pub async fn test_inference_settings(
                     }
                 }
                 if let Some((cat, retry_after, msg)) = stream_err {
+                    if cat == ModelErrorCategory::AuthInvalid && is_default_slot && !refreshed_oauth
+                    {
+                        refreshed_oauth = true;
+                        if let Some(fresh_auth) = maybe_refresh_provider_oauth(
+                            &state,
+                            &provider_repo,
+                            &mut provider,
+                            true,
+                        )
+                        .await
+                        {
+                            base_auth = fresh_auth;
+                            tried.remove(&slot.profile_id);
+                            continue;
+                        }
+                    }
                     if is_account_pool_failover_category(cat) {
                         persist_account_pool_failure(
                             &provider_repo,
@@ -645,6 +681,20 @@ pub async fn test_inference_settings(
                 })));
             }
             Err(err) => {
+                if err.classification.category == ModelErrorCategory::AuthInvalid
+                    && is_default_slot
+                    && !refreshed_oauth
+                {
+                    refreshed_oauth = true;
+                    if let Some(fresh_auth) =
+                        maybe_refresh_provider_oauth(&state, &provider_repo, &mut provider, true)
+                            .await
+                    {
+                        base_auth = fresh_auth;
+                        tried.remove(&slot.profile_id);
+                        continue;
+                    }
+                }
                 if is_account_pool_failover_category(err.classification.category) {
                     persist_account_pool_failure(
                         &provider_repo,
@@ -736,6 +786,49 @@ pub async fn start_auth_session(
     } else {
         provider_id
     };
+
+    if method == AuthMethod::Oauth
+        && provider_template_id(&provider_id) == "google-ai-ultra"
+        && let Some(pi_bridge) = state.model_gateway.routed_gateway.pi_bridge()
+    {
+        let (raw, lease) = pi_bridge
+            .oauth_session_start(&provider_id)
+            .await
+            .map_err(|e| ApiError::bad_request("auth_session_error", e.message))?;
+        let bridge_session_id = raw
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ApiError::custom(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "pi_bridge_error",
+                    "pi-model-bridge oauth session start missing sessionId",
+                    false,
+                )
+            })?
+            .to_owned();
+        let session_id = format!("pi-auth-{}", botseat_core::new_uuid_v7());
+        let view = map_bridge_oauth_session_view(&session_id, &provider_id, &raw);
+        let is_terminal = view.status.is_terminal();
+        let mut sessions = state.model_gateway.bridge_oauth_sessions.lock().await;
+        prune_bridge_oauth_sessions(&mut sessions);
+        sessions.insert(
+            session_id,
+            BridgeOAuthSessionRecord {
+                provider_id,
+                bridge_session_id,
+                profile_name: None,
+                created_at: Utc::now(),
+                persisted: false,
+                lease: if is_terminal { None } else { lease },
+            },
+        );
+        return Ok((
+            StatusCode::CREATED,
+            Json(serde_json::to_value(&view).unwrap_or_else(|_| json!({}))),
+        ));
+    }
+
     let view = state
         .model_gateway
         .auth_sessions
@@ -758,6 +851,48 @@ pub async fn get_auth_session(
         state.config.space_env.space_type,
         "inference_auth_sessions",
     )?;
+    if let Some((provider_id, bridge_sid, profile_name, already_persisted)) = {
+        let mut sessions = state.model_gateway.bridge_oauth_sessions.lock().await;
+        prune_bridge_oauth_sessions(&mut sessions);
+        sessions.get(&sid).map(|r| {
+            (
+                r.provider_id.clone(),
+                r.bridge_session_id.clone(),
+                r.profile_name.clone(),
+                r.persisted,
+            )
+        })
+    } {
+        let pi_bridge = state
+            .model_gateway
+            .routed_gateway
+            .pi_bridge()
+            .ok_or_else(|| {
+                ApiError::custom(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "pi_bridge_unavailable",
+                    "pi-model-bridge unavailable for active OAuth session",
+                    true,
+                )
+            })?;
+        let raw = pi_bridge
+            .oauth_session_get(&bridge_sid)
+            .await
+            .map_err(|e| ApiError::not_found("auth_session_not_found", e.message))?;
+        let view = finalize_bridge_oauth_session_if_connected(
+            &state,
+            &sid,
+            &provider_id,
+            profile_name.as_deref(),
+            already_persisted,
+            false,
+            &raw,
+        )
+        .await?;
+        return Ok(Json(
+            serde_json::to_value(&view).unwrap_or_else(|_| json!({})),
+        ));
+    }
     let view = state
         .model_gateway
         .auth_sessions
@@ -790,6 +925,50 @@ pub async fn respond_auth_session(
         state.config.space_env.space_type,
         "inference_auth_sessions",
     )?;
+    if let Some((provider_id, bridge_sid, profile_name, already_persisted)) = {
+        let mut sessions = state.model_gateway.bridge_oauth_sessions.lock().await;
+        if let Some(rec) = sessions.get_mut(&sid) {
+            if req.profile_name.is_some() {
+                rec.profile_name = req.profile_name.clone();
+            }
+            Some((
+                rec.provider_id.clone(),
+                rec.bridge_session_id.clone(),
+                rec.profile_name.clone(),
+                rec.persisted,
+            ))
+        } else {
+            None
+        }
+    } {
+        let pi_bridge = state
+            .model_gateway
+            .routed_gateway
+            .pi_bridge()
+            .ok_or_else(|| {
+                ApiError::custom(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "pi_bridge_unavailable",
+                    "pi-model-bridge unavailable for active OAuth session",
+                    true,
+                )
+            })?;
+        let raw = pi_bridge
+            .oauth_session_respond(&bridge_sid, &req.value)
+            .await
+            .map_err(|e| ApiError::bad_request("auth_session_error", e.message))?;
+        let view = finalize_bridge_oauth_session_if_connected(
+            &state,
+            &sid,
+            &provider_id,
+            profile_name.as_deref(),
+            already_persisted,
+            req.discover_models,
+            &raw,
+        )
+        .await?;
+        return Ok(Json(json!(view)));
+    }
     let sessions = &state.model_gateway.auth_sessions;
     let outcome = sessions
         .prepare_response_at(&sid, &req.value, Utc::now())
@@ -906,6 +1085,25 @@ pub async fn cancel_auth_session(
         state.config.space_env.space_type,
         "inference_auth_sessions",
     )?;
+    let bridge_rec = {
+        let mut sessions = state.model_gateway.bridge_oauth_sessions.lock().await;
+        sessions.remove(&sid)
+    };
+    if let Some(rec) = bridge_rec {
+        let raw = if let Some(pi_bridge) = state.model_gateway.routed_gateway.pi_bridge() {
+            pi_bridge
+                .oauth_session_cancel(&rec.bridge_session_id)
+                .await
+                .unwrap_or_else(|_| json!({ "status": "cancelled" }))
+        } else {
+            json!({ "status": "cancelled" })
+        };
+        let mut view = map_bridge_oauth_session_view(&sid, &rec.provider_id, &raw);
+        view.status = AuthSessionStatus::Cancelled;
+        return Ok(Json(
+            serde_json::to_value(&view).unwrap_or_else(|_| json!({})),
+        ));
+    }
     let view = state
         .model_gateway
         .auth_sessions
@@ -915,6 +1113,151 @@ pub async fn cancel_auth_session(
     Ok(Json(
         serde_json::to_value(&view).unwrap_or_else(|_| json!({})),
     ))
+}
+
+fn prune_bridge_oauth_sessions(sessions: &mut HashMap<String, BridgeOAuthSessionRecord>) {
+    let cutoff = Utc::now() - chrono::Duration::minutes(30);
+    sessions.retain(|_, rec| rec.created_at > cutoff);
+}
+
+fn map_bridge_oauth_session_view(
+    session_id: &str,
+    provider_id: &str,
+    raw: &Value,
+) -> AuthSessionView {
+    let status = match raw
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("waiting")
+    {
+        "running" => AuthSessionStatus::Running,
+        "connected" => AuthSessionStatus::Connected,
+        "failed" => AuthSessionStatus::Failed,
+        "cancelled" => AuthSessionStatus::Cancelled,
+        _ => AuthSessionStatus::Waiting,
+    };
+    let authorization_url = raw
+        .get("authorizationUrl")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let device_code = raw
+        .get("deviceCode")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let prompt = raw
+        .get("prompt")
+        .and_then(Value::as_object)
+        .map(|p| AuthPrompt {
+            kind: p
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("manual_code")
+                .to_owned(),
+            message: p
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            options: p
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        });
+    let notices = raw
+        .get("notices")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|n| {
+                    let title = n
+                        .get("title")
+                        .or_else(|| n.get("message"))
+                        .and_then(Value::as_str)?
+                        .to_owned();
+                    let url = n.get("url").and_then(Value::as_str).map(str::to_owned);
+                    Some(AuthNotice { title, url })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let messages = raw
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let powered_by = raw
+        .get("poweredBy")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            if provider_template_id(provider_id) == "google-ai-ultra" {
+                Some("pi".to_owned())
+            } else {
+                None
+            }
+        });
+    let error = raw.get("error").and_then(Value::as_str).map(str::to_owned);
+    let now = Utc::now();
+    AuthSessionView {
+        session_id: session_id.to_owned(),
+        provider_id: provider_id.to_owned(),
+        method: AuthMethod::Oauth,
+        status,
+        authorization_url,
+        device_code,
+        prompt,
+        notices,
+        messages,
+        powered_by,
+        error,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+async fn finalize_bridge_oauth_session_if_connected(
+    state: &AppState,
+    session_id: &str,
+    provider_id: &str,
+    profile_name: Option<&str>,
+    already_persisted: bool,
+    discover_models: bool,
+    raw: &Value,
+) -> ApiResult<AuthSessionView> {
+    let view = map_bridge_oauth_session_view(session_id, provider_id, raw);
+    if view.status == AuthSessionStatus::Connected
+        && !already_persisted
+        && let Some(creds) = raw.get("credentials").cloned()
+    {
+        let record =
+            prepare_session_provider(state, provider_id, creds, discover_models, profile_name)
+                .await?;
+        InferenceProviderRepo::new(state.pool.clone())
+            .upsert(&record)
+            .await?;
+        let mut sessions = state.model_gateway.bridge_oauth_sessions.lock().await;
+        if let Some(rec) = sessions.get_mut(session_id) {
+            rec.persisted = true;
+            rec.lease = None;
+        }
+    } else if view.status.is_terminal() {
+        let mut sessions = state.model_gateway.bridge_oauth_sessions.lock().await;
+        if let Some(rec) = sessions.get_mut(session_id) {
+            rec.lease = None;
+        }
+    }
+    Ok(view)
 }
 
 pub fn extract_provider_auth(
@@ -1057,6 +1400,138 @@ pub async fn persist_account_pool_failure(
                 error = %err,
                 "Failed serializing AccountPool slots"
             );
+        }
+    }
+}
+
+async fn maybe_refresh_provider_oauth(
+    state: &AppState,
+    provider_repo: &InferenceProviderRepo,
+    provider: &mut InferenceProvider,
+    force_refresh: bool,
+) -> Option<ProviderAuthMaterial> {
+    let creds =
+        InferenceProviderRepo::decrypt_credentials_json(&state.config.auth_secret, provider)
+            .ok()
+            .flatten()?;
+    let stored = parse_stored_oauth_credentials(&creds)?;
+    if !force_refresh && !stored.needs_proactive_refresh(Utc::now()) {
+        return None;
+    }
+
+    if provider_template_id(&provider.id) == "google-ai-ultra"
+        && let Some(pi_bridge) = state.model_gateway.routed_gateway.pi_bridge()
+    {
+        match pi_bridge
+            .oauth_refresh(&json!({
+                "providerId": "google-ai-ultra",
+                "credentials": creds,
+            }))
+            .await
+        {
+            Ok(resp) => {
+                let refreshed = resp.get("credentials").unwrap_or(&resp);
+                let mut merged_map = creds.as_object().cloned().unwrap_or_default();
+                if let Some(obj) = refreshed.as_object() {
+                    for (k, v) in obj {
+                        merged_map.insert(k.clone(), v.clone());
+                    }
+                    merged_map.remove("expiresAt");
+                }
+                let merged = Value::Object(merged_map);
+                if let Ok(updated) = provider_repo
+                    .save_credentials_json(&provider.id, &state.config.auth_secret, &merged)
+                    .await
+                {
+                    *provider = updated;
+                }
+                return extract_provider_auth(&state.config.auth_secret, provider).ok();
+            }
+            Err(err) => {
+                tracing::warn!(
+                    provider_id = %provider.id,
+                    force_refresh,
+                    error = %err.message,
+                    "Pi bridge OAuth token refresh failed"
+                );
+                return None;
+            }
+        }
+    }
+
+    match state
+        .model_gateway
+        .auth_sessions
+        .refresh_provider_oauth(&provider.id, &stored.bundle)
+        .await
+    {
+        Ok(refreshed) => {
+            let merged = merge_refreshed_oauth_credentials(&creds, &refreshed);
+            match provider_repo
+                .save_credentials_json(&provider.id, &state.config.auth_secret, &merged)
+                .await
+            {
+                Ok(updated) => {
+                    *provider = updated;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        provider_id = %provider.id,
+                        error = %err,
+                        "Refreshed OAuth token but failed persisting updated credentials"
+                    );
+                }
+            }
+            let mut mat =
+                extract_provider_auth(&state.config.auth_secret, provider).unwrap_or_default();
+            mat.oauth_access_token = Some(refreshed.access);
+            if refreshed.chatgpt_account_id.is_some() {
+                mat.chatgpt_account_id = refreshed.chatgpt_account_id;
+            }
+            if refreshed.dpop_key.is_some() {
+                mat.dpop_key = refreshed.dpop_key;
+            }
+            if refreshed.dpop_nonce.is_some() {
+                mat.dpop_nonce = refreshed.dpop_nonce;
+            }
+            Some(mat)
+        }
+        Err(err) => {
+            tracing::warn!(
+                provider_id = %provider.id,
+                force_refresh,
+                error = %err,
+                "Automatic OAuth token refresh failed"
+            );
+            None
+        }
+    }
+}
+
+async fn recover_default_slots_after_oauth_refresh(
+    repo: &InferenceProviderRepo,
+    provider_id: &str,
+    auth_secret: &[u8],
+    pool: &mut AccountPool,
+) {
+    let mut updated_slots = pool.slots().to_vec();
+    let mut changed = false;
+    for slot in &mut updated_slots {
+        let is_default =
+            slot.credential_ref.trim().is_empty() || slot.credential_ref.trim() == "default";
+        if is_default && slot.health_state != AccountHealthState::Healthy {
+            slot.health_state = AccountHealthState::Healthy;
+            slot.cooldown_until = None;
+            slot.last_error = None;
+            changed = true;
+        }
+    }
+    if changed {
+        *pool = AccountPool::new(updated_slots.clone());
+        if let Ok(slots_val) = serde_json::to_value(&updated_slots) {
+            let _ = repo
+                .save_account_slots_json(provider_id, auth_secret, slots_val)
+                .await;
         }
     }
 }
