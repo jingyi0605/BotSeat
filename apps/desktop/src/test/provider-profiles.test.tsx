@@ -89,3 +89,106 @@ it("keeps the selected local model through the settings refresh until Apply", as
   await primary.findByText("Saved");
   expect(apply).toHaveBeenCalledWith(expect.objectContaining({ modelId: "local-chat" }));
 });
+
+it("shows custom context window and compaction inputs only when Custom is selected", async () => {
+  const api = new DemoWorkspaceApi("personal");
+  const getSettings = api.getInferenceSettings.bind(api);
+  vi.spyOn(api, "getInferenceSettings").mockImplementation(async (id) => {
+    const view = await getSettings(id);
+    return {
+      ...view,
+      inference: {
+        providerId: view.providers[0]?.id ?? "openai",
+        modelId: view.models[0]?.id ?? "demo-chat",
+        reasoning: "medium",
+        contextWindowLimit: 256_000,
+        compactionThresholdPercent: 90,
+      },
+    };
+  });
+
+  render(
+    <TooltipProvider>
+      <ModelSection api={api} settings={null} locale="en-US" onSettingsChange={vi.fn()} />
+    </TooltipProvider>,
+  );
+
+  const contextSelect = await screen.findByLabelText("Context window limit");
+  const compactionSelect = screen.getByLabelText("Auto-compaction threshold");
+  await waitFor(() => expect(contextSelect).toHaveTextContent("256K (256,000)"));
+  expect(compactionSelect).toHaveTextContent("90%");
+  expect(screen.queryByLabelText("Context window limit · Custom")).toBeNull();
+  expect(screen.queryByLabelText("Auto-compaction threshold · Custom")).toBeNull();
+
+  // Switching to another preset keeps the custom inputs hidden.
+  fireEvent.click(contextSelect);
+  fireEvent.click(screen.getByRole("option", { name: "128K (128,000)" }));
+  expect(contextSelect).toHaveTextContent("128K (128,000)");
+  expect(screen.queryByLabelText("Context window limit · Custom")).toBeNull();
+
+  fireEvent.click(compactionSelect);
+  fireEvent.click(screen.getByRole("option", { name: "80%" }));
+  expect(compactionSelect).toHaveTextContent("80%");
+  expect(screen.queryByLabelText("Auto-compaction threshold · Custom")).toBeNull();
+
+  // Selecting Custom reveals each custom numeric input and stays in Custom mode even for preset values.
+  fireEvent.click(contextSelect);
+  fireEvent.click(screen.getByRole("option", { name: "Custom" }));
+  expect(contextSelect).toHaveTextContent("Custom");
+  const customContextInput = screen.getByLabelText("Context window limit · Custom");
+  expect(customContextInput).toHaveValue(128000);
+  fireEvent.change(customContextInput, { target: { value: "160000" } });
+  expect(customContextInput).toHaveValue(160000);
+
+  fireEvent.click(compactionSelect);
+  fireEvent.click(screen.getByRole("option", { name: "Custom" }));
+  expect(compactionSelect).toHaveTextContent("Custom");
+  const customCompactionInput = screen.getByLabelText("Auto-compaction threshold · Custom");
+  expect(customCompactionInput).toHaveValue(80);
+  fireEvent.change(customCompactionInput, { target: { value: "88" } });
+  expect(customCompactionInput).toHaveValue(88);
+
+  // Switching back to presets or Model default max hides the custom inputs again.
+  fireEvent.click(contextSelect);
+  fireEvent.click(screen.getByRole("option", { name: "256K (256,000)" }));
+  expect(screen.queryByLabelText("Context window limit · Custom")).toBeNull();
+
+  fireEvent.click(contextSelect);
+  fireEvent.click(screen.getByRole("option", { name: "Model default max" }));
+  expect(screen.queryByLabelText("Context window limit · Custom")).toBeNull();
+
+  fireEvent.click(compactionSelect);
+  fireEvent.click(screen.getByRole("option", { name: "85%" }));
+  expect(screen.queryByLabelText("Auto-compaction threshold · Custom")).toBeNull();
+});
+
+it("opens custom context window and compaction inputs on load when saved values are not presets", async () => {
+  const api = new DemoWorkspaceApi("personal");
+  const getSettings = api.getInferenceSettings.bind(api);
+  vi.spyOn(api, "getInferenceSettings").mockImplementation(async (id) => {
+    const view = await getSettings(id);
+    return {
+      ...view,
+      inference: {
+        providerId: view.providers[0]?.id ?? "openai",
+        modelId: view.models[0]?.id ?? "demo-chat",
+        reasoning: "medium",
+        contextWindowLimit: 100_000,
+        compactionThresholdPercent: 88,
+      },
+    };
+  });
+
+  render(
+    <TooltipProvider>
+      <ModelSection api={api} settings={null} locale="en-US" onSettingsChange={vi.fn()} />
+    </TooltipProvider>,
+  );
+
+  const contextSelect = await screen.findByLabelText("Context window limit");
+  const compactionSelect = screen.getByLabelText("Auto-compaction threshold");
+  await waitFor(() => expect(contextSelect).toHaveTextContent("Custom"));
+  expect(compactionSelect).toHaveTextContent("Custom");
+  expect(screen.getByLabelText("Context window limit · Custom")).toHaveValue(100000);
+  expect(screen.getByLabelText("Auto-compaction threshold · Custom")).toHaveValue(88);
+});
