@@ -947,7 +947,6 @@ export function WorkspaceShell({
     snapshot,
     loading,
     loadError,
-    cursor,
     transport,
     reconnectSeq,
     activeSection,
@@ -1810,13 +1809,6 @@ export function WorkspaceShell({
     ? t("disconnected")
     : `${isEnterprise ? t("enterpriseShort") : personalSpaceName || t("personalShort")}${session?.mode === "demo" ? ` · ${t("demoBadge")}` : ""}`;
 
-  const streamTone =
-    enterprisePaused || transport === "disconnected"
-      ? "danger"
-      : transport === "poll"
-        ? "warning"
-        : "success";
-
   const searchShortcutHint = formatBindingForDisplay(shortcuts.bindings.globalSearch);
 
   const chat: InspectorTarget | null = group ?? selectedBot;
@@ -2472,16 +2464,13 @@ export function WorkspaceShell({
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              <Badge
-                tone={streamTone}
-                dot
-                pulse={transport === "sse" && !enterprisePaused}
-                className="hidden md:inline-flex"
-              >
-                {t("syncStreamLabel")}: {enterprisePaused ? t("disconnected") : transport.toUpperCase()} · #{cursor}
-              </Badge>
-            </div>
+            {(enterprisePaused || transport === "disconnected") && (
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                <Badge tone="danger" dot className="hidden md:inline-flex">
+                  {t("disconnected")}
+                </Badge>
+              </div>
+            )}
           </header>
         )}
 
