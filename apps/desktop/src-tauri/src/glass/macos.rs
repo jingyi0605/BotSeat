@@ -1,3 +1,5 @@
+use std::ffi::c_void;
+
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{MainThreadMarker, MainThreadOnly, msg_send, sel};
@@ -21,6 +23,147 @@ use crate::window::is_overlay_window_label;
 
 const GLASS_BACKING_PREFIX: &str = "botseat.glass.";
 const GLASS_ROOT_ID: &str = "botseat.glass.root";
+const GLASS_BACKDROP_ID: &str = "botseat.glass.backdrop";
+/// Extra inward bleed for macOS 26+ `NSGlassEffectView` so its inner specular rim stays hidden
+/// behind the opaque canvas backdrop instead of refracting next to the sidebar/inspector divider.
+const LIQUID_GLASS_EDGE_BLEED: f64 = 24.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RectF64 {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl RectF64 {
+    fn to_ns_rect(self) -> NSRect {
+        NSRect::new(
+            NSPoint::new(self.x, self.y),
+            NSSize::new(self.width, self.height),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RegionLayoutPlan {
+    glass_frames: Vec<(String, RectF64)>,
+    backdrop_frame: Option<RectF64>,
+}
+
+/// Computes native glass frames (snapped to live content bounds with inward Liquid Glass bleed)
+/// and the opaque canvas backdrop covering the remaining non-glass window area.
+fn compute_region_layout(
+    backend: GlassBackend,
+    bounds_width: f64,
+    bounds_height: f64,
+    is_overlay: bool,
+    calibrated_regions: &[(String, super::CalibratedRect)],
+) -> RegionLayoutPlan {
+    let max_w = bounds_width.max(0.0);
+    let max_h = bounds_height.max(0.0);
+    let bleed = if backend == GlassBackend::LiquidGlass {
+        LIQUID_GLASS_EDGE_BLEED
+    } else {
+        0.0
+    };
+
+    let mut glass_frames = Vec::with_capacity(calibrated_regions.len());
+    let mut left_seam: Option<f64> = None;
+    let mut right_seam: Option<f64> = None;
+    let mut top_inset: f64 = 0.0;
+    let mut has_overlay_root = false;
+
+    for (id, rect) in calibrated_regions {
+        match id.as_str() {
+            "sidebar" => {
+                let x = rect.x.clamp(0.0, max_w);
+                let visible_w = rect.width.clamp(0.0, (max_w - x).max(0.0));
+                left_seam = Some((x + visible_w).clamp(0.0, max_w));
+                let native_w = (visible_w + bleed).clamp(0.0, (max_w - x).max(0.0));
+                glass_frames.push((
+                    id.clone(),
+                    RectF64 {
+                        x,
+                        y: 0.0,
+                        width: native_w,
+                        height: max_h,
+                    },
+                ));
+            }
+            "inspector" => {
+                let visible_w = rect.width.clamp(0.0, max_w);
+                right_seam = Some((max_w - visible_w).clamp(0.0, max_w));
+                let native_w = (visible_w + bleed).clamp(0.0, max_w);
+                let native_x = (max_w - native_w).max(0.0);
+                glass_frames.push((
+                    id.clone(),
+                    RectF64 {
+                        x: native_x,
+                        y: 0.0,
+                        width: native_w,
+                        height: max_h,
+                    },
+                ));
+            }
+            "titlebar" => {
+                top_inset = top_inset.max(rect.height.clamp(0.0, max_h));
+                glass_frames.push((
+                    id.clone(),
+                    RectF64 {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                    },
+                ));
+            }
+            "overlay_root" => {
+                has_overlay_root = true;
+                glass_frames.push((
+                    id.clone(),
+                    RectF64 {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                    },
+                ));
+            }
+            _ => {
+                glass_frames.push((
+                    id.clone(),
+                    RectF64 {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                    },
+                ));
+            }
+        }
+    }
+
+    let backdrop_frame = if is_overlay || has_overlay_root {
+        None
+    } else {
+        let backdrop_left = left_seam.unwrap_or(0.0);
+        let backdrop_right = right_seam.unwrap_or(max_w).max(backdrop_left);
+        let backdrop_w = (backdrop_right - backdrop_left).max(0.0);
+        let backdrop_h = (max_h - top_inset).max(0.0);
+        Some(RectF64 {
+            x: backdrop_left,
+            y: 0.0,
+            width: backdrop_w,
+            height: backdrop_h,
+        })
+    };
+
+    RegionLayoutPlan {
+        glass_frames,
+        backdrop_frame,
+    }
+}
 
 pub fn probe_platform() -> PlatformProbe {
     let os_version = NSProcessInfo::processInfo().operatingSystemVersion();
@@ -150,6 +293,8 @@ pub fn sync_regions(
                 is_flipped,
             };
 
+            let is_overlay = is_overlay_window_label(win_clone.label());
+
             // A visible window_frame (or no regions) means one continuous full-window sheet.
             // Recreate it if a previous region layout replaced it.
             if regions_owned.is_empty()
@@ -159,59 +304,90 @@ pub fn sync_regions(
             {
                 if !has_glass_view(&content_view, GLASS_ROOT_ID) {
                     remove_tagged_glass_views(&content_view);
-                    let is_overlay = is_overlay_window_label(win_clone.label());
                     insert_root_glass(mtm, ns_window, &content_view, backend, is_overlay);
                 }
                 return;
             }
 
-            // Keep sheets that stay in the layout (only their frame is refreshed) so adding or
-            // removing one region never rebuilds the others mid-animation.
-            let wanted: Vec<String> = regions_owned
-                .iter()
-                .filter(|r| r.visible)
-                .map(|r| format!("{GLASS_BACKING_PREFIX}region.{}", r.id))
-                .collect();
-            remove_tagged_glass_views_except(&content_view, &wanted);
-
+            let mut calibrated_regions = Vec::new();
             for region in &regions_owned {
                 if !region.visible {
                     continue;
                 }
-                let Ok(rect) = calibrate_region_to_appkit(region, calibration) else {
-                    continue;
-                };
-                let frame = NSRect::new(
-                    NSPoint::new(rect.x, rect.y),
-                    NSSize::new(rect.width, rect.height),
-                );
-                let id_tag = format!("{GLASS_BACKING_PREFIX}region.{}", region.id);
+                if let Ok(rect) = calibrate_region_to_appkit(region, calibration) {
+                    calibrated_regions.push((region.id.clone(), rect));
+                }
+            }
+
+            let plan = compute_region_layout(
+                backend,
+                bounds.size.width,
+                bounds.size.height,
+                is_overlay,
+                &calibrated_regions,
+            );
+
+            // Keep sheets that stay in the layout (only their frame is refreshed) so adding or
+            // removing one region never rebuilds the others mid-animation.
+            let mut wanted: Vec<String> = calibrated_regions
+                .iter()
+                .map(|(id, _)| format!("{GLASS_BACKING_PREFIX}region.{id}"))
+                .collect();
+            if plan.backdrop_frame.is_some() {
+                wanted.push(GLASS_BACKDROP_ID.to_string());
+            }
+            remove_tagged_glass_views_except(&content_view, &wanted);
+
+            let appearance = ns_window.effectiveAppearance();
+
+            for ((id, rect), (_, native_rect)) in
+                calibrated_regions.iter().zip(plan.glass_frames.iter())
+            {
+                let frame = native_rect.to_ns_rect();
+                let id_tag = format!("{GLASS_BACKING_PREFIX}region.{id}");
                 if let Some(existing) = find_glass_view(&content_view, &id_tag) {
                     existing.setFrame(frame);
                     continue;
                 }
+                let variant = regions_owned
+                    .iter()
+                    .find(|r| &r.id == id && r.visible)
+                    .map(|r| r.variant)
+                    .unwrap_or_default();
                 if backend == GlassBackend::LiquidGlass {
-                    let region_is_overlay = region.id == "overlay_root";
+                    let region_is_overlay = id == "overlay_root";
                     if let Some(view) = create_liquid_glass_view(
                         frame,
-                        region.variant,
+                        variant,
                         rect.corner_radius,
                         region_is_overlay,
-                        &ns_window.effectiveAppearance(),
+                        &appearance,
                     ) {
                         set_view_identifier(&view, &id_tag);
-                        if let Some(mask) = region_autoresizing(&region.id) {
+                        if let Some(mask) = region_autoresizing(id) {
                             view.setAutoresizingMask(mask);
                         }
                         insert_below_webview(&content_view, &view);
                     }
                 } else {
-                    let view = create_visual_effect_view(mtm, frame, region.id == "overlay_root");
+                    let view = create_visual_effect_view(mtm, frame, id == "overlay_root");
                     set_view_identifier(&view, &id_tag);
-                    if let Some(mask) = region_autoresizing(&region.id) {
+                    if let Some(mask) = region_autoresizing(id) {
                         view.setAutoresizingMask(mask);
                     }
                     insert_below_webview(&content_view, &view);
+                }
+            }
+
+            if let Some(backdrop_rect) = plan.backdrop_frame {
+                let frame = backdrop_rect.to_ns_rect();
+                if let Some(existing) = find_glass_view(&content_view, GLASS_BACKDROP_ID) {
+                    existing.setFrame(frame);
+                    apply_canvas_backdrop_color(&existing, &appearance);
+                } else {
+                    let view = create_canvas_backdrop_view(mtm, frame);
+                    insert_backdrop_below_webview(&content_view, &view);
+                    apply_canvas_backdrop_color(&view, &appearance);
                 }
             }
         })
@@ -288,18 +464,61 @@ fn create_liquid_glass_view(
     }
 }
 
-/// AppKit resolves both explicit and inherited appearances to the same two tints.
-fn glass_tint(appearance: &NSAppearance) -> Retained<NSColor> {
+fn is_dark_appearance(appearance: &NSAppearance) -> bool {
     let dark = ns_string!("NSAppearanceNameDarkAqua");
     let names = NSArray::from_slice(&[ns_string!("NSAppearanceNameAqua"), dark]);
-    if appearance
+    appearance
         .bestMatchFromAppearancesWithNames(&names)
         .as_deref()
         == Some(dark)
-    {
+}
+
+/// AppKit resolves both explicit and inherited appearances to the same two tints.
+fn glass_tint(appearance: &NSAppearance) -> Retained<NSColor> {
+    if is_dark_appearance(appearance) {
         NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.085, 0.10, 0.38)
     } else {
         NSColor::colorWithSRGBRed_green_blue_alpha(0.97, 0.975, 0.985, 0.34)
+    }
+}
+
+/// Opaque canvas backing color matching `--bg-canvas-elevated` (`#ffffff` / `#16171b`) in
+/// `apps/desktop/src/styles/tokens.css`, keeping non-glass regions solid while WKWebView resizes.
+fn canvas_backdrop_color(appearance: &NSAppearance) -> Retained<NSColor> {
+    if is_dark_appearance(appearance) {
+        NSColor::colorWithSRGBRed_green_blue_alpha(22.0 / 255.0, 23.0 / 255.0, 27.0 / 255.0, 1.0)
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 1.0)
+    }
+}
+
+fn create_canvas_backdrop_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
+    let view = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    view.setWantsLayer(true);
+    set_view_identifier(&view, GLASS_BACKDROP_ID);
+    view.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    view
+}
+
+fn apply_canvas_backdrop_color(view: &NSView, appearance: &NSAppearance) {
+    view.setWantsLayer(true);
+    let color = canvas_backdrop_color(appearance);
+    // SAFETY: Standard AppKit layer-backed `NSView` + `NSColor.CGColor` selectors on main thread.
+    unsafe {
+        let mut layer: Option<Retained<AnyObject>> = msg_send![view, layer];
+        if layer.is_none() {
+            let made: Option<Retained<AnyObject>> = msg_send![view, makeBackingLayer];
+            if let Some(ref made_layer) = made {
+                let _: () = msg_send![view, setLayer: &**made_layer];
+            }
+            layer = made;
+        }
+        if let Some(layer) = layer {
+            let cg_color: *const c_void = msg_send![&*color, CGColor];
+            let _: () = msg_send![&*layer, setBackgroundColor: cg_color];
+        }
     }
 }
 
@@ -325,7 +544,9 @@ fn update_tagged_glass_tint(content_view: &NSView, appearance: &NSAppearance) {
         let id: Option<Retained<NSString>> = unsafe { msg_send![&*subview, identifier] };
         if let Some(id_str) = id {
             let id_str = id_str.to_string();
-            if id_str.starts_with(GLASS_BACKING_PREFIX) && id_str != overlay_region {
+            if id_str == GLASS_BACKDROP_ID {
+                apply_canvas_backdrop_color(&subview, appearance);
+            } else if id_str.starts_with(GLASS_BACKING_PREFIX) && id_str != overlay_region {
                 apply_glass_tint(&subview, appearance);
             }
         }
@@ -434,6 +655,28 @@ fn insert_below_webview(content_view: &NSView, glass_view: &NSView) {
     );
 }
 
+/// Places the opaque canvas backdrop above the native glass strips (covering their inner Liquid
+/// Glass bleed) while keeping it strictly below WKWebView.
+fn insert_backdrop_below_webview(content_view: &NSView, backdrop_view: &NSView) {
+    let subviews = content_view.subviews();
+    let first_non_glass = (0..subviews.count())
+        .map(|idx| subviews.objectAtIndex(idx))
+        .find(|subview| {
+            let id: Option<Retained<NSString>> = unsafe { msg_send![&**subview, identifier] };
+            !id.is_some_and(|id| id.to_string().starts_with(GLASS_BACKING_PREFIX))
+        });
+
+    if let Some(anchor) = first_non_glass {
+        content_view.addSubview_positioned_relativeTo(
+            backdrop_view,
+            NSWindowOrderingMode::Below,
+            Some(&anchor),
+        );
+    } else {
+        content_view.addSubview(backdrop_view);
+    }
+}
+
 /// Ensures WKWebView inside `content_view` toggles its opaque white backing cleanly
 /// whenever the user flips between Liquid Glass and Solid Fallback at runtime.
 fn set_webview_draws_background(view: &NSView, draws_background: bool) {
@@ -478,6 +721,145 @@ mod tests {
         );
         assert_eq!(tint(ns_string!("NSAppearanceNameVibrantDark")), dark);
         assert_eq!(tint(ns_string!("NSAppearanceNameVibrantLight")), light);
+    }
+
+    #[test]
+    fn canvas_backdrop_matches_elevated_canvas_tokens_for_light_and_dark() {
+        let color =
+            |name: &NSString| canvas_backdrop_color(&NSAppearance::appearanceNamed(name).unwrap());
+        let light = color(ns_string!("NSAppearanceNameAqua"));
+        let dark = color(ns_string!("NSAppearanceNameDarkAqua"));
+        assert_eq!(
+            light,
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 1.0)
+        );
+        assert_eq!(
+            dark,
+            NSColor::colorWithSRGBRed_green_blue_alpha(
+                22.0 / 255.0,
+                23.0 / 255.0,
+                27.0 / 255.0,
+                1.0
+            )
+        );
+        assert_eq!(color(ns_string!("NSAppearanceNameVibrantLight")), light);
+        assert_eq!(color(ns_string!("NSAppearanceNameVibrantDark")), dark);
+    }
+
+    #[test]
+    fn region_layout_covers_full_window_width_and_tucks_liquid_glass_bleed_under_backdrop() {
+        let sidebar = super::super::CalibratedRect {
+            x: 0.0,
+            y: 0.0,
+            width: 256.0,
+            height: 820.0, // deliberately stale vs live 900pt content height
+            corner_radius: 0.0,
+        };
+        let inspector = super::super::CalibratedRect {
+            x: 960.0,
+            y: 0.0,
+            width: 360.0,
+            height: 820.0,
+            corner_radius: 0.0,
+        };
+
+        // Sidebar only under Liquid Glass: 256+24=280pt glass sheet tucked behind 256..1320 backdrop
+        let liquid_sidebar = compute_region_layout(
+            GlassBackend::LiquidGlass,
+            1320.0,
+            900.0,
+            false,
+            &[("sidebar".into(), sidebar)],
+        );
+        assert_eq!(
+            liquid_sidebar.glass_frames,
+            vec![(
+                "sidebar".into(),
+                RectF64 {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 280.0,
+                    height: 900.0,
+                }
+            )]
+        );
+        assert_eq!(
+            liquid_sidebar.backdrop_frame,
+            Some(RectF64 {
+                x: 256.0,
+                y: 0.0,
+                width: 1064.0,
+                height: 900.0,
+            })
+        );
+
+        // Sidebar + inspector under Liquid Glass: both inner rims bleed 24pt behind 256..960 backdrop
+        let liquid_both = compute_region_layout(
+            GlassBackend::LiquidGlass,
+            1320.0,
+            900.0,
+            false,
+            &[("sidebar".into(), sidebar), ("inspector".into(), inspector)],
+        );
+        assert_eq!(
+            liquid_both.glass_frames[1],
+            (
+                "inspector".into(),
+                RectF64 {
+                    x: 936.0,
+                    y: 0.0,
+                    width: 384.0,
+                    height: 900.0,
+                }
+            )
+        );
+        assert_eq!(
+            liquid_both.backdrop_frame,
+            Some(RectF64 {
+                x: 256.0,
+                y: 0.0,
+                width: 704.0,
+                height: 900.0,
+            })
+        );
+
+        // VisualEffect (macOS 14-15) needs no Liquid Glass bleed, while still covering 100% of bounds
+        let ve_sidebar = compute_region_layout(
+            GlassBackend::VisualEffect,
+            1320.0,
+            900.0,
+            false,
+            &[("sidebar".into(), sidebar)],
+        );
+        assert_eq!(ve_sidebar.glass_frames[0].1.width, 256.0);
+        assert_eq!(
+            ve_sidebar.backdrop_frame,
+            Some(RectF64 {
+                x: 256.0,
+                y: 0.0,
+                width: 1064.0,
+                height: 900.0,
+            })
+        );
+
+        // Overlay windows never mount an opaque canvas backdrop
+        let overlay = compute_region_layout(
+            GlassBackend::LiquidGlass,
+            452.0,
+            300.0,
+            true,
+            &[(
+                "overlay_root".into(),
+                super::super::CalibratedRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 452.0,
+                    height: 300.0,
+                    corner_radius: 16.0,
+                },
+            )],
+        );
+        assert_eq!(overlay.backdrop_frame, None);
     }
 
     #[test]
