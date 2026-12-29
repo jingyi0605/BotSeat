@@ -4950,7 +4950,16 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async deleteExecutionEnvironment(id: string): Promise<void> {
+    const removed = this.demoEnvironments.find((e) => e.id === id);
     this.demoEnvironments = this.demoEnvironments.filter((e) => e.id !== id);
+    if (removed?.isDefault && this.demoEnvironments.length > 0) {
+      const nextDefaultId =
+        this.demoEnvironments.find((e) => e.lifecycleState === "ready")?.id ??
+        this.demoEnvironments[0].id;
+      this.demoEnvironments = this.demoEnvironments.map((e) =>
+        e.id === nextDefaultId ? { ...e, isDefault: true } : e,
+      );
+    }
   }
 
   async testExecutionEnvironment(): Promise<ExecutionEnvironmentTestResult> {

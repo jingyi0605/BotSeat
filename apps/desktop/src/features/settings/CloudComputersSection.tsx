@@ -58,6 +58,7 @@ interface DeletionConflictInfo {
   envId: string;
   envName: string;
   attachedBots: Array<{ id: string; name: string }>;
+  fallbackDefaultName: string | null;
 }
 
 function formatArchTag(rawArch: string | null | undefined): string | null {
@@ -334,16 +335,14 @@ function ComputerCardActionsMenu({
         </DropdownMenuItem>
         <DropdownMenuItem onSelect={onEdit}>{editActionLabel}</DropdownMenuItem>
         {!env.isDefault && (
-          <>
-            <DropdownMenuItem onSelect={onSetDefault}>
-              {t("settingsCloudSetDefaultBtn")}
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem danger disabled={deleting} onSelect={onDelete}>
-              {t("settingsDeleteBtn")}
-            </DropdownMenuItem>
-          </>
+          <DropdownMenuItem onSelect={onSetDefault}>
+            {t("settingsCloudSetDefaultBtn")}
+          </DropdownMenuItem>
         )}
+        <DropdownMenuSeparator />
+        <DropdownMenuItem danger disabled={deleting} onSelect={onDelete}>
+          {t("settingsCloudRemoveBtn")}
+        </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -866,6 +865,7 @@ export function CloudComputersSection({
   >({});
   const [probingId, setProbingId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const [confirmRemoveEnv, setConfirmRemoveEnv] = useState<ExecutionEnvironmentView | null>(null);
   const [conflictPrompt, setConflictPrompt] = useState<DeletionConflictInfo | null>(null);
   const [loading, setLoading] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -1065,10 +1065,21 @@ export function CloudComputersSection({
     setBannerNotice(null);
     try {
       await api.deleteExecutionEnvironment(env.id, { reassignToDefault });
+      setConfirmRemoveEnv(null);
       setConflictPrompt(null);
+      if (inspectedEnvId === env.id) {
+        setInspectedEnvId(null);
+      }
+      setProbeResults((prev) => {
+        if (!(env.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[env.id];
+        return next;
+      });
       setBannerNotice(t("settingsCloudRemovedNotice"));
       await fetchEnvironments();
     } catch (err) {
+      setConfirmRemoveEnv(null);
       if (
         err instanceof BotSeatApiError &&
         err.code === "computer_in_use" &&
@@ -1076,12 +1087,22 @@ export function CloudComputersSection({
         typeof err.details === "object" &&
         Array.isArray((err.details as { boundBots?: unknown }).boundBots)
       ) {
-        const attachedBots = (err.details as { boundBots: Array<{ id: string; name: string }> })
-          .boundBots;
+        const details = err.details as {
+          boundBots: Array<{ id: string; name: string }>;
+          fallbackDefaultComputer?: { id: string; name: string } | null;
+        };
+        const fallbackDefaultName =
+          details.fallbackDefaultComputer?.name ??
+          (details.fallbackDefaultComputer === undefined
+            ? (envList.find((item) => item.id !== env.id && item.isDefault)?.name ??
+              envList.find((item) => item.id !== env.id)?.name ??
+              null)
+            : null);
         setConflictPrompt({
           envId: env.id,
           envName: env.name,
-          attachedBots,
+          attachedBots: details.boundBots,
+          fallbackDefaultName,
         });
       } else {
         setBannerError(err instanceof Error ? err.message : String(err));
@@ -1120,7 +1141,13 @@ export function CloudComputersSection({
             {t("settingsCloudDeleteConflictTitle")}
           </div>
           <p className="mt-1 text-[12px] text-[var(--text-secondary)]">
-            {t("settingsCloudDeleteConflictDesc").replace("{name}", conflictPrompt.envName)}
+            {(conflictPrompt.fallbackDefaultName
+              ? t("settingsCloudDeleteConflictDesc").replace(
+                  "{target}",
+                  conflictPrompt.fallbackDefaultName,
+                )
+              : t("settingsCloudDeleteConflictUnbindDesc")
+            ).replace("{name}", conflictPrompt.envName)}
           </p>
           <ul className="mt-2 list-disc pl-5 text-[12px] text-[var(--text-primary)]">
             {conflictPrompt.attachedBots.map((bot) => (
@@ -1128,11 +1155,16 @@ export function CloudComputersSection({
             ))}
           </ul>
           <div className="mt-3 flex items-center justify-end gap-2">
-            <Button variant="secondary" size="xs" onClick={() => setConflictPrompt(null)}>
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={removingId === conflictPrompt.envId}
+              onClick={() => setConflictPrompt(null)}
+            >
               {t("cancel")}
             </Button>
             <Button
-              variant="primary"
+              variant="danger"
               size="xs"
               loading={removingId === conflictPrompt.envId}
               onClick={() => {
@@ -1140,7 +1172,9 @@ export function CloudComputersSection({
                 if (match) void removeEnvironment(match, true);
               }}
             >
-              {t("settingsCloudDeleteRebindBtn")}
+              {conflictPrompt.fallbackDefaultName
+                ? t("settingsCloudDeleteRebindBtn")
+                : t("settingsCloudDeleteUnbindBtn")}
             </Button>
           </div>
         </SettingsGroup>
@@ -1204,7 +1238,10 @@ export function CloudComputersSection({
               onTest={() => void probeEnvironment(env.id)}
               onSetDefault={() => void promoteDefault(env.id)}
               onEdit={() => openEditModal(env)}
-              onDelete={() => void removeEnvironment(env, false)}
+              onDelete={() => {
+                setConflictPrompt(null);
+                setConfirmRemoveEnv(env);
+              }}
             />
           ))}
         </div>
@@ -1724,6 +1761,46 @@ export function CloudComputersSection({
             />
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={confirmRemoveEnv !== null}
+        onOpenChange={(isOpen) => {
+          if (!isOpen && removingId === null) setConfirmRemoveEnv(null);
+        }}
+        title={t("settingsCloudRemoveConfirmTitle")}
+        size="sm"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={removingId !== null}
+              onClick={() => setConfirmRemoveEnv(null)}
+            >
+              {t("cancel")}
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              loading={confirmRemoveEnv !== null && removingId === confirmRemoveEnv.id}
+              onClick={() => {
+                if (confirmRemoveEnv) void removeEnvironment(confirmRemoveEnv, false);
+              }}
+            >
+              {t("settingsRemoveBtn")}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] leading-5 text-[var(--text-secondary)]">
+          {confirmRemoveEnv
+            ? (confirmRemoveEnv.isDefault && envList.length > 1
+                ? t("settingsCloudRemoveDefaultConfirmDesc")
+                : t("settingsCloudRemoveConfirmDesc")
+              ).replace("{name}", confirmRemoveEnv.name)
+            : null}
+        </p>
       </Modal>
 
       <EnvironmentAdvancedModal
