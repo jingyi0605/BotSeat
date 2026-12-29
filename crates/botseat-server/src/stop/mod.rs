@@ -65,6 +65,17 @@ pub async fn resolve_computer_target(
         });
     }
 
+    // Bots configured without a cloud computer never fall back to a default host.
+    if let Ok(Some(mode)) =
+        sqlx::query_scalar::<_, String>("SELECT environment_mode FROM bots WHERE id = $1")
+            .bind(bot_id)
+            .fetch_optional(&state.pool)
+            .await
+        && mode == "headless_only"
+    {
+        return None;
+    }
+
     if let Ok(Some(row)) = sqlx::query(
         r#"
         SELECT c.base_url, c.control_token_enc, c.control_epoch

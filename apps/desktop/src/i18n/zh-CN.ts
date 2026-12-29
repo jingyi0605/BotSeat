@@ -2656,6 +2656,8 @@ export const ZH_CN = {
   botSettingsComputerSection: "云电脑",
   botSettingsComputerFollowDefault: "跟随默认云电脑",
   botSettingsComputerFollowDefaultNamed: "跟随默认云电脑（{name}）",
+  botSettingsComputerNone: "不使用云电脑",
+  botSettingsComputerNoneHint: "该机器人不会分配云电脑，终端、浏览器和桌面类工具不可用。",
   botSettingsComputerOnline: "在线",
   botSettingsComputerOffline: "离线",
   botSettingsComputerBoundOffline: "绑定的云电脑 {name} 当前离线，任务不会静默回退到其他电脑。",

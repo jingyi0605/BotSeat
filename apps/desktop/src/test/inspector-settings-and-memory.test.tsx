@@ -1000,4 +1000,47 @@ describe("Spec 005.1 — Inspector 3-mode settings, group coordination, memory &
       }),
     );
   });
+
+  it("lets a bot opt out of any cloud computer and switch back to the default", async () => {
+    const bot = makeBot();
+    const api = makeMockApi({
+      getBotDetail: vi.fn().mockResolvedValue(bot),
+      updateBot: vi.fn().mockImplementation(async (_id, input) => ({ ...bot, ...input })),
+    });
+    render(
+      <TooltipProvider>
+        <BotInspector
+          api={api}
+          target={bot}
+          bots={[bot]}
+          locale="en-US"
+          isEnterprise={false}
+          enterprisePaused={false}
+          onClose={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    fireEvent.click(await screen.findByTestId("inspector-settings-btn"));
+    fireEvent.click(await screen.findByRole("combobox", { name: "Cloud computer" }));
+    fireEvent.click(await screen.findByRole("option", { name: "No cloud computer" }));
+    await waitFor(() =>
+      expect(api.updateBot).toHaveBeenCalledWith("bot-1", {
+        environmentMode: "headless_only",
+        targetComputerId: null,
+      }),
+    );
+    const trigger = await screen.findByRole("combobox", { name: "Cloud computer" });
+    await waitFor(() => expect(trigger.textContent).toContain("No cloud computer"));
+    expect(screen.getByText(/runs without a cloud computer/)).toBeTruthy();
+
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole("option", { name: /^Follow default cloud computer/ }));
+    await waitFor(() =>
+      expect(api.updateBot).toHaveBeenLastCalledWith("bot-1", {
+        environmentMode: "default_shared",
+        targetComputerId: null,
+      }),
+    );
+  });
 });

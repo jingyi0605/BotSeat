@@ -599,9 +599,10 @@ export function BotSettingsPanel({
         api={api}
         locale={locale}
         isEnterprise={isEnterprise}
+        environmentMode={liveBot.environmentMode ?? null}
         assignedComputerId={liveBot.targetComputerId ?? null}
-        onChange={async (targetComputerId) => {
-          await applyUpdate({ targetComputerId });
+        onChange={async (selection) => {
+          await applyUpdate(selection);
         }}
       />
 

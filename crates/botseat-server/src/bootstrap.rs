@@ -133,7 +133,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
             r#"
             SELECT b.id, b.name, b.title, b.description, b.instructions, b.voice, b.is_primary,
                    b.status, b.space_type, b.enterprise_lifecycle, b.ownership_epoch, b.icon,
-                   b.color, b.target_computer_id, b.inference_config, b.notify_level,
+                   b.color, b.environment_mode, b.target_computer_id, b.inference_config, b.notify_level,
                    b.preferences, b.updated_at,
                    (
                        SELECT c.id
@@ -162,7 +162,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
             r#"
             SELECT b.id, b.name, b.title, b.description, b.instructions, b.voice, b.is_primary,
                    b.status, b.space_type, b.enterprise_lifecycle, b.ownership_epoch, b.icon,
-                   b.color, b.target_computer_id, b.inference_config, b.notify_level,
+                   b.color, b.environment_mode, b.target_computer_id, b.inference_config, b.notify_level,
                    b.preferences, b.updated_at,
                    (
                        SELECT c.id
@@ -221,6 +221,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
                 "color": r.try_get::<Option<String>, _>("color")?,
                 "hasAvatar": avatar_url.is_some(),
                 "avatarUrl": avatar_url,
+                "environmentMode": r.try_get::<String, _>("environment_mode")?,
                 "targetComputerId": target_computer_id,
                 "assignedComputerId": target_computer_id,
                 "imageGenerationEnabled": image_generation_enabled,

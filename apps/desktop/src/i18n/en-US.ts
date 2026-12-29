@@ -2669,6 +2669,8 @@ export const EN_US: Record<AppMessageKey, string> = {
   botSettingsComputerSection: "Cloud computer",
   botSettingsComputerFollowDefault: "Follow default cloud computer",
   botSettingsComputerFollowDefaultNamed: "Follow default cloud computer ({name})",
+  botSettingsComputerNone: "No cloud computer",
+  botSettingsComputerNoneHint: "This bot runs without a cloud computer; terminal, browser, and desktop tools are unavailable.",
   botSettingsComputerOnline: "Online",
   botSettingsComputerOffline: "Offline",
   botSettingsComputerBoundOffline: "Assigned cloud computer {name} is currently unreachable. Runs will wait instead of silently switching hosts.",

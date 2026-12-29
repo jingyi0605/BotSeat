@@ -66,6 +66,8 @@ export interface BotSummary {
   description?: string | null;
   instructions?: string;
   voice?: string | null;
+  /** Bot execution environment mode; `headless_only` means no cloud computer is used. */
+  environmentMode?: string | null;
   targetComputerId?: string | null;
   isPrimary?: boolean;
   status: string;
@@ -3028,6 +3030,7 @@ export interface UpdateBotInput {
   voice?: string | null;
   icon?: string | null;
   color?: string | null;
+  environmentMode?: string;
   targetComputerId?: string | null;
   assignedComputerId?: string | null;
   imageGenerationEnabled?: boolean;
