@@ -2267,24 +2267,26 @@
     height: 14px;
   }
 
-  /* Softly dissolve scrolled roster rows before they reach the floating footer,
-   * preventing sharp underlying text bleed-through over translucent glass / Win11 Mica. */
+  /* Gently dissolve scrolled roster rows right as they glide behind the
+   * floating footer, keeping rows above the buttons completely crisp. */
   .bs-sidebar-nav {
     -webkit-mask-image: linear-gradient(
       to bottom,
       #000 0,
-      #000 calc(100% - 64px),
-      rgba(0, 0, 0, 0.38) calc(100% - 48px),
-      rgba(0, 0, 0, 0.08) calc(100% - 32px),
-      transparent calc(100% - 10px)
+      #000 calc(100% - 54px),
+      rgba(0, 0, 0, 0.72) calc(100% - 42px),
+      rgba(0, 0, 0, 0.24) calc(100% - 26px),
+      rgba(0, 0, 0, 0.05) calc(100% - 12px),
+      transparent 100%
     );
     mask-image: linear-gradient(
       to bottom,
       #000 0,
-      #000 calc(100% - 64px),
-      rgba(0, 0, 0, 0.38) calc(100% - 48px),
-      rgba(0, 0, 0, 0.08) calc(100% - 32px),
-      transparent calc(100% - 10px)
+      #000 calc(100% - 54px),
+      rgba(0, 0, 0, 0.72) calc(100% - 42px),
+      rgba(0, 0, 0, 0.24) calc(100% - 26px),
+      rgba(0, 0, 0, 0.05) calc(100% - 12px),
+      transparent 100%
     );
   }
 
@@ -2313,48 +2315,134 @@
     pointer-events: none;
   }
 
-  /* Dedicated blur layer kept separate from any mask-image so Chromium/WebView2
-   * on Windows reliably composites backdrop-filter without dropping it. */
-  .bs-sidebar-footer::before {
-    content: "";
+  /* Multi-band progressive blur stack tightly hugging the floating footer
+   * (~10px above the buttons down to the bottom edge). Base layers avoid
+   * mask-image so Chromium/WebView2 never drops backdrop-filter. */
+  .bs-sidebar-footer-blur {
     position: absolute;
-    inset: 14px 0 0 0;
+    inset: 10px 0 0 0;
     z-index: 0;
     pointer-events: none;
-    -webkit-backdrop-filter: blur(var(--blur-floating)) saturate(1.25);
-    backdrop-filter: blur(var(--blur-floating)) saturate(1.25);
   }
 
-  /* Smooth translucent gradient scrim draped over the blurred footer region. */
+  .bs-sidebar-footer-blur-layer {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    pointer-events: none;
+  }
+
+  .bs-sidebar-footer-blur-layer:nth-child(1) {
+    top: 0%;
+    -webkit-backdrop-filter: blur(0.5px);
+    backdrop-filter: blur(0.5px);
+  }
+
+  .bs-sidebar-footer-blur-layer:nth-child(2) {
+    top: 14%;
+    -webkit-backdrop-filter: blur(1px);
+    backdrop-filter: blur(1px);
+  }
+
+  .bs-sidebar-footer-blur-layer:nth-child(3) {
+    top: 26%;
+    -webkit-backdrop-filter: blur(1.75px);
+    backdrop-filter: blur(1.75px);
+  }
+
+  .bs-sidebar-footer-blur-layer:nth-child(4) {
+    top: 38%;
+    -webkit-backdrop-filter: blur(3px);
+    backdrop-filter: blur(3px);
+  }
+
+  .bs-sidebar-footer-blur-layer:nth-child(5) {
+    top: 52%;
+    -webkit-backdrop-filter: blur(5px);
+    backdrop-filter: blur(5px);
+  }
+
+  .bs-sidebar-footer-blur-layer:nth-child(6) {
+    top: 66%;
+    -webkit-backdrop-filter: blur(8px) saturate(1.15);
+    backdrop-filter: blur(8px) saturate(1.15);
+  }
+
+  [data-platform="windows"] .bs-sidebar-footer-blur-layer:nth-child(6) {
+    -webkit-backdrop-filter: blur(6px) saturate(1.12);
+    backdrop-filter: blur(6px) saturate(1.12);
+  }
+
+  /* macOS WKWebView natively composites masked backdrop-filter in CoreAnimation;
+   * feathering each band removes any residual step seam on Retina displays. */
+  [data-platform="macos"] .bs-sidebar-footer-blur-layer {
+    top: 0;
+  }
+
+  [data-platform="macos"] .bs-sidebar-footer-blur-layer:nth-child(1) {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 18%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 18%);
+  }
+
+  [data-platform="macos"] .bs-sidebar-footer-blur-layer:nth-child(2) {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 10%, #000 30%);
+    mask-image: linear-gradient(to bottom, transparent 10%, #000 30%);
+  }
+
+  [data-platform="macos"] .bs-sidebar-footer-blur-layer:nth-child(3) {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 22%, #000 44%);
+    mask-image: linear-gradient(to bottom, transparent 22%, #000 44%);
+  }
+
+  [data-platform="macos"] .bs-sidebar-footer-blur-layer:nth-child(4) {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 34%, #000 58%);
+    mask-image: linear-gradient(to bottom, transparent 34%, #000 58%);
+  }
+
+  [data-platform="macos"] .bs-sidebar-footer-blur-layer:nth-child(5) {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 46%, #000 72%);
+    mask-image: linear-gradient(to bottom, transparent 46%, #000 72%);
+  }
+
+  [data-platform="macos"] .bs-sidebar-footer-blur-layer:nth-child(6) {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 58%, #000 88%);
+    mask-image: linear-gradient(to bottom, transparent 58%, #000 88%);
+  }
+
+  /* Whisper-light translucent gradient tint draped over the progressive blur. */
   .bs-sidebar-footer::after {
     content: "";
     position: absolute;
-    inset: -22px 0 0 0;
+    inset: 8px 0 0 0;
     z-index: 0;
     pointer-events: none;
     background: linear-gradient(
       to bottom,
       transparent 0%,
-      color-mix(in srgb, var(--bg-window) 22%, transparent) 30%,
-      color-mix(in srgb, var(--bg-window) 64%, transparent) 64%,
-      color-mix(in srgb, var(--bg-window) 86%, transparent) 100%
+      color-mix(in srgb, var(--bg-window) 12%, transparent) 32%,
+      color-mix(in srgb, var(--bg-window) 34%, transparent) 68%,
+      color-mix(in srgb, var(--bg-window) 54%, transparent) 100%
     );
   }
 
+  [data-host-mode="desktop"][data-glass-disabled="false"][data-glass-backend="liquid-glass"]
+    .bs-sidebar-footer::after,
+  [data-host-mode="desktop"][data-glass-disabled="false"][data-glass-backend="visual-effect"]
+    .bs-sidebar-footer::after,
   [data-platform="windows"][data-glass-backend="mica"] .bs-sidebar-footer::after {
     background: linear-gradient(
       to bottom,
       transparent 0%,
-      color-mix(in srgb, var(--bg-window) 18%, transparent) 28%,
-      color-mix(in srgb, var(--bg-window) 56%, transparent) 62%,
-      color-mix(in srgb, var(--bg-window) 78%, transparent) 100%
+      color-mix(in srgb, var(--bg-window) 8%, transparent) 34%,
+      color-mix(in srgb, var(--bg-window) 22%, transparent) 70%,
+      color-mix(in srgb, var(--bg-window) 38%, transparent) 100%
     );
   }
 
-  :root[data-glass="off"] .bs-sidebar-footer::before,
-  [data-glass-disabled="true"] .bs-sidebar-footer::before {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
+  :root[data-glass="off"] .bs-sidebar-footer-blur,
+  [data-glass-disabled="true"] .bs-sidebar-footer-blur {
+    display: none;
   }
 
   :root[data-glass="off"] .bs-sidebar-footer::after,
