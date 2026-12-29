@@ -569,77 +569,10 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     client.stop();
   });
 
-  it("blocks space mismatch when enterprise checkbox does not match probed personal server", async () => {
-    const mockApi: WorkspaceApi = {
-      getAuthConfig: vi.fn(async () => ({
-        mode: "required" as const,
-        serverKind: "personal" as const,
-        space: { spaceKind: "personal" as const },
-      })),
-      login: vi.fn(),
-      signOut: vi.fn(),
-      getClientBootstrap: vi.fn(),
-      getActivityPanel: vi.fn(),
-      search: vi.fn(),
-      pollEvents: vi.fn(),
-      getChannelDetail: vi.fn(),
-      sendChannelMessage: vi.fn(),
-      uploadAsset: vi.fn(),
-      downloadAsset: vi.fn(),
-      transcribeAudio: vi.fn(),
-      cancelRun: vi.fn(),
-      stopChannelRound: vi.fn(),
-      stopChannelBranch: vi.fn(),
-      answerQuestion: vi.fn(),
-      dismissQuestion: vi.fn(),
-      submitUserForm: vi.fn(),
-      actOnExternalDraft: vi.fn(),
-      submitChannelSecret: vi.fn(),
-      listOutcomes: vi.fn(),
-      createOutcomeIntake: vi.fn(),
-      approveOutcomeContract: vi.fn(),
-      updateOutcomeDueDate: vi.fn(),
-      toggleOutcomeAutoAccept: vi.fn(),
-      updateHumanAction: vi.fn(),
-      preApproveEvidence: vi.fn(),
-      decideOutcomeAcceptance: vi.fn(),
-      listDecisions: vi.fn(),
-      resolveDecision: vi.fn(),
-      withdrawDecision: vi.fn(),
-      listRoutines: vi.fn(),
-      toggleRoutine: vi.fn(),
-      testRunRoutine: vi.fn(),
-      listLibrary: vi.fn(),
-      updateLibraryItem: vi.fn(),
-      getPluginCenter: vi.fn(),
-      togglePluginInstall: vi.fn(),
-      importCustomConnector: vi.fn(),
-      updateLazyToolPolicy: vi.fn(),
-      updateLazyThreshold: vi.fn(),
-      getSettingsWorkspace: vi.fn(),
-      saveModelProvider: vi.fn(),
-      testModelProvider: vi.fn(),
-      updateServerRuntime: vi.fn(),
-      updateWebProvider: vi.fn(),
-      updateNotificationPrefs: vi.fn(),
-      issueVncTicket: vi.fn(),
-      setScreenTakeover: vi.fn(),
-      listInferencePresets: vi.fn(async () => []),
-      getInferenceSettings: vi.fn(async () => ({
-        inference: { providerId: "deepseek-api", modelId: "deepseek-chat", reasoning: "medium" },
-        providers: [],
-        models: [],
-        modelProviderId: "deepseek-api",
-      })),
-      connectInferenceProvider: vi.fn(),
-      startProviderAuth: vi.fn(),
-      getProviderAuth: vi.fn(),
-      respondProviderAuth: vi.fn(),
-      cancelProviderAuth: vi.fn(),
-      selectInferenceModel: vi.fn(),
-      testInference: vi.fn(),
-      createBot: vi.fn(),
-    };
+  it.each(["personal", "enterprise"] as const)("detects a %s space from the server address alone", async (spaceKind) => {
+    const mockApi = new DemoWorkspaceApi(spaceKind);
+    const config = await mockApi.getAuthConfig();
+    vi.spyOn(mockApi, "getAuthConfig").mockResolvedValue({ ...config, mode: "required" });
 
     render(
       <TooltipProvider>
@@ -664,13 +597,12 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
 
     await screen.findByText("开始使用");
     fireEvent.click(screen.getByRole("button", { name: /连接现有服务/ }));
-    const enterprise = screen.getByRole("switch", { name: "连接到企业" });
-    expect(screen.queryByText(/支持本机、局域网|自动识别空间类型/)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByText("连接到企业"));
-    expect(enterprise).toBeChecked();
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("服务器地址"), { target: { value: "https://botseat.example.com" } });
     fireEvent.click(screen.getByRole("button", { name: "继续" }));
 
-    await screen.findByText(/目标地址是个人服务器/);
+    expect(await screen.findByLabelText("用户名")).toBeVisible();
+    expect(screen.getByText(spaceKind === "enterprise" ? "企业空间 · 星河科技" : "个人空间")).toBeVisible();
     expect(mockApi.getAuthConfig).toHaveBeenCalledTimes(1);
   });
 
