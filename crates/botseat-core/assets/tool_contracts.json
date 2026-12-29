@@ -370,7 +370,7 @@
             "type": "array"
           },
           "text": {
-            "description": "Literal string to enter; required when action is type.",
+            "description": "Literal string to enter; required when action is type. For saved process secrets or approved vault credentials, pass `$ENV_NAME` (or `$BOTSEAT_SECRET_ENV_NAME` / `$BOTSEAT_CREDENTIAL_*`) verbatim for zero-plaintext host typing.",
             "type": "string"
           },
           "then": {
@@ -3979,7 +3979,7 @@
                   "type": "string"
                 },
                 "value": {
-                  "description": "Input value to set: pass `true` or `false` for checkboxes, or the visible option text for comboboxes.",
+                  "description": "Input value to set: pass `true` or `false` for checkboxes, or the visible option text for comboboxes. For saved process secrets or approved vault credentials, pass `$ENV_NAME` (or `$BOTSEAT_SECRET_ENV_NAME` / `$BOTSEAT_CREDENTIAL_*`) verbatim for zero-plaintext host fill.",
                   "type": "string"
                 }
               },
@@ -4244,7 +4244,7 @@
             "type": "string"
           },
           "text": {
-            "description": "String to enter into the target control.",
+            "description": "String to enter into the target control. For saved process secrets or approved vault credentials, pass `$ENV_NAME` (or `$BOTSEAT_SECRET_ENV_NAME` / `$BOTSEAT_CREDENTIAL_*`) verbatim for zero-plaintext host fill.",
             "type": "string"
           }
         },
