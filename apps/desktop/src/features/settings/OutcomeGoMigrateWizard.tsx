@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
+  ArrowLeft,
   ArrowRight,
   Check,
   CheckCircle2,
@@ -49,7 +50,13 @@ import type { Locale } from "../../lib/theme";
 import { SetupCodeField } from "./InitializationOptions";
 import type { SandboxMode } from "../../lib/types";
 
-const MIGRATE_STAGES: Array<{ id: string; aliases: string[]; labelKey: AppMessageKey }> = [
+interface MigrateStageDef {
+  id: string;
+  aliases: string[];
+  labelKey: AppMessageKey;
+}
+
+const MIGRATE_STAGES: MigrateStageDef[] = [
   { id: "source_prepare", aliases: ["detect"], labelKey: "migrateStagePrepare" },
   { id: "pull_files", aliases: [], labelKey: "migrateStagePullFiles" },
   { id: "export_db", aliases: [], labelKey: "migrateStageExportDb" },
@@ -60,10 +67,22 @@ const MIGRATE_STAGES: Array<{ id: string; aliases: string[]; labelKey: AppMessag
   { id: "health", aliases: ["owner"], labelKey: "migrateStageHealth" },
 ];
 
-export function resolveMigrateStageIndex(stage: string | null): number {
+const PUSH_MIGRATE_STAGES: MigrateStageDef[] = [
+  { id: "source_prepare", aliases: ["detect"], labelKey: "migrateStagePrepare" },
+  { id: "pull_files", aliases: [], labelKey: "migrateStagePullFiles" },
+  { id: "export_db", aliases: [], labelKey: "migrateStageExportDb" },
+  { id: "upload", aliases: ["pack"], labelKey: "migrateStageUpload" },
+  { id: "import_db", aliases: [], labelKey: "migrateStageImportDb" },
+  { id: "restore_files", aliases: [], labelKey: "migrateStageRestoreFiles" },
+];
+
+export function resolveMigrateStageIndex(
+  stage: string | null,
+  stages: MigrateStageDef[] = MIGRATE_STAGES,
+): number {
   if (!stage) return -1;
   const normalized = stage.trim().toLowerCase();
-  return MIGRATE_STAGES.findIndex(
+  return stages.findIndex(
     (s) => normalized === s.id || s.aliases.includes(normalized),
   );
 }
@@ -128,12 +147,13 @@ export function OutcomeGoMigrateWizard({
   const [sshPort, setSshPort] = useState("22");
   const [sshUser, setSshUser] = useState("ubuntu");
   const [sshAuthKind, setSshAuthKind] = useState<"agent" | "key" | "password">("agent");
-  const [sshKeyPath, setSshKeyPath] = useState("~/.ssh/id_ed25519");
+  const [sshKeyPath, setSshKeyPath] = useState("");
   const [sshPassphrase, setSshPassphrase] = useState("");
   const [sshPassword, setSshPassword] = useState("");
   const [sshRemoteDir, setSshRemoteDir] = useState("");
 
   const [scanning, setScanning] = useState(false);
+  const [sshScanned, setSshScanned] = useState(false);
   const [instances, setInstances] = useState<DiscoveredOutcomeGoInstance[]>([]);
   const [discoverWarnings, setDiscoverWarnings] = useState<string[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -153,13 +173,19 @@ export function OutcomeGoMigrateWizard({
   const replaceWord = t("migrateReplaceConfirmWord");
   const replaceConfirmed = !prepareReplace || replaceConfirm.trim() === replaceWord;
 
-  // Migration runtime state
+  // Migration view & runtime state (settings page vs progress/result page)
+  const [view, setView] = useState<"settings" | "progress">("settings");
+  const [preparing, setPreparing] = useState(false);
   const [running, setRunning] = useState(false);
   const [activeDeployId, setActiveDeployId] = useState<string | null>(null);
+  const [runInstanceLabel, setRunInstanceLabel] = useState<string | null>(null);
   const [stoppedServices, setStoppedServices] = useState<string[]>([]);
   const [activeStage, setActiveStage] = useState<string | null>(null);
+  const [stagePercents, setStagePercents] = useState<Record<string, number>>({});
+  const [stageDetails, setStageDetails] = useState<Record<string, string>>({});
   const [progress, setProgress] = useState<LocalDeployProgressEvent[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [runError, setRunError] = useState<string | null>(null);
   const [completed, setCompleted] = useState<{
     url: string;
     username?: string;
@@ -220,28 +246,32 @@ export function OutcomeGoMigrateWizard({
     setSelectedId(null);
     setDiscoverWarnings([]);
     setScanning(false);
+    setSshScanned(false);
   };
 
   const scan = async () => {
     invalidateScan();
     const id = scanId.current;
     setScanning(true);
-    setError(null);
+    setSettingsError(null);
     try {
       const res = sourceKind === "ssh"
         ? await bridge.localMigrateDiscoverSsh?.(buildSshRequest())
         : await bridge.localMigrateDiscoverLocal?.(customLocalDir.trim() || undefined);
       if (id !== scanId.current || !res) return;
       if (!res.ok) {
-        setError(res.stderr || res.stdout || t("error"));
+        setSettingsError(res.stderr || res.stdout || t("error"));
         return;
       }
       const parsed = parseDiscoverInstances(res.json, res.stdout);
       setInstances(parsed.instances);
       setDiscoverWarnings(parsed.warnings);
       setSelectedId(parsed.instances[0]?.id ?? null);
+      if (sourceKind === "ssh") {
+        setSshScanned(true);
+      }
     } catch (err) {
-      if (id === scanId.current) setError(formatDesktopError(err));
+      if (id === scanId.current) setSettingsError(formatDesktopError(err));
     } finally {
       if (id === scanId.current) setScanning(false);
     }
@@ -258,7 +288,7 @@ export function OutcomeGoMigrateWizard({
       setSshPassphrase("");
       void scan();
     } else {
-      setError(null);
+      setSettingsError(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceKind]);
@@ -267,28 +297,58 @@ export function OutcomeGoMigrateWizard({
     if (sourceKind === "ssh") invalidateScan();
   }, [sourceKind, sshHost, sshPort, sshUser, sshAuthKind, sshPassword, sshKeyPath, sshPassphrase, sshRemoteDir]);
 
+  const stages = targetUrl ? PUSH_MIGRATE_STAGES : MIGRATE_STAGES;
+
   useEffect(() => {
     const unsub = bridge.subscribeLocalDeployProgress?.((ev) => {
       if (ev.deployId) setActiveDeployId(ev.deployId);
       if (ev.stage === "source_stopped") {
         setStoppedServices((prev) => [...new Set([...prev, ...ev.message.trim().split(/\s+/)])]);
       } else if (ev.stage) {
-        setActiveStage(ev.stage);
+        const idx = resolveMigrateStageIndex(ev.stage, stages);
+        const canonicalId = idx >= 0 ? stages[idx].id : ev.stage.trim().toLowerCase();
+        setActiveStage(canonicalId);
+        const rawStatus =
+          ev.payload && typeof ev.payload === "object"
+            ? (ev.payload as { status?: unknown }).status
+            : undefined;
+        const status = typeof rawStatus === "string" ? rawStatus.toLowerCase() : "";
+        setStagePercents((prev) => {
+          const next = { ...prev };
+          // Any earlier stage in sequence is implicitly complete once a later stage begins.
+          if (idx > 0) {
+            for (let i = 0; i < idx; i++) {
+              next[stages[i].id] = 100;
+            }
+          }
+          if (status === "completed") {
+            next[canonicalId] = 100;
+          } else if (typeof ev.percent === "number" && Number.isFinite(ev.percent)) {
+            const clamped = Math.max(0, Math.min(100, Math.round(ev.percent)));
+            next[canonicalId] = Math.max(prev[canonicalId] ?? 0, clamped);
+          } else if (next[canonicalId] === undefined) {
+            next[canonicalId] = 0;
+          }
+          return next;
+        });
+        if (ev.message.trim()) {
+          setStageDetails((prev) => ({ ...prev, [canonicalId]: ev.message.trim() }));
+        }
       }
       if (ev.kind === "error" || ev.errorCode) {
-        setError([ev.errorCode, ev.errorField, ev.message].filter(Boolean).join(" · "));
+        setRunError([ev.errorCode, ev.errorField, ev.message].filter(Boolean).join(" · "));
       }
       setProgress((prev) => [...prev.slice(-80), ev]);
     });
     return () => {
       unsub?.();
     };
-  }, [bridge]);
+  }, [bridge, stages]);
 
   const handleDownloadCli = async () => {
     if (!bridge.localDeployEnsureCli) return;
     setDownloadingCli(true);
-    setError(null);
+    setSettingsError(null);
     try {
       await bridge.localDeployEnsureCli();
       await loadPreflight();
@@ -296,7 +356,7 @@ export function OutcomeGoMigrateWizard({
         await scan();
       }
     } catch (err) {
-      setError(formatDesktopError(err));
+      setSettingsError(formatDesktopError(err));
     } finally {
       setDownloadingCli(false);
     }
@@ -311,25 +371,55 @@ export function OutcomeGoMigrateWizard({
 
   const handleStartMigration = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!bridge.localMigrateStart || !selectedInstance || selectedInstance.sourceKind !== sourceKind) return;
-    setError(null);
-    setCompleted(null);
-    setProgress([]);
-    setStoppedServices([]);
-    setLogOpen(false);
-    setActiveStage("source_prepare");
-    setRunning(true);
-    onBusyChange?.(true);
+    if (
+      !bridge.localMigrateStart ||
+      !selectedInstance ||
+      selectedInstance.sourceKind !== sourceKind ||
+      preparing ||
+      running
+    ) {
+      return;
+    }
 
+    const code = new FormData(e.currentTarget).get("setupCode");
     const parsedPort = Number(apiPort) || 8787;
     const safeTargetDir = resolveNonCollidingTargetDir(installDir, selectedInstance);
     if (safeTargetDir !== installDir) {
       setInstallDir(safeTargetDir);
     }
     const sshReq = sourceKind === "ssh" ? buildSshRequest() : undefined;
+
+    setSettingsError(null);
+    let uploadTicket: string | undefined;
+    if (prepareReplace) {
+      setPreparing(true);
+      onBusyChange?.(true);
+      try {
+        uploadTicket = await prepareReplace(copyWorkspace);
+      } catch (err) {
+        setSettingsError(formatDesktopError(err));
+        setPreparing(false);
+        onBusyChange?.(false);
+        return;
+      }
+      setPreparing(false);
+    } else {
+      onBusyChange?.(true);
+    }
+
+    setRunError(null);
+    setCompleted(null);
+    setProgress([]);
+    setStoppedServices([]);
+    setStagePercents({ source_prepare: 0 });
+    setStageDetails({});
+    setLogOpen(false);
+    setRunInstanceLabel(selectedInstance.label);
+    setActiveStage("source_prepare");
+    setRunning(true);
+    setView("progress");
+
     try {
-      const code = new FormData(e.currentTarget).get("setupCode");
-      const uploadTicket = prepareReplace ? await prepareReplace(copyWorkspace) : undefined;
       const outcome = await bridge.localMigrateStart({
         ...(targetUrl
           ? {
@@ -362,7 +452,8 @@ export function OutcomeGoMigrateWizard({
         const username =
           typeof resPayload?.username === "string" ? resPayload.username : undefined;
         const summary = resPayload?.migrationSummary as MigrationPullSummary | undefined;
-        setActiveStage("health");
+        setActiveStage(stages[stages.length - 1].id);
+        setStagePercents(Object.fromEntries(stages.map((s) => [s.id, 100])));
         setCompleted({ url, username, summary });
       } else {
         const jsonErr =
@@ -386,12 +477,14 @@ export function OutcomeGoMigrateWizard({
           server_busy: "migrateReplaceServerBusy",
         };
         const key = Object.keys(messages).find((code) => fallbackMsg.includes(code));
-        setError(key ? t(messages[key]) : fallbackMsg || t("error"));
+        setRunError(key ? t(messages[key]) : fallbackMsg || t("error"));
+        setLogOpen(true);
       }
     } catch (err) {
       setSshPassword("");
       setSshPassphrase("");
-      setError(formatDesktopError(err));
+      setRunError(formatDesktopError(err));
+      setLogOpen(true);
     } finally {
       setRunning(false);
       onBusyChange?.(false);
@@ -402,7 +495,7 @@ export function OutcomeGoMigrateWizard({
     await bridge.localDeployCancel?.(activeDeployId ?? undefined).catch(() => {});
   };
 
-  const currentStageIndex = resolveMigrateStageIndex(activeStage);
+  const currentStageIndex = resolveMigrateStageIndex(activeStage, stages);
   const Frame = embedded ? "div" : Card;
   const helpPanelId = useId();
 
@@ -413,17 +506,33 @@ export function OutcomeGoMigrateWizard({
       (sshAuthKind === "key" && sshKeyPath.trim().length > 0) ||
       (sshAuthKind === "password" && sshPassword.length > 0));
 
-  // The run card stays up after a failed or cancelled run so the failing step and log remain visible.
-  const showRunCard = !completed && (running || currentStageIndex >= 0);
-  const failed = showRunCard && !running;
+  // Keep settings and migration progress on separate views rather than stacking them together.
+  const hasRunHistory = running || completed !== null || currentStageIndex >= 0;
+  const isProgressView = view === "progress" && hasRunHistory;
+  const failed = !completed && !running && currentStageIndex >= 0;
+  const displayInstanceLabel = runInstanceLabel ?? selectedInstance?.label ?? null;
   const doneCount = completed
-    ? MIGRATE_STAGES.length
-    : Math.max(0, Math.min(currentStageIndex, MIGRATE_STAGES.length));
-  const percent = Math.round(
-    ((doneCount + (running && currentStageIndex >= 0 ? 0.5 : 0)) / MIGRATE_STAGES.length) * 100,
-  );
-  const activeStageLabel =
-    currentStageIndex >= 0 ? t(MIGRATE_STAGES[currentStageIndex].labelKey) : "";
+    ? stages.length
+    : Math.max(0, Math.min(currentStageIndex, stages.length));
+  const activeStageDef = currentStageIndex >= 0 ? stages[currentStageIndex] : null;
+  const activeStagePercent = activeStageDef
+    ? (stagePercents[activeStageDef.id] ?? (running ? 0 : 0))
+    : 0;
+  const activeStageDetail = activeStageDef ? stageDetails[activeStageDef.id] : undefined;
+  const percent = completed
+    ? 100
+    : Math.max(
+        0,
+        Math.min(
+          100,
+          Math.round(
+            ((doneCount + (currentStageIndex >= 0 ? activeStagePercent / 100 : 0)) /
+              stages.length) *
+              100,
+          ),
+        ),
+      );
+  const activeStageLabel = activeStageDef ? t(activeStageDef.labelKey) : "";
   const formatCount = (value: number) => value.toLocaleString(locale);
 
   const sourceDirToggle = (
@@ -455,211 +564,292 @@ export function OutcomeGoMigrateWizard({
       className={embedded ? "bs-mig" : "bs-mig bs-glass-overlay p-5"}
       data-testid="outcomego-migrate-wizard"
     >
-      <div className="text-caption text-[var(--text-secondary)] break-all">
-        {t("setupDestination")} · {targetUrl || completed?.url || `http://127.0.0.1:${Number(apiPort) || 8787}`}
+      <div className="bs-mig-header-bar">
+        <div className="text-caption text-[var(--text-secondary)] break-all min-w-0">
+          {t("setupDestination")} · {targetUrl || completed?.url || `http://127.0.0.1:${Number(apiPort) || 8787}`}
+        </div>
+        {isProgressView && failed && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            pill
+            leftIcon={<ArrowLeft strokeWidth={1.75} />}
+            onClick={() => setView("settings")}
+          >
+            {t("migrateBackToSettingsBtn")}
+          </Button>
+        )}
+        {!isProgressView && failed && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            pill
+            rightIcon={<ArrowRight strokeWidth={1.75} />}
+            onClick={() => setView("progress")}
+          >
+            {t("migrateViewLastRunBtn")}
+          </Button>
+        )}
       </div>
-      {preflight && !preflight.cliAvailable && (
-        <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span>{t("localDeployCliMissing")}</span>
-            <Button
-              type="button"
-              variant="secondary"
-              size="xs"
-              loading={downloadingCli}
-              leftIcon={<Download strokeWidth={1.75} />}
-              onClick={() => void handleDownloadCli()}
-            >
-              {t("localDeployDownloadCliBtn")}
-            </Button>
-          </div>
-        </Banner>
-      )}
 
-      {error && (
-        <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
-          <span className="break-words">{error}</span>
-        </Banner>
-      )}
+      {isProgressView ? (
+        <div className="bs-mig-page" data-testid="migrate-view-progress">
+          {runError && (
+            <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
+              <span className="break-words">{runError}</span>
+            </Banner>
+          )}
 
-      {stoppedServices.length > 0 && (
-        <Banner tone="warning" icon={<TriangleAlert strokeWidth={1.75} />}>
-          {t("migrateStoppedServices").replace("{services}", stoppedServices.join(", "))}
-        </Banner>
-      )}
+          {stoppedServices.length > 0 && (
+            <Banner tone="warning" icon={<TriangleAlert strokeWidth={1.75} />}>
+              {t("migrateStoppedServices").replace("{services}", stoppedServices.join(", "))}
+            </Banner>
+          )}
 
-      {discoverWarnings.map((w, idx) => (
-        <Banner key={idx} tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
-          <span className="break-words">{w}</span>
-        </Banner>
-      ))}
+          {completed ? (
+            <div data-testid="migrate-complete-card" className="bs-mig-success">
+              <div className="bs-mig-success-head">
+                <span className="bs-mig-success-orb" aria-hidden="true">
+                  <CheckCircle2 strokeWidth={1.9} />
+                </span>
+                <div className="min-w-0">
+                  <div className="bs-mig-success-title">{t("migrateSuccessTitle")}</div>
+                  <div className="bs-mig-success-desc">
+                    {t("migrateSuccessDesc")}
+                    {completed.username && (
+                      <span className="bs-mig-success-user">{completed.username}</span>
+                    )}
+                  </div>
+                </div>
+              </div>
 
-      {completed && (
-        <div data-testid="migrate-complete-card" className="bs-mig-success">
-          <div className="bs-mig-success-head">
-            <span className="bs-mig-success-orb" aria-hidden="true">
-              <CheckCircle2 strokeWidth={1.9} />
-            </span>
-            <div className="min-w-0">
-              <div className="bs-mig-success-title">{t("migrateSuccessTitle")}</div>
-              <div className="bs-mig-success-desc">
-                {t("migrateSuccessDesc")}
-                {completed.username && (
-                  <span className="bs-mig-success-user">{completed.username}</span>
+              {metrics.length > 0 && (
+                <dl className="bs-mig-metrics">
+                  {metrics.map((m) => (
+                    <div key={m.key} className="bs-mig-metric">
+                      <dd>{formatCount(m.value)}</dd>
+                      <dt>{t(m.key)}</dt>
+                    </div>
+                  ))}
+                </dl>
+              )}
+
+              {summary && summary.reauthNotice.length > 0 && (
+                <HelpDisclosure
+                  className="bs-mig-reauth"
+                  icon={<TriangleAlert strokeWidth={1.75} aria-hidden="true" />}
+                  label={t("migrateReauthCount").replace(
+                    "{count}",
+                    String(summary.reauthNotice.length),
+                  )}
+                  items={summary.reauthNotice}
+                />
+              )}
+
+              {onMigratedConnect && (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="lg"
+                  className="w-full"
+                  rightIcon={<ArrowRight strokeWidth={1.75} />}
+                  onClick={() => onMigratedConnect(completed.url, completed.username)}
+                >
+                  {t("migrateGoLoginBtn")}
+                </Button>
+              )}
+
+              <HelpDisclosure
+                className="bs-mig-success-help"
+                label={t("migrateHelpTitle")}
+                items={[t("migrateHelpAccount"), t("migrateHelpSafe")]}
+              />
+            </div>
+          ) : (
+            <div className="bs-mig-run" data-state={failed ? "failed" : "running"}>
+              <div className="bs-mig-run-head">
+                <span className="bs-mig-run-orb" aria-hidden="true">
+                  {failed ? <ShieldAlert strokeWidth={1.75} /> : <Spinner size={18} />}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="bs-mig-run-title">
+                    {failed ? t("migrateFailedTitle") : t("migrateRunningTitle")}
+                  </div>
+                  {displayInstanceLabel && (
+                    <div className="bs-mig-run-sub" title={displayInstanceLabel}>
+                      {displayInstanceLabel}
+                    </div>
+                  )}
+                </div>
+                {running &&
+                  currentStageIndex < resolveMigrateStageIndex("import_db", stages) && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    pill
+                    leftIcon={<Square strokeWidth={1.75} />}
+                    onClick={() => void handleCancel()}
+                  >
+                    {t("migrateCancelBtn")}
+                  </Button>
                 )}
               </div>
-            </div>
-          </div>
 
-          {metrics.length > 0 && (
-            <dl className="bs-mig-metrics">
-              {metrics.map((m) => (
-                <div key={m.key} className="bs-mig-metric">
-                  <dd>{formatCount(m.value)}</dd>
-                  <dt>{t(m.key)}</dt>
-                </div>
-              ))}
-            </dl>
-          )}
-
-          {summary && summary.reauthNotice.length > 0 && (
-            <HelpDisclosure
-              className="bs-mig-reauth"
-              icon={<TriangleAlert strokeWidth={1.75} aria-hidden="true" />}
-              label={t("migrateReauthCount").replace(
-                "{count}",
-                String(summary.reauthNotice.length),
-              )}
-              items={summary.reauthNotice}
-            />
-          )}
-
-          {onMigratedConnect && (
-            <Button
-              type="button"
-              variant="primary"
-              size="lg"
-              className="w-full"
-              rightIcon={<ArrowRight strokeWidth={1.75} />}
-              onClick={() => onMigratedConnect(completed.url, completed.username)}
-            >
-              {t("migrateGoLoginBtn")}
-            </Button>
-          )}
-
-          <HelpDisclosure
-            className="bs-mig-success-help"
-            label={t("migrateHelpTitle")}
-            items={[t("migrateHelpAccount"), t("migrateHelpSafe")]}
-          />
-        </div>
-      )}
-
-      {showRunCard && (
-        <div className="bs-mig-run" data-state={failed ? "failed" : "running"}>
-          <div className="bs-mig-run-head">
-            <span className="bs-mig-run-orb" aria-hidden="true">
-              {failed ? <ShieldAlert strokeWidth={1.75} /> : <Spinner size={18} />}
-            </span>
-            <div className="min-w-0 flex-1">
-              <div className="bs-mig-run-title">
-                {failed ? t("migrateFailedTitle") : t("migrateRunningTitle")}
+              <div
+                className="bs-mig-meter"
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={percent}
+                aria-label={activeStageLabel || t("migrateRunningTitle")}
+              >
+                <span style={{ width: `${percent}%` }} />
               </div>
-              {selectedInstance && (
-                <div className="bs-mig-run-sub" title={selectedInstance.label}>
-                  {selectedInstance.label}
+              <div className="bs-mig-meter-caption">
+                <span>
+                  {currentStageIndex >= 0
+                    ? t("migrateStepOf")
+                        .replace("{current}", String(currentStageIndex + 1))
+                        .replace("{total}", String(stages.length))
+                        .replace("{label}", activeStageLabel)
+                    : ""}
+                </span>
+                <span className="tabular-nums">{percent}%</span>
+              </div>
+              {activeStageDetail && (
+                <div
+                  className="bs-mig-stage-detail"
+                  data-testid="migrate-stage-detail"
+                  title={activeStageDetail}
+                >
+                  {activeStageDetail}
                 </div>
               )}
-            </div>
-            {running && currentStageIndex < resolveMigrateStageIndex("import_db") && (
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                pill
-                leftIcon={<Square strokeWidth={1.75} />}
-                onClick={() => void handleCancel()}
-              >
-                {t("migrateCancelBtn")}
-              </Button>
-            )}
-          </div>
 
-          <div
-            className="bs-mig-meter"
-            role="progressbar"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={percent}
-            aria-label={activeStageLabel || t("migrateRunningTitle")}
-          >
-            <span style={{ width: `${percent}%` }} />
-          </div>
-          <div className="bs-mig-meter-caption">
-            <span>
-              {currentStageIndex >= 0
-                ? t("migrateStepOf")
-                    .replace("{current}", String(currentStageIndex + 1))
-                    .replace("{total}", String(MIGRATE_STAGES.length))
-                    .replace("{label}", activeStageLabel)
-                : ""}
-            </span>
-            <span className="tabular-nums">{percent}%</span>
-          </div>
+              <ol data-testid="migrate-stages" className="bs-mig-steps">
+                {stages.map((st, idx) => {
+                  const done = currentStageIndex > idx;
+                  const current = currentStageIndex === idx;
+                  const state = done
+                    ? "done"
+                    : current
+                      ? failed
+                        ? "failed"
+                        : "current"
+                      : "pending";
+                  const stagePct = done
+                    ? 100
+                    : current
+                      ? (stagePercents[st.id] ?? 0)
+                      : 0;
+                  return (
+                    <li key={st.id} data-stage-id={st.id} data-stage-state={state}>
+                      <div className="bs-mig-step-row">
+                        <span className="bs-mig-step-mark" aria-hidden="true">
+                          {done ? (
+                            <Check strokeWidth={2.4} />
+                          ) : state === "failed" ? (
+                            "!"
+                          ) : (
+                            idx + 1
+                          )}
+                        </span>
+                        <span className="truncate flex-1 min-w-0">{t(st.labelKey)}</span>
+                        <span
+                          className="bs-mig-step-pct tabular-nums"
+                          data-testid={`migrate-stage-pct-${st.id}`}
+                        >
+                          {stagePct}%
+                        </span>
+                      </div>
+                      <span className="bs-mig-step-bar" aria-hidden="true">
+                        <span style={{ width: `${stagePct}%` }} />
+                      </span>
+                    </li>
+                  );
+                })}
+              </ol>
 
-          <ol data-testid="migrate-stages" className="bs-mig-steps">
-            {MIGRATE_STAGES.map((st, idx) => {
-              const done = currentStageIndex > idx;
-              const current = currentStageIndex === idx;
-              const state = done
-                ? "done"
-                : current
-                  ? failed
-                    ? "failed"
-                    : "current"
-                  : "pending";
-              return (
-                <li key={st.id} data-stage-id={st.id} data-stage-state={state}>
-                  <span className="bs-mig-step-mark" aria-hidden="true">
-                    {done ? (
-                      <Check strokeWidth={2.4} />
-                    ) : state === "failed" ? (
-                      "!"
-                    ) : (
-                      idx + 1
-                    )}
-                  </span>
-                  <span className="truncate">{t(st.labelKey)}</span>
-                </li>
-              );
-            })}
-          </ol>
+              {progress.length > 0 && (
+                <div className="bs-mig-log">
+                  <button
+                    type="button"
+                    className="bs-mig-log-toggle"
+                    aria-expanded={logOpen}
+                    onClick={() => setLogOpen((v) => !v)}
+                  >
+                    <Terminal strokeWidth={1.75} aria-hidden="true" />
+                    <span>{t("migrateLogTitle")}</span>
+                    <span className="bs-mig-log-count">{progress.length}</span>
+                    <ChevronDown className="bs-mig-chevron" strokeWidth={1.9} aria-hidden="true" />
+                  </button>
+                  {logOpen && (
+                    <pre className="bs-mig-log-body">
+                      {progress.map((p) => `[${p.stage ?? p.kind}] ${p.message}`).join("\n")}
+                    </pre>
+                  )}
+                </div>
+              )}
 
-          {progress.length > 0 && (
-            <div className="bs-mig-log">
-              <button
-                type="button"
-                className="bs-mig-log-toggle"
-                aria-expanded={logOpen}
-                onClick={() => setLogOpen((v) => !v)}
-              >
-                <Terminal strokeWidth={1.75} aria-hidden="true" />
-                <span>{t("migrateLogTitle")}</span>
-                <span className="bs-mig-log-count">{progress.length}</span>
-                <ChevronDown className="bs-mig-chevron" strokeWidth={1.9} aria-hidden="true" />
-              </button>
-              {logOpen && (
-                <pre className="bs-mig-log-body">
-                  {progress.map((p) => `[${p.stage ?? p.kind}] ${p.message}`).join("\n")}
-                </pre>
+              {failed && (
+                <div className="bs-mig-run-actions">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="md"
+                    className="w-full"
+                    leftIcon={<ArrowLeft strokeWidth={1.75} />}
+                    onClick={() => setView("settings")}
+                  >
+                    {t("migrateBackToSettingsBtn")}
+                  </Button>
+                </div>
               )}
             </div>
           )}
         </div>
-      )}
+      ) : (
+        <div className="bs-mig-page" data-testid="migrate-view-settings">
+          {preflight && !preflight.cliAvailable && (
+            <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>{t("localDeployCliMissing")}</span>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  loading={downloadingCli}
+                  leftIcon={<Download strokeWidth={1.75} />}
+                  onClick={() => void handleDownloadCli()}
+                >
+                  {t("localDeployDownloadCliBtn")}
+                </Button>
+              </div>
+            </Banner>
+          )}
 
-      {!completed && !running && (
-        <form onSubmit={(e) => void handleStartMigration(e)} className="bs-mig-form">
+          {settingsError && (
+            <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
+              <span className="break-words">{settingsError}</span>
+            </Banner>
+          )}
+
+          {stoppedServices.length > 0 && (
+            <Banner tone="warning" icon={<TriangleAlert strokeWidth={1.75} />}>
+              {t("migrateStoppedServices").replace("{services}", stoppedServices.join(", "))}
+            </Banner>
+          )}
+
+          {discoverWarnings.map((w, idx) => (
+            <Banner key={idx} tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
+              <span className="break-words">{w}</span>
+            </Banner>
+          ))}
+
+          <form onSubmit={(e) => void handleStartMigration(e)} className="bs-mig-form">
           {requireCode && <SetupCodeField locale={locale} />}
           <div className="space-y-2">
             <div className="bs-mig-toolbar">
@@ -868,13 +1058,17 @@ export function OutcomeGoMigrateWizard({
                         ? t("migrateScanning")
                         : sourceKind === "local"
                           ? t("migrateEmptyLocalTitle")
-                          : t("migrateEmptySshTitle")}
+                          : sshScanned
+                            ? t("migrateEmptySshScannedTitle")
+                            : t("migrateEmptySshTitle")}
                     </div>
                     {!scanning && (
                       <div className="bs-mig-empty-hint">
                         {sourceKind === "local"
                           ? t("migrateEmptyLocalHint")
-                          : t("migrateEmptySshHint")}
+                          : sshScanned
+                            ? t("migrateEmptySshScannedHint")
+                            : t("migrateEmptySshHint")}
                       </div>
                     )}
                   </div>
@@ -1046,12 +1240,14 @@ export function OutcomeGoMigrateWizard({
             variant={prepareReplace ? "danger-solid" : "primary"}
             size="lg"
             className="w-full"
-            disabled={!selectedInstance || !replaceConfirmed}
+            loading={preparing}
+            disabled={!selectedInstance || !replaceConfirmed || preparing}
             rightIcon={<ArrowRight strokeWidth={1.75} />}
           >
             {t(prepareReplace ? "migrateReplaceStartBtn" : "migrateStartBtn")}
           </Button>
-        </form>
+          </form>
+        </div>
       )}
     </Frame>
   );

@@ -1528,6 +1528,18 @@
     flex-direction: column;
     gap: 16px;
   }
+  .bs-mig-header-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 24px;
+  }
+  .bs-mig-page {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
   .bs-mig-form {
     display: flex;
     flex-direction: column;
@@ -1984,22 +1996,60 @@
     font-weight: 500;
     color: var(--text-secondary);
   }
+  .bs-mig-stage-detail {
+    overflow: hidden;
+    margin-top: -6px;
+    font-family: var(--bs-font-mono);
+    font-size: 11.5px;
+    line-height: 16px;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: var(--text-tertiary);
+  }
   .bs-mig-steps {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-template-rows: repeat(4, auto);
-    grid-auto-flow: column;
-    gap: 6px 12px;
+    gap: 8px 12px;
     padding-top: 2px;
   }
   .bs-mig-steps > li {
     display: flex;
-    align-items: center;
-    gap: 8px;
+    flex-direction: column;
+    gap: 4px;
     min-width: 0;
+    padding: 6px 8px;
+    border-radius: 10px;
     font-size: 12.5px;
-    line-height: 20px;
+    line-height: 18px;
     color: var(--text-tertiary);
+    background: color-mix(in srgb, var(--bg-surface-subtle) 55%, transparent);
+  }
+  .bs-mig-step-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .bs-mig-step-pct {
+    flex-shrink: 0;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-tertiary);
+  }
+  .bs-mig-step-bar {
+    position: relative;
+    height: 3px;
+    width: 100%;
+    overflow: hidden;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface-hover);
+  }
+  .bs-mig-step-bar > span {
+    position: absolute;
+    inset: 0 auto 0 0;
+    border-radius: inherit;
+    background: var(--border-subtle);
+    transition: width 320ms var(--ease-spring);
   }
   .bs-mig-step-mark {
     display: inline-flex;
@@ -2026,23 +2076,43 @@
     background: var(--status-success-bg);
     box-shadow: none;
   }
+  .bs-mig-steps > li[data-stage-state="done"] .bs-mig-step-pct {
+    color: var(--status-success-fg);
+  }
+  .bs-mig-steps > li[data-stage-state="done"] .bs-mig-step-bar > span {
+    background: var(--status-success-fg);
+  }
   .bs-mig-steps > li[data-stage-state="current"] {
     font-weight: 600;
     color: var(--text-primary);
+    box-shadow: inset 0 0 0 1px var(--accent-ring);
   }
   .bs-mig-steps > li[data-stage-state="current"] .bs-mig-step-mark {
     color: var(--accent-fg);
     background: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-ring);
   }
+  .bs-mig-steps > li[data-stage-state="current"] .bs-mig-step-pct {
+    color: var(--accent);
+  }
+  .bs-mig-steps > li[data-stage-state="current"] .bs-mig-step-bar > span {
+    background: var(--accent);
+  }
   .bs-mig-steps > li[data-stage-state="failed"] {
     font-weight: 600;
     color: var(--status-danger-fg);
+    box-shadow: inset 0 0 0 1px var(--status-danger-border, rgba(220, 38, 38, 0.25));
   }
   .bs-mig-steps > li[data-stage-state="failed"] .bs-mig-step-mark {
     color: #fff;
     background: var(--status-danger-dot);
     box-shadow: none;
+  }
+  .bs-mig-steps > li[data-stage-state="failed"] .bs-mig-step-pct {
+    color: var(--status-danger-fg);
+  }
+  .bs-mig-steps > li[data-stage-state="failed"] .bs-mig-step-bar > span {
+    background: var(--status-danger-dot);
   }
 
   .bs-mig-log {
@@ -2093,6 +2163,11 @@
     color: var(--text-secondary);
     background: var(--bg-canvas);
     box-shadow: inset 0 0 0 1px var(--border-hairline);
+  }
+
+  .bs-mig-run-actions {
+    padding-top: 8px;
+    box-shadow: inset 0 1px 0 var(--mig-hairline);
   }
 
   /* Success card */
