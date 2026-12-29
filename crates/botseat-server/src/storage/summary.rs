@@ -165,10 +165,41 @@ pub async fn get_storage_summary(
         + counts_row.try_get::<i64, _>("library_count")?.max(0))
         as u64;
 
-    // 3. Per-bot storage breakdown for the authenticated user's bots.
+    // 3. Per-bot storage breakdown for the authenticated user's visible bots,
+    //    rolling up hidden subagent / routine-task child session bots into their owning parent bot.
     let bot_rows = sqlx::query(
         r#"
-        WITH dm_channels AS (
+        WITH RECURSIVE child_parent AS (
+            SELECT DISTINCT ON (s.child_bot_id)
+                   s.child_bot_id,
+                   s.parent_bot_id
+            FROM subagents s
+            WHERE s.child_bot_id IS NOT NULL
+              AND s.child_bot_id <> s.parent_bot_id
+            ORDER BY s.child_bot_id, s.created_at ASC, s.id ASC
+        ),
+        visible_bots AS (
+            SELECT b.id, b.name, b.created_at
+            FROM bots b
+            WHERE b.owner_user_id = $1
+              AND b.archived_at IS NULL
+              AND b.status <> 'archived'
+              AND b.preferences->'hidden_from_sidebar' IS DISTINCT FROM 'true'::jsonb
+              AND NOT EXISTS (SELECT 1 FROM child_parent cp WHERE cp.child_bot_id = b.id)
+              AND (b.space_type <> 'enterprise' OR b.enterprise_lifecycle = 'active')
+        ),
+        bot_family (root_bot_id, member_bot_id) AS (
+            SELECT vb.id, vb.id
+            FROM visible_bots vb
+            UNION
+            SELECT bf.root_bot_id, cp.child_bot_id
+            FROM bot_family bf
+            JOIN child_parent cp ON cp.parent_bot_id = bf.member_bot_id
+            JOIN bots cb ON cb.id = cp.child_bot_id
+            WHERE cb.owner_user_id = $1
+              AND (cb.space_type <> 'enterprise' OR cb.enterprise_lifecycle = 'active')
+        ),
+        dm_channels AS (
             SELECT DISTINCT c.id AS channel_id, cm.bot_id
             FROM channels c
             JOIN channel_members cm ON cm.channel_id = c.id
@@ -179,53 +210,59 @@ pub async fn get_storage_summary(
             WHERE c.kind = 'bot_dm'
               AND c.metadata->>'botId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
         ),
+        root_dm_channels AS (
+            SELECT DISTINCT bf.root_bot_id, dc.channel_id
+            FROM bot_family bf
+            JOIN dm_channels dc ON dc.bot_id = bf.member_bot_id
+        ),
         msg_stats AS (
-            SELECT dc.bot_id,
+            SELECT rdc.root_bot_id AS bot_id,
                    count(m.id)::bigint AS msg_count,
                    COALESCE(sum(octet_length(m.content) + octet_length(m.metadata::text)), 0)::bigint AS msg_bytes
-            FROM dm_channels dc
-            JOIN channel_messages m ON m.channel_id = dc.channel_id
-            GROUP BY dc.bot_id
+            FROM root_dm_channels rdc
+            JOIN channel_messages m ON m.channel_id = rdc.channel_id
+            GROUP BY rdc.root_bot_id
         ),
         run_stats AS (
-            SELECT r.bot_id,
+            SELECT bf.root_bot_id AS bot_id,
                    count(DISTINCT r.id)::bigint AS run_count,
                    COALESCE(sum(octet_length(COALESCE(ri.payload::text, ''))), 0)::bigint AS run_bytes
-            FROM runs r
+            FROM bot_family bf
+            JOIN runs r ON r.bot_id = bf.member_bot_id
             LEFT JOIN run_items ri ON ri.run_id = r.id
-            GROUP BY r.bot_id
+            GROUP BY bf.root_bot_id
         ),
         mem_stats AS (
-            SELECT mf.bot_id,
+            SELECT bf.root_bot_id AS bot_id,
                    count(mf.id)::bigint AS mem_count,
                    COALESCE(sum(octet_length(mf.fact)), 0)::bigint AS mem_bytes
-            FROM memory_facts mf
-            WHERE mf.bot_id IS NOT NULL
-              AND mf.scope = 'agent'
+            FROM bot_family bf
+            JOIN memory_facts mf ON mf.bot_id = bf.member_bot_id
+            WHERE mf.scope = 'agent'
               AND mf.deleted_at IS NULL
-            GROUP BY mf.bot_id
+            GROUP BY bf.root_bot_id
         ),
         att_stats AS (
-            SELECT dc.bot_id,
+            SELECT rdc.root_bot_id AS bot_id,
                    count(DISTINCT a.sha256)::bigint AS att_count,
                    COALESCE(sum(a.byte_size), 0)::bigint AS att_bytes
             FROM (
-                SELECT DISTINCT dc.bot_id,
+                SELECT DISTINCT rdc.root_bot_id,
                        COALESCE(att->>'sha256', substring(att->>'assetRef' FROM '^asset:(.+)$')) AS sha256
-                FROM dm_channels dc
-                JOIN channel_messages m ON m.channel_id = dc.channel_id
+                FROM root_dm_channels rdc
+                JOIN channel_messages m ON m.channel_id = rdc.channel_id
                 CROSS JOIN LATERAL jsonb_array_elements(
                     CASE WHEN jsonb_typeof(m.metadata->'attachments') = 'array'
                          THEN m.metadata->'attachments'
                          ELSE '[]'::jsonb
                     END
                 ) AS att
-            ) dc
-            JOIN assets a ON a.sha256 = dc.sha256
-            GROUP BY dc.bot_id
+            ) rdc
+            JOIN assets a ON a.sha256 = rdc.sha256
+            GROUP BY rdc.root_bot_id
         )
-        SELECT b.id AS bot_id,
-               b.name,
+        SELECT vb.id AS bot_id,
+               vb.name,
                COALESCE(ms.msg_count, 0)::bigint AS message_count,
                COALESCE(ms.msg_bytes, 0)::bigint AS message_bytes,
                COALESCE(rs.run_count, 0)::bigint AS run_count,
@@ -234,17 +271,13 @@ pub async fn get_storage_summary(
                COALESCE(mem.mem_bytes, 0)::bigint AS memory_bytes,
                COALESCE(att.att_count, 0)::bigint AS attachment_count,
                COALESCE(att.att_bytes, 0)::bigint AS attachment_bytes
-        FROM bots b
-        LEFT JOIN msg_stats ms ON ms.bot_id = b.id
-        LEFT JOIN run_stats rs ON rs.bot_id = b.id
-        LEFT JOIN mem_stats mem ON mem.bot_id = b.id
-        LEFT JOIN att_stats att ON att.bot_id = b.id
-        WHERE b.owner_user_id = $1
-          AND b.archived_at IS NULL
-          AND b.status <> 'archived'
-          AND (b.space_type <> 'enterprise' OR b.enterprise_lifecycle = 'active')
+        FROM visible_bots vb
+        LEFT JOIN msg_stats ms ON ms.bot_id = vb.id
+        LEFT JOIN run_stats rs ON rs.bot_id = vb.id
+        LEFT JOIN mem_stats mem ON mem.bot_id = vb.id
+        LEFT JOIN att_stats att ON att.bot_id = vb.id
         ORDER BY (COALESCE(ms.msg_bytes, 0) + COALESCE(rs.run_bytes, 0) + COALESCE(mem.mem_bytes, 0)) DESC,
-                 b.created_at ASC
+                 vb.created_at ASC
         "#,
     )
     .bind(&auth.user_id)
