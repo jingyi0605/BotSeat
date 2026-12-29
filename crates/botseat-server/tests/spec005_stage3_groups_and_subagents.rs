@@ -778,3 +778,238 @@ async fn stage3_p1_terminal_report_409_concurrent_last2_barrier_idempotent_deliv
         "bot_frozen"
     );
 }
+
+#[tokio::test]
+async fn channel_tools_contract_parity_create_update_and_send_to_group() {
+    let app = personal_app().await;
+    let bots = create_n_bots(&app, 4).await;
+    let (duoduo, presales, impl_bot, inspect_bot) = (bots[0], bots[1], bots[2], bots[3]);
+
+    // Resolve duoduo's DM channel to ensure UpdateChannel called from DM never silently falls back to DM.
+    let dm_id: Uuid = sqlx::query_scalar(
+        r#"
+        SELECT c.id FROM channels c
+        JOIN channel_members cm ON cm.channel_id = c.id
+        WHERE c.kind = 'bot_dm' AND cm.bot_id = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(duoduo)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+
+    // 1. CreateChannel rejects missing or invalid `member_ids` instead of silently creating a 1-bot group.
+    let bad_create = app
+        .send(internal_tool_req(json!({
+            "toolName": "CreateChannel",
+            "botId": duoduo,
+            "channelId": dm_id,
+            "arguments": {
+                "name": "系统集成",
+                "member_ids": ["售前"]
+            }
+        })))
+        .await;
+    assert_eq!(bad_create.status(), StatusCode::BAD_REQUEST);
+
+    // 2. CreateChannel with contract `member_ids` creates group with all 4 members.
+    let create_resp = app
+        .send(internal_tool_req(json!({
+            "toolName": "CreateChannel",
+            "botId": duoduo,
+            "channelId": dm_id,
+            "arguments": {
+                "name": "系统集成",
+                "member_ids": [duoduo, presales, impl_bot, inspect_bot]
+            }
+        })))
+        .await;
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let created = response_json(create_resp).await;
+    let full_group_id = Uuid::parse_str(created["channel"]["id"].as_str().unwrap()).unwrap();
+    let created_members: Vec<String> = created["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["botId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        created_members,
+        vec![
+            duoduo.to_string(),
+            presales.to_string(),
+            impl_bot.to_string(),
+            inspect_bot.to_string(),
+        ]
+    );
+
+    // 3. Create a 1-member group and incrementally add/remove members via UpdateChannel (`channel_id`, `add_member_ids`, `remove_member_ids`).
+    let single_create = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "CreateChannel",
+            "botId": duoduo,
+            "channelId": dm_id,
+            "arguments": {
+                "name": "增量测试群",
+                "member_ids": [duoduo]
+            }
+        })))
+        .await,
+    )
+    .await;
+    let inc_group_id = Uuid::parse_str(single_create["channel"]["id"].as_str().unwrap()).unwrap();
+    let unknown_id = Uuid::now_v7();
+
+    let add_resp = app
+        .send(internal_tool_req(json!({
+            "toolName": "UpdateChannel",
+            "botId": duoduo,
+            "channelId": dm_id,
+            "arguments": {
+                "channel_id": inc_group_id,
+                "add_member_ids": [presales, impl_bot, unknown_id]
+            }
+        })))
+        .await;
+    assert_eq!(add_resp.status(), StatusCode::OK);
+    let add_body = response_json(add_resp).await;
+    assert_eq!(add_body["channel"]["id"], json!(inc_group_id));
+    let added_ids: Vec<String> = add_body["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["botId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        added_ids,
+        vec![
+            duoduo.to_string(),
+            presales.to_string(),
+            impl_bot.to_string()
+        ]
+    );
+    assert_eq!(
+        add_body["skippedMemberIds"],
+        json!([unknown_id.to_string()])
+    );
+
+    // 4. Remove one member while keeping unlisted members untouched.
+    let rem_resp = app
+        .send(internal_tool_req(json!({
+            "toolName": "UpdateChannel",
+            "botId": duoduo,
+            "channelId": dm_id,
+            "arguments": {
+                "channel_id": inc_group_id,
+                "remove_member_ids": [impl_bot]
+            }
+        })))
+        .await;
+    assert_eq!(rem_resp.status(), StatusCode::OK);
+    let rem_body = response_json(rem_resp).await;
+    let rem_ids: Vec<String> = rem_body["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["botId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(rem_ids, vec![duoduo.to_string(), presales.to_string()]);
+
+    // 5. Removing all remaining members MUST be rejected.
+    let empty_rem = app
+        .send(internal_tool_req(json!({
+            "toolName": "UpdateChannel",
+            "botId": duoduo,
+            "channelId": dm_id,
+            "arguments": {
+                "channel_id": inc_group_id,
+                "remove_member_ids": [duoduo, presales]
+            }
+        })))
+        .await;
+    assert_eq!(empty_rem.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Non-member or unknown channel_id MUST return 404 (never silently fall back to DM).
+    let non_member_upd = app
+        .send(internal_tool_req(json!({
+            "toolName": "UpdateChannel",
+            "botId": inspect_bot,
+            "channelId": dm_id,
+            "arguments": {
+                "channel_id": inc_group_id,
+                "add_member_ids": [inspect_bot]
+            }
+        })))
+        .await;
+    assert_eq!(non_member_upd.status(), StatusCode::NOT_FOUND);
+
+    let missing_ch_upd = app
+        .send(internal_tool_req(json!({
+            "toolName": "UpdateChannel",
+            "botId": duoduo,
+            "channelId": dm_id,
+            "arguments": {
+                "channel_id": "00000000-0000-0000-0000-000000000000",
+                "add_member_ids": [inspect_bot]
+            }
+        })))
+        .await;
+    assert_eq!(missing_ch_upd.status(), StatusCode::NOT_FOUND);
+
+    // 7. SendToAgent using contract `target_id` / `message` / `priority` posts to group & wakes peers (excluding sender).
+    let group_send = app
+        .send(internal_tool_req(json!({
+            "toolName": "SendToAgent",
+            "botId": duoduo,
+            "channelId": dm_id,
+            "arguments": {
+                "target_id": inc_group_id,
+                "message": "系统集成群已建好，以后在这里同步进度。",
+                "priority": false
+            }
+        })))
+        .await;
+    assert_eq!(group_send.status(), StatusCode::OK);
+    let group_send_body = response_json(group_send).await;
+    assert_eq!(group_send_body["targetKind"], "group");
+    assert_eq!(group_send_body["channelId"], json!(inc_group_id));
+    assert_eq!(
+        group_send_body["responderBotIds"],
+        json!([presales.to_string()])
+    );
+    assert!(group_send_body["roundId"].as_str().is_some());
+
+    // Non-member cannot post to group via SendToAgent.
+    let outsider_send = app
+        .send(internal_tool_req(json!({
+            "toolName": "SendToAgent",
+            "botId": inspect_bot,
+            "channelId": dm_id,
+            "arguments": {
+                "target_id": inc_group_id,
+                "message": "hello",
+                "priority": false
+            }
+        })))
+        .await;
+    assert_eq!(outsider_send.status(), StatusCode::NOT_FOUND);
+
+    // 8. SendToAgent 1:1 using contract `target_id` / `message` / `priority` works seamlessly.
+    let dm_send = app
+        .send(internal_tool_req(json!({
+            "toolName": "SendToAgent",
+            "botId": duoduo,
+            "channelId": dm_id,
+            "arguments": {
+                "target_id": presales,
+                "message": "请跟进系统集成方案",
+                "priority": true
+            }
+        })))
+        .await;
+    assert_eq!(dm_send.status(), StatusCode::OK);
+    let dm_send_body = response_json(dm_send).await;
+    assert_eq!(dm_send_body["targetKind"], "agent");
+    assert_ne!(dm_send_body["channelId"], json!(full_group_id));
+}
