@@ -2,11 +2,47 @@ const SCROLLBAR_EDGE_PX = 12;
 const SCROLLBAR_TRACK_SIZE = 10;
 const SCROLLBAR_TRACK_INSET = 4;
 const SCROLLBAR_MIN_THUMB_PX = 28;
+const SCROLLBAR_MIN_OVERSCROLL_THUMB_PX = 14;
 const SCROLLBAR_DWELL_MS = 140;
 const SCROLLBAR_IDLE_HIDE_MS = 3000;
 const SCROLLBAR_FADE_OUT_MS = 300;
 
 type Axis = "y" | "x";
+
+type OverscrollRefreshHook = (el: HTMLElement, axis: Axis, overscrollPx: number) => void;
+
+const externalOverscrolls = new WeakMap<HTMLElement, Partial<Record<Axis, number>>>();
+const overscrollRefreshHooks = new Set<OverscrollRefreshHook>();
+
+/**
+ * Publishes synthetic edge-overscroll displacement (in px; negative = start edge,
+ * positive = end edge, 0 = settled) so active overlay scrollbars can compress
+ * against the boundary just like native macOS/iOS scrollbars.
+ */
+export function setOverlayScrollbarOverscroll(
+  el: HTMLElement,
+  axis: Axis,
+  overscrollPx: number,
+): void {
+  let entry = externalOverscrolls.get(el);
+  if (Math.abs(overscrollPx) < 0.05) {
+    if (entry) {
+      delete entry[axis];
+    }
+    for (const hook of overscrollRefreshHooks) {
+      hook(el, axis, 0);
+    }
+    return;
+  }
+  if (!entry) {
+    entry = {};
+    externalOverscrolls.set(el, entry);
+  }
+  entry[axis] = overscrollPx;
+  for (const hook of overscrollRefreshHooks) {
+    hook(el, axis, overscrollPx);
+  }
+}
 
 interface OverlayBarState {
   el: HTMLElement;
@@ -208,12 +244,31 @@ export function installScrollbarHoverObserver(
     if (axis === "y") {
       const trackSpan = Math.max(SCROLLBAR_MIN_THUMB_PX, rect.height - SCROLLBAR_TRACK_INSET * 2);
       const maxScroll = Math.max(1, el.scrollHeight - el.clientHeight);
-      const thumbSize = Math.min(
+      const baseThumbSize = Math.min(
         trackSpan,
         Math.max(SCROLLBAR_MIN_THUMB_PX, (el.clientHeight / el.scrollHeight) * trackSpan),
       );
+      const nativeOverscroll =
+        el.scrollTop < 0
+          ? el.scrollTop
+          : el.scrollTop > maxScroll
+            ? el.scrollTop - maxScroll
+            : 0;
+      const externalOverscroll = externalOverscrolls.get(el)?.y ?? 0;
+      const overscroll = nativeOverscroll !== 0 ? nativeOverscroll : externalOverscroll;
+      const minCompressed = Math.min(baseThumbSize, SCROLLBAR_MIN_OVERSCROLL_THUMB_PX);
+      const compression = Math.min(
+        baseThumbSize - minCompressed,
+        Math.abs(overscroll) * 0.55,
+      );
+      const thumbSize = baseThumbSize - Math.max(0, compression);
       const travel = Math.max(0, trackSpan - thumbSize);
-      const offset = Math.min(travel, Math.max(0, (el.scrollTop / maxScroll) * travel));
+      const offset =
+        overscroll < 0
+          ? 0
+          : overscroll > 0
+            ? travel
+            : Math.min(travel, Math.max(0, (el.scrollTop / maxScroll) * travel));
 
       bar.trackSpan = trackSpan;
       bar.thumbSize = thumbSize;
@@ -226,12 +281,31 @@ export function installScrollbarHoverObserver(
     } else {
       const trackSpan = Math.max(SCROLLBAR_MIN_THUMB_PX, rect.width - SCROLLBAR_TRACK_INSET * 2);
       const maxScroll = Math.max(1, el.scrollWidth - el.clientWidth);
-      const thumbSize = Math.min(
+      const baseThumbSize = Math.min(
         trackSpan,
         Math.max(SCROLLBAR_MIN_THUMB_PX, (el.clientWidth / el.scrollWidth) * trackSpan),
       );
+      const nativeOverscroll =
+        el.scrollLeft < 0
+          ? el.scrollLeft
+          : el.scrollLeft > maxScroll
+            ? el.scrollLeft - maxScroll
+            : 0;
+      const externalOverscroll = externalOverscrolls.get(el)?.x ?? 0;
+      const overscroll = nativeOverscroll !== 0 ? nativeOverscroll : externalOverscroll;
+      const minCompressed = Math.min(baseThumbSize, SCROLLBAR_MIN_OVERSCROLL_THUMB_PX);
+      const compression = Math.min(
+        baseThumbSize - minCompressed,
+        Math.abs(overscroll) * 0.55,
+      );
+      const thumbSize = baseThumbSize - Math.max(0, compression);
       const travel = Math.max(0, trackSpan - thumbSize);
-      const offset = Math.min(travel, Math.max(0, (el.scrollLeft / maxScroll) * travel));
+      const offset =
+        overscroll < 0
+          ? 0
+          : overscroll > 0
+            ? travel
+            : Math.min(travel, Math.max(0, (el.scrollLeft / maxScroll) * travel));
 
       bar.trackSpan = trackSpan;
       bar.thumbSize = thumbSize;
@@ -455,6 +529,23 @@ export function installScrollbarHoverObserver(
     setEngaged(null);
   };
 
+  const onOverscrollRefresh: OverscrollRefreshHook = (el, axis, overscrollPx) => {
+    if (Math.abs(overscrollPx) >= 0.5) {
+      const style = window.getComputedStyle(el);
+      const overflow = axis === "y" ? style.overflowY : style.overflowX;
+      if (canScrollOnAxis(el, axis) && isScrollableOverflow(overflow)) {
+        const bar = ensureBar(el, axis);
+        if (bar) scheduleHide(bar);
+      }
+      return;
+    }
+    const existing = getBar(el, axis);
+    if (existing) {
+      updateBarGeometry(existing);
+    }
+  };
+
+  overscrollRefreshHooks.add(onOverscrollRefresh);
   document.addEventListener("scroll", onScroll, { capture: true, passive: true });
   document.addEventListener("pointermove", onPointerMove, { passive: true });
   window.addEventListener("pointerup", onPointerUp, { passive: true });
@@ -465,6 +556,7 @@ export function installScrollbarHoverObserver(
 
   return () => {
     onReset();
+    overscrollRefreshHooks.delete(onOverscrollRefresh);
     document.removeEventListener("scroll", onScroll, true);
     document.removeEventListener("pointermove", onPointerMove);
     window.removeEventListener("pointerup", onPointerUp);

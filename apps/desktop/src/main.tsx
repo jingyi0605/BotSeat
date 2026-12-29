@@ -11,6 +11,7 @@ import "./styles/entry.css";
 import { App } from "./app/App";
 import { ChunkErrorBoundary } from "./components/ui/ChunkErrorBoundary";
 import { installFileDropNavigationGuard } from "./lib/file-drop";
+import { installOverscrollBounce } from "./lib/overscroll-bounce";
 import { installScrollbarHoverObserver } from "./lib/scrollbar-hover";
 import { installWindowActivityObserver } from "./lib/theme";
 import { installCryptoRandomUuidPolyfill } from "./lib/uuid-polyfill";
@@ -25,6 +26,7 @@ installCryptoRandomUuidPolyfill();
 installWindowActivityObserver();
 installMobileViewportObserver();
 installScrollbarHoverObserver();
+installOverscrollBounce();
 installFileDropNavigationGuard();
 
 createRoot(rootElement).render(
