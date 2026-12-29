@@ -1121,14 +1121,35 @@ class AppSeed {
 
     const providers = <ModelProviderSummary>[
       ModelProviderSummary(
-          id: 'anthropic',
-          name: 'Anthropic',
-          detail: LocalizedText('Claude Sonnet 5.5 · 已连接', 'Claude Sonnet 5.5 · connected')),
-      ModelProviderSummary(id: 'openai', name: 'OpenAI', detail: LocalizedText('3 个模型 · 已连接', '3 models · connected')),
+        id: 'anthropic',
+        presetId: 'anthropic',
+        icon: 'anthropic',
+        name: 'Anthropic',
+        detail: LocalizedText('Claude Sonnet 5.5 · 已连接', 'Claude Sonnet 5.5 · connected'),
+      ),
       ModelProviderSummary(
-          id: 'deepseek', name: 'DeepSeek', detail: LocalizedText('余额不足，请充值', 'Low balance — top up'), warning: true),
+        id: 'openai',
+        presetId: 'openai',
+        icon: 'openai',
+        name: 'OpenAI',
+        detail: LocalizedText('3 个模型 · 已连接', '3 models · connected'),
+      ),
       ModelProviderSummary(
-          id: 'ollama', name: 'Ollama', detail: LocalizedText('本地 · 2 个模型', 'Local · 2 models'), local: true),
+        id: 'deepseek',
+        presetId: 'deepseek-api',
+        icon: 'deepseek-color',
+        name: 'DeepSeek',
+        detail: LocalizedText('余额不足，请充值', 'Low balance — top up'),
+        warning: true,
+      ),
+      ModelProviderSummary(
+        id: 'ollama',
+        presetId: 'ollama-local',
+        icon: 'ollama',
+        name: 'Ollama',
+        detail: LocalizedText('本地 · 2 个模型', 'Local · 2 models'),
+        local: true,
+      ),
     ];
 
     const tokenUsage = TokenUsageSummary(

@@ -38,6 +38,11 @@ class LiveBackendService extends ChangeNotifier {
     _attached[controller] = service;
   }
 
+  static String? _nonEmptyString(Object? value) {
+    final s = value?.toString().trim() ?? '';
+    return s.isEmpty ? null : s;
+  }
+
   static LiveBackendService? maybeOf(AppController controller) => _attached[controller];
 
   final AppController controller;
@@ -750,17 +755,28 @@ class LiveBackendService extends ChangeNotifier {
       if (raw is! Map) return const <BotModelCatalogEntry>[];
       final providersRaw = (raw['providers'] as List? ?? const <dynamic>[]).whereType<Map>();
       final providerNames = <String, String>{};
+      final providerIcons = <String, String?>{};
       final out = <BotModelCatalogEntry>[];
       for (final p in providersRaw) {
         final pid = (p['id'] ?? '').toString();
         if (pid.isEmpty) continue;
         final pname = (p['displayName'] ?? pid).toString();
+        final picon = (p['icon'] ?? '').toString().trim();
         providerNames[pid] = pname;
+        providerIcons[pid] = picon.isEmpty ? null : picon;
         if (p['connected'] != true && p['enabled'] != true) continue;
         final rec = (p['recommendedModels'] as List? ?? const <dynamic>[]).map((e) => e.toString());
         for (final mid in rec) {
           if (mid.isEmpty) continue;
-          out.add(BotModelCatalogEntry(providerId: pid, providerName: pname, modelId: mid, modelName: mid));
+          out.add(
+            BotModelCatalogEntry(
+              providerId: pid,
+              providerName: pname,
+              modelId: mid,
+              modelName: mid,
+              providerIcon: providerIcons[pid],
+            ),
+          );
         }
       }
       final modelsRaw = (raw['models'] as List? ?? const <dynamic>[]).whereType<Map>();
@@ -780,6 +796,7 @@ class LiveBackendService extends ChangeNotifier {
             modelId: mid,
             modelName: (m['name'] ?? mid).toString(),
             reasoningLevels: levels,
+            providerIcon: providerIcons[pid],
           ),
         );
       }
@@ -3565,6 +3582,9 @@ class LiveBackendService extends ChangeNotifier {
               name: (p['displayName'] ?? p['id'] ?? '').toString(),
               detail: LocalizedText.same((p['baseUrl'] ?? p['apiFormat'] ?? '').toString()),
               local: (p['authKind']?.toString() ?? '') == 'none',
+              icon: _nonEmptyString(p['icon']),
+              presetId: _nonEmptyString(p['presetId']),
+              apiFormat: _nonEmptyString(p['apiFormat']),
             ),
       ];
       controller.applyProviders(providers);
