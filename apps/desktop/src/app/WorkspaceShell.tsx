@@ -2121,6 +2121,14 @@ export function WorkspaceShell({
             className="bs-sidebar-footer"
             data-connect-expanded={connectExpanded ? "true" : undefined}
           >
+            <div className="bs-sidebar-footer-blur" aria-hidden="true">
+              <span className="bs-sidebar-footer-blur-layer" />
+              <span className="bs-sidebar-footer-blur-layer" />
+              <span className="bs-sidebar-footer-blur-layer" />
+              <span className="bs-sidebar-footer-blur-layer" />
+              <span className="bs-sidebar-footer-blur-layer" />
+              <span className="bs-sidebar-footer-blur-layer" />
+            </div>
             <div className="bs-sidebar-footer-bar">
               <DropdownMenu open={desktopUpdate.menuOpen} onOpenChange={desktopUpdate.onOpenChange}>
                 <DropdownMenuTrigger asChild>

@@ -117,12 +117,24 @@ describe("BotSeat Design System (Phase 0.2)", () => {
     const dialogFooterBlock = componentsCss.match(/\.bs-dialog-footer\s*\{[^}]*\}/)?.[0] ?? "";
     expect(dialogFooterBlock).toMatch(/flex-shrink\s*:\s*0/);
 
-    // Sidebar footer blur layer must not combine backdrop-filter with mask-image
-    // (Chromium/WebView2 on Windows drops backdrop-filter when masked).
-    const sidebarFooterBlurBlock =
-      componentsCss.match(/\.bs-sidebar-footer::before\s*\{[^}]*\}/)?.[0] ?? "";
-    expect(sidebarFooterBlurBlock).toMatch(/backdrop-filter/);
-    expect(sidebarFooterBlurBlock).not.toMatch(/mask-image/);
+    // Base / Windows sidebar footer progressive blur layers must not combine
+    // backdrop-filter with mask-image (Chromium/WebView2 on Windows drops
+    // backdrop-filter when masked); feathered masks are scoped to macOS WebKit.
+    const baseBlurBlocks =
+      componentsCss.match(
+        /(?:^|\n)\s*\.bs-sidebar-footer-blur-layer(?::nth-child\(\d+\))?\s*\{[^}]*\}/g,
+      ) ?? [];
+    expect(baseBlurBlocks.length).toBeGreaterThanOrEqual(6);
+    expect(baseBlurBlocks.some((block) => /backdrop-filter/.test(block))).toBe(true);
+    for (const block of baseBlurBlocks) {
+      expect(block).not.toMatch(/mask-image/);
+    }
+    expect(componentsCss).not.toMatch(
+      /\[data-platform="windows"\][^{]*\.bs-sidebar-footer-blur-layer[^{]*\{[^}]*mask-image/,
+    );
+    expect(componentsCss).toMatch(
+      /\[data-platform="macos"\][^{]*\.bs-sidebar-footer-blur-layer:nth-child\(1\)\s*\{[^}]*mask-image/,
+    );
     expect(componentsCss).toContain(".bs-sidebar-nav");
 
     // Windows platform tightens in-page blur radii and exposes native Mica through the workspace sidebar
