@@ -942,7 +942,12 @@ async fn resolve_owned_computer(
             return Ok(endpoint_from_computer(state, default_comp));
         }
     }
-    if let Some(base) = &state.config.computer_base_url {
+    let env_fallback_dismissed = !state.config.is_enterprise()
+        && ComputersRepo::new(state.pool.clone())
+            .is_default_auto_seed_dismissed(&auth.user_id)
+            .await
+            .unwrap_or(false);
+    if !env_fallback_dismissed && let Some(base) = &state.config.computer_base_url {
         if binding.mode != BotEnvironmentMode::DefaultShared {
             return Err(unassigned());
         }

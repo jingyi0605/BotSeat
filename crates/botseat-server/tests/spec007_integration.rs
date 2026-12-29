@@ -1324,3 +1324,492 @@ async fn default_computer_auto_seeding_is_idempotent_and_respects_space_and_prov
         .unwrap();
     assert_eq!(all_rows.len(), 1);
 }
+
+#[tokio::test]
+async fn removing_default_and_last_cloud_computer_promotes_successor_unbinds_bots_cleans_settings_and_suppresses_reseed()
+ {
+    assert!(
+        std::env::var("TEST_DATABASE_URL").is_ok(),
+        "TEST_DATABASE_URL must be set (run via `bash scripts/test-db.sh -p botseat-server --test spec007_integration`)"
+    );
+    let pool = common::create_isolated_test_pool().await;
+    run_migrations(&pool).await.unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = ServerConfig::for_tests(tmp.path().to_path_buf());
+    cfg.computer_base_url = Some("http://computer-seeded:8790".to_owned());
+    cfg.computer_control_token = Some("seeded-token".to_owned());
+    cfg.computer_name = Some("Seeded Cloud".to_owned());
+
+    let state = AppState::new(
+        pool.clone(),
+        cfg.clone(),
+        Arc::new(EventWakeupHub::new()),
+        CancellationToken::new(),
+    );
+    let app = build_app(state);
+
+    // 1. Setup owner -> auto-seeds default computer A.
+    let mut setup_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v0/auth/setup")
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(header::ORIGIN, "http://127.0.0.1:8787")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "username": "owner", "password": "StrongPassword123!" }).to_string(),
+        ))
+        .unwrap();
+    setup_req
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            51235,
+        ))));
+    let setup_resp = app.clone().oneshot(setup_req).await.unwrap();
+    assert_eq!(setup_resp.status(), StatusCode::OK);
+    let setup_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(setup_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let token = setup_val["token"].as_str().unwrap().to_owned();
+    let owner_id = setup_val["user"]["id"].as_str().unwrap().to_owned();
+
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v0/execution-environments")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let comp_a_id: uuid::Uuid = list_val["computers"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // 2. Add dedicated computer B.
+    let create_b_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v0/execution-environments")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Backup Cloud",
+                        "endpointUrl": "http://computer-b:8790",
+                        "browserProfileMode": "isolated",
+                        "isDefault": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_b_resp.status(), StatusCode::OK);
+    let comp_b_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(create_b_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let comp_b_id: uuid::Uuid = comp_b_val["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(comp_b_val["isDefault"], false);
+
+    // 3. Persist per-computer display config for A and bind a bot to A.
+    let display_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/api/v0/server-settings/computer-display?computerId={comp_a_id}"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "width": 1440, "height": 900, "computerId": comp_a_id.to_string() })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(display_resp.status(), StatusCode::OK);
+
+    let bot_id = new_uuid_v7();
+    let implicit_bot_id = new_uuid_v7();
+    let headless_bot_id = new_uuid_v7();
+    let archived_bot_id = new_uuid_v7();
+    let hidden_bot_id = new_uuid_v7();
+    let subagent_child_bot_id = new_uuid_v7();
+    let failed_bot_id = new_uuid_v7();
+    let retired_bot_id = new_uuid_v7();
+    let dedicated_bot_id = new_uuid_v7();
+    let now = chrono::Utc::now();
+    sqlx::query(
+        r#"
+        INSERT INTO bots (
+            id, owner_user_id, name, status, onboarding_status, space_type,
+            enterprise_lifecycle, environment_mode, target_computer_id, preferences, created_at, updated_at, archived_at
+        )
+        VALUES
+            ($1, $2, 'Worker Bot', 'active', 'ready', 'personal', 'active', 'default_shared', $3, '{}'::jsonb, $4, $4, NULL),
+            ($5, $2, 'Default Follower Bot', 'active', 'ready', 'personal', 'active', 'box', NULL, '{}'::jsonb, $4, $4, NULL),
+            ($6, $2, 'Headless Bot', 'active', 'ready', 'personal', 'active', 'headless_only', NULL, '{}'::jsonb, $4, $4, NULL),
+            ($7, $2, 'Archived Bot', 'archived', 'ready', 'personal', 'active', 'box', NULL, '{}'::jsonb, $4, $4, $4),
+            ($8, $2, 'Hidden Temp Bot', 'active', 'ready', 'personal', 'active', 'box', NULL, '{"hidden_from_sidebar": true}'::jsonb, $4, $4, NULL),
+            ($9, $2, 'Subagent Child Bot', 'active', 'ready', 'personal', 'active', 'box', NULL, '{}'::jsonb, $4, $4, NULL),
+            ($10, $2, 'Failed Bot', 'failed', 'ready', 'personal', 'active', 'box', NULL, '{}'::jsonb, $4, $4, NULL),
+            ($11, $2, 'Retired Bot', 'active', 'ready', 'personal', 'active', 'box', NULL, '{}'::jsonb, $4, $4, NULL),
+            ($12, $2, 'Dedicated Bot', 'active', 'ready', 'personal', 'active', 'dedicated_isolated', $13, '{}'::jsonb, $4, $4, NULL)
+        "#,
+    )
+    .bind(bot_id)
+    .bind(&owner_id)
+    .bind(comp_a_id)
+    .bind(now)
+    .bind(implicit_bot_id)
+    .bind(headless_bot_id)
+    .bind(archived_bot_id)
+    .bind(hidden_bot_id)
+    .bind(subagent_child_bot_id)
+    .bind(failed_bot_id)
+    .bind(retired_bot_id)
+    .bind(dedicated_bot_id)
+    .bind(comp_b_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO subagents (
+            id, parent_bot_id, child_bot_id, parent_run_id, launch_call_id,
+            subagent_type, prompt, status, created_at, updated_at
+        )
+        VALUES ($1, $2, $3, $4, 'call-1', 'routine', 'temp session', 'completed', $5, $5)
+        "#,
+    )
+    .bind(new_uuid_v7())
+    .bind(bot_id)
+    .bind(subagent_child_bot_id)
+    .bind(new_uuid_v7())
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO retired_agents (
+            bot_id, source_owner_user_id, target_epoch, cleanup_status, retired_at, updated_at
+        )
+        VALUES ($1, $2, 1, 'completed', $3, $3)
+        "#,
+    )
+    .bind(retired_bot_id)
+    .bind(&owner_id)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 3b. Verify boundBotCount includes only active visible top-level bots:
+    //     default computer A -> 2 (Worker Bot + Default Follower Bot; excludes headless, archived,
+    //     hidden_from_sidebar, subagents.child_bot_id temporary session, failed, and retired bots);
+    //     dedicated computer B -> 1 (Dedicated Bot).
+    let counts_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v0/execution-environments")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts_resp.status(), StatusCode::OK);
+    let counts_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(counts_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let comps_with_counts = counts_val["computers"].as_array().unwrap();
+    let count_a = comps_with_counts
+        .iter()
+        .find(|c| c["id"] == comp_a_id.to_string())
+        .unwrap()["boundBotCount"]
+        .as_i64()
+        .unwrap();
+    let count_b = comps_with_counts
+        .iter()
+        .find(|c| c["id"] == comp_b_id.to_string())
+        .unwrap()["boundBotCount"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(count_a, 2);
+    assert_eq!(count_b, 1);
+
+    // 4. Deleting default computer A without reassignToDefault returns 409 with fallback B.
+    let conflict_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v0/execution-environments/{comp_a_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+    let conflict_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(conflict_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(conflict_val["error"]["code"], "computer_in_use");
+    assert_eq!(
+        conflict_val["error"]["details"]["boundBots"][0]["name"],
+        "Worker Bot"
+    );
+    assert_eq!(
+        conflict_val["error"]["details"]["fallbackDefaultComputer"]["id"],
+        comp_b_id.to_string()
+    );
+
+    // 5. Deleting default computer A with reassignToDefault=true promotes B to default,
+    //    reassigns the bot to B, and purges A's per-computer display config.
+    let del_a_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!(
+                    "/api/v0/execution-environments/{comp_a_id}?reassignToDefault=true"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_a_resp.status(), StatusCode::OK);
+    let del_a_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(del_a_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(del_a_val["deleted"], true);
+    assert_eq!(del_a_val["reassignedTo"], comp_b_id.to_string());
+    assert_eq!(
+        del_a_val["promotedDefaultComputerId"],
+        comp_b_id.to_string()
+    );
+
+    let comp_b_after = botseat_db::ComputersRepo::new(pool.clone())
+        .get_by_id(comp_b_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(comp_b_after.role, ComputerRole::Default);
+
+    // After A is deleted and B becomes default, B's boundBotCount is 3:
+    // Worker Bot (reassigned to B) + Dedicated Bot (already on B) + Default Follower Bot (implicit).
+    let list_after_a_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v0/execution-environments")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_after_a_resp.status(), StatusCode::OK);
+    let list_after_a_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_after_a_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list_after_a_val["computers"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        list_after_a_val["computers"][0]["id"],
+        comp_b_id.to_string()
+    );
+    assert_eq!(list_after_a_val["computers"][0]["isDefault"], true);
+    assert_eq!(list_after_a_val["computers"][0]["boundBotCount"], 3);
+
+    let bot_target_after_a: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT target_computer_id FROM bots WHERE id = $1")
+            .bind(bot_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(bot_target_after_a, Some(comp_b_id));
+
+    let display_setting = botseat_db::IdentityRepo::new(pool.clone())
+        .get_setting(botseat_core::enums::SettingsNamespace::ComputerDisplay)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        display_setting
+            .value
+            .get("by_computer")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(&comp_a_id.to_string()))
+            .is_none(),
+        "per-computer display entry for removed computer A must be purged"
+    );
+
+    // 6. Deleting the last remaining computer B without reassignToDefault returns 409
+    //    with fallbackDefaultComputer = null; confirming with reassignToDefault=true unbinds bot.
+    let conflict_b_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v0/execution-environments/{comp_b_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_b_resp.status(), StatusCode::CONFLICT);
+    let conflict_b_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(conflict_b_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(conflict_b_val["error"]["details"]["fallbackDefaultComputer"].is_null());
+
+    let del_b_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!(
+                    "/api/v0/execution-environments/{comp_b_id}?reassignToDefault=true"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_b_resp.status(), StatusCode::OK);
+    let del_b_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(del_b_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(del_b_val["deleted"], true);
+    assert!(del_b_val["reassignedTo"].is_null());
+    assert!(del_b_val["promotedDefaultComputerId"].is_null());
+
+    let bot_target_after_b: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT target_computer_id FROM bots WHERE id = $1")
+            .bind(bot_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(bot_target_after_b, None);
+
+    let (dedicated_target_after_b, dedicated_mode_after_b): (Option<uuid::Uuid>, String) =
+        sqlx::query_as("SELECT target_computer_id, environment_mode FROM bots WHERE id = $1")
+            .bind(dedicated_bot_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(dedicated_target_after_b, None);
+    assert_eq!(dedicated_mode_after_b, "default_shared");
+
+    // 7. Restart auto-seeding must NOT resurrect the deleted default computer, and screen
+    //    resolution must NOT silently fall back to `cfg.computer_base_url`.
+    assert!(
+        botseat_server::ensure_default_computer_seeded_for_personal_owner(&pool, &cfg)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let final_list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v0/execution-environments")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let final_list_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(final_list_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(final_list_val["computers"].as_array().unwrap().len(), 0);
+
+    let screen_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v0/bots/{bot_id}/screen"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(screen_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // 8. `/health` must not probe the dismissed unreachable `cfg.computer_base_url`
+    //    and must remain 200 ready after the last personal computer is removed.
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+}

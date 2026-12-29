@@ -89,7 +89,49 @@ pub async fn resolve_computer_target(
         });
     }
 
-    if let Some(url) = &state.config.computer_base_url {
+    if let Ok(Some(row)) = sqlx::query(
+        r#"
+        SELECT c.base_url, c.control_token_enc, c.control_epoch
+        FROM bots b
+        INNER JOIN computers c ON c.owner_user_id = b.owner_user_id AND c.role = 'default'
+        WHERE b.id = $1
+        ORDER BY c.updated_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(bot_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        let base_url: String = row.try_get("base_url").ok()?;
+        let enc: Option<Vec<u8>> = row.try_get("control_token_enc").ok().flatten();
+        let control_epoch: Option<i64> = row.try_get("control_epoch").ok();
+        let control_token = decrypt_computer_token(&state.config.auth_secret, enc.as_deref())
+            .or_else(|| state.config.computer_control_token.clone());
+        return Some(ComputerTarget {
+            base_url,
+            control_token,
+            control_epoch,
+        });
+    }
+
+    let owner_user_id: Option<String> =
+        sqlx::query_scalar("SELECT owner_user_id FROM bots WHERE id = $1")
+            .bind(bot_id)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten();
+    let env_fallback_dismissed = !state.config.is_enterprise()
+        && match owner_user_id.as_deref() {
+            Some(owner) => botseat_db::ComputersRepo::new(state.pool.clone())
+                .is_default_auto_seed_dismissed(owner)
+                .await
+                .unwrap_or(false),
+            None => false,
+        };
+
+    if !env_fallback_dismissed && let Some(url) = &state.config.computer_base_url {
         return Some(ComputerTarget {
             base_url: url.clone(),
             control_token: state.config.computer_control_token.clone(),

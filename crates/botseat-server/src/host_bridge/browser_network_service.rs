@@ -69,6 +69,7 @@ struct ComputerPeer {
     /// When `true` (high-isolation or dedicated enterprise computer), NEVER routes via any host machine!
     force_server_only: bool,
     tx: mpsc::Sender<MuxFrame>,
+    cancel: CancellationToken,
     applied_epoch: Option<String>,
 }
 
@@ -267,6 +268,7 @@ impl BrowserNetworkService {
                 computer_id,
                 force_server_only,
                 tx: tx.clone(),
+                cancel: cancel.clone(),
                 applied_epoch: None,
             };
             let source = g.effective_source_for_computer(&comp, self.lease_ttl);
@@ -312,6 +314,24 @@ impl BrowserNetworkService {
                 let _ = ptx.try_send(rst);
             }
         }
+    }
+
+    /// Disconnect all active tunnel peers associated with a removed `computer_id`.
+    pub async fn disconnect_computer_by_id(&self, computer_id: Uuid) -> usize {
+        let matching: Vec<(Uuid, CancellationToken)> = {
+            let g = self.inner.lock().await;
+            g.computers
+                .iter()
+                .filter(|(_, peer)| peer.computer_id == Some(computer_id))
+                .map(|(peer_id, peer)| (*peer_id, peer.cancel.clone()))
+                .collect()
+        };
+        let count = matching.len();
+        for (peer_id, cancel) in matching {
+            cancel.cancel();
+            self.detach_computer(peer_id).await;
+        }
+        count
     }
 
     /// Detach a provider peer and IMMEDIATELY failover + fence the old `routeEpoch`!

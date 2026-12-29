@@ -158,6 +158,17 @@ async fn resolve_probe_computer_endpoint(
             let tok = resolve_computer_token(state, comp);
             return Ok((comp.base_url.clone(), tok));
         }
+        if !state.config.is_enterprise()
+            && repo
+                .is_default_auto_seed_dismissed(&a.user_id)
+                .await
+                .unwrap_or(false)
+        {
+            return Err(ApiError::unavailable(
+                "computer_not_configured",
+                "No virtual computer endpoint is configured",
+            ));
+        }
     }
     if let Some(base) = &state.config.computer_base_url {
         return Ok((base.clone(), state.config.computer_control_token.clone()));
