@@ -522,13 +522,110 @@ async fn stage2_user_forms_process_secrets_zero_plaintext_and_presentation_refer
     )
     .await;
     assert_eq!(submit_form["ok"], true);
-    // P1-10: Without host driverReceipt, must report honest `pending_host_fill` (NEVER fabricate `filled`/`held`)
+    assert_eq!(submit_form["botWoken"], true);
+    // P1-10: Without host driverReceipt or live computer fill, must report honest `pending_host_fill` (NEVER fabricate `filled`/`held`)
     assert_eq!(submit_form["status"], "pending_host_fill");
     assert_eq!(submit_form["pendingHostFill"], true);
     assert_eq!(submit_form["receipt"]["submitted"], false);
     assert_eq!(submit_form["receipt"]["fields"][0]["status"], "pending");
     assert_eq!(submit_form["receipt"]["fields"][1]["status"], "pending");
     assert!(!submit_form.to_string().contains(sensitive_pwd));
+
+    // Submitting a user-form card MUST atomically enqueue a `user_form_submitted` BotWake job with ZERO plaintext!
+    let form_wake_rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT payload::text FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'user_form_submitted' AND payload->>'messageId' = $1",
+    )
+    .bind(form_mid)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        form_wake_rows.len(),
+        1,
+        "Exactly 1 `user_form_submitted` BotWake job must be enqueued for the user-form submission"
+    );
+    assert!(
+        !form_wake_rows[0].0.contains(sensitive_pwd)
+            && !form_wake_rows[0].0.contains("alice@example.com"),
+        "user_form_submitted BotWake payload must NEVER contain plaintext form values"
+    );
+    assert!(
+        form_wake_rows[0].0.contains("pending_host_fill"),
+        "user_form_submitted BotWake payload should include allowlisted receipt diagnostic"
+    );
+
+    // 1b. With a live target computer configured, submitting a user-form card executes host browser fill
+    //     directly, marks status `completed` (not stuck on `pending_host_fill`), and wakes the bot!
+    let comp_id = Uuid::new_v4();
+    sqlx::query(
+        r#"
+        INSERT INTO computers (id, owner_user_id, name, role, lifecycle_state, base_url)
+        VALUES ($1, 'owner-1', 'Test Computer', 'default', 'ready', 'http://127.0.0.1:28790')
+        "#,
+    )
+    .bind(comp_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    app.computer.set_user_form_receipt(Some(json!({
+        "submitted": false,
+        "fields": [
+            { "fieldId": "password", "status": "filled", "diagnostic": "ok" }
+        ]
+    })));
+    let host_form_card = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "RequestUserForm",
+            "botId": bot_id,
+            "channelId": dm_id,
+            "arguments": {
+                "title": "Unraid Host Fill",
+                "instruction": "Inject password directly into browser",
+                "reason": "auth",
+                "domain": "10.255.0.75",
+                "fields": [
+                    { "id": "password", "label": "Unraid root password", "type": "password", "required": true, "secret": true, "target": "input[name=\"password\"]" }
+                ],
+                "submitAfterFill": false
+            }
+        })))
+        .await,
+    )
+    .await;
+    let host_form_mid = host_form_card["message"]["id"].as_str().unwrap();
+    let host_secret_pwd = "UnraidHostFillSecret!556677";
+    let submit_host_form = response_json(
+        app.send(json_req(
+            "POST",
+            &format!("/api/v0/channel-messages/{host_form_mid}/user-form"),
+            json!({ "values": { "password": host_secret_pwd } }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(submit_host_form["ok"], true);
+    assert_eq!(submit_host_form["status"], "completed");
+    assert_eq!(submit_host_form["pendingHostFill"], false);
+    assert_eq!(submit_host_form["botWoken"], true);
+    assert_eq!(submit_host_form["receipt"]["fields"][0]["status"], "filled");
+    assert_eq!(submit_host_form["receipt"]["fields"][0]["diagnostic"], "ok");
+    assert!(!submit_host_form.to_string().contains(host_secret_pwd));
+    assert_eq!(app.computer.user_form_calls().len(), 1);
+    assert_eq!(
+        app.computer.user_form_calls()[0].0,
+        "http://127.0.0.1:28790"
+    );
+    let host_wake_rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT payload::text FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'user_form_submitted' AND payload->>'messageId' = $1",
+    )
+    .bind(host_form_mid)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(host_wake_rows.len(), 1);
+    assert!(host_wake_rows[0].0.contains("password: filled (ok)"));
+    assert!(!host_wake_rows[0].0.contains(host_secret_pwd));
+    app.computer.set_user_form_receipt(None);
 
     // P1-10: Re-submitting the same user-form card MUST fail with 409 `user_form_already_submitted`
     let dup_form = app
@@ -723,9 +820,25 @@ async fn stage2_user_forms_process_secrets_zero_plaintext_and_presentation_refer
             .unwrap_or_default()
             .contains("UNRAID_ROOT_PASSWORD")
     );
+    let host_form_row = transcript_rows
+        .iter()
+        .find(|r| r["id"].as_str() == Some(host_form_mid))
+        .expect("user-form card message must appear in ReadTranscript");
+    assert_eq!(
+        host_form_row["userFormReceipt"]["fields"][0]["status"],
+        "filled"
+    );
     assert!(
-        !transcript.to_string().contains("XYZ999"),
-        "ReadTranscript must NEVER contain plaintext secret values"
+        host_form_row["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("password: filled (ok)")
+    );
+    assert!(
+        !transcript.to_string().contains("XYZ999")
+            && !transcript.to_string().contains(host_secret_pwd)
+            && !transcript.to_string().contains(sensitive_pwd),
+        "ReadTranscript must NEVER contain plaintext secret or form values"
     );
 
     // Runtime tool ReadProcessSecrets decrypts cleanly from `71 process_secrets`

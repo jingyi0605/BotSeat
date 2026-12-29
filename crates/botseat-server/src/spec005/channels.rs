@@ -1368,6 +1368,15 @@ pub async fn post_user_form(
         .verify_channel_access(msg.channel_id, &auth.user_id, auth.actor_ownership_epoch)
         .await?;
 
+    if msg.metadata.get("userFormSubmittedAt").is_some()
+        || msg.metadata.get("userFormReceipt").is_some()
+    {
+        return Err(ApiError::conflict(
+            "user_form_already_submitted",
+            "This user form card has already been submitted",
+        ));
+    }
+
     let form_spec_val = msg.metadata.get("userForm").ok_or_else(|| {
         ApiError::bad_request("not_a_user_form", "Message is not a user-form card")
     })?;
@@ -1380,12 +1389,62 @@ pub async fn post_user_form(
     validate_user_form_spec(&spec)?;
 
     let declared_ids: Vec<String> = spec.fields.iter().map(|f| f.id.clone()).collect();
-    let pending_host_fill = req.driver_receipt.is_none();
 
-    // P1-10: When no host/browser driver receipt is supplied yet, DO NOT fabricate `filled`/`held`.
+    // When the caller did not supply a pre-computed `driver_receipt`, attempt direct
+    // zero-plaintext host browser fill against the bot's target computer whenever the
+    // form targets a browser page/domain and a live computer is configured.
+    let effective_driver_receipt = match req.driver_receipt {
+        Some(r) => Some(r),
+        None => {
+            let has_browser_target = spec.domain.is_some()
+                || spec
+                    .fields
+                    .iter()
+                    .any(|f| f.target.as_deref().is_some_and(|t| !t.trim().is_empty()));
+            if has_browser_target {
+                let target_bot_id = match msg.sender_bot_id {
+                    Some(bid) => Some(bid),
+                    None => sqlx::query_scalar::<_, Uuid>(
+                        "SELECT bot_id FROM channel_members WHERE channel_id = $1 ORDER BY ordinal ASC LIMIT 1",
+                    )
+                    .bind(msg.channel_id)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .ok()
+                    .flatten(),
+                };
+                if let Some(bot_id) = target_bot_id
+                    && let Some(target) =
+                        crate::stop::resolve_computer_target(&state, None, bot_id).await
+                {
+                    state
+                        .computer
+                        .fill_user_form_with_auth(
+                            &target.base_url,
+                            target.control_token.as_deref(),
+                            target.control_epoch,
+                            bot_id,
+                            &spec,
+                            &req.values,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    let pending_host_fill = effective_driver_receipt.is_none();
+
+    // P1-10: When no host/browser driver receipt is supplied or produced, DO NOT fabricate `filled`/`held`.
     // Record honest `pending` (`pending_host_fill`) / `unfilled` status with `submitted: false`
     // while strictly discarding all user-supplied plaintext values!
-    let raw_receipt = match req.driver_receipt {
+    let raw_receipt = match effective_driver_receipt {
         Some(r) => r,
         None => {
             let fields_status: Vec<Value> = spec
@@ -1426,6 +1485,7 @@ pub async fn post_user_form(
         "pendingHostFill": pending_host_fill,
         "receipt": receipt,
         "messageId": updated.id,
+        "botWoken": true,
     })))
 }
 

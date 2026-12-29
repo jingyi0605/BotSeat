@@ -32,6 +32,8 @@ pub struct MockComputerClient {
     pub fail_bg_shells: AtomicBool,
     pub cancel_calls: Mutex<Vec<(String, Uuid)>>,
     pub bg_shell_calls: Mutex<Vec<(String, Uuid, Vec<Uuid>)>>,
+    pub user_form_receipt: Mutex<Option<Value>>,
+    pub user_form_calls: Mutex<Vec<(String, Uuid, String)>>,
 }
 
 impl MockComputerClient {
@@ -43,7 +45,17 @@ impl MockComputerClient {
             fail_bg_shells: AtomicBool::new(false),
             cancel_calls: Mutex::new(Vec::new()),
             bg_shell_calls: Mutex::new(Vec::new()),
+            user_form_receipt: Mutex::new(None),
+            user_form_calls: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn set_user_form_receipt(&self, receipt: Option<Value>) {
+        *self.user_form_receipt.lock().unwrap() = receipt;
+    }
+
+    pub fn user_form_calls(&self) -> Vec<(String, Uuid, String)> {
+        self.user_form_calls.lock().unwrap().clone()
     }
 
     pub fn set_healthy(&self, v: bool) {
@@ -101,6 +113,23 @@ impl ComputerClient for MockComputerClient {
         } else {
             Ok(())
         }
+    }
+
+    async fn fill_user_form_with_auth(
+        &self,
+        base_url: &str,
+        _control_token: Option<&str>,
+        _control_epoch: Option<i64>,
+        bot_id: Uuid,
+        spec: &botseat_core::chat::UserFormSpec,
+        _values: &serde_json::Map<String, Value>,
+    ) -> Result<Option<Value>, String> {
+        self.user_form_calls.lock().unwrap().push((
+            base_url.to_owned(),
+            bot_id,
+            spec.title.clone(),
+        ));
+        Ok(self.user_form_receipt.lock().unwrap().clone())
     }
 }
 

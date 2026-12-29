@@ -518,6 +518,17 @@ impl DaemonBotRunExecutor {
                     "[Secret submitted: {secret_name} is securely stored and injected as ${secret_name} in sandbox Shell commands]"
                 ));
             }
+            if let Some(raw_receipt) = metadata.get("userFormReceipt")
+                && let Ok(receipt) = serde_json::from_value::<botseat_core::chat::UserFormReceipt>(
+                    raw_receipt.clone(),
+                )
+            {
+                let summary = botseat_core::chat::format_user_form_receipt_summary(&receipt);
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str(&format!("[User form submitted: {summary}]"));
+            }
             let is_peer = sender == "agent"
                 && peer_view_bot_id.is_some()
                 && sender_bot_id.is_some()

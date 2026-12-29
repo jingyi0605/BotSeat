@@ -1615,11 +1615,27 @@ impl Spec005ChatRepo {
             )));
         }
         let mut meta = msg.metadata.as_object().cloned().unwrap_or_default();
+        let submitted_at = Utc::now();
+        let form_title = meta
+            .get("userForm")
+            .and_then(|v| v.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let form_domain = meta
+            .get("userForm")
+            .and_then(|v| v.get("domain"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
         meta.insert(
             "userFormReceipt".to_owned(),
             serde_json::to_value(receipt).unwrap_or_else(|_| json!({})),
         );
-        meta.insert("userFormSubmittedAt".to_owned(), json!(Utc::now()));
+        meta.insert("userFormSubmittedAt".to_owned(), json!(submitted_at));
 
         let updated = sqlx::query(
             r#"
@@ -1648,6 +1664,62 @@ impl Spec005ChatRepo {
             },
         )
         .await?;
+
+        // Atomically enqueue `BotWake` (`kind = "user_form_submitted"`) inside the same
+        // transaction so the requesting bot immediately resumes its task with ONLY the
+        // strictly allowlisted receipt (ZERO plaintext values in job payload!).
+        let wake_bot_id = match msg.sender_bot_id {
+            Some(bid) => Some(bid),
+            None => {
+                sqlx::query_scalar::<_, Uuid>(
+                    "SELECT bot_id FROM channel_members WHERE channel_id = $1 ORDER BY ordinal ASC LIMIT 1",
+                )
+                .bind(msg.channel_id)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+        };
+        if let Some(wake_bot_id) = wake_bot_id {
+            let receipt_summary = botseat_core::chat::format_user_form_receipt_summary(receipt);
+            let card_label = match (form_title.as_deref(), form_domain.as_deref()) {
+                (Some(title), Some(domain)) => format!("\"{title}\" (domain: {domain})"),
+                (Some(title), None) => format!("\"{title}\""),
+                (None, Some(domain)) => format!("(domain: {domain})"),
+                (None, None) => "user-form".to_owned(),
+            };
+            let has_pending = receipt
+                .fields
+                .iter()
+                .any(|f| f.status == botseat_core::chat::UserFormReceiptStatus::Pending);
+            let has_unfilled = receipt
+                .fields
+                .iter()
+                .any(|f| f.status == botseat_core::chat::UserFormReceiptStatus::Unfilled);
+            let guidance = if !has_pending && !has_unfilled && !receipt.fields.is_empty() {
+                "The host browser has filled the submitted fields directly (zero plaintext was stored or shown in chat). Inspect the page state and continue your task (for example click submit/login if needed); do not ask the user to re-enter filled fields."
+            } else {
+                "Inspect the allowlisted field statuses/diagnostics above and continue accordingly (e.g., if domain_mismatch, navigate to the target domain first; if target_not_found, verify the page selectors; if pending_host_fill, no host browser was available to fill the form)."
+            };
+            let mut wake_job = EnqueueJob::new(
+                JobQueueName::BotWake,
+                json!({
+                    "kind": "user_form_submitted",
+                    "channelId": msg.channel_id,
+                    "messageId": message_id,
+                    "botId": wake_bot_id,
+                    "receipt": receipt,
+                    "replacePrompt": true,
+                    "prompt": format!(
+                        "<system_reminder>\nThe user has submitted the user-form card {card_label}. Allowlisted host fill receipt (zero plaintext): {receipt_summary}. {guidance}\n</system_reminder>"
+                    ),
+                }),
+            );
+            wake_job.dedupe_key = Some(format!(
+                "user-form-submitted:{message_id}:{}",
+                submitted_at.timestamp_millis()
+            ));
+            let _ = JobQueueRepo::enqueue_in_tx(&mut tx, &wake_job).await?;
+        }
 
         tx.commit().await?;
         Ok(Some(row_to_message(&updated)?))
