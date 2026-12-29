@@ -262,17 +262,28 @@ async fn stage2_question_card_concurrency_races_and_scope_isolation() {
         "Exactly one concurrent response may wake the bot"
     );
 
-    // P1-9: Assert `job_queue` actually received EXACTLY 1 `question_answered` job for Q1!
-    let q1_jobs: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'question_answered' AND payload->>'messageId' = $1",
+    // P1-9: Assert `job_queue` actually received EXACTLY 1 `question_answered` job for Q1,
+    // including `replacePrompt: true` and a clear `<system_reminder>` carrying the winning answer!
+    let q1_jobs: Vec<Value> = sqlx::query_scalar(
+        "SELECT payload FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'question_answered' AND payload->>'messageId' = $1",
     )
     .bind(&q1_id)
-    .fetch_one(&app.pool)
+    .fetch_all(&app.pool)
     .await
     .unwrap();
     assert_eq!(
-        q1_jobs, 1,
+        q1_jobs.len(),
+        1,
         "Exactly 1 BotWake job must be atomically enqueued for the winning question response"
+    );
+    assert_eq!(q1_jobs[0]["replacePrompt"], true);
+    let winning_answer_str = first_val.as_ref().unwrap().as_str().unwrap();
+    assert!(
+        q1_jobs[0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains(winning_answer_str),
+        "question_answered BotWake prompt must include the user's selected answer"
     );
 
     // Race 1B: Concurrent widget-response vs widget-dismiss -> strictly 1 transitions; if dismissed, 0 jobs enqueued; if answered, 1 job enqueued
@@ -1147,5 +1158,361 @@ async fn stage2_presentation_chart_data_table_and_stat_tiles_blocks() {
     assert_eq!(
         bad_json["error"]["details"]["field"],
         "blocks[0].spec.series[0].values"
+    );
+}
+
+#[tokio::test]
+async fn all_approval_and_external_draft_cards_enqueue_bot_wake_with_context() {
+    let app = personal_app().await;
+
+    let bot_res = response_json(
+        app.send(json_req(
+            "POST",
+            "/api/v0/bots",
+            json!({ "name": "ApprovalWakeBot" }),
+        ))
+        .await,
+    )
+    .await;
+    let bot_id = Uuid::parse_str(bot_res["bot"]["id"].as_str().unwrap()).unwrap();
+    let dm_id = Uuid::parse_str(bot_res["dmChannelId"].as_str().unwrap()).unwrap();
+    let owner_user_id = bot_res["bot"]["ownerUserId"]
+        .as_str()
+        .unwrap_or("local-owner")
+        .to_owned();
+
+    let plugin_repo = botseat_db::Spec010PluginRepo::new(app.pool.clone());
+    let now = chrono::Utc::now();
+
+    // 1. Bitwarden credential read approval card -> approve wakes bot with ReadCredential prompt
+    let bw_conn_id = botseat_core::ids::new_uuid_v7();
+    let bw_approval_id = botseat_core::ids::new_uuid_v7();
+    let bw_msg_id = botseat_core::ids::new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO channel_messages (
+            id, channel_id, sender_kind, sender_bot_id, conversation_source,
+            content, message_status, metadata, created_at, updated_at
+        )
+        VALUES ($1, $2, 'agent', $3, 'channel', $4, 'completed', $5, $6, $6)
+        "#,
+    )
+    .bind(bw_msg_id)
+    .bind(dm_id)
+    .bind(bot_id)
+    .bind("Approval requested to read [username, password] for 'Unraid' on 10.255.0.75")
+    .bind(json!({
+        "type": "credential-read-approval",
+        "cardKind": "credential_read_approval",
+        "cardState": "pending",
+        "approvalId": bw_approval_id,
+        "provider": "bitwarden",
+        "connectionId": bw_conn_id,
+        "itemId": "fb5cb1d5-item",
+        "targetHostname": "10.255.0.75",
+        "fields": ["username", "password"]
+    }))
+    .bind(now)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    plugin_repo
+        .insert_approval(&botseat_core::models::ApprovalRequest {
+            id: bw_approval_id,
+            kind: botseat_core::enums::ApprovalKind::BitwardenRead,
+            owner_user_id: owner_user_id.clone(),
+            bot_id: Some(bot_id),
+            run_id: None,
+            channel_id: Some(dm_id),
+            message_id: Some(bw_msg_id),
+            source_call_id: None,
+            status: botseat_core::enums::ApprovalStatus::ApprovalPending,
+            policy_version: Some(1),
+            read_lease_digest: None,
+            request_payload: json!({
+                "provider": "bitwarden",
+                "connectionId": bw_conn_id.to_string(),
+                "itemId": "fb5cb1d5-item",
+                "itemTitle": "Unraid",
+                "targetHostname": "10.255.0.75",
+                "fields": ["username", "password"],
+                "taskScopeId": "scope-unraid"
+            }),
+            decision_payload: None,
+            expires_at: Some(now + chrono::Duration::minutes(5)),
+            decided_at: None,
+            consumed_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let approve_resp = app
+        .send(json_req(
+            "POST",
+            &format!("/api/approvals/{bw_approval_id}/approve"),
+            json!({}),
+        ))
+        .await;
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+
+    let bw_wake: Value = sqlx::query_scalar(
+        "SELECT payload FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'approval_decided' AND payload->>'approvalId' = $1",
+    )
+    .bind(bw_approval_id.to_string())
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(bw_wake["decision"], "approved");
+    assert_eq!(bw_wake["channelId"], dm_id.to_string());
+    assert_eq!(bw_wake["botId"], bot_id.to_string());
+    assert_eq!(bw_wake["replacePrompt"], true);
+    let bw_prompt = bw_wake["prompt"].as_str().unwrap();
+    assert!(bw_prompt.contains("ReadCredential"));
+    assert!(bw_prompt.contains("fb5cb1d5-item"));
+    assert!(bw_prompt.contains("10.255.0.75"));
+
+    // ReadTranscript surfaces the settled approval card status!
+    let transcript = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "ReadTranscript",
+            "botId": bot_id,
+            "channelId": dm_id,
+            "arguments": { "limit": 20 }
+        })))
+        .await,
+    )
+    .await;
+    let bw_row = transcript["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"].as_str() == Some(&bw_msg_id.to_string()))
+        .expect("credential approval message must appear in ReadTranscript");
+    assert!(bw_row["content"].as_str().unwrap().contains(&format!(
+        "[Approval card status: approved (approvalId: {bw_approval_id})]"
+    )));
+
+    // 2. plugin_tool_write deny -> enqueues approval_decided (denied) BotWake
+    let pt_approval_id = botseat_core::ids::new_uuid_v7();
+    let pt_msg_id = botseat_core::ids::new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO channel_messages (
+            id, channel_id, sender_kind, sender_bot_id, conversation_source,
+            content, message_status, metadata, created_at, updated_at
+        )
+        VALUES ($1, $2, 'agent', $3, 'channel', 'Approval required for github:create_issue', 'completed', $4, $5, $5)
+        "#,
+    )
+    .bind(pt_msg_id)
+    .bind(dm_id)
+    .bind(bot_id)
+    .bind(json!({
+        "cardType": "plugin-tool-write",
+        "cardState": "pending",
+        "approvalId": pt_approval_id
+    }))
+    .bind(now)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    plugin_repo
+        .insert_approval(&botseat_core::models::ApprovalRequest {
+            id: pt_approval_id,
+            kind: botseat_core::enums::ApprovalKind::HostAction,
+            owner_user_id: owner_user_id.clone(),
+            bot_id: Some(bot_id),
+            run_id: None,
+            channel_id: Some(dm_id),
+            message_id: Some(pt_msg_id),
+            source_call_id: Some("call-gh-1".to_owned()),
+            status: botseat_core::enums::ApprovalStatus::ApprovalPending,
+            policy_version: Some(1),
+            read_lease_digest: None,
+            request_payload: json!({
+                "approvalType": "plugin_tool_write",
+                "connectionId": bw_conn_id.to_string(),
+                "toolId": "github:create_issue",
+                "toolName": "create_issue"
+            }),
+            decision_payload: None,
+            expires_at: Some(now + chrono::Duration::minutes(5)),
+            decided_at: None,
+            consumed_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let deny_resp = app
+        .send(json_req(
+            "POST",
+            &format!("/api/approvals/{pt_approval_id}/deny"),
+            json!({ "note": "hold off" }),
+        ))
+        .await;
+    assert_eq!(deny_resp.status(), StatusCode::OK);
+
+    let pt_wake: Value = sqlx::query_scalar(
+        "SELECT payload FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'approval_decided' AND payload->>'approvalId' = $1",
+    )
+    .bind(pt_approval_id.to_string())
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(pt_wake["decision"], "denied");
+    assert_eq!(pt_wake["replacePrompt"], true);
+    assert!(
+        pt_wake["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("github:create_issue")
+    );
+    assert!(pt_wake["prompt"].as_str().unwrap().contains("hold off"));
+
+    // 3. external-draft cancel -> enqueues external_draft_decided BotWake
+    let draft_msg_id = botseat_core::ids::new_uuid_v7();
+    let draft_conn_id = botseat_core::ids::new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO channel_messages (
+            id, channel_id, sender_kind, sender_bot_id, conversation_source,
+            content, message_status, metadata, created_at, updated_at
+        )
+        VALUES ($1, $2, 'agent', $3, 'channel', 'External email draft: Weekly Update', 'completed', $4, $5, $5)
+        "#,
+    )
+    .bind(draft_msg_id)
+    .bind(dm_id)
+    .bind(bot_id)
+    .bind(json!({
+        "type": "external-draft",
+        "cardType": "external-draft",
+        "cardState": "pending",
+        "ownerUserId": owner_user_id,
+        "connectionId": draft_conn_id,
+        "draft": {
+            "to": ["alice@example.com"],
+            "subject": "Weekly Update",
+            "body": "Hello team"
+        }
+    }))
+    .bind(now)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let cancel_resp = app
+        .send(json_req(
+            "POST",
+            &format!("/api/channel-messages/{draft_msg_id}/external-draft"),
+            json!({ "action": "cancel" }),
+        ))
+        .await;
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+    let draft_wake: Value = sqlx::query_scalar(
+        "SELECT payload FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'external_draft_decided' AND payload->>'messageId' = $1",
+    )
+    .bind(draft_msg_id.to_string())
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(draft_wake["cardState"], "dismissed");
+    assert_eq!(draft_wake["replacePrompt"], true);
+    assert!(
+        draft_wake["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Weekly Update")
+    );
+
+    // 4. Activity Panel approve on a pending credential approval -> wakes bot with panel-approve:<id>
+    let panel_approval_id = botseat_core::ids::new_uuid_v7();
+    let panel_msg_id = botseat_core::ids::new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO channel_messages (
+            id, channel_id, sender_kind, sender_bot_id, conversation_source,
+            content, message_status, metadata, created_at, updated_at
+        )
+        VALUES ($1, $2, 'agent', $3, 'channel', 'Approval requested via panel', 'completed', $4, $5, $5)
+        "#,
+    )
+    .bind(panel_msg_id)
+    .bind(dm_id)
+    .bind(bot_id)
+    .bind(json!({
+        "type": "credential-read-approval",
+        "cardKind": "credential_read_approval",
+        "cardState": "pending",
+        "approvalId": panel_approval_id
+    }))
+    .bind(now)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    plugin_repo
+        .insert_approval(&botseat_core::models::ApprovalRequest {
+            id: panel_approval_id,
+            kind: botseat_core::enums::ApprovalKind::BitwardenRead,
+            owner_user_id: owner_user_id.clone(),
+            bot_id: Some(bot_id),
+            run_id: None,
+            channel_id: Some(dm_id),
+            message_id: Some(panel_msg_id),
+            source_call_id: None,
+            status: botseat_core::enums::ApprovalStatus::ApprovalPending,
+            policy_version: Some(1),
+            read_lease_digest: None,
+            request_payload: json!({
+                "provider": "bitwarden",
+                "connectionId": bw_conn_id.to_string(),
+                "itemId": "panel-item-9",
+                "itemTitle": "Panel Login",
+                "targetHostname": "panel.example.com",
+                "fields": ["password"]
+            }),
+            decision_payload: None,
+            expires_at: Some(now + chrono::Duration::minutes(5)),
+            decided_at: None,
+            consumed_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let panel_approve = app
+        .send(json_req(
+            "POST",
+            &format!("/api/v0/activity/panel/approvals/{panel_approval_id}/approve"),
+            json!({}),
+        ))
+        .await;
+    assert_eq!(panel_approve.status(), StatusCode::OK);
+
+    let panel_wake: Value = sqlx::query_scalar(
+        "SELECT payload FROM job_queue WHERE queue_name = 'bot-wake' AND dedupe_key = $1",
+    )
+    .bind(format!("panel-approve:{panel_approval_id}"))
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(panel_wake["kind"], "approval_decided");
+    assert_eq!(panel_wake["decision"], "approved");
+    assert_eq!(panel_wake["channelId"], dm_id.to_string());
+    assert_eq!(panel_wake["replacePrompt"], true);
+    assert!(
+        panel_wake["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("panel-item-9")
     );
 }

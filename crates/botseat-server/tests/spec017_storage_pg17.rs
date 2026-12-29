@@ -760,6 +760,24 @@ async fn spec017_end_to_end_webdav_import_attachment_read_default_deny_and_appro
         Some(b"hello from bot1".as_slice())
     );
 
+    // Approving storage_bot_write MUST enqueue an `approval_decided` BotWake job informing the bot
+    // that the write was ALREADY executed (so it continues without re-executing the write).
+    let storage_wake: Value = sqlx::query_scalar(
+        "SELECT payload FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'approval_decided' AND payload->>'approvalId' = $1",
+    )
+    .bind(&approval_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(storage_wake["decision"], "approved");
+    assert_eq!(storage_wake["replacePrompt"], true);
+    assert!(
+        storage_wake["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("ALREADY executed")
+    );
+
     // Second write by bot1 succeeds immediately without approval!
     let write2 = app
         .send(internal_json_req(
