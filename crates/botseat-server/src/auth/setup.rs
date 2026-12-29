@@ -1,18 +1,21 @@
 //! Short-lived, process-local authorization for initializing a personal server.
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Extension, State};
-use axum::http::{HeaderMap, header};
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use botseat_core::ids::sha256_hex;
 use botseat_core::{AuthMode, enums::ArchiveSourceKind, models::PortableArchiveManifest};
-use botseat_db::archive::{hash_directory_tree, restore::RestoredFiles};
+use botseat_db::archive::{hash_directory_tree_with_progress, restore::RestoredFiles};
 use botseat_db::{ImportOptions, PortableArchive};
+use chrono::Utc;
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
@@ -215,6 +218,33 @@ fn storage() -> ApiError {
     )
 }
 
+fn storage_for_io(err: &std::io::Error) -> ApiError {
+    if err.kind() == std::io::ErrorKind::StorageFull || err.raw_os_error() == Some(28) {
+        return ApiError::conflict(
+            "migration_storage",
+            "Insufficient disk space on target server while staging migration archive",
+        );
+    }
+    storage()
+}
+
+/// Prefer staging the uploaded migration archive inside the target server's data directory so
+/// large multi-GB migrations share the data volume (instead of filling a small OS `/tmp` or
+/// `/var/folders` root partition) and stay on the same filesystem as `assets` / `workspace`.
+fn create_import_staging_dir(asset_root: &Path) -> std::io::Result<tempfile::TempDir> {
+    if let Some(parent) = asset_root.parent()
+        && parent.is_dir()
+        && let Ok(dir) = tempfile::Builder::new()
+            .prefix(".migration-staging-")
+            .tempdir_in(parent)
+    {
+        return Ok(dir);
+    }
+    tempfile::Builder::new()
+        .prefix(".migration-staging-")
+        .tempdir()
+}
+
 // Extract only ordinary files into a newly created private directory. Never follow tar links.
 fn unpack(path: &Path, root: &Path) -> ApiResult<PortableArchiveManifest> {
     let mut tar = tar::Archive::new(std::fs::File::open(path).map_err(|_| storage())?);
@@ -231,11 +261,20 @@ fn unpack(path: &Path, root: &Path) -> ApiResult<PortableArchiveManifest> {
         let dest = root.join(&name);
         let kind = item.header().entry_type();
         if kind.is_dir() {
-            std::fs::create_dir_all(dest).map_err(|_| storage())?;
+            std::fs::create_dir_all(dest).map_err(|err| {
+                tracing::warn!(error = %err, "Failed creating directory during archive unpack");
+                storage_for_io(&err)
+            })?;
         } else if kind.is_file() {
-            std::fs::create_dir_all(dest.parent().ok_or_else(invalid)?).map_err(|_| storage())?;
+            std::fs::create_dir_all(dest.parent().ok_or_else(invalid)?).map_err(|err| {
+                tracing::warn!(error = %err, "Failed creating parent directory during archive unpack");
+                storage_for_io(&err)
+            })?;
             let mut file = std::fs::File::create_new(dest).map_err(|_| invalid())?;
-            std::io::copy(&mut item, &mut file).map_err(|_| storage())?;
+            std::io::copy(&mut item, &mut file).map_err(|err| {
+                tracing::warn!(error = %err, "Failed extracting file during archive unpack");
+                storage_for_io(&err)
+            })?;
         } else {
             return Err(invalid());
         }
@@ -259,23 +298,238 @@ fn unpack(path: &Path, root: &Path) -> ApiResult<PortableArchiveManifest> {
     Ok(manifest)
 }
 
-async fn verify_files(root: &Path, manifest: &PortableArchiveManifest) -> ApiResult<()> {
+const IMPORT_JOBS_DIR: &str = ".migration-jobs";
+const IMPORT_JOB_TTL_SECS: i64 = 3600;
+
+fn server_process_instance_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| Uuid::new_v4().simple().to_string())
+        .as_str()
+}
+
+fn import_jobs_root(asset_root: &Path) -> PathBuf {
+    asset_root
+        .parent()
+        .filter(|p| p.is_dir())
+        .unwrap_or(asset_root)
+        .join(IMPORT_JOBS_DIR)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportJobError {
+    code: String,
+    message: String,
+    status: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportJobRecord {
+    job_id: String,
+    ticket_sha256: String,
+    server_process_id: String,
+    status: String,
+    stage: String,
+    percent: f64,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<ImportJobError>,
+    updated_at: String,
+}
+
+#[derive(Clone)]
+struct ImportJobTracker {
+    path: PathBuf,
+    state: Arc<Mutex<ImportJobRecord>>,
+}
+
+impl ImportJobTracker {
+    fn create(asset_root: &Path, ticket: &str) -> std::io::Result<Self> {
+        let dir = import_jobs_root(asset_root);
+        std::fs::create_dir_all(&dir)?;
+        prune_expired_job_files(&dir);
+        let job_id = Uuid::new_v4().simple().to_string();
+        let path = dir.join(format!("{job_id}.json"));
+        let record = ImportJobRecord {
+            job_id,
+            ticket_sha256: sha256_hex(ticket.as_bytes()),
+            server_process_id: server_process_instance_id().to_owned(),
+            status: "running".to_owned(),
+            stage: "import_db".to_owned(),
+            percent: 5.0,
+            message: "Upload complete; unpacking migration archive".to_owned(),
+            result: None,
+            error: None,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        write_job_record_atomic(&path, &record)?;
+        Ok(Self {
+            path,
+            state: Arc::new(Mutex::new(record)),
+        })
+    }
+
+    fn job_id(&self) -> String {
+        self.state.lock().unwrap().job_id.clone()
+    }
+
+    fn update_progress(&self, stage: &str, percent: f64, message: impl Into<String>) {
+        let snapshot = {
+            let mut guard = self.state.lock().unwrap();
+            guard.status = "running".to_owned();
+            guard.stage = stage.to_owned();
+            guard.percent = percent.clamp(0.0, 100.0).round();
+            guard.message = message.into();
+            guard.updated_at = Utc::now().to_rfc3339();
+            guard.clone()
+        };
+        let _ = write_job_record_atomic(&self.path, &snapshot);
+    }
+
+    fn mark_completed(&self, result: Value) {
+        let snapshot = {
+            let mut guard = self.state.lock().unwrap();
+            guard.status = "completed".to_owned();
+            guard.stage = "restore_files".to_owned();
+            guard.percent = 100.0;
+            guard.message = "Migration completed".to_owned();
+            guard.result = Some(result);
+            guard.error = None;
+            guard.updated_at = Utc::now().to_rfc3339();
+            guard.clone()
+        };
+        let _ = write_job_record_atomic(&self.path, &snapshot);
+    }
+
+    fn mark_failed(&self, err: &ApiError) {
+        let (status, code, message) = api_error_summary(err);
+        let snapshot = {
+            let mut guard = self.state.lock().unwrap();
+            guard.status = "failed".to_owned();
+            guard.message = message.clone();
+            guard.error = Some(ImportJobError {
+                code,
+                message,
+                status,
+            });
+            guard.updated_at = Utc::now().to_rfc3339();
+            guard.clone()
+        };
+        let _ = write_job_record_atomic(&self.path, &snapshot);
+    }
+}
+
+fn api_error_summary(err: &ApiError) -> (u16, String, String) {
+    match err {
+        ApiError::Core(c) => (c.http_status(), c.code().to_owned(), c.message().to_owned()),
+        ApiError::Custom {
+            status,
+            code,
+            message,
+            ..
+        } => (status.as_u16(), code.clone(), message.clone()),
+        ApiError::RangeNotSatisfiable { .. } => (
+            StatusCode::RANGE_NOT_SATISFIABLE.as_u16(),
+            "range_not_satisfiable".to_owned(),
+            "Range not satisfiable".to_owned(),
+        ),
+    }
+}
+
+fn write_job_record_atomic(path: &Path, record: &ImportJobRecord) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(record)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = path.with_extension(format!("json.tmp.{}", Uuid::new_v4().simple()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn prune_expired_job_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = Utc::now() - chrono::Duration::seconds(IMPORT_JOB_TTL_SECS);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read(&path)
+            && let Ok(rec) = serde_json::from_slice::<ImportJobRecord>(&raw)
+            && rec.status != "running"
+            && chrono::DateTime::parse_from_rfc3339(&rec.updated_at)
+                .is_ok_and(|dt| dt.with_timezone(&Utc) < cutoff)
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+async fn verify_files(
+    root: &Path,
+    manifest: &PortableArchiveManifest,
+    tracker: Option<&ImportJobTracker>,
+) -> ApiResult<()> {
     let agent = manifest
         .companion_volumes
         .iter()
         .find(|c| c.name == "agent-data");
-    for (name, expected) in [
-        ("workspace", manifest.workspace_digest.as_deref()),
-        ("agent-data", agent.and_then(|c| c.sha256.as_deref())),
-    ] {
+    let targets = [
+        (
+            "workspace",
+            manifest.workspace_digest.as_deref(),
+            15.0,
+            22.0,
+        ),
+        (
+            "agent-data",
+            agent.and_then(|c| c.sha256.as_deref()),
+            22.0,
+            25.0,
+        ),
+    ];
+    for (name, expected, pct_start, pct_end) in targets {
         let path = root.join(name);
         if path.is_dir() != expected.is_some() {
             return Err(invalid());
         }
-        if let Some(expected) = expected
-            && hash_directory_tree(&path).await.map_err(|_| invalid())? != expected
-        {
-            return Err(invalid());
+        if let Some(expected) = expected {
+            if let Some(tr) = tracker {
+                tr.update_progress(
+                    "import_db",
+                    pct_start,
+                    format!("Verifying {name} file digest"),
+                );
+            }
+            let tr_clone = tracker.cloned();
+            let label = name.to_owned();
+            let actual = hash_directory_tree_with_progress(&path, move |done, total| {
+                if let Some(ref tr) = tr_clone {
+                    let frac = if total > 0 {
+                        (done as f64 / total as f64).min(1.0)
+                    } else {
+                        1.0
+                    };
+                    let pct = pct_start + (pct_end - pct_start) * frac;
+                    tr.update_progress(
+                        "import_db",
+                        pct,
+                        format!(
+                            "Verifying {label} ({:.0}%)",
+                            (frac * 100.0).clamp(0.0, 100.0)
+                        ),
+                    );
+                }
+            })
+            .await
+            .map_err(|_| invalid())?;
+            if actual != expected {
+                return Err(invalid());
+            }
         }
     }
     Ok(())
@@ -286,14 +540,19 @@ pub(crate) async fn import(
     peer: Peer,
     headers: HeaderMap,
     body: Body,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let ticket = headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_owned();
+    let async_mode = headers
+        .get("x-botseat-async-import")
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
     // A replace ticket was issued to the signed-in owner; any other upload needs an empty server.
-    let replace = state.setup_codes.holds(Purpose::Replace, ticket);
+    let replace = state.setup_codes.holds(Purpose::Replace, &ticket);
     if replace {
         personal(&state)?;
     } else {
@@ -305,31 +564,170 @@ pub(crate) async fn import(
     } else {
         Purpose::Upload
     };
-    state.setup_codes.consume(purpose, ticket)?;
-    let temp = tempfile::tempdir().map_err(|_| storage())?;
+    state.setup_codes.consume(purpose, &ticket)?;
+    let temp = create_import_staging_dir(&state.config.asset_root).map_err(|err| {
+        tracing::warn!(error = %err, "Failed creating migration staging directory");
+        storage_for_io(&err)
+    })?;
     let root = temp.path().to_owned();
     let archive = root.join("transfer.tar");
-    let mut file = tokio::fs::File::create(&archive)
-        .await
-        .map_err(|_| storage())?;
+    let mut file = tokio::fs::File::create(&archive).await.map_err(|err| {
+        tracing::warn!(error = %err, path = %archive.display(), "Failed creating migration temp file");
+        storage_for_io(&err)
+    })?;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
-        file.write_all(&chunk.map_err(|_| invalid())?)
-            .await
-            .map_err(|_| storage())?;
+        let bytes = chunk.map_err(|err| {
+            tracing::warn!(error = %err, "Failed reading migration upload stream");
+            invalid()
+        })?;
+        file.write_all(&bytes).await.map_err(|err| {
+            tracing::warn!(error = %err, "Failed writing migration upload to temp file");
+            storage_for_io(&err)
+        })?;
     }
-    file.flush().await.map_err(|_| storage())?;
+    file.flush().await.map_err(|err| {
+        tracing::warn!(error = %err, "Failed flushing migration upload temp file");
+        storage_for_io(&err)
+    })?;
     drop(file);
-    let stage = root.clone();
-    let manifest = tokio::task::spawn_blocking(move || unpack(&archive, &stage))
-        .await
-        .map_err(|_| invalid())??;
-    verify_files(&root, &manifest).await?;
-    // Once publication begins, a client disconnect must not drop the file guard during COMMIT.
+
     let key = ticket.as_bytes().to_vec();
-    tokio::spawn(finish_import(state, temp, key, replace))
+    if async_mode {
+        let tracker =
+            ImportJobTracker::create(&state.config.asset_root, &ticket).map_err(|err| {
+                tracing::warn!(error = %err, "Failed creating migration job status file");
+                storage_for_io(&err)
+            })?;
+        let job_id = tracker.job_id();
+        let bg_tracker = tracker.clone();
+        tokio::spawn(async move {
+            match run_staged_import(state, temp, archive, key, replace, Some(bg_tracker.clone()))
+                .await
+            {
+                Ok(result) => bg_tracker.mark_completed(result),
+                Err(err) => {
+                    tracing::warn!(error = ?err, job_id = %bg_tracker.job_id(), "Async migration import failed");
+                    bg_tracker.mark_failed(&err);
+                }
+            }
+        });
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "jobId": job_id,
+                "status": "running",
+                "stage": "import_db",
+                "percent": 5,
+            })),
+        )
+            .into_response());
+    }
+
+    // Legacy synchronous clients expect the final `200 OK` response once publication commits.
+    let result = tokio::spawn(run_staged_import(state, temp, archive, key, replace, None))
         .await
-        .map_err(|_| storage())?
+        .map_err(|_| storage())??;
+    Ok((StatusCode::OK, Json(result)).into_response())
+}
+
+pub(crate) async fn import_status(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    AxumPath(job_id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    personal(&state)?;
+    validate_effective_origin(&headers, peer.map(|p| p.0.0.ip()), &state.config)?;
+    if job_id.len() != 32 || !job_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::not_found(
+            "migration_job_not_found",
+            "Migration job not found",
+        ));
+    }
+    let ticket = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or_default();
+    if ticket.is_empty() {
+        return Err(ApiError::forbidden(
+            "invalid_setup_code",
+            "Missing migration ticket",
+        ));
+    }
+    let path = import_jobs_root(&state.config.asset_root).join(format!("{job_id}.json"));
+    let raw = tokio::fs::read(&path)
+        .await
+        .map_err(|_| ApiError::not_found("migration_job_not_found", "Migration job not found"))?;
+    let mut record: ImportJobRecord = serde_json::from_slice(&raw)
+        .map_err(|_| ApiError::not_found("migration_job_not_found", "Migration job not found"))?;
+    let provided_sha = sha256_hex(ticket.as_bytes());
+    if !bool::from(
+        provided_sha
+            .as_bytes()
+            .ct_eq(record.ticket_sha256.as_bytes()),
+    ) {
+        return Err(ApiError::forbidden(
+            "invalid_setup_code",
+            "Invalid migration ticket",
+        ));
+    }
+    if record.status == "running" && record.server_process_id != server_process_instance_id() {
+        record.status = "failed".to_owned();
+        record.message =
+            "Destination server restarted while migration was still in progress; retry migration"
+                .to_owned();
+        record.error = Some(ImportJobError {
+            code: "server_restarted".to_owned(),
+            message: record.message.clone(),
+            status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        });
+        record.updated_at = Utc::now().to_rfc3339();
+        let _ = write_job_record_atomic(&path, &record);
+    }
+    Ok(Json(json!({
+        "jobId": record.job_id,
+        "status": record.status,
+        "stage": record.stage,
+        "percent": record.percent,
+        "message": record.message,
+        "result": record.result,
+        "error": record.error,
+        "updatedAt": record.updated_at,
+    })))
+}
+
+async fn run_staged_import(
+    state: AppState,
+    temp: tempfile::TempDir,
+    archive: PathBuf,
+    key: Vec<u8>,
+    replace: bool,
+    tracker: Option<ImportJobTracker>,
+) -> ApiResult<Value> {
+    let root = temp.path().to_owned();
+    if let Some(ref tr) = tracker {
+        tr.update_progress("import_db", 8.0, "Unpacking uploaded migration archive");
+    }
+    let stage = root.clone();
+    let archive_for_unpack = archive.clone();
+    let manifest = tokio::task::spawn_blocking(move || unpack(&archive_for_unpack, &stage))
+        .await
+        .map_err(|err| {
+            tracing::warn!(error = %err, "Migration archive unpack task failed");
+            invalid()
+        })??;
+    // Free the raw tar immediately after unpacking to halve peak staging disk usage.
+    let _ = tokio::fs::remove_file(&archive).await;
+    verify_files(&root, &manifest, tracker.as_ref())
+        .await
+        .map_err(|err| {
+            tracing::warn!(error = ?err, "Migration archive file digest verification failed");
+            err
+        })?;
+    finish_import(state, temp, key, replace, tracker).await
 }
 
 async fn finish_import(
@@ -337,19 +735,28 @@ async fn finish_import(
     temp: tempfile::TempDir,
     key: Vec<u8>,
     replace: bool,
-) -> ApiResult<Json<Value>> {
+    tracker: Option<ImportJobTracker>,
+) -> ApiResult<Value> {
     let root = temp.path().to_owned();
     let mut tx = state.pool.begin().await?;
     super::credentials::lock_owner_setup(&mut tx).await?;
     if replace {
+        if let Some(ref tr) = tracker {
+            tr.update_progress(
+                "import_db",
+                26.0,
+                "Preparing target database for replacement import",
+            );
+        }
         // Fail instead of hanging when a still-running task holds row locks.
         sqlx::query("SET LOCAL lock_timeout = '30s'")
             .execute(&mut *tx)
             .await?;
-        // The archive covers every business table, so truncating them all yields the same state
-        // as a freshly migrated database before the import runs in this transaction.
+        // Truncate all business tables EXCEPT `computers` so the target server keeps its own
+        // cloud computer configuration (URL, control token, capabilities) across migration.
         let tables = botseat_db::TOPOLOGICAL_TABLE_ORDER
             .iter()
+            .filter(|&&t| t != "computers")
             .map(|t| format!("public.{t}"))
             .collect::<Vec<_>>()
             .join(", ");
@@ -368,7 +775,11 @@ async fn finish_import(
     {
         return Err(initialized());
     }
-    let summary = PortableArchive::import_in_transaction(
+    // Preserve target `computers` (skipping source `computers.jsonl` such as OutcomeGo's internal
+    // `http://computer:8790`); if the target has no computers yet, `ensure_default_computer` will
+    // seed the target's own configured cloud computer automatically on login/access.
+    let progress_tracker = tracker.clone();
+    let summary = PortableArchive::import_in_transaction_preserving_computers_with_progress(
         &mut tx,
         &root.join("archive"),
         &ImportOptions {
@@ -376,11 +787,50 @@ async fn finish_import(
             source_auth_secret: Some(key),
             asset_root: root.join("assets"),
         },
+        move |pct, _phase, msg| {
+            if let Some(ref tr) = progress_tracker {
+                // Map archive import 0..100 into import_db 28..96.
+                let mapped = 28.0 + (pct.clamp(0.0, 100.0) / 100.0) * 68.0;
+                tr.update_progress("import_db", mapped, msg);
+            }
+        },
     )
     .await
-    .map_err(|_| invalid())?;
-    let username = sqlx::query_scalar::<_,String>("SELECT username FROM users WHERE NOT is_shadow AND account_source='local' AND password_hash IS NOT NULL ORDER BY created_at LIMIT 1")
-        .fetch_optional(&mut *tx).await?.ok_or_else(invalid)?;
+    .map_err(|err| {
+        tracing::warn!(error = %err, "PortableArchive import_in_transaction failed");
+        invalid()
+    })?;
+    let (owner_user_id, username): (String, String) = sqlx::query_as(
+        "SELECT id, username FROM users WHERE NOT is_shadow AND account_source='local' AND password_hash IS NOT NULL ORDER BY created_at LIMIT 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| {
+        tracing::warn!("Migration archive did not contain a local sign-in owner account");
+        invalid()
+    })?;
+    // Re-own preserved personal target computers to the imported owner account and clear any
+    // dangling `target_computer_id` pointers imported from the source instance.
+    sqlx::query(
+        "UPDATE computers SET owner_user_id = $1, updated_at = now() WHERE enterprise_id IS NULL",
+    )
+    .bind(&owner_user_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE bots SET target_computer_id = NULL \
+         WHERE target_computer_id IS NOT NULL \
+           AND NOT EXISTS (SELECT 1 FROM computers c WHERE c.id = bots.target_computer_id)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE routines SET target_computer_id = NULL \
+         WHERE target_computer_id IS NOT NULL \
+           AND NOT EXISTS (SELECT 1 FROM computers c WHERE c.id = routines.target_computer_id)",
+    )
+    .execute(&mut *tx)
+    .await?;
     let providers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inference_providers")
         .fetch_one(&mut *tx)
         .await?;
@@ -389,6 +839,14 @@ async fn finish_import(
     let ws = state.config.workspace_root.clone();
     let assets = state.config.asset_root.clone();
     let agent = assets.parent().ok_or_else(storage)?.join("agent-data");
+    if let Some(ref tr) = tracker {
+        tr.update_progress(
+            "restore_files",
+            15.0,
+            "Restoring assets, workspace, and agent-data files",
+        );
+    }
+    let restore_tracker = tracker.clone();
     // Bindings drop in reverse order: on failure restored files are removed before the stash
     // moves the previous server files back.
     let (stash, files, workspace_count, agent_count) = tokio::task::spawn_blocking(move || {
@@ -401,14 +859,29 @@ async fn finish_import(
             stash.take(&agent, false)?;
         }
         let mut files = RestoredFiles::default();
+        if let Some(ref tr) = restore_tracker {
+            tr.update_progress("restore_files", 35.0, "Restoring asset blobs");
+        }
         files.restore(&root.join("assets"), &assets)?;
+        if let Some(ref tr) = restore_tracker {
+            tr.update_progress("restore_files", 60.0, "Restoring workspace files");
+        }
         let w = files.restore(&root.join("workspace"), &ws)?;
+        if let Some(ref tr) = restore_tracker {
+            tr.update_progress("restore_files", 82.0, "Restoring agent-data files");
+        }
         let a = files.restore(&root.join("agent-data"), &agent)?;
         Ok::<_, std::io::Error>((stash, files, w, a))
     })
     .await
     .map_err(|_| storage())?
-    .map_err(|_| storage())?;
+    .map_err(|err| {
+        tracing::warn!(error = %err, "Failed restoring staged migration files into target directories");
+        storage_for_io(&err)
+    })?;
+    if let Some(ref tr) = tracker {
+        tr.update_progress("restore_files", 92.0, "Committing database transaction");
+    }
     tx.commit().await?;
     files.commit();
     if replace {
@@ -422,12 +895,12 @@ async fn finish_import(
     } else {
         stash.discard();
     }
-    Ok(Json(json!({"migrationSummary":{
+    Ok(json!({"migrationSummary":{
         "tablesImported":summary.tables_imported, "totalRecords":summary.total_records,
         "assetsImported":summary.assets_imported, "reencryptedFields":summary.reencrypted_fields,
         "providersImported":providers, "ownerUsername":username, "reauthNotice":notice,
         "workspaceFilesCopied":workspace_count, "agentDataFilesCopied":agent_count, "warnings":[]
-    }, "username":username})))
+    }, "username":username}))
 }
 
 const STASH_PREFIX: &str = ".outcomego-replaced-";

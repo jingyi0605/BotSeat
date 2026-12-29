@@ -135,6 +135,11 @@ fn is_public_route(path: &str) -> bool {
         // `botseat-voice.v1` + `ticket.<opaque>` in `Sec-WebSocket-Protocol` + Origin check.
         return true;
     }
+    if path.starts_with("/api/auth/setup/import/") {
+        // Async migration status polling authenticates with the one-time import ticket hash
+        // stored on disk so progress keeps flowing even after `revoke_all()` or restarts.
+        return true;
+    }
     matches!(
         path,
         "/health"

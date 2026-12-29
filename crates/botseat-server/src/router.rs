@@ -42,7 +42,14 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/auth/setup", post(auth_routes::setup_owner))
         .route("/api/auth/setup/code", post(crate::auth::setup::issue_code))
         .route("/api/auth/setup/prepare", post(crate::auth::setup::prepare))
-        .route("/api/auth/setup/import", post(crate::auth::setup::import))
+        .route(
+            "/api/auth/setup/import",
+            post(crate::auth::setup::import).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/auth/setup/import/{job_id}",
+            get(crate::auth::setup::import_status),
+        )
         .route(
             "/api/system/outcomego-import/prepare",
             post(crate::auth::setup::prepare_replace),

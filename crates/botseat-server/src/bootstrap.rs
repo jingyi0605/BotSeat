@@ -148,6 +148,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
             FROM bots b
             WHERE b.archived_at IS NULL
               AND b.status <> 'archived'
+              AND COALESCE((b.preferences->>'hidden_from_sidebar')::boolean, false) = false
               AND b.owner_user_id = $1
               AND b.enterprise_lifecycle = 'active'
             ORDER BY b.is_primary DESC, b.created_at ASC, b.id ASC
@@ -176,6 +177,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
             FROM bots b
             WHERE b.archived_at IS NULL
               AND b.status <> 'archived'
+              AND COALESCE((b.preferences->>'hidden_from_sidebar')::boolean, false) = false
             ORDER BY b.is_primary DESC, b.created_at ASC, b.id ASC
             "#,
         )

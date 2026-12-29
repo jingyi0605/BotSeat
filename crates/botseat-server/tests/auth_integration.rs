@@ -960,6 +960,154 @@ async fn remote_setup_imports_outcomego_then_signs_in_with_original_password() {
 }
 
 #[tokio::test]
+async fn async_outcomego_import_reports_progress_and_survives_session_revocation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = botseat_server::ServerConfig::for_tests(tmp.path().join("assets"));
+    let app = TestApp::with_config(cfg, tmp).await;
+
+    let created = app
+        .send(
+            local_request("/api/auth/setup")
+                .method(Method::POST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username":"bob","password":"bob-pass-12345"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let bearer = format!(
+        "Bearer {}",
+        response_json(created).await["token"].as_str().unwrap()
+    );
+
+    let grant = response_json(
+        app.send(
+            Request::post("/api/v0/system/outcomego-import/prepare")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::from(json!({"copyWorkspace":true}).to_string()))
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    let ticket = grant["ticket"].as_str().unwrap().to_owned();
+
+    let source = common::create_isolated_test_pool().await;
+    sqlx::raw_sql(
+        r#"CREATE TABLE botseat_user (id text PRIMARY KEY, name text, email text, username text, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now());
+        CREATE TABLE botseat_account (id text PRIMARY KEY, "userId" text, password text);
+        INSERT INTO botseat_user(id,name,email,username) VALUES ('owner-id','Alice','alice@example.com','alice');"#,
+    )
+    .execute(&source)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO botseat_account VALUES ('a','owner-id',$1)")
+        .bind(hash_password_legacy_scrypt("OldSecretPass123!").unwrap())
+        .execute(&source)
+        .await
+        .unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    let workspace = stage.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("notes.txt"), "async workspace").unwrap();
+    let archive = stage.path().join("archive");
+    botseat_db::archive::legacy_v1::export_for_transfer(
+        &source,
+        &archive,
+        &botseat_db::ExportOptions {
+            auth_secret: b"source-only-secret-012345678901234".to_vec(),
+            control_token: None,
+            asset_root: None,
+            agent_data_root: None,
+            pi_agent_dir: None,
+            workspace_root: Some(workspace.clone()),
+            companion_volumes: vec![],
+        },
+        ticket.as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut tar = tar::Builder::new(Vec::new());
+    tar.append_dir_all("archive", &archive).unwrap();
+    tar.append_dir_all("workspace", &workspace).unwrap();
+
+    let accepted = app
+        .send(
+            Request::post("/api/auth/setup/import")
+                .header(header::AUTHORIZATION, format!("Bearer {ticket}"))
+                .header("x-botseat-async-import", "1")
+                .body(Body::from(tar.into_inner().unwrap()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let accepted_body = response_json(accepted).await;
+    let job_id = accepted_body["jobId"].as_str().unwrap().to_owned();
+    assert_eq!(job_id.len(), 32);
+
+    // Wrong ticket must be rejected even without a logged-in session.
+    let bad_poll = app
+        .send(
+            Request::get(format!("/api/auth/setup/import/{job_id}"))
+                .header(header::AUTHORIZATION, "Bearer wrong-ticket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bad_poll.status(), StatusCode::FORBIDDEN);
+
+    // Poll with the one-time ticket until completed — succeeds even after `revoke_all()`.
+    let mut final_body = json!({});
+    for _ in 0..100 {
+        let poll = app
+            .send(
+                Request::get(format!("/api/auth/setup/import/{job_id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {ticket}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(poll.status(), StatusCode::OK);
+        let body = response_json(poll).await;
+        if body["status"] == "completed" {
+            final_body = body;
+            break;
+        }
+        assert_ne!(body["status"], "failed", "async import failed: {body}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_body["status"], "completed");
+    assert_eq!(final_body["result"]["username"], "alice");
+    assert_eq!(
+        final_body["result"]["migrationSummary"]["workspaceFilesCopied"],
+        1
+    );
+
+    // Previous owner session was revoked, yet the status endpoint still responds with the result.
+    let old_boot = app
+        .send(
+            Request::get("/api/v0/client-bootstrap")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(old_boot.status(), StatusCode::UNAUTHORIZED);
+    let post_revoke_poll = app
+        .send(
+            Request::get(format!("/api/auth/setup/import/{job_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(post_revoke_poll.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn owner_replaces_initialized_server_with_outcomego_import() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = botseat_server::ServerConfig::for_tests(tmp.path().join("assets"));
@@ -1013,19 +1161,166 @@ async fn owner_replaces_initialized_server_with_outcomego_import() {
         StatusCode::CONFLICT
     );
 
+    // Seed a target-server cloud computer owned by the initial owner (`bob`) before replace import.
+    let target_computer_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        r#"
+        INSERT INTO computers (
+            id, owner_user_id, name, role, lifecycle_state, base_url,
+            capabilities, browser_profile_mode
+        )
+        VALUES (
+            $1, (SELECT id FROM users WHERE username = 'bob' LIMIT 1),
+            'Target Cloud Computer', 'default', 'ready', 'http://10.255.0.75:8790',
+            '{"autoSeeded": true}'::jsonb, 'shared'
+        )
+        "#,
+    )
+    .bind(target_computer_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
     let source = common::create_isolated_test_pool().await;
-    sqlx::raw_sql(r#"CREATE TABLE botseat_user (id text PRIMARY KEY, name text, email text, username text, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now());
+    let visible_bot_id = uuid::Uuid::new_v4();
+    let hidden_bot_id = uuid::Uuid::new_v4();
+    let dm_chan_id = uuid::Uuid::new_v4();
+    let subagent_id = uuid::Uuid::new_v4();
+    let sched_outcome_id = uuid::Uuid::new_v4();
+    let todo_outcome_id = uuid::Uuid::new_v4();
+    let source_comp_id = uuid::Uuid::new_v4();
+    let tiny_png: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+    sqlx::raw_sql(
+        r#"
+        CREATE TABLE botseat_user (id text PRIMARY KEY, name text, email text, username text, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now());
         CREATE TABLE botseat_account (id text PRIMARY KEY, "userId" text, password text);
-        INSERT INTO botseat_user(id,name,email,username) VALUES ('owner-id','Alice','alice@example.com','alice');"#).execute(&source).await.unwrap();
+        CREATE TABLE botseat_computer (id uuid PRIMARY KEY, name text NOT NULL, status text NOT NULL, "endpointUrl" text NOT NULL, role text NOT NULL DEFAULT 'default', "lifecycleState" text NOT NULL DEFAULT 'ready', "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now());
+        CREATE TABLE botseat_bot (id uuid PRIMARY KEY, "ownerUserId" text, name text NOT NULL, title text, description text, instructions text NOT NULL DEFAULT '', icon text, color text, "avatarPath" text, "hiddenFromSidebar" boolean NOT NULL DEFAULT false, status text NOT NULL DEFAULT 'active', "onboardingStatus" text NOT NULL DEFAULT 'completed', "spaceType" text NOT NULL DEFAULT 'personal', "environmentMode" text NOT NULL DEFAULT 'cloud_computer', "assignedComputerId" uuid, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now());
+        CREATE TABLE botseat_subagent (id uuid PRIMARY KEY, "parentBotId" uuid NOT NULL, "childBotId" uuid NOT NULL, "parentRunId" uuid NOT NULL, "launchCallId" text NOT NULL, "subagentType" text NOT NULL, status text NOT NULL DEFAULT 'completed', prompt text NOT NULL DEFAULT '', "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now());
+        CREATE TABLE botseat_channel (id uuid PRIMARY KEY, kind text NOT NULL, "hiddenFromSidebar" boolean NOT NULL DEFAULT false, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now());
+        CREATE TABLE botseat_channel_member ("channelId" uuid NOT NULL, "botId" uuid NOT NULL, ordinal int NOT NULL DEFAULT 0, "createdAt" timestamptz DEFAULT now());
+        CREATE TABLE botseat_channel_message (id uuid PRIMARY KEY, sequence bigint NOT NULL, "channelId" uuid NOT NULL, sender text NOT NULL, "senderBotId" uuid, content text NOT NULL, metadata jsonb NOT NULL DEFAULT '{}'::jsonb, "createdAt" timestamptz DEFAULT now());
+        CREATE TABLE botseat_conversation (id uuid PRIMARY KEY, "botId" uuid NOT NULL, continuity text NOT NULL DEFAULT 'attached', "compactionEpoch" int NOT NULL DEFAULT 0, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now());
+        CREATE TABLE botseat_message (id uuid PRIMARY KEY, "botId" uuid NOT NULL, "conversationId" uuid NOT NULL, "runId" uuid, role text NOT NULL, content text NOT NULL, status text NOT NULL DEFAULT 'completed', "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now());
+        CREATE TABLE botseat_outcome (id uuid PRIMARY KEY, "ownerId" text NOT NULL, "botId" uuid, kind text NOT NULL, title text NOT NULL, description text, status text NOT NULL, "dueAt" timestamptz, "scheduledAt" timestamptz, "followUpAt" timestamptz, revision int NOT NULL DEFAULT 1, "createdAt" timestamptz DEFAULT now(), "updatedAt" timestamptz DEFAULT now());
+        INSERT INTO botseat_user(id,name,email,username) VALUES ('owner-id','Alice','alice@example.com','alice');
+        "#,
+    )
+    .execute(&source)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO botseat_account VALUES ('a','owner-id',$1)")
         .bind(hash_password_legacy_scrypt("OldSecretPass123!").unwrap())
         .execute(&source)
         .await
         .unwrap();
+    sqlx::query("INSERT INTO botseat_computer (id, name, status, \"endpointUrl\") VALUES ($1, 'aiTeamOS computer', 'ready', 'http://computer:8790')")
+        .bind(source_comp_id)
+        .execute(&source)
+        .await
+        .unwrap();
+    let avatar_container_path = format!("/home/box/agent-data/agents/{visible_bot_id}/avatar.png");
+    sqlx::query(
+        r#"INSERT INTO botseat_bot (id, "ownerUserId", name, icon, color, "avatarPath", "hiddenFromSidebar", "assignedComputerId")
+           VALUES ($1, 'owner-id', 'Dodo', 'classic', '#ff7a1a', $2, false, $3),
+                  ($4, 'owner-id', 'Subagent Task', 'chip', '#27baae', NULL, true, $3)"#,
+    )
+    .bind(visible_bot_id)
+    .bind(&avatar_container_path)
+    .bind(source_comp_id)
+    .bind(hidden_bot_id)
+    .execute(&source)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO botseat_subagent (id, "parentBotId", "childBotId", "parentRunId", "launchCallId", "subagentType")
+           VALUES ($1, $2, $3, $4, 'call-1', 'executor')"#,
+    )
+    .bind(subagent_id)
+    .bind(visible_bot_id)
+    .bind(hidden_bot_id)
+    .bind(uuid::Uuid::new_v4())
+    .execute(&source)
+    .await
+    .unwrap();
+    sqlx::query(r#"INSERT INTO botseat_channel (id, kind) VALUES ($1, 'bot_dm')"#)
+        .bind(dm_chan_id)
+        .execute(&source)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"INSERT INTO botseat_channel_member ("channelId", "botId", ordinal) VALUES ($1, $2, 0)"#,
+    )
+    .bind(dm_chan_id)
+    .bind(visible_bot_id)
+    .execute(&source)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO botseat_channel_message (id, sequence, "channelId", sender, content)
+           VALUES ($1, 1, $2, 'user', 'Hello Dodo')"#,
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(dm_chan_id)
+    .execute(&source)
+    .await
+    .unwrap();
+    let conv_id = uuid::Uuid::new_v4();
+    sqlx::query(r#"INSERT INTO botseat_conversation (id, "botId") VALUES ($1, $2)"#)
+        .bind(conv_id)
+        .bind(visible_bot_id)
+        .execute(&source)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"INSERT INTO botseat_message (id, "botId", "conversationId", role, content)
+           VALUES ($1, $2, $3, 'user', '<timestamp>Tue</timestamp><user_query>[SANDHIDDENPROMPT][A background task just completed] internal routine</user_query>')"#,
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(visible_bot_id)
+    .bind(conv_id)
+    .execute(&source)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO botseat_outcome (id, "ownerId", "botId", kind, title, status, "scheduledAt", "followUpAt")
+           VALUES ($1, 'owner-id', $2, 'scheduled_once', 'Scheduled Dec Event', 'scheduled', '2026-12-23T01:00:00Z'::timestamptz, NULL),
+                  ($3, 'owner-id', $2, 'todo', 'Waiting Follow-Up Todo', 'waiting', NULL, '2026-12-21T01:00:00Z'::timestamptz)"#,
+    )
+    .bind(sched_outcome_id)
+    .bind(visible_bot_id)
+    .bind(todo_outcome_id)
+    .execute(&source)
+    .await
+    .unwrap();
+
     let stage = tempfile::tempdir().unwrap();
     let workspace = stage.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     std::fs::write(workspace.join("notes.txt"), "my workspace").unwrap();
+    let agent_data = stage.path().join("agent-data");
+    std::fs::create_dir_all(agent_data.join("agents").join(visible_bot_id.to_string())).unwrap();
+    std::fs::write(
+        agent_data
+            .join("agents")
+            .join(visible_bot_id.to_string())
+            .join("avatar.png"),
+        tiny_png,
+    )
+    .unwrap();
+    std::fs::write(
+        agent_data.join("settings.json"),
+        serde_json::to_vec(&json!({
+            "pinnedAgentIds": [visible_bot_id],
+            "sidebarSections": [
+                {"id": "sec-ops", "name": "Ops", "agentIds": [visible_bot_id], "isCollapsed": false},
+                {"id": "__agents__", "name": "Unassigned", "agentIds": [], "isCollapsed": false}
+            ],
+            "sidebarMeta": {"revision": 5, "updatedAt": "2026-12-21T03:17:00.448Z"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let users = || async {
         sqlx::query_scalar::<_, String>("SELECT username FROM users ORDER BY username")
             .fetch_all(&app.pool)
@@ -1037,6 +1332,9 @@ async fn owner_replaces_initialized_server_with_outcomego_import() {
         let grant = response_json(app.send(prepare(Some(&bearer))).await).await;
         let ticket = grant["ticket"].as_str().unwrap().to_owned();
         let archive = stage.path().join(format!("archive-{case}"));
+        let agent_digest = botseat_db::archive::hash_directory_tree(&agent_data)
+            .await
+            .unwrap();
         botseat_db::archive::legacy_v1::export_for_transfer(
             &source,
             &archive,
@@ -1044,10 +1342,15 @@ async fn owner_replaces_initialized_server_with_outcomego_import() {
                 auth_secret: b"source-only-secret-012345678901234".to_vec(),
                 control_token: None,
                 asset_root: None,
-                agent_data_root: None,
+                agent_data_root: Some(agent_data.clone()),
                 pi_agent_dir: None,
                 workspace_root: Some(workspace.clone()),
-                companion_volumes: vec![],
+                companion_volumes: vec![botseat_core::models::CompanionVolume {
+                    name: "agent-data".to_owned(),
+                    container_path: "/home/box/agent-data".to_owned(),
+                    layer: 1,
+                    sha256: Some(agent_digest),
+                }],
             },
             ticket.as_bytes(),
         )
@@ -1059,6 +1362,7 @@ async fn owner_replaces_initialized_server_with_outcomego_import() {
         let mut tar = tar::Builder::new(Vec::new());
         tar.append_dir_all("archive", &archive).unwrap();
         tar.append_dir_all("workspace", &workspace).unwrap();
+        tar.append_dir_all("agent-data", &agent_data).unwrap();
         let result = app
             .send(
                 Request::post("/api/auth/setup/import")
@@ -1083,6 +1387,37 @@ async fn owner_replaces_initialized_server_with_outcomego_import() {
     }
 
     assert_eq!(users().await, ["alice"]);
+    // Issue #6: Target server's cloud computer is preserved and re-owned to imported owner (`owner-id`),
+    // while source's `http://computer:8790` is NOT imported and stale `target_computer_id` is cleared.
+    let preserved_computers: Vec<(uuid::Uuid, String, String)> =
+        sqlx::query_as("SELECT id, owner_user_id, base_url FROM computers ORDER BY created_at ASC")
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        preserved_computers,
+        vec![(
+            target_computer_id,
+            "owner-id".to_owned(),
+            "http://10.255.0.75:8790".to_owned(),
+        )]
+    );
+    let bot_target_comp: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT target_computer_id FROM bots WHERE id = $1")
+            .bind(visible_bot_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(bot_target_comp, None);
+    // Issue #3: Internal `[SANDHIDDENPROMPT]` legacy `outcomego_message` was NOT added to `channel_messages`.
+    let chan_contents: Vec<String> = sqlx::query_scalar(
+        "SELECT content FROM channel_messages WHERE channel_id = $1 ORDER BY sequence ASC",
+    )
+    .bind(dm_chan_id)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(chan_contents, vec!["Hello Dodo"]);
     assert_eq!(
         std::fs::read_to_string(root.join("os-sandbox/notes.txt")).unwrap(),
         "my workspace"
@@ -1131,6 +1466,96 @@ async fn owner_replaces_initialized_server_with_outcomego_import() {
     let alice = format!(
         "Bearer {}",
         response_json(login).await["token"].as_str().unwrap()
+    );
+    // Issue #1 & #4: Bootstrap returns ONLY the visible bot (hiding the subagent), with custom
+    // avatar URL and canonical `robot-v1-*` icon + valid palette color.
+    let alice_boot = response_json(
+        app.send(
+            Request::get("/api/v0/client-bootstrap")
+                .header(header::AUTHORIZATION, &alice)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    let boot_bots = alice_boot["bots"].as_array().unwrap();
+    assert_eq!(
+        boot_bots.len(),
+        1,
+        "subagent bot must be hidden from sidebar"
+    );
+    assert_eq!(boot_bots[0]["id"], visible_bot_id.to_string());
+    assert_eq!(boot_bots[0]["hasAvatar"], true);
+    assert!(
+        boot_bots[0]["icon"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("robot-v1-"))
+    );
+    assert_eq!(boot_bots[0]["color"], "amber");
+    // Issue #4: Avatar HTTP endpoint serves the imported PNG bytes.
+    let avatar_resp = app
+        .send(
+            Request::get(format!("/api/v0/bots/{visible_bot_id}/avatar"))
+                .header(header::AUTHORIZATION, &alice)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(avatar_resp.status(), StatusCode::OK);
+    let avatar_bytes = axum::body::to_bytes(avatar_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(avatar_bytes.as_ref(), tiny_png);
+    // Issue #2: Sidebar pinned bots & sections imported from agent-data/settings.json.
+    let sidebar = response_json(
+        app.send(
+            Request::get("/api/v0/settings/sidebar")
+                .header(header::AUTHORIZATION, &alice)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(sidebar["pinnedIds"], json!([visible_bot_id]));
+    assert_eq!(sidebar["sections"].as_array().unwrap().len(), 1);
+    assert_eq!(sidebar["sections"][0]["name"], "Ops");
+    assert_eq!(
+        sidebar["sectionByChannel"][visible_bot_id.to_string()],
+        "sec-ops"
+    );
+    // Issue #5: Outcomes carry camelCase `scheduledAt` and promoted `dueAt` for Calendar display.
+    let outcomes_body = response_json(
+        app.send(
+            Request::get("/api/v0/outcomes")
+                .header(header::AUTHORIZATION, &alice)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    let outcome_items = outcomes_body["items"].as_array().unwrap();
+    let sched_item = outcome_items
+        .iter()
+        .find(|it| it["id"] == sched_outcome_id.to_string())
+        .expect("scheduled_once outcome present");
+    assert!(
+        sched_item["scheduledAt"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("2026-12-23")),
+        "expected camelCase scheduledAt, got {sched_item}"
+    );
+    let todo_item = outcome_items
+        .iter()
+        .find(|it| it["id"] == todo_outcome_id.to_string())
+        .expect("todo outcome present");
+    assert!(
+        todo_item["dueAt"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("2026-12-21")),
+        "expected followUpAt promoted to dueAt for waiting todo, got {todo_item}"
     );
     assert_eq!(
         app.send(prepare(Some(&alice))).await.status(),
