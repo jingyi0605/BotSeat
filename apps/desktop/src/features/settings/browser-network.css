@@ -98,11 +98,11 @@
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: #9ca3af;
+  background: var(--text-tertiary);
 }
 
 .bn-working .bn-status-dot {
-  background: #059669;
+  background: var(--status-success-dot);
 }
 
 .bn-in-use {
@@ -154,7 +154,7 @@
 }
 
 .bn-protocol.working .bn-status-dot {
-  background: #059669;
+  background: var(--status-success-dot);
 }
 
 .bn-egress {

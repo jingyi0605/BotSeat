@@ -2651,9 +2651,7 @@
     padding-right: 4px;
     gap: 0;
   }
-  /* Client update tag inside the lower-left account capsule. */
-  /* Desktop update badge: OutcomeGo's blue pill (blue-600 / dark blue-400) with a ring in
-     the sidebar colour so it reads as a tag sitting on the account capsule. */
+  /* Client update tag inside the lower-left account capsule (uses semantic accent tokens). */
   .bs-sidebar-update-badge {
     pointer-events: none;
     display: inline-flex;
@@ -2665,9 +2663,9 @@
     margin-left: auto;
     margin-right: -6px;
     padding: 0 6px;
-    border-radius: 9999px;
-    background: #2563eb;
-    color: #fff;
+    border-radius: var(--radius-pill);
+    background: var(--accent);
+    color: var(--accent-fg);
     font-size: 10px;
     font-weight: 500;
     line-height: 1;
@@ -2676,10 +2674,6 @@
     transition:
       opacity 160ms ease-out 130ms,
       transform 440ms var(--footer-spring);
-  }
-  [data-theme="dark"] .bs-sidebar-update-badge {
-    background: #60a5fa;
-    color: #10243a;
   }
   .bs-sidebar-footer[data-connect-expanded="true"] .bs-sidebar-update-badge {
     position: absolute;
@@ -2697,13 +2691,9 @@
   .bs-update-card {
     margin-bottom: 8px;
     padding: 12px;
-    border-radius: 11px;
-    border: 1px solid rgb(59 130 246 / 0.15);
-    background: linear-gradient(to bottom right, rgb(59 130 246 / 0.07), rgb(59 130 246 / 0.02));
-  }
-  [data-theme="dark"] .bs-update-card {
-    border-color: rgb(96 165 250 / 0.15);
-    background: linear-gradient(to bottom right, rgb(96 165 250 / 0.12), rgb(96 165 250 / 0.04));
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-surface-subtle);
   }
   .bs-update-card-icon {
     display: grid;
@@ -2711,41 +2701,27 @@
     place-items: center;
     width: 32px;
     height: 32px;
-    border-radius: 9px;
-    background: #fff;
-    color: #2563eb;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-card);
+    color: var(--accent-text);
     box-shadow:
-      0 1px 2px rgb(0 0 0 / 0.05),
-      0 0 0 1px rgb(59 130 246 / 0.1);
-  }
-  [data-theme="dark"] .bs-update-card-icon {
-    background: rgb(96 165 250 / 0.1);
-    color: #93c5fd;
-    box-shadow: 0 0 0 1px rgb(96 165 250 / 0.15);
+      var(--shadow-xs),
+      inset 0 0 0 1px var(--border-hairline);
   }
   .bs-update-card-accent {
-    color: #2563eb;
-  }
-  [data-theme="dark"] .bs-update-card-accent {
-    color: #93c5fd;
+    color: var(--accent-text);
   }
   .bs-update-card-track {
     height: 4px;
     overflow: hidden;
-    border-radius: 9999px;
-    background: rgb(59 130 246 / 0.1);
-  }
-  [data-theme="dark"] .bs-update-card-track {
-    background: rgb(147 197 253 / 0.1);
+    border-radius: var(--radius-pill);
+    background: var(--border-hairline);
   }
   .bs-update-card-fill {
     height: 100%;
-    border-radius: 9999px;
-    background: #3b82f6;
+    border-radius: var(--radius-pill);
+    background: var(--accent);
     transition: width 300ms;
-  }
-  [data-theme="dark"] .bs-update-card-fill {
-    background: #60a5fa;
   }
   .bs-update-card-button {
     display: flex;
@@ -2756,26 +2732,20 @@
     height: 32px;
     margin-top: 12px;
     padding: 0 8px;
-    border-radius: 7px;
-    background: #2563eb;
-    color: #fff;
+    border-radius: var(--radius-sm);
+    background: var(--accent);
+    color: var(--accent-fg);
     font-size: 12px;
     font-weight: 500;
-    box-shadow: 0 1px 2px rgb(0 0 0 / 0.05);
+    box-shadow: var(--shadow-xs);
     transition: background-color 150ms;
   }
   .bs-update-card-button:hover {
-    background: #1d4ed8;
+    background: var(--accent-hover);
   }
   .bs-update-card-button:focus-visible {
     outline: none;
-    box-shadow: 0 0 0 2px #3b82f6;
-  }
-  [data-theme="dark"] .bs-update-card-button {
-    background: #3b82f6;
-  }
-  [data-theme="dark"] .bs-update-card-button:hover {
-    background: #60a5fa;
+    box-shadow: var(--shadow-focus);
   }
   .bs-sidebar-footer[data-connect-expanded="true"] .bs-sidebar-account-meta {
     opacity: 0;

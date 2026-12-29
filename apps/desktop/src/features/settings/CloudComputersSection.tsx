@@ -8,6 +8,7 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  Banner,
   Button,
   DropdownMenu,
   DropdownMenuContent,
@@ -124,11 +125,11 @@ function describeEnvironmentOs(
 
 function healthDotTone(status: string, lifecycle: string): string {
   const isHealthy = status === "ready" && lifecycle === "ready";
-  if (isHealthy) return "bg-emerald-400";
+  if (isHealthy) return "bg-[var(--status-success-dot)]";
   const isTransitioning =
     status === "starting" || lifecycle === "provisioning" || lifecycle === "draining";
-  if (isTransitioning) return "bg-amber-400";
-  return "bg-rose-400";
+  if (isTransitioning) return "bg-[var(--status-warning-dot)]";
+  return "bg-[var(--status-danger-dot)]";
 }
 
 function formatHealthText(
@@ -266,13 +267,13 @@ function MetricProgressBar({
   let valueClass = "text-[var(--text-tertiary)]";
   if (pct !== null) {
     if (pct >= 90) {
-      fillClass = "bg-red-500";
-      valueClass = "text-red-600 dark:text-red-400";
+      fillClass = "bg-[var(--status-danger-dot)]";
+      valueClass = "text-[var(--status-danger-fg)]";
     } else if (pct >= 70) {
-      fillClass = "bg-amber-500";
-      valueClass = "text-amber-600 dark:text-amber-400";
+      fillClass = "bg-[var(--status-warning-dot)]";
+      valueClass = "text-[var(--status-warning-fg)]";
     } else {
-      fillClass = "bg-emerald-500";
+      fillClass = "bg-[var(--status-success-dot)]";
       valueClass = "text-[var(--text-primary)]";
     }
   }
@@ -484,8 +485,8 @@ function CloudComputerCard({
           <div
             className={
               testResult.healthy
-                ? "truncate text-[10.5px] text-emerald-700 dark:text-emerald-300"
-                : "truncate text-[10.5px] text-red-600 dark:text-red-400"
+                ? "truncate text-[10.5px] text-[var(--status-success-fg)]"
+                : "truncate text-[10.5px] text-[var(--status-danger-fg)]"
             }
             title={testResult.healthy ? undefined : (testResult.error ?? undefined)}
           >
@@ -499,7 +500,7 @@ function CloudComputerCard({
           <button
             type="button"
             onClick={onOpenAdvanced}
-            className="inline-flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[7px] bg-black/[0.055] px-2 text-[11.5px] font-normal text-[var(--text-primary)] transition-colors hover:bg-black/[0.1] dark:bg-white/[0.08] dark:hover:bg-white/[0.14]"
+            className="inline-flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[var(--radius-xs)] bg-[var(--bg-surface-subtle)] px-2 text-[11.5px] font-normal text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-hover)]"
           >
             <SlidersHorizontal className="size-3 shrink-0" strokeWidth={1.75} />
             <span className="truncate">{t("settingsCloudAdvancedBtn")}</span>
@@ -526,7 +527,7 @@ function CloudComputerCard({
           <span className="inline-flex shrink-0 items-center gap-1">
             <span
               className={`size-1.5 rounded-full ${
-                telemetryLive ? "bg-emerald-500" : "bg-[var(--text-tertiary)]/50"
+                telemetryLive ? "bg-[var(--status-success-dot)]" : "bg-[var(--text-tertiary)]/50"
               }`}
             />
             <span>{telemetryLive ? t("settingsCloudLiveTag") : t("settingsUnavailable")}</span>
@@ -767,8 +768,8 @@ function PermissionState({ granted, locale }: { granted: boolean; locale: Locale
     <span
       className={
         granted
-          ? "font-medium text-emerald-600 dark:text-emerald-400"
-          : "font-medium text-amber-600 dark:text-amber-400"
+          ? "font-medium text-[var(--status-success-fg)]"
+          : "font-medium text-[var(--status-warning-fg)]"
       }
     >
       {translate(locale, granted ? "settingsPermGranted" : "settingsPermNotGranted")}
@@ -1121,22 +1122,19 @@ export function CloudComputersSection({
       </SettingsIntro>
 
       {bannerError ? (
-        <div
-          role="alert"
-          className="mb-4 rounded-[9px] border border-red-500/25 bg-red-500/10 px-3 py-2 text-[12px] text-red-700 dark:text-red-300"
-        >
+        <Banner tone="danger" className="mb-4 text-[12px]">
           {bannerError}
-        </div>
+        </Banner>
       ) : null}
 
       {bannerNotice ? (
-        <div className="mb-4 rounded-[9px] border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-[12px] text-emerald-700 dark:text-emerald-300">
+        <Banner tone="success" className="mb-4 text-[12px]">
           {bannerNotice}
-        </div>
+        </Banner>
       ) : null}
 
       {conflictPrompt ? (
-        <SettingsGroup className="mb-5 border-amber-500/40 bg-amber-500/10 p-4">
+        <SettingsGroup className="mb-5 border-[color-mix(in_srgb,var(--status-warning-dot)_32%,var(--border-hairline))] bg-[var(--status-warning-bg)] p-4">
           <div className="text-[13px] font-medium text-[var(--text-primary)]">
             {t("settingsCloudDeleteConflictTitle")}
           </div>
@@ -1193,13 +1191,9 @@ export function CloudComputersSection({
               {t("settingsRefreshBtn")}
             </Button>
             {!isEnterprise ? (
-              <button
-                type="button"
-                onClick={openCreateModal}
-                className="inline-flex h-8 items-center justify-center rounded-[8px] bg-[#141414] px-3.5 text-[12.5px] font-medium text-white transition-colors hover:bg-[#2a2a2a] dark:bg-white dark:text-[#111] dark:hover:bg-white/90"
-              >
+              <Button variant="primary" size="sm" onClick={openCreateModal}>
                 {t("settingsCloudAddBtn")}
-              </button>
+              </Button>
             ) : null}
           </div>
         }
