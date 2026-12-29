@@ -1025,6 +1025,7 @@ pub async fn decide_panel_approval(
     if action == PanelApprovalAction::Reject {
         state.plugins.purge_approval_leases(approval_id);
     }
+    state.wakeup.notify();
     Ok(serde_json::to_value(decision).unwrap_or_default())
 }
 

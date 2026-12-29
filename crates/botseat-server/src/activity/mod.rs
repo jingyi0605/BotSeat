@@ -8,9 +8,10 @@ pub mod routes;
 pub mod service;
 
 use async_trait::async_trait;
-use botseat_core::enums::JobQueueName;
-use botseat_core::models::EnqueueJob;
-use botseat_db::JobQueueRepo;
+use botseat_core::enums::{ApprovalKind, JobQueueName};
+use botseat_core::event_topics;
+use botseat_core::models::{EnqueueJob, NewEvent};
+use botseat_db::{EventLogRepo, JobQueueRepo};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -81,7 +82,7 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
         // 1. Check `approval_requests`
         if let Some(row) = sqlx::query(
             r#"
-            SELECT id, kind, status, request_payload, expires_at, message_id
+            SELECT id, kind, status, bot_id, channel_id, source_call_id, request_payload, expires_at, message_id
             FROM approval_requests
             WHERE id = $1
             FOR UPDATE
@@ -93,6 +94,9 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
         {
             let kind: String = row.try_get("kind")?;
             let status: String = row.try_get("status")?;
+            let row_bot_id: Option<Uuid> = row.try_get("bot_id")?;
+            let mut row_channel_id: Option<Uuid> = row.try_get("channel_id")?;
+            let source_call_id: Option<String> = row.try_get("source_call_id")?;
             let request_payload: Value = row.try_get("request_payload")?;
             let expires_at: Option<chrono::DateTime<Utc>> = row.try_get("expires_at")?;
             let message_id: Option<Uuid> = row.try_get("message_id")?;
@@ -225,11 +229,12 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
             .await?;
 
             if let Some(msg_id) = message_id {
-                let card_state = if action == PanelApprovalAction::Approve {
-                    "\"approved\""
+                let card_state_str = if action == PanelApprovalAction::Approve {
+                    "approved"
                 } else {
-                    "\"rejected\""
+                    "rejected"
                 };
+                let card_state_json = format!("\"{card_state_str}\"");
                 let _ = sqlx::query(
                     r#"
                     UPDATE channel_messages
@@ -239,28 +244,122 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
                     "#,
                 )
                 .bind(msg_id)
-                .bind(card_state)
+                .bind(card_state_json)
                 .execute(&mut *tx)
                 .await;
+                if row_channel_id.is_none() {
+                    row_channel_id = sqlx::query_scalar::<_, Uuid>(
+                        "SELECT channel_id FROM channel_messages WHERE id = $1",
+                    )
+                    .bind(msg_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .ok()
+                    .flatten();
+                }
+                if let Some(ch_id) = row_channel_id {
+                    let _ = EventLogRepo::append_in_tx(
+                        &mut tx,
+                        &NewEvent {
+                            topic: event_topics::CHANNEL_MESSAGE_UPDATED.to_owned(),
+                            entity_id: Some(ch_id.to_string()),
+                            payload: json!({
+                                "channelId": ch_id,
+                                "messageId": msg_id,
+                                "cardState": card_state_str,
+                            }),
+                        },
+                    )
+                    .await;
+                }
             }
 
             tx.commit().await?;
 
-            // Spec 004: rejecting wakes the bot idempotently with key `panel-reject:<approvalId>`
-            if action == PanelApprovalAction::Reject
-                && let Some(bid) = bot_id
-            {
-                let queue = JobQueueRepo::new(pool.clone());
-                let mut job = EnqueueJob::new(
-                    JobQueueName::BotWake,
-                    json!({
-                        "botId": bid,
-                        "reason": "panel_approval_rejected",
-                        "approvalId": approval_id,
-                    }),
-                );
-                job.dedupe_key = Some(format!("panel-reject:{approval_id}"));
-                let _ = queue.enqueue(&job).await;
+            // Wake the target bot idempotently on both Approve and Reject.
+            // Preserve `panel-reject:<approvalId>` dedupe key & `reason` for Spec 004 compatibility,
+            // and enrich with `kind = "approval_decided"`, `channelId`, and `<system_reminder>` prompt
+            // when a channel is linked so the worker actually runs a continuation turn.
+            let effective_bot_id = bot_id.or(row_bot_id);
+            if let Some(bid) = effective_bot_id {
+                let effective_channel_id = match row_channel_id {
+                    Some(cid) => Some(cid),
+                    None => sqlx::query_scalar::<_, Uuid>(
+                        r#"
+                        SELECT c.id
+                        FROM channels c
+                        INNER JOIN channel_members cm ON cm.channel_id = c.id AND cm.bot_id = $1
+                        WHERE c.kind = 'bot_dm'
+                        ORDER BY c.created_at ASC
+                        LIMIT 1
+                        "#,
+                    )
+                    .bind(bid)
+                    .fetch_optional(pool)
+                    .await
+                    .ok()
+                    .flatten(),
+                };
+                let parsed_kind = kind
+                    .parse::<ApprovalKind>()
+                    .unwrap_or(ApprovalKind::HostAction);
+                let (decision_str, reason_str, dedupe_key) = match action {
+                    PanelApprovalAction::Approve => (
+                        "approved",
+                        "panel_approval_approved",
+                        format!("panel-approve:{approval_id}"),
+                    ),
+                    PanelApprovalAction::Reject => (
+                        "denied",
+                        "panel_approval_rejected",
+                        format!("panel-reject:{approval_id}"),
+                    ),
+                };
+                if let Some(cid) = effective_channel_id {
+                    let prompt =
+                        crate::plugins::drafts_and_bitwarden::build_approval_decision_prompt(
+                            &crate::plugins::drafts_and_bitwarden::ApprovalPromptInput {
+                                approval_id,
+                                kind: parsed_kind,
+                                request_payload: &request_payload,
+                                source_call_id: source_call_id.as_deref(),
+                                decision: decision_str,
+                                note: None,
+                                always_allow: false,
+                                storage_exec_outcome: None,
+                            },
+                        );
+                    let queue = JobQueueRepo::new(pool.clone());
+                    let mut job = EnqueueJob::new(
+                        JobQueueName::BotWake,
+                        json!({
+                            "kind": "approval_decided",
+                            "decision": decision_str,
+                            "reason": reason_str,
+                            "approvalId": approval_id,
+                            "approvalKind": kind,
+                            "botId": bid,
+                            "channelId": cid,
+                            "messageId": message_id,
+                            "replacePrompt": true,
+                            "prompt": prompt,
+                        }),
+                    );
+                    job.dedupe_key = Some(dedupe_key);
+                    let _ = queue.enqueue_deduped(&job).await;
+                } else if action == PanelApprovalAction::Reject {
+                    let queue = JobQueueRepo::new(pool.clone());
+                    let mut job = EnqueueJob::new(
+                        JobQueueName::BotWake,
+                        json!({
+                            "botId": bid,
+                            "reason": "panel_approval_rejected",
+                            "approvalId": approval_id,
+                        }),
+                    );
+                    job.dedupe_key = Some(dedupe_key);
+                    let _ = queue.enqueue(&job).await;
+                }
             }
 
             return Ok(PanelApprovalDecisionResponse {

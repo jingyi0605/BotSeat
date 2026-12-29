@@ -2516,6 +2516,20 @@ pub async fn decide_host_action_approval(
                 "Host action approval does not exist or has already been decided",
             )
         })?;
+    let _ = crate::plugins::drafts_and_bitwarden::enqueue_approval_decision_wake(
+        &state.pool,
+        crate::plugins::drafts_and_bitwarden::ApprovalWakeContext {
+            approval: &updated,
+            decision: if approved { "approved" } else { "denied" },
+            note: req.comment.as_deref(),
+            always_allow: false,
+            storage_exec_outcome: None,
+            dedupe_key_override: None,
+            extra_payload: None,
+        },
+    )
+    .await;
+    state.wakeup.notify();
     Ok(Json(
         serde_json::to_value(updated).unwrap_or_else(|_| json!({})),
     ))
