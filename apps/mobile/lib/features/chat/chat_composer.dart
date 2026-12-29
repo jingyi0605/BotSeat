@@ -862,35 +862,42 @@ class _ChatComposerState extends State<ChatComposer> {
         ),
         const SizedBox(width: 4),
         Expanded(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 11),
-            child: Stack(
-              alignment: Alignment.centerLeft,
-              children: <Widget>[
-                ValueListenableBuilder<TextEditingValue>(
-                  valueListenable: _textController,
-                  builder: (context, value, _) => value.text.isEmpty
-                      ? IgnorePointer(
-                          child: Text(
-                            widget.placeholder,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.typography.body.copyWith(fontSize: 14.5, color: p.muted),
-                          ),
-                        )
-                      : const SizedBox.shrink(),
-                ),
-                BotSeatTextInput(
-                  key: const ValueKey<String>('composer-text-input'),
-                  controller: _textController,
-                  focusNode: _focusNode,
-                  readOnly: widget.disabled,
-                  maxLines: _expanded ? 5 : 1,
-                  minLines: 1,
-                  textInputAction: TextInputAction.send,
-                  onSubmitted: (_) => _submit(),
-                ),
-              ],
+          // The whole input capsule (including the padding around the one-line text) focuses the
+          // input and brings the keyboard back; taps on the text itself are handled by the input.
+          child: GestureDetector(
+            key: const ValueKey<String>('composer-input-area'),
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.disabled ? null : () => BotSeatTextInput.requestKeyboard(_focusNode),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 11),
+              child: Stack(
+                alignment: Alignment.centerLeft,
+                children: <Widget>[
+                  ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: _textController,
+                    builder: (context, value, _) => value.text.isEmpty
+                        ? IgnorePointer(
+                            child: Text(
+                              widget.placeholder,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.typography.body.copyWith(fontSize: 14.5, color: p.muted),
+                            ),
+                          )
+                        : const SizedBox.shrink(),
+                  ),
+                  BotSeatTextInput(
+                    key: const ValueKey<String>('composer-text-input'),
+                    controller: _textController,
+                    focusNode: _focusNode,
+                    readOnly: widget.disabled,
+                    maxLines: _expanded ? 5 : 1,
+                    minLines: 1,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => _submit(),
+                  ),
+                ],
+              ),
             ),
           ),
         ),

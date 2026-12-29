@@ -54,6 +54,35 @@ void main() {
       await disposeApp(tester, controller);
     });
 
+    testWidgets('tapping a focused composer brings the dismissed keyboard back', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      await pumpScreen(tester, controller, ChatScreen(conversationId: 'conv-engineer', draftStore: ChatDraftStore()));
+      final input = byKey('composer-text-input');
+      bool showRequested() => tester.testTextInput.log.any((call) => call.method == 'TextInput.show');
+
+      await tester.tap(input);
+      await tester.pump();
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+
+      // The keyboard was dismissed by the platform (Android back) while the field kept focus. A tap on
+      // the empty field does not move the caret, but must still ask for the keyboard again.
+      tester.testTextInput.log.clear();
+      await tester.tap(input);
+      await tester.pump();
+      expect(showRequested(), isTrue);
+
+      // Taps on the capsule padding around the one-line text do the same.
+      tester.testTextInput.log.clear();
+      final text = tester.getRect(input);
+      final area = tester.getRect(byKey('composer-input-area'));
+      expect(text.top - area.top, greaterThan(4));
+      await tester.tapAt(Offset(text.center.dx, (area.top + text.top) / 2));
+      await tester.pump();
+      expect(showRequested(), isTrue);
+      await disposeApp(tester, controller);
+    });
+
     testWidgets('opens directly at the latest messages instead of earliest', (tester) async {
       useViewport(tester, logical: kTallViewport);
       final controller = makeController();
