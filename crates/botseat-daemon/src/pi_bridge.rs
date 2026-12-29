@@ -26,7 +26,7 @@ use tracing::{info, warn};
 pub const DEFAULT_PI_BRIDGE_DIR: &str = "/app/pi-model-bridge";
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_SOCKET_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Minimal safe environment variables forwarded to the `pi-model-bridge` child process.
@@ -68,7 +68,7 @@ impl PiModelBridgeConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_PI_BRIDGE_DIR));
+            .unwrap_or_else(resolve_default_pi_bridge_dir);
         let runtime_bin = std::env::var("BOTSEAT_BUN_BIN")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -84,6 +84,20 @@ impl PiModelBridgeConfig {
             runtime_bin,
         }
     }
+}
+
+fn resolve_default_pi_bridge_dir() -> PathBuf {
+    let default_dir = PathBuf::from(DEFAULT_PI_BRIDGE_DIR);
+    if default_dir.join("index.ts").is_file() {
+        return default_dir;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let local_dir = cwd.join("services").join("pi-model-bridge");
+        if local_dir.join("index.ts").is_file() {
+            return local_dir;
+        }
+    }
+    default_dir
 }
 
 /// Active RAII lease preventing `PiModelBridgeSupervisor::reap_if_idle()` from terminating

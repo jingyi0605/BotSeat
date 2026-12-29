@@ -5,7 +5,8 @@
   "type": "module",
   "license": "MIT",
   "dependencies": {
-    "@mariozechner/pi-ai": "0.73.1"
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-coding-agent": "1.12.0"
   },
   "scripts": {
     "start": "bun run index.ts"

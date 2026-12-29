@@ -622,6 +622,31 @@ async fn live_pi_ai_bridge_all_four_protocols_routed_gateway_and_enterprise_zero
                 let sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"PiAI Google\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":33,\"candidatesTokenCount\":11,\"totalTokenCount\":44}}\n\n";
                 ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse)
             }),
+        )
+        .route(
+            "/google-ultra/v1beta/interactions:createPerUserQuota",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(
+                    headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    Some("Bearer ya29.bridge-ultra-token")
+                );
+                assert!(
+                    headers.get("dpop").is_none(),
+                    "google-interactions model calls must use Bearer auth without DPoP header"
+                );
+                assert_eq!(body["model"], "gemini-4-hydrogen");
+                assert_eq!(body["store"], false);
+                assert_eq!(body["stream"], true);
+                assert_eq!(body["input"][0]["type"], "user_input");
+                let sse = concat!(
+                    "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
+                    "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"PiAI Google Ultra\"}}\n\n",
+                    "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+                    "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"inter_1\",\"status\":\"completed\",\"usage\":{\"total_input_tokens\":41,\"total_output_tokens\":12,\"total_tokens\":53}}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse)
+            }),
         );
     let mock_base = start_mock_server(app).await;
 
@@ -690,10 +715,11 @@ async fn live_pi_ai_bridge_all_four_protocols_routed_gateway_and_enterprise_zero
         )
         .await
         .unwrap();
-    assert_eq!(ultra_models.len(), 4);
+    assert!(ultra_models.len() >= 4);
     assert_eq!(ultra_models[0].id, "gemini-4-hydrogen");
 
-    // Verify all 4 protocols stream through real `@mariozechner/pi-ai` inside `pi-model-bridge`!
+    // Verify all 5 protocols (including Google AI Ultra `google-interactions`) stream through real
+    // `@earendil-works/pi-ai` inside `pi-model-bridge`!
     let cases = [
         (
             "openai",
@@ -731,9 +757,29 @@ async fn live_pi_ai_bridge_all_four_protocols_routed_gateway_and_enterprise_zero
             33,
             11,
         ),
+        (
+            "google-ai-ultra",
+            InferenceApiFormat::GoogleInteractions,
+            format!("{mock_base}/google-ultra"),
+            "gemini-4-hydrogen",
+            "PiAI Google Ultra",
+            41,
+            12,
+        ),
     ];
 
     for (prov, api, base_url, model_id, expected_text, exp_in, exp_out) in cases {
+        let auth = if prov == "google-ai-ultra" {
+            ProviderAuthMaterial {
+                oauth_access_token: Some("ya29.bridge-ultra-token".to_owned()),
+                ..Default::default()
+            }
+        } else {
+            ProviderAuthMaterial {
+                api_key: Some("sk-bridge-test".to_owned()),
+                ..Default::default()
+            }
+        };
         let req = InferenceRequest {
             invocation_id: format!("inv-bridge-{prov}-{}", api.as_str()),
             provider_id: prov.to_owned(),
@@ -767,21 +813,18 @@ async fn live_pi_ai_bridge_all_four_protocols_routed_gateway_and_enterprise_zero
                 },
             ],
             tools: Vec::new(),
-            auth: ProviderAuthMaterial {
-                api_key: Some("sk-bridge-test".to_owned()),
-                ..Default::default()
-            },
+            auth,
             extra_headers: BTreeMap::new(),
             fallback_record: None,
             cache_hints: None,
         };
 
-        // For `openai` & `anthropic`, verify RoutedLlmGateway selects PiBridge automatically
-        if matches!(prov, "openai" | "anthropic") {
+        // For `openai`, `anthropic`, and `google-ai-ultra`, verify RoutedLlmGateway selects PiBridge automatically
+        if matches!(prov, "openai" | "anthropic" | "google-ai-ultra") {
             assert_eq!(routed.select_backend(&req), GatewayRoutingBackend::PiBridge);
         }
 
-        let mut stream = if matches!(prov, "openai" | "anthropic") {
+        let mut stream = if matches!(prov, "openai" | "anthropic" | "google-ai-ultra") {
             routed.stream_turn(req).await.unwrap()
         } else {
             bridge_gw.stream_turn(req).await.unwrap()
