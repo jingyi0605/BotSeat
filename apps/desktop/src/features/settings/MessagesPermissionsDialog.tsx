@@ -186,7 +186,7 @@ export function MessagesPermissionsDialog({
       <div className="space-y-3" data-testid="messages-permissions-dialog">
         <div className="flex items-start gap-2.5 text-body-sm text-[var(--text-secondary)]">
           <MessageCircle
-            className="w-5 h-5 shrink-0 text-emerald-500 mt-0.5"
+            className="w-5 h-5 shrink-0 text-[var(--status-success-dot)] mt-0.5"
             strokeWidth={2}
             aria-hidden
           />
@@ -231,7 +231,7 @@ export function MessagesPermissionsDialog({
                   </div>
                 </div>
                 {state === "granted" ? (
-                  <span className="inline-flex items-center gap-1 text-caption text-emerald-600 dark:text-emerald-400 shrink-0">
+                  <span className="inline-flex items-center gap-1 text-caption text-[var(--status-success-fg)] shrink-0">
                     <Check className="w-3.5 h-3.5" strokeWidth={2.25} aria-hidden />
                     {isZh ? "已允许" : "Done"}
                   </span>

@@ -170,37 +170,37 @@ export function StorageSection({
         id: "bot_data",
         labelKey: "storageCatBotData",
         bytes: botDataBytes,
-        colorClass: "bg-[#3b82f6]",
+        colorClass: "bg-[var(--status-info-dot)]",
       },
       {
         id: "attachments",
         labelKey: "storageCatAttachments",
         bytes: attachmentsBytes,
-        colorClass: "bg-[#10b981]",
+        colorClass: "bg-[var(--status-success-dot)]",
       },
       {
         id: "logs",
         labelKey: "storageCatLogs",
         bytes: logsBytes,
-        colorClass: "bg-[#f59e0b]",
+        colorClass: "bg-[var(--status-warning-dot)]",
       },
       {
         id: "database_other",
         labelKey: "storageCatDatabaseOther",
         bytes: databaseOtherBytes,
-        colorClass: "bg-[#8b5cf6]",
+        colorClass: "bg-[var(--status-enterprise-dot)]",
       },
       {
         id: "models_and_plugins",
         labelKey: "storageCatModelsPlugins",
         bytes: modelsPluginsBytes,
-        colorClass: "bg-[#06b6d4]",
+        colorClass: "bg-[var(--accent)]",
       },
       {
         id: "runtime_and_cache",
         labelKey: "storageCatRuntimeCache",
         bytes: runtimeAndCacheBytes,
-        colorClass: "bg-[#64748b]",
+        colorClass: "bg-[var(--text-tertiary)]",
       },
     ];
   }, [serverSummary, desktopSummary]);
@@ -528,7 +528,7 @@ export function StorageSection({
           <SettingsRow
             title={
               <span className="inline-flex items-center gap-1.5">
-                <Bot className="size-3.5 text-[#3b82f6]" strokeWidth={1.75} />
+                <Bot className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
                 <span>{t("storageCatBotData")}</span>
               </span>
             }
@@ -618,7 +618,7 @@ export function StorageSection({
           <SettingsRow
             title={
               <span className="inline-flex items-center gap-1.5">
-                <FileArchive className="size-3.5 text-[#10b981]" strokeWidth={1.75} />
+                <FileArchive className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
                 <span>{t("storageAttachmentsServerAssets")}</span>
               </span>
             }
@@ -701,7 +701,7 @@ export function StorageSection({
           <SettingsRow
             title={
               <span className="inline-flex items-center gap-1.5">
-                <ScrollText className="size-3.5 text-[#f59e0b]" strokeWidth={1.75} />
+                <ScrollText className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
                 <span>{t("storageLogsServerDb")}</span>
               </span>
             }
@@ -757,7 +757,7 @@ export function StorageSection({
           <SettingsRow
             title={
               <span className="inline-flex items-center gap-1.5">
-                <Database className="size-3.5 text-[#8b5cf6]" strokeWidth={1.75} />
+                <Database className="size-3.5 text-[var(--text-secondary)]" strokeWidth={1.75} />
                 <span>{t("storageCompDatabaseOther")}</span>
               </span>
             }

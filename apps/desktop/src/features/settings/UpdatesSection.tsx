@@ -94,7 +94,7 @@ function ConfirmButton({
       aria-label={confirming ? t("serverUpdConfirmAria", { label }) : label}
       className={cn(
         settingsSecondaryButton,
-        confirming && "bg-red-500/15 text-red-600 [[data-theme=dark]_&]:bg-red-500/20 [[data-theme=dark]_&]:text-red-400",
+        confirming && "bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]",
       )}
       data-confirming={confirming || undefined}
       disabled={pending || disabled}
@@ -482,14 +482,15 @@ export function UpdatesSection({
   return (
     <div className="@container" data-testid="settings-updates-panel">
       {mismatchMessage ? (
-        <div
-          className="mb-6 flex items-start gap-2 rounded-xl border border-amber-500/20 bg-amber-500/10 px-3.5 py-3 text-[12.5px] text-amber-950 [[data-theme=dark]_&]:text-amber-100"
+        <Banner
+          tone="warning"
           role="alert"
+          icon={<TriangleAlert className="size-4" />}
+          className="mb-6 text-[12.5px]"
           data-testid="settings-updates-mismatch"
         >
-          <TriangleAlert className="mt-0.5 size-4 shrink-0" />
-          <span>{mismatchMessage}</span>
-        </div>
+          {mismatchMessage}
+        </Banner>
       ) : null}
 
       {compatibility === "update-recommended" && !isHostedWeb ? (
@@ -692,14 +693,16 @@ export function UpdatesSection({
             <div
               className={cn(
                 "mt-3 border-t pt-3",
-                progress.rollingBack ? "border-amber-500/20" : "border-[var(--border-hairline)]",
+                progress.rollingBack
+                  ? "border-[color-mix(in_srgb,var(--status-warning-dot)_28%,var(--border-hairline))]"
+                  : "border-[var(--border-hairline)]",
               )}
               data-server-update-progress=""
               data-testid="server-update-progress"
               aria-live="polite"
             >
               <div className="mb-2.5 flex items-center justify-between gap-3 text-[11px] font-medium text-[var(--text-secondary)]">
-                <span className={progress.rollingBack ? "text-amber-600" : "bs-update-card-accent"}>
+                <span className={progress.rollingBack ? "text-[var(--status-warning-fg)]" : "bs-update-card-accent"}>
                   {progress.rollingBack
                     ? t("serverUpdRecovering")
                     : progress.step === null
@@ -719,8 +722,8 @@ export function UpdatesSection({
                     className={cn(
                       "h-1 flex-1 rounded-full",
                       progress.step !== null && index <= progress.step
-                        ? "bg-blue-500"
-                        : "bg-black/[0.08] [[data-theme=dark]_&]:bg-white/10",
+                        ? "bg-[var(--accent)]"
+                        : "bg-[var(--border-hairline)]",
                       progress.step === index && "animate-pulse motion-reduce:animate-none",
                     )}
                   />
@@ -730,7 +733,7 @@ export function UpdatesSection({
                 <LoaderCircle
                   className={cn(
                     "size-3.5 shrink-0 animate-spin motion-reduce:animate-none",
-                    progress.rollingBack ? "text-amber-600" : "text-blue-500",
+                    progress.rollingBack ? "text-[var(--status-warning-fg)]" : "text-[var(--accent-text)]",
                   )}
                 />
                 {serverReconnecting ? t("serverUpdReconnectingTitle") : progress.title}
@@ -756,7 +759,7 @@ export function UpdatesSection({
                       )}
                     >
                       {index < (progress.step ?? 0) ? (
-                        <Check className="size-3 text-emerald-600" />
+                        <Check className="size-3 text-[var(--status-success-fg)]" />
                       ) : (
                         <span className="size-1.5 rounded-full bg-current opacity-40" />
                       )}
