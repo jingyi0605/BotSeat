@@ -2175,32 +2175,54 @@
     position: absolute;
     z-index: 2;
     border-radius: 9999px;
-    background: var(--status-success-dot);
-    box-shadow: 0 0 0 2px var(--bg-window);
     pointer-events: none;
   }
+  .bs-working-dot::before,
+  .bs-working-dot::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+  }
+  .bs-working-dot::before {
+    background: color-mix(in srgb, var(--status-success-dot) 68%, transparent);
+    opacity: 0;
+    animation: bs-working-halo 2.2s var(--ease-standard) infinite;
+  }
+  .bs-working-dot::after {
+    background: radial-gradient(
+      circle at 34% 30%,
+      color-mix(in srgb, #ffffff 42%, var(--status-success-dot)) 0%,
+      var(--status-success-dot) 58%,
+      color-mix(in srgb, #000000 18%, var(--status-success-dot)) 100%
+    );
+    box-shadow:
+      inset 0 0.5px 0.75px rgba(255, 255, 255, 0.55),
+      0 1px 2.5px rgba(0, 0, 0, 0.28),
+      0 0 8px color-mix(in srgb, var(--status-success-dot) 56%, transparent);
+  }
+  [data-window-inactive="true"] .bs-working-dot::before {
+    animation-play-state: paused;
+    opacity: 0;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bs-working-dot::before {
+      animation: none;
+      opacity: 0;
+    }
+  }
   .bs-working-dot[data-size="md"] {
-    right: 1px;
+    left: 1px;
     bottom: 1px;
     width: 8px;
     height: 8px;
   }
-  .bs-working-dot[data-size="md"][data-corner="bl"] {
-    right: auto;
-    left: 0px;
-    bottom: 0px;
-  }
   .bs-working-dot[data-size="pin"] {
-    right: 2px;
+    left: 2px;
     bottom: 2px;
     width: 10px;
     height: 10px;
-    box-shadow: 0 0 0 2.5px var(--bg-window);
-  }
-  .bs-working-dot[data-size="pin"][data-corner="bl"] {
-    right: auto;
-    left: 1px;
-    bottom: 1px;
   }
 
   /* Unread count pinned to the avatar's bottom-right corner (replaces the crown while unread). */
@@ -4315,6 +4337,18 @@
 @keyframes bs-spin {
   to {
     transform: rotate(360deg);
+  }
+}
+
+@keyframes bs-working-halo {
+  0% {
+    transform: scale(1);
+    opacity: 0.56;
+  }
+  75%,
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
   }
 }
 
