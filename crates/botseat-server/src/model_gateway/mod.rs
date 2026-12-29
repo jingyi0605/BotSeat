@@ -193,6 +193,10 @@ pub fn mount_model_gateway_routes(router: Router<AppState>) -> Router<AppState> 
                 .put(image_generation::put_image_generation_settings),
         )
         .route(
+            "/api/server-settings/image-generation/models",
+            get(image_generation::list_image_generation_models),
+        )
+        .route(
             "/api/server-settings/image-generation/test",
             post(image_generation::test_image_generation),
         )

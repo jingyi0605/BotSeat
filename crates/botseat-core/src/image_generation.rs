@@ -21,15 +21,50 @@ pub struct ImageModelRef {
     pub model_id: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageGenerationSettings {
+    pub enabled: bool,
     pub model: Option<ImageModelRef>,
     pub edit_model: Option<ImageModelRef>,
     pub max_calls_per_turn: Option<i32>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawImageGenerationSettings {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    model: Option<ImageModelRef>,
+    #[serde(default)]
+    edit_model: Option<ImageModelRef>,
+    #[serde(default)]
+    max_calls_per_turn: Option<i32>,
+}
+
+impl<'de> Deserialize<'de> for ImageGenerationSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawImageGenerationSettings::deserialize(deserializer)?;
+        let enabled = raw.enabled.unwrap_or_else(|| raw.model.is_some());
+        Ok(Self {
+            enabled,
+            model: raw.model,
+            edit_model: raw.edit_model,
+            max_calls_per_turn: raw.max_calls_per_turn,
+        })
+    }
+}
+
 impl ImageGenerationSettings {
+    /// True when image generation is both enabled and has a configured generation model.
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.model.is_some()
+    }
+
     /// Effective edit model inherits `model` when `edit_model` is unset.
     pub fn effective_edit_model(&self) -> Option<&ImageModelRef> {
         self.edit_model.as_ref().or(self.model.as_ref())
@@ -216,6 +251,7 @@ mod tests {
         assert_eq!(detect_image_magic(b"<svg></svg>"), None);
 
         let mut cfg = ImageGenerationSettings {
+            enabled: true,
             model: Some(ImageModelRef {
                 provider_id: "openai".to_owned(),
                 model_id: "gpt-image-1".to_owned(),
@@ -224,7 +260,29 @@ mod tests {
             max_calls_per_turn: Some(5),
         };
         assert!(cfg.validate().is_ok());
+        assert!(cfg.is_active());
         assert_eq!(cfg.effective_edit_model(), cfg.model.as_ref());
+
+        // Legacy JSON without `enabled` infers `enabled = model.is_some()`.
+        let legacy: ImageGenerationSettings = serde_json::from_str(
+            r#"{"model":{"providerId":"openai","modelId":"gpt-image-1"},"maxCallsPerTurn":4}"#,
+        )
+        .unwrap();
+        assert!(legacy.enabled);
+        assert!(legacy.is_active());
+
+        let legacy_empty: ImageGenerationSettings = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(!legacy_empty.enabled);
+        assert!(!legacy_empty.is_active());
+
+        // Explicit `enabled: false` preserves configured model while deactivating tool.
+        let disabled: ImageGenerationSettings = serde_json::from_str(
+            r#"{"enabled":false,"model":{"providerId":"openai","modelId":"gpt-image-1"}}"#,
+        )
+        .unwrap();
+        assert!(!disabled.enabled);
+        assert!(!disabled.is_active());
+        assert!(disabled.model.is_some());
 
         cfg.model = None;
         cfg.edit_model = Some(ImageModelRef {

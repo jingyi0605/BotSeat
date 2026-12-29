@@ -7,7 +7,8 @@ pub mod tool;
 
 pub use adapters::{
     ImageAdapterKind, ImageAdapterRequest, ImageCandidateModel, ImageGenerationResult,
-    ImageProviderAuth, discover_image_models, generate_or_edit_image, resolve_adapter_kind,
+    ImageProviderAuth, discover_image_models, generate_or_edit_image, is_likely_image_model,
+    parse_openai_image_models_payload, resolve_adapter_kind,
 };
 pub use input_images::{ValidatedInputImage, read_validated_input_images};
 pub use tool::{
