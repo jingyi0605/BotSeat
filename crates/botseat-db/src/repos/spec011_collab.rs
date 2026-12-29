@@ -508,8 +508,10 @@ impl Spec011CollabRepo {
                                 | "verified_accepted"
                         )) =>
             {
-                let bumped = current.acceptance_lock_version + 1;
-                let lock = hub_lock_version.map(|v| v.max(bumped)).unwrap_or(bumped);
+                let lock = match hub_lock_version {
+                    Some(v) => v.max(current.acceptance_lock_version),
+                    None => current.acceptance_lock_version + 1,
+                };
                 (target.to_owned(), lock)
             }
             Some(_) => {
