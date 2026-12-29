@@ -1,6 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
-import { Monitor, Plus, Smartphone, Trash2 } from "lucide-react";
-import { Banner, Button, IconButton, Modal, Select, Switch, Tooltip } from "../../components/ui";
+import { ChevronDown, Monitor, Smartphone, Trash2 } from "lucide-react";
+import {
+  Banner,
+  Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+  IconButton,
+  Modal,
+  Select,
+  Switch,
+  Tooltip,
+} from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import { BotSeatApiError, type WorkspaceApi } from "../../lib/api-client";
 import type { DesktopHostBridgeStatusView, HostBridge } from "../../lib/host-bridge";
@@ -49,16 +61,6 @@ const SANDBOX_LABEL: Record<SandboxMode, AppMessageKey | string> = {
 type ConnectionState = "checking" | "ok" | "degraded" | "error" | "unknown";
 type LoadState = "loading" | "ready" | "error";
 
-/** Bridge addresses must be absolute http(s) URLs. */
-function isHttpUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 function errorMessage(err: unknown): string {
   return describeHostError(err).message || String(err);
 }
@@ -106,7 +108,7 @@ export function ServerSection({
   const [sandboxSaving, setSandboxSaving] = useState(false);
   const [sandboxError, setSandboxError] = useState<string | null>(null);
 
-  // Enrolled devices & manual bridge address
+  // Enrolled devices
   const [machines, setMachines] = useState<HostMachinePublicView[]>([]);
   const [machinesState, setMachinesState] = useState<LoadState>("loading");
   const [machinesBusy, setMachinesBusy] = useState(false);
@@ -115,11 +117,6 @@ export function ServerSection({
   const [localBridgeStatus, setLocalBridgeStatus] = useState<DesktopHostBridgeStatusView | null>(
     null,
   );
-  const [manualBridgeOpen, setManualBridgeOpen] = useState(false);
-  const [manualBridgeDraft, setManualBridgeDraft] = useState("");
-  const [manualBridgeBusy, setManualBridgeBusy] = useState(false);
-  const [manualBridgeError, setManualBridgeError] = useState<string | null>(null);
-  const [manualBridgeSaved, setManualBridgeSaved] = useState(false);
   const [uninstalled, setUninstalled] = useState<"keep-data" | "purge" | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
@@ -213,13 +210,6 @@ export function ServerSection({
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, [checkConnection]);
-
-  // "Added." is a transient confirmation shown after the form collapses.
-  useEffect(() => {
-    if (!manualBridgeSaved) return;
-    const timer = window.setTimeout(() => setManualBridgeSaved(false), 4000);
-    return () => window.clearTimeout(timer);
-  }, [manualBridgeSaved]);
 
   const runMachineAction = (action: () => Promise<unknown>) => {
     setMachinesBusy(true);
@@ -460,44 +450,35 @@ export function ServerSection({
       <section data-testid="settings-server-devices">
         <SectionLabel
           action={
-            <div className="flex items-center gap-1.5">
-              {machines.some((m) => !m.connected) ? (
-                <>
+            machines.some((m) => !m.connected) ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
                   <Button
                     variant="ghost"
                     size="xs"
+                    rightIcon={<ChevronDown strokeWidth={1.75} />}
                     disabled={machinesBusy || !api?.cleanupMachines}
-                    onClick={() => runMachineAction(() => api!.cleanupMachines!("duplicates"))}
+                    data-testid="settings-server-devices-cleanup"
+                  >
+                    {t("settingsServerDevicesCleanupBtn")}
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-[160px]">
+                  <DropdownMenuItem
+                    disabled={machinesBusy || !api?.cleanupMachines}
+                    onSelect={() => runMachineAction(() => api!.cleanupMachines!("duplicates"))}
                   >
                     {t("settingsServerDevicesRemoveDuplicates")}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="xs"
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
                     disabled={machinesBusy || !api?.cleanupMachines}
-                    onClick={() => runMachineAction(() => api!.cleanupMachines!("offline"))}
+                    onSelect={() => runMachineAction(() => api!.cleanupMachines!("offline"))}
                   >
                     {t("settingsServerDevicesRemoveOffline")}
-                  </Button>
-                </>
-              ) : null}
-              {api?.registerManualMachine ? (
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  leftIcon={<Plus strokeWidth={1.75} />}
-                  aria-expanded={manualBridgeOpen}
-                  data-testid="settings-server-manual-add"
-                  onClick={() => {
-                    setManualBridgeOpen((v) => !v);
-                    setManualBridgeError(null);
-                    setManualBridgeSaved(false);
-                  }}
-                >
-                  {t("settingsServerManualAddBtn")}
-                </Button>
-              ) : null}
-            </div>
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : undefined
           }
         >
           {t("settingsServerDevicesSection")}
@@ -599,91 +580,6 @@ export function ServerSection({
               );
             })
           )}
-          {manualBridgeOpen && api?.registerManualMachine ? (
-            <SettingsRow
-              stackControl
-              anchor="manual-bridge"
-              title={t("settingsServerManualBridgeTitle")}
-              tip={t("settingsServerManualBridgeDesc")}
-              description={
-                manualBridgeError ? (
-                  <span role="alert" className="text-[var(--status-danger-fg)]">
-                    {manualBridgeError}
-                  </span>
-                ) : undefined
-              }
-              control={
-                <form
-                  noValidate
-                  className="flex items-center gap-1.5"
-                  data-testid="settings-server-manual-form"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const trimmed = manualBridgeDraft.trim();
-                    if (!trimmed || !api?.registerManualMachine || manualBridgeBusy) return;
-                    if (!isHttpUrl(trimmed)) {
-                      setManualBridgeError(t("settingsServerManualBridgeInvalid"));
-                      return;
-                    }
-                    setManualBridgeBusy(true);
-                    setManualBridgeError(null);
-                    setManualBridgeSaved(false);
-                    void api
-                      .registerManualMachine(trimmed)
-                      .then(() => {
-                        setManualBridgeDraft("");
-                        setManualBridgeOpen(false);
-                        setManualBridgeSaved(true);
-                        return loadMachines();
-                      })
-                      .catch((err) => setManualBridgeError(errorMessage(err)))
-                      .finally(() => setManualBridgeBusy(false));
-                  }}
-                >
-                  <input
-                    aria-label={t("settingsServerManualBridgeTitle")}
-                    type="url"
-                    autoFocus
-                    value={manualBridgeDraft}
-                    onChange={(e) => {
-                      setManualBridgeDraft(e.target.value);
-                      setManualBridgeError(null);
-                      setManualBridgeSaved(false);
-                    }}
-                    placeholder="http://computer.local:port"
-                    className="bs-settings-input w-[220px]"
-                  />
-                  <Button
-                    type="submit"
-                    variant="secondary"
-                    size="xs"
-                    loading={manualBridgeBusy}
-                    disabled={!manualBridgeDraft.trim()}
-                  >
-                    {t("settingsServerManualAddSubmit")}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => {
-                      setManualBridgeOpen(false);
-                      setManualBridgeDraft("");
-                      setManualBridgeError(null);
-                      setManualBridgeSaved(false);
-                    }}
-                  >
-                    {t("cancel")}
-                  </Button>
-                </form>
-              }
-            />
-          ) : null}
-          {manualBridgeSaved && !manualBridgeOpen ? (
-            <div role="status" className="py-2.5 text-[12px] text-[var(--status-success-fg)]">
-              {t("settingsServerManualAdded")}
-            </div>
-          ) : null}
           {machinesError && machinesState !== "error" ? (
             <div className="pb-3">
               <Banner tone="danger">{machinesError}</Banner>

@@ -1976,10 +1976,9 @@ export const ZH_CN = {
   settingsServerHostGaugesTitle: "宿主机 CPU / 内存 / 磁盘仪表",
   settingsServerDevicesSection: "设备管理",
   settingsServerDevicesEmpty: "暂无已接入的桌面或移动设备。",
+  settingsServerDevicesCleanupBtn: "清理设备",
   settingsServerDevicesRemoveOffline: "清理离线设备",
   settingsServerDevicesRemoveDuplicates: "清理重复设备",
-  settingsServerManualBridgeTitle: "电脑桥接地址",
-  settingsServerManualBridgeDesc: "填写另一台电脑上 BotSeat 桥接服务的地址，把它添加为可用设备。",
 
   // Providers (Search & Fetch) Settings
   settingsProvidersIntro: "配置机器人用于网页搜索与网页抓取的外部服务及容灾调度策略。",
@@ -3295,10 +3294,6 @@ export const ZH_CN = {
   settingsServerDeviceDeleteDesc: "移除后，这台设备需要重新连接才能继续使用。",
   settingsServerDeviceDeleteBtn: "移除",
   settingsServerDeviceDeleteLabel: "移除设备",
-  settingsServerManualAddBtn: "手动添加",
-  settingsServerManualAddSubmit: "添加",
-  settingsServerManualAdded: "已添加。",
-  settingsServerManualBridgeInvalid: "请输入以 http:// 或 https:// 开头的完整地址。",
   settingsServerUninstalledKeepData: "已移除本机 BotSeat 服务，数据已保留。",
   settingsServerUninstalledPurge: "已彻底删除本机 BotSeat 服务及其数据。",
   settingsServerUninstalledHint: "当前连接的服务器已不可用。可通过“切换服务器”连接其他服务器，或在这台电脑重新部署。",

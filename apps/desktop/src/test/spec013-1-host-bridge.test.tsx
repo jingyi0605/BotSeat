@@ -62,36 +62,21 @@ describe("Spec 013.1 desktop host bridge settings UI", () => {
     subSpy.mockRestore();
   });
 
-  it("submits manual bridge address in ServerSection and reloads machines", async () => {
-    const registerManualMachine = vi.fn().mockResolvedValue({
-      machineId: "22222222-2222-2222-2222-222222222222",
-      label: "Lab Mac",
-      deviceKind: "desktop",
-      transport: "bridge",
-      bridgeUrl: "http://192.168.1.50:9100",
-      connected: true,
-      enabled: true,
-      lastSeenAt: new Date().toISOString(),
-    });
-    const listMachines = vi
-      .fn()
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([
-        {
-          machineId: "22222222-2222-2222-2222-222222222222",
-          label: "Lab Mac",
-          deviceKind: "desktop",
-          transport: "bridge",
-          bridgeUrl: "http://192.168.1.50:9100",
-          connected: true,
-          enabled: true,
-          lastSeenAt: new Date().toISOString(),
-        },
-      ]);
+  it("renders enrolled relay devices in ServerSection without manual bridge add UI", async () => {
+    const listMachines = vi.fn().mockResolvedValue([
+      {
+        machineId: "22222222-2222-2222-2222-222222222222",
+        label: "Lab Mac",
+        deviceKind: "desktop",
+        transport: "relay",
+        connected: true,
+        enabled: true,
+        lastSeenAt: new Date().toISOString(),
+      },
+    ]);
 
     const api = {
       listMachines,
-      registerManualMachine,
     } as unknown as WorkspaceApi;
 
     const fakeBridge = {
@@ -115,17 +100,8 @@ describe("Spec 013.1 desktop host bridge settings UI", () => {
       </TooltipProvider>,
     );
 
-    // Manual bridge registration is a secondary "Add manually" action under Devices.
-    fireEvent.click(screen.getByRole("button", { name: "手动添加" }));
-    const input = screen.getByLabelText("电脑桥接地址") as HTMLInputElement;
-    expect(input.disabled).toBe(false);
-    fireEvent.change(input, { target: { value: "http://192.168.1.50:9100" } });
-    fireEvent.submit(input.closest("form")!);
-
-    await waitFor(() =>
-      expect(registerManualMachine).toHaveBeenCalledWith("http://192.168.1.50:9100"),
-    );
     await waitFor(() => expect(screen.getByText("Lab Mac")).toBeTruthy());
-    expect(screen.getByText("已添加。")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "手动添加" })).toBeNull();
+    expect(screen.queryByLabelText("电脑桥接地址")).toBeNull();
   });
 });

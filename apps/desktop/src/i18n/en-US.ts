@@ -1989,10 +1989,9 @@ export const EN_US: Record<AppMessageKey, string> = {
   settingsServerHostGaugesTitle: "Host CPU / RAM / Disk gauges",
   settingsServerDevicesSection: "Manage devices",
   settingsServerDevicesEmpty: "No enrolled desktop or mobile devices yet.",
+  settingsServerDevicesCleanupBtn: "Clean up devices",
   settingsServerDevicesRemoveOffline: "Remove offline",
   settingsServerDevicesRemoveDuplicates: "Remove duplicates",
-  settingsServerManualBridgeTitle: "Computer bridge address",
-  settingsServerManualBridgeDesc: "Enter the address of the BotSeat bridge on another computer to add it as a device.",
 
   // Providers (Search & Fetch) Settings
   settingsProvidersIntro: "Configure web search and page fetch services with failover or round-robin scheduling.",
@@ -3308,10 +3307,6 @@ export const EN_US: Record<AppMessageKey, string> = {
   settingsServerDeviceDeleteDesc: "The device will need to connect again before it can be used.",
   settingsServerDeviceDeleteBtn: "Remove",
   settingsServerDeviceDeleteLabel: "Remove device",
-  settingsServerManualAddBtn: "Add manually",
-  settingsServerManualAddSubmit: "Add",
-  settingsServerManualAdded: "Added.",
-  settingsServerManualBridgeInvalid: "Enter a full address starting with http:// or https://.",
   settingsServerUninstalledKeepData: "BotSeat was removed from this computer. Your data was kept.",
   settingsServerUninstalledPurge: "BotSeat and its data were removed from this computer.",
   settingsServerUninstalledHint: "The server you were connected to is no longer available. Use Switch Server to connect to another server or redeploy on this computer.",
