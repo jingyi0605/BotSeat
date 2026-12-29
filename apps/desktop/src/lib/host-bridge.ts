@@ -1003,6 +1003,13 @@ export interface HostBridge {
   subscribeFnDictation?(cb: (pressed: boolean) => void): () => void;
   hostLocationFix?(): Promise<HostLocationFix | null>;
   saveToDownloads?(fileName: string, bytesBase64: string): Promise<{ path: string } | null>;
+  // Spec 022 — Desktop local component storage inspection & cleanup
+  getDesktopStorageSummary?(
+    includeLocalStack?: boolean,
+  ): Promise<import("./types").DesktopStorageSummaryView | null>;
+  cleanupDesktopStorage?(
+    request: import("./types").DesktopStorageCleanupRequest,
+  ): Promise<import("./types").DesktopStorageCleanupReport | null>;
 }
 
 export const hostBridge: HostBridge = {
@@ -2109,5 +2116,23 @@ export const hostBridge: HostBridge = {
   async hostLocationFix(): Promise<HostLocationFix | null> {
     if (!isTauriDesktop()) return null;
     return invoke<HostLocationFix>("host_location_fix");
+  },
+
+  async getDesktopStorageSummary(
+    includeLocalStack = false,
+  ): Promise<import("./types").DesktopStorageSummaryView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<import("./types").DesktopStorageSummaryView>("desktop_storage_summary", {
+      includeLocalStack,
+    });
+  },
+
+  async cleanupDesktopStorage(
+    request: import("./types").DesktopStorageCleanupRequest,
+  ): Promise<import("./types").DesktopStorageCleanupReport | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<import("./types").DesktopStorageCleanupReport>("desktop_storage_cleanup", {
+      request,
+    });
   },
 };

@@ -23,6 +23,7 @@ import { KeyboardSection } from "./KeyboardSection";
 import { EnterpriseUsageSection, ModelSection } from "./ModelSection";
 import { ProvidersSection } from "./ProvidersAndToolsSection";
 import { ServerSection } from "./ServerSection";
+import { StorageSection } from "./StorageSection";
 import {
   getVisibleSettingsNavItems,
   type SettingsTabId,
@@ -336,6 +337,17 @@ export function SettingsView({
                   onNavigateTab={selectTab}
                   onSwitchServer={onSwitchServer}
                   onSignOut={onSignOut}
+                />
+              ) : null}
+
+              {activeTab === "storage" ? (
+                <StorageSection
+                  api={api}
+                  bridge={bridge}
+                  locale={locale}
+                  isEnterprise={isEnterprise}
+                  isHostedWeb={isHostedWeb}
+                  serverUrl={serverUrl}
                 />
               ) : null}
 

@@ -3263,3 +3263,149 @@ export interface TaskConfiguration {
   graphicalAvailable?: boolean;
   disabledToolIdentifiers?: string[];
 }
+
+// ============================================================================
+// Spec 022 — Storage Management (`/api/v0/storage/*` & Desktop Tauri storage)
+// ============================================================================
+
+export interface StorageBreakdownItem {
+  key: string;
+  bytes: number;
+  itemCount: number;
+}
+
+export interface StorageCategoryView {
+  id: string;
+  bytes: number;
+  itemCount: number;
+  cleanable: boolean;
+  breakdown: StorageBreakdownItem[];
+}
+
+export interface BotStorageItem {
+  botId: string;
+  name: string;
+  messageCount: number;
+  runCount: number;
+  memoryCount: number;
+  attachmentCount: number;
+  attachmentBytes: number;
+  estimatedBytes: number;
+}
+
+export interface AttachmentsStorageSummary {
+  totalAssetCount: number;
+  totalAssetBytes: number;
+  orphanAssetCount: number;
+  orphanAssetBytes: number;
+  chatAttachmentCount: number;
+  chatAttachmentBytes: number;
+  pluginMediaCount: number;
+  pluginMediaBytes: number;
+  tempUploadBytes: number;
+}
+
+export interface LogsStorageSummary {
+  eventCount: number;
+  finishedJobCount: number;
+  pluginLogCount: number;
+  routineExecutionCount: number;
+  totalBytes: number;
+}
+
+export interface StorageSummaryView {
+  generatedAt: string;
+  totalBytes: number;
+  databaseTotalBytes: number;
+  categories: StorageCategoryView[];
+  bots: BotStorageItem[];
+  attachmentsSummary: AttachmentsStorageSummary;
+  logsSummary: LogsStorageSummary;
+}
+
+export interface CleanupStorageBotsRequest {
+  botIds?: string[];
+  allBots?: boolean;
+  includeMemories?: boolean;
+}
+
+export interface CleanupStorageBotsResponse {
+  ok: boolean;
+  cleanedBotCount: number;
+  deletedMessages: number;
+  deletedRuns: number;
+  cancelledRuns: number;
+  deletedMemories: number;
+  resetContextSessions: number;
+}
+
+export type AttachmentCleanupScope = "orphans_only" | "chat_attachments";
+
+export interface CleanupStorageAttachmentsRequest {
+  scope: AttachmentCleanupScope;
+  olderThanDays?: number | null;
+}
+
+export interface CleanupStorageAttachmentsResponse {
+  ok: boolean;
+  scope: string;
+  clearedMessageCount: number;
+  deletedLibraryEntries: number;
+  deletedAssets: number;
+  deletedTempFiles: number;
+  deletedPluginMediaFiles: number;
+  freedBytes: number;
+}
+
+export interface CleanupStorageLogsRequest {
+  retainDays?: number | null;
+}
+
+export interface CleanupStorageLogsResponse {
+  ok: boolean;
+  retainDays: number | null;
+  deletedEvents: number;
+  deletedJobs: number;
+  deletedOutboxDeliveries: number;
+  deletedIdempotencyKeys: number;
+  deletedPluginLogs: number;
+  deletedRoutineExecutions: number;
+  deletedCollabEvents: number;
+  totalDeletedRows: number;
+}
+
+export interface LocalDirMetric {
+  bytes: number;
+  fileCount: number;
+}
+
+export interface DesktopStorageSummaryView {
+  attachmentPreviewCache: LocalDirMetric;
+  faviconCache: LocalDirMetric;
+  otherClientCache: LocalDirMetric;
+  draftAndStaging: LocalDirMetric;
+  clientLogs: LocalDirMetric;
+  localInstalled: boolean;
+  localInstallDir: string | null;
+  localServiceLogs: LocalDirMetric;
+  localBackups: LocalDirMetric;
+  localRuntime: LocalDirMetric;
+  localEngine: LocalDirMetric;
+  totalBytes: number;
+}
+
+export type DesktopStorageCleanupScope = "attachment_cache" | "logs" | "client_cache";
+
+export interface DesktopStorageCleanupRequest {
+  scope: DesktopStorageCleanupScope;
+  retainDays?: number | null;
+  includeLocalStack?: boolean;
+}
+
+export interface DesktopStorageCleanupReport {
+  ok: boolean;
+  scope: string;
+  deletedFiles: number;
+  truncatedFiles: number;
+  freedBytes: number;
+}

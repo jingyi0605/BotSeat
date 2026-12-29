@@ -4,6 +4,7 @@ import {
   CloudDownload,
   Cpu,
   Globe,
+  HardDrive,
   Keyboard,
   Server,
   Settings,
@@ -22,6 +23,7 @@ export type SettingsTabId =
   | "cloud-computers"
   | "goals"
   | "server"
+  | "storage"
   | "providers"
   | "tools"
   | "updates";
@@ -41,6 +43,7 @@ const ALL_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
   { id: "cloud-computers", labelKey: "settingsTabCloudComputers", icon: Cpu },
   { id: "goals", labelKey: "settingsTabGoals", icon: Target },
   { id: "server", labelKey: "settingsTabServer", icon: Server },
+  { id: "storage", labelKey: "settingsTabStorage", icon: HardDrive },
   { id: "providers", labelKey: "settingsTabProviders", icon: Globe },
   { id: "tools", labelKey: "settingsTabTools", icon: Wrench },
   { id: "updates", labelKey: "settingsTabUpdates", icon: CloudDownload },
@@ -65,7 +68,7 @@ export function getVisibleSettingsTabs(params: {
   } else {
     tabs.push("model");
   }
-  tabs.push("voice", "cloud-computers", "goals", "server");
+  tabs.push("voice", "cloud-computers", "goals", "server", "storage");
   if (!params.isEnterprise) {
     tabs.push("providers");
   }
@@ -87,6 +90,8 @@ export function resolveDeepLinkTab(section?: string | null): SettingsTabId {
     case "remote-access":
     case "server":
       return "server";
+    case "storage":
+      return "storage";
     case "updates":
       return "updates";
     case "shortcuts":
