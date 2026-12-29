@@ -173,6 +173,38 @@ void main() {
       expect(find.byKey(const ValueKey<String>('spatial-depth-recede')), findsNothing);
     });
 
+    testWidgets('receding page is snapshotted only while the recede animates', (tester) async {
+      usePhoneViewport(tester);
+      await tester.pumpWidget(glassTestApp(
+        home: Builder(
+          builder: (context) => Center(
+            child: PrimaryActionPill(
+              label: 'open',
+              onPressed: () => showLiquidGlassSheet<void>(
+                context: context,
+                builder: (_) => const Center(child: Text('sheet body')),
+              ),
+            ),
+          ),
+        ),
+      ));
+      await tester.tap(find.text('open'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      SnapshotWidget snapshot() => tester.widget<SnapshotWidget>(
+            find.descendant(
+              of: find.byKey(const ValueKey<String>('spatial-depth-recede')),
+              matching: find.byType(SnapshotWidget),
+            ),
+          );
+      // Mid-recede: the page below is drawn from a snapshot (no per-scale glyph re-rasterisation).
+      expect(_scaleOf(tester, const ValueKey<String>('spatial-depth-recede')), lessThan(1));
+      expect(snapshot().controller.allowSnapshotting, isTrue);
+      // Settled under the open sheet: the live page is painted again.
+      await tester.pumpAndSettle();
+      expect(snapshot().controller.allowSnapshotting, isFalse);
+    });
+
     testWidgets('tapping the scrim dismisses', (tester) async {
       usePhoneViewport(tester);
       await tester.pumpWidget(glassTestApp(

@@ -67,7 +67,9 @@ class SpatialDepthTransition extends StatelessWidget {
             child: Stack(
               fit: StackFit.passthrough,
               children: <Widget>[
-                child!,
+                // While the recede animates, paint the page from a raster snapshot: scaling live text
+                // makes Impeller rasterize every glyph again at each intermediate scale.
+                if (depthScale) _RecedeSnapshot(animation: secondary, child: child!) else child!,
                 Positioned.fill(
                   child: IgnorePointer(
                     child: ColoredBox(color: Color.fromRGBO(0, 0, 0, (theme.isDark ? 0.28 : 0.14) * t)),
@@ -79,6 +81,56 @@ class SpatialDepthTransition extends StatelessWidget {
         );
       },
     );
+  }
+}
+
+/// Snapshots [child] into an image while [animation] is running, so the depth recede scales a
+/// bitmap instead of re-rendering the live page (and its text) at every frame. When the animation
+/// settles (e.g. a sheet stays open over a receded page) the live page is painted again.
+class _RecedeSnapshot extends StatefulWidget {
+  const _RecedeSnapshot({required this.animation, required this.child});
+
+  final Animation<double> animation;
+  final Widget child;
+
+  @override
+  State<_RecedeSnapshot> createState() => _RecedeSnapshotState();
+}
+
+class _RecedeSnapshotState extends State<_RecedeSnapshot> {
+  final SnapshotController _snapshot = SnapshotController();
+
+  @override
+  void initState() {
+    super.initState();
+    widget.animation.addStatusListener(_onStatus);
+    _onStatus(widget.animation.status);
+  }
+
+  @override
+  void didUpdateWidget(_RecedeSnapshot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      oldWidget.animation.removeStatusListener(_onStatus);
+      widget.animation.addStatusListener(_onStatus);
+      _onStatus(widget.animation.status);
+    }
+  }
+
+  void _onStatus(AnimationStatus status) {
+    _snapshot.allowSnapshotting = status.isAnimating;
+  }
+
+  @override
+  void dispose() {
+    widget.animation.removeStatusListener(_onStatus);
+    _snapshot.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SnapshotWidget(controller: _snapshot, mode: SnapshotMode.permissive, child: widget.child);
   }
 }
 
