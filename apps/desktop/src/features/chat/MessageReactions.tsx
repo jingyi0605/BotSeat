@@ -70,6 +70,7 @@ export function isReactionSupportedForMessage(msg: ChatMessage): boolean {
   const meta = msg.metadata;
   if (!meta) return true;
   if (meta.event === "identity-changed") return false;
+  if (meta.type === "event" || meta.type === "outcome-card" || meta.outcomeCard) return false;
   if (meta.goalNotification || meta.outcomeNotification) return false;
   if (meta.kind === "goal_notification" || meta.kind === "system_notification") return false;
   return true;

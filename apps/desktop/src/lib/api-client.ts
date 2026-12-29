@@ -224,8 +224,13 @@ function asOptionalRecord(val: unknown): Record<string, unknown> | null {
 export function mapMetadataToReplyTo(
   meta: Record<string, unknown> | null,
 ): ChatMessage["replyTo"] {
-  const rawId = meta?.replyToMessageId;
-  if (typeof rawId !== "string" || rawId.trim().length === 0) return null;
+  const rawId =
+    typeof meta?.replyToMessageId === "string" && meta.replyToMessageId.trim().length > 0
+      ? meta.replyToMessageId
+      : typeof meta?.replyTo === "string" && meta.replyTo.trim().length > 0
+        ? meta.replyTo
+        : null;
+  if (!rawId) return null;
   const snapshot =
     meta?.replyPreview && typeof meta.replyPreview === "object"
       ? (meta.replyPreview as Partial<ReplyQuoteSnapshot>)
@@ -264,7 +269,7 @@ export function mapMetadataToInteractiveCard(
   senderKind: ChatMessage["senderKind"],
   senderBotId: string | null,
 ): ChatInteractiveCard | undefined {
-  if (senderKind !== "bot" || !meta) return undefined;
+  if (!meta) return undefined;
   const metaType =
     typeof meta.type === "string"
       ? meta.type
@@ -275,18 +280,78 @@ export function mapMetadataToInteractiveCard(
           : null;
   if (!metaType) return undefined;
 
-  if (metaType === "question") {
+  if (metaType === "outcome-card" && (senderKind === "bot" || senderKind === "system")) {
+    const oc = asOptionalRecord(meta.outcomeCard);
+    if (!oc) return undefined;
+    return {
+      kind: "outcome_card",
+      cardId: messageId,
+      outcomeId: typeof oc.outcomeId === "string" && oc.outcomeId.trim() ? oc.outcomeId : null,
+      title: typeof oc.title === "string" ? oc.title : "",
+      stage: typeof oc.stage === "string" && oc.stage.trim() ? oc.stage : "draft",
+      summary: typeof oc.summary === "string" && oc.summary.trim() ? oc.summary : null,
+      revision: typeof oc.revision === "number" && Number.isFinite(oc.revision) ? oc.revision : null,
+      updatedAt: typeof oc.updatedAt === "string" ? oc.updatedAt : null,
+    };
+  }
+
+  if (senderKind !== "bot") return undefined;
+
+  if (metaType === "question" || metaType === "widget") {
     const widget = asOptionalRecord(meta.widget);
     if (!widget) return undefined;
     const prompt = typeof widget.prompt === "string" ? widget.prompt : "";
-    const options = Array.isArray(widget.options)
-      ? widget.options.map((o) => String(o))
-      : [];
+    let hasRichOptions = false;
+    const optionItems: Array<{ label: string; value: string; description?: string }> = [];
+    const options: string[] = [];
+    if (Array.isArray(widget.options)) {
+      for (const rawOpt of widget.options) {
+        const obj = asOptionalRecord(rawOpt);
+        if (obj) {
+          hasRichOptions = true;
+          const label =
+            typeof obj.label === "string" && obj.label.trim()
+              ? obj.label
+              : typeof obj.value === "string"
+                ? obj.value
+                : "";
+          const value =
+            typeof obj.value === "string" && obj.value.trim() ? obj.value : label;
+          if (!label && !value) continue;
+          options.push(label);
+          optionItems.push({
+            label,
+            value,
+            ...(typeof obj.description === "string" && obj.description.trim()
+              ? { description: obj.description }
+              : {}),
+          });
+        } else {
+          const text = String(rawOpt);
+          options.push(text);
+          optionItems.push({ label: text, value: text });
+        }
+      }
+    }
     const multiSelect = Boolean(widget.multiSelect);
-    const responded = widget.respondedValue;
+    const nonEmpty = (val: unknown): unknown => {
+      if (val === undefined || val === null) return undefined;
+      if (typeof val === "string") return val.trim().length > 0 ? val : undefined;
+      if (Array.isArray(val)) return val.length > 0 ? val : undefined;
+      return val;
+    };
+    const responded =
+      nonEmpty(widget.respondedLabel) ??
+      nonEmpty(meta.respondedLabel) ??
+      nonEmpty(widget.respondedValue) ??
+      nonEmpty(meta.respondedValue);
+    const nonEmptyStr = (val: unknown): string | null =>
+      typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
     const dismissalReason =
-      typeof widget.widgetDismissalReason === "string" ? widget.widgetDismissalReason : null;
-    const hasResponse = responded !== undefined && responded !== null;
+      nonEmptyStr(widget.widgetDismissalReason) ??
+      nonEmptyStr(meta.widgetDismissalReason) ??
+      (widget.widgetDismissed === true || meta.widgetDismissed === true ? "dismissed" : null);
+    const hasResponse = responded !== undefined;
     const status: "pending" | "answered" | "dismissed" = hasResponse
       ? "answered"
       : dismissalReason
@@ -302,6 +367,8 @@ export function mapMetadataToInteractiveCard(
       cardId: messageId,
       prompt,
       options,
+      ...(hasRichOptions ? { optionItems } : {}),
+      ...(widget.allowCustom === true ? { allowCustom: true } : {}),
       multiSelect,
       status,
       answer,
@@ -310,7 +377,7 @@ export function mapMetadataToInteractiveCard(
   }
 
   if (metaType === "user-form") {
-    const form = asOptionalRecord(meta.userForm);
+    const form = asOptionalRecord(meta.userForm) ?? asOptionalRecord(meta.form);
     if (!form || !Array.isArray(form.fields)) return undefined;
     const fields: UserFormFieldSpec[] = form.fields
       .filter((f): f is Record<string, unknown> => Boolean(asOptionalRecord(f)))
@@ -329,11 +396,11 @@ export function mapMetadataToInteractiveCard(
           placeholder: typeof f.placeholder === "string" ? f.placeholder : undefined,
         };
       });
-    const receipt = asOptionalRecord(meta.userFormReceipt);
+    const receipt = asOptionalRecord(meta.userFormReceipt) ?? asOptionalRecord(meta.formReceipt);
     const submittedAt =
       typeof meta.userFormSubmittedAt === "string" ? meta.userFormSubmittedAt : null;
     let status: "pending" | "pending_host_fill" | "submitted" = "pending";
-    if (receipt || submittedAt) {
+    if (receipt || submittedAt || meta.cardState === "submitted") {
       const receiptFields = Array.isArray(receipt?.fields) ? receipt.fields : [];
       const isPendingHostFill =
         receipt?.submitted === false ||
@@ -356,25 +423,80 @@ export function mapMetadataToInteractiveCard(
     };
   }
 
-  if (metaType === "secret") {
+  if (metaType === "secret" || metaType === "secret-request") {
     const req = asOptionalRecord(meta.secretRequest);
     if (!req) return undefined;
     const secretName =
       typeof req.name === "string" && req.name.trim() ? req.name : "SECRET_VALUE";
-    const prompt = typeof req.prompt === "string" ? req.prompt : "";
+    const prompt =
+      typeof req.prompt === "string"
+        ? req.prompt
+        : typeof req.description === "string"
+          ? req.description
+          : "";
     const receipt = asOptionalRecord(meta.secretReceipt);
-    const submitted = Boolean(receipt);
+    const provided = meta.secretProvided === true;
+    const submitted = Boolean(receipt) || provided;
+    const title =
+      typeof req.title === "string"
+        ? req.title
+        : typeof req.label === "string"
+          ? req.label
+          : undefined;
+    const fieldLabel =
+      typeof req.fieldLabel === "string"
+        ? req.fieldLabel
+        : typeof req.label === "string"
+          ? req.label
+          : undefined;
     return {
       kind: "secret_input",
       cardId: messageId,
       secretName,
       botId: senderBotId,
       protected: true,
-      title: typeof req.title === "string" ? req.title : undefined,
+      title,
       hint: prompt,
-      fieldLabel: typeof req.fieldLabel === "string" ? req.fieldLabel : undefined,
+      fieldLabel,
       status: submitted ? "submitted" : "pending",
-      stored: receipt?.stored === true,
+      stored: receipt?.stored === true || provided,
+    };
+  }
+
+  if (metaType === "computer-handoff") {
+    const handoff = asOptionalRecord(meta.computerHandoff);
+    if (!handoff) return undefined;
+    const targetUrl =
+      typeof handoff.url === "string" && handoff.url.trim()
+        ? handoff.url
+        : typeof handoff.targetUrl === "string" && handoff.targetUrl.trim()
+          ? handoff.targetUrl
+          : typeof handoff.domain === "string"
+            ? handoff.domain
+            : "";
+    const reason = typeof handoff.reason === "string" ? handoff.reason : "";
+    const title = typeof handoff.title === "string" ? handoff.title : "";
+    const rawState =
+      typeof meta.computerHandoffState === "string"
+        ? meta.computerHandoffState
+        : typeof handoff.state === "string"
+          ? handoff.state
+          : typeof meta.cardState === "string"
+            ? meta.cardState
+            : "";
+    const status: "waiting_human" | "resumed" | "dismissed" =
+      rawState === "dismissed" || rawState === "skipped"
+        ? "dismissed"
+        : rawState === "resumed" || rawState === "completed"
+          ? "resumed"
+          : "waiting_human";
+    return {
+      kind: "computer_handoff",
+      cardId: messageId,
+      title,
+      targetUrl,
+      reason,
+      status,
     };
   }
 
@@ -812,6 +934,12 @@ export interface WorkspaceApi {
     messageId: string,
     action: "send" | "allow" | "cancel" | "refresh",
   ): Promise<{ detail: ChannelDetailSnapshot; cardState?: string; sendError?: string | null }>;
+  actOnComputerHandoff?(
+    channelId: string,
+    messageId: string,
+    botId: string,
+    action: "takeover" | "complete" | "skip",
+  ): Promise<ChannelDetailSnapshot>;
   getMachineMessagesSettings?(machineId: string): Promise<import("./types").MachineMessagesSettingsView>;
   updateMachineMessagesSettings?(
     machineId: string,
@@ -1785,17 +1913,20 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       rec.metadata && typeof rec.metadata === "object"
         ? (rec.metadata as Record<string, unknown>)
         : null;
-    const rawAttachments = Array.isArray(rec.attachments)
-      ? rec.attachments
-      : Array.isArray(meta?.attachments)
-        ? meta.attachments
-        : [];
+    const rawAttachments =
+      Array.isArray(rec.attachments) && rec.attachments.length > 0
+        ? rec.attachments
+        : Array.isArray(meta?.attachments) && meta.attachments.length > 0
+          ? meta.attachments
+          : meta?.attachment && typeof meta.attachment === "object" && !Array.isArray(meta.attachment)
+            ? [meta.attachment]
+            : [];
     const attachments = rawAttachments
       .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
       .map((a) => {
         const ref = a.assetRef ?? a.asset_ref;
         const sha256 =
-          [a.sha256, a.assetSha256, a.asset_sha256].find(
+          [a.sha256, a.assetSha256, a.asset_sha256, a.assetId, a.asset_id].find(
             (value): value is string => typeof value === "string" && value.length > 0,
           ) ?? (typeof ref === "string" ? /^asset:([a-f0-9]{64})$/.exec(ref)?.[1] : undefined);
         return {
@@ -2232,6 +2363,19 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async dismissQuestion(channelId: string, messageId: string): Promise<ChannelDetailSnapshot> {
     await this.request<unknown>(this.channelMessageEndpoint(messageId, "widget-dismiss"), {
       method: "POST",
+    });
+    return this.getChannelDetail(channelId);
+  }
+
+  async actOnComputerHandoff(
+    channelId: string,
+    messageId: string,
+    botId: string,
+    action: "takeover" | "complete" | "skip",
+  ): Promise<ChannelDetailSnapshot> {
+    await this.request<unknown>(this.channelMessageEndpoint(messageId, "computer-handoff"), {
+      method: "POST",
+      body: JSON.stringify({ action, botId }),
     });
     return this.getChannelDetail(channelId);
   }
