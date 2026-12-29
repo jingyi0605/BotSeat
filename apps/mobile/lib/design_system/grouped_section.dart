@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart' show kTouchSlop;
 import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -483,7 +484,12 @@ class _SearchPillFieldState extends State<SearchPillField> {
 }
 
 /// Bare themed single/multi-line text input (no Material dependency).
-class BotSeatTextInput extends StatelessWidget {
+///
+/// A bare [EditableText] only asks for the soft keyboard when a tap changes the selection, so after
+/// the keyboard is dismissed (e.g. Android back) a tap that lands on the current caret position
+/// (always the case for an empty field) would never bring it back. Like Material's `TextField`,
+/// every tap on a focused input re-requests the keyboard.
+class BotSeatTextInput extends StatefulWidget {
   const BotSeatTextInput({
     super.key,
     required this.controller,
@@ -513,27 +519,69 @@ class BotSeatTextInput extends StatelessWidget {
   final TextInputType? keyboardType;
   final bool obscureText;
 
+  /// Focuses the input driven by [focusNode] and shows the soft keyboard, also when the input is
+  /// already focused but the keyboard was dismissed. Use for taps on the area around an input.
+  static void requestKeyboard(FocusNode focusNode) {
+    final editable = focusNode.context?.findAncestorStateOfType<EditableTextState>();
+    if (editable != null) {
+      editable.requestKeyboard();
+    } else {
+      focusNode.requestFocus();
+    }
+  }
+
+  @override
+  State<BotSeatTextInput> createState() => _BotSeatTextInputState();
+}
+
+class _BotSeatTextInputState extends State<BotSeatTextInput> {
+  final GlobalKey<EditableTextState> _editableKey = GlobalKey<EditableTextState>();
+  int? _tapPointer;
+  Offset? _tapDownPosition;
+
+  void _handlePointerDown(PointerDownEvent event) {
+    _tapPointer = event.pointer;
+    _tapDownPosition = event.position;
+  }
+
+  void _handlePointerUp(PointerUpEvent event) {
+    if (event.pointer != _tapPointer) return;
+    final down = _tapDownPosition!;
+    _tapPointer = null;
+    if ((event.position - down).distance > kTouchSlop) return;
+    if (widget.readOnly || !widget.focusNode.hasFocus) return;
+    _editableKey.currentState?.requestKeyboard();
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
-    return EditableText(
-      controller: controller,
-      focusNode: focusNode,
-      style: style ?? theme.typography.body,
-      cursorColor: theme.palette.chatInsertion,
-      backgroundCursorColor: theme.palette.muted,
-      selectionColor: theme.palette.link.withValues(alpha: 0.25),
-      autofocus: autofocus,
-      readOnly: readOnly,
-      onChanged: onChanged,
-      onSubmitted: onSubmitted,
-      maxLines: obscureText ? 1 : maxLines,
-      minLines: minLines,
-      textInputAction: textInputAction,
-      keyboardType: keyboardType,
-      obscureText: obscureText,
-      cursorWidth: 2,
-      cursorRadius: const Radius.circular(1),
+    return Listener(
+      onPointerDown: _handlePointerDown,
+      onPointerUp: _handlePointerUp,
+      onPointerCancel: (event) {
+        if (event.pointer == _tapPointer) _tapPointer = null;
+      },
+      child: EditableText(
+        key: _editableKey,
+        controller: widget.controller,
+        focusNode: widget.focusNode,
+        style: widget.style ?? theme.typography.body,
+        cursorColor: theme.palette.chatInsertion,
+        backgroundCursorColor: theme.palette.muted,
+        selectionColor: theme.palette.link.withValues(alpha: 0.25),
+        autofocus: widget.autofocus,
+        readOnly: widget.readOnly,
+        onChanged: widget.onChanged,
+        onSubmitted: widget.onSubmitted,
+        maxLines: widget.obscureText ? 1 : widget.maxLines,
+        minLines: widget.minLines,
+        textInputAction: widget.textInputAction,
+        keyboardType: widget.keyboardType,
+        obscureText: widget.obscureText,
+        cursorWidth: 2,
+        cursorRadius: const Radius.circular(1),
+      ),
     );
   }
 }
