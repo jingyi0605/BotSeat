@@ -40,7 +40,7 @@ cleanup() {
     kill "$DAEMON_PID" >/dev/null 2>&1 || true
     wait "$DAEMON_PID" >/dev/null 2>&1 || true
   fi
-  docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  docker rm -fv "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   rm -f "${TMP_LOG}" >/dev/null 2>&1 || true
   rm -rf "${TMP_DATA_DIR}" >/dev/null 2>&1 || true
 }
@@ -49,6 +49,7 @@ trap cleanup EXIT INT TERM
 echo "[stage1-server] Starting ephemeral PostgreSQL 17 container (${CONTAINER_NAME})..."
 docker run -d --rm \
   --name "${CONTAINER_NAME}" \
+  --tmpfs /var/lib/postgresql/data \
   -e "POSTGRES_USER=${DB_USER}" \
   -e "POSTGRES_PASSWORD=${DB_PASS}" \
   -e "POSTGRES_DB=${DB_NAME}" \
