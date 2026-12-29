@@ -30,6 +30,7 @@ pub mod spec005;
 pub mod spec007;
 pub mod state;
 pub mod stop;
+pub mod storage;
 pub mod version;
 pub mod voice;
 pub mod web_static;
