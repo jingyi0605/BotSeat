@@ -5866,6 +5866,12 @@ function normalizeBotSummary(raw: Record<string, unknown>): BotSummary {
     description: typeof raw.description === "string" ? raw.description : null,
     instructions: typeof raw.instructions === "string" ? raw.instructions : "",
     voice: typeof raw.voice === "string" ? raw.voice : null,
+    environmentMode:
+      typeof raw.environmentMode === "string"
+        ? raw.environmentMode
+        : typeof raw.environment_mode === "string"
+          ? raw.environment_mode
+          : null,
     targetComputerId:
       typeof raw.targetComputerId === "string"
         ? raw.targetComputerId

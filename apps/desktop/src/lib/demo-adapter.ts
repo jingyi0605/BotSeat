@@ -5451,9 +5451,11 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       ...(input.voice !== undefined ? { voice: input.voice } : {}),
       ...(input.icon !== undefined ? { icon: input.icon } : {}),
       ...(input.color !== undefined ? { color: input.color } : {}),
+      ...(input.environmentMode !== undefined ? { environmentMode: input.environmentMode } : {}),
       ...(input.targetComputerId !== undefined || input.assignedComputerId !== undefined
         ? { targetComputerId: input.targetComputerId ?? input.assignedComputerId ?? null }
         : {}),
+      ...(input.environmentMode === "headless_only" ? { targetComputerId: null } : {}),
       ...(input.imageGenerationEnabled !== undefined
         ? { imageGenerationEnabled: input.imageGenerationEnabled }
         : {}),
