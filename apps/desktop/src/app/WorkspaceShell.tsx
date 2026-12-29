@@ -1463,7 +1463,7 @@ export function WorkspaceShell({
             )}
             {showUnread && (
               <span className="bs-avatar-unread" data-size="md">
-                <CountBadge count={item.unread} tone="danger" size="sm" ring />
+                <CountBadge count={item.unread} tone="danger" size="sm" />
               </span>
             )}
           </span>
@@ -2042,7 +2042,7 @@ export function WorkspaceShell({
                             )}
                             {item.unread > 0 && (
                               <span className="bs-avatar-unread" data-size="pin">
-                                <CountBadge count={item.unread} tone="danger" size="sm" ring />
+                                <CountBadge count={item.unread} tone="danger" size="sm" />
                               </span>
                             )}
                           </span>
