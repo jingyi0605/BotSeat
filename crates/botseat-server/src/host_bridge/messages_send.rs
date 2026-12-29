@@ -132,9 +132,7 @@ pub async fn select_and_authorize_messages_machine(
     let online_set = state.host_bridge.relay.online_machine_ids().await;
     let machines = repo.list_host_machines(&bot.owner_user_id).await?;
 
-    let is_online = |m: &HostMachine| -> bool {
-        m.enabled && (m.transport == "bridge" || online_set.contains(&m.machine_id))
-    };
+    let is_online = |m: &HostMachine| -> bool { m.enabled && online_set.contains(&m.machine_id) };
 
     let machine = if let Some(mid) = explicit_machine_id {
         machines
@@ -198,15 +196,10 @@ pub async fn select_and_authorize_messages_machine(
                         "Messages and Contacts require a connected Mac; the connected host is not macOS.",
                     ));
                 }
-                // Fallback for direct manual bridge machines that haven't pushed a heartbeat yet
-                if online_desktops.len() == 1 && online_desktops[0].transport == "bridge" {
-                    online_desktops.into_iter().next().expect("1 bridge")
-                } else {
-                    return Err(ApiError::forbidden(
-                        "messages_platform_unsupported",
-                        "Messages and Contacts require a connected Mac with Messages enabled.",
-                    ));
-                }
+                return Err(ApiError::forbidden(
+                    "messages_platform_unsupported",
+                    "Messages and Contacts require a connected Mac with Messages enabled.",
+                ));
             }
         }
     };
@@ -217,7 +210,7 @@ pub async fn select_and_authorize_messages_machine(
             "Host machine is disabled",
         ));
     }
-    if machine.transport != "bridge" && !online_set.contains(&machine.machine_id) {
+    if !online_set.contains(&machine.machine_id) {
         return Err(ApiError::conflict(
             "messages_machine_offline",
             format!(
@@ -990,9 +983,7 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
     };
 
     let online_set = state.host_bridge.relay.online_machine_ids().await;
-    if !machine.enabled
-        || (machine.transport != "bridge" && !online_set.contains(&machine.machine_id))
-    {
+    if !machine.enabled || !online_set.contains(&machine.machine_id) {
         return reopen_imessage_send(
             state,
             message_id,

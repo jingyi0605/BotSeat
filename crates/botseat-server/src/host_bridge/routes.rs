@@ -45,12 +45,9 @@ use crate::state::AppState;
 /// Assemble all Spec 013 routes under canonical `/api/*` (auto-accessible via `/api/v0/*`).
 pub fn router() -> Router<AppState> {
     Router::new()
-        // Owner device lifecycle, manual bridge registration & cleanup (`FP-091`)
+        // Owner device lifecycle & cleanup (`FP-091`)
         .route("/api/machines/enroll", post(enroll_machine))
-        .route(
-            "/api/machines",
-            get(list_machines).post(register_manual_bridge_machine),
-        )
+        .route("/api/machines", get(list_machines))
         .route(
             "/api/machines/{machine_id}",
             patch(patch_machine).delete(delete_machine),
@@ -61,10 +58,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/machines/cleanup", post(cleanup_machines))
         // Compatibility route aliases under `/api/v0/server-settings/machines*`
-        .route(
-            "/api/server-settings/machines",
-            get(list_machines).post(register_manual_bridge_machine),
-        )
+        .route("/api/server-settings/machines", get(list_machines))
         .route(
             "/api/server-settings/machines/{machine_id}",
             patch(patch_machine).delete(delete_machine),
@@ -202,11 +196,7 @@ fn build_public_machine_view(
     online: bool,
     is_enterprise: bool,
 ) -> HostMachinePublicView {
-    let effective_online = if m.transport == "bridge" {
-        m.enabled && m.bridge_url.is_some()
-    } else {
-        online
-    };
+    let effective_online = online;
     let mut caps: HostMachineCapabilities =
         serde_json::from_value(m.capabilities.clone()).unwrap_or_default();
     let screen = if is_enterprise {
@@ -256,269 +246,18 @@ fn build_public_machine_view(
     }
 }
 
-/// Forward a whitelisted host-bridge request to either an outbound-relay host or a manual HTTP
-/// `bridge_url` host (`transport = "bridge"`).
+/// Forward a whitelisted host-bridge request over the outbound machine relay.
 pub async fn forward_to_host_machine(
     state: &AppState,
     machine: &HostMachine,
     req: RelayForwardRequest,
 ) -> ApiResult<crate::host_bridge::relay::RelayForwardResponse> {
-    if machine.transport == "bridge"
-        && let Some(ref bridge_url) = machine.bridge_url
-    {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(req.timeout)
-            .build()
-            .map_err(|e| ApiError::unavailable("bridge_http_init", e.to_string()))?;
-        let target_url = format!("{}{}", bridge_url.trim_end_matches('/'), req.path);
-        let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(|_| {
-            ApiError::bad_request("invalid_method", "Unsupported HTTP method for bridge")
-        })?;
-        let mut builder = client.request(method, &target_url);
-        if let Some(tok) = state.config.control_token.as_deref()
-            && !tok.trim().is_empty()
-        {
-            builder = builder.bearer_auth(tok.trim());
-        }
-        for (k, v) in &req.headers {
-            if k.eq_ignore_ascii_case("content-type") {
-                builder = builder.header(header::CONTENT_TYPE, v);
-            }
-        }
-        if !req.body.is_empty() {
-            builder = builder.body(req.body);
-        }
-        let resp = builder.send().await.map_err(|e| {
-            ApiError::conflict(
-                "machine_disconnected",
-                format!("Manual host bridge request failed: {e}"),
-            )
-        })?;
-        let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/json")
-            .to_owned();
-        let body = resp.bytes().await.map_err(|e| {
-            ApiError::conflict(
-                "machine_disconnected",
-                format!("Failed reading manual host bridge response: {e}"),
-            )
-        })?;
-        return Ok(crate::host_bridge::relay::RelayForwardResponse {
-            status,
-            content_type,
-            body,
-        });
-    }
-
     state
         .host_bridge
         .relay
         .forward_request(machine.machine_id, req)
         .await
         .map_err(ApiError::from)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RegisterManualBridgeRequest {
-    pub bridge_url: String,
-    #[serde(default)]
-    pub label: Option<String>,
-}
-
-/// `POST /api/v0/machines` & `POST /api/v0/server-settings/machines` — register a manual HTTP/HTTPS
-/// host bridge origin (`transport = 'bridge'`, `bridge_url = origin`).
-pub async fn register_manual_bridge_machine(
-    State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
-    Json(req): Json<RegisterManualBridgeRequest>,
-) -> ApiResult<Json<Value>> {
-    if state.config.is_enterprise()
-        && !HostMachineGrantService::is_enterprise_host_machine_allowed(&state.pool, true).await?
-    {
-        return Err(ApiError::forbidden(
-            "env_host_machine_unauthorized",
-            "Enterprise host-machine policy is disabled",
-        ));
-    }
-
-    let raw_url = req.bridge_url.trim();
-    if raw_url.is_empty() {
-        return Err(ApiError::bad_request(
-            "machine_url_required",
-            "Enter the computer's bridge URL",
-        ));
-    }
-    let parsed = reqwest::Url::parse(raw_url).map_err(|_| {
-        ApiError::bad_request("machine_url_invalid", "Use an HTTP or HTTPS bridge URL")
-    })?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || (parsed.path() != "/" && !parsed.path().is_empty())
-    {
-        return Err(ApiError::bad_request(
-            "machine_url_invalid",
-            "Use an HTTP or HTTPS origin without credentials, paths or query parameters",
-        ));
-    }
-    let host = parsed.host_str().ok_or_else(|| {
-        ApiError::bad_request("machine_url_invalid", "Bridge URL must include a hostname")
-    })?;
-    let origin = match parsed.port() {
-        Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
-        None => format!("{}://{}", parsed.scheme(), host),
-    };
-
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| ApiError::unavailable("bridge_http_init", e.to_string()))?;
-
-    let mut probe_req = client
-        .post(format!("{origin}/v1/machines"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body("{}");
-    if let Some(tok) = state.config.control_token.as_deref()
-        && !tok.trim().is_empty()
-    {
-        probe_req = probe_req.bearer_auth(tok.trim());
-    }
-
-    let (probed_machine_id, probed_label) = match probe_req.send().await {
-        Ok(resp) if resp.status().is_success() => {
-            let body: Value = resp.json().await.map_err(|_| {
-                ApiError::conflict(
-                    "machine_identity_invalid",
-                    "The bridge returned an invalid machine identity payload",
-                )
-            })?;
-            let list = body["machines"].as_array().ok_or_else(|| {
-                ApiError::conflict(
-                    "machine_identity_invalid",
-                    "The endpoint must identify one physical computer",
-                )
-            })?;
-            if list.len() != 1 {
-                return Err(ApiError::conflict(
-                    "machine_identity_invalid",
-                    "The endpoint must identify one physical computer",
-                ));
-            }
-            let item = &list[0];
-            let mid = item["machineId"]
-                .as_str()
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .unwrap_or_else(|| {
-                    let fp = sha256_hex(format!("botseat-bridge:{origin}").as_bytes());
-                    botseat_core::host_bridge::derive_machine_id_v5(&fp)
-                        .unwrap_or_else(|_| botseat_core::new_uuid_v7())
-                });
-            let lbl = item["label"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    req.label
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| host.to_owned());
-            (mid, lbl)
-        }
-        Ok(resp) if resp.status() == StatusCode::NOT_FOUND => {
-            // Fallback to `GET /health` for bridges exposing only the minimal health route
-            let health_resp = client
-                .get(format!("{origin}/health"))
-                .send()
-                .await
-                .map_err(|_| {
-                    ApiError::conflict(
-                        "machine_unavailable",
-                        "Could not reach the computer bridge address. Open its desktop app and check the address.",
-                    )
-                })?;
-            if !health_resp.status().is_success() {
-                return Err(ApiError::conflict(
-                    "machine_unavailable",
-                    "The computer did not accept the bridge probe. Check the bridge address and token.",
-                ));
-            }
-            let fp = sha256_hex(format!("botseat-bridge:{origin}").as_bytes());
-            let mid = botseat_core::host_bridge::derive_machine_id_v5(&fp)
-                .unwrap_or_else(|_| botseat_core::new_uuid_v7());
-            let lbl = req
-                .label
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| host.to_owned());
-            (mid, lbl)
-        }
-        Ok(_) | Err(_) => {
-            return Err(ApiError::conflict(
-                "machine_unavailable",
-                "The computer did not accept the deployment bridge token. Open its desktop app and check the address.",
-            ));
-        }
-    };
-
-    let label = validate_machine_label(&probed_label)?;
-    let repo = HostMachineGrantsRepo::new(state.pool.clone());
-    if let Some(existing) = repo
-        .get_host_machine_by_machine_id(probed_machine_id)
-        .await?
-    {
-        if existing.owner_user_id != auth.user_id
-            || existing.transport == "relay"
-            || existing.bridge_url.as_deref() != Some(origin.as_str())
-        {
-            return Err(ApiError::conflict(
-                "machine_identity_conflict",
-                "This computer ID already belongs to another connection",
-            ));
-        }
-    }
-
-    let now = Utc::now();
-    let cred_hash = sha256_hex(generate_machine_credential()?.as_bytes());
-    let fp_hash = format!("{ISOLATED_FINGERPRINT_PREFIX}bridge:{probed_machine_id}");
-    let saved = repo
-        .upsert_host_machine(&HostMachine {
-            id: botseat_core::new_uuid_v7(),
-            owner_user_id: auth.user_id.clone(),
-            machine_id: probed_machine_id,
-            device_kind: HostDeviceKind::Desktop,
-            hardware_fingerprint_hash: fp_hash,
-            display_name: label,
-            transport: "bridge".to_owned(),
-            bridge_url: Some(origin),
-            credential_hash: cred_hash,
-            auth_session_id: auth.session_id.clone(),
-            enabled: true,
-            capabilities: json!({}),
-            last_seen_at: Some(now),
-            created_at: now,
-            updated_at: now,
-        })
-        .await?;
-
-    let view = build_public_machine_view(&saved, true, state.config.is_enterprise());
-    Ok(Json(
-        serde_json::to_value(&view).unwrap_or_else(|_| json!({})),
-    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1824,41 +1563,37 @@ pub async fn internal_spawn_host_shell_job(
         timeout: Duration::from_secs(20),
     };
 
-    let relay_resp = if machine.transport == "bridge" {
-        forward_to_host_machine(&state, &machine, req_payload).await?
-    } else {
-        let (relay_req_id, rx) = state
-            .host_bridge
-            .relay
-            .enqueue_request(machine.machine_id, req_payload)
-            .await?;
+    let (relay_req_id, rx) = state
+        .host_bridge
+        .relay
+        .enqueue_request(machine.machine_id, req_payload)
+        .await?;
 
-        state
-            .host_bridge
-            .host_jobs
-            .set_job_relay_request_id(job_id, relay_req_id)
-            .await;
+    state
+        .host_bridge
+        .host_jobs
+        .set_job_relay_request_id(job_id, relay_req_id)
+        .await;
 
-        match tokio::time::timeout(Duration::from_secs(20), rx).await {
-            Ok(Ok(Ok(r))) => r,
-            Ok(Ok(Err(e))) => return Err(ApiError::from(e)),
-            Ok(Err(_)) => {
-                return Err(ApiError::conflict(
-                    "machine_disconnected",
-                    "Relay dropped before host shell job could start",
-                ));
-            }
-            Err(_) => {
-                state
-                    .host_bridge
-                    .relay
-                    .cancel_request(machine.machine_id, relay_req_id)
-                    .await;
-                return Err(ApiError::unavailable(
-                    "machine_request_timeout",
-                    "Timed out starting host shell job",
-                ));
-            }
+    let relay_resp = match tokio::time::timeout(Duration::from_secs(20), rx).await {
+        Ok(Ok(Ok(r))) => r,
+        Ok(Ok(Err(e))) => return Err(ApiError::from(e)),
+        Ok(Err(_)) => {
+            return Err(ApiError::conflict(
+                "machine_disconnected",
+                "Relay dropped before host shell job could start",
+            ));
+        }
+        Err(_) => {
+            state
+                .host_bridge
+                .relay
+                .cancel_request(machine.machine_id, relay_req_id)
+                .await;
+            return Err(ApiError::unavailable(
+                "machine_request_timeout",
+                "Timed out starting host shell job",
+            ));
         }
     };
 
@@ -2135,8 +1870,7 @@ pub async fn internal_upload_file_transfer(
 
     if let Some(m) = meta
         && m.direction == botseat_core::host_bridge::FileTransferDirection::CopyFromBox
-        && (machine.transport == "bridge"
-            || state.host_bridge.relay.is_online(machine.machine_id).await)
+        && state.host_bridge.relay.is_online(machine.machine_id).await
     {
         let cmd_body = json!({
             "transferId": transfer_id,
@@ -2153,40 +1887,36 @@ pub async fn internal_upload_file_transfer(
             body: Bytes::from(serde_json::to_vec(&cmd_body).unwrap_or_default()),
             timeout: Duration::from_secs(60),
         };
-        let relay_resp = if machine.transport == "bridge" {
-            forward_to_host_machine(&state, &machine, ft_req).await?
-        } else {
-            let (relay_req_id, rx) = state
-                .host_bridge
-                .relay
-                .enqueue_request(machine.machine_id, ft_req)
-                .await?;
-            state
-                .host_bridge
-                .host_jobs
-                .set_transfer_relay_request_id(transfer_id, relay_req_id)
-                .await;
+        let (relay_req_id, rx) = state
+            .host_bridge
+            .relay
+            .enqueue_request(machine.machine_id, ft_req)
+            .await?;
+        state
+            .host_bridge
+            .host_jobs
+            .set_transfer_relay_request_id(transfer_id, relay_req_id)
+            .await;
 
-            match tokio::time::timeout(Duration::from_secs(60), rx).await {
-                Ok(Ok(Ok(r))) => r,
-                Ok(Ok(Err(e))) => return Err(ApiError::from(e)),
-                Ok(Err(_)) => {
-                    return Err(ApiError::conflict(
-                        "machine_disconnected",
-                        "Host disconnected before completing CopyFromBox transfer",
-                    ));
-                }
-                Err(_) => {
-                    state
-                        .host_bridge
-                        .relay
-                        .cancel_request(machine.machine_id, relay_req_id)
-                        .await;
-                    return Err(ApiError::unavailable(
-                        "file_transfer_timeout",
-                        "Timed out waiting for host to pull CopyFromBox transfer",
-                    ));
-                }
+        let relay_resp = match tokio::time::timeout(Duration::from_secs(60), rx).await {
+            Ok(Ok(Ok(r))) => r,
+            Ok(Ok(Err(e))) => return Err(ApiError::from(e)),
+            Ok(Err(_)) => {
+                return Err(ApiError::conflict(
+                    "machine_disconnected",
+                    "Host disconnected before completing CopyFromBox transfer",
+                ));
+            }
+            Err(_) => {
+                state
+                    .host_bridge
+                    .relay
+                    .cancel_request(machine.machine_id, relay_req_id)
+                    .await;
+                return Err(ApiError::unavailable(
+                    "file_transfer_timeout",
+                    "Timed out waiting for host to pull CopyFromBox transfer",
+                ));
             }
         };
         if relay_resp.status >= 400 {

@@ -153,15 +153,13 @@ async fn resolve_owner_online_desktop(
         }
         let is_online = m.enabled
             && m.device_kind == HostDeviceKind::Desktop
-            && (m.transport == "bridge" || online_set.contains(&m.machine_id));
+            && online_set.contains(&m.machine_id);
         return Ok(if is_online { Some(m) } else { None });
     }
 
     let machines = repo.list_host_machines(owner_user_id).await?;
     Ok(machines.into_iter().find(|m| {
-        m.enabled
-            && m.device_kind == HostDeviceKind::Desktop
-            && (m.transport == "bridge" || online_set.contains(&m.machine_id))
+        m.enabled && m.device_kind == HostDeviceKind::Desktop && online_set.contains(&m.machine_id)
     }))
 }
 

@@ -4315,11 +4315,7 @@ pub async fn post_internal_tool_call(
             let scope_id = bot.id.to_string();
             let mut items = Vec::with_capacity(machines.len());
             for m in machines {
-                let effective_online = if m.transport == "bridge" {
-                    m.enabled && m.bridge_url.is_some()
-                } else {
-                    online_set.contains(&m.machine_id)
-                };
+                let effective_online = online_set.contains(&m.machine_id);
                 let caps: botseat_core::host_bridge::HostMachineCapabilities =
                     serde_json::from_value(m.capabilities.clone()).unwrap_or_default();
                 let screen =
@@ -5077,7 +5073,7 @@ pub async fn post_internal_tool_call(
                     .find(|m| {
                         m.enabled
                             && m.device_kind == botseat_core::enums::HostDeviceKind::Desktop
-                            && (m.transport == "bridge" || online_set.contains(&m.machine_id))
+                            && online_set.contains(&m.machine_id)
                     })
                     .ok_or_else(|| {
                         ApiError::conflict(
@@ -5351,8 +5347,7 @@ pub async fn post_internal_tool_call(
                         {
                             return false;
                         }
-                        let is_online =
-                            m.transport == "bridge" || online_set.contains(&m.machine_id);
+                        let is_online = online_set.contains(&m.machine_id);
                         if !is_online {
                             return false;
                         }
@@ -5385,7 +5380,7 @@ pub async fn post_internal_tool_call(
                     "Target machine is disabled",
                 ));
             }
-            if machine.transport != "bridge" && !online_set.contains(&machine.machine_id) {
+            if !online_set.contains(&machine.machine_id) {
                 return Err(ApiError::conflict(
                     "screen_machine_offline",
                     "Target machine is offline",
