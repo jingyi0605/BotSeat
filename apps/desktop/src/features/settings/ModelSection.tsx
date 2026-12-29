@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Badge, Button, Modal, Select, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
@@ -9,6 +9,7 @@ import type {
   FeatureSettingsView,
   ImageGenerationSettingsView,
   ImageModelRef,
+  InferenceModelOption,
   InferenceSettingsView,
   InferenceProviderPreset,
   InferenceProviderView,
@@ -33,6 +34,7 @@ import {
   type UsageBreakdownTab,
 } from "./TokenUsageDetailsModal";
 import { ExecutorProfilesSection } from "./ExecutorProfilesSection";
+import { DedicatedModelPicker, type DedicatedModelPickerLabels } from "./DedicatedModelPicker";
 
 const CONTEXT_PRESETS = [64_000, 128_000, 200_000, 256_000, 512_000] as const;
 const COMPACTION_PRESETS = [60, 70, 75, 80, 85, 90, 95] as const;
@@ -41,10 +43,17 @@ function defaultReasoning(levels?: string[]) {
   return !levels || levels.includes("medium") ? "medium" : levels[0] ?? "off";
 }
 
-function modelOverrideToText(val: FeatureModelOverride | string | null | undefined): string {
-  if (!val) return "";
-  if (typeof val === "string") return val;
-  return `${val.providerId}/${val.modelId}`;
+function normalizeModelOverride(
+  val: FeatureModelOverride | string | null | undefined,
+): FeatureModelOverride | null {
+  if (!val) return null;
+  if (typeof val === "string") return parseModelOverride(val);
+  return val.providerId && val.modelId ? val : null;
+}
+
+function finalizeModelOverride(val: FeatureModelOverride | null): FeatureModelOverride | null {
+  const modelId = val?.modelId.trim();
+  return val?.providerId && modelId ? { providerId: val.providerId, modelId } : null;
 }
 
 function parseModelOverride(raw: string): FeatureModelOverride | null {
@@ -214,9 +223,11 @@ export function ModelSection({
 
   // Specialized Models (Utility & Routine)
   const [features, setFeatures] = useState<FeatureSettingsView | null>(null);
-  const [utilityDraft, setUtilityDraft] = useState("");
-  const [routineDraft, setRoutineDraft] = useState("");
+  const [utilityDraft, setUtilityDraft] = useState<FeatureModelOverride | null>(null);
+  const [routineDraft, setRoutineDraft] = useState<FeatureModelOverride | null>(null);
   const [specialSaving, setSpecialSaving] = useState(false);
+  const [specialFeedback, setSpecialFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const providerModelsCache = useRef(new Map<string, Promise<InferenceModelOption[]>>());
 
   // Image Generation
   const [imgGen, setImgGen] = useState<ImageGenerationSettingsView | null>(null);
@@ -261,8 +272,8 @@ export function ModelSection({
 
       if (feat) {
         setFeatures(feat);
-        setUtilityDraft(modelOverrideToText(feat.utilityModel));
-        setRoutineDraft(modelOverrideToText(feat.routineModel));
+        setUtilityDraft(normalizeModelOverride(feat.utilityModel));
+        setRoutineDraft(normalizeModelOverride(feat.routineModel));
       }
       if (img) {
         setImgGen(img);
@@ -290,6 +301,7 @@ export function ModelSection({
     let stale = false;
     setLoadingProvider(true);
     setInfFeedback(null);
+    providerModelsCache.current.clear();
     void api.getInferenceSettings(providerQuery.id).then((view) => {
       if (stale) return;
       const id = providerQuery.id ?? view.inference?.providerId ?? "";
@@ -383,16 +395,38 @@ export function ModelSection({
   const handleSaveSpecialized = async () => {
     if (!api?.patchFeatureSettings) return;
     setSpecialSaving(true);
+    setSpecialFeedback(null);
     try {
       const next = await api.patchFeatureSettings({
-        utilityModel: parseModelOverride(utilityDraft),
-        routineModel: parseModelOverride(routineDraft),
+        utilityModel: finalizeModelOverride(utilityDraft),
+        routineModel: finalizeModelOverride(routineDraft),
       });
       setFeatures(next);
+      setUtilityDraft(normalizeModelOverride(next.utilityModel));
+      setRoutineDraft(normalizeModelOverride(next.routineModel));
+      setSpecialFeedback({ ok: true, text: t("settingsSavedFeedback") });
+    } catch (err) {
+      setSpecialFeedback({ ok: false, text: err instanceof Error ? err.message : t("settingsSaveFailed") });
     } finally {
       setSpecialSaving(false);
     }
   };
+
+  const loadProviderModels = useCallback(
+    (providerId: string) => {
+      const cache = providerModelsCache.current;
+      let pending = cache.get(providerId);
+      if (!pending) {
+        pending = api
+          ? api.getInferenceSettings(providerId).then((view) => view.models)
+          : Promise.resolve([]);
+        pending.catch(() => cache.delete(providerId));
+        cache.set(providerId, pending);
+      }
+      return pending;
+    },
+    [api],
+  );
 
   const handleSaveImageGen = async (clear = false) => {
     if (!api?.putImageGenerationSettings) return;
@@ -461,6 +495,16 @@ export function ModelSection({
   const profiles = (infView?.providers ?? []).filter((p) => p.configured ?? (p.connected || p.isCustom));
   const levels = infView?.models.find((m) => m.id === selectedModelId)?.reasoningLevels;
   const activeProvider = profiles.find((p) => p.id === selectedProviderId);
+  const dedicatedLabels = (title: string): DedicatedModelPickerLabels => ({
+    title,
+    provider: t("onbProviderLabel"),
+    model: t("onbModelLabel"),
+    followGlobal: t("settingsModelUseGlobal"),
+    modelPlaceholder: t("onbModelPlaceholder"),
+    providerSearch: t("aiProviderSearch"),
+    modelSearch: t("aiSearch"),
+    noMatches: t("aiNoMatches"),
+  });
 
   return (
     <div data-testid="personal-model-editor">
@@ -952,12 +996,17 @@ export function ModelSection({
           title={t("settingsModelUtilityTitle")}
           description={t("settingsModelUtilityDesc")}
           control={
-            <input
-              aria-label={t("settingsModelUtilityTitle")}
+            <DedicatedModelPicker
               value={utilityDraft}
-              onChange={(e) => setUtilityDraft(e.target.value)}
-              placeholder={t("settingsModelUseGlobal")}
-              className="bs-settings-input w-[220px]"
+              onChange={(next) => {
+                setUtilityDraft(next);
+                setSpecialFeedback(null);
+              }}
+              profiles={profiles}
+              providerNames={providerNames}
+              loadModels={loadProviderModels}
+              labels={dedicatedLabels(t("settingsModelUtilityTitle"))}
+              disabled={!features || specialSaving}
             />
           }
         />
@@ -966,16 +1015,34 @@ export function ModelSection({
           title={t("settingsModelRoutineTitle")}
           description={t("settingsModelRoutineDesc")}
           control={
-            <input
-              aria-label={t("settingsModelRoutineTitle")}
+            <DedicatedModelPicker
               value={routineDraft}
-              onChange={(e) => setRoutineDraft(e.target.value)}
-              placeholder={t("settingsModelUseGlobal")}
-              className="bs-settings-input w-[220px]"
+              onChange={(next) => {
+                setRoutineDraft(next);
+                setSpecialFeedback(null);
+              }}
+              profiles={profiles}
+              providerNames={providerNames}
+              loadModels={loadProviderModels}
+              labels={dedicatedLabels(t("settingsModelRoutineTitle"))}
+              disabled={!features || specialSaving}
             />
           }
         />
-        <div className="bs-settings-row justify-end">
+        <div className="bs-settings-row flex-wrap">
+          <div className="min-w-0 flex-1 text-[12px]">
+            {specialFeedback ? (
+              <span
+                className={
+                  specialFeedback.ok
+                    ? "text-[var(--status-success-fg)]"
+                    : "text-[var(--status-danger-fg)]"
+                }
+              >
+                {specialFeedback.text}
+              </span>
+            ) : null}
+          </div>
           <Button
             variant="secondary"
             size="xs"
