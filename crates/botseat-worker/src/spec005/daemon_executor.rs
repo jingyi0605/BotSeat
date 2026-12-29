@@ -72,8 +72,9 @@ use crate::spec005::executor::{
 };
 use crate::spec005::internal_tool_bridge::{
     CatalogNamespaceSummary, InternalToolPlan, InternalToolTurnContext, InternalToolsHttpClient,
-    build_internal_tool_plan_with_frozen, render_dynamic_tool_catalog_with_caps_and_disabled,
-    render_platform_tool_guidance_with_caps, render_rich_output_guidance,
+    build_internal_tool_plan_with_frozen, build_internal_tool_plan_with_frozen_and_routine_grants,
+    render_dynamic_tool_catalog_with_caps_and_disabled, render_platform_tool_guidance_with_caps,
+    render_rich_output_guidance,
 };
 use crate::spec005::memory_learning::{TurnMemoryExtractionRequest, run_turn_memory_extraction};
 use crate::spec005::preview_publisher::{PreviewPublisher, retract_preview_directly};
@@ -4510,12 +4511,18 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         };
 
         let (owner_user_id, bot_instructions, bot_model, bot_is_primary, bot_is_enterprise) =
-            match resolved_bot {
+            match &resolved_bot {
                 Some(b) => {
-                    let m = extract_bot_model_override(&b);
+                    let m = extract_bot_model_override(b);
                     let is_ent =
                         self.model_runtime.is_enterprise() || b.space_type == SpaceType::Enterprise;
-                    (b.owner_user_id, b.instructions, m, b.is_primary, is_ent)
+                    (
+                        b.owner_user_id.clone(),
+                        b.instructions.clone(),
+                        m,
+                        b.is_primary,
+                        is_ent,
+                    )
                 }
                 None => {
                     // P2-5: Never fall back to `"local-owner"` in enterprise space; resolve real owner from DB.
@@ -4586,10 +4593,43 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             req.prompt.clone()
         };
 
-        let sandbox: Arc<dyn SandboxExecutionDriver> = Arc::new(NoneDriver);
-        // Always exclude credential provider plugins (`bitwarden`, `1password`) in routine runs,
-        // including botless routines that skip `send_handler`.
+        // Spec 010.4.1: Reuse the bot's configured cloud computer sandbox for routine runs
+        // (gracefully falling back to `NoneDriver` for headless_only or botless routines).
+        let (sandbox, sandbox_handle_opt, computer_opt, sandbox_caps) = match &resolved_bot {
+            Some(bot) => self.resolve_sandbox_for_bot(bot, true).await,
+            None => (
+                Arc::new(NoneDriver) as Arc<dyn SandboxExecutionDriver>,
+                None,
+                None,
+                SandboxCapabilitiesMetadata::default(),
+            ),
+        };
+        let has_sandbox = sandbox.exposes_sandbox_tools();
+        let supports_browser = sandbox.supports_browser();
+        let supports_screen = sandbox.supports_screen();
+
+        // Always exclude raw `bitwarden`/`1password` plugin namespaces in routine runs;
+        // pre-authorized routine grants are exposed strictly via Tier 3 builtin `ListCredentials`
+        // + `ReadCredential` when `has_routine_credential_grants` is true (`Spec 010.4.1`).
         let plugin_bridge = self.build_plugin_bridge(&owner_user_id, resolved_bot_id, false, true);
+        let plugin_namespaces: Vec<CatalogNamespaceSummary> =
+            match PluginToolBridge::dynamic_plugin_namespaces(plugin_bridge.as_ref(), "").await {
+                Ok(list) => list
+                    .into_iter()
+                    .map(|ns| CatalogNamespaceSummary {
+                        name: ns.name,
+                        source: "mcp".to_owned(),
+                        status: ns.status,
+                        status_message: ns.status_message,
+                        instructions: ns.instructions,
+                        tools: ns.tools.into_iter().map(|t| t.name).collect(),
+                    })
+                    .collect(),
+                Err(err) => {
+                    warn!(routine_id = %req.routine_id, error = %err, "failed to load plugin dynamic namespaces for routine catalog");
+                    Vec::new()
+                }
+            };
         let delivery = Arc::<TurnDelivery>::default();
         let mut agent_loop = NativeAgentLoop::new(model_provider, sandbox)
             .with_pg_pool(self.pool.clone())
@@ -4597,6 +4637,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         if let Some(ws) = &self.web_search {
             agent_loop = agent_loop.with_web_search_provider(Arc::clone(ws));
         }
+        let mut routine_dynamic_catalog = String::new();
         if let Some(bid) = resolved_bot_id {
             let has_run_row =
                 sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM runs WHERE id = $1)")
@@ -4604,6 +4645,14 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     .fetch_one(&self.pool)
                     .await
                     .unwrap_or(false);
+            let has_routine_credential_grants = if has_run_row {
+                botseat_db::Spec010PluginRepo::new(self.pool.clone())
+                    .has_active_routine_credential_grants(&owner_user_id, bid)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             let internal_ctx = InternalToolTurnContext {
                 bot_id: bid,
                 is_primary_bot: bot_is_primary,
@@ -4620,14 +4669,25 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 user_message_id: None,
             };
             let routine_frozen_plan = internal_ctx.to_frozen_tool_plan_with_task_config(
-                false,
-                false,
-                false,
+                has_sandbox,
+                supports_browser,
+                supports_screen,
                 self.web_search.is_some(),
                 &routine_task_cfg,
             );
-            let internal_plan =
-                build_internal_tool_plan_with_frozen(&internal_ctx, Some(&routine_frozen_plan));
+            let internal_plan = build_internal_tool_plan_with_frozen_and_routine_grants(
+                &internal_ctx,
+                Some(&routine_frozen_plan),
+                has_routine_credential_grants,
+            );
+            routine_dynamic_catalog = render_dynamic_tool_catalog_with_caps_and_disabled(
+                &internal_plan,
+                has_sandbox,
+                supports_browser,
+                supports_screen,
+                &plugin_namespaces,
+                &routine_disabled_tools,
+            );
             let direct_internal_descriptors = internal_plan.direct_tools.clone();
             let internal_descriptors = internal_plan.all_tools();
             let lazy_internal_categories = internal_plan.lazy_categories;
@@ -4663,25 +4723,76 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 }
             }
         }
+        if !supports_browser {
+            agent_loop.catalog_mut().remove_lazy_category("browser");
+        }
+        if !supports_screen {
+            agent_loop.catalog_mut().remove_lazy_category("desktop");
+        }
+
+        let routine_system_prompt = match (
+            bot_instructions.trim().is_empty(),
+            routine_dynamic_catalog.trim().is_empty(),
+        ) {
+            (true, true) => None,
+            (false, true) => Some(bot_instructions),
+            (true, false) => Some(routine_dynamic_catalog),
+            (false, false) => Some(format!("{bot_instructions}\n\n{routine_dynamic_catalog}")),
+        };
 
         let cfg = AgentTurnConfig {
             run_id: req.run_id,
             bot_id: resolved_bot_id
                 .map(|u| u.to_string())
                 .unwrap_or_else(|| "routine".to_owned()),
-            system_prompt: if bot_instructions.trim().is_empty() {
-                None
-            } else {
-                Some(bot_instructions)
-            },
+            channel_id: req.channel_id.map(|u| u.to_string()),
+            computer_id: computer_opt.as_ref().map(|c| c.id.to_string()),
+            system_prompt: routine_system_prompt,
+            freeze_sandbox_tools: Some(has_sandbox),
             disabled_tools: routine_disabled_tools,
             ..AgentTurnConfig::default()
         };
 
-        let outcome = agent_loop
-            .run_turn(&cfg, &prompt, None, None, CancellationToken::new())
-            .await
-            .map_err(DbError::Core)?;
+        let staging_dir_opt = resolved_bot_id.and_then(|bid| {
+            self.workspace_staging_dir
+                .as_ref()
+                .map(|root| root.join(bid.to_string()))
+        });
+        let home_store_pair = match (&self.home_store, &staging_dir_opt) {
+            (Some(store), Some(dir)) if sandbox_handle_opt.is_some() => {
+                Some((store.as_ref(), dir.as_path()))
+            }
+            _ => None,
+        };
+
+        let purge_guard = resolved_bot_id.map(|bid| {
+            SecureFillPurgeGuard::new(
+                self.internal_server_url.clone(),
+                self.control_token.clone(),
+                bid,
+                req.run_id,
+            )
+        });
+        let run_result = agent_loop
+            .run_turn(
+                &cfg,
+                &prompt,
+                sandbox_handle_opt.as_ref(),
+                home_store_pair,
+                CancellationToken::new(),
+            )
+            .await;
+        if let Some(guard) = purge_guard {
+            guard.purge_now().await;
+        }
+        let outcome = run_result.map_err(DbError::Core)?;
+
+        self.persist_computer_workspace_revision(
+            computer_opt,
+            sandbox_caps,
+            outcome.workspace_revision,
+        )
+        .await;
 
         let trimmed = outcome.final_text.trim();
         if let Some(cid) = req.channel_id
