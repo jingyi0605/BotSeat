@@ -21,6 +21,8 @@ export default defineConfig({
           "/api": {
             target: process.env.VITE_DEV_API_PROXY,
             ws: true,
+            timeout: 0,
+            proxyTimeout: 0,
             configure(proxy) {
               // A LAN client must not become a local owner via the dev proxy.
               proxy.on("proxyReq", (outgoing, incoming) => {

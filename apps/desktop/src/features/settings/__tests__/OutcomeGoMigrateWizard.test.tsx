@@ -286,7 +286,7 @@ describe("OutcomeGoMigrateWizard", () => {
     expect(screen.getByText(/worker, server, postgres.*Restart them manually/)).toBeInTheDocument();
   });
 
-  it("hides the source form and shows stage progress while migrating", async () => {
+  it("switches cleanly between settings and progress pages while migrating and after failure", async () => {
     let finish: (value: unknown) => void = () => {};
     const bridge = createMockBridge({
       localMigrateStart: vi.fn().mockReturnValue(
@@ -299,9 +299,14 @@ describe("OutcomeGoMigrateWizard", () => {
 
     render(<OutcomeGoMigrateWizard locale="en-US" bridge={bridge} embedded />);
     await screen.findByTestId("migrate-instance-botseat");
+    expect(screen.getByTestId("migrate-view-settings")).toBeInTheDocument();
+    expect(screen.queryByTestId("migrate-view-progress")).not.toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("button", { name: "Start migration" }));
 
     const stages = await screen.findByTestId("migrate-stages");
+    expect(screen.getByTestId("migrate-view-progress")).toBeInTheDocument();
+    expect(screen.queryByTestId("migrate-view-settings")).not.toBeInTheDocument();
     expect(stages.querySelector('[data-stage-id="source_prepare"]')).toHaveAttribute(
       "data-stage-state",
       "current",
@@ -314,8 +319,101 @@ describe("OutcomeGoMigrateWizard", () => {
 
     finish({ ok: false, exitCode: 1, stdout: "", stderr: "cancelled", json: null });
     await screen.findByText("Migration stopped");
+    // Failure stays dedicated to the progress page without stacking the settings form below it.
+    expect(screen.getByTestId("migrate-view-progress")).toBeInTheDocument();
     expect(stages.isConnected).toBe(true);
+    expect(screen.queryByTestId("migrate-instance-list")).not.toBeInTheDocument();
+
+    // Returning to settings hides the progress view and restores the configured form.
+    fireEvent.click(screen.getAllByRole("button", { name: "Back to settings" })[0]);
+    expect(screen.getByTestId("migrate-view-settings")).toBeInTheDocument();
     expect(screen.getByTestId("migrate-instance-list")).toBeInTheDocument();
+    expect(screen.queryByTestId("migrate-stages")).not.toBeInTheDocument();
+
+    // User can jump back to inspect the previous failed run.
+    fireEvent.click(screen.getByRole("button", { name: "View last run" }));
+    expect(screen.getByTestId("migrate-view-progress")).toBeInTheDocument();
+    expect(screen.getByText("Migration stopped")).toBeInTheDocument();
+    expect(screen.queryByTestId("migrate-instance-list")).not.toBeInTheDocument();
+  });
+
+  it("renders per-stage percentages and live detail for connected-server push stages", async () => {
+    let finish: (value: unknown) => void = () => {};
+    const bridge = createMockBridge({
+      localMigrateStart: vi.fn().mockReturnValue(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      ),
+    } as Partial<HostBridge>);
+    const prepareReplace = vi.fn().mockResolvedValue("b".repeat(32));
+
+    render(
+      <OutcomeGoMigrateWizard
+        locale="en-US"
+        bridge={bridge}
+        embedded
+        targetUrl="http://127.0.0.1:8787"
+        prepareReplace={prepareReplace}
+      />,
+    );
+    await screen.findByTestId("migrate-instance-botseat");
+    fireEvent.change(screen.getByTestId("migrate-replace-confirm"), { target: { value: "REPLACE" } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete and import" }));
+
+    const stages = await screen.findByTestId("migrate-stages");
+    expect(stages.querySelectorAll("li")).toHaveLength(6);
+    expect(stages.querySelector('[data-stage-id="upload"]')).toBeInTheDocument();
+    expect(stages.querySelector('[data-stage-id="database"]')).toBeNull();
+
+    const progress = vi.mocked(bridge.subscribeLocalDeployProgress!).mock.calls[0][0];
+    act(() => {
+      progress({
+        kind: "stage",
+        stage: "upload",
+        percent: 60,
+        message: "Uploading archive · 1.50 GB / 2.50 GB",
+        payload: { status: "running" },
+      });
+    });
+
+    expect(screen.getByTestId("migrate-stage-pct-source_prepare")).toHaveTextContent("100%");
+    expect(screen.getByTestId("migrate-stage-pct-pull_files")).toHaveTextContent("100%");
+    expect(screen.getByTestId("migrate-stage-pct-export_db")).toHaveTextContent("100%");
+    expect(screen.getByTestId("migrate-stage-pct-upload")).toHaveTextContent("60%");
+    expect(screen.getByTestId("migrate-stage-pct-import_db")).toHaveTextContent("0%");
+    expect(screen.getByTestId("migrate-stage-detail")).toHaveTextContent(
+      "Uploading archive · 1.50 GB / 2.50 GB",
+    );
+    // Overall progress: (3 completed + 0.60 upload) / 6 = 60%
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "60");
+
+    finish({
+      ok: true,
+      exitCode: 0,
+      stdout: "",
+      stderr: "",
+      json: {
+        type: "result",
+        result: {
+          url: "http://127.0.0.1:8787",
+          username: "jackson",
+          migrationSummary: {
+            tablesImported: 59,
+            totalRecords: 265049,
+            assetsImported: 239,
+            reencryptedFields: 26,
+            providersImported: 3,
+            workspaceFilesCopied: 64417,
+            agentDataFilesCopied: 2151,
+            ownerUsername: "jackson",
+            warnings: [],
+            reauthNotice: [],
+          },
+        },
+      },
+    });
+    await screen.findByTestId("migrate-complete-card");
   });
 
   it("replace mode requires typed confirmation and sends the owner ticket to the current server", async () => {
@@ -373,5 +471,47 @@ describe("OutcomeGoMigrateWizard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete and import" }));
     await screen.findByText(/owner_required/);
     expect(bridge.localMigrateStart).not.toHaveBeenCalled();
+  });
+
+  it("starts SSH key path empty and distinguishes empty scan results from unscanned state", async () => {
+    const bridge = createMockBridge({
+      localMigrateDiscoverSsh: vi.fn().mockResolvedValue({
+        ok: true,
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+        json: { schemaVersion: 1, instances: [], warnings: [] },
+      }),
+    });
+
+    render(<OutcomeGoMigrateWizard locale="en-US" bridge={bridge} embedded />);
+    await screen.findByTestId("migrate-instance-botseat");
+
+    fireEvent.click(screen.getByRole("radio", { name: "SSH" }));
+    expect(screen.getByText("Not scanned yet")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Host"), { target: { value: "10.255.0.45" } });
+    fireEvent.click(screen.getByRole("radio", { name: "Key file" }));
+
+    const keyInput = screen.getByLabelText("Key path") as HTMLInputElement;
+    expect(keyInput.value).toBe("");
+    const scanBtn = screen.getByRole("button", { name: "Connect & scan" });
+    expect(scanBtn).toBeDisabled();
+
+    fireEvent.change(keyInput, { target: { value: "~/.ssh/id_ed25519_localhost" } });
+    expect(scanBtn).toBeEnabled();
+    fireEvent.click(scanBtn);
+
+    await screen.findByText("No instances found");
+    expect(bridge.localMigrateDiscoverSsh).toHaveBeenCalledWith(
+      expect.objectContaining({
+        host: "10.255.0.45",
+        auth: { kind: "key", keyPath: "~/.ssh/id_ed25519_localhost", passphrase: undefined },
+      }),
+    );
+
+    // Changing connection fields resets back to unscanned state.
+    fireEvent.change(screen.getByLabelText("Host"), { target: { value: "10.255.0.46" } });
+    expect(screen.getByText("Not scanned yet")).toBeInTheDocument();
   });
 });
