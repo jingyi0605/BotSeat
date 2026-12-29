@@ -511,6 +511,67 @@ describe("Spec 005.1 — Inspector 3-mode settings, group coordination, memory &
     );
   });
 
+  it("renders group members in a 4-column grid with inline add tile and Show All toggle", async () => {
+    const bots = Array.from({ length: 12 }, (_, idx) =>
+      makeBot({ id: `bot-${idx + 1}`, name: `Bot ${idx + 1}` }),
+    );
+    const group: InspectorTarget = {
+      kind: "group",
+      id: "grp-grid",
+      name: "Large Squad",
+      description: "Large group",
+      groupMode: "coordinated",
+      coordinatorBotId: "bot-1",
+      notificationsMuted: false,
+      hasAvatar: false,
+      updatedAt: "2026-12-24T00:00:00Z",
+    };
+    const onSelectBot = vi.fn();
+    const api = makeMockApi({
+      getGroupMemberBotIds: vi.fn().mockResolvedValue(bots.map((b) => b.id)),
+    });
+    render(
+      <TooltipProvider>
+        <BotInspector
+          api={api}
+          target={group}
+          bots={bots}
+          locale="en-US"
+          isEnterprise={false}
+          enterprisePaused={false}
+          onSelectBot={onSelectBot}
+          onClose={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    const grid = await screen.findByTestId("group-members-grid");
+    expect(grid.className).toContain("grid-cols-4");
+    expect(within(grid).getByTestId("group-add-member-btn")).toBeTruthy();
+
+    // Collapsed to 3 rows (You + 10 bots + Add = 12 tiles)
+    expect(within(grid).getByText("Bot 10")).toBeTruthy();
+    expect(within(grid).queryByText("Bot 11")).toBeNull();
+    expect(within(grid).getByLabelText("Coordinator")).toBeTruthy();
+
+    // Expand via "Show All"
+    const toggleBtn = screen.getByTestId("group-members-toggle-all");
+    expect(toggleBtn).toHaveTextContent("Show All");
+    fireEvent.click(toggleBtn);
+    expect(within(grid).getByText("Bot 11")).toBeTruthy();
+    expect(within(grid).getByText("Bot 12")).toBeTruthy();
+    expect(toggleBtn).toHaveTextContent("Show Less");
+
+    // Clicking a member opens private chat; clicking remove opens confirm modal without selecting bot
+    fireEvent.click(within(grid).getByRole("button", { name: "Open Bot 1's chat" }));
+    expect(onSelectBot).toHaveBeenCalledWith("bot-1");
+    onSelectBot.mockClear();
+
+    fireEvent.click(within(grid).getByRole("button", { name: "Remove Bot 2" }));
+    expect(onSelectBot).not.toHaveBeenCalled();
+    expect(await screen.findByText("Remove Bot 2 from this conversation?")).toBeTruthy();
+  });
+
   it("drives memory CRUD, dream trigger, snapshot diff comparison and restore", async () => {
     const bot = makeBot();
     const api = makeMockApi();

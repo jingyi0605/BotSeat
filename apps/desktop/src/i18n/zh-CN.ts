@@ -2700,6 +2700,9 @@ export const ZH_CN = {
   // 群聊右栏成员与设置
   groupMembersCount: "成员",
   groupAddMember: "添加成员",
+  groupAddMemberShort: "添加",
+  groupMembersShowAll: "查看更多",
+  groupMembersShowLess: "收起",
   groupOpenBotChat: "打开与 {name} 的私聊",
   groupRemoveMember: "移除 {name}",
   groupRemoveMemberTitle: "将 {name} 移出此群聊？",
