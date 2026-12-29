@@ -3,8 +3,9 @@
 //! `specs/002-核心领域模型与PG17数据库基座/docs/schema-and-migration.md` §2.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use botseat_core::bot::{default_robot_look, is_valid_robot_color, is_valid_robot_icon};
 use botseat_core::enums::ArchiveSourceKind;
 use botseat_core::ids::sha256_hex;
 use botseat_core::models::{JsonlFileDigest, PortableArchiveManifest};
@@ -941,6 +942,7 @@ struct LegacyExportCtx<'a> {
     auth_secret: &'a [u8],
     control_token: Option<&'a [u8]>,
     asset_root: Option<&'a Path>,
+    agent_data_root: Option<&'a Path>,
     default_owner_id: String,
     installation_plugin_keys: HashMap<String, String>,
     connection_platforms: HashMap<String, String>,
@@ -950,6 +952,7 @@ struct LegacyExportCtx<'a> {
     first_criterion_by_revision: HashMap<String, String>,
     known_assets: HashSet<String>,
     asset_entries: Vec<(String, String, i64)>,
+    extra_asset_files: HashMap<String, PathBuf>,
     new_assets: Vec<Value>,
     run_item_seq: HashMap<String, i32>,
     thread_turn_seq: HashMap<String, i32>,
@@ -1134,6 +1137,26 @@ pub async fn export_for_transfer(
     opts: &ExportOptions,
     archive_key: &[u8],
 ) -> Result<ExportSummary, DbError> {
+    export_for_transfer_with_progress(pool, archive_dir, opts, archive_key, |_, _| {}).await
+}
+
+/// Same as `export_for_transfer`, with fine-grained stage progress callbacks `(percent, message)`
+/// covering table snapshot reads (`0..50%`), JSONL serialization (`50..78%`), asset packaging
+/// (`78..90%`), and workspace digest hashing (`90..100%`).
+pub async fn export_for_transfer_with_progress<F>(
+    pool: &PgPool,
+    archive_dir: &Path,
+    opts: &ExportOptions,
+    archive_key: &[u8],
+    mut on_progress: F,
+) -> Result<ExportSummary, DbError>
+where
+    F: FnMut(f64, String),
+{
+    on_progress(
+        2.0,
+        "Opening consistent read-only snapshot on OutcomeGo database".to_owned(),
+    );
     let data_dir = archive_dir.join("data");
     let assets_out_dir = archive_dir.join("assets");
     tokio::fs::create_dir_all(&data_dir).await?;
@@ -1148,19 +1171,18 @@ pub async fn export_for_transfer(
         .fetch_one(&mut *tx)
         .await?;
 
-    let existing_tables: HashSet<String> =
+    let pg_tables: Vec<String> =
         sqlx::query_scalar("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
             .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .collect();
+            .await?;
+    let existing_tables = LegacyTableMap::from_pg_tables(pg_tables);
 
     let mut bucketed: BTreeMap<String, Vec<Value>> = BTreeMap::new();
 
     // Pre-pass: read users, plugin installations, plugin connections, conversations & context_sessions
     // so downstream rows have exact lookup maps (zero guesswork or orphaned FKs).
     let raw_users = if existing_tables.contains("botseat_user") {
-        fetch_pg_rows(&mut tx, "botseat_user", None).await?
+        fetch_pg_rows(&mut tx, &existing_tables, "botseat_user", None).await?
     } else {
         Vec::new()
     };
@@ -1172,7 +1194,14 @@ pub async fn export_for_transfer(
 
     let mut installation_plugin_keys = HashMap::new();
     if existing_tables.contains("botseat_plugin_installation") {
-        for r in fetch_pg_rows(&mut tx, "botseat_plugin_installation", None).await? {
+        for r in fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_plugin_installation",
+            None,
+        )
+        .await?
+        {
             if let (Some(id), Some(pk)) = (
                 r.get("id").and_then(Value::as_str),
                 r.get("plugin_key").and_then(Value::as_str),
@@ -1184,7 +1213,8 @@ pub async fn export_for_transfer(
 
     let mut connection_platforms = HashMap::new();
     if existing_tables.contains("botseat_plugin_connection") {
-        for r in fetch_pg_rows(&mut tx, "botseat_plugin_connection", None).await? {
+        for r in fetch_pg_rows(&mut tx, &existing_tables, "botseat_plugin_connection", None).await?
+        {
             if let Some(id) = r.get("id").and_then(Value::as_str) {
                 let plat = r
                     .get("connector_key")
@@ -1203,7 +1233,7 @@ pub async fn export_for_transfer(
     let mut known_context_sessions = HashSet::new();
     for tbl in ["botseat_conversation", "botseat_context_session"] {
         if existing_tables.contains(tbl) {
-            for r in fetch_pg_rows(&mut tx, tbl, None).await? {
+            for r in fetch_pg_rows(&mut tx, &existing_tables, tbl, None).await? {
                 if let Some(id) = r.get("id").and_then(Value::as_str) {
                     known_context_sessions.insert(id.to_owned());
                 }
@@ -1213,7 +1243,7 @@ pub async fn export_for_transfer(
 
     let mut group_channel_ids = HashSet::new();
     if existing_tables.contains("botseat_channel") {
-        for r in fetch_pg_rows(&mut tx, "botseat_channel", None).await? {
+        for r in fetch_pg_rows(&mut tx, &existing_tables, "botseat_channel", None).await? {
             if r.get("kind").and_then(Value::as_str) == Some("group")
                 && let Some(id) = r.get("id").and_then(Value::as_str)
             {
@@ -1224,7 +1254,7 @@ pub async fn export_for_transfer(
 
     let mut skipped_routine_ids = HashSet::new();
     if existing_tables.contains("botseat_routine") {
-        for r in fetch_pg_rows(&mut tx, "botseat_routine", None).await? {
+        for r in fetch_pg_rows(&mut tx, &existing_tables, "botseat_routine", None).await? {
             if r.get("deleted_at").is_some_and(|v| !v.is_null())
                 && let Some(id) = r.get("id").and_then(Value::as_str)
             {
@@ -1237,6 +1267,7 @@ pub async fn export_for_transfer(
     if existing_tables.contains("botseat_outcome_acceptance_criterion") {
         for r in fetch_pg_rows(
             &mut tx,
+            &existing_tables,
             "botseat_outcome_acceptance_criterion",
             Some("ordinal ASC, id ASC"),
         )
@@ -1258,6 +1289,7 @@ pub async fn export_for_transfer(
         auth_secret: archive_key,
         control_token: opts.control_token.as_deref(),
         asset_root: opts.asset_root.as_deref(),
+        agent_data_root: opts.agent_data_root.as_deref(),
         default_owner_id,
         installation_plugin_keys,
         connection_platforms,
@@ -1267,6 +1299,7 @@ pub async fn export_for_transfer(
         first_criterion_by_revision,
         known_assets: HashSet::new(),
         asset_entries: Vec::new(),
+        extra_asset_files: HashMap::new(),
         new_assets: Vec::new(),
         run_item_seq: HashMap::new(),
         thread_turn_seq: HashMap::new(),
@@ -1279,7 +1312,7 @@ pub async fn export_for_transfer(
         ("botseat_asset", "assets"),
     ] {
         if existing_tables.contains(opt_tbl) {
-            let rows = fetch_pg_rows(&mut tx, opt_tbl, None).await?;
+            let rows = fetch_pg_rows(&mut tx, &existing_tables, opt_tbl, None).await?;
             for r in rows {
                 if target_tbl == "assets"
                     && let Some(sha) = r.get("sha256").and_then(Value::as_str)
@@ -1299,16 +1332,33 @@ pub async fn export_for_transfer(
     }
 
     // 1. Transform all 75 direct legacy PG tables (`botseat_*`) with explicit column adapters.
-    for spec in LEGACY_DIRECT_TABLES {
+    let direct_total = LEGACY_DIRECT_TABLES.len().max(1);
+    let mut last_export_emit = std::time::Instant::now();
+    for (idx, spec) in LEGACY_DIRECT_TABLES.iter().enumerate() {
         if !existing_tables.contains(spec.pg_table) {
             continue;
         }
-        let rows = fetch_pg_rows(&mut tx, spec.pg_table, spec.order_by).await?;
+        let rows = fetch_pg_rows(&mut tx, &existing_tables, spec.pg_table, spec.order_by).await?;
         let target_rows = bucketed.entry(spec.target_table.to_owned()).or_default();
         for raw in rows {
             if let Some(transformed) = transform_direct_table_row(spec.model, raw, &mut ctx)? {
                 target_rows.push(transformed);
             }
+        }
+        if last_export_emit.elapsed() >= std::time::Duration::from_millis(250)
+            || idx + 1 == LEGACY_DIRECT_TABLES.len()
+        {
+            let pct = 5.0 + 35.0 * ((idx + 1) as f64 / direct_total as f64);
+            on_progress(
+                pct,
+                format!(
+                    "Reading legacy tables ({}/{}: {})",
+                    idx + 1,
+                    LEGACY_DIRECT_TABLES.len(),
+                    spec.target_table
+                ),
+            );
+            last_export_emit = std::time::Instant::now();
         }
     }
 
@@ -1336,7 +1386,7 @@ pub async fn export_for_transfer(
 
     // 2. Account (`botseat_account`) -> merge password into `users.password_hash` and enforce `scrypt` algo.
     if existing_tables.contains("botseat_account") {
-        let accounts = fetch_pg_rows(&mut tx, "botseat_account", None).await?;
+        let accounts = fetch_pg_rows(&mut tx, &existing_tables, "botseat_account", None).await?;
         let users = bucketed.entry("users".to_owned()).or_default();
         for raw in accounts {
             let Some(user_id) = raw.get("user_id").and_then(Value::as_str) else {
@@ -1394,7 +1444,7 @@ pub async fn export_for_transfer(
         if !existing_tables.contains(pg_table) {
             continue;
         }
-        let rows = fetch_pg_rows(&mut tx, pg_table, None).await?;
+        let rows = fetch_pg_rows(&mut tx, &existing_tables, pg_table, None).await?;
         if rows.is_empty() {
             continue;
         }
@@ -1474,7 +1524,7 @@ pub async fn export_for_transfer(
         if !existing_tables.contains(pg_table) {
             continue;
         }
-        let rows = fetch_pg_rows(&mut tx, pg_table, None).await?;
+        let rows = fetch_pg_rows(&mut tx, &existing_tables, pg_table, None).await?;
         if rows.is_empty() {
             continue;
         }
@@ -1611,9 +1661,31 @@ pub async fn export_for_transfer(
         settings_by_ns.insert("transcription".to_owned(), row);
     }
 
+    // 3b. OutcomeGo `agent-data/settings.json` (`pinnedAgentIds`, `sidebarSections`, `sidebarMeta`)
+    //     -> `system_settings[sidebar_layout]` keyed by owner user id.
+    if let Some(ad_root) = opts.agent_data_root.as_deref()
+        && let Some(sidebar_val) = export_sidebar_layout_setting(ad_root, &ctx.default_owner_id)
+    {
+        let mut row = Map::new();
+        row.insert(
+            "namespace".to_owned(),
+            Value::String("sidebar_layout".to_owned()),
+        );
+        row.insert("value".to_owned(), sidebar_val);
+        row.insert("version".to_owned(), json!(1));
+        row.insert("updated_at".to_owned(), json!(Utc::now()));
+        settings_by_ns.insert("sidebar_layout".to_owned(), row);
+    }
+
     // 4. PluginNotificationSubscription (`botseat_plugin_notification_subscription`) -> `system_settings[notification_preferences]`
     if existing_tables.contains("botseat_plugin_notification_subscription") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_plugin_notification_subscription", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_plugin_notification_subscription",
+            None,
+        )
+        .await?;
         if !rows.is_empty() {
             let subs: Vec<Value> = rows
                 .into_iter()
@@ -1629,7 +1701,13 @@ pub async fn export_for_transfer(
     // 5. BotConnectorState (`botseat_bot_connector_state`: bot_id, platform, connected, disconnected_at)
     //    Merge into matching `external_messaging_bindings` by `(bot_id, platform)`; fallback into `bots.preferences`.
     if existing_tables.contains("botseat_bot_connector_state") {
-        let states = fetch_pg_rows(&mut tx, "botseat_bot_connector_state", None).await?;
+        let states = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_bot_connector_state",
+            None,
+        )
+        .await?;
         for raw in states {
             let bot_id = req_str(&raw, "bot_id", "botseat_bot_connector_state")?;
             let platform = req_str(&raw, "platform", "botseat_bot_connector_state")?;
@@ -1678,7 +1756,13 @@ pub async fn export_for_transfer(
 
     // 6. MemoryReviewLease (`botseat_memory_review_lease`: bot_id, owner_id, expires_at) -> `memory_curations`
     if existing_tables.contains("botseat_memory_review_lease") {
-        let leases = fetch_pg_rows(&mut tx, "botseat_memory_review_lease", None).await?;
+        let leases = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_memory_review_lease",
+            None,
+        )
+        .await?;
         let curations = bucketed.entry("memory_curations".to_owned()).or_default();
         for raw in leases {
             let bot_id = req_str(&raw, "bot_id", "botseat_memory_review_lease")?;
@@ -1707,7 +1791,13 @@ pub async fn export_for_transfer(
 
     // 7. PluginPrivateSkill (`botseat_plugin_private_skill`: id, name, description, body, files, enabled_bot_ids) -> `saved_skills`
     if existing_tables.contains("botseat_plugin_private_skill") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_plugin_private_skill", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_plugin_private_skill",
+            None,
+        )
+        .await?;
         let skills = bucketed.entry("saved_skills".to_owned()).or_default();
         for raw in rows {
             let raw_id = req_str(&raw, "id", "botseat_plugin_private_skill")?;
@@ -1740,7 +1830,7 @@ pub async fn export_for_transfer(
 
     // 8. Conversation (`botseat_conversation`: id, bot_id, continuity, compaction_epoch) -> `context_sessions`
     if existing_tables.contains("botseat_conversation") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_conversation", None).await?;
+        let rows = fetch_pg_rows(&mut tx, &existing_tables, "botseat_conversation", None).await?;
         let sessions = bucketed.entry("context_sessions".to_owned()).or_default();
         for raw in rows {
             let id = req_str(&raw, "id", "botseat_conversation")?;
@@ -1767,10 +1857,19 @@ pub async fn export_for_transfer(
     }
 
     // 9. Message (`botseat_message`: id, bot_id, conversation_id, run_id, client_id, upstream_item_id, role, content, status)
-    //    Maps into `channel_messages` under the bot's `bot_dm` channel (creating a deterministic `bot_dm` channel if absent).
+    //    In OutcomeGo, user-facing DM chat lives in `outcomego_channel_message`, whereas
+    //    `outcomego_message` stores internal LLM prompt/completion history (including routine,
+    //    background_revival, `[SANDHIDDENPROMPT]`, and `<timestamp><user_query>` wrappers).
+    //    Only fall back to `botseat_message` for bots that have NO `bot_dm` messages in
+    //    `channel_messages`, and filter out internal/background LLM prompts.
     if existing_tables.contains("botseat_message") {
-        let rows =
-            fetch_pg_rows(&mut tx, "botseat_message", Some("created_at ASC, id ASC")).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_message",
+            Some("created_at ASC, id ASC"),
+        )
+        .await?;
         if !rows.is_empty() {
             let mut bot_dm_channels: HashMap<String, String> = HashMap::new();
             let dm_channel_ids: HashSet<String> = bucketed
@@ -1794,6 +1893,44 @@ pub async fn export_for_transfer(
                 }
             }
 
+            let channels_with_messages: HashSet<String> = bucketed
+                .get("channel_messages")
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    m.get("channel_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .collect();
+            let bots_with_dm_messages: HashSet<String> = bot_dm_channels
+                .iter()
+                .filter(|(_, cid)| channels_with_messages.contains(cid.as_str()))
+                .map(|(bid, _)| bid.clone())
+                .collect();
+            let run_origin_by_id: HashMap<String, String> = bucketed
+                .get("runs")
+                .into_iter()
+                .flatten()
+                .filter_map(|r| {
+                    let id = r.get("id").and_then(Value::as_str)?;
+                    let origin = r.get("origin").and_then(Value::as_str)?;
+                    Some((id.to_owned(), origin.to_owned()))
+                })
+                .collect();
+            let hidden_bots: HashSet<String> = bucketed
+                .get("bots")
+                .into_iter()
+                .flatten()
+                .filter(|b| {
+                    b.get("preferences")
+                        .and_then(|p| p.get("hidden_from_sidebar"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                })
+                .filter_map(|b| b.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                .collect();
+
             let mut next_seq: i64 = bucketed
                 .get("channel_messages")
                 .into_iter()
@@ -1805,6 +1942,26 @@ pub async fn export_for_transfer(
 
             for raw in rows {
                 let bot_id = req_str(&raw, "bot_id", "botseat_message")?.to_owned();
+                if bots_with_dm_messages.contains(&bot_id) {
+                    continue;
+                }
+                if let Some(run_id) = raw.get("run_id").and_then(Value::as_str)
+                    && let Some(origin) = run_origin_by_id.get(run_id)
+                    && is_internal_legacy_run_origin(origin)
+                {
+                    continue;
+                }
+                let role = raw.get("role").and_then(Value::as_str).unwrap_or("user");
+                let raw_content = raw.get("content").and_then(Value::as_str).unwrap_or("");
+                if role == "user" && is_internal_legacy_prompt_content(raw_content) {
+                    continue;
+                }
+                let cleaned_content = if role == "user" {
+                    unwrap_legacy_user_query(raw_content)
+                } else {
+                    raw_content.to_owned()
+                };
+
                 let channel_id = if let Some(cid) = bot_dm_channels.get(&bot_id) {
                     cid.clone()
                 } else {
@@ -1823,7 +1980,7 @@ pub async fn export_for_transfer(
                             "group_mode": "relay",
                             "notifications_muted": false,
                             "muted_through_notification_seq": 0,
-                            "hidden_from_sidebar": false,
+                            "hidden_from_sidebar": hidden_bots.contains(&bot_id),
                             "metadata": json!({ "synthesized_from": "botseat_message" }),
                             "created_at": now_val,
                             "updated_at": now_val,
@@ -1841,7 +1998,6 @@ pub async fn export_for_transfer(
                     synth_cid
                 };
 
-                let role = raw.get("role").and_then(Value::as_str).unwrap_or("user");
                 let sender_kind = match role {
                     "assistant" | "agent" => "agent",
                     "system" => "system",
@@ -1873,7 +2029,7 @@ pub async fn export_for_transfer(
                         "message_status": raw.get("status").and_then(Value::as_str).unwrap_or("completed"),
                         "client_id": client_id,
                         "client_id_scope": client_id_scope,
-                        "content": raw.get("content").and_then(Value::as_str).unwrap_or(""),
+                        "content": cleaned_content,
                         "metadata": json!({
                             "legacy_conversation_id": raw.get("conversation_id").cloned().unwrap_or(Value::Null),
                         }),
@@ -1889,6 +2045,7 @@ pub async fn export_for_transfer(
     if existing_tables.contains("botseat_context_compaction") {
         let rows = fetch_pg_rows(
             &mut tx,
+            &existing_tables,
             "botseat_context_compaction",
             Some("sequence ASC, id ASC"),
         )
@@ -1911,7 +2068,13 @@ pub async fn export_for_transfer(
         }
     }
     if existing_tables.contains("botseat_context_prompt_snapshot") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_context_prompt_snapshot", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_context_prompt_snapshot",
+            None,
+        )
+        .await?;
         let sessions = bucketed.entry("context_sessions".to_owned()).or_default();
         for raw in rows {
             let sid = req_str(
@@ -1934,7 +2097,8 @@ pub async fn export_for_transfer(
         }
     }
     if existing_tables.contains("botseat_agent_file_state") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_agent_file_state", None).await?;
+        let rows =
+            fetch_pg_rows(&mut tx, &existing_tables, "botseat_agent_file_state", None).await?;
         for raw in rows {
             let path = req_str(&raw, "path", "botseat_agent_file_state")?.to_owned();
             if let Some(bot_id) = raw
@@ -1987,6 +2151,7 @@ pub async fn export_for_transfer(
     if existing_tables.contains("botseat_subagent_attempt") {
         let rows = fetch_pg_rows(
             &mut tx,
+            &existing_tables,
             "botseat_subagent_attempt",
             Some("created_at ASC, id ASC"),
         )
@@ -2013,7 +2178,7 @@ pub async fn export_for_transfer(
 
     // 12. InboxEvent (`botseat_inbox_event`) -> active/unfinished rows mapped to `job_queue`.
     if existing_tables.contains("botseat_inbox_event") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_inbox_event", None).await?;
+        let rows = fetch_pg_rows(&mut tx, &existing_tables, "botseat_inbox_event", None).await?;
         let jobs = bucketed.entry("job_queue".to_owned()).or_default();
         for raw in rows {
             let status = raw
@@ -2064,7 +2229,7 @@ pub async fn export_for_transfer(
 
     // 13. OutcomeBrief (`botseat_outcome_brief`) & ActivityDigest (`botseat_activity_digest`) -> `outcomes.brief_cache`.
     if existing_tables.contains("botseat_outcome_brief") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_outcome_brief", None).await?;
+        let rows = fetch_pg_rows(&mut tx, &existing_tables, "botseat_outcome_brief", None).await?;
         let outcomes = bucketed.entry("outcomes".to_owned()).or_default();
         for raw in rows {
             let oid = req_str(&raw, "outcome_id", "botseat_outcome_brief")?;
@@ -2081,7 +2246,8 @@ pub async fn export_for_transfer(
         }
     }
     if existing_tables.contains("botseat_activity_digest") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_activity_digest", None).await?;
+        let rows =
+            fetch_pg_rows(&mut tx, &existing_tables, "botseat_activity_digest", None).await?;
         let outcomes = bucketed.entry("outcomes".to_owned()).or_default();
         for raw in rows {
             let item_id = req_str(&raw, "item_id", "botseat_activity_digest")?.to_owned();
@@ -2108,7 +2274,13 @@ pub async fn export_for_transfer(
 
     // 14. LibraryOutcomeLink (`botseat_library_outcome_link`: id, entry_id, outcome_id, relation) -> `library_entries.outcome_links`.
     if existing_tables.contains("botseat_library_outcome_link") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_library_outcome_link", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_library_outcome_link",
+            None,
+        )
+        .await?;
         let entries = bucketed.entry("library_entries".to_owned()).or_default();
         for raw in rows {
             let eid = req_str(&raw, "entry_id", "botseat_library_outcome_link")?;
@@ -2129,7 +2301,13 @@ pub async fn export_for_transfer(
 
     // 15. CalendarSyncResource (`botseat_calendar_sync_resource`: id, account_id, ...) -> `calendar_sync_accounts.resources`.
     if existing_tables.contains("botseat_calendar_sync_resource") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_calendar_sync_resource", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_calendar_sync_resource",
+            None,
+        )
+        .await?;
         let accounts = bucketed
             .entry("calendar_sync_accounts".to_owned())
             .or_default();
@@ -2154,7 +2332,13 @@ pub async fn export_for_transfer(
 
     // 16. ConnectorFileTransfer (`botseat_connector_file_transfer`) -> `assets`
     if existing_tables.contains("botseat_connector_file_transfer") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_connector_file_transfer", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_connector_file_transfer",
+            None,
+        )
+        .await?;
         for raw in rows {
             let res_obj = raw.get("result").and_then(Value::as_object);
             let sha = res_obj
@@ -2214,7 +2398,13 @@ pub async fn export_for_transfer(
 
     // 17. BitwardenReadApproval & ComputerNetworkPolicyApproval -> `approval_requests`
     if existing_tables.contains("botseat_bitwarden_read_approval") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_bitwarden_read_approval", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_bitwarden_read_approval",
+            None,
+        )
+        .await?;
         let target = bucketed.entry("approval_requests".to_owned()).or_default();
         for raw in rows {
             let created_at = raw
@@ -2252,7 +2442,13 @@ pub async fn export_for_transfer(
         }
     }
     if existing_tables.contains("botseat_computer_network_policy_approval") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_computer_network_policy_approval", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_computer_network_policy_approval",
+            None,
+        )
+        .await?;
         let target = bucketed.entry("approval_requests".to_owned()).or_default();
         for raw in rows {
             let created_at = raw
@@ -2289,7 +2485,13 @@ pub async fn export_for_transfer(
 
     // 18. EnterpriseCollabInboxEvent & EnterpriseCollabOutbox -> `enterprise_collab_events`
     if existing_tables.contains("botseat_enterprise_collab_inbox_event") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_enterprise_collab_inbox_event", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_enterprise_collab_inbox_event",
+            None,
+        )
+        .await?;
         let target = bucketed
             .entry("enterprise_collab_events".to_owned())
             .or_default();
@@ -2317,7 +2519,13 @@ pub async fn export_for_transfer(
         }
     }
     if existing_tables.contains("botseat_enterprise_collab_outbox") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_enterprise_collab_outbox", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_enterprise_collab_outbox",
+            None,
+        )
+        .await?;
         let target = bucketed
             .entry("enterprise_collab_events".to_owned())
             .or_default();
@@ -2343,7 +2551,13 @@ pub async fn export_for_transfer(
 
     // 19. TemplateProvenance / OutcomeHandoverManifest / EnterpriseSkillInstallation / EnterpriseKnowledgeMount -> `enterprise_assets`
     if existing_tables.contains("botseat_template_provenance") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_template_provenance", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_template_provenance",
+            None,
+        )
+        .await?;
         let target = bucketed.entry("enterprise_assets".to_owned()).or_default();
         for raw in rows {
             target.push(json!({
@@ -2370,7 +2584,13 @@ pub async fn export_for_transfer(
         }
     }
     if existing_tables.contains("botseat_outcome_handover_manifest") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_outcome_handover_manifest", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_outcome_handover_manifest",
+            None,
+        )
+        .await?;
         let target = bucketed.entry("enterprise_assets".to_owned()).or_default();
         for raw in rows {
             target.push(json!({
@@ -2397,7 +2617,13 @@ pub async fn export_for_transfer(
         }
     }
     if existing_tables.contains("botseat_enterprise_skill_installation") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_enterprise_skill_installation", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_enterprise_skill_installation",
+            None,
+        )
+        .await?;
         let target = bucketed.entry("enterprise_assets".to_owned()).or_default();
         for raw in rows {
             let installed_at = raw
@@ -2430,7 +2656,13 @@ pub async fn export_for_transfer(
         }
     }
     if existing_tables.contains("botseat_enterprise_knowledge_mount") {
-        let rows = fetch_pg_rows(&mut tx, "botseat_enterprise_knowledge_mount", None).await?;
+        let rows = fetch_pg_rows(
+            &mut tx,
+            &existing_tables,
+            "botseat_enterprise_knowledge_mount",
+            None,
+        )
+        .await?;
         let target = bucketed.entry("enterprise_assets".to_owned()).or_default();
         for raw in rows {
             target.push(json!({
@@ -2555,6 +2787,13 @@ pub async fn export_for_transfer(
         }
     }
 
+    // Ensure subagent child bots and their `bot_dm` channels stay hidden from the sidebar.
+    propagate_hidden_sidebar_flags(&mut bucketed);
+
+    // Deduplicate per-channel legacy `sequence` values into globally unique sequences required by
+    // BotSeat v2 (`channel_messages_sequence_key`, `channel_notifications_pkey`) and remap cursors.
+    normalize_legacy_global_sequences(&mut bucketed);
+
     // Flush system_settings (after all fold adapters had a chance to append to it).
     if !settings_by_ns.is_empty() {
         bucketed.insert(
@@ -2570,9 +2809,19 @@ pub async fn export_for_transfer(
 
     tx.commit().await?;
 
-    // Write canonical JSONL files in exact 83-table topological order.
+    // Write canonical JSONL files in exact 84-table topological order.
+    let non_empty_tables = TOPOLOGICAL_TABLE_ORDER
+        .iter()
+        .filter(|&&t| bucketed.get(t).is_some_and(|r| !r.is_empty()))
+        .count()
+        .max(1);
+    on_progress(
+        50.0,
+        format!("Writing {non_empty_tables} canonical JSONL table snapshots"),
+    );
     let mut jsonl_files = Vec::new();
     let mut total_records = 0u64;
+    let mut written_tables = 0usize;
 
     for &table in TOPOLOGICAL_TABLE_ORDER {
         let Some(rows) = bucketed.get(table) else {
@@ -2591,24 +2840,48 @@ pub async fn export_for_transfer(
         tokio::fs::write(archive_dir.join(&rel_path), &buf).await?;
         let count = rows.len() as u64;
         total_records += count;
+        written_tables += 1;
         jsonl_files.push(JsonlFileDigest {
             table: table.to_owned(),
             path: rel_path,
             sha256: sha256_hex(&buf),
             record_count: count,
         });
+        if last_export_emit.elapsed() >= std::time::Duration::from_millis(250)
+            || written_tables == non_empty_tables
+        {
+            let pct = 50.0 + 28.0 * (written_tables as f64 / non_empty_tables as f64);
+            on_progress(
+                pct,
+                format!(
+                    "Serialized {written_tables}/{non_empty_tables} tables ({total_records} records)"
+                ),
+            );
+            last_export_emit = std::time::Instant::now();
+        }
     }
 
+    on_progress(
+        80.0,
+        format!(
+            "Verifying and copying {} referenced assets",
+            ctx.asset_entries.len()
+        ),
+    );
     ctx.asset_entries.sort_by(|a, b| a.0.cmp(&b.0));
     let assets = export_assets_from_entries(
         &ctx.asset_entries,
         opts.asset_root.as_deref(),
         opts.agent_data_root.as_deref(),
+        Some(&ctx.extra_asset_files),
         &assets_out_dir,
     )
     .await?;
     let workspace_digest = match opts.workspace_root.as_deref() {
-        Some(ws) => Some(hash_directory_tree(ws).await?),
+        Some(ws) => {
+            on_progress(90.0, "Computing workspace integrity digest".to_owned());
+            Some(hash_directory_tree(ws).await?)
+        }
         None => None,
     };
 
@@ -2626,6 +2899,15 @@ pub async fn export_for_transfer(
 
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     tokio::fs::write(archive_dir.join("manifest.json"), &manifest_bytes).await?;
+    on_progress(
+        100.0,
+        format!(
+            "Exported {} records across {} tables ({} assets)",
+            total_records,
+            manifest.jsonl_files.len(),
+            manifest.assets.len()
+        ),
+    );
 
     Ok(ExportSummary {
         manifest,
@@ -2750,12 +3032,57 @@ fn transform_direct_table_row(
             }
             m.insert("drafting_policy".to_owned(), Value::Object(draft_pol));
 
+            // Normalize legacy OutcomeGo icon slugs (`classic`, `chip`, `owl`, `helmet`, etc.)
+            // and hex colors (`#ff7a1a`) into BotSeat v2's `robot-v1-*` icons and palette colors
+            // so bots without a custom uploaded avatar never render clipped raw slug text.
+            let bot_id_str = m
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let bot_name = m
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Bot")
+                .to_owned();
+            let raw_icon = m
+                .get("icon")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(ToOwned::to_owned);
+            let raw_color = m
+                .get("color")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(ToOwned::to_owned);
+            if raw_icon
+                .as_deref()
+                .is_some_and(is_legacy_outcomego_icon_slug)
+            {
+                let (default_icon, default_color) = default_robot_look(&bot_name);
+                m.insert("icon".to_owned(), Value::String(default_icon));
+                let mapped_color = raw_color
+                    .as_deref()
+                    .and_then(map_legacy_bot_color)
+                    .unwrap_or(default_color);
+                m.insert("color".to_owned(), Value::String(mapped_color));
+            } else if let Some(ref c) = raw_color
+                && !is_valid_robot_color(c)
+                && let Some(mapped) = map_legacy_bot_color(c)
+            {
+                m.insert("color".to_owned(), Value::String(mapped));
+            }
+
             // Fold remaining business preferences & enterprise metadata into `bots.preferences` JSONB.
             let mut prefs = Map::new();
             prefs.insert(
                 "notifications_enabled".to_owned(),
                 json!(notifications_enabled),
             );
+            let legacy_avatar_path = m
+                .get("avatar_path")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
             for k in [
                 "image_generation_enabled",
                 "hidden_from_sidebar",
@@ -2775,6 +3102,38 @@ fn transform_direct_table_row(
                 {
                     prefs.insert(k.to_owned(), v);
                 }
+            }
+            // Import custom bot avatar image from `<agent_data_root>` into content-addressed
+            // `assets` and populate BotSeat v2's `avatarAssetSha256` + `avatarMimeType`.
+            if let Some(ad_root) = ctx.agent_data_root
+                && let Some(avatar_file) = resolve_legacy_bot_avatar_file(
+                    ad_root,
+                    &bot_id_str,
+                    legacy_avatar_path.as_deref(),
+                )
+                && let Ok(bytes) = std::fs::read(&avatar_file)
+                && !bytes.is_empty()
+                && bytes.len() <= 5 * 1024 * 1024
+            {
+                let sha = sha256_hex(&bytes);
+                let mime = sniff_avatar_mime(&bytes, &avatar_file);
+                let orig_name = avatar_file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| Value::String(n.to_owned()))
+                    .unwrap_or_else(|| Value::String("avatar.png".to_owned()));
+                ctx.register_asset_sha(
+                    sha.clone(),
+                    bytes.len() as i64,
+                    mime.to_owned(),
+                    orig_name,
+                    None,
+                );
+                ctx.extra_asset_files
+                    .entry(sha.clone())
+                    .or_insert(avatar_file);
+                prefs.insert("avatarAssetSha256".to_owned(), Value::String(sha));
+                prefs.insert("avatarMimeType".to_owned(), Value::String(mime.to_owned()));
             }
             m.insert("preferences".to_owned(), Value::Object(prefs));
             // Drop intentionally transient runtime buffers (`pending_memory_exchanges`, `provisioning_error`).
@@ -3009,11 +3368,25 @@ fn transform_direct_table_row(
                 .or_insert_with(|| Value::String(ctx.default_owner_id.clone()));
         }
         "Outcome" => {
+            let owner = m
+                .get("owner_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| ctx.default_owner_id.clone());
+            m.insert("owner_id".to_owned(), Value::String(owner.clone()));
+            if m.get("owner_user_id")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                m.insert("owner_user_id".to_owned(), Value::String(owner));
+            }
             if let Some(bid) = m.remove("bot_id") {
                 m.insert("lead_bot_id".to_owned(), bid);
             }
-            if let Some(desc) = m.remove("description") {
-                m.insert("summary".to_owned(), desc);
+            let summary_val = m.remove("description");
+            if let Some(ref desc) = summary_val {
+                m.insert("summary".to_owned(), desc.clone());
             }
             if let Some(atts) = m.get("attachments") {
                 ctx.register_assets_from_array(atts);
@@ -3023,32 +3396,48 @@ fn transform_direct_table_row(
             {
                 m.insert("current_contract_revision".to_owned(), json!(0));
             }
+            let is_todo = m.get("kind").and_then(Value::as_str) == Some("todo");
             let mut meta = Map::new();
-            for k in [
-                "handover_audit_ref",
-                "parent_outcome_id",
-                "attachments",
-                "tags",
-                "source_ref",
-                "scheduled_at",
-                "prepare_at",
-                "prepare_instruction",
-                "follow_up_at",
-                "snooze_until",
-                "dedupe_key",
-                "kind_meta",
-                "resume_status",
-                "current_revision_id",
-                "created_by",
-                "cancelled_at",
-                "auto_closed_at",
-                "close_summary",
-                "inspection_enabled",
+            if let Some(desc) = summary_val
+                && !desc.is_null()
+            {
+                meta.insert("description".to_owned(), desc);
+            }
+            // Write camelCase metadata keys expected by BotSeat v2's outcome serializer,
+            // unified schedule (`spec005_calendar.rs`), and frontend `GoalCalendar`.
+            for (legacy_key, canonical_key) in [
+                ("handover_audit_ref", "handoverAuditRef"),
+                ("parent_outcome_id", "parentOutcomeId"),
+                ("attachments", "attachments"),
+                ("tags", "tags"),
+                ("source_ref", "sourceRef"),
+                ("scheduled_at", "scheduledAt"),
+                ("prepare_at", "prepareAt"),
+                ("prepare_instruction", "prepareInstruction"),
+                ("follow_up_at", "followUpAt"),
+                ("snooze_until", "snoozeUntil"),
+                ("dedupe_key", "dedupeKey"),
+                ("kind_meta", "kindMeta"),
+                ("resume_status", "resumeStatus"),
+                ("current_revision_id", "currentRevisionId"),
+                ("created_by", "createdBy"),
+                ("cancelled_at", "cancelledAt"),
+                ("auto_closed_at", "autoClosedAt"),
+                ("close_summary", "closeSummary"),
+                ("inspection_enabled", "inspectionEnabled"),
             ] {
-                if let Some(v) = m.remove(k)
+                if let Some(v) = m.remove(legacy_key)
                     && !v.is_null()
                 {
-                    meta.insert(k.to_owned(), v);
+                    // OutcomeGo waiting todos often carry `followUpAt` with `dueAt = NULL`.
+                    // Promote `followUpAt` to `due_at` when absent so Calendar shows them.
+                    if is_todo
+                        && legacy_key == "follow_up_at"
+                        && m.get("due_at").is_none_or(Value::is_null)
+                    {
+                        m.insert("due_at".to_owned(), v.clone());
+                    }
+                    meta.insert(canonical_key.to_owned(), v);
                 }
             }
             m.insert("metadata".to_owned(), Value::Object(meta));
@@ -4153,14 +4542,202 @@ fn transform_legacy_singleton_setting(
     }
 }
 
+/// OutcomeGo v1 allowed `channel_message.sequence` (and `channel_notification.sequence`) to be
+/// unique per-channel rather than globally unique, whereas BotSeat v2 enforces global uniqueness
+/// (`channel_messages_sequence_key`, `channel_notifications_pkey`). When collisions exist, assign
+/// deterministic globally unique `1..=N` sequences while preserving per-channel ordering and
+/// remapping dependent cursors (`channel_notifications.message_sequence`, `channel_read_states`,
+/// `channels.muted_through_notification_seq`).
+fn normalize_legacy_global_sequences(bucketed: &mut BTreeMap<String, Vec<Value>>) {
+    fn remap_cursor(pairs: &[(i64, i64)], old_cursor: i64) -> i64 {
+        if old_cursor <= 0 {
+            return 0;
+        }
+        let mut best = 0i64;
+        for &(old_s, new_s) in pairs {
+            if old_s <= old_cursor && new_s > best {
+                best = new_s;
+            }
+        }
+        best
+    }
+
+    // 1. `channel_messages.sequence`
+    let msg_has_collision = bucketed.get("channel_messages").is_some_and(|rows| {
+        let mut seen = HashSet::with_capacity(rows.len());
+        rows.iter().any(|r| {
+            let seq = r.get("sequence").and_then(Value::as_i64).unwrap_or(0);
+            seq <= 0 || !seen.insert(seq)
+        })
+    });
+    if msg_has_collision {
+        let mut per_channel_map: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+        if let Some(rows) = bucketed.get_mut("channel_messages") {
+            rows.sort_by(|a, b| {
+                compare_json_field(a.get("sequence"), b.get("sequence"))
+                    .then_with(|| compare_json_field(a.get("created_at"), b.get("created_at")))
+                    .then_with(|| compare_json_field(a.get("id"), b.get("id")))
+            });
+            for (idx, row) in rows.iter_mut().enumerate() {
+                let new_seq = (idx as i64) + 1;
+                if let Some(obj) = row.as_object_mut() {
+                    let old_seq = obj.get("sequence").and_then(Value::as_i64).unwrap_or(0);
+                    if let Some(cid) = obj.get("channel_id").and_then(Value::as_str) {
+                        per_channel_map
+                            .entry(cid.to_owned())
+                            .or_default()
+                            .push((old_seq, new_seq));
+                    }
+                    obj.insert("sequence".to_owned(), json!(new_seq));
+                }
+            }
+        }
+        if let Some(notifs) = bucketed.get_mut("channel_notifications") {
+            for row in notifs.iter_mut() {
+                if let Some(obj) = row.as_object_mut()
+                    && let Some(old_mseq) = obj.get("message_sequence").and_then(Value::as_i64)
+                    && let Some(cid) = obj.get("channel_id").and_then(Value::as_str)
+                    && let Some(pairs) = per_channel_map.get(cid)
+                {
+                    let mapped = pairs
+                        .iter()
+                        .find(|&&(o, _)| o == old_mseq)
+                        .map(|&(_, n)| n)
+                        .unwrap_or_else(|| remap_cursor(pairs, old_mseq));
+                    if mapped > 0 {
+                        obj.insert("message_sequence".to_owned(), json!(mapped));
+                    }
+                }
+            }
+        }
+        if let Some(states) = bucketed.get_mut("channel_read_states") {
+            for row in states.iter_mut() {
+                if let Some(obj) = row.as_object_mut()
+                    && let Some(old_read) = obj.get("last_read_sequence").and_then(Value::as_i64)
+                    && old_read > 0
+                    && let Some(cid) = obj.get("channel_id").and_then(Value::as_str)
+                    && let Some(pairs) = per_channel_map.get(cid)
+                {
+                    obj.insert(
+                        "last_read_sequence".to_owned(),
+                        json!(remap_cursor(pairs, old_read)),
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. `channel_notifications.sequence`
+    let notif_has_collision = bucketed.get("channel_notifications").is_some_and(|rows| {
+        let mut seen = HashSet::with_capacity(rows.len());
+        rows.iter().any(|r| {
+            let seq = r.get("sequence").and_then(Value::as_i64).unwrap_or(0);
+            seq <= 0 || !seen.insert(seq)
+        })
+    });
+    if notif_has_collision {
+        let mut per_channel_map: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+        if let Some(rows) = bucketed.get_mut("channel_notifications") {
+            rows.sort_by(|a, b| {
+                compare_json_field(a.get("sequence"), b.get("sequence"))
+                    .then_with(|| compare_json_field(a.get("created_at"), b.get("created_at")))
+                    .then_with(|| compare_json_field(a.get("id"), b.get("id")))
+            });
+            for (idx, row) in rows.iter_mut().enumerate() {
+                let new_seq = (idx as i64) + 1;
+                if let Some(obj) = row.as_object_mut() {
+                    let old_seq = obj.get("sequence").and_then(Value::as_i64).unwrap_or(0);
+                    if let Some(cid) = obj.get("channel_id").and_then(Value::as_str) {
+                        per_channel_map
+                            .entry(cid.to_owned())
+                            .or_default()
+                            .push((old_seq, new_seq));
+                    }
+                    obj.insert("sequence".to_owned(), json!(new_seq));
+                }
+            }
+        }
+        if let Some(states) = bucketed.get_mut("channel_read_states") {
+            for row in states.iter_mut() {
+                if let Some(obj) = row.as_object_mut()
+                    && let Some(old_read) = obj
+                        .get("last_read_notification_sequence")
+                        .and_then(Value::as_i64)
+                    && old_read > 0
+                    && let Some(cid) = obj.get("channel_id").and_then(Value::as_str)
+                    && let Some(pairs) = per_channel_map.get(cid)
+                {
+                    obj.insert(
+                        "last_read_notification_sequence".to_owned(),
+                        json!(remap_cursor(pairs, old_read)),
+                    );
+                }
+            }
+        }
+        if let Some(channels) = bucketed.get_mut("channels") {
+            for row in channels.iter_mut() {
+                if let Some(obj) = row.as_object_mut()
+                    && let Some(old_muted) = obj
+                        .get("muted_through_notification_seq")
+                        .and_then(Value::as_i64)
+                    && old_muted > 0
+                    && let Some(cid) = obj.get("id").and_then(Value::as_str)
+                    && let Some(pairs) = per_channel_map.get(cid)
+                {
+                    obj.insert(
+                        "muted_through_notification_seq".to_owned(),
+                        json!(remap_cursor(pairs, old_muted)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Maps canonical `botseat_*` legacy table names to actual physical PostgreSQL table names,
+/// supporting both `botseat_*` and OutcomeGo's `outcomego_*` table prefixes transparently.
+struct LegacyTableMap {
+    physical: HashMap<String, String>,
+}
+
+impl LegacyTableMap {
+    fn from_pg_tables(tables: impl IntoIterator<Item = String>) -> Self {
+        let raw: Vec<String> = tables.into_iter().collect();
+        let mut physical = HashMap::with_capacity(raw.len() * 2);
+        // Map `outcomego_<name>` under canonical `botseat_<name>` first, then insert exact names
+        // so an explicit `botseat_<name>` takes precedence if both somehow exist.
+        for t in &raw {
+            if let Some(rest) = t.strip_prefix("outcomego_") {
+                physical.insert(format!("botseat_{rest}"), t.clone());
+            }
+        }
+        for t in raw {
+            physical.insert(t.clone(), t);
+        }
+        Self { physical }
+    }
+
+    fn contains(&self, canonical: &str) -> bool {
+        self.physical.contains_key(canonical)
+    }
+
+    fn resolve<'a>(&'a self, canonical: &'a str) -> Option<&'a str> {
+        self.physical.get(canonical).map(String::as_str)
+    }
+}
+
 /// Fetches all rows from a legacy PG table, normalizes top-level `camelCase` column keys to
 /// `snake_case` (preserving nested JSONB payloads verbatim), and applies deterministic Rust-side
 /// sorting so queries never depend on physical column casing (`"createdAt"` vs `created_at`).
 async fn fetch_pg_rows(
     tx: &mut Transaction<'_, Postgres>,
-    pg_table: &str,
+    tables: &LegacyTableMap,
+    canonical_table: &str,
     order_by: Option<&str>,
 ) -> Result<Vec<Value>, DbError> {
+    let Some(pg_table) = tables.resolve(canonical_table) else {
+        return Ok(Vec::new());
+    };
     let sql = format!("SELECT to_jsonb(t) AS row_json FROM public.\"{pg_table}\" AS t");
     let rows = sqlx::query(&sql).fetch_all(&mut **tx).await?;
     let mut out: Vec<Value> = rows
@@ -4383,6 +4960,353 @@ fn camel_to_snake(input: &str) -> String {
     out
 }
 
+/// Read OutcomeGo's `agent-data/settings.json` and translate `pinnedAgentIds` /
+/// `sidebarSections` / `sidebarMeta` into BotSeat v2's `system_settings[sidebar_layout]`.
+fn export_sidebar_layout_setting(agent_data_root: &Path, owner_user_id: &str) -> Option<Value> {
+    let raw = std::fs::read(agent_data_root.join("settings.json")).ok()?;
+    let doc: Value = serde_json::from_slice(&raw).ok()?;
+    let obj = doc.as_object()?;
+
+    let mut pinned_ids: Vec<String> = Vec::new();
+    if let Some(arr) = obj.get("pinnedAgentIds").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                && !pinned_ids.iter().any(|x| x == s)
+            {
+                pinned_ids.push(s.to_owned());
+            }
+        }
+    }
+
+    let mut sections: Vec<Value> = Vec::new();
+    let mut section_by_channel = Map::new();
+    let mut seen_section_ids: HashSet<String> = HashSet::new();
+    if let Some(arr) = obj.get("sidebarSections").and_then(Value::as_array) {
+        for item in arr {
+            let Some(sec) = item.as_object() else {
+                continue;
+            };
+            let Some(sec_id) = sec
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            // OutcomeGo uses synthetic `__agents__` ("Unassigned") for ungrouped bots;
+            // BotSeat v2 renders ungrouped items automatically outside user sections.
+            if sec_id == "__agents__" || !seen_section_ids.insert(sec_id.to_owned()) {
+                continue;
+            }
+            let name: String = sec
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(48)
+                .collect();
+            let collapsed = sec
+                .get("isCollapsed")
+                .or_else(|| sec.get("collapsed"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            sections.push(json!({
+                "id": sec_id,
+                "name": name,
+                "collapsed": collapsed,
+            }));
+            for list_key in ["agentIds", "channelIds"] {
+                if let Some(ids) = sec.get(list_key).and_then(Value::as_array) {
+                    for id_val in ids {
+                        if let Some(id_str) =
+                            id_val.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            section_by_channel
+                                .insert(id_str.to_owned(), Value::String(sec_id.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if pinned_ids.is_empty() && sections.is_empty() {
+        return None;
+    }
+
+    let meta = obj.get("sidebarMeta").and_then(Value::as_object);
+    let revision = meta
+        .and_then(|m| m.get("revision"))
+        .and_then(Value::as_i64)
+        .filter(|&r| r > 0)
+        .unwrap_or(1);
+    let updated_at = meta
+        .and_then(|m| m.get("updatedAt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+
+    let mut root = Map::new();
+    root.insert(
+        owner_user_id.to_owned(),
+        json!({
+            "version": 2,
+            "pinnedIds": pinned_ids,
+            "sections": sections,
+            "sectionByChannel": Value::Object(section_by_channel),
+            "revision": revision,
+            "updatedAt": updated_at,
+        }),
+    );
+    Some(Value::Object(root))
+}
+
+/// Propagate `hidden_from_sidebar` from subagent child bots onto `bots.preferences` and onto
+/// any `bot_dm` channels whose members are exclusively hidden bots.
+fn propagate_hidden_sidebar_flags(bucketed: &mut BTreeMap<String, Vec<Value>>) {
+    let mut hidden_bot_ids: HashSet<String> = HashSet::new();
+    if let Some(bots) = bucketed.get("bots") {
+        for bot in bots {
+            if bot
+                .get("preferences")
+                .and_then(|p| p.get("hidden_from_sidebar"))
+                .and_then(Value::as_bool)
+                == Some(true)
+                && let Some(id) = bot.get("id").and_then(Value::as_str)
+            {
+                hidden_bot_ids.insert(id.to_owned());
+            }
+        }
+    }
+    if let Some(subagents) = bucketed.get("subagents") {
+        for sub in subagents {
+            if let Some(cid) = sub.get("child_bot_id").and_then(Value::as_str) {
+                hidden_bot_ids.insert(cid.to_owned());
+            }
+        }
+    }
+    if hidden_bot_ids.is_empty() {
+        return;
+    }
+
+    if let Some(bots) = bucketed.get_mut("bots") {
+        for bot in bots.iter_mut() {
+            let Some(id) = bot.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if hidden_bot_ids.contains(id)
+                && let Some(prefs) = bot.get_mut("preferences").and_then(Value::as_object_mut)
+            {
+                prefs.insert("hidden_from_sidebar".to_owned(), json!(true));
+            }
+        }
+    }
+
+    let mut members_by_channel: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(members) = bucketed.get("channel_members") {
+        for mem in members {
+            if let (Some(cid), Some(bid)) = (
+                mem.get("channel_id").and_then(Value::as_str),
+                mem.get("bot_id").and_then(Value::as_str),
+            ) {
+                members_by_channel
+                    .entry(cid.to_owned())
+                    .or_default()
+                    .push(bid.to_owned());
+            }
+        }
+    }
+
+    if let Some(channels) = bucketed.get_mut("channels") {
+        for ch in channels.iter_mut() {
+            if ch.get("kind").and_then(Value::as_str) != Some("bot_dm") {
+                continue;
+            }
+            let Some(cid) = ch.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(member_bots) = members_by_channel.get(cid)
+                && !member_bots.is_empty()
+                && member_bots.iter().all(|bid| hidden_bot_ids.contains(bid))
+                && let Some(obj) = ch.as_object_mut()
+            {
+                obj.insert("hidden_from_sidebar".to_owned(), json!(true));
+            }
+        }
+    }
+}
+
+fn is_internal_legacy_run_origin(origin: &str) -> bool {
+    matches!(
+        origin,
+        "routine"
+            | "background_revival"
+            | "agent"
+            | "event"
+            | "outcome"
+            | "curation"
+            | "voice_digest_silent"
+            | "voice_background"
+            | "subagent"
+            | "automation"
+    )
+}
+
+fn is_internal_legacy_prompt_content(content: &str) -> bool {
+    content.contains("[SANDHIDDENPROMPT]") || content.contains("[A background task just completed]")
+}
+
+fn unwrap_legacy_user_query(content: &str) -> String {
+    if let Some(start) = content.find("<user_query>")
+        && let Some(end) = content[start + "<user_query>".len()..].rfind("</user_query>")
+    {
+        let inner =
+            content[start + "<user_query>".len()..start + "<user_query>".len() + end].trim();
+        if !inner.is_empty() {
+            return inner.to_owned();
+        }
+    }
+    content.to_owned()
+}
+
+/// Detect OutcomeGo's legacy ASCII preset icon slugs (`classic`, `chip`, `owl`, `periscope`,
+/// `tv-head`, `hex-visor`, `goggles`, `helmet`, `terminal`, `pod`, `bulb`, etc.) while preserving
+/// BotSeat v2 `robot-v1-*` icons, image URLs, emojis, and single-character badges.
+fn is_legacy_outcomego_icon_slug(icon: &str) -> bool {
+    if icon.len() < 2 || is_valid_robot_icon(icon) {
+        return false;
+    }
+    let bytes = icon.as_bytes();
+    bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Map OutcomeGo's hex color strings (`#ff7a1a`, `#27baae`, etc.) to the closest canonical
+/// BotSeat v2 robot palette color name.
+fn map_legacy_bot_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_valid_robot_color(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    let hex = trimmed.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = i32::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = i32::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = i32::from_str_radix(&hex[4..6], 16).ok()?;
+
+    const PALETTE_RGB: &[(&str, (i32, i32, i32))] = &[
+        ("indigo", (99, 102, 241)),
+        ("amber", (255, 122, 26)),
+        ("orchid", (168, 85, 247)),
+        ("teal", (39, 186, 174)),
+        ("slate", (135, 135, 135)),
+        ("graphite", (75, 85, 99)),
+        ("pearl", (226, 232, 240)),
+        ("coral", (242, 61, 82)),
+        ("mint", (16, 185, 114)),
+        ("sky", (75, 142, 251)),
+        ("lilac", (192, 132, 252)),
+        ("citrus", (132, 204, 22)),
+        ("rose", (239, 71, 155)),
+        ("copper", (164, 121, 82)),
+        ("lagoon", (6, 182, 212)),
+        ("gold", (255, 158, 18)),
+    ];
+
+    PALETTE_RGB
+        .iter()
+        .min_by_key(|(_, (pr, pg, pb))| {
+            let dr = r - pr;
+            let dg = g - pg;
+            let db = b - pb;
+            dr * dr + dg * dg + db * db
+        })
+        .map(|(name, _)| (*name).to_owned())
+}
+
+fn resolve_legacy_bot_avatar_file(
+    agent_data_root: &Path,
+    bot_id: &str,
+    avatar_path: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw_path) = avatar_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let stripped = raw_path
+            .strip_prefix("/home/box/agent-data/")
+            .or_else(|| raw_path.strip_prefix("/app/agent-data/"))
+            .or_else(|| raw_path.strip_prefix("/data/agent-data/"))
+            .or_else(|| raw_path.strip_prefix("/agent-data/"))
+            .unwrap_or_else(|| raw_path.trim_start_matches('/'));
+        let rel = Path::new(stripped);
+        let safe = !stripped.is_empty()
+            && !rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::RootDir
+                )
+            });
+        if safe {
+            let candidate = agent_data_root.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if !bot_id.is_empty()
+        && !bot_id.contains('/')
+        && !bot_id.contains('\\')
+        && bot_id != "."
+        && bot_id != ".."
+    {
+        for name in [
+            "avatar.png",
+            "avatar.jpg",
+            "avatar.jpeg",
+            "avatar.webp",
+            "avatar.gif",
+        ] {
+            let candidate = agent_data_root.join("agents").join(bot_id).join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn sniff_avatar_mime(bytes: &[u8], path: &Path) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return "image/jpeg";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => "image/png",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4412,5 +5336,168 @@ mod tests {
 
         let skipped: BTreeSet<&str> = LEGACY_EXPLICITLY_SKIPPED_MODELS.iter().copied().collect();
         assert_eq!(skipped, BTreeSet::from(["Session", "Verification"]));
+    }
+
+    #[test]
+    fn legacy_table_map_resolves_both_outcomego_and_botseat_prefixes() {
+        let outcomego_only = LegacyTableMap::from_pg_tables(
+            ALL_119_LEGACY_MODEL_TABLES
+                .iter()
+                .map(|(_, tbl)| format!("outcomego_{}", tbl.strip_prefix("botseat_").unwrap())),
+        );
+        for &(_, canonical) in ALL_119_LEGACY_MODEL_TABLES {
+            assert!(outcomego_only.contains(canonical), "missing {canonical}");
+            let expected = format!("outcomego_{}", canonical.strip_prefix("botseat_").unwrap());
+            assert_eq!(outcomego_only.resolve(canonical), Some(expected.as_str()));
+        }
+
+        let mixed = LegacyTableMap::from_pg_tables([
+            "outcomego_user".to_owned(),
+            "botseat_user".to_owned(),
+            "outcomego_bot".to_owned(),
+        ]);
+        assert_eq!(mixed.resolve("botseat_user"), Some("botseat_user"));
+        assert_eq!(mixed.resolve("botseat_bot"), Some("outcomego_bot"));
+        assert_eq!(mixed.resolve("botseat_missing"), None);
+    }
+
+    #[test]
+    fn normalizes_colliding_per_channel_sequences_and_remaps_read_cursors() {
+        let mut bucketed = BTreeMap::new();
+        bucketed.insert(
+            "channel_messages".to_owned(),
+            vec![
+                json!({"id": "m1", "channel_id": "ch-a", "sequence": 1, "created_at": "2026-01-01T00:00:01Z"}),
+                json!({"id": "m2", "channel_id": "ch-b", "sequence": 1, "created_at": "2026-01-01T00:00:02Z"}),
+                json!({"id": "m3", "channel_id": "ch-a", "sequence": 2, "created_at": "2026-01-01T00:00:03Z"}),
+            ],
+        );
+        bucketed.insert(
+            "channel_notifications".to_owned(),
+            vec![json!({"id": "n1", "channel_id": "ch-b", "sequence": 5, "message_sequence": 1})],
+        );
+        bucketed.insert(
+            "channel_read_states".to_owned(),
+            vec![
+                json!({"channel_id": "ch-a", "last_read_sequence": 2}),
+                json!({"channel_id": "ch-b", "last_read_sequence": 1}),
+            ],
+        );
+
+        normalize_legacy_global_sequences(&mut bucketed);
+
+        let seqs: Vec<i64> = bucketed["channel_messages"]
+            .iter()
+            .map(|r| r["sequence"].as_i64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![1, 2, 3]);
+        assert_eq!(
+            bucketed["channel_notifications"][0]["message_sequence"],
+            json!(2)
+        );
+        assert_eq!(
+            bucketed["channel_read_states"][0]["last_read_sequence"],
+            json!(3)
+        );
+        assert_eq!(
+            bucketed["channel_read_states"][1]["last_read_sequence"],
+            json!(2)
+        );
+    }
+
+    #[test]
+    fn exports_sidebar_layout_from_outcomego_settings_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("settings.json"),
+            r#"{
+              "pinnedAgentIds": ["bot-1", "bot-2", "bot-1"],
+              "sidebarSections": [
+                {"id": "sec-1", "name": "系统集成", "agentIds": ["bot-3", "bot-4"], "isCollapsed": false},
+                {"id": "sec-2", "name": "人生如戏", "agentIds": ["bot-5"], "isCollapsed": true},
+                {"id": "__agents__", "name": "Unassigned", "agentIds": [], "isCollapsed": false}
+              ],
+              "sidebarMeta": {"revision": 29, "updatedAt": "2026-12-21T03:17:00.448Z"}
+            }"#,
+        )
+        .unwrap();
+
+        let val = export_sidebar_layout_setting(tmp.path(), "owner-1").unwrap();
+        let entry = &val["owner-1"];
+        assert_eq!(entry["version"], 2);
+        assert_eq!(entry["pinnedIds"], json!(["bot-1", "bot-2"]));
+        assert_eq!(entry["sections"].as_array().unwrap().len(), 2);
+        assert_eq!(entry["sections"][0]["name"], "系统集成");
+        assert_eq!(entry["sections"][0]["collapsed"], false);
+        assert_eq!(entry["sections"][1]["collapsed"], true);
+        assert_eq!(entry["sectionByChannel"]["bot-3"], "sec-1");
+        assert_eq!(entry["sectionByChannel"]["bot-5"], "sec-2");
+        assert_eq!(entry["revision"], 29);
+        assert_eq!(entry["updatedAt"], "2026-12-21T03:17:00.448Z");
+    }
+
+    #[test]
+    fn normalizes_legacy_icons_colors_and_internal_prompts() {
+        assert!(is_legacy_outcomego_icon_slug("classic"));
+        assert!(is_legacy_outcomego_icon_slug("tv-head"));
+        assert!(is_legacy_outcomego_icon_slug("hex-visor"));
+        assert!(!is_legacy_outcomego_icon_slug("robot-v1-orbit-0123"));
+        assert!(!is_legacy_outcomego_icon_slug("🤖"));
+        assert!(!is_legacy_outcomego_icon_slug("https://example.com/a.png"));
+
+        assert_eq!(map_legacy_bot_color("#ff7a1a").as_deref(), Some("amber"));
+        assert_eq!(map_legacy_bot_color("#27baae").as_deref(), Some("teal"));
+        assert_eq!(map_legacy_bot_color("#f23d52").as_deref(), Some("coral"));
+        assert_eq!(map_legacy_bot_color("mint").as_deref(), Some("mint"));
+
+        assert!(is_internal_legacy_prompt_content(
+            "<timestamp>Tue</timestamp>\n<user_query>\n[SANDHIDDENPROMPT][A background task just completed]"
+        ));
+        assert!(!is_internal_legacy_prompt_content("帮我查一下今天的邮件"));
+        assert_eq!(
+            unwrap_legacy_user_query(
+                "<timestamp>Tuesday, Dec 29</timestamp>\n<user_query>\n帮我查一下邮件\n</user_query>"
+            ),
+            "帮我查一下邮件"
+        );
+    }
+
+    #[test]
+    fn propagates_hidden_sidebar_flags_to_subagents_and_dm_channels() {
+        let mut bucketed = BTreeMap::new();
+        bucketed.insert(
+            "bots".to_owned(),
+            vec![
+                json!({"id": "visible-bot", "preferences": {"hidden_from_sidebar": false}}),
+                json!({"id": "sub-bot", "preferences": {}}),
+            ],
+        );
+        bucketed.insert(
+            "subagents".to_owned(),
+            vec![json!({"id": "sub-1", "child_bot_id": "sub-bot"})],
+        );
+        bucketed.insert(
+            "channels".to_owned(),
+            vec![
+                json!({"id": "dm-vis", "kind": "bot_dm", "hidden_from_sidebar": false}),
+                json!({"id": "dm-sub", "kind": "bot_dm", "hidden_from_sidebar": false}),
+            ],
+        );
+        bucketed.insert(
+            "channel_members".to_owned(),
+            vec![
+                json!({"channel_id": "dm-vis", "bot_id": "visible-bot"}),
+                json!({"channel_id": "dm-sub", "bot_id": "sub-bot"}),
+            ],
+        );
+
+        propagate_hidden_sidebar_flags(&mut bucketed);
+
+        assert_eq!(
+            bucketed["bots"][1]["preferences"]["hidden_from_sidebar"],
+            json!(true)
+        );
+        assert_eq!(bucketed["channels"][0]["hidden_from_sidebar"], json!(false));
+        assert_eq!(bucketed["channels"][1]["hidden_from_sidebar"], json!(true));
     }
 }
