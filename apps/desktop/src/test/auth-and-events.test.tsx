@@ -2394,3 +2394,142 @@ describe("resolveBotDirectChannelId regression (bot_dm vs agent_dm)", () => {
     ).toBe(false);
   });
 });
+
+describe("Enterprise unassigned employee instance gate", () => {
+  it("shows dedicated unassigned-instance prompt after enterprise AD login and enters workspace once provisioned", async () => {
+    let instanceAssigned = false;
+    let storedToken: string | null = null;
+    const bridge = createFakeBridge({
+      readLastProfile: () => ({
+        serverUrl: "https://hub.corp.example",
+        connectToEnterprise: true,
+        spaceKind: "enterprise",
+        enterpriseId: "ent-ad-1",
+        enterpriseName: "测试组织",
+        mode: "live",
+        authMode: "required",
+        user: { id: "ad-user-1", username: "zhangsan", displayName: "张三" },
+      }),
+      writeLastProfile: vi.fn(),
+      readAuthToken: vi.fn(async () => storedToken),
+      writeAuthToken: vi.fn(async (_scope, tok) => {
+        storedToken = tok;
+      }),
+      clearAuthToken: vi.fn(async () => {
+        storedToken = null;
+      }),
+    });
+    storedToken = "enterprise-ad-session-token";
+    stubWorkspaceStorageAndStream();
+
+    const bootstrap = {
+      cursor: "1",
+      workspace: { userId: "ad-user-1", username: "zhangsan" },
+      bots: [
+        {
+          id: "ent-bot-1",
+          name: "测试组织助理",
+          status: "idle" as const,
+          spaceType: "enterprise" as const,
+          enterpriseLifecycle: "active" as const,
+          ownershipEpoch: 1,
+          notifyLevel: "all" as const,
+          updatedAt: "2026-12-29T00:00:00Z",
+        },
+      ],
+      channels: [
+        {
+          id: "ent-chan-1",
+          name: "测试组织助理",
+          kind: "direct" as const,
+          groupMode: "direct" as const,
+          notificationsMuted: false,
+          hiddenFromSidebar: false,
+          updatedAt: "2026-12-29T00:00:00Z",
+        },
+      ],
+      latestMessages: [],
+      activeRuns: [],
+      channelRounds: [],
+      subagents: [],
+      runtime: {},
+      capabilities: { instance: [], modelSettingsHidden: true },
+      spaceContext: {
+        spaceType: "enterprise" as const,
+        serverKind: "enterprise" as const,
+        enterpriseId: "ent-ad-1",
+        enterpriseName: "测试组织",
+        policyState: "active" as const,
+      },
+    };
+
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => ({
+        mode: "required" as const,
+        serverKind: "enterprise_hub" as const,
+        space: {
+          spaceKind: "enterprise" as const,
+          enterpriseId: "ent-ad-1",
+          enterpriseName: "测试组织",
+        },
+      })),
+      getClientBootstrap: vi.fn(async () => {
+        if (!instanceAssigned) {
+          throw new BotSeatApiError({
+            code: "employee_instance_unassigned",
+            status: 409,
+            message:
+              "No enterprise employee instance is currently assigned to your account. Stay in the enterprise space and contact your administrator.",
+            details: {
+              hubErrorCode: "INSTANCE_UNASSIGNED",
+              actionHint: "WAIT_FOR_INSTANCE_PROVISIONING",
+            },
+          });
+        }
+        return bootstrap;
+      }),
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      listOutcomes: vi.fn(async () => []),
+      getSettingsWorkspace: vi.fn(async () => null),
+      getChannelDetail: vi.fn(async () => ({ channelId: "ent-chan-1", messages: [] })),
+      signOut: vi.fn(async () => {}),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="css-fallback"
+              desktopHost
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    // Must render dedicated unassigned-instance prompt, NOT "企业空间连接已中断"
+    const gate = await screen.findByTestId("enterprise-instance-unassigned-gate");
+    expect(gate).toHaveTextContent("尚未分配企业员工实例");
+    expect(gate).toHaveTextContent("当前账号尚未分配企业员工实例");
+    expect(gate).toHaveTextContent("测试组织");
+    expect(gate).toHaveTextContent("张三");
+    expect(screen.queryByTestId("enterprise-paused-offline-gate")).not.toBeInTheDocument();
+    expect(screen.queryByText("企业空间连接已中断")).not.toBeInTheDocument();
+    expect(storedToken).toBe("enterprise-ad-session-token");
+
+    // Once admin provisions an instance, clicking "重新检查" enters workspace cleanly
+    instanceAssigned = true;
+    fireEvent.click(screen.getByRole("button", { name: "重新检查" }));
+    await screen.findByTestId("workspace-viewport");
+    expect(screen.getAllByText("测试组织助理").length).toBeGreaterThan(0);
+  });
+});
