@@ -1076,8 +1076,307 @@ class ModelProviderSummary {
   final String? apiFormat;
 }
 
-/// Personal token usage (enterprise read-only view). Null fields render as
-/// "未知 / Unknown", never as 0.
+/// Time windows supported by `GET /api/v0/workspace/token-usage/details`.
+enum PersonalUsagePeriod { today, last7d, last30d, currentMonth, all }
+
+extension PersonalUsagePeriodX on PersonalUsagePeriod {
+  String get apiValue => switch (this) {
+        PersonalUsagePeriod.today => 'today',
+        PersonalUsagePeriod.last7d => '7d',
+        PersonalUsagePeriod.last30d => '30d',
+        PersonalUsagePeriod.currentMonth => 'current_month',
+        PersonalUsagePeriod.all => 'all',
+      };
+
+  static PersonalUsagePeriod parse(String? raw, {PersonalUsagePeriod fallback = PersonalUsagePeriod.currentMonth}) =>
+      switch (raw?.trim().toLowerCase()) {
+        'today' => PersonalUsagePeriod.today,
+        '7d' => PersonalUsagePeriod.last7d,
+        '30d' => PersonalUsagePeriod.last30d,
+        'current_month' => PersonalUsagePeriod.currentMonth,
+        'all' => PersonalUsagePeriod.all,
+        _ => fallback,
+      };
+}
+
+enum PersonalUsageGranularity { hour, day, month }
+
+extension PersonalUsageGranularityX on PersonalUsageGranularity {
+  static PersonalUsageGranularity? tryParse(String? raw) => switch (raw?.trim().toLowerCase()) {
+        'hour' => PersonalUsageGranularity.hour,
+        'day' => PersonalUsageGranularity.day,
+        'month' => PersonalUsageGranularity.month,
+        _ => null,
+      };
+}
+
+@immutable
+class PersonalUsageSummaryData {
+  const PersonalUsageSummaryData({
+    this.status,
+    this.totalTokens,
+    this.inputTokens,
+    this.cacheReadTokens,
+    this.cacheWriteTokens,
+    this.cachedInputTokens,
+    this.outputTokens,
+    this.reasoningTokens,
+    this.invocationCount = 0,
+    this.knownInvocationCount,
+    this.unknownInvocationCount = 0,
+  });
+
+  final String? status;
+  final int? totalTokens;
+  final int? inputTokens;
+  final int? cacheReadTokens;
+  final int? cacheWriteTokens;
+  final int? cachedInputTokens;
+  final int? outputTokens;
+  final int? reasoningTokens;
+  final int invocationCount;
+  final int? knownInvocationCount;
+  final int unknownInvocationCount;
+
+  int? get effectiveCacheReadTokens => cacheReadTokens ?? cachedInputTokens;
+
+  factory PersonalUsageSummaryData.fromJson(Map<dynamic, dynamic> json) {
+    return PersonalUsageSummaryData(
+      status: json['status']?.toString(),
+      totalTokens: _optInt(json['totalTokens']),
+      inputTokens: _optInt(json['inputTokens']),
+      cacheReadTokens: _optInt(json['cacheReadTokens']),
+      cacheWriteTokens: _optInt(json['cacheWriteTokens']),
+      cachedInputTokens: _optInt(json['cachedInputTokens']),
+      outputTokens: _optInt(json['outputTokens']),
+      reasoningTokens: _optInt(json['reasoningTokens']),
+      invocationCount: _optInt(json['invocationCount']) ?? 0,
+      knownInvocationCount: _optInt(json['knownInvocationCount']),
+      unknownInvocationCount: _optInt(json['unknownInvocationCount']) ?? 0,
+    );
+  }
+}
+
+@immutable
+class PersonalUsagePeriodBucket {
+  const PersonalUsagePeriodBucket({
+    required this.bucket,
+    this.label,
+    this.totalTokens,
+    this.inputTokens,
+    this.outputTokens,
+    this.invocationCount = 0,
+    this.knownInvocationCount,
+    this.unknownInvocationCount = 0,
+  });
+
+  final String bucket;
+  final String? label;
+  final int? totalTokens;
+  final int? inputTokens;
+  final int? outputTokens;
+  final int invocationCount;
+  final int? knownInvocationCount;
+  final int unknownInvocationCount;
+
+  factory PersonalUsagePeriodBucket.fromJson(Map<dynamic, dynamic> json) {
+    return PersonalUsagePeriodBucket(
+      bucket: (json['bucket'] ?? json['bucketKey'] ?? '').toString(),
+      label: json['label']?.toString(),
+      totalTokens: _optInt(json['totalTokens']),
+      inputTokens: _optInt(json['inputTokens']),
+      outputTokens: _optInt(json['outputTokens']),
+      invocationCount: _optInt(json['invocationCount']) ?? 0,
+      knownInvocationCount: _optInt(json['knownInvocationCount']),
+      unknownInvocationCount: _optInt(json['unknownInvocationCount']) ?? 0,
+    );
+  }
+}
+
+@immutable
+class PersonalUsageModelRow {
+  const PersonalUsageModelRow({
+    this.providerId,
+    this.providerName,
+    this.modelId,
+    this.modelName,
+    this.totalTokens,
+    this.inputTokens,
+    this.outputTokens,
+    this.invocationCount = 0,
+    this.knownInvocationCount,
+    this.unknownInvocationCount = 0,
+  });
+
+  final String? providerId;
+  final String? providerName;
+  final String? modelId;
+  final String? modelName;
+  final int? totalTokens;
+  final int? inputTokens;
+  final int? outputTokens;
+  final int invocationCount;
+  final int? knownInvocationCount;
+  final int unknownInvocationCount;
+
+  factory PersonalUsageModelRow.fromJson(Map<dynamic, dynamic> json) {
+    return PersonalUsageModelRow(
+      providerId: json['providerId']?.toString(),
+      providerName: json['providerName']?.toString(),
+      modelId: json['modelId']?.toString(),
+      modelName: json['modelName']?.toString(),
+      totalTokens: _optInt(json['totalTokens']),
+      inputTokens: _optInt(json['inputTokens']),
+      outputTokens: _optInt(json['outputTokens']),
+      invocationCount: _optInt(json['invocationCount']) ?? 0,
+      knownInvocationCount: _optInt(json['knownInvocationCount']),
+      unknownInvocationCount: _optInt(json['unknownInvocationCount']) ?? 0,
+    );
+  }
+}
+
+@immutable
+class PersonalUsageBotRow {
+  const PersonalUsageBotRow({
+    this.botId,
+    this.botName,
+    this.system = false,
+    this.deleted = false,
+    this.totalTokens,
+    this.inputTokens,
+    this.outputTokens,
+    this.invocationCount = 0,
+    this.knownInvocationCount,
+    this.unknownInvocationCount = 0,
+  });
+
+  final String? botId;
+  final String? botName;
+  final bool system;
+  final bool deleted;
+  final int? totalTokens;
+  final int? inputTokens;
+  final int? outputTokens;
+  final int invocationCount;
+  final int? knownInvocationCount;
+  final int unknownInvocationCount;
+
+  factory PersonalUsageBotRow.fromJson(Map<dynamic, dynamic> json) {
+    return PersonalUsageBotRow(
+      botId: json['botId']?.toString(),
+      botName: json['botName']?.toString(),
+      system: json['system'] == true,
+      deleted: json['deleted'] == true,
+      totalTokens: _optInt(json['totalTokens']),
+      inputTokens: _optInt(json['inputTokens']),
+      outputTokens: _optInt(json['outputTokens']),
+      invocationCount: _optInt(json['invocationCount']) ?? 0,
+      knownInvocationCount: _optInt(json['knownInvocationCount']),
+      unknownInvocationCount: _optInt(json['unknownInvocationCount']) ?? 0,
+    );
+  }
+}
+
+@immutable
+class PersonalUsageTaskTypeRow {
+  const PersonalUsageTaskTypeRow({
+    required this.taskType,
+    this.totalTokens,
+    this.inputTokens,
+    this.outputTokens,
+    this.invocationCount = 0,
+    this.knownInvocationCount,
+    this.unknownInvocationCount = 0,
+  });
+
+  final String taskType;
+  final int? totalTokens;
+  final int? inputTokens;
+  final int? outputTokens;
+  final int invocationCount;
+  final int? knownInvocationCount;
+  final int unknownInvocationCount;
+
+  factory PersonalUsageTaskTypeRow.fromJson(Map<dynamic, dynamic> json) {
+    return PersonalUsageTaskTypeRow(
+      taskType: (json['taskType'] ?? 'other').toString(),
+      totalTokens: _optInt(json['totalTokens']),
+      inputTokens: _optInt(json['inputTokens']),
+      outputTokens: _optInt(json['outputTokens']),
+      invocationCount: _optInt(json['invocationCount']) ?? 0,
+      knownInvocationCount: _optInt(json['knownInvocationCount']),
+      unknownInvocationCount: _optInt(json['unknownInvocationCount']) ?? 0,
+    );
+  }
+}
+
+/// 4-dimensional personal token usage breakdown matching desktop `PersonalTokenUsageDetailsView`.
+@immutable
+class PersonalTokenUsageDetails {
+  const PersonalTokenUsageDetails({
+    required this.period,
+    this.granularity,
+    this.status,
+    required this.summary,
+    this.byPeriod = const <PersonalUsagePeriodBucket>[],
+    this.byModel = const <PersonalUsageModelRow>[],
+    this.byBot = const <PersonalUsageBotRow>[],
+    this.byTaskType = const <PersonalUsageTaskTypeRow>[],
+  });
+
+  final PersonalUsagePeriod period;
+  final PersonalUsageGranularity? granularity;
+  final String? status;
+  final PersonalUsageSummaryData summary;
+  final List<PersonalUsagePeriodBucket> byPeriod;
+  final List<PersonalUsageModelRow> byModel;
+  final List<PersonalUsageBotRow> byBot;
+  final List<PersonalUsageTaskTypeRow> byTaskType;
+
+  String get resolvedStatus {
+    final s = summary.status ?? status;
+    if (s != null && s.isNotEmpty) return s;
+    if (summary.invocationCount <= 0) return 'empty';
+    if (summary.totalTokens == null) return 'unknown';
+    return summary.unknownInvocationCount > 0 ? 'partial' : 'ready';
+  }
+
+  factory PersonalTokenUsageDetails.fromJson(
+    Map<dynamic, dynamic> json, {
+    PersonalUsagePeriod fallbackPeriod = PersonalUsagePeriod.currentMonth,
+  }) {
+    final summaryRaw = json['summary'];
+    final summary =
+        summaryRaw is Map ? PersonalUsageSummaryData.fromJson(summaryRaw) : const PersonalUsageSummaryData();
+    return PersonalTokenUsageDetails(
+      period: PersonalUsagePeriodX.parse(json['period']?.toString(), fallback: fallbackPeriod),
+      granularity: PersonalUsageGranularityX.tryParse(json['granularity']?.toString()),
+      status: json['status']?.toString(),
+      summary: summary,
+      byPeriod: <PersonalUsagePeriodBucket>[
+        for (final item in (json['byPeriod'] as List? ?? const <dynamic>[]).whereType<Map>())
+          PersonalUsagePeriodBucket.fromJson(item),
+      ],
+      byModel: <PersonalUsageModelRow>[
+        for (final item in (json['byModel'] as List? ?? const <dynamic>[]).whereType<Map>())
+          PersonalUsageModelRow.fromJson(item),
+      ],
+      byBot: <PersonalUsageBotRow>[
+        for (final item in (json['byBot'] as List? ?? const <dynamic>[]).whereType<Map>())
+          PersonalUsageBotRow.fromJson(item),
+      ],
+      byTaskType: <PersonalUsageTaskTypeRow>[
+        for (final item in (json['byTaskType'] as List? ?? const <dynamic>[]).whereType<Map>())
+          PersonalUsageTaskTypeRow.fromJson(item),
+      ],
+    );
+  }
+}
+
+int? _optInt(Object? raw) => raw is num ? raw.toInt() : null;
+
+/// Personal token usage (and enterprise read-only 8-field whitelist view).
+/// Null fields render as "未知 / Unknown", never as 0.
 @immutable
 class TokenUsageSummary {
   const TokenUsageSummary({
@@ -1086,6 +1385,15 @@ class TokenUsageSummary {
     this.today,
     this.thisWeek,
     this.lastMonth,
+    this.status,
+    this.inputTokens,
+    this.outputTokens,
+    this.invocationCount,
+    this.knownInvocationCount,
+    this.unknownInvocationCount,
+    this.windowLabel,
+    this.updatedAt,
+    this.detailsByPeriod = const <PersonalUsagePeriod, PersonalTokenUsageDetails>{},
   });
 
   final int? monthTotal;
@@ -1093,6 +1401,49 @@ class TokenUsageSummary {
   final int? today;
   final int? thisWeek;
   final int? lastMonth;
+  final String? status;
+  final int? inputTokens;
+  final int? outputTokens;
+  final int? invocationCount;
+  final int? knownInvocationCount;
+  final int? unknownInvocationCount;
+  final String? windowLabel;
+  final String? updatedAt;
+  final Map<PersonalUsagePeriod, PersonalTokenUsageDetails> detailsByPeriod;
+
+  TokenUsageSummary copyWith({
+    int? monthTotal,
+    List<int>? dailyTotals,
+    int? today,
+    int? thisWeek,
+    int? lastMonth,
+    String? status,
+    int? inputTokens,
+    int? outputTokens,
+    int? invocationCount,
+    int? knownInvocationCount,
+    int? unknownInvocationCount,
+    String? windowLabel,
+    String? updatedAt,
+    Map<PersonalUsagePeriod, PersonalTokenUsageDetails>? detailsByPeriod,
+  }) {
+    return TokenUsageSummary(
+      monthTotal: monthTotal ?? this.monthTotal,
+      dailyTotals: dailyTotals ?? this.dailyTotals,
+      today: today ?? this.today,
+      thisWeek: thisWeek ?? this.thisWeek,
+      lastMonth: lastMonth ?? this.lastMonth,
+      status: status ?? this.status,
+      inputTokens: inputTokens ?? this.inputTokens,
+      outputTokens: outputTokens ?? this.outputTokens,
+      invocationCount: invocationCount ?? this.invocationCount,
+      knownInvocationCount: knownInvocationCount ?? this.knownInvocationCount,
+      unknownInvocationCount: unknownInvocationCount ?? this.unknownInvocationCount,
+      windowLabel: windowLabel ?? this.windowLabel,
+      updatedAt: updatedAt ?? this.updatedAt,
+      detailsByPeriod: detailsByPeriod ?? this.detailsByPeriod,
+    );
+  }
 }
 
 @immutable
