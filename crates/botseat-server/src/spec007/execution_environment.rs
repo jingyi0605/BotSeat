@@ -7,12 +7,15 @@ use std::time::Instant;
 
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
-use botseat_core::enums::{ComputerLifecycleState, ComputerRole, EnterpriseLifecycle};
+use botseat_core::enums::{
+    ComputerLifecycleState, ComputerRole, EnterpriseLifecycle, SettingsNamespace,
+};
 use botseat_core::execution_env::validate_computer_lifecycle_transition;
 use botseat_core::models::{Computer, HostMachineGrant};
 use botseat_core::{AuthMode, SandboxProviderKind, new_uuid_v7};
 use botseat_db::{
-    ComputersRepo, HostMachineGrantsRepo, IdentityRepo, RuntimeRepo, decrypt_secret, encrypt_secret,
+    ComputersRepo, HostMachineGrantsRepo, IdentityRepo, PersonalComputerRemovalOutcome,
+    RuntimeRepo, decrypt_secret, encrypt_secret,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -70,6 +73,23 @@ pub async fn ensure_default_computer_seeded(
     .fetch_one(&mut *tx)
     .await?;
     if has_any {
+        tx.commit().await?;
+        return Ok(None);
+    }
+
+    let seed_setting: Option<Value> =
+        sqlx::query_scalar("SELECT value FROM system_settings WHERE namespace = $1")
+            .bind(SettingsNamespace::PersonalComputerSeed.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+    let dismissed = seed_setting
+        .and_then(|v| {
+            v.get("dismissedOwners")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().any(|item| item.as_str() == Some(owner)))
+        })
+        .unwrap_or(false);
+    if dismissed {
         tx.commit().await?;
         return Ok(None);
     }
@@ -325,24 +345,56 @@ pub struct DeleteComputerQuery {
     pub reassign_to_default: bool,
 }
 
-async fn fetch_bound_bot_counts(pool: &sqlx::PgPool, computer_ids: &[Uuid]) -> HashMap<Uuid, i64> {
-    if computer_ids.is_empty() {
+async fn fetch_bound_bot_counts(
+    pool: &sqlx::PgPool,
+    owner_user_id: &str,
+    is_enterprise: bool,
+    computers: &[Computer],
+) -> HashMap<Uuid, i64> {
+    if computers.is_empty() {
         return HashMap::new();
     }
+    let computer_ids: Vec<Uuid> = computers.iter().map(|c| c.id).collect();
+    let space_type = if is_enterprise {
+        "enterprise"
+    } else {
+        "personal"
+    };
+
     let rows = sqlx::query(
         r#"
-        SELECT target_computer_id, COUNT(*)::BIGINT AS cnt
-        FROM bots
-        WHERE archived_at IS NULL AND target_computer_id = ANY($1)
-        GROUP BY target_computer_id
+        SELECT b.target_computer_id, COUNT(*)::BIGINT AS cnt
+        FROM bots b
+        WHERE b.archived_at IS NULL
+          AND b.status = 'active'
+          AND b.space_type = $2
+          AND b.enterprise_lifecycle = 'active'
+          AND b.environment_mode <> 'headless_only'
+          AND b.preferences->'hidden_from_sidebar' IS DISTINCT FROM 'true'::jsonb
+          AND b.preferences->>'hidden_from_sidebar' IS DISTINCT FROM 'true'
+          AND NOT EXISTS (
+              SELECT 1 FROM subagents s
+              WHERE s.child_bot_id = b.id
+                AND s.child_bot_id <> s.parent_bot_id
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM retired_agents ra
+              WHERE ra.bot_id = b.id
+          )
+          AND b.target_computer_id = ANY($1)
+          AND ($3 = FALSE OR b.owner_user_id = $4)
+        GROUP BY b.target_computer_id
         "#,
     )
-    .bind(computer_ids)
+    .bind(&computer_ids)
+    .bind(space_type)
+    .bind(is_enterprise)
+    .bind(owner_user_id)
     .fetch_all(pool)
     .await
     .unwrap_or_default();
 
-    let mut counts = HashMap::with_capacity(rows.len());
+    let mut counts = HashMap::with_capacity(computers.len());
     for row in rows {
         if let (Ok(Some(cid)), Ok(cnt)) = (
             row.try_get::<Option<Uuid>, _>("target_computer_id"),
@@ -351,6 +403,45 @@ async fn fetch_bound_bot_counts(pool: &sqlx::PgPool, computer_ids: &[Uuid]) -> H
             counts.insert(cid, cnt);
         }
     }
+
+    // Active top-level bots with `target_computer_id IS NULL` and a default-shared environment
+    // mode implicitly run on the owner's default cloud computer. Excludes archived/non-active,
+    // hidden-from-sidebar, subagent/routine temporary child session, and retired bots.
+    if let Some(default_comp) = computers.iter().find(|c| c.role == ComputerRole::Default) {
+        let implicit_default_cnt: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)::BIGINT
+            FROM bots b
+            WHERE b.archived_at IS NULL
+              AND b.status = 'active'
+              AND b.owner_user_id = $1
+              AND b.space_type = $2
+              AND b.enterprise_lifecycle = 'active'
+              AND b.target_computer_id IS NULL
+              AND b.environment_mode NOT IN ('headless_only', 'dedicated_isolated', 'ephemeral_per_task')
+              AND b.preferences->'hidden_from_sidebar' IS DISTINCT FROM 'true'::jsonb
+              AND b.preferences->>'hidden_from_sidebar' IS DISTINCT FROM 'true'
+              AND NOT EXISTS (
+                  SELECT 1 FROM subagents s
+                  WHERE s.child_bot_id = b.id
+                    AND s.child_bot_id <> s.parent_bot_id
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM retired_agents ra
+                  WHERE ra.bot_id = b.id
+              )
+            "#,
+        )
+        .bind(owner_user_id)
+        .bind(space_type)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+        if implicit_default_cnt > 0 {
+            *counts.entry(default_comp.id).or_insert(0) += implicit_default_cnt;
+        }
+    }
+
     counts
 }
 
@@ -423,8 +514,7 @@ pub async fn list_execution_environments(
     let list = repo
         .list_for_owner(&auth.user_id, auth.enterprise_id.as_deref())
         .await?;
-    let ids: Vec<Uuid> = list.iter().map(|c| c.id).collect();
-    let counts = fetch_bound_bot_counts(&state.pool, &ids).await;
+    let counts = fetch_bound_bot_counts(&state.pool, &auth.user_id, is_ent, &list).await;
     let views: Vec<PublicComputerView> = list
         .into_iter()
         .map(|c| {
@@ -500,10 +590,18 @@ pub async fn create_execution_environment(
     };
     let repo = ComputersRepo::new(state.pool.clone());
     repo.insert(&computer).await?;
-    if role == ComputerRole::Default && req.is_default == Some(true) {
+    if role == ComputerRole::Default {
         demote_other_personal_defaults(&state.pool, &auth.user_id, computer.id).await?;
     }
-    Ok(Json(PublicComputerView::from_model(computer, false, 0)))
+    let counts = fetch_bound_bot_counts(
+        &state.pool,
+        &auth.user_id,
+        false,
+        std::slice::from_ref(&computer),
+    )
+    .await;
+    let bound = counts.get(&computer.id).copied().unwrap_or(0);
+    Ok(Json(PublicComputerView::from_model(computer, false, bound)))
 }
 
 /// `PATCH /api/execution-environments/{id}` (Personal only; 403 in enterprise)
@@ -580,9 +678,72 @@ pub async fn patch_execution_environment(
         demote_other_personal_defaults(&state.pool, &auth.user_id, updated.id).await?;
     }
 
-    let counts = fetch_bound_bot_counts(&state.pool, &[updated.id]).await;
+    let counts = fetch_bound_bot_counts(
+        &state.pool,
+        &auth.user_id,
+        false,
+        std::slice::from_ref(&updated),
+    )
+    .await;
     let bound = counts.get(&updated.id).copied().unwrap_or(0);
     Ok(Json(PublicComputerView::from_model(updated, false, bound)))
+}
+
+async fn purge_per_computer_settings(pool: &PgPool, computer_id: Uuid) {
+    let cid_key = computer_id.to_string();
+    let repo = IdentityRepo::new(pool.clone());
+    for ns in [
+        SettingsNamespace::ComputerDisplay,
+        SettingsNamespace::ComputerNetworkPolicy,
+        SettingsNamespace::BrowserNetwork,
+    ] {
+        for _ in 0..3 {
+            let row = match repo.get_setting(ns).await {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(
+                        computer_id = %computer_id,
+                        namespace = ns.as_str(),
+                        error = %err,
+                        "Failed reading per-computer setting during cleanup"
+                    );
+                    break;
+                }
+            };
+            let mut val = row.value;
+            let removed = val
+                .as_object_mut()
+                .map(|obj| {
+                    let mut changed = false;
+                    for key in ["by_computer", "byComputer"] {
+                        if let Some(by_comp) = obj.get_mut(key).and_then(Value::as_object_mut)
+                            && by_comp.remove(&cid_key).is_some()
+                        {
+                            changed = true;
+                        }
+                    }
+                    changed
+                })
+                .unwrap_or(false);
+            if !removed {
+                break;
+            }
+            match repo.cas_update_setting(ns, row.version, &val).await {
+                Ok(Some(_)) => break,
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::warn!(
+                        computer_id = %computer_id,
+                        namespace = ns.as_str(),
+                        error = %err,
+                        "Failed purging per-computer setting entry"
+                    );
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// `DELETE /api/execution-environments/{id}` (Personal only; supports `?reassignToDefault=true`)
@@ -599,64 +760,65 @@ pub async fn delete_execution_environment(
         ));
     }
     let repo = ComputersRepo::new(state.pool.clone());
-    let existing = repo
-        .get_by_id(id)
+    match repo
+        .remove_personal_computer_atomic(id, &auth.user_id, q.reassign_to_default)
         .await?
-        .ok_or_else(|| ApiError::not_found("computer_not_found", "Computer not found"))?;
-    if existing.owner_user_id != auth.user_id {
-        return Err(ApiError::forbidden(
+    {
+        PersonalComputerRemovalOutcome::NotFound => Err(ApiError::not_found(
+            "computer_not_found",
+            "Computer not found",
+        )),
+        PersonalComputerRemovalOutcome::EnterpriseManaged => Err(ApiError::forbidden(
+            "enterprise_computer_crud_forbidden",
+            "Enterprise-managed computers cannot be removed from personal settings",
+        )),
+        PersonalComputerRemovalOutcome::Forbidden => Err(ApiError::forbidden(
             "forbidden",
             "Not owner of this computer",
-        ));
+        )),
+        PersonalComputerRemovalOutcome::InUse {
+            bound_bots,
+            fallback_default,
+        } => {
+            let bound_bots_json: Vec<Value> = bound_bots
+                .iter()
+                .map(|(bot_id, bot_name)| json!({ "id": bot_id, "name": bot_name }))
+                .collect();
+            let fallback_json = fallback_default
+                .as_ref()
+                .map(|c| json!({ "id": c.id, "name": c.name }));
+            Err(ApiError::conflict(
+                "computer_in_use",
+                "Cloud computer is still bound to active bots",
+            )
+            .with_details(json!({
+                "computerId": id,
+                "boundBots": bound_bots_json,
+                "fallbackDefaultComputer": fallback_json,
+            })))
+        }
+        PersonalComputerRemovalOutcome::Deleted {
+            reassigned_to,
+            promoted_default_computer_id,
+            vnc_revoke_bot_ids,
+        } => {
+            for bot_id in &vnc_revoke_bot_ids {
+                let _ = state.vnc_proxy.revoke_bot(&bot_id.to_string());
+            }
+            let _ = state
+                .host_bridge
+                .browser_network
+                .disconnect_computer_by_id(id)
+                .await;
+            purge_per_computer_settings(&state.pool, id).await;
+            state.health.invalidate().await;
+            Ok(Json(json!({
+                "deleted": true,
+                "reassignedTo": reassigned_to,
+                "promotedDefaultComputerId": promoted_default_computer_id,
+            })))
+        }
     }
-
-    let bound_rows = sqlx::query(
-        r#"
-        SELECT id, name
-        FROM bots
-        WHERE target_computer_id = $1 AND archived_at IS NULL
-        ORDER BY created_at ASC
-        "#,
-    )
-    .bind(id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|e| ApiError::unavailable("db_error", e.to_string()))?;
-
-    if !bound_rows.is_empty() && !q.reassign_to_default {
-        let bound_bots: Vec<Value> = bound_rows
-            .iter()
-            .filter_map(|row| {
-                let bot_id: Uuid = row.try_get("id").ok()?;
-                let bot_name: String = row.try_get("name").ok()?;
-                Some(json!({ "id": bot_id, "name": bot_name }))
-            })
-            .collect();
-        return Err(ApiError::conflict(
-            "computer_in_use",
-            "Cloud computer is still bound to active bots",
-        )
-        .with_details(json!({
-            "computerId": id,
-            "boundBots": bound_bots,
-        })));
-    }
-
-    let reassign_target = if q.reassign_to_default {
-        repo.list_for_owner(&auth.user_id, None)
-            .await?
-            .into_iter()
-            .find(|c| c.id != id && c.role == ComputerRole::Default)
-            .map(|c| c.id)
-    } else {
-        None
-    };
-
-    let deleted = repo.delete_and_maybe_reassign(id, reassign_target).await?;
-    Ok(Json(json!({
-        "deleted": deleted,
-        "reassignedTo": reassign_target,
-    })))
 }
 
 /// `POST /api/execution-environments/{id}/test`

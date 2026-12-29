@@ -325,7 +325,16 @@ impl DaemonBotRunExecutor {
             }
         }
 
+        let env_docker_fallback_dismissed = self.default_sandbox_provider
+            == SandboxProviderKind::Docker
+            && self.model_runtime.enterprise_id().is_none()
+            && ComputersRepo::new(self.pool.clone())
+                .is_default_auto_seed_dismissed(&bot.owner_user_id)
+                .await
+                .unwrap_or(false);
+
         if !driver.exposes_sandbox_tools()
+            && !env_docker_fallback_dismissed
             && self.default_sandbox_provider != SandboxProviderKind::None
             && let Some(registry) = &self.sandbox_registry
             && let Some(fallback_drv) = registry.get(self.default_sandbox_provider)

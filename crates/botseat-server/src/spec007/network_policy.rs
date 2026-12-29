@@ -56,10 +56,13 @@ async fn resolve_target_computer_endpoint(
     computer_id: Option<&str>,
 ) -> Option<(String, Option<String>)> {
     let repo = ComputersRepo::new(state.pool.clone());
-    if let Some(cid_str) = computer_id.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(cid) = Uuid::parse_str(cid_str)
-        && let Ok(Some(comp)) = repo.get_by_id(cid).await
-    {
+    if let Some(cid_str) = computer_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok(cid) = Uuid::parse_str(cid_str) else {
+            return None;
+        };
+        let Ok(Some(comp)) = repo.get_by_id(cid).await else {
+            return None;
+        };
         if let Some(a) = auth
             && comp.owner_user_id != a.user_id
         {
@@ -72,13 +75,23 @@ async fn resolve_target_computer_endpoint(
         && let Ok(list) = repo
             .list_for_owner(&a.user_id, a.enterprise_id.as_deref())
             .await
-        && let Some(comp) = list
+    {
+        if let Some(comp) = list
             .iter()
             .find(|c| c.role == ComputerRole::Default)
             .or_else(|| list.first())
-    {
-        let tok = resolve_computer_token(state, comp);
-        return Some((comp.base_url.clone(), tok));
+        {
+            let tok = resolve_computer_token(state, comp);
+            return Some((comp.base_url.clone(), tok));
+        }
+        if !state.config.is_enterprise()
+            && repo
+                .is_default_auto_seed_dismissed(&a.user_id)
+                .await
+                .unwrap_or(false)
+        {
+            return None;
+        }
     }
     state
         .config

@@ -208,24 +208,39 @@ async fn probe_computer(
             }
         }
         SandboxProviderKind::Docker => {
-            let explicit_url = config
-                .computer_base_url
-                .clone()
-                .filter(|u| !u.trim().is_empty());
-            let target_url = if explicit_url.is_some() {
-                explicit_url
-            } else {
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    sqlx::query_scalar::<_, String>(
-                        "SELECT base_url FROM computers WHERE role = 'default' AND lifecycle_state IN ('ready', 'degraded') ORDER BY updated_at DESC LIMIT 1",
-                    )
-                    .fetch_optional(pool),
+            let db_default_url = tokio::time::timeout(
+                Duration::from_secs(2),
+                sqlx::query_scalar::<_, String>(
+                    "SELECT base_url FROM computers WHERE role = 'default' AND lifecycle_state IN ('ready', 'degraded') ORDER BY updated_at DESC LIMIT 1",
                 )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
+                .fetch_optional(pool),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+
+            let target_url = if db_default_url.is_some() {
+                db_default_url
+            } else {
+                let any_dismissed = !config.is_enterprise()
+                    && tokio::time::timeout(
+                        Duration::from_secs(2),
+                        botseat_db::ComputersRepo::new(pool.clone())
+                            .has_any_default_auto_seed_dismissed(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(false);
+                if any_dismissed {
+                    None
+                } else {
+                    config
+                        .computer_base_url
+                        .clone()
+                        .filter(|u| !u.trim().is_empty())
+                }
             };
 
             let Some(base_url) = target_url else {
