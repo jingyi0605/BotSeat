@@ -66,6 +66,7 @@ import type {
   FeatureSettingsView,
   ForwardLibraryItemResult,
   HostMachinePublicView,
+  ImageCandidateModelView,
   ImageGenerationSettingsView,
   ImageGenerationTestResult,
   ImageModelRef,
@@ -4181,13 +4182,14 @@ export class DemoWorkspaceApi implements WorkspaceApi {
 
   private demoImageGen: ImageGenerationSettingsView = {
     enterpriseManaged: false,
+    enabled: true,
     model: { providerId: "openai", modelId: "gpt-image-1" },
     editModel: null,
     effectiveEditModel: { providerId: "openai", modelId: "gpt-image-1" },
     maxCallsPerTurn: 4,
     providers: [
       { id: "openai", displayName: "OpenAI", apiFormat: "openai-completions" },
-      { id: "google", displayName: "Google Gemini", apiFormat: "google-generative-ai" },
+      { id: "openrouter", displayName: "OpenRouter", apiFormat: "openai-completions" },
     ],
   };
 
@@ -4664,6 +4666,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     if (this.spaceKind === "enterprise") {
       return {
         enterpriseManaged: true,
+        enabled: false,
         model: null,
         editModel: null,
         effectiveEditModel: null,
@@ -4675,19 +4678,36 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async putImageGenerationSettings(input: {
+    enabled?: boolean;
     model: ImageModelRef | null;
     editModel: ImageModelRef | null;
     maxCallsPerTurn: number | null;
   }): Promise<ImageGenerationSettingsView> {
     this.assertPersonalModelSurface();
+    const enabled = input.enabled ?? Boolean(input.model);
     this.demoImageGen = {
       ...this.demoImageGen,
+      enabled,
       model: input.model,
       editModel: input.model ? input.editModel : null,
       effectiveEditModel: input.model ? (input.editModel ?? input.model) : null,
       maxCallsPerTurn: input.maxCallsPerTurn,
     };
     return structuredClone(this.demoImageGen);
+  }
+
+  async listImageGenerationModels(providerId: string): Promise<ImageCandidateModelView[]> {
+    this.assertPersonalModelSurface();
+    if (providerId === "openrouter") {
+      return [
+        { id: "black-forest-labs/flux.2-pro", name: "FLUX.2 Pro", textToImage: true, editing: true, likelyImage: true, maxInputImages: 4 },
+        { id: "openai/gpt-image-1", name: "GPT Image 1", textToImage: true, editing: true, likelyImage: true, maxInputImages: 16 },
+      ];
+    }
+    return [
+      { id: "gpt-image-1", name: "GPT Image 1", textToImage: true, editing: true, likelyImage: true, maxInputImages: 16 },
+      { id: "gpt-image-1-mini", name: "GPT Image 1 Mini", textToImage: true, editing: true, likelyImage: true, maxInputImages: 16 },
+    ];
   }
 
   async testImageGeneration(): Promise<ImageGenerationTestResult> {

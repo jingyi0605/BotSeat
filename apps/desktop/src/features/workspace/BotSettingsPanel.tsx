@@ -204,7 +204,7 @@ export function BotSettingsPanel({
     void api
       .getImageGenerationSettings()
       .then((cfg) => {
-        if (active) setImageGenConfigured(Boolean(cfg.model));
+        if (active) setImageGenConfigured(Boolean(cfg.model) && cfg.enabled !== false);
       })
       .catch(() => {});
     return () => {

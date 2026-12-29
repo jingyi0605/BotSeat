@@ -2359,8 +2359,18 @@ export interface ImageModelRef {
   modelId: string;
 }
 
+export interface ImageCandidateModelView {
+  id: string;
+  name: string;
+  textToImage: boolean;
+  editing: boolean;
+  likelyImage?: boolean;
+  maxInputImages?: number;
+}
+
 export interface ImageGenerationSettingsView {
   enterpriseManaged?: boolean;
+  enabled?: boolean;
   model: ImageModelRef | null;
   editModel: ImageModelRef | null;
   effectiveEditModel?: ImageModelRef | null;
