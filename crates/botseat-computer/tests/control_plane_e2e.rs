@@ -1089,3 +1089,213 @@ async fn sandbox_binary_file_transfer_roundtrip_and_bounds() {
         .unwrap();
     assert_eq!(trav.status(), 400);
 }
+
+#[tokio::test]
+async fn browser_tools_click_target_press_key_wait_for_and_run_code_cdp_alignment() {
+    use axum::extract::ws::WebSocketUpgrade;
+    use futures_util::StreamExt;
+    use std::sync::{Arc, Mutex};
+
+    let recorded: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_ws = recorded.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}/devtools/browser/align-test");
+    let ws_url_json = ws_url.clone();
+
+    let app = axum::Router::new()
+        .route(
+            "/json/version",
+            axum::routing::get(move || {
+                let ws = ws_url_json.clone();
+                async move { axum::Json(json!({ "webSocketDebuggerUrl": ws })) }
+            }),
+        )
+        .route(
+            "/devtools/browser/align-test",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let rec = recorded_ws.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        while let Some(Ok(axum::extract::ws::Message::Text(txt))) =
+                            socket.next().await
+                        {
+                            let req: Value = serde_json::from_str(&txt).unwrap();
+                            let id = req["id"].as_u64().unwrap();
+                            let method = req["method"].as_str().unwrap_or("").to_owned();
+                            let params = req.get("params").cloned().unwrap_or(Value::Null);
+                            rec.lock().unwrap().push((method.clone(), params.clone()));
+
+                            let result = match method.as_str() {
+                                "Runtime.evaluate" => {
+                                    let expr = params
+                                        .get("expression")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if expr.contains("button[type=\\\"submit\\\"]") {
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "found": true,
+                                                    "x": 420.5,
+                                                    "y": 310.0,
+                                                    "width": 120.0,
+                                                    "height": 36.0,
+                                                    "tagName": "BUTTON"
+                                                }
+                                            }
+                                        })
+                                    } else if expr.contains("#missing-btn") {
+                                        json!({ "result": { "value": { "found": false } } })
+                                    } else if expr.contains("const hasWant")
+                                        && expr.contains("Dashboard")
+                                    {
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "matched": true,
+                                                    "url": "http://10.255.0.75/Dashboard",
+                                                    "title": "Jackson-UA/Dashboard"
+                                                }
+                                            }
+                                        })
+                                    } else if expr.contains("const hasWant") {
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "matched": false,
+                                                    "url": "http://10.255.0.75/login",
+                                                    "title": "Jackson-UA/Login"
+                                                }
+                                            }
+                                        })
+                                    } else if expr.contains("return await __fn(page)") {
+                                        json!({
+                                            "result": {
+                                                "type": "object",
+                                                "value": { "title": "Jackson-UA/Main" }
+                                            }
+                                        })
+                                    } else {
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "url": "http://10.255.0.75/Main",
+                                                    "title": "Jackson-UA/Main"
+                                                }
+                                            }
+                                        })
+                                    }
+                                }
+                                _ => json!({ "ok": true }),
+                            };
+                            let resp = json!({ "id": id, "result": result });
+                            let _ = socket
+                                .send(axum::extract::ws::Message::Text(resp.to_string().into()))
+                                .await;
+                        }
+                    })
+                }
+            }),
+        );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let cdp = NativeCdpClient::connect_via_http(&format!("http://{addr}"))
+        .await
+        .unwrap();
+    let exec = BrowserToolExecutor::new(&cdp);
+
+    // 1. browser_click with CSS `target` resolves real center (420.5, 310.0) instead of (0, 0)
+    let click_res = exec
+        .execute(&BrowserToolRequest {
+            tool: "browser_click".to_owned(),
+            args: json!({ "target": "button[type=\"submit\"]", "element": "Login button" }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(click_res.data["clicked"], true);
+    assert_eq!(click_res.data["x"], 420.5);
+    assert_eq!(click_res.data["y"], 310.0);
+    assert_eq!(click_res.data["url"], "http://10.255.0.75/Main");
+
+    // 2. browser_click on non-existent target fails explicitly instead of clicking (0, 0)
+    let missing_err = exec
+        .execute(&BrowserToolRequest {
+            tool: "browser_click".to_owned(),
+            args: json!({ "target": "#missing-btn" }),
+        })
+        .await
+        .unwrap_err();
+    assert!(missing_err.contains("browser_target_not_found"));
+
+    // 3. browser_press_key("Enter") sends virtual key code 13 and "\r"
+    let _ = exec
+        .execute(&BrowserToolRequest {
+            tool: "browser_press_key".to_owned(),
+            args: json!({ "key": "Enter" }),
+        })
+        .await
+        .unwrap();
+    let _ = exec
+        .execute(&BrowserToolRequest {
+            tool: "browser_press_key".to_owned(),
+            args: json!({ "key": "Control+a" }),
+        })
+        .await
+        .unwrap();
+
+    // 4. browser_wait_for(text) matches when page text appears and times out when absent
+    let wait_ok = exec
+        .execute(&BrowserToolRequest {
+            tool: "browser_wait_for".to_owned(),
+            args: json!({ "text": "Dashboard", "time": 2 }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(wait_ok.data["matched"], true);
+
+    let wait_err = exec
+        .execute(&BrowserToolRequest {
+            tool: "browser_wait_for".to_owned(),
+            args: json!({ "text": "NeverAppears", "ms": 150 }),
+        })
+        .await
+        .unwrap_err();
+    assert!(wait_err.contains("browser_wait_timeout"));
+
+    // 5. browser_run_code invokes Playwright-style `async (page) => ...` handlers
+    let run_res = exec
+        .execute(&BrowserToolRequest {
+            tool: "browser_run_code".to_owned(),
+            args: json!({ "code": "async (page) => ({ title: await page.title() })" }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(run_res.data["result"]["value"]["title"], "Jackson-UA/Main");
+
+    let calls = recorded.lock().unwrap().clone();
+    assert!(calls.iter().any(|(m, p)| {
+        m == "Input.dispatchMouseEvent"
+            && p["type"] == "mousePressed"
+            && p["x"] == 420.5
+            && p["y"] == 310.0
+    }));
+    assert!(calls.iter().any(|(m, p)| {
+        m == "Input.dispatchKeyEvent"
+            && p["type"] == "keyDown"
+            && p["key"] == "Enter"
+            && p["windowsVirtualKeyCode"] == 13
+            && p["text"] == "\r"
+    }));
+    assert!(calls.iter().any(|(m, p)| {
+        m == "Input.dispatchKeyEvent"
+            && p["type"] == "keyDown"
+            && p["key"] == "a"
+            && p["modifiers"] == 2
+            && p["commands"] == json!(["selectAll"])
+    }));
+
+    server.abort();
+}
