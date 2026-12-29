@@ -633,9 +633,10 @@ class _ChatScreenState extends State<ChatScreen> {
     final s = S.of(context);
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
-    final safe = MediaQuery.paddingOf(context);
-    final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
-    final bottomClearance = math.max(keyboardInset, safe.bottom);
+    // Only the keyboard-independent top inset is read here: keyboard-driven insets are consumed by
+    // [_ChatThreadList] / [_KeyboardBottomVeil] so a keyboard animation frame does not rebuild the
+    // whole screen (and every message widget) on each frame.
+    final safeTop = MediaQuery.viewPaddingOf(context).top;
     final live = LiveBackendService.maybeOf(controller);
     final conv = controller.conversationById(widget.conversationId);
     final bot = conv == null || conv.botIds.isEmpty ? null : controller.botById(conv.botIds.first);
@@ -698,27 +699,10 @@ class _ChatScreenState extends State<ChatScreen> {
         child: Stack(
           children: <Widget>[
             Positioned.fill(
-              child: ScrollEdgeFeather.underBars(
-                context,
-                hasBottomBar: true,
-                child: ListView.builder(
-                  key: const ValueKey<String>('chat-thread'),
-                  controller: _scrollController,
-                  reverse: true,
-                  keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                  padding: EdgeInsets.fromLTRB(
-                    BotSeatMetrics.pagePaddingX + 2,
-                    BotSeatMetrics.contentTop(safe) + 12,
-                    BotSeatMetrics.pagePaddingX + 2,
-                    bottomClearance +
-                        BotSeatMetrics.bottomBarSafeGap +
-                        BotSeatMetrics.bottomBarHeight +
-                        44 +
-                        (_quote != null ? 44 : 0),
-                  ),
-                  itemCount: reversedItems.length,
-                  itemBuilder: (context, index) => reversedItems[index],
-                ),
+              child: _ChatThreadList(
+                controller: _scrollController,
+                items: reversedItems,
+                extraBottom: _quote != null ? 44 : 0,
               ),
             ),
             // Thin status-bar / home-indicator veils only (zero live-blur budget cost): content must
@@ -727,7 +711,7 @@ class _ChatScreenState extends State<ChatScreen> {
               top: 0,
               left: 0,
               right: 0,
-              height: safe.top + 10,
+              height: safeTop + 10,
               child: IgnorePointer(
                 child: DecoratedBox(
                   decoration: BoxDecoration(
@@ -743,26 +727,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
               ),
             ),
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: keyboardInset,
-              height: keyboardInset > 0 ? 6 : safe.bottom + 6,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.bottomCenter,
-                      end: Alignment.topCenter,
-                      colors: <Color>[
-                        p.background.withValues(alpha: 0.75),
-                        p.background.withValues(alpha: 0),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
+            _KeyboardBottomVeil(color: p.background),
             Positioned(
               top: 0,
               left: 0,
@@ -1422,6 +1387,72 @@ class _BotBubble extends StatelessWidget {
       behavior: HitTestBehavior.opaque,
       onLongPress: onLongPress,
       child: content,
+    );
+  }
+}
+
+/// Reversed message list. Owns the keyboard / safe-area dependent padding so keyboard animation
+/// frames rebuild only this widget; [items] keeps the same widget instances across those frames,
+/// so the visible message subtrees are not rebuilt.
+class _ChatThreadList extends StatelessWidget {
+  const _ChatThreadList({required this.controller, required this.items, required this.extraBottom});
+
+  final ScrollController controller;
+  final List<Widget> items;
+  final double extraBottom;
+
+  @override
+  Widget build(BuildContext context) {
+    final safe = MediaQuery.paddingOf(context);
+    final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    final bottomClearance = math.max(keyboardInset, safe.bottom);
+    return ScrollEdgeFeather.underBars(
+      context,
+      hasBottomBar: true,
+      child: ListView.builder(
+        key: const ValueKey<String>('chat-thread'),
+        controller: controller,
+        reverse: true,
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: EdgeInsets.fromLTRB(
+          BotSeatMetrics.pagePaddingX + 2,
+          BotSeatMetrics.contentTop(safe) + 12,
+          BotSeatMetrics.pagePaddingX + 2,
+          bottomClearance + BotSeatMetrics.bottomBarSafeGap + BotSeatMetrics.bottomBarHeight + 44 + extraBottom,
+        ),
+        itemCount: items.length,
+        itemBuilder: (context, index) => items[index],
+      ),
+    );
+  }
+}
+
+/// Thin home-indicator / keyboard-edge veil that follows the keyboard (zero live-blur cost).
+class _KeyboardBottomVeil extends StatelessWidget {
+  const _KeyboardBottomVeil({required this.color});
+
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    final safeBottom = MediaQuery.paddingOf(context).bottom;
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: keyboardInset,
+      height: keyboardInset > 0 ? 6 : safeBottom + 6,
+      child: IgnorePointer(
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.bottomCenter,
+              end: Alignment.topCenter,
+              colors: <Color>[color.withValues(alpha: 0.75), color.withValues(alpha: 0)],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

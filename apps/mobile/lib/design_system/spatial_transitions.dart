@@ -429,7 +429,7 @@ class _EdgeBackSwipeState extends State<_EdgeBackSwipe> {
           start: 0,
           top: 0,
           bottom: 0,
-          width: math.max(20, MediaQuery.paddingOf(context).left + 20),
+          width: math.max(20, MediaQuery.viewPaddingOf(context).left + 20),
           child: GestureDetector(
             behavior: HitTestBehavior.translucent,
             onHorizontalDragStart: (_) {

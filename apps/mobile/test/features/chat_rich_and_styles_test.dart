@@ -24,6 +24,36 @@ final Uint8List _kSamplePng = base64Decode(
 
 void main() {
   group('ChatScreen latest anchor, desktop styles & Spec 016 rich blocks', () {
+    testWidgets('keyboard inset changes do not rebuild message widgets', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      controller.applyMessages('conv-engineer', <ChatMessage>[
+        for (var i = 1; i <= 20; i++)
+          ChatMessage(
+            id: 'kb-$i',
+            conversationId: 'conv-engineer',
+            role: i.isOdd ? ChatRole.user : ChatRole.assistant,
+            kind: ChatBlockKind.text,
+            text: LocalizedText.same('Keyboard message $i'),
+          ),
+      ]);
+      await pumpScreen(tester, controller, ChatScreen(conversationId: 'conv-engineer', draftStore: ChatDraftStore()));
+      final before = tester.widget(byKey('chat-msg-kb-20'));
+      final paddingBefore = tester.widget<ListView>(byKey('chat-thread')).padding!.resolve(TextDirection.ltr).bottom;
+
+      // Simulate a keyboard animation frame.
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300 * 3);
+      await tester.pump();
+
+      // The list follows the keyboard, but the message widgets are the same instances:
+      // ChatScreen itself did not rebuild for the inset change.
+      final paddingAfter = tester.widget<ListView>(byKey('chat-thread')).padding!.resolve(TextDirection.ltr).bottom;
+      expect(paddingAfter, greaterThan(paddingBefore));
+      expect(identical(tester.widget(byKey('chat-msg-kb-20')), before), isTrue);
+      tester.view.resetViewInsets();
+      await disposeApp(tester, controller);
+    });
+
     testWidgets('opens directly at the latest messages instead of earliest', (tester) async {
       useViewport(tester, logical: kTallViewport);
       final controller = makeController();

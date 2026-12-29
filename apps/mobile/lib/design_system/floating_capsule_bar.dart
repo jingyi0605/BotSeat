@@ -424,7 +424,8 @@ class FloatingTopCapsuleBarState extends State<FloatingTopCapsuleBar> with Singl
 
   @override
   Widget build(BuildContext context) {
-    final safeTop = widget.includeSafeArea ? MediaQuery.paddingOf(context).top : 0.0;
+    // viewPadding: unaffected by keyboard insets, so keyboard animation frames do not rebuild the bar.
+    final safeTop = widget.includeSafeArea ? MediaQuery.viewPaddingOf(context).top : 0.0;
     final quality = GlassQualityScope.of(context);
     Widget? title = widget.title;
     if (title != null) {
@@ -527,7 +528,8 @@ class FloatingBottomCapsuleBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final safeBottom = includeSafeArea ? MediaQuery.paddingOf(context).bottom : 0.0;
+    // viewPadding: the bar stays behind the keyboard and does not rebuild on keyboard animation frames.
+    final safeBottom = includeSafeArea ? MediaQuery.viewPaddingOf(context).bottom : 0.0;
     final quality = GlassQualityScope.of(context);
     return GlassSharedBackdrop(
       debugLabel: 'bottom-capsule-bar',
@@ -762,7 +764,9 @@ class ScrollEdgeFeather extends StatelessWidget {
   /// Feathers sized to sit under the floating top / bottom bars (matching `glass.css` `.edge-top` / `.edge-bottom`).
   factory ScrollEdgeFeather.underBars(BuildContext context,
       {Key? key, required Widget child, bool hasBottomBar = true}) {
-    final safe = MediaQuery.paddingOf(context);
+    // viewPadding: the feathers sit at the screen edges (behind any keyboard); reading it keeps keyboard
+    // animation frames from rebuilding the whole scroll view, including on offstage routes.
+    final safe = MediaQuery.viewPaddingOf(context);
     return ScrollEdgeFeather(
       key: key,
       topInset: 0,

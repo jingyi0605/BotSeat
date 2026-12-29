@@ -59,7 +59,9 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
       builder: (context, controller, store) {
         final s = S.of(context);
         final theme = BotSeatTheme.of(context);
-        final safe = MediaQuery.paddingOf(context);
+        // viewPadding: keyboard animations on pages pushed above (e.g. chat) must not rebuild the
+        // offstage directory list on every frame.
+        final safe = MediaQuery.viewPaddingOf(context);
         final pinned = controller.pinnedBots;
         final children = <Widget>[
           if (controller.enterpriseFailClosed)
@@ -123,7 +125,7 @@ class _DirectoryScreenState extends State<DirectoryScreen> {
                       _dismissedUpdateTipKey != controller.updateIndicator.tipKey)
                     Positioned(
                       left: BotSeatMetrics.barSideInset,
-                      bottom: MediaQuery.paddingOf(context).bottom +
+                      bottom: safe.bottom +
                           BotSeatMetrics.bottomBarSafeGap +
                           BotSeatMetrics.bottomBarHeight +
                           2,

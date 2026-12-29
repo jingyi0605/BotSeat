@@ -174,6 +174,27 @@ void main() {
       await disposeApp(tester, controller);
     });
 
+    testWidgets('keyboard insets on a pushed chat do not rebuild the offstage directory', (tester) async {
+      useViewport(tester);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.directory);
+      final row = find.byWidgetPredicate((w) => w.key is ValueKey<String> && (w.key! as ValueKey<String>).value.startsWith('conv-row-'));
+      await tester.tap(row.first);
+      await pumpFrames(tester, frames: 10);
+      expect(byKey('chat-thread'), findsOneWidget);
+      final directoryList = find.byKey(const ValueKey<String>('directory-list'), skipOffstage: false).first;
+      final before = tester.widget(directoryList);
+
+      // A keyboard animation frame: the device reports both a view inset and a reduced padding.
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300 * 3);
+      tester.view.padding = const FakeViewPadding(top: 59 * 3);
+      await tester.pump();
+
+      expect(identical(tester.widget(directoryList), before), isTrue);
+      tester.view.resetViewInsets();
+      await disposeApp(tester, controller);
+    });
+
     testWidgets('72dp right swipe opens Settings, left swipe opens Outcomes', (tester) async {
       useViewport(tester);
       final controller = makeController();
