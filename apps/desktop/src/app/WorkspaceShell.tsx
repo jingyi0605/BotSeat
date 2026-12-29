@@ -1457,13 +1457,7 @@ export function WorkspaceShell({
                 <GroupAvatar index={item.avatarIndex} />
               )}
             </span>
-            {item.isWorking && (
-              <span
-                className="bs-working-dot"
-                data-size="md"
-                data-corner={item.bot?.isPrimary || showUnread ? "bl" : undefined}
-              />
-            )}
+            {item.isWorking && <span className="bs-working-dot" data-size="md" />}
             {item.bot?.isPrimary && !showUnread && (
               <PrimaryBotCrownBadge size="md" title={t("primaryBotBadge")} />
             )}
@@ -2042,15 +2036,7 @@ export function WorkspaceShell({
                                 <GroupAvatar index={item.avatarIndex} large />
                               )}
                             </span>
-                            {item.isWorking && (
-                              <span
-                                className="bs-working-dot"
-                                data-size="pin"
-                                data-corner={
-                                  item.bot?.isPrimary || item.unread > 0 ? "bl" : undefined
-                                }
-                              />
-                            )}
+                            {item.isWorking && <span className="bs-working-dot" data-size="pin" />}
                             {item.bot?.isPrimary && item.unread === 0 && (
                               <PrimaryBotCrownBadge size="pin" title={t("primaryBotBadge")} />
                             )}
