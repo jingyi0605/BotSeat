@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { WorkspaceShell } from "../app/WorkspaceShell";
 import { TooltipProvider } from "../components/ui";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
@@ -200,5 +200,45 @@ describe("Bot clear conversation history flow", () => {
         name: /项目管家 Atlas/,
       }),
     ).toBeInTheDocument();
+  });
+
+  it("keeps the sidebar row context menu inside the window near the bottom-right edge", async () => {
+    const widthSpy = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(200);
+    const heightSpy = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(300);
+    try {
+      render(
+        <TooltipProvider>
+          <AuthProvider bridge={createTestBridge()}>
+            <DemoWorkspaceHarness />
+          </AuthProvider>
+        </TooltipProvider>,
+      );
+      const botList = await screen.findByTestId("sidebar-bot-list");
+      const atlasBtn = within(botList).getByRole("button", { name: /项目管家 Atlas/ });
+
+      fireEvent.contextMenu(atlasBtn, {
+        clientX: window.innerWidth - 20,
+        clientY: window.innerHeight - 20,
+      });
+      const item = await screen.findByRole("menuitem", { name: "清理记录" });
+      const menu = item.closest('[role="menu"]') as HTMLElement;
+      await waitFor(() => {
+        expect(menu.style.left).toBe(`${window.innerWidth - 200 - 8}px`);
+        expect(menu.style.top).toBe(`${window.innerHeight - 300 - 8}px`);
+      });
+
+      // A click with enough room keeps the menu anchored at the cursor.
+      fireEvent.pointerDown(document.body);
+      fireEvent.contextMenu(atlasBtn, { clientX: 40, clientY: 60 });
+      const item2 = await screen.findByRole("menuitem", { name: "清理记录" });
+      const menu2 = item2.closest('[role="menu"]') as HTMLElement;
+      await waitFor(() => {
+        expect(menu2.style.left).toBe("40px");
+        expect(menu2.style.top).toBe("60px");
+      });
+    } finally {
+      widthSpy.mockRestore();
+      heightSpy.mockRestore();
+    }
   });
 });
