@@ -1152,6 +1152,107 @@ impl BitwardenVaultClient {
         Ok(results)
     }
 
+    /// Fetch non-secret metadata (`title`, `uris`, `hostnames`) for a single Login cipher.
+    /// NEVER decrypts or reads `username`, `password`, or `totp`.
+    pub async fn fetch_login_item_metadata(
+        &self,
+        item_id: &str,
+    ) -> Result<BitwardenLoginItemMeta, CoreError> {
+        let secrets = self.secrets();
+        let base = self.config.server_url.trim_end_matches('/');
+        let session = self.authenticate_and_unlock(false).await?;
+
+        const PATH_SEG_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+            .remove(b'-')
+            .remove(b'_')
+            .remove(b'.')
+            .remove(b'~');
+        let cipher_url = format!(
+            "{base}/api/ciphers/{}",
+            percent_encoding::utf8_percent_encode(item_id, PATH_SEG_SET)
+        );
+        let cipher_resp = self
+            .client
+            .get(&cipher_url)
+            .bearer_auth(&session.access_token)
+            .send()
+            .await
+            .map_err(|e| {
+                let mut all_sec = secrets.clone();
+                all_sec.push(session.access_token.as_str());
+                CoreError::unavailable(
+                    "bitwarden_upstream_error",
+                    redact_text(&e.to_string(), &all_sec),
+                )
+            })?;
+        if !cipher_resp.status().is_success() {
+            return Err(CoreError::not_found(
+                "bitwarden_item_not_found",
+                format!(
+                    "Bitwarden item '{item_id}' returned {}",
+                    cipher_resp.status()
+                ),
+            ));
+        }
+        let cipher = read_bounded_json(cipher_resp, "bitwarden_upstream_error", "cipher").await?;
+        let is_login = json_get_ci(&cipher, "type", "Type").and_then(Value::as_u64) == Some(1)
+            || cipher.get("itemType").and_then(Value::as_str) == Some("login");
+        let is_deleted =
+            json_get_ci(&cipher, "deletedDate", "DeletedDate").is_some_and(|v| !v.is_null());
+        if !is_login || is_deleted {
+            return Err(CoreError::forbidden(
+                "bitwarden_not_login_item",
+                "Target Bitwarden vault item is not an active Login item",
+            ));
+        }
+
+        let session = if json_get_ci(&cipher, "organizationId", "OrganizationId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            && session.sync_body.is_none()
+        {
+            self.authenticate_and_unlock(true).await?
+        } else {
+            session
+        };
+        let cipher_key = self.resolve_cipher_key(&cipher, &session)?;
+
+        let title = json_get_ci(&cipher, "name", "Name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .and_then(|enc| decrypt_enc_string_utf8(enc, cipher_key.as_ref()).ok())
+            .unwrap_or_default();
+
+        let mut uris = Vec::new();
+        let mut hostnames = Vec::new();
+        if let Some(raw_uris) = json_get_ci(&cipher, "login", "Login")
+            .and_then(|l| json_get_ci(l, "uris", "Uris"))
+            .and_then(Value::as_array)
+        {
+            for u in raw_uris {
+                if let Some(enc_uri) = json_get_ci(u, "uri", "Uri")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    && let Ok(dec_uri) = decrypt_enc_string_utf8(enc_uri, cipher_key.as_ref())
+                {
+                    if let Some(h) = extract_normalized_hostname(&dec_uri)
+                        && !hostnames.contains(&h)
+                    {
+                        hostnames.push(h);
+                    }
+                    uris.push(dec_uri);
+                }
+            }
+        }
+
+        Ok(BitwardenLoginItemMeta {
+            item_id: item_id.to_owned(),
+            title,
+            uris,
+            hostnames,
+        })
+    }
+
     /// Perform real API-key login + vault unlock + cipher fetch + EncString decryption for a
     /// single approved Login item field (`username`, `password`, or `totp`).
     /// For `totp`, computes the real current RFC 6238 code rather than returning the raw seed.

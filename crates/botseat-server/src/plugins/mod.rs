@@ -1265,6 +1265,14 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
             post(drafts_and_bitwarden::read_credential),
         )
         .route(
+            "/api/credentials/routine-grants",
+            get(drafts_and_bitwarden::list_routine_credential_grants),
+        )
+        .route(
+            "/api/credentials/routine-grants/{id}",
+            delete(drafts_and_bitwarden::revoke_routine_credential_grant),
+        )
+        .route(
             "/api/approvals/{id}/approve",
             post(drafts_and_bitwarden::approve_approval_request),
         )
