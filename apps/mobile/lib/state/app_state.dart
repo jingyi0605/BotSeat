@@ -138,18 +138,28 @@ class AppController extends ChangeNotifier {
   }
 
   void applyAccountPreferences(Map<String, dynamic> value) {
-    _accent = AccentColor.values.where((c) => c.name == value['accent']).firstOrNull ?? AccentColor.black;
-    _settings = _settings.copyWith(streamReplies: value['streamBotReplies'] != false);
-    final space = activeSpace;
-    if (space != null && !space.isEnterprise) {
-      final personalSpaceName = (value['spaceName'] as String? ?? '').trim();
-      final index = _spaces.indexWhere((s) => s.id == space.id);
-      _spaces[index] = SavedSpace(
-        id: space.id,
-        kind: space.kind,
-        serverUrl: space.serverUrl,
-        name: personalSpaceName.isEmpty ? defaultPersonalName : LocalizedText.same(personalSpaceName),
-      );
+    if (value.containsKey('accent')) {
+      _accent = AccentColor.values.where((c) => c.name == value['accent']).firstOrNull ?? AccentColor.black;
+    }
+    if (value.containsKey('streamBotReplies')) {
+      _settings = _settings.copyWith(streamReplies: value['streamBotReplies'] != false);
+    } else if (value.containsKey('stream_bot_replies')) {
+      _settings = _settings.copyWith(streamReplies: value['stream_bot_replies'] != false);
+    }
+    if (value.containsKey('spaceName')) {
+      final space = activeSpace;
+      if (space != null && !space.isEnterprise) {
+        final personalSpaceName = (value['spaceName'] as String? ?? '').trim();
+        final index = _spaces.indexWhere((s) => s.id == space.id);
+        if (index >= 0) {
+          _spaces[index] = SavedSpace(
+            id: space.id,
+            kind: space.kind,
+            serverUrl: space.serverUrl,
+            name: personalSpaceName.isEmpty ? defaultPersonalName : LocalizedText.same(personalSpaceName),
+          );
+        }
+      }
     }
     notifyListeners();
   }
@@ -494,6 +504,19 @@ class AppController extends ChangeNotifier {
 
   void toggleRoutine(String id) {
     _routines = <RoutineItem>[for (final r in _routines) r.id == id ? r.copyWith(enabled: !r.enabled) : r];
+    notifyListeners();
+  }
+
+  void setRoutineEnabled(String id, bool enabled) {
+    _routines = <RoutineItem>[for (final r in _routines) r.id == id ? r.copyWith(enabled: enabled) : r];
+    notifyListeners();
+  }
+
+  void upsertRoutine(RoutineItem item) {
+    final exists = _routines.any((r) => r.id == item.id);
+    _routines = exists
+        ? <RoutineItem>[for (final r in _routines) r.id == item.id ? item : r]
+        : <RoutineItem>[..._routines, item];
     notifyListeners();
   }
 

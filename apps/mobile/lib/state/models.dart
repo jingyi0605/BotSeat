@@ -839,21 +839,54 @@ class RoutineItem {
   const RoutineItem({
     required this.id,
     required this.botId,
+    this.botName,
     required this.title,
     required this.schedule,
+    this.scheduleKind = 'cron',
+    this.cronExpression,
+    this.intervalSeconds,
+    this.prompt = '',
     this.nextRun,
     this.enabled = true,
   });
 
   final String id;
   final String botId;
+  final LocalizedText? botName;
   final LocalizedText title;
   final LocalizedText schedule;
+  final String scheduleKind;
+  final String? cronExpression;
+  final int? intervalSeconds;
+  final String prompt;
   final LocalizedText? nextRun;
   final bool enabled;
 
-  RoutineItem copyWith({bool? enabled}) => RoutineItem(
-      id: id, botId: botId, title: title, schedule: schedule, nextRun: nextRun, enabled: enabled ?? this.enabled);
+  RoutineItem copyWith({
+    String? botId,
+    LocalizedText? botName,
+    LocalizedText? title,
+    LocalizedText? schedule,
+    String? scheduleKind,
+    String? cronExpression,
+    int? intervalSeconds,
+    String? prompt,
+    LocalizedText? nextRun,
+    bool? enabled,
+  }) =>
+      RoutineItem(
+        id: id,
+        botId: botId ?? this.botId,
+        botName: botName ?? this.botName,
+        title: title ?? this.title,
+        schedule: schedule ?? this.schedule,
+        scheduleKind: scheduleKind ?? this.scheduleKind,
+        cronExpression: cronExpression ?? this.cronExpression,
+        intervalSeconds: intervalSeconds ?? this.intervalSeconds,
+        prompt: prompt ?? this.prompt,
+        nextRun: nextRun ?? this.nextRun,
+        enabled: enabled ?? this.enabled,
+      );
 }
 
 enum MemoryKind { preference, fact, rule }
