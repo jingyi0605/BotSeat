@@ -687,6 +687,26 @@ async fn active_bot_count_excludes_deleted_archived_and_frozen_bots_and_cleans_a
         .await
         .unwrap();
 
+    // File "青禾" under a user-defined sidebar section so bots can read the grouping
+    let qinghe_id = create_1["bot"]["id"].as_str().unwrap().to_owned();
+    let layout_resp = app
+        .send(json_req(
+            "PATCH",
+            "/api/v0/settings/sidebar",
+            json!({
+                "baseRevision": 0,
+                "baseUpdatedAt": "1970-01-01T00:00:00.000Z",
+                "pinnedIds": [],
+                "sections": [
+                    { "id": "sec-integration", "name": "系统集成", "collapsed": false },
+                    { "id": "sec-empty", "name": "空分组", "collapsed": false }
+                ],
+                "sectionByChannel": { qinghe_id.clone(): "sec-integration" }
+            }),
+        ))
+        .await;
+    assert_eq!(layout_resp.status(), StatusCode::OK);
+
     // 4. Verify `GET /api/v0/bots`, `ListAgents`, `ListSections`, and next `CreateAgent` all report only active bots
     let list_http = response_json(app.send(empty_req("GET", "/api/v0/bots")).await).await;
     assert_eq!(list_http["activeCount"], 2);
@@ -716,6 +736,16 @@ async fn active_bot_count_excludes_deleted_archived_and_frozen_bots_and_cleans_a
         .filter_map(|b| b["name"].as_str())
         .collect();
     assert_eq!(agent_names, vec!["雪兔", "青禾"]);
+    let agent_sections: Vec<(&str, Value)> = list_agents["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| (b["name"].as_str().unwrap(), b["sectionName"].clone()))
+        .collect();
+    assert_eq!(
+        agent_sections,
+        vec![("雪兔", Value::Null), ("青禾", json!("系统集成"))]
+    );
 
     let list_sections = response_json(
         app.send(internal_tool_req(json!({
@@ -729,6 +759,25 @@ async fn active_bot_count_excludes_deleted_archived_and_frozen_bots_and_cleans_a
     assert_eq!(list_sections["ok"], true);
     assert_eq!(list_sections["activeBotCount"], 2);
     assert_eq!(list_sections["bots"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        list_sections["sections"],
+        json!([
+            {
+                "id": "sec-integration",
+                "name": "系统集成",
+                "bots": [{ "id": qinghe_id, "name": "青禾", "title": "AI 伙伴" }],
+                "groupChats": []
+            },
+            { "id": "sec-empty", "name": "空分组", "bots": [], "groupChats": [] }
+        ])
+    );
+    let unsectioned: Vec<&str> = list_sections["unsectionedBots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["name"].as_str())
+        .collect();
+    assert_eq!(unsectioned, vec!["雪兔"]);
     // Archived bot's `bot_dm` and `agent_dm` channels must not leak into `ListSections.channels`
     let section_channels = list_sections["channels"].as_array().unwrap();
     assert!(
