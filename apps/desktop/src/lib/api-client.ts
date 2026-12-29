@@ -777,6 +777,20 @@ export function mapMetadataToInteractiveCard(
   return undefined;
 }
 
+/**
+ * Enterprise client capabilities this desktop client implements. Declared on every
+ * request so BotSeat Hub and enterprise employee instances pass the mandatory
+ * capability gate (`426 enterprise_capability_missing`); personal servers ignore it.
+ */
+export const DESKTOP_CLIENT_CAPABILITIES = [
+  "space_isolation_v1",
+  "hide_model_settings_v1",
+  "enterprise_disconnect_fail_closed_v1",
+  "bot_ownership_guard_v1",
+] as const;
+
+export const CLIENT_CAPABILITIES_HEADER = "x-botseat-client-capabilities";
+
 export class BotSeatApiError extends Error {
   readonly code: string;
   readonly status: number;
@@ -1616,6 +1630,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   buildHeaders(extra?: Record<string, string>): HeadersInit {
     const headers: Record<string, string> = {
       Accept: "application/json",
+      [CLIENT_CAPABILITIES_HEADER]: DESKTOP_CLIENT_CAPABILITIES.join(","),
       ...extra,
     };
     const token = this.getToken();
