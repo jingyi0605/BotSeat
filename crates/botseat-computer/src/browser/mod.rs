@@ -3,6 +3,7 @@
 
 pub mod broker;
 pub mod cdp_client;
+pub mod cdp_helpers;
 pub mod profile_authority;
 pub mod runtime;
 pub mod tools;
