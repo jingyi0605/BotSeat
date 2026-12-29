@@ -66,7 +66,7 @@
     padding: 0 8px;
     gap: 5px;
     font-size: 12px;
-    border-radius: 7px;
+    border-radius: var(--radius-xs);
   }
   .bs-btn[data-size="sm"] {
     --btn-icon: 14px;
@@ -82,7 +82,7 @@
     padding: 0 14px;
     gap: 7px;
     font-size: 13px;
-    border-radius: 9px;
+    border-radius: var(--radius-sm);
   }
   .bs-btn[data-size="lg"] {
     --btn-icon: 16px;
@@ -90,7 +90,7 @@
     padding: 0 18px;
     gap: 8px;
     font-size: 14px;
-    border-radius: 11px;
+    border-radius: var(--radius-md);
   }
   /* Optical balance: an icon reads lighter than a glyph, so trim its side */
   .bs-btn[data-size="xs"][data-left-icon] { padding-left: 6px; }
@@ -430,7 +430,7 @@
     color: var(--text-primary);
     background: var(--bg-input);
     border: 1px solid var(--border-subtle);
-    border-radius: 10px;
+    border-radius: var(--radius-sm);
     box-shadow: var(--shadow-input);
     transition:
       border-color var(--duration-fast) var(--ease-standard),
@@ -463,7 +463,7 @@
   }
   .bs-input[data-size="sm"] {
     height: 32px;
-    border-radius: 9px;
+    border-radius: var(--radius-sm);
   }
 
   .bs-input-el {
@@ -2821,7 +2821,7 @@
     display: grid;
     grid-template-columns: 206px minmax(0, 1fr);
     overflow: hidden;
-    border-radius: 16px;
+    border-radius: var(--radius-lg);
     background: var(--bg-canvas-elevated);
     border: 1px solid var(--glass-rim-border);
     box-shadow:
@@ -2945,7 +2945,7 @@
 
   .bs-settings-group {
     overflow: hidden;
-    border-radius: 12px;
+    border-radius: var(--radius-md);
     background: var(--bg-surface-subtle);
     border: 1px solid var(--border-hairline);
     padding: 0 14px;
@@ -3071,10 +3071,10 @@
     place-items: center;
     width: 26px;
     height: 26px;
-    border-radius: 8px;
-    color: #fff;
-    background: linear-gradient(135deg, var(--accent) 0%, color-mix(in srgb, var(--accent) 62%, #7c3aed) 100%);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 2px 6px -2px var(--accent-ring);
+    border-radius: var(--radius-sm);
+    color: var(--accent-fg);
+    background: var(--accent);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), var(--shadow-xs);
   }
   .bs-plugin-rail-logo svg {
     width: 15px;
@@ -3334,7 +3334,7 @@
     gap: 12px;
     min-width: 0;
     padding: 12px 12px 12px 12px;
-    border-radius: 12px;
+    border-radius: var(--radius-md);
     background: var(--bg-surface-subtle);
     border: 1px solid var(--border-hairline);
     cursor: pointer;
@@ -3481,37 +3481,28 @@
     gap: 12px;
   }
   .bs-plugin-hero {
-    --plg-sat: 70%;
     position: relative;
     display: flex;
     flex-direction: column;
     min-width: 0;
     padding: 16px;
-    border-radius: 14px;
-    border: 1px solid hsl(var(--plg-hue) var(--plg-sat) 45% / 0.16);
-    background:
-      radial-gradient(120% 90% at 0% 0%, hsl(var(--plg-hue) var(--plg-sat) 60% / 0.16), transparent 62%),
-      var(--bg-surface-subtle);
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-surface-subtle);
     cursor: pointer;
     outline: none;
     transition:
-      transform var(--duration-fast) var(--ease-standard),
+      background-color var(--duration-fast) var(--ease-standard),
       box-shadow var(--duration-fast) var(--ease-standard),
       border-color var(--duration-fast) var(--ease-standard);
   }
   .bs-plugin-hero:hover {
-    transform: translateY(-2px);
-    border-color: hsl(var(--plg-hue) var(--plg-sat) 45% / 0.3);
-    box-shadow: 0 12px 28px -16px hsl(var(--plg-hue) var(--plg-sat) 30% / 0.5);
+    background: var(--bg-canvas-elevated);
+    border-color: var(--border-subtle);
+    box-shadow: var(--shadow-card);
   }
   .bs-plugin-hero:focus-visible {
     box-shadow: var(--shadow-focus);
-  }
-  [data-theme="dark"] .bs-plugin-hero {
-    border-color: hsl(var(--plg-hue) var(--plg-sat) 70% / 0.16);
-    background:
-      radial-gradient(120% 90% at 0% 0%, hsl(var(--plg-hue) var(--plg-sat) 55% / 0.2), transparent 62%),
-      var(--bg-surface-subtle);
   }
 
   .bs-plugin-chip {
@@ -3565,7 +3556,7 @@
     height: min(740px, calc(100dvh - 72px));
     max-height: calc(100dvh - 40px);
     overflow: hidden;
-    border-radius: 18px;
+    border-radius: var(--radius-lg);
     background: var(--bg-canvas-elevated);
     border: 1px solid var(--border-hairline);
     box-shadow:
