@@ -34,6 +34,7 @@ flutter:
     - shaders/liquid_glass.frag
   assets:
     - assets/plugin-icons/
+    - assets/provider-icons/
 
 dependency_overrides:
   # path_provider_android >=2.3 depends on `jni`, whose Gradle project demands NDK 28; this app pins
