@@ -93,12 +93,9 @@ flowchart LR
    - 经目标机路由（显式 `machineId` → 偏好设备 → 唯一在线就绪桌面机，多台返回 `409 screen_machine_ambiguous`）派发到宿主机 `ScreenController`。
    - `ScreenController` 执行隐私涂黑、高风险倒计时确认窗、驱动/无障碍操作与 250 KB 预算 JPEG 编码；Worker 在 `handle_tool_rich` 中将返回图像按原始像素尺寸包装为多模态图片块交付给 LLM。
 
-#### 2.3.3 手动桥接地址注册与直连路由（需求 5）
+#### 2.3.3 手动桥接地址注册与直连路由（需求 5，已下线）
 
-1. 用户在 `ServerSection.tsx` 的高级设置中输入 `http://host:port` 或 `https://host:port` 并点击保存。
-2. 前端调用 `POST /api/v0/machines`（同时挂载 `/api/v0/server-settings/machines` 别名）提交 `{ bridgeUrl }`。
-3. 服务端校验严格原点格式（禁止凭据、非根路径、query、fragment），向 `${bridgeUrl}/v1/machines`（带部署控制令牌，回退 `/health`）探测宿主机身份，检查无 `machine_identity_conflict` 后写入 `host_machines(transport = 'bridge', bridge_url = origin, enabled = true)`。
-4. 服务端内部中继辅助函数 `forward_machine_request` 根据 `machine.transport` 自动分流：`"relay"` 走长轮询队列，`"bridge"` 走直连 HTTP（带超时与控制令牌）。
+> **变更说明（2026-12-29）**：已移除手动 HTTP 桥接注册路由（`POST /api/v0/machines`）、前端“+ 手动添加”表单、桌面端 `local_bridge.rs` 监听与服务端 `transport = "bridge"` 直连分支，宿主机通信统一走纯出站中继（`transport = "relay"`）。
 
 ## 3. 组件和接口
 

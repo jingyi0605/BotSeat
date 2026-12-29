@@ -79,15 +79,9 @@
 2. WHEN 用户在桌面端设置页切换“共享此电脑的网络连接”开关 THEN System SHALL 持久化授权并在开启时启动 `BrowserNetworkProviderEngine`（`WSS /api/v0/machines/channel/browser-network`，Public-Only 策略、5 秒网卡指纹变化重建与休眠暂停），在关闭时立即断开隧道并终止在途连接。
 3. WHEN 处于托管 Web 端（非 Tauri 桌面端）THEN System SHALL 不展示或保持隐藏本机网络共享开关；在 Tauri 桌面端则移除原有的未实现禁用占位状态。
 
-### 需求 5：手动连接电脑桥接地址（`FP-091`）
+### 需求 5：手动连接电脑桥接地址（`FP-091`，已下线）
 
-**用户故事：** 作为需要直连局域网或自定义宿主机桥接的用户，我希望在桌面设置页高级区域输入桥接地址并保存，使该宿主机直接登记到设备列表并可被服务端路由访问。
-
-#### 验收标准
-
-1. WHEN 用户在设置页“手动连接电脑桥接地址”输入合法的 `http://` 或 `https://` 原点地址并提交 THEN System SHALL 调用 `POST /api/v0/machines`（兼容 `POST /api/v0/server-settings/machines`），由服务端校验 URL（拒绝含凭据、路径、查询串或锚点）、探测目标桥接 `/v1/machines`（或 `/health`）并写入 `host_machines(transport = 'bridge', bridge_url = origin)`。
-2. WHEN 探测到的 `machineId` 与现有 `relay` 或其他 `bridgeUrl` 冲突 THEN System SHALL 返回 `409 machine_identity_conflict` 并在界面清晰提示错误。
-3. WHEN 桌面端通过环境变量或配置启用本地回环/局域网桥接监听 THEN System SHALL 暴露兼容 `/health`、`/v1/machines`、`/v1/capabilities`、`/v1/shell`、`/v1/await-shell`、`/v1/file-transfer`、`/v1/screen/*` 的恒定时间鉴权 HTTP 端点。
+> **变更说明（2026-12-29）**：经产品与工程评审，所有受控设备统一通过客户端纯出站中继（`transport = "relay"`）自动登记与保活；手动 HTTP 桥接入口（前端“+ 手动添加”、后端 `POST /api/v0/machines` 及桌面端 `BOTSEAT_HOST_BRIDGE_PORT` 本地监听）已移除，保留数据库 `host_machines.bridge_url` 可空列以兼容历史迁移数据。
 
 ### 需求 6：macOS 与 Windows 本机屏幕控制原生闭环（`FP-090`，承接 Spec 013 任务 `4.3`）
 
