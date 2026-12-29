@@ -64,6 +64,21 @@ pub enum UserFormFieldType {
 }
 
 impl UserFormFieldType {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Email => "email",
+            Self::Tel => "tel",
+            Self::Password => "password",
+            Self::Otp => "otp",
+            Self::Number => "number",
+            Self::Date => "date",
+            Self::Select => "select",
+            Self::Textarea => "textarea",
+            Self::Checkbox => "checkbox",
+        }
+    }
+
     pub fn is_single_line(&self) -> bool {
         matches!(
             self,
@@ -117,6 +132,43 @@ pub enum UserFormReceiptStatus {
     Unfilled,
     Dropped,
     Unknown,
+}
+
+impl UserFormReceiptStatus {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Filled => "filled",
+            Self::Held => "held",
+            Self::Unfilled => "unfilled",
+            Self::Dropped => "dropped",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Format a strictly zero-plaintext summary of an allowlisted `UserFormReceipt`
+/// for bot wakeups, recent history, and `ReadTranscript`.
+pub fn format_user_form_receipt_summary(receipt: &UserFormReceipt) -> String {
+    let field_parts: Vec<String> = receipt
+        .fields
+        .iter()
+        .map(|f| match f.diagnostic.as_deref() {
+            Some(diag) if !diag.is_empty() => {
+                format!("{}: {} ({diag})", f.field_id, f.status.as_str())
+            }
+            _ => format!("{}: {}", f.field_id, f.status.as_str()),
+        })
+        .collect();
+    if field_parts.is_empty() {
+        format!("submitted={}", receipt.submitted)
+    } else {
+        format!(
+            "submitted={}; {}",
+            receipt.submitted,
+            field_parts.join(", ")
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -575,6 +627,9 @@ mod tests {
         assert_eq!(receipt.fields[0].status, UserFormReceiptStatus::Filled);
         assert_eq!(receipt.fields[0].diagnostic.as_deref(), Some("ok"));
         assert_eq!(receipt.fields[1].diagnostic, None);
+        let summary = format_user_form_receipt_summary(&receipt);
+        assert_eq!(summary, "submitted=true; pwd: filled (ok), pwd: unfilled");
+        assert!(!summary.contains("SUPER_SECRET_PASSWORD"));
 
         let dirty_remap = json!({
             "remaps": [{ "fieldId": "pwd", "target": "#new", "value": "oops" }]

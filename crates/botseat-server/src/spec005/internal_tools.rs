@@ -6118,6 +6118,24 @@ pub async fn post_internal_tool_call(
                             ));
                             json!({ "name": name, "stored": true })
                         });
+                    let user_form_receipt = m
+                        .metadata
+                        .get("userFormReceipt")
+                        .and_then(|raw| {
+                            serde_json::from_value::<botseat_core::chat::UserFormReceipt>(
+                                raw.clone(),
+                            )
+                            .ok()
+                        })
+                        .map(|receipt| {
+                            let summary =
+                                botseat_core::chat::format_user_form_receipt_summary(&receipt);
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&format!("[User form submitted: {summary}]"));
+                            serde_json::to_value(receipt).unwrap_or_else(|_| json!({}))
+                        });
                     let mut row = json!({
                         "id": m.id,
                         "sequence": m.sequence,
@@ -6130,6 +6148,11 @@ pub async fn post_internal_tool_call(
                         && let Some(obj) = row.as_object_mut()
                     {
                         obj.insert("secretReceipt".to_owned(), receipt);
+                    }
+                    if let Some(receipt) = user_form_receipt
+                        && let Some(obj) = row.as_object_mut()
+                    {
+                        obj.insert("userFormReceipt".to_owned(), receipt);
                     }
                     row
                 })

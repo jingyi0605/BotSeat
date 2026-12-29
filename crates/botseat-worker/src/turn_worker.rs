@@ -879,6 +879,7 @@ impl JobHandler for BotWakeMultiplexHandler {
                 | "user_turn"
                 | "question_answered"
                 | "secret_submitted"
+                | "user_form_submitted"
                 | "imessage_send_settled"
                 | "shell_completion"
                 | "voice_digest_silent"

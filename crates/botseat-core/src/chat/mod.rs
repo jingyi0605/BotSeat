@@ -43,6 +43,6 @@ pub use silent_reply::{
 pub use user_forms::{
     MAX_USER_FORM_FIELDS, MAX_USER_FORM_SELECT_OPTIONS, UserFormField, UserFormFieldType,
     UserFormReceipt, UserFormReceiptField, UserFormReceiptStatus, UserFormSpec, UserFormTargetKind,
-    UserFormTargetLocator, UserFormTargetRemap, parse_user_form_receipt, validate_user_form_remap,
-    validate_user_form_spec,
+    UserFormTargetLocator, UserFormTargetRemap, format_user_form_receipt_summary,
+    parse_user_form_receipt, validate_user_form_remap, validate_user_form_spec,
 };
