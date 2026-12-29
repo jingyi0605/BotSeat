@@ -5675,8 +5675,28 @@ pub async fn post_internal_tool_call(
             if let Some(pi) = &prepare_instruction {
                 meta.insert("prepareInstruction".to_owned(), json!(pi));
             }
-            if let Some(tags) = req.arguments.get("tags").and_then(Value::as_array) {
-                meta.insert("tags".to_owned(), json!(tags));
+            let raw_tags: Option<Vec<String>> = req
+                .arguments
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                });
+            if let Some(raw) = raw_tags {
+                let clean_tags = if kind == OutcomeKind::Note {
+                    botseat_core::library::validate_and_normalize_custom_tags(&raw)?
+                } else {
+                    raw
+                };
+                meta.insert("tags".to_owned(), json!(clean_tags));
+            }
+            if let Some(sync) = req.arguments.get("syncToMemory").and_then(Value::as_bool)
+                && kind == OutcomeKind::Note
+            {
+                meta.insert("syncToMemory".to_owned(), json!(sync));
             }
             let status = initial_status_for_kind(kind, false).to_owned();
             let outcome = Outcome {
@@ -5711,6 +5731,8 @@ pub async fn post_internal_tool_call(
             let mut tx = state.pool.begin().await?;
             OutcomeRepo::lock_outcome_in_tx(&mut tx, outcome_id).await?;
             OutcomeRepo::insert_outcome_in_tx(&mut tx, &outcome).await?;
+            crate::outcome::memory_sync::sync_note_memory_in_tx(&mut tx, &outcome).await?;
+            crate::outcome::memory_sync::sync_note_library_in_tx(&mut tx, &outcome).await?;
             if outcome.kind == OutcomeKind::ScheduledOnce {
                 crate::outcome::routes::sync_scheduled_once_work_items_in_tx(
                     &mut tx,
@@ -5772,6 +5794,7 @@ pub async fn post_internal_tool_call(
                     "Outcome does not belong to this bot's owner",
                 ));
             }
+            let prev_kind = current.kind;
             if let Some(title) = req
                 .arguments
                 .get("title")
@@ -5789,6 +5812,11 @@ pub async fn post_internal_tool_call(
                 .filter(|s| !s.is_empty())
             {
                 current.status = status.to_owned();
+                if status == "archived" {
+                    current.archived_at = Some(Utc::now());
+                } else if current.archived_at.is_some() {
+                    current.archived_at = None;
+                }
             }
             if let Some(tk) = req.arguments.get("targetKind").and_then(Value::as_str) {
                 current.kind = tk.parse()?;
@@ -5799,6 +5827,24 @@ pub async fn post_internal_tool_call(
                 })?;
                 current.due_at = Some(parsed.with_timezone(&Utc));
             }
+            let raw_tags: Option<Vec<String>> = req
+                .arguments
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                });
+            let normalized_tags: Option<Vec<String>> = match raw_tags {
+                Some(raw) => Some(if current.kind == OutcomeKind::Note {
+                    botseat_core::library::validate_and_normalize_custom_tags(&raw)?
+                } else {
+                    raw
+                }),
+                None => None,
+            };
             if let Some(meta) = current.metadata.as_object_mut() {
                 if let Some(desc) = req.arguments.get("description").and_then(Value::as_str) {
                     meta.insert("description".to_owned(), json!(desc));
@@ -5823,11 +5869,66 @@ pub async fn post_internal_tool_call(
                 {
                     meta.insert("prepareInstruction".to_owned(), json!(pi));
                 }
-                if let Some(tags) = req.arguments.get("tags").and_then(Value::as_array) {
+                if let Some(ref tags) = normalized_tags {
                     meta.insert("tags".to_owned(), json!(tags));
+                }
+                if let Some(sync) = req.arguments.get("syncToMemory").and_then(Value::as_bool)
+                    && current.kind == OutcomeKind::Note
+                {
+                    meta.insert("syncToMemory".to_owned(), json!(sync));
                 }
             }
             let updated = OutcomeRepo::save_outcome_in_tx(&mut tx, &current, None).await?;
+            if prev_kind == OutcomeKind::Note && updated.kind != OutcomeKind::Note {
+                crate::outcome::memory_sync::retire_note_in_tx(&mut tx, &updated).await?;
+            } else {
+                crate::outcome::memory_sync::sync_note_memory_in_tx(&mut tx, &updated).await?;
+                crate::outcome::memory_sync::sync_note_library_in_tx(&mut tx, &updated).await?;
+                if updated.kind == OutcomeKind::Note {
+                    if let Some(ref clean_tags) = normalized_tags {
+                        sqlx::query(
+                            "UPDATE library_entries SET custom_tags = $2, updated_at = now() WHERE owner_id = $1 AND dedupe_key = $3",
+                        )
+                        .bind(&updated.owner_id)
+                        .bind(clean_tags)
+                        .bind(format!("note:{}", updated.id))
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                } else if updated.archived_at.is_some()
+                    || matches!(updated.status.as_str(), "archived" | "cancelled")
+                {
+                    crate::outcome::memory_sync::retire_note_in_tx(&mut tx, &updated).await?;
+                } else {
+                    let snippet = updated
+                        .metadata
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .or(updated.summary.as_deref())
+                        .map(|s| botseat_core::outcome::truncate_chars(s.trim(), 240));
+                    let legacy_tags = normalized_tags
+                        .as_ref()
+                        .map(|raw| botseat_core::library::validate_and_normalize_custom_tags(raw))
+                        .transpose()?;
+                    sqlx::query(
+                        r#"
+                        UPDATE library_entries
+                        SET title = $2,
+                            search_snippet = $3,
+                            custom_tags = COALESCE($4, custom_tags),
+                            updated_at = now()
+                        WHERE owner_id = $1 AND dedupe_key = $5
+                        "#,
+                    )
+                    .bind(&updated.owner_id)
+                    .bind(&updated.title)
+                    .bind(&snippet)
+                    .bind(legacy_tags)
+                    .bind(format!("note:{}", updated.id))
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
             if updated.kind == OutcomeKind::ScheduledOnce
                 || matches!(updated.status.as_str(), "cancelled" | "archived" | "paused")
             {
@@ -5877,6 +5978,8 @@ pub async fn post_internal_tool_call(
                 .map(|arr| {
                     arr.iter()
                         .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                         .collect()
                 })
@@ -5888,7 +5991,21 @@ pub async fn post_internal_tool_call(
                 .map(|arr| {
                     arr.iter()
                         .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let filter_tags: Vec<String> = req
+                .arguments
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_lowercase())
+                        .filter(|s| !s.is_empty())
                         .collect()
                 })
                 .unwrap_or_default();
@@ -5904,17 +6021,45 @@ pub async fn post_internal_tool_call(
                 .and_then(Value::as_i64)
                 .unwrap_or(20)
                 .clamp(1, 100);
+            let include_archived = statuses.iter().any(|s| s == "archived");
+            let sql_limit = if search.is_none() && filter_tags.is_empty() {
+                limit
+            } else {
+                1000
+            };
 
             let rows = sqlx::query(
                 r#"
-                SELECT id, kind, status, title, summary, lead_bot_id, due_at, metadata, revision, created_at, updated_at
-                FROM outcomes
-                WHERE owner_id = $1 AND archived_at IS NULL
-                ORDER BY updated_at DESC
-                LIMIT 200
+                SELECT o.id, o.kind, o.status, o.title, o.summary, o.lead_bot_id, o.due_at,
+                       o.metadata, o.revision, o.created_at, o.updated_at,
+                       le.id AS library_entry_id,
+                       le.search_snippet AS library_search_snippet,
+                       le.custom_tags AS library_custom_tags
+                FROM outcomes o
+                LEFT JOIN library_entries le
+                  ON le.owner_id = o.owner_id
+                 AND le.kind = 'note'
+                 AND le.source_kind = 'outcome_note'
+                 AND le.dedupe_key = 'note:' || o.id::text
+                 AND le.trashed_at IS NULL
+                 AND le.archived_at IS NULL
+                WHERE o.owner_id = $1
+                  AND ($2::boolean OR o.archived_at IS NULL)
+                  AND (
+                      cardinality($3::text[]) = 0
+                      OR o.kind = ANY($3::text[])
+                      OR ('note' = ANY($3::text[]) AND le.id IS NOT NULL)
+                  )
+                  AND (cardinality($4::text[]) = 0 OR o.status = ANY($4::text[]))
+                ORDER BY o.updated_at DESC
+                LIMIT $5
                 "#,
             )
             .bind(&bot.owner_user_id)
+            .bind(include_archived)
+            .bind(&kinds)
+            .bind(&statuses)
+            .bind(sql_limit)
             .fetch_all(&state.pool)
             .await?;
 
@@ -5925,32 +6070,85 @@ pub async fn post_internal_tool_call(
                 let status: String = r.try_get("status")?;
                 let title: String = r.try_get("title")?;
                 let summary: Option<String> = r.try_get("summary")?;
-                if !kinds.is_empty() && !kinds.iter().any(|k| k == &kind) {
-                    continue;
+                let metadata: Value = r.try_get("metadata")?;
+                let library_entry_id: Option<Uuid> = r.try_get("library_entry_id")?;
+                let library_search_snippet: Option<String> = r.try_get("library_search_snippet")?;
+                let library_custom_tags: Option<Vec<String>> = r.try_get("library_custom_tags")?;
+
+                let description = metadata
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| summary.clone())
+                    .or_else(|| library_search_snippet.clone());
+
+                let mut merged_tags: Vec<String> = Vec::new();
+                let mut seen_tags = std::collections::BTreeSet::new();
+                if let Some(arr) = metadata.get("tags").and_then(Value::as_array) {
+                    for tag in arr.iter().filter_map(Value::as_str) {
+                        let t = tag.trim();
+                        if !t.is_empty() && seen_tags.insert(t.to_lowercase()) {
+                            merged_tags.push(t.to_owned());
+                        }
+                    }
                 }
-                if !statuses.is_empty() && !statuses.iter().any(|s| s == &status) {
+                if let Some(lib_tags) = library_custom_tags {
+                    for tag in lib_tags {
+                        let t = tag.trim();
+                        if !t.is_empty() && seen_tags.insert(t.to_lowercase()) {
+                            merged_tags.push(t.to_owned());
+                        }
+                    }
+                }
+
+                if !filter_tags.is_empty()
+                    && !filter_tags.iter().all(|ft| seen_tags.contains(ft.as_str()))
+                {
                     continue;
                 }
                 if let Some(ref q) = search {
                     let hit = title.to_lowercase().contains(q)
                         || summary
                             .as_deref()
-                            .is_some_and(|s| s.to_lowercase().contains(q));
+                            .is_some_and(|s| s.to_lowercase().contains(q))
+                        || description
+                            .as_deref()
+                            .is_some_and(|d| d.to_lowercase().contains(q))
+                        || library_search_snippet
+                            .as_deref()
+                            .is_some_and(|s| s.to_lowercase().contains(q))
+                        || merged_tags.iter().any(|t| t.to_lowercase().contains(q));
                     if !hit {
                         continue;
                     }
                 }
-                let metadata: Value = r.try_get("metadata")?;
+
+                let sync_to_memory = if kind == "note" {
+                    Some(
+                        metadata
+                            .get("syncToMemory")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    )
+                } else {
+                    None
+                };
+
                 items.push(json!({
                     "id": r.try_get::<Uuid, _>("id")?,
                     "kind": kind,
                     "status": status,
                     "title": title,
                     "summary": summary,
+                    "description": description,
+                    "tags": merged_tags,
+                    "syncToMemory": sync_to_memory,
+                    "libraryEntryId": library_entry_id,
                     "leadBotId": r.try_get::<Option<Uuid>, _>("lead_bot_id")?,
                     "dueAt": r.try_get::<Option<DateTime<Utc>>, _>("due_at")?,
                     "scheduledAt": metadata.get("scheduledAt"),
                     "revision": r.try_get::<i32, _>("revision")?,
+                    "createdAt": r.try_get::<DateTime<Utc>, _>("created_at")?,
                     "updatedAt": r.try_get::<DateTime<Utc>, _>("updated_at")?,
                 }));
                 if items.len() >= limit as usize {
