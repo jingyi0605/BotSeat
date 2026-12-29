@@ -236,12 +236,172 @@ export function selectA2AExchangeMessages(
 }
 
 // ---------------------------------------------------------------------------
+// System timeline events
+// ---------------------------------------------------------------------------
+
+export type AutomationChangeAction =
+  | "created"
+  | "updated"
+  | "deleted"
+  | "enabled"
+  | "disabled"
+  | "unknown";
+
+export type SystemTimelineEvent =
+  | {
+      kind: "identity_changed";
+      revisionId: string;
+      previousRevisionId: string | null;
+      source: string;
+      charCount: number;
+      restoredFromId: string | null;
+    }
+  | {
+      kind: "automation_changed";
+      action: AutomationChangeAction;
+      automationId: string | null;
+      automationName: string;
+    }
+  | {
+      kind: "name_changed";
+      from: string;
+      to: string;
+    }
+  | {
+      kind: "routine_triggered";
+      routineId: string | null;
+      routineName: string;
+      routineExecutionId: string | null;
+      prompt: string;
+    }
+  | {
+      kind: "generic_event";
+      eventType: string;
+      fallbackText: string;
+    };
+
+/**
+ * Parses system timeline events from `channel_messages.metadata`.
+ * Supports both flat BotSeat shapes (`metadata.event = "identity-changed"`) and
+ * nested event envelopes (`metadata = { type: "event", event: { type: "...", ... } }`),
+ * as well as routine-triggered system messages (`metadata.routineId` / `metadata.routineName`).
+ */
+export function parseSystemTimelineEvent(message: ChatMessage): SystemTimelineEvent | null {
+  if (message.senderKind !== "system") return null;
+  const meta = toRecord(message.metadata);
+  if (!meta) return null;
+
+  const nestedEvent = toRecord(meta.event);
+  const eventType =
+    typeof nestedEvent?.type === "string"
+      ? nestedEvent.type
+      : typeof meta.event === "string"
+        ? meta.event
+        : null;
+  const payload = nestedEvent ?? meta;
+
+  if (eventType === "identity-changed" && typeof payload.revisionId === "string" && payload.revisionId.trim().length > 0) {
+    const rawCount =
+      typeof payload.charCount === "number"
+        ? payload.charCount
+        : typeof payload.length === "number"
+          ? payload.length
+          : 0;
+    return {
+      kind: "identity_changed",
+      revisionId: payload.revisionId.trim(),
+      previousRevisionId:
+        typeof payload.previousRevisionId === "string" && payload.previousRevisionId.trim().length > 0
+          ? payload.previousRevisionId.trim()
+          : null,
+      source: typeof payload.source === "string" && payload.source ? payload.source : "bot",
+      charCount: Number.isFinite(rawCount) ? rawCount : 0,
+      restoredFromId:
+        typeof payload.restoredFromId === "string" && payload.restoredFromId.trim().length > 0
+          ? payload.restoredFromId.trim()
+          : null,
+    };
+  }
+
+  if (eventType === "automation-changed") {
+    const rawAction = typeof payload.action === "string" ? payload.action : "";
+    const action: AutomationChangeAction =
+      rawAction === "created" ||
+      rawAction === "updated" ||
+      rawAction === "deleted" ||
+      rawAction === "enabled" ||
+      rawAction === "disabled"
+        ? rawAction
+        : "unknown";
+    const automationId =
+      typeof payload.automationId === "string" && payload.automationId.trim()
+        ? payload.automationId
+        : null;
+    const automationName =
+      typeof payload.automationName === "string" ? payload.automationName.trim() : "";
+    return {
+      kind: "automation_changed",
+      action,
+      automationId,
+      automationName,
+    };
+  }
+
+  if (eventType === "name-changed") {
+    const from = typeof payload.from === "string" ? payload.from.trim() : "";
+    const to = typeof payload.to === "string" ? payload.to.trim() : "";
+    return {
+      kind: "name_changed",
+      from,
+      to,
+    };
+  }
+
+  const routineName = typeof meta.routineName === "string" ? meta.routineName.trim() : "";
+  const routineId =
+    typeof meta.routineId === "string" && meta.routineId.trim() ? meta.routineId : null;
+  if (routineId || routineName) {
+    const routineExecutionId =
+      typeof meta.routineExecutionId === "string" && meta.routineExecutionId.trim()
+        ? meta.routineExecutionId
+        : null;
+    const prompt =
+      message.content.trim() || (typeof meta.content === "string" ? meta.content.trim() : "");
+    return {
+      kind: "routine_triggered",
+      routineId,
+      routineName,
+      routineExecutionId,
+      prompt,
+    };
+  }
+
+  if (meta.type === "event" || eventType) {
+    return {
+      kind: "generic_event",
+      eventType: eventType ?? "event",
+      fallbackText: message.content.trim(),
+    };
+  }
+
+  return null;
+}
+
+/** Returns false for parsed system events that have no visible content to display. */
+export function isVisibleSystemTimelineEvent(event: SystemTimelineEvent): boolean {
+  if (event.kind === "name_changed") return Boolean(event.to);
+  if (event.kind === "generic_event") return Boolean(event.fallbackText);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // Bubble run grouping
 // ---------------------------------------------------------------------------
 
 function sharesBubbleRun(previous: ChatMessage | undefined, next: ChatMessage | undefined): boolean {
   if (!previous || !next) return false;
   if (a2aProjectionFor(previous) || a2aProjectionFor(next)) return false;
+  if (parseSystemTimelineEvent(previous) || parseSystemTimelineEvent(next)) return false;
   if (previous.senderKind !== next.senderKind) return false;
   if (
     previous.senderKind === "bot" &&

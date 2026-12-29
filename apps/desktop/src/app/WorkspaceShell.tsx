@@ -1277,15 +1277,33 @@ export function WorkspaceShell({
   const activityBot =
     (activityFocus && snapshot?.bots.find((b) => b.id === activityFocus.botId)) || selectedBot;
 
+  const [routineFocus, setRoutineFocus] = useState<{ routineId: string; seq: number } | null>(null);
+
   // A focus picked from one conversation should not stick to the next one.
   useEffect(() => {
     setActivityFocus(null);
+    setRoutineFocus(null);
   }, [selectedChannelId, selectedBotId]);
+
+  const openBotRoutine = useCallback(
+    (routineId: string) => {
+      setActivityFocus(null);
+      setRoutineFocus({ routineId, seq: nextActivityFocusSeq() });
+      setInspectorOpen(true);
+    },
+    [setInspectorOpen],
+  );
+
+  const openOutcomeById = useCallback((outcomeId: string) => {
+    setGoalTarget((prev) => ({ id: outcomeId, seq: (prev.seq ?? 0) + 1 }));
+    setActiveSection("outcomes");
+  }, []);
 
   const openBotActivity = useCallback(
     (target: { botId: string; runId: string | null }) => {
       // Monotonic for the whole page lifetime (module-level), so "already shown" checks in the
       // run log never see a reset after conversation switches or workspace remounts.
+      setRoutineFocus(null);
       setActivityFocus({ ...target, seq: nextActivityFocusSeq() });
       setInspectorOpen(true);
     },
@@ -1788,6 +1806,8 @@ export function WorkspaceShell({
       enterprisePaused={enterprisePaused}
       focusRunId={activityFocus?.runId ?? null}
       focusSeq={activityFocus?.seq ?? 0}
+      focusRoutineId={routineFocus?.routineId ?? null}
+      focusRoutineSeq={routineFocus?.seq ?? 0}
       libraryRefreshSeq={libraryRefreshSeq + (group ? channelEventSeq[group.id] ?? 0 : 0)}
       routinesRefreshSeq={routineEventSeq}
       onPreviewDocument={setPreviewDoc}
@@ -1797,7 +1817,10 @@ export function WorkspaceShell({
       }}
       onDeleteBot={(b) => setDeleteBotTarget(b)}
       onWorkspaceChanged={() => void refreshSnapshot()}
-      onClose={() => setInspectorOpen(false)}
+      onClose={() => {
+        setRoutineFocus(null);
+        setInspectorOpen(false);
+      }}
     />
   ) : null;
 
@@ -2553,6 +2576,8 @@ export function WorkspaceShell({
             queuedPrompt={queuedPrompt}
             onPromptConsumed={consumePrompt}
             onOpenActivity={openBotActivity}
+            onOpenRoutine={selectedBot ? openBotRoutine : undefined}
+            onOpenOutcome={openOutcomeById}
             onActivityRunsChange={reconcileChannelActiveRuns}
             onOpenStoragePlugins={() => {
               setPluginsInitialView("category:storage");

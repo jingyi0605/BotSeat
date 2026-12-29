@@ -759,6 +759,45 @@
     outline: none;
   }
 
+  /* ----- System timeline event row (matches A2A understated inline style) -- */
+  .bs-timeline-event {
+    margin: 8px auto 0;
+    display: flex;
+    max-width: 100%;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: 0 12px;
+    color: var(--a2a-text);
+    font-size: 12px;
+  }
+  .bs-timeline-event-item {
+    display: inline-flex;
+    min-height: 24px;
+    max-width: min(100%, 560px);
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: transparent;
+    color: inherit;
+    line-height: 20px;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  button.bs-timeline-event-item {
+    cursor: pointer;
+  }
+  button.bs-timeline-event-item:hover:not(:disabled),
+  button.bs-timeline-event-item:focus-visible {
+    background: var(--a2a-pill-hover);
+    color: var(--text-primary);
+    outline: none;
+  }
+  button.bs-timeline-event-item:disabled {
+    cursor: default;
+    opacity: 0.72;
+  }
+
   /* ----- A2A exchange sheet ---------------------------------------------- */
   .bs-a2a-exchange-layer {
     position: absolute;
