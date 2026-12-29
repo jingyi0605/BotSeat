@@ -95,6 +95,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         (
           s.tr('空间名称', 'Space name'),
           GroupedRow(
+            icon: BotSeatIcons.house,
             title: s.tr('空间名称', 'Space name'),
             value: controller.personalSpaceName.isEmpty ? s.personalSpace : controller.personalSpaceName,
             showChevron: true,

@@ -161,7 +161,10 @@ class _GroupedRowState extends State<GroupedRow> {
             ),
             if (widget.value != null) ...<Widget>[
               const SizedBox(width: 6),
+              // Tight fit so the value fills its column and right-aligns, keeping
+              // values and chevrons flush with the row's trailing edge.
               Flexible(
+                fit: FlexFit.tight,
                 child: Text(
                   widget.value!,
                   style: t.body.copyWith(fontSize: 13.5, color: p.muted),
