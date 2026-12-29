@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use botseat_core::inference::{InferenceApiFormat, find_builtin_provider};
 use chrono::Utc;
 use serde_json::{Map, Value, json};
 
@@ -23,22 +24,14 @@ struct BuiltinProviderMeta {
 }
 
 fn builtin_provider_meta(id: &str) -> Option<BuiltinProviderMeta> {
+    if let Some(spec) = find_builtin_provider(id) {
+        return Some(BuiltinProviderMeta {
+            display_name: spec.display_name,
+            api_format: spec.default_api.as_str(),
+            base_url: spec.base_url,
+        });
+    }
     match id {
-        "openai" => Some(BuiltinProviderMeta {
-            display_name: "OpenAI",
-            api_format: "openai-responses",
-            base_url: "https://api.openai.com/v1",
-        }),
-        "openai-codex" => Some(BuiltinProviderMeta {
-            display_name: "OpenAI Codex",
-            api_format: "openai-responses",
-            base_url: "https://chatgpt.com/backend-api/codex",
-        }),
-        "anthropic" => Some(BuiltinProviderMeta {
-            display_name: "Anthropic",
-            api_format: "anthropic-messages",
-            base_url: "https://api.anthropic.com",
-        }),
         "google" | "gemini" => Some(BuiltinProviderMeta {
             display_name: "Google Gemini",
             api_format: "google-generative-ai",
@@ -48,11 +41,6 @@ fn builtin_provider_meta(id: &str) -> Option<BuiltinProviderMeta> {
             display_name: "DeepSeek",
             api_format: "openai-completions",
             base_url: "https://api.deepseek.com/v1",
-        }),
-        "openrouter" => Some(BuiltinProviderMeta {
-            display_name: "OpenRouter",
-            api_format: "openai-completions",
-            base_url: "https://openrouter.ai/api/v1",
         }),
         "groq" => Some(BuiltinProviderMeta {
             display_name: "Groq",
@@ -101,6 +89,15 @@ fn builtin_provider_meta(id: &str) -> Option<BuiltinProviderMeta> {
         }),
         _ => None,
     }
+}
+
+fn first_model_string_field<'a>(models_arr: &'a Value, key: &str) -> Option<&'a str> {
+    models_arr.as_array()?.iter().find_map(|m| {
+        m.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
 }
 
 fn read_optional_json(path: &Path) -> Result<Option<Value>, DbError> {
@@ -254,30 +251,39 @@ pub fn extract_legacy_inference_providers(
         let auth_entry = auth_map.and_then(|am| am.get(id));
         let builtin = builtin_provider_meta(id);
 
-        let is_custom = builtin.is_none();
-        let display_name = model_cfg
-            .and_then(|m| m.get("name").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| builtin.as_ref().map(|b| b.display_name))
-            .unwrap_or(id.as_str())
-            .to_owned();
-        let api_format = model_cfg
-            .and_then(|m| m.get("api").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| builtin.as_ref().map(|b| b.api_format))
-            .unwrap_or("openai-completions")
-            .to_owned();
-        let base_url = model_cfg
-            .and_then(|m| m.get("baseUrl").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| builtin.as_ref().map(|b| b.base_url))
-            .unwrap_or("")
-            .to_owned();
         let models_arr = model_cfg
             .and_then(|m| m.get("models"))
             .filter(|v| v.is_array())
             .cloned()
             .unwrap_or_else(|| json!([]));
+        let model_level_api = first_model_string_field(&models_arr, "api")
+            .filter(|s| InferenceApiFormat::parse(s).is_ok());
+        let model_level_base_url = first_model_string_field(&models_arr, "baseUrl");
+
+        let is_custom = builtin.is_none();
+        let display_name = model_cfg
+            .and_then(|m| m.get("name").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| builtin.as_ref().map(|b| b.display_name))
+            .unwrap_or(id.as_str())
+            .to_owned();
+        let api_format = model_cfg
+            .and_then(|m| m.get("api").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(model_level_api)
+            .or_else(|| builtin.as_ref().map(|b| b.api_format))
+            .unwrap_or("openai-completions")
+            .to_owned();
+        let base_url = model_cfg
+            .and_then(|m| m.get("baseUrl").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(model_level_base_url)
+            .or_else(|| builtin.as_ref().map(|b| b.base_url))
+            .unwrap_or("")
+            .to_owned();
 
         if first_provider_model.is_none()
             && let Some(first_mid) = models_arr
@@ -591,5 +597,93 @@ mod tests {
             decrypt_jsonb_secret(secret, reenc).unwrap(),
             "sk-deepgram-999"
         );
+    }
+
+    #[test]
+    fn extracts_subscription_builtins_and_model_level_api_and_base_url_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = b"legacy-auth-secret-0123456789abcdef";
+
+        std::fs::write(
+            dir.path().join("auth.json"),
+            serde_json::to_vec_pretty(&json!({
+                "google-ai-ultra": {
+                    "type": "oauth",
+                    "access": "ya29.ultra-access",
+                    "refresh": "1//ultra-refresh",
+                    "expires": 1798500000000_i64,
+                    "dpopKey": { "kty": "EC", "crv": "P-256", "x": "x", "y": "y", "d": "d" }
+                },
+                "claude-code": {
+                    "type": "oauth",
+                    "access": "cc-access",
+                    "refresh": "cc-refresh"
+                },
+                "openai-codex": {
+                    "type": "oauth",
+                    "access": "codex-access",
+                    "refresh": "codex-refresh"
+                },
+                "custom-model-only": "sk-custom"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("models.json"),
+            serde_json::to_vec_pretty(&json!({
+                "providers": {
+                    "google-ai-ultra": {
+                        "models": [{
+                            "id": "gemini-4-hydrogen",
+                            "name": "Gemini 4 Hydrogen",
+                            "api": "google-interactions",
+                            "baseUrl": "https://generativelanguage.googleapis.com/v1beta"
+                        }]
+                    },
+                    "custom-model-only": {
+                        "models": [{
+                            "id": "claude-custom",
+                            "api": "anthropic-messages",
+                            "baseUrl": "https://proxy.internal/anthropic"
+                        }]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (rows, _) = extract_legacy_inference_providers(dir.path(), secret).unwrap();
+
+        let ultra = rows.iter().find(|r| r["id"] == "google-ai-ultra").unwrap();
+        assert_eq!(ultra["display_name"], "Google AI Ultra");
+        assert_eq!(ultra["api_format"], "google-interactions");
+        assert_eq!(
+            ultra["base_url"],
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(ultra["is_custom"], false);
+        assert_eq!(ultra["auth_kind"], "oauth");
+
+        let claude = rows.iter().find(|r| r["id"] == "claude-code").unwrap();
+        assert_eq!(claude["display_name"], "Claude Code");
+        assert_eq!(claude["api_format"], "anthropic-messages");
+        assert_eq!(claude["base_url"], "https://api.anthropic.com");
+        assert_eq!(claude["is_custom"], false);
+
+        let codex = rows.iter().find(|r| r["id"] == "openai-codex").unwrap();
+        assert_eq!(codex["display_name"], "Codex");
+        assert_eq!(codex["api_format"], "openai-codex-responses");
+        assert_eq!(codex["base_url"], "https://chatgpt.com/backend-api/codex");
+        assert_eq!(codex["is_custom"], false);
+
+        let custom = rows
+            .iter()
+            .find(|r| r["id"] == "custom-model-only")
+            .unwrap();
+        assert_eq!(custom["is_custom"], true);
+        assert_eq!(custom["api_format"], "anthropic-messages");
+        assert_eq!(custom["base_url"], "https://proxy.internal/anthropic");
     }
 }
