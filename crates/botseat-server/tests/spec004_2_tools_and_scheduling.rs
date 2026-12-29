@@ -1084,3 +1084,297 @@ async fn patch_global_time_zone_recalculates_user_mode_routines_and_emits_sync_e
         "public /api/v0/events/poll must deliver routine.updated for recalculated routine"
     );
 }
+
+#[tokio::test]
+async fn outcome_notes_are_readable_searchable_and_bidirectional_with_library() {
+    let app = personal_app_no_auth().await;
+    let bot_resp = response_json(
+        app.send(json_req(
+            "POST",
+            "/api/v0/bots",
+            json!({ "name": "NoteBot" }),
+        ))
+        .await,
+    )
+    .await;
+    let bot_id = bot_resp["bot"]["id"].as_str().unwrap().to_owned();
+    let dm_id = bot_resp["dmChannelId"].as_str().unwrap().to_owned();
+
+    // 1. App creates a note via `POST /api/v0/outcomes` (`summary` is NULL, body is in `metadata.description`)
+    let app_note = response_json(
+        app.send(json_req(
+            "POST",
+            "/api/v0/outcomes",
+            json!({
+                "kind": "note",
+                "title": "季度复盘草稿",
+                "description": "## 核心要点\n- 签字栏需要复查\n- 交付清单按周归档",
+                "tags": ["复盘", "交付"],
+                "clientRequestId": "app-note-create-1"
+            }),
+        ))
+        .await,
+    )
+    .await;
+    let app_note_id = app_note["id"].as_str().unwrap().to_owned();
+
+    // Bot calls QueryOutcomes(kinds=["note"]) and reads full Markdown description, tags, and libraryEntryId
+    let listed = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "QueryOutcomes",
+            json!({ "kinds": ["note"], "limit": 20 }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(
+        listed["count"], 1,
+        "bot must see App-created note: {listed}"
+    );
+    let item = &listed["outcomes"][0];
+    assert_eq!(item["id"], app_note_id);
+    assert_eq!(
+        item["description"], "## 核心要点\n- 签字栏需要复查\n- 交付清单按周归档",
+        "unexpected item payload: {item}"
+    );
+    assert_eq!(item["tags"], json!(["复盘", "交付"]));
+    assert!(
+        item["libraryEntryId"].as_str().is_some(),
+        "note must include linked libraryEntryId: {item}"
+    );
+
+    // Search by body text (`metadata.description`) and filter by `tags`
+    let by_body = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "QueryOutcomes",
+            json!({ "kinds": ["note"], "search": "签字栏" }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(by_body["count"], 1);
+
+    let by_tag = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "QueryOutcomes",
+            json!({ "kinds": ["note"], "tags": ["交付"] }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(by_tag["count"], 1);
+
+    // 2. Bot creates a note via `CreateOutcome` -> immediately visible in App Notes (`GET /api/v0/library/entries?scope=notes`)
+    let bot_note = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "CreateOutcome",
+            json!({
+                "kind": "note",
+                "title": "机器人巡检笔记",
+                "description": "巡检结论：服务正常，无告警。",
+                "tags": ["巡检"]
+            }),
+        ))
+        .await,
+    )
+    .await;
+    let bot_note_id = bot_note["outcome"]["id"].as_str().unwrap().to_owned();
+
+    let lib_notes = response_json(
+        app.send(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v0/library/entries?scope=notes&limit=50")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    let lib_items = lib_notes["items"].as_array().unwrap();
+    assert_eq!(
+        lib_items.len(),
+        2,
+        "App Notes must show both App-created and Bot-created notes: {lib_notes}"
+    );
+    assert!(
+        lib_items.iter().any(|e| e["title"] == "机器人巡检笔记"),
+        "Bot-created note missing from library_entries: {lib_notes}"
+    );
+
+    // 3. Bot updates note title, body, tags, then archives & restores -> synced to library_entries
+    let _ = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "UpdateOutcome",
+            json!({
+                "outcomeId": bot_note_id,
+                "title": "机器人巡检笔记（已修订）",
+                "description": "补充磁盘使用率 42%",
+                "tags": ["巡检", "磁盘"]
+            }),
+        ))
+        .await,
+    )
+    .await;
+
+    let lib_after_edit = response_json(
+        app.send(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v0/library/entries?scope=notes&limit=50")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    let edited_entry = lib_after_edit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "机器人巡检笔记（已修订）")
+        .expect("updated bot note must sync title to library_entries");
+    assert_eq!(edited_entry["tags"], json!(["巡检", "磁盘"]));
+    assert!(
+        edited_entry["searchSnippet"]
+            .as_str()
+            .unwrap_or("")
+            .contains("42%")
+    );
+
+    // Archive hides note from default QueryOutcomes & App Notes, while statuses=["archived"] finds it
+    let _ = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "UpdateOutcome",
+            json!({
+                "outcomeId": bot_note_id,
+                "status": "archived"
+            }),
+        ))
+        .await,
+    )
+    .await;
+
+    let active_after_archive = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "QueryOutcomes",
+            json!({ "kinds": ["note"] }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(active_after_archive["count"], 1);
+
+    let archived_lookup = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "QueryOutcomes",
+            json!({ "kinds": ["note"], "statuses": ["archived"] }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(archived_lookup["count"], 1);
+    assert_eq!(archived_lookup["outcomes"][0]["id"], bot_note_id);
+
+    // Restore back to active, then convert note -> todo retires its library note projection
+    let _ = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "UpdateOutcome",
+            json!({
+                "outcomeId": bot_note_id,
+                "status": "active"
+            }),
+        ))
+        .await,
+    )
+    .await;
+    let _ = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "UpdateOutcome",
+            json!({
+                "outcomeId": bot_note_id,
+                "targetKind": "todo",
+                "status": "open"
+            }),
+        ))
+        .await,
+    )
+    .await;
+
+    let notes_after_convert = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "QueryOutcomes",
+            json!({ "kinds": ["note"] }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(notes_after_convert["count"], 1);
+    assert_eq!(notes_after_convert["outcomes"][0]["id"], app_note_id);
+
+    // 4. Legacy pre-7fb6550 converted outcome that still has an active library note card
+    //    must ALSO be visible to `QueryOutcomes(kinds=["note"])` to stay 1:1 with App Notes.
+    sqlx::query("UPDATE library_entries SET trashed_at = NULL WHERE dedupe_key = $1")
+        .bind(format!("note:{bot_note_id}"))
+        .execute(&app.state.pool)
+        .await
+        .unwrap();
+
+    let with_legacy_note_card = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "QueryOutcomes",
+            json!({ "kinds": ["note"] }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(
+        with_legacy_note_card["count"], 2,
+        "QueryOutcomes(kinds=note) must include legacy active note cards visible in App Notes: {with_legacy_note_card}"
+    );
+    let legacy_row = with_legacy_note_card["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == bot_note_id)
+        .expect("legacy active note card must appear in QueryOutcomes(kinds=note)");
+    assert_eq!(legacy_row["kind"], "todo");
+    assert!(legacy_row["libraryEntryId"].as_str().is_some());
+    assert_eq!(legacy_row["description"], "补充磁盘使用率 42%");
+}

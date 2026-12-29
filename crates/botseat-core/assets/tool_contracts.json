@@ -1753,7 +1753,7 @@
       "name": "MessageSubagent"
     },
     "QueryOutcomes": {
-      "description": "Search native Outcomes across every kind (scheduled_once, todo, standard, tracked, explore_idea, note) with optional filtering by kinds, statuses, tags, or search string. Read-only.",
+      "description": "Search native Outcomes across every kind (scheduled_once, todo, standard, tracked, explore_idea, note) with optional filtering by kinds, statuses, tags, or search string. Returns title, summary, full description (Markdown note body), tags, and libraryEntryId when linked to a note card. Read-only.",
       "inputSchema": {
         "properties": {
           "kinds": {
@@ -1777,10 +1777,17 @@
             "type": "integer"
           },
           "search": {
-            "description": "Optional substring matched against title or summary.",
+            "description": "Optional substring matched against title, summary, description (note body), or tags.",
             "type": "string"
           },
           "statuses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tags": {
+            "description": "Optional tags filter; results must contain all specified tags.",
             "items": {
               "type": "string"
             },
