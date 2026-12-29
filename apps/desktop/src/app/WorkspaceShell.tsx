@@ -2606,7 +2606,7 @@ export function WorkspaceShell({
                       locale={locale}
                       appearance={appearance}
                       enterprisePaused={enterprisePaused}
-                      refreshSeq={libraryRefreshSeq}
+                      refreshSeq={libraryRefreshSeq + goalRefresh}
                       initialNoteId={goalTarget.libraryNoteId}
                       onInitialNoteConsumed={handleInitialNoteConsumed}
                       onOpenOutcome={(id) => {
@@ -2628,7 +2628,7 @@ export function WorkspaceShell({
                       locale={locale}
                       accountName={accountDisplayName}
                       enterprisePaused={enterprisePaused}
-                      refreshSeq={libraryRefreshSeq}
+                      refreshSeq={libraryRefreshSeq + goalRefresh}
                       appearance={appearance}
                       onPreviewDocument={setPreviewDoc}
                       onOpenOutcome={(id) => {
