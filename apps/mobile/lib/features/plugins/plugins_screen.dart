@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/features/plugins/plugin_logo.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
@@ -91,7 +92,8 @@ class _PluginsScreenState extends State<PluginsScreen> {
     final live = LiveBackendService.maybeOf(controller);
     if (live == null) {
       if (mounted) {
-        setState(() => _installError = s.tr('未连接服务端，无法完成 OAuth 回调交换', 'Not connected to live server — cannot complete OAuth callback'));
+        setState(() => _installError =
+            s.tr('未连接服务端，无法完成 OAuth 回调交换', 'Not connected to live server — cannot complete OAuth callback'));
       }
       return;
     }
@@ -241,8 +243,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
     final filteredCommunity =
         _tab == PluginsTab.catalog ? _filterCommunity(communityAll) : const <OnlineMarketplaceApp>[];
     final showFeatured = _tab == PluginsTab.catalog && _category == null && _query.text.trim().isEmpty;
-    final featured =
-        showFeatured ? all.where((p) => p.featured && !p.isThirdParty).toList() : const <PluginItem>[];
+    final featured = showFeatured ? all.where((p) => p.featured && !p.isThirdParty).toList() : const <PluginItem>[];
     final rows = _tab == PluginsTab.catalog
         ? filtered.where((p) => !p.isThirdParty && !(showFeatured && p.featured)).toList()
         : filtered;
@@ -627,8 +628,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
       setState(() {
         if (_liveOnlineItems != null) {
           _liveOnlineItems = <OnlineMarketplaceApp>[
-            for (final item in _liveOnlineItems!)
-              item.id == app.id ? item.copyWith(installed: true) : item,
+            for (final item in _liveOnlineItems!) item.id == app.id ? item.copyWith(installed: true) : item,
           ];
         }
         _tab = PluginsTab.installed;
@@ -666,9 +666,7 @@ String formatThirdPartyDescription(
     return trimmed;
   }
   final cleanAuthor = author?.trim();
-  final authorTag = (cleanAuthor != null &&
-          cleanAuthor.isNotEmpty &&
-          cleanAuthor.toLowerCase() != 'botseat')
+  final authorTag = (cleanAuthor != null && cleanAuthor.isNotEmpty && cleanAuthor.toLowerCase() != 'botseat')
       ? (s.isZh ? '（$cleanAuthor）' : ' ($cleanAuthor)')
       : '';
   return trimmed.isEmpty ? '$prefix$authorTag' : '$prefix$authorTag · $trimmed';
@@ -683,7 +681,13 @@ abstract final class PluginVisuals {
       case 'home-assistant':
         return const <Color>[Color(0xFF2B7DE0), Color(0xFF1C3F9E)];
       case 'feishu':
+      case 'feishu-bot':
+      case 'feishu-notify':
         return const <Color>[Color(0xFF3D8BFF), Color(0xFF1E5FD6)];
+      case 'dingtalk-bot':
+      case 'dingtalk-notify':
+      case 'dingtalk-workspace':
+        return const <Color>[Color(0xFF3B9BFF), Color(0xFF1668DC)];
       case 'wechat':
         return const <Color>[Color(0xFF3DDC84), Color(0xFF16A34A)];
       case 'amap':
@@ -693,6 +697,7 @@ abstract final class PluginVisuals {
       case 'github':
         return const <Color>[Color(0xFF4A4A50), Color(0xFF18181B)];
       case 'mail':
+      case 'email':
         return const <Color>[Color(0xFF8F8F98), Color(0xFF55555C)];
       case 'linear':
         return const <Color>[Color(0xFF5E6AD2), Color(0xFF3C46A8)];
@@ -761,7 +766,6 @@ abstract final class PluginVisuals {
     }
   }
 
-
   /// Scan-to-pair messaging plugins (WeChat, Feishu personal).
   static bool isQrPairing(PluginItem p) =>
       p.state == PluginConnectionState.needsScan || p.authKind == 'qr' || p.id == 'wechat';
@@ -778,7 +782,7 @@ class PluginIconTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final tile = Container(
+    final glyph = Container(
       width: size,
       height: size,
       decoration: BoxDecoration(
@@ -787,6 +791,15 @@ class PluginIconTile extends StatelessWidget {
         borderRadius: BorderRadius.circular(size * 0.26),
       ),
       child: Icon(PluginVisuals.icon(plugin), size: size * 0.5, color: const Color(0xFFFFFFFF)),
+    );
+    final tile = PluginLogoImage(
+      key: ValueKey<String>('plugin-logo-${plugin.id}'),
+      source: resolvePluginLogo(pluginKey: plugin.id, logoUrl: plugin.logoUrl),
+      pluginKey: plugin.id,
+      size: size,
+      radius: size * 0.26,
+      isDark: BotSeatTheme.of(context).palette.isDark,
+      fallback: glyph,
     );
     return _ThirdPartyLogoWrap(
       thirdParty: showThirdPartyBadge && plugin.isThirdParty,
@@ -869,7 +882,7 @@ class OnlineAppIconTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final initial = (app.title.trim().isEmpty ? 'P' : app.title.trim()[0]).toUpperCase();
-    final tile = Container(
+    final glyph = Container(
       width: size,
       height: size,
       alignment: Alignment.center,
@@ -893,6 +906,13 @@ class OnlineAppIconTile extends StatelessWidget {
           fontWeight: FontWeight.w700,
         ),
       ),
+    );
+    final tile = PluginLogoImage(
+      key: ValueKey<String>('online-logo-${app.id}'),
+      source: safeRemoteLogo(app.iconUrl),
+      size: size,
+      radius: size * 0.275,
+      fallback: glyph,
     );
     return _ThirdPartyLogoWrap(
       thirdParty: showThirdPartyBadge && app.isThirdParty,
@@ -919,7 +939,9 @@ class OnlinePluginRow extends StatelessWidget {
     final s = S.of(context);
     final p = BotSeatTheme.of(context).palette;
     final title = s.isZh ? (app.titleZh ?? app.title) : app.title;
-    final rawDesc = s.isZh ? (app.descriptionZh ?? app.description) : (app.description.isNotEmpty ? app.description : (app.descriptionZh ?? ''));
+    final rawDesc = s.isZh
+        ? (app.descriptionZh ?? app.description)
+        : (app.description.isNotEmpty ? app.description : (app.descriptionZh ?? ''));
     final desc = formatThirdPartyDescription(rawDesc, thirdParty: app.isThirdParty, s: s);
     final sourceLabel = PluginVisuals.onlineSourceLabel(app.source, s);
 
@@ -963,9 +985,7 @@ class OnlinePluginRow extends StatelessWidget {
                     Padding(
                       padding: const EdgeInsets.only(top: 2),
                       child: Text(
-                        app.installed
-                            ? '${s.tr('已安装', 'Installed')} · $sourceLabel'
-                            : sourceLabel,
+                        app.installed ? '${s.tr('已安装', 'Installed')} · $sourceLabel' : sourceLabel,
                         style: TextStyle(
                           fontSize: 11.5,
                           color: app.installed ? p.ok : p.muted,
@@ -1076,7 +1096,9 @@ class PluginRow extends StatelessWidget {
                     Text(
                         formatThirdPartyDescription(s.text(plugin.description),
                             thirdParty: plugin.isThirdParty, s: s, author: plugin.author),
-                        style: theme.typography.secondary, maxLines: 1, overflow: TextOverflow.ellipsis),
+                        style: theme.typography.secondary,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
                     PluginStateLine(plugin: plugin),
                   ],
                 ),
@@ -1121,11 +1143,19 @@ class FeaturedPluginCard extends StatelessWidget {
           children: <Widget>[
             Row(
               children: <Widget>[
-                Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(color: const Color(0x33FFFFFF), borderRadius: BorderRadius.circular(11)),
-                  child: Icon(PluginVisuals.icon(plugin), size: 20, color: white),
+                PluginLogoImage(
+                  key: ValueKey<String>('featured-logo-${plugin.id}'),
+                  source: resolvePluginLogo(pluginKey: plugin.id, logoUrl: plugin.logoUrl),
+                  pluginKey: plugin.id,
+                  size: 40,
+                  radius: 11,
+                  isDark: theme.palette.isDark,
+                  fallback: Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(color: const Color(0x33FFFFFF), borderRadius: BorderRadius.circular(11)),
+                    child: Icon(PluginVisuals.icon(plugin), size: 20, color: white),
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
@@ -1192,9 +1222,11 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
   String? _activeConnectionId;
   PluginDeviceLinkState? _deviceLink;
   PluginOAuthStartResult? _oauthSession;
-  final TextEditingController _oauthEndpointCtrl = TextEditingController(text: 'https://accounts.google.com/o/oauth2/v2/auth');
+  final TextEditingController _oauthEndpointCtrl =
+      TextEditingController(text: 'https://accounts.google.com/o/oauth2/v2/auth');
   final TextEditingController _oauthClientIdCtrl = TextEditingController();
-  final TextEditingController _oauthRedirectCtrl = TextEditingController(text: LivePluginsGateway.mobileDirectRedirectUri);
+  final TextEditingController _oauthRedirectCtrl =
+      TextEditingController(text: LivePluginsGateway.mobileDirectRedirectUri);
   final TextEditingController _oauthScopeCtrl = TextEditingController();
   final TextEditingController _manualCallbackCtrl = TextEditingController();
   bool _useHttpsRedirect = false;
@@ -1456,7 +1488,8 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
                 if (controller.isLive && live != null) {
                   setState(() => _showOAuthForm = true);
                 } else {
-                  controller.setPluginState(plugin.id, PluginConnectionState.connected, accounts: plugin.accounts == 0 ? 1 : plugin.accounts);
+                  controller.setPluginState(plugin.id, PluginConnectionState.connected,
+                      accounts: plugin.accounts == 0 ? 1 : plugin.accounts);
                 }
               },
       ));
@@ -1545,7 +1578,8 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
                       width: 168,
                       height: 168,
                       padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(color: const Color(0xFFFFFFFF), borderRadius: BorderRadius.circular(14)),
+                      decoration:
+                          BoxDecoration(color: const Color(0xFFFFFFFF), borderRadius: BorderRadius.circular(14)),
                       child: _deviceLink?.qrPngBytes != null
                           ? Image.memory(_deviceLink!.qrPngBytes!, fit: BoxFit.contain)
                           : CustomPaint(painter: _QrPreviewPainter(seed: plugin.id.hashCode)),
@@ -1579,7 +1613,8 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
                         if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
                       }
                     } else {
-                      controller.setPluginState(plugin.id, PluginConnectionState.connected, accounts: plugin.accounts + 1);
+                      controller.setPluginState(plugin.id, PluginConnectionState.connected,
+                          accounts: plugin.accounts + 1);
                       setState(() => _showQr = false);
                     }
                   },
@@ -1622,7 +1657,9 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
                     key: ValueKey<String>('plugin-account-$i'),
                     icon: BotSeatIcons.person,
                     title: s.tr('账号 ${i + 1}', 'Account ${i + 1}'),
-                    subtitle: plugin.state == PluginConnectionState.expired ? s.tr('登录已过期', 'Sign-in expired') : s.tr('已授权', 'Authorized'),
+                    subtitle: plugin.state == PluginConnectionState.expired
+                        ? s.tr('登录已过期', 'Sign-in expired')
+                        : s.tr('已授权', 'Authorized'),
                   ),
               GroupedRow(
                 key: const ValueKey<String>('plugin-add-account'),
@@ -1632,7 +1669,8 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
                   if (controller.isLive && live != null) {
                     setState(() => _showOAuthForm = !_showOAuthForm);
                   } else {
-                    controller.setPluginState(plugin.id, PluginConnectionState.connected, accounts: plugin.accounts + 1);
+                    controller.setPluginState(plugin.id, PluginConnectionState.connected,
+                        accounts: plugin.accounts + 1);
                   }
                 },
               ),
@@ -1757,7 +1795,9 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
                 subtitle: _testing
                     ? s.tr('正在调用…', 'Calling…')
                     : _testResult == null
-                        ? (plugin.toolsCount == null ? null : s.tr('${plugin.toolsCount} 个工具', '${plugin.toolsCount} tools'))
+                        ? (plugin.toolsCount == null
+                            ? null
+                            : s.tr('${plugin.toolsCount} 个工具', '${plugin.toolsCount} tools'))
                         : (_testResult == 'ok' ? s.tr('测试通过 · 返回正常', 'Passed · response OK') : _testResult),
                 onTap: _testing ? null : () => _runToolTest(controller),
               ),
@@ -1972,9 +2012,7 @@ class _OnlineMarketplaceDetailSheetState extends State<OnlineMarketplaceDetailSh
       actions: <Widget>[
         PrimaryActionPill(
           key: const ValueKey<String>('online-detail-install'),
-          label: _app.installed
-              ? s.tr('已安装', 'Installed')
-              : (_installing ? s.tr('正在安装…', 'Installing…') : s.install),
+          label: _app.installed ? s.tr('已安装', 'Installed') : (_installing ? s.tr('正在安装…', 'Installing…') : s.install),
           expand: true,
           onPressed: canInstall ? () => unawaited(_install()) : null,
         ),
@@ -1984,8 +2022,7 @@ class _OnlineMarketplaceDetailSheetState extends State<OnlineMarketplaceDetailSh
           padding: const EdgeInsets.fromLTRB(20, 4, 20, 6),
           child: Text(desc, style: theme.typography.body.copyWith(color: p.text2)),
         ),
-        if (_loadingDetail)
-          ShellNotice(message: s.tr('正在读取插件安装信息…', 'Loading setup details…')),
+        if (_loadingDetail) ShellNotice(message: s.tr('正在读取插件安装信息…', 'Loading setup details…')),
         if (_error != null)
           ShellNotice(
             key: const ValueKey<String>('online-detail-error'),
@@ -2183,9 +2220,8 @@ class _PluginSourceSettingsSheetState extends State<PluginSourceSettingsSheet> {
   Widget? _savedCredentialNotice(String provider, S s) {
     final status = _catalogConfig?[provider];
     if (status is! Map || status['configured'] != true) return null;
-    final detail = provider == 'pipedream'
-        ? (status['projectId']?.toString() ?? '')
-        : (status['mode']?.toString() ?? '');
+    final detail =
+        provider == 'pipedream' ? (status['projectId']?.toString() ?? '') : (status['mode']?.toString() ?? '');
     return ShellNotice(
       key: ValueKey<String>('managed-catalog-saved-$provider'),
       tone: NoticeTone.info,
@@ -2485,7 +2521,8 @@ class _PluginSourceSettingsSheetState extends State<PluginSourceSettingsSheet> {
           ),
           if (controller.pluginSources.isNotEmpty)
             GroupedSection(
-              header: s.tr('已配置插件源（${controller.pluginSources.length}）', 'Configured sources (${controller.pluginSources.length})'),
+              header: s.tr('已配置插件源（${controller.pluginSources.length}）',
+                  'Configured sources (${controller.pluginSources.length})'),
               children: <Widget>[
                 for (final src in controller.pluginSources)
                   GroupedRow(
