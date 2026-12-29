@@ -129,10 +129,22 @@ export function PluginCards({
   }
   return (
     <>
-      {Array.from(groups, ([key, rows]) => (
+      {Array.from(groups, ([key, rows]) => {
+        const pluginLabel = rows[0].plugin
+          .split(/[-_]+/)
+          .filter(Boolean)
+          .map((part) => {
+            const lower = part.toLowerCase();
+            if (["dsh", "mcp", "api", "nas", "ssh", "s3", "t3"].includes(lower)) {
+              return lower.toUpperCase();
+            }
+            return lower.charAt(0).toUpperCase() + lower.slice(1);
+          })
+          .join(" ");
+        return (
         <section key={key} className="go-external">
           <h3>
-            {[rows[0].plugin.toUpperCase(), rows[0].summary.workspace].filter(Boolean).join(" · ")}
+            {[pluginLabel, rows[0].summary.workspace].filter(Boolean).join(" · ")}
           </h3>
           <div className="go-cards">
             {rows.map((item) => {
@@ -189,7 +201,8 @@ export function PluginCards({
             })}
           </div>
         </section>
-      ))}
+        );
+      })}
     </>
   );
 }

@@ -652,7 +652,18 @@ export const ZH_CN = {
 
   // Routines, Library & Plugins (Task 2.2)
   routinesLoading: "加载例行任务与日程...",
-  routinesTitle: "例行任务（Cron / Interval / Event）与日程",
+  routinesTitle: "例行任务与日程",
+  routineTriggerCron: "定时计划",
+  routineTriggerInterval: "周期循环",
+  routineTriggerEvent: "事件触发",
+  routineStatusSuccess: "成功",
+  routineStatusFailed: "失败",
+  routineStatusRunning: "运行中",
+  voiceModelRoleStt: "语音识别",
+  voiceModelRoleTts: "语音合成",
+  voiceModelRoleVad: "语音检测",
+  voiceModelRoleTurn: "轮次检测",
+  voiceModelRolePunct: "标点恢复",
   routinesOwnerPrefix: "负责 Bot：",
   routinesLastRunPrefix: "最近运行：",
   routinesTestRunBtn: "立即试跑",
@@ -663,7 +674,7 @@ export const ZH_CN = {
   routinesCaldavLabel: "CalDAV 双向同步地址",
 
   libraryLoading: "加载资料空间...",
-  libraryTitle: "资料空间（Library）",
+  libraryTitle: "资料空间",
   libraryAllTab: "全部资料",
   libraryPinnedTab: "已置顶",
   libraryArchivedTab: "已归档",
