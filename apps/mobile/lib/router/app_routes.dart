@@ -11,6 +11,8 @@ abstract final class AppRoutes {
   static const String conversationProfile = '/conversation/:id/profile';
   static const String settings = '/settings';
   static const String settingsModels = '/settings/models';
+  static const String settingsImageGeneration = '/settings/image-generation';
+  static const String settingsTools = '/settings/tools';
   static const String settingsTokenUsage = '/settings/token-usage';
   static const String settingsAppearance = '/settings/appearance';
   static const String settingsNotifications = '/settings/notifications';
@@ -44,6 +46,8 @@ abstract final class AppRoutes {
     conversationProfile,
     settings,
     settingsModels,
+    settingsImageGeneration,
+    settingsTools,
     settingsTokenUsage,
     settingsAppearance,
     settingsNotifications,
@@ -68,7 +72,7 @@ abstract final class AppRoutes {
   ];
 
   /// Routes hidden in enterprise spaces (custom models are forbidden).
-  static const Set<String> personalOnly = <String>{settingsModels};
+  static const Set<String> personalOnly = <String>{settingsModels, settingsImageGeneration};
 
   static String chatPath(String id) => '/chat/${Uri.encodeComponent(id)}';
   static String conversationProfilePath(String id) => '/conversation/${Uri.encodeComponent(id)}/profile';

@@ -230,7 +230,7 @@ void main() {
     const writeEntries = <String>[
       'settings-ai-models',
       'settings-image-gen',
-      'settings-web-search',
+      'settings-tools',
     ];
 
     testWidgets('account card opens next-level AccountScreen to switch personal ↔ enterprise and hide model writes',

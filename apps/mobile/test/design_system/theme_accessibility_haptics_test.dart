@@ -530,6 +530,8 @@ void main() {
       expect(AppRoutes.match('/conversation/c1/profile')!.pattern, AppRoutes.conversationProfile);
       expect(AppRoutes.match('/settings/token-usage')!.pattern, AppRoutes.settingsTokenUsage);
       expect(AppRoutes.match('/routines/editor?id=r1')!.query['id'], 'r1');
+      expect(AppRoutes.match(AppRoutes.settingsImageGeneration)!.pattern, AppRoutes.settingsImageGeneration);
+      expect(AppRoutes.match(AppRoutes.settingsTools)!.pattern, AppRoutes.settingsTools);
       expect(AppRoutes.match('/nope'), isNull);
     });
   });
