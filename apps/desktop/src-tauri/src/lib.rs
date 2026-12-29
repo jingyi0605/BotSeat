@@ -22,6 +22,7 @@ pub mod plugin_oauth;
 pub mod prefs;
 pub mod screenbot;
 pub mod shortcuts;
+pub mod storage;
 pub mod system_settings;
 pub mod tailscale;
 pub mod traffic_lights;
@@ -358,6 +359,8 @@ pub fn run() {
             host_bridge::host_messages_set_enabled,
             host_bridge::host_messages_permissions,
             host_bridge::host_messages_request_permission,
+            storage::desktop_storage_summary,
+            storage::desktop_storage_cleanup,
             host_bridge::host_screen_overlay_ready,
             host_bridge::host_screen_stop,
             host_bridge::host_screen_resume,
