@@ -17,7 +17,6 @@ function mockAuth() {
     phase: "welcome",
     probedConfig: null,
     probedServerUrl: null,
-    connectToEnterprise: false,
     errorCode: null,
     errorMessage: null,
     busy: false,
