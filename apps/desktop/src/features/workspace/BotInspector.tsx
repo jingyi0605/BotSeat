@@ -32,6 +32,10 @@ export interface BotInspectorProps {
   focusRunId?: string | null;
   /** Changes whenever the user asks to focus again; switches back to the activity tab. */
   focusSeq?: number;
+  /** Routine to open directly when clicked from a chat timeline event pill. */
+  focusRoutineId?: string | null;
+  /** Changes whenever the user asks to open a routine in the inspector. */
+  focusRoutineSeq?: number;
   libraryRefreshSeq?: number;
   routinesRefreshSeq?: number;
   onPreviewDocument?: (doc: PreviewDocumentTarget) => void;
@@ -50,6 +54,8 @@ export function BotInspector({
   enterprisePaused,
   focusRunId,
   focusSeq = 0,
+  focusRoutineId = null,
+  focusRoutineSeq = 0,
   libraryRefreshSeq,
   routinesRefreshSeq: externalRoutinesRefreshSeq = 0,
   onPreviewDocument,
@@ -108,6 +114,16 @@ export function BotInspector({
       setRunLogOpen(true);
     }
   }, [focusSeq]);
+
+  useEffect(() => {
+    if (focusRoutineSeq > 0 && focusRoutineId && bot) {
+      setRoutineReturnMode("summary");
+      setSelectedRoutineId(focusRoutineId);
+      setMode("routine");
+    }
+    // Depend only on focusRoutineSeq so snapshot refreshes or botOverride updates do not hijack navigation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusRoutineSeq]);
 
   const openRoutine = (routineId: string | null) => {
     setRoutineReturnMode(mode === "settings" ? "settings" : "summary");

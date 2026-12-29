@@ -20,12 +20,14 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCheck,
+  Clock,
   Copy,
   HardDrive,
   History,
   Mic,
   OctagonX,
   Paperclip,
+  Pencil,
   RefreshCw,
   Reply,
   Settings2,
@@ -151,7 +153,9 @@ import {
   formatIdleGapTimestamp,
   groupChatActivity,
   isActiveRun,
+  isVisibleSystemTimelineEvent,
   messageGroupPosition,
+  parseSystemTimelineEvent,
   a2aProjectionFor,
   selectA2AExchangeMessages,
   shouldShowIdleGapTimestamp,
@@ -296,6 +300,10 @@ export interface ChatViewProps {
   storageRefreshSeq?: number;
   /** Optional callback to open a newly imported bot's chat (defaults to WorkspaceContext.selectBot). */
   onSelectBot?: (botId: string) => void;
+  /** Optional callback to open a routine in the bot inspector from a timeline event pill. */
+  onOpenRoutine?: (routineId: string) => void;
+  /** Optional callback to open an outcome in the Outcomes view from an outcome card. */
+  onOpenOutcome?: (outcomeId: string) => void;
   /** Optional callback to refresh workspace bots/channels (defaults to WorkspaceContext.refreshSnapshot). */
   onRefreshWorkspace?: () => Promise<void> | void;
 }
@@ -338,6 +346,8 @@ export function ChatView({
   onOpenStoragePlugins,
   storageRefreshSeq = 0,
   onSelectBot,
+  onOpenRoutine,
+  onOpenOutcome,
   onRefreshWorkspace,
 }: ChatViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
@@ -663,6 +673,7 @@ export function ChatView({
     charCount?: number;
     restoredFromId?: string | null;
   } | null>(null);
+  const [expandedRoutineTriggerIds, setExpandedRoutineTriggerIds] = useState<Record<string, boolean>>({});
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1074,21 +1085,44 @@ export function ChatView({
     [locale],
   );
   const transcriptMessages = activeDetail?.messages ?? EMPTY_MESSAGES;
+  const visibleTranscriptMessages = useMemo(
+    () =>
+      transcriptMessages.filter((msg) => {
+        if (a2aProjectionFor(msg) || voiceSessionIdFor(msg) !== null) return true;
+        const sysEvent = parseSystemTimelineEvent(msg);
+        if (sysEvent) return isVisibleSystemTimelineEvent(sysEvent);
+        if (msg.attachments && msg.attachments.length > 0) return true;
+        if (msg.card || msg.metadata?.desktopJob != null) return true;
+        if (msg.senderKind === "bot" && msg.presentation && renderPresentation) return true;
+        if (msg.replyTo) return true;
+        if (msg.senderKind === "user" && msg.readReceipt) return true;
+        if (parseMessageReactions(msg.metadata, currentUserId).length > 0) return true;
+        return attachmentCaption(msg.content, msg.attachments).trim().length > 0;
+      }),
+    [transcriptMessages, renderPresentation, currentUserId],
+  );
   const mainMessages = useMemo(
     () =>
-      transcriptMessages.filter(
+      visibleTranscriptMessages.filter(
         (m) => !a2aProjectionFor(m) && voiceSessionIdFor(m) === null,
       ),
-    [transcriptMessages],
+    [visibleTranscriptMessages],
   );
   const mainIndexById = useMemo(
     () => new Map(mainMessages.map((m, i) => [m.id, i])),
     [mainMessages],
   );
   const timeline = useMemo(
-    () => collapseVoiceTimeline(collapseA2ATimeline(transcriptMessages, activeDetail?.stoppedAt)),
-    [transcriptMessages, activeDetail?.stoppedAt],
+    () =>
+      collapseVoiceTimeline(
+        collapseA2ATimeline(visibleTranscriptMessages, activeDetail?.stoppedAt),
+      ),
+    [visibleTranscriptMessages, activeDetail?.stoppedAt],
   );
+
+  useEffect(() => {
+    setExpandedRoutineTriggerIds({});
+  }, [channelId]);
   const groupActivity = useMemo(
     () => (isGroupChat ? groupChatActivity(activityRuns, botsById, tv) : null),
     [activityRuns, botsById, isGroupChat, tv],
@@ -1147,7 +1181,7 @@ export function ChatView({
   const throughSequence = unread?.throughSequence;
   const throughNotificationSequence = unread?.throughNotificationSequence;
   const caughtUp = Boolean(
-    throughSequence && mainMessages.some(
+    throughSequence && transcriptMessages.some(
       (message) =>
         message.channelId === channelId &&
         message.sequence !== undefined &&
@@ -1975,6 +2009,20 @@ export function ChatView({
     setLoadedDetail({ authScope, snapshot: next });
   };
 
+  const handleActOnComputerHandoff = async (
+    msg: ChatMessage,
+    action: "takeover" | "complete" | "skip",
+  ) => {
+    if (!api || !channelId) return;
+    const targetBotId = msg.senderBotId ?? defaultBotId ?? null;
+    if (api.actOnComputerHandoff && targetBotId) {
+      const next = await api.actOnComputerHandoff(channelId, msg.id, targetBotId, action);
+      setLoadedDetail({ authScope, snapshot: next });
+      return;
+    }
+    await handleAnswerQuestion(msg.id, action === "skip" ? "skipped" : "resumed");
+  };
+
   const handleSubmitSecret = async (messageId: string, payload: SecretSubmissionPayload) => {
     if (!api || !channelId) return;
     const next = await api.submitChannelSecret(channelId, messageId, payload);
@@ -2050,53 +2098,172 @@ export function ChatView({
   ) => {
     const isContextMenuOpen = options.interactive && contextMenu?.message.id === msg.id;
     const from = msg.senderKind === "user" ? "user" : msg.senderKind === "system" ? "system" : "assistant";
-    if (
-      msg.senderKind === "system" &&
-      msg.metadata &&
-      msg.metadata.event === "identity-changed" &&
-      typeof msg.metadata.revisionId === "string"
-    ) {
-      const targetBotId = msg.senderBotId ?? defaultBotId ?? null;
-      const count = typeof msg.metadata.charCount === "number" ? msg.metadata.charCount : 0;
-      const source = typeof msg.metadata.source === "string" ? msg.metadata.source : "bot";
-      const restoredFromId =
-        typeof msg.metadata.restoredFromId === "string" ? msg.metadata.restoredFromId : null;
-      const labelKey: AppMessageKey = restoredFromId
-        ? "identityTimelineRestored"
-        : source === "owner"
-          ? "identityTimelineOwnerUpdated"
-          : "identityTimelineBotUpdated";
+    const systemEvent = parseSystemTimelineEvent(msg);
+    if (systemEvent) {
+      if (systemEvent.kind === "identity_changed") {
+        const targetBotId = msg.senderBotId ?? defaultBotId ?? null;
+        const labelKey: AppMessageKey = systemEvent.restoredFromId
+          ? "identityTimelineRestored"
+          : systemEvent.source === "owner"
+            ? "identityTimelineOwnerUpdated"
+            : "identityTimelineBotUpdated";
+        const label = translateVars(locale, labelKey, { count: systemEvent.charCount });
+        return (
+          <div
+            key={options.rowKey ?? msg.id}
+            className="bs-timeline-event"
+            data-testid="chat-identity-changed-event"
+          >
+            <button
+              type="button"
+              disabled={!targetBotId}
+              aria-label={label}
+              title={label}
+              onClick={() => {
+                if (!targetBotId) return;
+                setIdentityChangeEvent({
+                  botId: targetBotId,
+                  revisionId: systemEvent.revisionId,
+                  previousRevisionId: systemEvent.previousRevisionId,
+                  source: systemEvent.source,
+                  charCount: systemEvent.charCount,
+                  restoredFromId: systemEvent.restoredFromId,
+                });
+              }}
+              className="bs-timeline-event-item"
+            >
+              <History size={13} strokeWidth={1.7} className="shrink-0 opacity-75" />
+              <span className="truncate">{label}</span>
+            </button>
+          </div>
+        );
+      }
+      if (systemEvent.kind === "automation_changed") {
+        const routineName = systemEvent.automationName || t("automationTimelineUnnamed");
+        const actionKeyMap: Record<typeof systemEvent.action, AppMessageKey> = {
+          created: "automationTimelineCreated",
+          updated: "automationTimelineUpdated",
+          deleted: "automationTimelineDeleted",
+          enabled: "automationTimelineEnabled",
+          disabled: "automationTimelineDisabled",
+          unknown: "automationTimelineGeneric",
+        };
+        const label =
+          systemEvent.action === "unknown"
+            ? t("automationTimelineGeneric")
+            : translateVars(locale, actionKeyMap[systemEvent.action], { name: routineName });
+        const canOpen = Boolean(
+          systemEvent.automationId && systemEvent.action !== "deleted" && onOpenRoutine,
+        );
+        return (
+          <div
+            key={options.rowKey ?? msg.id}
+            className="bs-timeline-event"
+            data-testid="chat-automation-changed-event"
+          >
+            {canOpen ? (
+              <button
+                type="button"
+                aria-label={label}
+                title={label}
+                onClick={() => onOpenRoutine?.(systemEvent.automationId!)}
+                className="bs-timeline-event-item"
+              >
+                <Clock size={13} strokeWidth={1.7} className="shrink-0 opacity-75" />
+                <span className="truncate">{label}</span>
+              </button>
+            ) : (
+              <div className="bs-timeline-event-item" title={label}>
+                <Clock size={13} strokeWidth={1.7} className="shrink-0 opacity-75" />
+                <span className="truncate">{label}</span>
+              </div>
+            )}
+          </div>
+        );
+      }
+      if (systemEvent.kind === "name_changed") {
+        const label =
+          systemEvent.from && systemEvent.to
+            ? translateVars(locale, "nameTimelineChanged", {
+                from: systemEvent.from,
+                to: systemEvent.to,
+              })
+            : systemEvent.to
+              ? translateVars(locale, "nameTimelineSet", { to: systemEvent.to })
+              : null;
+        if (!label) return null;
+        return (
+          <div
+            key={options.rowKey ?? msg.id}
+            className="bs-timeline-event"
+            data-testid="chat-name-changed-event"
+          >
+            <div className="bs-timeline-event-item" title={label}>
+              <Pencil size={12} strokeWidth={1.7} className="shrink-0 opacity-75" />
+              <span className="truncate">{label}</span>
+            </div>
+          </div>
+        );
+      }
+      if (systemEvent.kind === "routine_triggered") {
+        const expanded = Boolean(expandedRoutineTriggerIds[msg.id]);
+        const title = systemEvent.routineName
+          ? translateVars(locale, "routineTriggerTimeline", { name: systemEvent.routineName })
+          : t("routineTriggerTimelineUnnamed");
+        const canTogglePrompt = Boolean(systemEvent.prompt);
+        const canOpenRoutine = Boolean(systemEvent.routineId && onOpenRoutine);
+        const interactive = canTogglePrompt || canOpenRoutine;
+        return (
+          <div
+            key={options.rowKey ?? msg.id}
+            className="bs-timeline-event"
+            data-testid="chat-routine-trigger-event"
+          >
+            {interactive ? (
+              <button
+                type="button"
+                aria-expanded={canTogglePrompt ? expanded : undefined}
+                aria-label={title}
+                title={title}
+                onClick={() => {
+                  if (canTogglePrompt) {
+                    setExpandedRoutineTriggerIds((prev) => ({
+                      ...prev,
+                      [msg.id]: !prev[msg.id],
+                    }));
+                  } else if (canOpenRoutine) {
+                    onOpenRoutine?.(systemEvent.routineId!);
+                  }
+                }}
+                className="bs-timeline-event-item"
+              >
+                <Clock size={13} strokeWidth={1.7} className="shrink-0 opacity-75" />
+                <span className="truncate">{title}</span>
+              </button>
+            ) : (
+              <div className="bs-timeline-event-item" title={title}>
+                <Clock size={13} strokeWidth={1.7} className="shrink-0 opacity-75" />
+                <span className="truncate">{title}</span>
+              </div>
+            )}
+            {expanded && systemEvent.prompt && (
+              <div className="w-full max-w-[min(88%,640px)] rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] px-3.5 py-2.5 text-caption text-[var(--text-secondary)] whitespace-pre-wrap break-words">
+                {systemEvent.prompt}
+              </div>
+            )}
+          </div>
+        );
+      }
+      if (!systemEvent.fallbackText) return null;
       return (
         <div
           key={options.rowKey ?? msg.id}
-          className="my-2 flex justify-center px-3"
-          data-testid="chat-identity-changed-event"
+          className="bs-timeline-event"
+          data-testid="chat-system-event"
         >
-          <button
-            type="button"
-            disabled={!targetBotId}
-            onClick={() => {
-              if (!targetBotId) return;
-              setIdentityChangeEvent({
-                botId: targetBotId,
-                revisionId: String(msg.metadata?.revisionId ?? ""),
-                previousRevisionId:
-                  typeof msg.metadata?.previousRevisionId === "string"
-                    ? msg.metadata.previousRevisionId
-                    : null,
-                source,
-                charCount: count,
-                restoredFromId,
-              });
-            }}
-            className="inline-flex items-center gap-2 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] px-3 py-1 text-caption text-[var(--text-secondary)] transition-colors hover:border-[var(--border-subtle)] hover:text-[var(--text-primary)] outline-none focus-visible:shadow-[var(--shadow-focus)] disabled:opacity-60"
-          >
-            <History size={13} strokeWidth={1.8} className="shrink-0 text-[var(--accent-text)]" />
-            <span>{translateVars(locale, labelKey, { count })}</span>
-            <span className="font-medium text-[var(--accent-text)]">
-              {t("identityTimelineViewDiff")}
-            </span>
-          </button>
+          <div className="bs-timeline-event-item" title={systemEvent.fallbackText}>
+            <span className="truncate">{systemEvent.fallbackText}</span>
+          </div>
         </div>
       );
     }
@@ -2202,6 +2369,9 @@ export function ChatView({
     const hasReactionsFooter = reactions.length > 0;
     const hasFooter =
       hasDesktopJobFooter || hasCardFooter || hasReadReceiptFooter || hasReactionsFooter;
+    if (!hasBubble && !hasAttachments && !hasFooter && !quoted) {
+      return null;
+    }
     return (
       <MessageBubbleRow
         key={options.rowKey ?? msg.id}
@@ -2314,6 +2484,9 @@ export function ChatView({
                       onActOnIMessageSend={(action) =>
                         handleActOnIMessageSend(msg.id, action)
                       }
+                      onActOnComputerHandoff={(action) =>
+                        handleActOnComputerHandoff(msg, action)
+                      }
                       onActOnPluginWrite={(action, approvalId) =>
                         handleActOnPluginWrite(action, approvalId)
                       }
@@ -2323,6 +2496,7 @@ export function ChatView({
                       onSubmitSecret={(payload) => handleSubmitSecret(msg.id, payload)}
                       onRefreshCard={handleRefreshChannel}
                       onOpenBot={handleSelectBot}
+                      onOpenOutcome={onOpenOutcome}
                       onRefreshWorkspace={handleRefreshWorkspace}
                     />
                   </Suspense>

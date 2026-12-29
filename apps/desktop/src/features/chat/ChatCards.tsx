@@ -14,6 +14,7 @@ import {
   Pencil,
   RefreshCw,
   ShieldAlert,
+  Target,
 } from "lucide-react";
 import { Badge, Button, Card, Input, PasswordInput, Select, Textarea } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
@@ -53,6 +54,7 @@ export interface ChatCardRendererProps {
   onActOnIMessageSend?: (
     action: "send" | "allow" | "cancel" | "refresh",
   ) => Promise<void>;
+  onActOnComputerHandoff?: (action: "takeover" | "complete" | "skip") => Promise<void>;
   onActOnPluginWrite?: (
     action: "approve_once" | "approve_always" | "deny",
     approvalId: string,
@@ -69,6 +71,7 @@ export interface ChatCardRendererProps {
   onSubmitSecret?: (payload: SecretSubmissionPayload) => Promise<void>;
   onRefreshCard?: () => Promise<void>;
   onOpenBot?: (botId: string) => void;
+  onOpenOutcome?: (outcomeId: string) => void;
   onRefreshWorkspace?: () => Promise<void> | void;
 }
 
@@ -101,11 +104,13 @@ export function ChatCardRenderer({
   onSubmitUserForm,
   onActOnExternalDraft,
   onActOnIMessageSend,
+  onActOnComputerHandoff,
   onActOnPluginWrite,
   onActOnCredentialApproval,
   onSubmitSecret,
   onRefreshCard,
   onOpenBot,
+  onOpenOutcome,
   onRefreshWorkspace,
 }: ChatCardRendererProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
@@ -125,7 +130,7 @@ export function ChatCardRenderer({
 
   // Question state (single, multi, or free-text)
   const [selectedOption, setSelectedOption] = useState<string>(
-    card.kind === "question" ? (card.options[0] ?? "") : "",
+    card.kind === "question" ? (card.optionItems?.[0]?.value ?? card.options[0] ?? "") : "",
   );
   const [selectedMulti, setSelectedMulti] = useState<string[]>([]);
   const [freeTextAnswer, setFreeTextAnswer] = useState("");
@@ -143,6 +148,11 @@ export function ChatCardRenderer({
   );
 
   useEffect(() => {
+    if (card.kind === "question") {
+      setSelectedOption(card.optionItems?.[0]?.value ?? card.options[0] ?? "");
+      setSelectedMulti([]);
+      setFreeTextAnswer("");
+    }
     if (card.kind === "user_form") {
       setFormValues(
         Object.fromEntries(
@@ -644,7 +654,11 @@ export function ChatCardRenderer({
 
   if (card.kind === "question") {
     const isMulti = Boolean(card.multiSelect);
-    const hasOptions = card.options.length > 0;
+    const optionEntries: Array<{ label: string; value: string; description?: string }> =
+      card.optionItems && card.optionItems.length > 0
+        ? card.optionItems
+        : card.options.map((opt) => ({ label: opt, value: opt }));
+    const hasOptions = optionEntries.length > 0;
 
     const toggleMultiOption = (opt: string) => {
       setSelectedMulti((prev) =>
@@ -652,21 +666,28 @@ export function ChatCardRenderer({
       );
     };
 
+    const customValue = freeTextAnswer.trim();
     const canSubmit = hasOptions
       ? isMulti
-        ? selectedMulti.length > 0
-        : Boolean(selectedOption)
-      : freeTextAnswer.trim().length > 0;
+        ? selectedMulti.length > 0 || (Boolean(card.allowCustom) && customValue.length > 0)
+        : Boolean(selectedOption) || (Boolean(card.allowCustom) && customValue.length > 0)
+      : customValue.length > 0;
 
     const submitValue: string | string[] = hasOptions
       ? isMulti
-        ? selectedMulti
-        : selectedOption
-      : freeTextAnswer.trim();
+        ? customValue && !selectedMulti.includes(customValue)
+          ? [...selectedMulti, customValue]
+          : selectedMulti
+        : selectedOption || customValue
+      : customValue;
 
+    const labelByValue = new Map(optionEntries.map((opt) => [opt.value, opt.label]));
+    const resolveAnswerLabel = (val: string) => labelByValue.get(val) ?? val;
     const formattedAnswer = Array.isArray(card.answer)
-      ? card.answer.join(locale === "zh-CN" ? "、" : ", ")
-      : card.answer;
+      ? card.answer.map(resolveAnswerLabel).join(locale === "zh-CN" ? "、" : ", ")
+      : card.answer
+        ? resolveAnswerLabel(card.answer)
+        : undefined;
 
     return (
       <Card accentStripe="info" className="p-4 space-y-3" data-testid="card-question">
@@ -677,7 +698,7 @@ export function ChatCardRenderer({
             </span>
             <div className="text-h3 text-[var(--text-primary)]">{card.prompt || t("cardQuestionTitle")}</div>
           </div>
-          <Badge tone={card.status === "pending" ? "info" : "success"} dot>
+          <Badge tone={card.status === "pending" ? "info" : card.status === "dismissed" ? "neutral" : "success"} dot>
             {card.status === "pending"
               ? t("cardQuestionPending")
               : card.status === "answered"
@@ -689,28 +710,49 @@ export function ChatCardRenderer({
         {card.status === "pending" ? (
           <>
             {hasOptions ? (
-              <div className="flex flex-wrap gap-2">
-                {isMulti && <span className="text-caption">{t("cardQuestionMultiple")}</span>}
-                {card.options.map((opt) => {
-                  const active = isMulti
-                    ? selectedMulti.includes(opt)
-                    : selectedOption === opt;
-                  return (
-                    <button
-                      key={opt}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => (isMulti ? toggleMultiOption(opt) : setSelectedOption(opt))}
-                      className={`px-3 py-1.5 rounded-full text-body-sm border transition-colors cursor-pointer ${
-                        active
-                          ? "bg-[var(--accent)] text-[var(--accent-fg)] border-transparent"
-                          : "bg-[var(--bg-surface-subtle)] text-[var(--text-primary)] border-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)]"
-                      }`}
-                    >
-                      {opt}
-                    </button>
-                  );
-                })}
+              <div className="space-y-2">
+                {isMulti && <span className="block text-caption text-[var(--text-secondary)]">{t("cardQuestionMultiple")}</span>}
+                <div className="flex flex-wrap gap-2">
+                  {optionEntries.map((opt) => {
+                    const active = isMulti
+                      ? selectedMulti.includes(opt.value)
+                      : selectedOption === opt.value;
+                    return (
+                      <button
+                        key={`${opt.label}:${opt.value}`}
+                        type="button"
+                        title={opt.description}
+                        aria-pressed={active}
+                        onClick={() => {
+                          if (isMulti) {
+                            toggleMultiOption(opt.value);
+                          } else {
+                            setSelectedOption(opt.value);
+                            setFreeTextAnswer("");
+                          }
+                        }}
+                        className={`px-3 py-1.5 rounded-full text-body-sm border transition-colors cursor-pointer ${
+                          active
+                            ? "bg-[var(--accent)] text-[var(--accent-fg)] border-transparent"
+                            : "bg-[var(--bg-surface-subtle)] text-[var(--text-primary)] border-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {card.allowCustom && (
+                  <Input
+                    value={freeTextAnswer}
+                    placeholder={tr("richQuestionFreeTextPlaceholder")}
+                    disabled={disabled || busy}
+                    onChange={(e) => {
+                      setFreeTextAnswer(e.target.value);
+                      if (!isMulti && e.target.value.trim()) setSelectedOption("");
+                    }}
+                  />
+                )}
               </div>
             ) : (
               <Input
@@ -1071,38 +1113,155 @@ export function ChatCardRenderer({
   }
 
   if (card.kind === "computer_handoff") {
+    const handoffTone =
+      card.status === "resumed"
+        ? "success"
+        : card.status === "dismissed"
+          ? "neutral"
+          : "warning";
+    const handoffLabel =
+      card.status === "resumed"
+        ? t("cardHandoffResumed")
+        : card.status === "dismissed"
+          ? t("cardHandoffDismissed")
+          : t("cardHandoffWaiting");
     return (
-      <Card accentStripe="warning" className="p-4 space-y-3" data-testid="card-computer-handoff">
+      <Card
+        accentStripe={handoffTone === "neutral" ? undefined : handoffTone}
+        className="p-4 space-y-3"
+        data-testid="card-computer-handoff"
+      >
         <div className="flex items-start justify-between gap-2">
           <div className="flex items-start gap-2.5">
-            <span className="bs-card-icon" data-tone="warning">
+            <span className="bs-card-icon" data-tone={handoffTone}>
               <Monitor strokeWidth={1.75} />
             </span>
             <div>
               <div className="text-h3 text-[var(--text-primary)]">{card.title || t("cardHandoffTitle")}</div>
-              <div className="text-caption text-[var(--text-secondary)]">{card.reason}</div>
+              {card.reason && (
+                <div className="text-caption text-[var(--text-secondary)]">{card.reason}</div>
+              )}
             </div>
           </div>
-          <Badge tone={card.status === "resumed" ? "success" : "warning"} dot>
-            {card.status === "resumed" ? t("cardHandoffResumed") : t("cardHandoffWaiting")}
+          <Badge tone={handoffTone} dot>
+            {handoffLabel}
           </Badge>
         </div>
 
-        <div className="px-3 py-2 rounded-[var(--radius-sm)] bg-[var(--code-block-bg)] font-mono text-caption text-[var(--text-secondary)] truncate">
-          {card.targetUrl}
-        </div>
+        {card.targetUrl && (
+          <div className="px-3 py-2 rounded-[var(--radius-sm)] bg-[var(--code-block-bg)] font-mono text-caption text-[var(--text-secondary)] truncate">
+            {card.targetUrl}
+          </div>
+        )}
 
-        {card.status !== "resumed" && (
+        {errorText && (
+          <div className="flex items-center gap-1.5 text-caption text-[var(--status-danger-fg)]" role="alert">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span>{errorText}</span>
+          </div>
+        )}
+
+        {card.status === "waiting_human" && (
           <div className="flex items-center gap-2">
             <Button
               variant="primary"
               size="sm"
               loading={busy}
               disabled={disabled}
-              onClick={() => void runGuarded(async () => onAnswerQuestion?.("resumed"))}
+              onClick={() =>
+                void runGuarded(async () => {
+                  if (onActOnComputerHandoff) {
+                    await onActOnComputerHandoff("complete");
+                  } else {
+                    await onAnswerQuestion?.("resumed");
+                  }
+                })
+              }
             >
               {t("cardHandoffResumeBtn")}
             </Button>
+          </div>
+        )}
+      </Card>
+    );
+  }
+
+  if (card.kind === "outcome_card") {
+    const normalizedStage = card.stage.toLowerCase();
+    const outcomeTone: "success" | "warning" | "danger" | "info" | "neutral" =
+      normalizedStage === "accepted" || normalizedStage === "completed"
+        ? "success"
+        : normalizedStage === "failed"
+          ? "danger"
+          : normalizedStage === "attention" ||
+              normalizedStage === "review" ||
+              normalizedStage === "review_pending" ||
+              normalizedStage === "pending_acceptance" ||
+              normalizedStage === "human_action_pending"
+            ? "warning"
+            : normalizedStage === "generating" ||
+                normalizedStage === "running" ||
+                normalizedStage === "executing" ||
+                normalizedStage === "planning"
+              ? "info"
+              : "neutral";
+    const outcomeStageKey: AppMessageKey =
+      normalizedStage === "accepted" || normalizedStage === "completed"
+        ? "cardOutcomeStageAccepted"
+        : normalizedStage === "failed"
+          ? "cardOutcomeStageFailed"
+          : normalizedStage === "review" ||
+              normalizedStage === "review_pending" ||
+              normalizedStage === "pending_acceptance"
+            ? "cardOutcomeStageReview"
+            : normalizedStage === "attention" || normalizedStage === "human_action_pending"
+              ? "cardOutcomeStageAttention"
+              : normalizedStage === "generating" ||
+                  normalizedStage === "running" ||
+                  normalizedStage === "executing" ||
+                  normalizedStage === "planning"
+                ? "cardOutcomeStageGenerating"
+                : "cardOutcomeStageDraft";
+    const clickableOutcome = Boolean(card.outcomeId && onOpenOutcome);
+    return (
+      <Card
+        accentStripe={outcomeTone === "neutral" ? undefined : outcomeTone}
+        className={`p-4 space-y-2.5${clickableOutcome ? " cursor-pointer transition-colors hover:border-[var(--border-subtle)] focus-visible:outline-none focus-visible:shadow-[var(--shadow-focus)]" : ""}`}
+        data-testid="card-outcome"
+        data-outcome-stage={normalizedStage}
+        role={clickableOutcome ? "button" : undefined}
+        tabIndex={clickableOutcome ? 0 : undefined}
+        onClick={clickableOutcome ? () => onOpenOutcome?.(card.outcomeId!) : undefined}
+        onKeyDown={
+          clickableOutcome
+            ? (e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onOpenOutcome?.(card.outcomeId!);
+                }
+              }
+            : undefined
+        }
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <span className="bs-card-icon" data-tone={outcomeTone}>
+              <Target strokeWidth={1.75} />
+            </span>
+            <div className="min-w-0">
+              <div className="text-h3 text-[var(--text-primary)] break-words">
+                {card.title || t("cardOutcomeTitle")}
+              </div>
+            </div>
+          </div>
+          <Badge tone={outcomeTone} dot className="shrink-0">
+            {t(outcomeStageKey)}
+          </Badge>
+        </div>
+
+        {card.summary && (
+          <div className="text-body-sm text-[var(--text-secondary)] whitespace-pre-line line-clamp-4 break-words">
+            {card.summary}
           </div>
         )}
       </Card>
