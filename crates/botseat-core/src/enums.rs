@@ -123,6 +123,7 @@ string_enum! {
         SidebarLayout => "sidebar_layout",
         ToolCatalog => "tool_catalog",
         OnlineDirectoryStats => "online_directory_stats",
+        PersonalComputerSeed => "personal_computer_seed",
     }
 }
 
