@@ -77,6 +77,7 @@ import type {
   FeatureSettingsView,
   ForwardLibraryItemResult,
   HostMachinePublicView,
+  ImageCandidateModelView,
   ImageGenerationSettingsView,
   ImageGenerationTestResult,
   ImageModelRef,
@@ -1352,10 +1353,12 @@ export interface WorkspaceApi {
   removeCustomInferenceProvider?(providerId: string): Promise<void>;
   getImageGenerationSettings?(): Promise<ImageGenerationSettingsView>;
   putImageGenerationSettings?(input: {
+    enabled?: boolean;
     model: ImageModelRef | null;
     editModel: ImageModelRef | null;
     maxCallsPerTurn: number | null;
   }): Promise<ImageGenerationSettingsView>;
+  listImageGenerationModels?(providerId: string): Promise<ImageCandidateModelView[]>;
   testImageGeneration?(input: {
     providerId: string;
     modelId: string;
@@ -4507,6 +4510,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   }
 
   async putImageGenerationSettings(input: {
+    enabled?: boolean;
     model: ImageModelRef | null;
     editModel: ImageModelRef | null;
     maxCallsPerTurn: number | null;
@@ -4517,6 +4521,14 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     });
   }
 
+  async listImageGenerationModels(providerId: string): Promise<ImageCandidateModelView[]> {
+    const res = await this.request<{ models?: ImageCandidateModelView[] }>(
+      `/api/v0/server-settings/image-generation/models?providerId=${encodeURIComponent(providerId)}`,
+      { method: "GET" },
+    );
+    return Array.isArray(res?.models) ? res.models : [];
+  }
+
   async testImageGeneration(input: {
     providerId: string;
     modelId: string;
@@ -4524,7 +4536,13 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   }): Promise<ImageGenerationTestResult> {
     return this.request<ImageGenerationTestResult>(
       "/api/v0/server-settings/image-generation/test",
-      { method: "POST", body: JSON.stringify(input) },
+      {
+        method: "POST",
+        body: JSON.stringify({
+          mode: input.mode,
+          model: { providerId: input.providerId, modelId: input.modelId },
+        }),
+      },
     );
   }
 

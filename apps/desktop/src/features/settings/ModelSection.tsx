@@ -7,6 +7,7 @@ import type { Locale } from "../../lib/theme";
 import type {
   FeatureModelOverride,
   FeatureSettingsView,
+  ImageCandidateModelView,
   ImageGenerationSettingsView,
   ImageModelRef,
   InferenceModelOption,
@@ -230,13 +231,23 @@ export function ModelSection({
   const providerModelsCache = useRef(new Map<string, Promise<InferenceModelOption[]>>());
 
   // Image Generation
+  const CUSTOM_IMAGE_MODEL_VALUE = "__custom__";
+  type ImageModelsLoadState = {
+    status: "loading" | "loaded" | "error";
+    models: ImageCandidateModelView[];
+    error?: string;
+  };
   const [imgGen, setImgGen] = useState<ImageGenerationSettingsView | null>(null);
+  const [imgEnabled, setImgEnabled] = useState(false);
   const [imgProviderId, setImgProviderId] = useState("");
   const [imgModelId, setImgModelId] = useState("");
+  const [imgCustomModelMode, setImgCustomModelMode] = useState(false);
   const [useSeparateEdit, setUseSeparateEdit] = useState(false);
   const [editProviderId, setEditProviderId] = useState("");
   const [editModelId, setEditModelId] = useState("");
+  const [editCustomModelMode, setEditCustomModelMode] = useState(false);
   const [maxCallsDraft, setMaxCallsDraft] = useState("");
+  const [imgModelsState, setImgModelsState] = useState<Record<string, ImageModelsLoadState>>({});
   const [imgBusy, setImgBusy] = useState<"save" | "test" | null>(null);
   const [imgFeedback, setImgFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -276,11 +287,13 @@ export function ModelSection({
         setRoutineDraft(normalizeModelOverride(feat.routineModel));
       }
       if (img) {
-        setImgGen(img);
-        setImgProviderId(img.model?.providerId ?? img.providers[0]?.id ?? "");
+        const providers = img.providers ?? [];
+        setImgGen({ ...img, providers });
+        setImgEnabled(img.enabled ?? Boolean(img.model));
+        setImgProviderId(img.model?.providerId ?? providers[0]?.id ?? "");
         setImgModelId(img.model?.modelId ?? "");
         setUseSeparateEdit(Boolean(img.editModel));
-        setEditProviderId(img.editModel?.providerId ?? img.providers[0]?.id ?? "");
+        setEditProviderId(img.editModel?.providerId ?? img.model?.providerId ?? providers[0]?.id ?? "");
         setEditModelId(img.editModel?.modelId ?? "");
         setMaxCallsDraft(img.maxCallsPerTurn != null ? String(img.maxCallsPerTurn) : "");
       }
@@ -330,9 +343,67 @@ export function ModelSection({
     return () => { stale = true; };
   }, [api, providerQuery]);
 
+  const fetchImageModelsFor = useCallback(
+    async (providerId: string) => {
+      if (!api?.listImageGenerationModels || !providerId) return;
+      setImgModelsState((prev) => ({
+        ...prev,
+        [providerId]: {
+          status: "loading",
+          models: prev[providerId]?.models ?? [],
+        },
+      }));
+      try {
+        const models = await api.listImageGenerationModels(providerId);
+        setImgModelsState((prev) => ({
+          ...prev,
+          [providerId]: {
+            status: "loaded",
+            models: Array.isArray(models) ? models : [],
+          },
+        }));
+      } catch (err) {
+        setImgModelsState((prev) => ({
+          ...prev,
+          [providerId]: {
+            status: "error",
+            models: prev[providerId]?.models ?? [],
+            error: err instanceof Error ? err.message : String(err),
+          },
+        }));
+      }
+    },
+    [api],
+  );
+
+  useEffect(() => {
+    if (!imgProviderId || imgModelsState[imgProviderId]) return;
+    void fetchImageModelsFor(imgProviderId);
+  }, [imgProviderId, imgModelsState, fetchImageModelsFor]);
+
+  useEffect(() => {
+    if (!useSeparateEdit || !editProviderId || imgModelsState[editProviderId]) return;
+    void fetchImageModelsFor(editProviderId);
+  }, [useSeparateEdit, editProviderId, imgModelsState, fetchImageModelsFor]);
+
+  const refreshImageGenProviders = useCallback(() => {
+    if (!api?.getImageGenerationSettings) return;
+    void api
+      .getImageGenerationSettings()
+      .then((img) => {
+        if (!img) return;
+        const providers = img.providers ?? [];
+        setImgGen({ ...img, providers });
+        setImgProviderId((cur) => cur || img.model?.providerId || providers[0]?.id || "");
+        setEditProviderId((cur) => cur || img.editModel?.providerId || img.model?.providerId || providers[0]?.id || "");
+      })
+      .catch(() => {});
+  }, [api]);
+
   const connected = (source: ModelSource) => {
     setDialog(null);
     setProviderQuery({ id: source.id, modelId: source.recommended?.find((id) => source.models.some((m) => m.id === id)) });
+    refreshImageGenProviders();
   };
 
   const disconnect = async (id: string) => {
@@ -341,6 +412,7 @@ export function ModelSection({
     try {
       await api.disconnectInferenceProvider(id);
       setProviderQuery({});
+      refreshImageGenProviders();
     } catch (err) {
       setLoadingProvider(false);
       setInfFeedback({ ok: false, text: err instanceof Error ? err.message : t("settingsSaveFailed") });
@@ -428,30 +500,57 @@ export function ModelSection({
     [api],
   );
 
-  const handleSaveImageGen = async (clear = false) => {
+  const parseMaxCalls = (): { ok: true; value: number | null } | { ok: false } => {
+    const trimmed = maxCallsDraft.trim();
+    if (!trimmed) return { ok: true, value: null };
+    const n = Number(trimmed);
+    if (!Number.isInteger(n) || n < 1 || n > 100) return { ok: false };
+    return { ok: true, value: n };
+  };
+
+  const persistImageGen = async (opts: { clear?: boolean; enabledOverride?: boolean } = {}) => {
     if (!api?.putImageGenerationSettings) return;
+    const clear = Boolean(opts.clear);
+    const nextEnabled = clear ? false : (opts.enabledOverride ?? imgEnabled);
+    const parsedMax = parseMaxCalls();
+    if (!parsedMax.ok) {
+      setImgFeedback({ ok: false, text: t("settingsModelImageGenMaxCallsInvalid") });
+      return;
+    }
+
+    const model: ImageModelRef | null =
+      !clear && imgProviderId && imgModelId.trim()
+        ? { providerId: imgProviderId, modelId: imgModelId.trim() }
+        : null;
+    if (!clear && nextEnabled && !model) {
+      setImgFeedback({ ok: false, text: t("settingsModelImageGenNeedModel") });
+      return;
+    }
+    const editModel: ImageModelRef | null =
+      model && useSeparateEdit && editProviderId && editModelId.trim()
+        ? { providerId: editProviderId, modelId: editModelId.trim() }
+        : null;
+
     setImgBusy("save");
     setImgFeedback(null);
     try {
-      const model: ImageModelRef | null =
-        !clear && imgProviderId && imgModelId.trim()
-          ? { providerId: imgProviderId, modelId: imgModelId.trim() }
-          : null;
-      const editModel: ImageModelRef | null =
-        model && useSeparateEdit && editProviderId && editModelId.trim()
-          ? { providerId: editProviderId, modelId: editModelId.trim() }
-          : null;
-      const maxCalls = maxCallsDraft.trim() ? Number(maxCallsDraft.trim()) : null;
       const saved = await api.putImageGenerationSettings({
+        enabled: nextEnabled,
         model,
         editModel,
-        maxCallsPerTurn: Number.isFinite(maxCalls) ? maxCalls : null,
+        maxCallsPerTurn: parsedMax.value,
       });
-      setImgGen(saved);
+      setImgGen((prev) => ({
+        ...saved,
+        providers: saved.providers ?? prev?.providers ?? [],
+      }));
+      setImgEnabled(saved.enabled ?? nextEnabled);
       if (clear) {
         setImgModelId("");
+        setImgCustomModelMode(false);
         setUseSeparateEdit(false);
         setEditModelId("");
+        setEditCustomModelMode(false);
       }
       setImgFeedback({ ok: true, text: t("settingsSavedFeedback") });
     } catch (err) {
@@ -459,6 +558,21 @@ export function ModelSection({
     } finally {
       setImgBusy(null);
     }
+  };
+
+  const handleToggleImageGenEnabled = (checked: boolean) => {
+    setImgEnabled(checked);
+    setImgFeedback(null);
+    const hasModel = Boolean(imgProviderId && imgModelId.trim());
+    if (!checked && (hasModel || imgGen?.model)) {
+      void persistImageGen({ enabledOverride: false });
+    } else if (checked && hasModel) {
+      void persistImageGen({ enabledOverride: true });
+    }
+  };
+
+  const handleSaveImageGen = async (clear = false) => {
+    await persistImageGen({ clear });
   };
 
   const handleTestImageGen = async (mode: "generate" | "edit") => {
@@ -505,6 +619,194 @@ export function ModelSection({
     modelSearch: t("aiSearch"),
     noMatches: t("aiNoMatches"),
   });
+
+  const renderImageModelPicker = (params: {
+    kind: "generate" | "edit";
+    providerId: string;
+    modelId: string;
+    onChangeModelId: (next: string) => void;
+    customMode: boolean;
+    onChangeCustomMode: (next: boolean) => void;
+    ariaLabel: string;
+    testIdPrefix: string;
+  }) => {
+    const state = params.providerId ? imgModelsState[params.providerId] : undefined;
+    const rawModels = state?.models ?? [];
+    const candidateModels =
+      params.kind === "edit"
+        ? [
+            ...rawModels.filter((m) => m.editing !== false),
+            ...rawModels.filter((m) => m.editing === false),
+          ]
+        : rawModels;
+    const hasMixedGroups =
+      candidateModels.some((m) => m.likelyImage !== false) &&
+      candidateModels.some((m) => m.likelyImage === false);
+    const hasSelectedInList = candidateModels.some((m) => m.id === params.modelId);
+
+    const selectOptions = [
+      ...(params.modelId && !hasSelectedInList
+        ? [
+            {
+              value: params.modelId,
+              label: params.modelId,
+              group: hasMixedGroups ? t("settingsModelImageGenGroupLikely") : undefined,
+              keywords: params.modelId,
+            },
+          ]
+        : []),
+      ...candidateModels.map((m) => ({
+        value: m.id,
+        label: m.name || m.id,
+        description: m.name && m.name !== m.id ? m.id : undefined,
+        group: hasMixedGroups
+          ? m.likelyImage !== false
+            ? t("settingsModelImageGenGroupLikely")
+            : t("settingsModelImageGenGroupAll")
+          : undefined,
+        keywords: m.id,
+      })),
+      {
+        value: CUSTOM_IMAGE_MODEL_VALUE,
+        label: t("settingsModelImageGenCustomOption"),
+      },
+    ];
+
+    const canDiscover = Boolean(params.providerId && api?.listImageGenerationModels);
+    const isLoading = state?.status === "loading";
+
+    return (
+      <div className="flex flex-col items-end gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            aria-label={`${params.ariaLabel} · ${t("onbProviderLabel")}`}
+            data-testid={`${params.testIdPrefix}-provider-select`}
+            value={params.providerId}
+            disabled={imgBusy !== null || (imgGen?.providers ?? []).length === 0}
+            onValueChange={(nextId) => {
+              if (params.kind === "generate") {
+                setImgProviderId(nextId);
+                setImgCustomModelMode(false);
+                if (!useSeparateEdit) {
+                  setEditProviderId(nextId);
+                  setEditCustomModelMode(false);
+                }
+                if (imgGen?.model?.providerId === nextId) {
+                  setImgModelId(imgGen.model.modelId);
+                } else {
+                  setImgModelId("");
+                }
+              } else {
+                setEditProviderId(nextId);
+                setEditCustomModelMode(false);
+                if (imgGen?.editModel?.providerId === nextId) {
+                  setEditModelId(imgGen.editModel.modelId);
+                } else {
+                  setEditModelId("");
+                }
+              }
+              setImgFeedback(null);
+            }}
+            className="w-[150px]"
+            options={[
+              { value: "", label: t("onbProviderLabel") },
+              ...(imgGen?.providers ?? []).map((p) => ({
+                value: p.id,
+                label: p.displayName,
+              })),
+            ]}
+          />
+          {params.customMode || !canDiscover ? (
+            <div className="flex items-center gap-1.5">
+              <input
+                aria-label={params.ariaLabel}
+                data-testid={`${params.testIdPrefix}-custom-input`}
+                value={params.modelId}
+                disabled={imgBusy !== null}
+                onChange={(e) => {
+                  params.onChangeModelId(e.target.value);
+                  setImgFeedback(null);
+                }}
+                placeholder={t("settingsModelImageGenCustomPlaceholder")}
+                className="bs-settings-input w-[200px]"
+              />
+              {canDiscover ? (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  disabled={imgBusy !== null}
+                  onClick={() => params.onChangeCustomMode(false)}
+                >
+                  {t("settingsModelImageGenUseList")}
+                </Button>
+              ) : null}
+            </div>
+          ) : (
+            <Select
+              aria-label={params.ariaLabel}
+              data-testid={`${params.testIdPrefix}-model-select`}
+              value={params.modelId}
+              disabled={imgBusy !== null || !params.providerId}
+              placeholder={
+                isLoading
+                  ? t("settingsModelImageGenModelsLoading")
+                  : t("settingsModelImageGenSelectPlaceholder")
+              }
+              searchable
+              searchPlaceholder={t("aiSearch")}
+              emptyText={t("aiNoMatches")}
+              onValueChange={(nextVal) => {
+                if (nextVal === CUSTOM_IMAGE_MODEL_VALUE) {
+                  params.onChangeCustomMode(true);
+                } else {
+                  params.onChangeModelId(nextVal);
+                }
+                setImgFeedback(null);
+              }}
+              className="w-[220px]"
+              options={selectOptions}
+            />
+          )}
+          {canDiscover ? (
+            <Button
+              variant="ghost"
+              size="xs"
+              loading={isLoading}
+              disabled={imgBusy !== null}
+              data-testid={`${params.testIdPrefix}-refresh-btn`}
+              onClick={() => void fetchImageModelsFor(params.providerId)}
+              aria-label={`${params.ariaLabel} · ${t("settingsModelImageGenRefreshModels")}`}
+            >
+              <RefreshCw className="size-3.5" strokeWidth={1.75} />
+            </Button>
+          ) : null}
+        </div>
+        {isLoading ? (
+          <div
+            data-testid={`${params.testIdPrefix}-models-status`}
+            className="text-[11.5px] text-[var(--text-tertiary)]"
+          >
+            {t("settingsModelImageGenModelsLoading")}
+          </div>
+        ) : state?.status === "error" ? (
+          <div
+            data-testid={`${params.testIdPrefix}-models-status`}
+            className="text-[11.5px] text-[var(--status-danger-fg)]"
+          >
+            {t("settingsModelImageGenModelsErrorPrefix")}
+            {state.error}
+          </div>
+        ) : state?.status === "loaded" && candidateModels.length === 0 ? (
+          <div
+            data-testid={`${params.testIdPrefix}-models-status`}
+            className="text-[11.5px] text-[var(--text-secondary)]"
+          >
+            {t("settingsModelImageGenModelsEmpty")}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
 
   return (
     <div data-testid="personal-model-editor">
@@ -1057,34 +1359,37 @@ export function ModelSection({
 
       {/* Image Generation */}
       <SectionLabel>{t("settingsModelImageGenTitle")}</SectionLabel>
-      <SettingsGroup>
+      <SettingsGroup testId="image-generation-settings-group">
+        <SettingsRow
+          title={t("settingsModelImageGenEnabledTitle")}
+          description={t("settingsModelImageGenEnabledDesc")}
+          control={
+            <Switch
+              checked={imgEnabled}
+              disabled={imgBusy !== null}
+              ariaLabel={t("settingsModelImageGenEnabledTitle")}
+              onCheckedChange={handleToggleImageGenEnabled}
+            />
+          }
+        />
+        {(imgGen?.providers ?? []).length === 0 ? (
+          <div className="border-t border-[var(--border-hairline)] px-4 py-3 text-[12px] text-[var(--text-secondary)]">
+            {t("settingsModelImageGenNoProviders")}
+          </div>
+        ) : null}
         <SettingsRow
           stackControl
           title={t("settingsModelImageGenModelTitle")}
-          control={
-            <div className="flex flex-wrap items-center gap-2">
-              <Select
-                aria-label={`${t("settingsModelImageGenModelTitle")} · ${t("onbProviderLabel")}`}
-                value={imgProviderId}
-                onValueChange={setImgProviderId}
-                className="w-[140px]"
-                options={[
-                  { value: "", label: t("onbProviderLabel") },
-                  ...(imgGen?.providers ?? []).map((p) => ({
-                    value: p.id,
-                    label: p.displayName,
-                  })),
-                ]}
-              />
-              <input
-                aria-label={t("settingsModelImageGenModelTitle")}
-                value={imgModelId}
-                onChange={(e) => setImgModelId(e.target.value)}
-                placeholder="gpt-image-1"
-                className="bs-settings-input w-[160px]"
-              />
-            </div>
-          }
+          control={renderImageModelPicker({
+            kind: "generate",
+            providerId: imgProviderId,
+            modelId: imgModelId,
+            onChangeModelId: setImgModelId,
+            customMode: imgCustomModelMode,
+            onChangeCustomMode: setImgCustomModelMode,
+            ariaLabel: t("settingsModelImageGenModelTitle"),
+            testIdPrefix: "image-gen",
+          })}
         />
         <SettingsRow
           title={t("settingsModelImageGenEditToggleTitle")}
@@ -1092,9 +1397,14 @@ export function ModelSection({
           control={
             <Switch
               checked={useSeparateEdit}
-              disabled={!imgModelId.trim()}
+              disabled={!imgModelId.trim() || imgBusy !== null}
               ariaLabel={t("settingsModelImageGenEditToggleTitle")}
-              onCheckedChange={setUseSeparateEdit}
+              onCheckedChange={(checked) => {
+                setUseSeparateEdit(checked);
+                if (checked && !editProviderId) {
+                  setEditProviderId(imgProviderId || imgGen?.providers[0]?.id || "");
+                }
+              }}
             />
           }
         />
@@ -1102,27 +1412,16 @@ export function ModelSection({
           <SettingsRow
             stackControl
             title={t("settingsModelImageGenEditModelTitle")}
-            control={
-              <div className="flex flex-wrap items-center gap-2">
-                <Select
-                  aria-label={`${t("settingsModelImageGenEditModelTitle")} · ${t("onbProviderLabel")}`}
-                  value={editProviderId}
-                  onValueChange={setEditProviderId}
-                  className="w-[140px]"
-                  options={(imgGen?.providers ?? []).map((p) => ({
-                    value: p.id,
-                    label: p.displayName,
-                  }))}
-                />
-                <input
-                  aria-label={t("settingsModelImageGenEditModelTitle")}
-                  value={editModelId}
-                  onChange={(e) => setEditModelId(e.target.value)}
-                  placeholder="gpt-image-1"
-                  className="bs-settings-input w-[160px]"
-                />
-              </div>
-            }
+            control={renderImageModelPicker({
+              kind: "edit",
+              providerId: editProviderId,
+              modelId: editModelId,
+              onChangeModelId: setEditModelId,
+              customMode: editCustomModelMode,
+              onChangeCustomMode: setEditCustomModelMode,
+              ariaLabel: t("settingsModelImageGenEditModelTitle"),
+              testIdPrefix: "image-edit",
+            })}
           />
         ) : null}
         <SettingsRow
@@ -1134,8 +1433,12 @@ export function ModelSection({
               type="number"
               min={1}
               max={100}
+              disabled={imgBusy !== null}
               value={maxCallsDraft}
-              onChange={(e) => setMaxCallsDraft(e.target.value)}
+              onChange={(e) => {
+                setMaxCallsDraft(e.target.value);
+                setImgFeedback(null);
+              }}
               className="bs-settings-input w-[84px] text-right tabular-nums"
             />
           }
@@ -1152,6 +1455,8 @@ export function ModelSection({
               >
                 {imgFeedback.text}
               </span>
+            ) : !imgEnabled ? (
+              t("settingsModelImageGenDisabled")
             ) : imgGen?.model ? (
               `${t("settingsModelInUsePrefix")} ${imgGen.model.providerId} · ${imgGen.model.modelId}`
             ) : (
@@ -1159,10 +1464,11 @@ export function ModelSection({
             )}
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            {imgModelId.trim() ? (
+            {imgModelId.trim() || imgGen?.model ? (
               <Button
                 variant="ghost"
                 size="xs"
+                disabled={imgBusy !== null}
                 leftIcon={<Trash2 strokeWidth={1.75} />}
                 onClick={() => void handleSaveImageGen(true)}
               >
@@ -1172,7 +1478,7 @@ export function ModelSection({
             <Button
               variant="secondary"
               size="xs"
-              disabled={!imgModelId.trim() || imgBusy !== null}
+              disabled={!imgProviderId || !imgModelId.trim() || imgBusy !== null}
               onClick={() => void handleTestImageGen("generate")}
             >
               {t("settingsModelImageGenTestGen")}
@@ -1180,7 +1486,7 @@ export function ModelSection({
             <Button
               variant="secondary"
               size="xs"
-              disabled={!imgModelId.trim() || imgBusy !== null}
+              disabled={!imgProviderId || !imgModelId.trim() || imgBusy !== null}
               onClick={() => void handleTestImageGen("edit")}
             >
               {t("settingsModelImageGenTestEdit")}
@@ -1189,6 +1495,7 @@ export function ModelSection({
               variant="primary"
               size="xs"
               loading={imgBusy === "save"}
+              disabled={imgBusy !== null}
               onClick={() => void handleSaveImageGen(false)}
             >
               {t("settingsApplyBtn")}
