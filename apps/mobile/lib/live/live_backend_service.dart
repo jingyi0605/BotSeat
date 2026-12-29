@@ -4063,7 +4063,8 @@ class LiveBackendService extends ChangeNotifier {
     final decoded = jsonDecode(raw);
     if (decoded is! Map<String, dynamic>) return null;
     final model = decoded['model'];
-    final enabled = model is Map && (model['modelId']?.toString().isNotEmpty ?? false);
+    final hasModel = model is Map && (model['modelId']?.toString().isNotEmpty ?? false);
+    final enabled = decoded['enabled'] is bool ? decoded['enabled'] == true : hasModel;
     final label = model is Map ? (model['modelId']?.toString() ?? '') : '';
     controller.updateSettings(
       (cur) => cur.copyWith(
@@ -4076,6 +4077,7 @@ class LiveBackendService extends ChangeNotifier {
   }
 
   Future<Map<String, dynamic>?> putImageGenerationSettings({
+    bool? enabled,
     Map<String, Object?>? model,
     Map<String, Object?>? editModel,
     int? maxCallsPerTurn,
@@ -4085,12 +4087,46 @@ class LiveBackendService extends ChangeNotifier {
       method: 'PUT',
       apiPath: '/api/v0/server-settings/image-generation',
       bodyJson: jsonEncode(<String, Object?>{
+        if (enabled != null) 'enabled': enabled,
         'model': model,
         'editModel': editModel,
         'maxCallsPerTurn': maxCallsPerTurn,
       }),
     );
     await _syncImageGenSettings();
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic> ? decoded : null;
+  }
+
+  Future<List<Map<String, dynamic>>> fetchImageGenerationModels(String providerId) async {
+    if (!controller.isLive || controller.isEnterprise || providerId.trim().isEmpty) {
+      return const <Map<String, dynamic>>[];
+    }
+    final raw = await ffi.apiRequest(
+      method: 'GET',
+      apiPath: '/api/v0/server-settings/image-generation/models?providerId=${Uri.encodeQueryComponent(providerId)}',
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) return const <Map<String, dynamic>>[];
+    final models = decoded['models'];
+    if (models is! List) return const <Map<String, dynamic>>[];
+    return models.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList(growable: false);
+  }
+
+  Future<Map<String, dynamic>?> testImageGeneration({
+    required String providerId,
+    required String modelId,
+    required String mode,
+  }) async {
+    if (!controller.isLive || controller.isEnterprise) return null;
+    final raw = await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/server-settings/image-generation/test',
+      bodyJson: jsonEncode(<String, Object?>{
+        'mode': mode,
+        'model': <String, Object?>{'providerId': providerId, 'modelId': modelId},
+      }),
+    );
     final decoded = jsonDecode(raw);
     return decoded is Map<String, dynamic> ? decoded : null;
   }
@@ -4136,23 +4172,19 @@ class LiveBackendService extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<Map<String, dynamic>?> fetchWebProviders() async {
-    if (!controller.isLive) return null;
-    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings/web-providers');
-    final decoded = jsonDecode(raw);
-    if (decoded is! Map<String, dynamic>) return null;
+  void _applyWebProvidersSummary(Map<String, dynamic> decoded) {
     final searchOrder =
         (decoded['search'] is Map ? (decoded['search']['providers'] as List?) : null) ?? const <dynamic>[];
     final fetchOrder = (decoded['fetch'] is Map ? (decoded['fetch']['providers'] as List?) : null) ?? const <dynamic>[];
     final searchConfigured = (decoded['searchProviders'] as List? ?? const <dynamic>[])
         .whereType<Map>()
-        .where((e) => e['hasApiKey'] == true)
-        .map((e) => e['provider']?.toString() ?? '')
+        .where((e) => e['hasApiKey'] == true || e['secretSaved'] == true)
+        .map((e) => (e['provider'] ?? e['id'] ?? '').toString())
         .where((s) => s.isNotEmpty);
     final fetchConfigured = (decoded['fetchProviders'] as List? ?? const <dynamic>[])
         .whereType<Map>()
-        .where((e) => e['hasApiKey'] == true)
-        .map((e) => e['provider']?.toString() ?? '')
+        .where((e) => e['hasApiKey'] == true || e['secretSaved'] == true)
+        .map((e) => (e['provider'] ?? e['id'] ?? '').toString())
         .where((s) => s.isNotEmpty);
     final unique = <String>{
       ...searchOrder.map((e) => e.toString()).where((s) => s.isNotEmpty),
@@ -4161,13 +4193,124 @@ class LiveBackendService extends ChangeNotifier {
       ...fetchConfigured,
     };
     controller.updateSettings((cur) => cur.copyWith(webSearchProviders: unique.length));
+  }
+
+  Future<Map<String, dynamic>?> fetchWebProviders() async {
+    if (!controller.isLive) return null;
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings/web-providers');
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) return null;
+    _applyWebProvidersSummary(decoded);
     return decoded;
+  }
+
+  Future<Map<String, dynamic>?> patchWebProviders({
+    Map<String, Object?>? search,
+    Map<String, Object?>? fetch,
+    List<Map<String, Object?>>? keys,
+  }) async {
+    if (!controller.isLive || controller.isEnterprise) return null;
+    final raw = await ffi.apiRequest(
+      method: 'PATCH',
+      apiPath: '/api/v0/server-settings/web-providers',
+      bodyJson: jsonEncode(<String, Object?>{
+        if (search != null) 'search': search,
+        if (fetch != null) 'fetch': fetch,
+        if (keys != null && keys.isNotEmpty) 'keys': keys,
+      }),
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is Map<String, dynamic>) {
+      _applyWebProvidersSummary(decoded);
+      return decoded;
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>?> checkWebProvider({
+    required String tool,
+    required String provider,
+  }) async {
+    if (!controller.isLive || controller.isEnterprise) return null;
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/server-settings/web-providers/check',
+      bodyJson: jsonEncode(<String, Object?>{
+        'tool': tool,
+        'provider': provider,
+      }),
+    );
+    return fetchWebProviders();
   }
 
   Future<void> _syncWebProviders() async {
     try {
       await fetchWebProviders();
     } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> fetchTaskSettings() async {
+    if (!controller.isLive) return null;
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings/tasks');
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic> ? decoded : null;
+  }
+
+  Future<List<Map<String, dynamic>>> fetchBuiltinTools() async {
+    if (!controller.isLive) return const <Map<String, dynamic>>[];
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/server-settings/tasks/builtin-tools');
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) return const <Map<String, dynamic>>[];
+    final tools = decoded['tools'];
+    if (tools is! List) return const <Map<String, dynamic>>[];
+    return tools.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList(growable: false);
+  }
+
+  Future<Map<String, dynamic>?> patchTaskSettings(Map<String, Object?> config) async {
+    if (!controller.isLive) return null;
+    final raw = await ffi.apiRequest(
+      method: 'PATCH',
+      apiPath: '/api/v0/server-settings/tasks',
+      bodyJson: jsonEncode(config),
+    );
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic> ? decoded : null;
+  }
+
+  Future<Map<String, dynamic>?> fetchPluginToolCatalog() async {
+    if (!controller.isLive) return null;
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/plugins');
+    final decoded = jsonDecode(raw);
+    return decoded is Map<String, dynamic> ? decoded : null;
+  }
+
+  Future<Map<String, dynamic>?> updatePluginToolPolicy({
+    required String toolId,
+    String? approval,
+    String? catalogMode,
+  }) async {
+    if (!controller.isLive || controller.isEnterprise) return null;
+    if (catalogMode != null) {
+      await ffi.apiRequest(
+        method: 'PUT',
+        apiPath: '/api/v0/plugins/tool-catalog/pin',
+        bodyJson: jsonEncode(<String, Object?>{'toolId': toolId, 'mode': catalogMode}),
+      );
+    }
+    if (approval != null) {
+      await ffi.apiRequest(
+        method: 'PUT',
+        apiPath: '/api/v0/plugins/tool-catalog/permission',
+        bodyJson: jsonEncode(<String, Object?>{'toolId': toolId, 'mode': approval}),
+      );
+    }
+    return fetchPluginToolCatalog();
+  }
+
+  Future<Map<String, dynamic>?> resetPluginToolPolicies() async {
+    if (!controller.isLive || controller.isEnterprise) return null;
+    await ffi.apiRequest(method: 'POST', apiPath: '/api/v0/plugins/tool-catalog/reset');
+    return fetchPluginToolCatalog();
   }
 
   Future<Map<String, dynamic>?> fetchNotificationPreferences() async {

@@ -174,9 +174,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
             key: const ValueKey<String>('settings-image-gen'),
             icon: BotSeatIcons.image,
             title: s.tr('图片生成', 'Image generation'),
-            value: settings.imageGenerationEnabled ? s.tr('已开启', 'On') : s.tr('已关闭', 'Off'),
+            value: settings.imageGenerationEnabled
+                ? (settings.imageGenerationModelLabel ?? s.tr('已开启', 'On'))
+                : s.tr('已关闭', 'Off'),
             showChevron: true,
-            onTap: () => _showServerFeature(context, _ServerFeature.imageGeneration),
+            onTap: () => _push(AppRoutes.settingsImageGeneration),
           ),
         ),
         (
@@ -192,14 +194,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
         (
-          s.tr('网页搜索与抓取', 'Web search & fetch'),
+          s.tr('工具管理', 'Tool management'),
           GroupedRow(
-            key: const ValueKey<String>('settings-web-search'),
-            icon: BotSeatIcons.search,
-            title: s.tr('网页搜索与抓取', 'Web search & fetch'),
-            value: s.tr('${settings.webSearchProviders} 个服务商', '${settings.webSearchProviders} providers'),
+            key: const ValueKey<String>('settings-tools'),
+            icon: BotSeatIcons.filter,
+            title: s.tr('工具管理', 'Tool management'),
+            value: settings.webSearchProviders > 0
+                ? s.tr('${settings.webSearchProviders} 个服务商 · 权限', '${settings.webSearchProviders} providers · permissions')
+                : s.tr('服务商与权限', 'Providers & permissions'),
             showChevron: true,
-            onTap: () => _showServerFeature(context, _ServerFeature.webSearch),
+            onTap: () => _push(AppRoutes.settingsTools),
           ),
         ),
       ],
@@ -668,7 +672,7 @@ class AccentDots extends StatelessWidget {
   }
 }
 
-enum _ServerFeature { imageGeneration, realtimeVoice, webSearch, updates }
+enum _ServerFeature { realtimeVoice, updates }
 
 /// Opens the App & server updates sheet (used by the lower-left update tag).
 Future<void> showAppUpdatesSheet(BuildContext context) {
@@ -679,7 +683,7 @@ Future<void> showAppUpdatesSheet(BuildContext context) {
   );
 }
 
-/// Personal-space server feature sheet (image / voice / web search / updates),
+/// Personal-space server feature sheet (voice / updates),
 /// wired directly to real backend endpoints in live mode.
 class _ServerFeatureSheet extends StatefulWidget {
   const _ServerFeatureSheet({required this.feature});
@@ -697,8 +701,7 @@ class _ServerFeatureSheetState extends State<_ServerFeatureSheet> {
   String? _error;
   Map<String, dynamic>? _data;
 
-  // Preview-mode fallbacks only (never used when controller.isLive == true).
-  bool _previewEnabled = true;
+  // Preview-mode fallback only (never used when controller.isLive == true).
   String _previewChoice = '';
 
   @override
@@ -721,12 +724,8 @@ class _ServerFeatureSheetState extends State<_ServerFeatureSheet> {
     try {
       Map<String, dynamic>? result;
       switch (widget.feature) {
-        case _ServerFeature.imageGeneration:
-          result = await live.fetchImageGenerationSettings();
         case _ServerFeature.realtimeVoice:
           result = await live.fetchVoiceSettings();
-        case _ServerFeature.webSearch:
-          result = await live.fetchWebProviders();
         case _ServerFeature.updates:
           result = await live.fetchSystemUpdate();
       }
@@ -740,36 +739,6 @@ class _ServerFeatureSheetState extends State<_ServerFeatureSheet> {
       if (mounted) {
         setState(() {
           _loading = false;
-          _error = err.toString();
-        });
-      }
-    }
-  }
-
-  Future<void> _saveImageGen({Map<String, Object?>? model, Map<String, Object?>? editModel, int? maxCalls}) async {
-    final controller = AppScope.read(context);
-    final live = LiveBackendService.maybeOf(controller);
-    if (!controller.isLive || live == null || _saving) return;
-    setState(() {
-      _saving = true;
-      _error = null;
-    });
-    try {
-      final updated = await live.putImageGenerationSettings(
-        model: model,
-        editModel: editModel,
-        maxCallsPerTurn: maxCalls,
-      );
-      if (mounted) {
-        setState(() {
-          _data = updated ?? _data;
-          _saving = false;
-        });
-      }
-    } catch (err) {
-      if (mounted) {
-        setState(() {
-          _saving = false;
           _error = err.toString();
         });
       }
@@ -836,114 +805,9 @@ class _ServerFeatureSheetState extends State<_ServerFeatureSheet> {
   Widget build(BuildContext context) {
     final s = S.of(context);
     final controller = AppScope.of(context);
-    final settings = controller.settings;
     final p = BotSeatTheme.of(context).palette;
 
     switch (widget.feature) {
-      case _ServerFeature.imageGeneration:
-        if (!controller.isLive) {
-          final providers = <String>['OpenAI gpt-image-2', 'Google Imagen 4', 'Flux 2 Pro'];
-          if (_previewChoice.isEmpty) _previewChoice = providers.first;
-          return ShellSheetBody(
-            title: s.tr('图片生成', 'Image generation'),
-            subtitle: s.tr('机器人生成或编辑图片时使用', 'Used when bots create or edit images'),
-            children: <Widget>[
-              GroupedSection(children: <Widget>[
-                GroupedRow(
-                  title: s.tr('启用图片生成', 'Enable image generation'),
-                  trailing: CapsuleToggle(
-                    value: _previewEnabled,
-                    onChanged: (v) => setState(() => _previewEnabled = v),
-                  ),
-                ),
-              ]),
-              GroupedSection(
-                header: s.tr('模型', 'Model'),
-                children: <Widget>[
-                  for (final m in providers)
-                    GroupedRow(
-                      title: m,
-                      trailing: m == _previewChoice ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
-                      onTap: () => setState(() => _previewChoice = m),
-                    ),
-                ],
-              ),
-            ],
-          );
-        }
-        final modelMap = _data?['model'] is Map ? _data!['model'] as Map : null;
-        final editMap = _data?['editModel'] is Map ? _data!['editModel'] as Map : null;
-        final currentProviderId = modelMap?['providerId']?.toString() ?? '';
-        final currentModelId = modelMap?['modelId']?.toString() ?? '';
-        final maxCalls = (_data?['maxCallsPerTurn'] as num?)?.toInt();
-        final providers = (_data?['providers'] as List? ?? const <dynamic>[]).whereType<Map>().toList();
-        final enabled = currentModelId.isNotEmpty;
-
-        return ShellSheetBody(
-          title: s.tr('图片生成', 'Image generation'),
-          subtitle: s.tr('机器人生成或编辑图片时使用', 'Used when bots create or edit images'),
-          children: <Widget>[
-            if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
-            if (_loading)
-              ShellNotice(message: s.tr('正在加载图片生成配置…', 'Loading image generation settings…'))
-            else ...<Widget>[
-              GroupedSection(children: <Widget>[
-                GroupedRow(
-                  title: s.tr('启用状态', 'Status'),
-                  value: enabled ? s.tr('已启用', 'Enabled') : s.tr('未启用', 'Disabled'),
-                  trailing: enabled
-                      ? CapsuleToggle(
-                          value: true,
-                          onChanged: _saving
-                              ? null
-                              : (v) {
-                                  if (!v) {
-                                    unawaited(_saveImageGen(model: null, editModel: null, maxCalls: maxCalls));
-                                  }
-                                },
-                        )
-                      : null,
-                ),
-                GroupedRow(
-                  title: s.tr('当前生成模型', 'Generation model'),
-                  value: currentModelId.isEmpty
-                      ? s.tr('未配置', 'Not configured')
-                      : (currentProviderId.isEmpty ? currentModelId : '$currentProviderId / $currentModelId'),
-                ),
-                if (editMap != null && (editMap['modelId']?.toString().isNotEmpty ?? false))
-                  GroupedRow(
-                    title: s.tr('图片编辑模型', 'Edit model'),
-                    value: '${editMap['providerId'] ?? ''} / ${editMap['modelId']}',
-                  ),
-                if (maxCalls != null)
-                  GroupedRow(
-                    title: s.tr('单轮上限', 'Max calls per turn'),
-                    value: '$maxCalls',
-                  ),
-              ]),
-              GroupedSection(
-                header: s.tr('可用图片生成服务商（${providers.length}）', 'Available image providers (${providers.length})'),
-                footer: providers.isEmpty
-                    ? s.tr('请先在“AI 模型”中连接支持图片生成的服务商。', 'Connect a supported provider in AI Models first.')
-                    : null,
-                children: <Widget>[
-                  if (providers.isEmpty)
-                    GroupedRow(title: s.tr('暂无可用服务商', 'No compatible providers connected'))
-                  else
-                    for (final item in providers)
-                      GroupedRow(
-                        title: (item['displayName'] ?? item['id'] ?? '').toString(),
-                        subtitle: (item['apiFormat'] ?? '').toString(),
-                        trailing: (item['id']?.toString() == currentProviderId && enabled)
-                            ? Icon(BotSeatIcons.check, size: 18, color: p.link)
-                            : null,
-                      ),
-                ],
-              ),
-            ],
-          ],
-        );
-
       case _ServerFeature.realtimeVoice:
         if (!controller.isLive) {
           final voices = <String>['OpenAI Realtime', 'Gemini Live', s.tr('系统语音', 'System voice')];
@@ -1031,101 +895,6 @@ class _ServerFeatureSheetState extends State<_ServerFeatureSheet> {
                       trailing: defaultProvider == entry ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
                       onTap: _saving ? null : () => unawaited(_saveVoice(<String, Object?>{'defaultProvider': entry})),
                     ),
-                ],
-              ),
-            ],
-          ],
-        );
-
-      case _ServerFeature.webSearch:
-        if (!controller.isLive) {
-          return ShellSheetBody(
-            title: s.tr('网页搜索与抓取', 'Web search & fetch'),
-            subtitle: s.tr(
-              '${settings.webSearchProviders} 个服务商按顺序回退',
-              '${settings.webSearchProviders} providers with fallback',
-            ),
-            children: <Widget>[
-              GroupedSection(children: <Widget>[
-                GroupedRow(title: 'Brave Search', value: s.tr('首选', 'Primary')),
-                GroupedRow(title: 'Tavily', value: s.tr('备用', 'Fallback')),
-                GroupedRow(title: 'Jina Reader', value: s.tr('网页抓取', 'Fetch')),
-              ]),
-            ],
-          );
-        }
-        final searchMap = _data?['search'] is Map ? _data!['search'] as Map : const <dynamic, dynamic>{};
-        final fetchMap = _data?['fetch'] is Map ? _data!['fetch'] as Map : const <dynamic, dynamic>{};
-        final searchList = (searchMap['providers'] as List? ?? const <dynamic>[]).map((e) => e.toString()).toList();
-        final fetchList = (fetchMap['providers'] as List? ?? const <dynamic>[]).map((e) => e.toString()).toList();
-        final searchStates = <String, Map>{
-          for (final item in (_data?['searchProviders'] as List? ?? const <dynamic>[]).whereType<Map>())
-            (item['provider'] ?? '').toString(): item,
-        };
-        final fetchStates = <String, Map>{
-          for (final item in (_data?['fetchProviders'] as List? ?? const <dynamic>[]).whereType<Map>())
-            (item['provider'] ?? '').toString(): item,
-        };
-        final searchStrategy = (searchMap['strategy'] ?? 'failover').toString();
-        final fetchStrategy = (fetchMap['strategy'] ?? 'failover').toString();
-
-        String strategyText(String st) => switch (st) {
-              'round_robin' => s.tr('轮询负载均衡', 'Round-robin'),
-              'manual' => s.tr('手动指定', 'Manual'),
-              _ => s.tr('按顺序故障转移', 'Failover order'),
-            };
-
-        return ShellSheetBody(
-          title: s.tr('网页搜索与抓取', 'Web search & fetch'),
-          subtitle: s.tr(
-            '搜索：${strategyText(searchStrategy)} · 抓取：${strategyText(fetchStrategy)}',
-            'Search: ${strategyText(searchStrategy)} · Fetch: ${strategyText(fetchStrategy)}',
-          ),
-          children: <Widget>[
-            if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
-            if (_loading)
-              ShellNotice(message: s.tr('正在加载搜索与抓取服务商…', 'Loading web providers…'))
-            else ...<Widget>[
-              GroupedSection(
-                header: s.tr('网页搜索服务商', 'Web Search Providers'),
-                children: <Widget>[
-                  if (searchList.isEmpty && searchStates.isEmpty)
-                    GroupedRow(title: s.tr('未配置搜索服务商', 'No search providers configured'))
-                  else
-                    for (var i = 0; i < (searchList.isNotEmpty ? searchList.length : searchStates.length); i++)
-                      () {
-                        final id = searchList.isNotEmpty ? searchList[i] : searchStates.keys.elementAt(i);
-                        final st = searchStates[id];
-                        final hasKey = st?['hasApiKey'] == true;
-                        return GroupedRow(
-                          title: id,
-                          subtitle: searchList.isNotEmpty
-                              ? (i == 0 ? s.tr('首选', 'Primary') : s.tr('顺位 ${i + 1}', 'Priority ${i + 1}'))
-                              : null,
-                          value: hasKey ? s.tr('已配置密钥', 'Key set') : s.tr('默认 / 免密钥', 'Default'),
-                        );
-                      }(),
-                ],
-              ),
-              GroupedSection(
-                header: s.tr('网页抓取服务商', 'Web Fetch Providers'),
-                children: <Widget>[
-                  if (fetchList.isEmpty && fetchStates.isEmpty)
-                    GroupedRow(title: s.tr('未配置抓取服务商', 'No fetch providers configured'))
-                  else
-                    for (var i = 0; i < (fetchList.isNotEmpty ? fetchList.length : fetchStates.length); i++)
-                      () {
-                        final id = fetchList.isNotEmpty ? fetchList[i] : fetchStates.keys.elementAt(i);
-                        final st = fetchStates[id];
-                        final hasKey = st?['hasApiKey'] == true;
-                        return GroupedRow(
-                          title: id,
-                          subtitle: fetchList.isNotEmpty
-                              ? (i == 0 ? s.tr('首选', 'Primary') : s.tr('顺位 ${i + 1}', 'Priority ${i + 1}'))
-                              : null,
-                          value: hasKey ? s.tr('已配置密钥', 'Key set') : s.tr('默认 / 免密钥', 'Default'),
-                        );
-                      }(),
                 ],
               ),
             ],

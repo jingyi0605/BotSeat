@@ -24,6 +24,8 @@ const List<String> kSmokePaths = <String>[
   '/conversation/conv-weekly/profile',
   AppRoutes.settings,
   AppRoutes.settingsModels,
+  AppRoutes.settingsImageGeneration,
+  AppRoutes.settingsTools,
   AppRoutes.settingsTokenUsage,
   AppRoutes.settingsAppearance,
   AppRoutes.settingsNotifications,

@@ -27,10 +27,12 @@ import '../features/rich_media/media_models.dart';
 import '../features/rich_media/media_viewer_screen.dart';
 import '../features/routines/routines_screens.dart';
 import '../features/search/message_search_screen.dart';
+import '../features/settings/image_generation_screen.dart';
 import '../features/settings/model_settings_screen.dart';
 import '../features/settings/settings_screen.dart';
 import '../features/settings/sub_settings_screens.dart';
 import '../features/settings/token_usage_screen.dart';
+import '../features/settings/tool_management_screen.dart';
 import '../features/share/share_target_screen.dart';
 import '../live/live_backend_service.dart';
 import '../live/live_push_and_share_service.dart';
@@ -138,6 +140,23 @@ abstract final class AppRouter {
         return SpatialDepthPageRoute<void>(
           settings: settings,
           builder: (_) => const ModelSettingsScreen(),
+        );
+
+      case AppRoutes.settingsImageGeneration:
+        return SpatialDepthPageRoute<void>(
+          settings: settings,
+          builder: (_) => const ImageGenerationScreen(),
+        );
+
+      case AppRoutes.settingsTools:
+        final panel = match.query['panel'];
+        return SpatialDepthPageRoute<void>(
+          settings: settings,
+          builder: (_) => ToolManagementScreen(
+            initialSubTab: panel == 'permissions'
+                ? ToolManagementSubTab.permissions
+                : (panel == 'providers' ? ToolManagementSubTab.providers : null),
+          ),
         );
 
       case AppRoutes.settingsTokenUsage:
