@@ -20,6 +20,7 @@ dependencies:
   fleather: ^1.28.0
   material_ui: ^1.0.1
   parchment: ^1.27.0
+  flutter_svg: ^2.6.0
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -31,6 +32,8 @@ flutter:
   uses-material-design: true
   shaders:
     - shaders/liquid_glass.frag
+  assets:
+    - assets/plugin-icons/
 
 dependency_overrides:
   # path_provider_android >=2.3 depends on `jni`, whose Gradle project demands NDK 28; this app pins
