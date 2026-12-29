@@ -908,6 +908,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   settingsTabUsage: "Token Usage",
   settingsTabVoiceNotes: "Voice Notes",
   settingsTabServer: "Server",
+  settingsTabToolManagement: "Tool Management",
   settingsTabTools: "Tools & Permissions",
   settingsTabProviders: "Tool Providers",
   settingsTabNotifications: "Notifications",
