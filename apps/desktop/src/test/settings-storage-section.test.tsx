@@ -192,14 +192,14 @@ function makeMockBridge(isDesktop = true) {
 }
 
 describe("Spec 022 — Settings Storage Management tab & cleanup flows", () => {
-  it("places storage tab immediately after server across all space/runtime combinations", () => {
+  it("places storage tab immediately after tools across all space/runtime combinations", () => {
     for (const isEnterprise of [false, true]) {
       for (const isHostedWeb of [false, true]) {
         const tabs = getVisibleSettingsTabs({ isEnterprise, isHostedWeb });
-        const serverIdx = tabs.indexOf("server");
+        const toolsIdx = tabs.indexOf("tools");
         const storageIdx = tabs.indexOf("storage");
-        expect(serverIdx).toBeGreaterThanOrEqual(0);
-        expect(storageIdx).toBe(serverIdx + 1);
+        expect(toolsIdx).toBeGreaterThanOrEqual(0);
+        expect(storageIdx).toBe(toolsIdx + 1);
       }
     }
   });

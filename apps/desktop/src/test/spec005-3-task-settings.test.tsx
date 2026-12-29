@@ -4,7 +4,10 @@ import { TooltipProvider } from "../components/ui";
 import { ExecutorProfilesSection } from "../features/settings/ExecutorProfilesSection";
 import { SettingsView } from "../features/settings/SettingsView";
 import { ToolsPermissionsSection } from "../features/settings/ToolsPermissionsSection";
-import { resolveDeepLinkTab } from "../features/settings/settingsNavigation";
+import {
+  resolveDeepLinkPanel,
+  resolveDeepLinkTab,
+} from "../features/settings/settingsNavigation";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import type { WorkspaceApi } from "../lib/api-client";
 import type { PluginCenterSnapshot, TaskConfiguration } from "../lib/types";
@@ -582,8 +585,11 @@ describe("Spec 005.4 — smart mode (personal spaces)", () => {
 });
 
 describe("Spec 005.4 — settings navigation", () => {
-  it("drops the Tasks tab, renames Tools and redirects the tasks deep link", async () => {
+  it("drops the Tasks tab, merges Tool Management and redirects tasks/providers deep links", async () => {
     expect(resolveDeepLinkTab("tasks")).toBe("tools");
+    expect(resolveDeepLinkTab("providers")).toBe("tools");
+    expect(resolveDeepLinkPanel("tasks")).toBe("permissions");
+    expect(resolveDeepLinkPanel("providers")).toBe("providers");
     const api = new DemoWorkspaceApi("enterprise");
     render(
       <TooltipProvider>
@@ -606,10 +612,12 @@ describe("Spec 005.4 — settings navigation", () => {
       </TooltipProvider>,
     );
     const toolsTab = await screen.findByTestId("settings-tab-tools");
-    expect(toolsTab).toHaveTextContent("工具与权限");
+    expect(toolsTab).toHaveTextContent("工具管理");
     expect(screen.queryByTestId("settings-tab-tasks")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-tab-providers")).not.toBeInTheDocument();
     fireEvent.click(toolsTab);
     await screen.findByTestId("settings-tools-panel");
+    expect(screen.queryByTestId("settings-tools-tabs")).not.toBeInTheDocument();
     expect(screen.queryByTestId("helper-models-section")).not.toBeInTheDocument();
   });
 });

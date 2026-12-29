@@ -123,29 +123,58 @@ function createTestBridge(): HostBridge {
 describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Shortcuts & Notifications", () => {
   it("enforces the exact Settings Visibility Matrix across Personal/Enterprise × Desktop/HostedWeb", () => {
     const personalDesktop = getVisibleSettingsTabs({ isEnterprise: false, isHostedWeb: false });
-    expect(personalDesktop).toContain("model");
-    expect(personalDesktop).toContain("keyboard");
-    expect(personalDesktop).toContain("cloud-computers");
-    expect(personalDesktop).toContain("goals");
-    expect(personalDesktop).toContain("providers");
-    expect(personalDesktop).not.toContain("usage");
+    expect(personalDesktop).toEqual([
+      "general",
+      "model",
+      "voice",
+      "cloud-computers",
+      "keyboard",
+      "server",
+      "goals",
+      "tools",
+      "storage",
+      "updates",
+    ]);
 
     const enterpriseDesktop = getVisibleSettingsTabs({ isEnterprise: true, isHostedWeb: false });
-    expect(enterpriseDesktop).not.toContain("model");
-    expect(enterpriseDesktop).not.toContain("providers");
-    expect(enterpriseDesktop).toContain("usage");
-    expect(enterpriseDesktop).toContain("keyboard");
+    expect(enterpriseDesktop).toEqual([
+      "general",
+      "usage",
+      "voice",
+      "cloud-computers",
+      "keyboard",
+      "server",
+      "goals",
+      "tools",
+      "storage",
+      "updates",
+    ]);
 
     const personalWeb = getVisibleSettingsTabs({ isEnterprise: false, isHostedWeb: true });
-    expect(personalWeb).toContain("model");
-    expect(personalWeb).not.toContain("keyboard");
-    expect(personalWeb).toContain("cloud-computers");
+    expect(personalWeb).toEqual([
+      "general",
+      "model",
+      "voice",
+      "cloud-computers",
+      "server",
+      "goals",
+      "tools",
+      "storage",
+      "updates",
+    ]);
 
     const enterpriseWeb = getVisibleSettingsTabs({ isEnterprise: true, isHostedWeb: true });
-    expect(enterpriseWeb).not.toContain("model");
-    expect(enterpriseWeb).not.toContain("providers");
-    expect(enterpriseWeb).not.toContain("keyboard");
-    expect(enterpriseWeb).toContain("usage");
+    expect(enterpriseWeb).toEqual([
+      "general",
+      "usage",
+      "voice",
+      "cloud-computers",
+      "server",
+      "goals",
+      "tools",
+      "storage",
+      "updates",
+    ]);
   });
 
   it("hides enterprise model settings and exposes personal desktop controls in Settings", async () => {
@@ -190,9 +219,11 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     fireEvent.click(testBtn);
     await screen.findByText(/已触发每会话 5 秒防打扰节流/);
 
-    // Verify Enterprise Tools & Approvals tab is strictly read-only (no editable radio controls)
+    // Verify Enterprise Tool Management tab renders only read-only Tools & Permissions (no Providers tab)
     fireEvent.click(screen.getByTestId("settings-tab-tools"));
     await screen.findByTestId("settings-tools-panel");
+    expect(screen.queryByTestId("settings-tools-tabs")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-providers-panel")).not.toBeInTheDocument();
     expect(screen.queryByRole("radio", { name: "Allow" })).not.toBeInTheDocument();
     unmount();
 
@@ -239,8 +270,15 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     expect(goals).toHaveTextContent("自动采纳规则");
     expect(goals).not.toHaveTextContent(/日历|CalDAV|iCal/);
 
-    // Providers tab mounts Search & Fetch overview
-    fireEvent.click(screen.getByTestId("settings-tab-providers"));
+    // Tool Management merges Tool Providers and Tools & Permissions into two sub-tabs
+    const toolManagementNav = screen.getByTestId("settings-tab-tools");
+    expect(toolManagementNav).toHaveTextContent("工具管理");
+    fireEvent.click(toolManagementNav);
+    const subTabs = await screen.findByTestId("settings-tools-tabs");
+    await screen.findByTestId("settings-providers-panel");
+    fireEvent.click(within(subTabs).getByRole("radio", { name: "工具与权限" }));
+    await screen.findByTestId("settings-tools-panel");
+    fireEvent.click(within(subTabs).getByRole("radio", { name: "工具提供者" }));
     await screen.findByTestId("settings-providers-panel");
   });
 
@@ -333,14 +371,14 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     await screen.findByTestId("settings-floating-modal");
     for (const tab of [
       "general",
-      "keyboard",
       "model",
       "voice",
       "cloud-computers",
-      "goals",
+      "keyboard",
       "server",
-      "providers",
+      "goals",
       "tools",
+      "storage",
       "updates",
     ] as const) {
       fireEvent.click(await screen.findByTestId(`settings-tab-${tab}`));
