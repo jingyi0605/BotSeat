@@ -349,6 +349,8 @@ export type ChatInteractiveCard =
       cardId: string;
       prompt: string;
       options: string[];
+      optionItems?: Array<{ label: string; value: string; description?: string }>;
+      allowCustom?: boolean;
       multiSelect?: boolean;
       status: "pending" | "answered" | "dismissed";
       answer?: string | string[];
@@ -391,7 +393,17 @@ export type ChatInteractiveCard =
       title: string;
       targetUrl: string;
       reason: string;
-      status: "waiting_human" | "resumed";
+      status: "waiting_human" | "resumed" | "dismissed";
+    }
+  | {
+      kind: "outcome_card";
+      cardId: string;
+      outcomeId?: string | null;
+      title: string;
+      stage: string;
+      summary?: string | null;
+      revision?: number | null;
+      updatedAt?: string | null;
     }
   | {
       kind: "external_draft";

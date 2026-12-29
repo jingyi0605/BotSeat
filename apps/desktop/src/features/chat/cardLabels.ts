@@ -83,11 +83,38 @@ const storageActions = new Map<string, AppMessageKey>([
 // The server also sends plain-text summaries for clients that cannot display cards.
 // Only skip a known generated caption when the card itself presents its contents.
 export function isCardCaption(card: ChatInteractiveCard, text: string) {
+  const trimmed = text.trim();
   switch (card.kind) {
+    case "question":
+      return Boolean(card.prompt.trim()) && trimmed === card.prompt.trim();
     case "user_form":
-      return text === `Form request: ${card.title} — ${card.instruction ?? ""}`;
-    case "external_draft":
-      return text === `External email draft: ${card.draft?.subject ?? ""}`;
+      return (
+        text === `Form request: ${card.title} — ${card.instruction ?? ""}` ||
+        text === `Form request: ${card.title}` ||
+        (Boolean(card.title.trim()) && trimmed === card.title.trim())
+      );
+    case "secret_input":
+      return (
+        trimmed === `Secret requested: ${card.title ?? card.secretName}` ||
+        trimmed === `Secret requested: ${card.secretName}`
+      );
+    case "external_draft": {
+      const draftSubject = card.draft?.subject?.trim();
+      return (
+        text === `External email draft: ${card.draft?.subject ?? ""}` ||
+        (Boolean(draftSubject) && trimmed === draftSubject)
+      );
+    }
+    case "computer_handoff":
+      return (
+        (Boolean(card.reason.trim()) && trimmed === card.reason.trim()) ||
+        (Boolean(card.title.trim()) && trimmed === card.title.trim())
+      );
+    case "outcome_card":
+      return (
+        trimmed.startsWith("Goal · ") ||
+        (Boolean(card.title.trim()) && trimmed === card.title.trim())
+      );
     case "imessage_send":
       return text === "Send this message?";
     case "plugin_tool_write":
