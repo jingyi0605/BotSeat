@@ -1155,6 +1155,17 @@ export interface WorkspaceApi {
   updateServerRuntime(patch: Partial<ServerRuntimeConfig>): Promise<SettingsWorkspaceSnapshot>;
   /** Owner-only one-time ticket for an OutcomeGo import that replaces all server data. */
   prepareOutcomeGoReplace?(input: { copyWorkspace: boolean }): Promise<{ ticket: string }>;
+  // Spec 022 — Storage Management
+  getStorageSummary?(): Promise<import("./types").StorageSummaryView>;
+  cleanupStorageBots?(
+    input: import("./types").CleanupStorageBotsRequest,
+  ): Promise<import("./types").CleanupStorageBotsResponse>;
+  cleanupStorageAttachments?(
+    input: import("./types").CleanupStorageAttachmentsRequest,
+  ): Promise<import("./types").CleanupStorageAttachmentsResponse>;
+  cleanupStorageLogs?(
+    input: import("./types").CleanupStorageLogsRequest,
+  ): Promise<import("./types").CleanupStorageLogsResponse>;
   updateWebProvider(providerId: string, enabled: boolean): Promise<SettingsWorkspaceSnapshot>;
   updateNotificationPrefs(
     patch: Partial<SettingsWorkspaceSnapshot["notifications"]>,
@@ -4037,6 +4048,46 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       method: "POST",
       body: JSON.stringify(input),
     });
+  }
+
+  async getStorageSummary(): Promise<import("./types").StorageSummaryView> {
+    return this.request<import("./types").StorageSummaryView>("/api/v0/storage/summary");
+  }
+
+  async cleanupStorageBots(
+    input: import("./types").CleanupStorageBotsRequest,
+  ): Promise<import("./types").CleanupStorageBotsResponse> {
+    return this.request<import("./types").CleanupStorageBotsResponse>(
+      "/api/v0/storage/cleanup/bots",
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  async cleanupStorageAttachments(
+    input: import("./types").CleanupStorageAttachmentsRequest,
+  ): Promise<import("./types").CleanupStorageAttachmentsResponse> {
+    return this.request<import("./types").CleanupStorageAttachmentsResponse>(
+      "/api/v0/storage/cleanup/attachments",
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  async cleanupStorageLogs(
+    input: import("./types").CleanupStorageLogsRequest,
+  ): Promise<import("./types").CleanupStorageLogsResponse> {
+    return this.request<import("./types").CleanupStorageLogsResponse>(
+      "/api/v0/storage/cleanup/logs",
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
   }
 
   async updateWebProvider(
