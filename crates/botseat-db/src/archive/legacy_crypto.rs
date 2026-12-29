@@ -14,9 +14,21 @@ use sha2::{Digest, Sha256};
 use crate::crypto::{decrypt_secret, encrypt_secret, reencrypt_secret};
 use crate::error::DbError;
 
-const LEGACY_VOICE_KEY_PREFIX: &str = "openteam-voice-settings-v1:";
-const LEGACY_TRANSCRIPTION_KEY_PREFIX: &str = "openteam-transcription-v1:";
-const LEGACY_APNS_KEY_PREFIX: &str = "botseat-apns-v1:";
+const LEGACY_VOICE_KEY_PREFIXES: &[&str] = &[
+    "openteam-voice-settings-v1:",
+    "outcomego-voice-settings-v1:",
+    "botseat-voice-settings-v1:",
+];
+const LEGACY_TRANSCRIPTION_KEY_PREFIXES: &[&str] = &[
+    "openteam-transcription-v1:",
+    "outcomego-transcription-v1:",
+    "botseat-transcription-v1:",
+];
+const LEGACY_APNS_KEY_PREFIXES: &[&str] = &[
+    "botseat-apns-v1:",
+    "outcomego-apns-v1:",
+    "openteam-apns-v1:",
+];
 const LEGACY_APNS_CIPHER_PREFIX: &str = "enc:v1:";
 
 fn derive_legacy_sha256_key(prefix: &str, secret: &[u8]) -> Result<[u8; 32], DbError> {
@@ -74,22 +86,43 @@ fn decrypt_node_gcm(
         .map_err(|e| DbError::Crypto(format!("decrypted legacy secret is not UTF-8: {e}")))
 }
 
-/// Decrypt an OutcomeGo `VoiceSettings` encrypted API key (`BOTSEAT_AUTH_SECRET`).
-pub fn decrypt_legacy_voice_secret(auth_secret: &[u8], encoded: &str) -> Result<String, DbError> {
-    let key = derive_legacy_sha256_key(LEGACY_VOICE_KEY_PREFIX, auth_secret)?;
-    decrypt_node_gcm(&key, encoded, None)
+fn decrypt_with_prefixes(
+    prefixes: &[&str],
+    secret: &[u8],
+    encoded: &str,
+    aad: Option<&[u8]>,
+) -> Result<String, DbError> {
+    let mut last_err = None;
+    for prefix in prefixes {
+        let key = derive_legacy_sha256_key(prefix, secret)?;
+        match decrypt_node_gcm(&key, encoded, aad) {
+            Ok(plain) => return Ok(plain),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| DbError::Crypto("legacy AES-256-GCM decryption failed".to_owned())))
 }
 
-/// Decrypt an OutcomeGo `agent-data/transcription.json` encrypted API key (`BOTSEAT_AUTH_SECRET`).
+/// Decrypt an OutcomeGo `VoiceSettings` encrypted API key (`OUTCOMEGO_AUTH_SECRET` / `BOTSEAT_AUTH_SECRET`).
+pub fn decrypt_legacy_voice_secret(auth_secret: &[u8], encoded: &str) -> Result<String, DbError> {
+    decrypt_with_prefixes(LEGACY_VOICE_KEY_PREFIXES, auth_secret, encoded, None)
+}
+
+/// Decrypt an OutcomeGo `agent-data/transcription.json` encrypted API key (`OUTCOMEGO_AUTH_SECRET` / `BOTSEAT_AUTH_SECRET`).
 pub fn decrypt_legacy_transcription_secret(
     auth_secret: &[u8],
     encoded: &str,
 ) -> Result<String, DbError> {
-    let key = derive_legacy_sha256_key(LEGACY_TRANSCRIPTION_KEY_PREFIX, auth_secret)?;
-    decrypt_node_gcm(&key, encoded, None)
+    decrypt_with_prefixes(
+        LEGACY_TRANSCRIPTION_KEY_PREFIXES,
+        auth_secret,
+        encoded,
+        None,
+    )
 }
 
-/// Decrypt an OutcomeGo `ApnsSettings.encryptedPrivateKey` (`BOTSEAT_CONTROL_TOKEN` + AAD).
+/// Decrypt an OutcomeGo `ApnsSettings.encryptedPrivateKey` (`OUTCOMEGO_CONTROL_TOKEN` / `BOTSEAT_CONTROL_TOKEN` + AAD).
 pub fn decrypt_legacy_apns_private_key(
     control_token: &[u8],
     encrypted_private_key: &str,
@@ -102,9 +135,8 @@ pub fn decrypt_legacy_apns_private_key(
         .ok_or_else(|| {
             DbError::Crypto("legacy APNs ciphertext missing 'enc:v1:' prefix".to_owned())
         })?;
-    let key = derive_legacy_sha256_key(LEGACY_APNS_KEY_PREFIX, control_token)?;
     let aad = serde_json::to_vec(&json!(["global", key_id, team_id, topic]))?;
-    decrypt_node_gcm(&key, body, Some(&aad))
+    decrypt_with_prefixes(LEGACY_APNS_KEY_PREFIXES, control_token, body, Some(&aad))
 }
 
 /// Encrypt a plaintext UTF-8 secret into BotSeat's standard base64 AES-256-GCM JSONB envelope.
@@ -260,30 +292,27 @@ mod tests {
         let auth_secret = b"0123456789abcdef0123456789abcdef";
         let control_token = b"fedcba9876543210fedcba9876543210";
 
-        let voice_enc = encrypt_node_gcm_for_test(
-            LEGACY_VOICE_KEY_PREFIX,
-            auth_secret,
-            "volc-secret-key-99",
-            None,
-        );
-        assert_eq!(
-            decrypt_legacy_voice_secret(auth_secret, &voice_enc).unwrap(),
-            "volc-secret-key-99"
-        );
-        assert!(
-            decrypt_legacy_voice_secret(b"wrong-secret-0123456789abcdef01", &voice_enc).is_err()
-        );
+        for &prefix in LEGACY_VOICE_KEY_PREFIXES {
+            let voice_enc =
+                encrypt_node_gcm_for_test(prefix, auth_secret, "volc-secret-key-99", None);
+            assert_eq!(
+                decrypt_legacy_voice_secret(auth_secret, &voice_enc).unwrap(),
+                "volc-secret-key-99"
+            );
+            assert!(
+                decrypt_legacy_voice_secret(b"wrong-secret-0123456789abcdef01", &voice_enc)
+                    .is_err()
+            );
+        }
 
-        let trans_enc = encrypt_node_gcm_for_test(
-            LEGACY_TRANSCRIPTION_KEY_PREFIX,
-            auth_secret,
-            "sk-transcribe-123",
-            None,
-        );
-        assert_eq!(
-            decrypt_legacy_transcription_secret(auth_secret, &trans_enc).unwrap(),
-            "sk-transcribe-123"
-        );
+        for &prefix in LEGACY_TRANSCRIPTION_KEY_PREFIXES {
+            let trans_enc =
+                encrypt_node_gcm_for_test(prefix, auth_secret, "sk-transcribe-123", None);
+            assert_eq!(
+                decrypt_legacy_transcription_secret(auth_secret, &trans_enc).unwrap(),
+                "sk-transcribe-123"
+            );
+        }
 
         let aad = serde_json::to_vec(&json!([
             "global",
@@ -292,35 +321,37 @@ mod tests {
             "dev.botseat.ios"
         ]))
         .unwrap();
-        let apns_body = encrypt_node_gcm_for_test(
-            LEGACY_APNS_KEY_PREFIX,
-            control_token,
-            "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
-            Some(&aad),
-        );
-        let apns_enc = format!("enc:v1:{apns_body}");
-        assert_eq!(
-            decrypt_legacy_apns_private_key(
+        for &prefix in LEGACY_APNS_KEY_PREFIXES {
+            let apns_body = encrypt_node_gcm_for_test(
+                prefix,
                 control_token,
-                &apns_enc,
-                "KEYID12345",
-                "TEAMID6789",
-                "dev.botseat.ios",
-            )
-            .unwrap(),
-            "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"
-        );
-        // Wrong AAD must fail authentication.
-        assert!(
-            decrypt_legacy_apns_private_key(
-                control_token,
-                &apns_enc,
-                "WRONGKEYID",
-                "TEAMID6789",
-                "dev.botseat.ios",
-            )
-            .is_err()
-        );
+                "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
+                Some(&aad),
+            );
+            let apns_enc = format!("enc:v1:{apns_body}");
+            assert_eq!(
+                decrypt_legacy_apns_private_key(
+                    control_token,
+                    &apns_enc,
+                    "KEYID12345",
+                    "TEAMID6789",
+                    "dev.botseat.ios",
+                )
+                .unwrap(),
+                "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"
+            );
+            // Wrong AAD must fail authentication.
+            assert!(
+                decrypt_legacy_apns_private_key(
+                    control_token,
+                    &apns_enc,
+                    "WRONGKEYID",
+                    "TEAMID6789",
+                    "dev.botseat.ios",
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

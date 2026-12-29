@@ -16,8 +16,8 @@ use botseat_core::models::{
     AssetDigest, CompanionVolume, JsonlFileDigest, PortableArchiveManifest,
 };
 use chrono::Utc;
+use ring::digest::{Context as Sha256Context, SHA256};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
 use crate::crypto::{decrypt_secret, encryption_key_fingerprint, reencrypt_secret};
@@ -347,6 +347,7 @@ impl PortableArchive {
             &asset_entries,
             opts.asset_root.as_deref(),
             opts.agent_data_root.as_deref(),
+            None,
             &assets_out_dir,
         )
         .await?;
@@ -406,6 +407,60 @@ impl PortableArchive {
         archive_dir: &Path,
         opts: &ImportOptions,
     ) -> Result<ImportSummary, DbError> {
+        Self::import_in_transaction_inner(tx, archive_dir, opts, false, |_, _, _| {}).await
+    }
+
+    /// Import inside an existing transaction while preserving the target server's `computers`
+    /// table (skipping `data/computers.jsonl` from the archive so source cloud-computer endpoints
+    /// such as OutcomeGo's internal `http://computer:8790` never overwrite target cloud computers).
+    pub async fn import_in_transaction_preserving_computers(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        archive_dir: &Path,
+        opts: &ImportOptions,
+    ) -> Result<ImportSummary, DbError> {
+        Self::import_in_transaction_inner(tx, archive_dir, opts, true, |_, _, _| {}).await
+    }
+
+    /// Same as [`Self::import_in_transaction_preserving_computers`], reporting fine-grained
+    /// verification, per-table bulk insert, and asset restore progress.
+    pub async fn import_in_transaction_preserving_computers_with_progress<F>(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        archive_dir: &Path,
+        opts: &ImportOptions,
+        on_progress: F,
+    ) -> Result<ImportSummary, DbError>
+    where
+        F: FnMut(f64, &str, String),
+    {
+        Self::import_in_transaction_inner(tx, archive_dir, opts, true, on_progress).await
+    }
+
+    /// Import a Portable Archive v1 directory inside an existing PostgreSQL transaction using
+    /// batched `jsonb_populate_recordset` bulk inserts (up to 1000 rows / 4 MiB per statement),
+    /// invoking `on_progress(percent, phase_or_table, message)` as verification, bulk table
+    /// inserts, and asset writes advance.
+    pub async fn import_in_transaction_with_progress<F>(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        archive_dir: &Path,
+        opts: &ImportOptions,
+        on_progress: F,
+    ) -> Result<ImportSummary, DbError>
+    where
+        F: FnMut(f64, &str, String),
+    {
+        Self::import_in_transaction_inner(tx, archive_dir, opts, false, on_progress).await
+    }
+
+    async fn import_in_transaction_inner<F>(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        archive_dir: &Path,
+        opts: &ImportOptions,
+        preserve_target_computers: bool,
+        mut on_progress: F,
+    ) -> Result<ImportSummary, DbError>
+    where
+        F: FnMut(f64, &str, String),
+    {
         let manifest_bytes = tokio::fs::read(archive_dir.join("manifest.json")).await?;
         let manifest: PortableArchiveManifest = serde_json::from_slice(&manifest_bytes)?;
 
@@ -431,9 +486,20 @@ impl PortableArchive {
             ));
         }
 
-        // Step 1: Verify every JSONL file's SHA-256 and exact record count upfront.
-        let mut table_rows: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-        for entry in &manifest.jsonl_files {
+        // Step 1: Stream-verify every JSONL file's SHA-256, UTF-8 validity, and exact line count
+        // upfront without holding hundreds of megabytes of parsed JSON ASTs in RAM simultaneously.
+        on_progress(
+            2.0,
+            "verify",
+            format!(
+                "Verifying {} table snapshots and {} assets",
+                manifest.jsonl_files.len(),
+                manifest.assets.len()
+            ),
+        );
+        let mut verified_tables: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
+        let total_jsonl_files = manifest.jsonl_files.len().max(1);
+        for (file_idx, entry) in manifest.jsonl_files.iter().enumerate() {
             if !TOPOLOGICAL_TABLE_ORDER.contains(&entry.table.as_str()) {
                 return Err(DbError::archive(
                     "unknown_archive_table",
@@ -441,102 +507,90 @@ impl PortableArchive {
                 ));
             }
             let file_path = archive_dir.join(&entry.path);
-            let bytes = tokio::fs::read(&file_path).await?;
-            let actual_sha = sha256_hex(&bytes);
-            if actual_sha != entry.sha256 {
-                return Err(DbError::archive(
-                    "checksum_mismatch",
+            let fp_clone = file_path.clone();
+            let entry_path = entry.path.clone();
+            let expected_sha = entry.sha256.clone();
+            let expected_count = entry.record_count;
+            tokio::task::spawn_blocking(move || {
+                verify_jsonl_file_streaming(&fp_clone, &entry_path, &expected_sha, expected_count)
+            })
+            .await
+            .map_err(|e| {
+                DbError::archive("verify_task_failed", format!("Verify panicked: {e}"))
+            })??;
+            verified_tables.insert(entry.table.clone(), (file_path, entry.record_count));
+            if (file_idx + 1) % 10 == 0 || file_idx + 1 == manifest.jsonl_files.len() {
+                let pct = 2.0 + 8.0 * ((file_idx + 1) as f64 / total_jsonl_files as f64);
+                on_progress(
+                    pct,
+                    "verify",
                     format!(
-                        "JSONL checksum mismatch for '{}': expected {}, got {}",
-                        entry.path, entry.sha256, actual_sha
+                        "Verified {}/{} table files",
+                        file_idx + 1,
+                        manifest.jsonl_files.len()
                     ),
-                ));
+                );
             }
-            let content = std::str::from_utf8(&bytes).map_err(|e| {
-                DbError::archive(
-                    "invalid_utf8",
-                    format!("Invalid UTF-8 in {}: {e}", entry.path),
-                )
-            })?;
-            let mut parsed_rows = Vec::new();
-            for (line_no, line) in content.lines().enumerate() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let val: Value = serde_json::from_str(line).map_err(|e| {
-                    DbError::archive(
-                        "invalid_jsonl",
-                        format!("Invalid JSON in {} line {}: {e}", entry.path, line_no + 1),
-                    )
-                })?;
-                parsed_rows.push(val);
-            }
-            if parsed_rows.len() as u64 != entry.record_count {
-                return Err(DbError::archive(
-                    "record_count_mismatch",
-                    format!(
-                        "Record count mismatch for '{}': manifest says {}, file has {}",
-                        entry.path,
-                        entry.record_count,
-                        parsed_rows.len()
-                    ),
-                ));
-            }
-            table_rows.insert(entry.table.clone(), parsed_rows);
         }
 
-        // Step 2: Verify every asset file's SHA-256 and byte size before starting DB transaction.
-        let mut verified_assets: Vec<(String, Vec<u8>)> = Vec::with_capacity(manifest.assets.len());
-        for asset in &manifest.assets {
+        // Step 2: Stream-verify every asset file's SHA-256 and byte size before starting DB writes
+        // without holding hundreds of megabytes of asset blobs in RAM.
+        let mut verified_asset_files: Vec<(String, PathBuf)> =
+            Vec::with_capacity(manifest.assets.len());
+        let total_assets = manifest.assets.len();
+        for (asset_idx, asset) in manifest.assets.iter().enumerate() {
             let asset_file = archive_dir.join("assets").join(&asset.sha256);
-            let bytes = tokio::fs::read(&asset_file).await?;
-            if bytes.len() as u64 != asset.byte_size {
-                return Err(DbError::archive(
-                    "asset_size_mismatch",
-                    format!(
-                        "Asset '{}' byte size mismatch: expected {}, got {}",
-                        asset.sha256,
-                        asset.byte_size,
-                        bytes.len()
-                    ),
-                ));
+            let af_clone = asset_file.clone();
+            let sha_clone = asset.sha256.clone();
+            let expected_size = asset.byte_size;
+            tokio::task::spawn_blocking(move || {
+                verify_asset_file_streaming(&af_clone, &sha_clone, expected_size)
+            })
+            .await
+            .map_err(|e| {
+                DbError::archive("verify_task_failed", format!("Verify panicked: {e}"))
+            })??;
+            verified_asset_files.push((asset.sha256.clone(), asset_file));
+            if total_assets > 0 && ((asset_idx + 1) % 50 == 0 || asset_idx + 1 == total_assets) {
+                let pct = 10.0 + 5.0 * ((asset_idx + 1) as f64 / total_assets as f64);
+                on_progress(
+                    pct,
+                    "verify",
+                    format!("Verified {}/{} assets", asset_idx + 1, total_assets),
+                );
             }
-            let actual_sha = sha256_hex(&bytes);
-            if actual_sha != asset.sha256 {
-                return Err(DbError::archive(
-                    "asset_checksum_mismatch",
-                    format!(
-                        "Asset checksum mismatch for '{}': got {}",
-                        asset.sha256, actual_sha
-                    ),
-                ));
-            }
-            verified_assets.push((asset.sha256.clone(), bytes));
         }
 
-        // Step 3: Single atomic PostgreSQL transaction importing all tables in FK topological order.
+        // Step 3: Single atomic PostgreSQL transaction importing all tables in FK topological order
+        // using zero-clone streaming batched `jsonb_populate_recordset` bulk inserts.
+        let planned_total_records: u64 = TOPOLOGICAL_TABLE_ORDER
+            .iter()
+            .filter(|&&t| {
+                !((manifest.source_kind == ArchiveSourceKind::BotseatV1 && t == "sessions")
+                    || (preserve_target_computers && t == "computers"))
+            })
+            .filter_map(|&t| verified_tables.get(t).map(|(_, count)| *count))
+            .sum();
         let mut tables_imported = 0usize;
         let mut total_records = 0u64;
         let mut reencrypted_fields = 0usize;
+        let mut last_progress_emit = std::time::Instant::now();
 
         for &table in TOPOLOGICAL_TABLE_ORDER {
             // Per Spec 002 §2/§3: legacy v1 sessions are invalidated on migration (users re-login).
             if manifest.source_kind == ArchiveSourceKind::BotseatV1 && table == "sessions" {
                 continue;
             }
-            let Some(raw_rows) = table_rows.get(table) else {
-                continue;
-            };
-            if raw_rows.is_empty() {
+            // When importing into an existing target server, preserve the target's cloud computers.
+            if preserve_target_computers && table == "computers" {
                 continue;
             }
-
-            // Ensure multi-level self-referencing `group_tasks` are always inserted parent-first.
-            let ordered_rows = if table == "group_tasks" {
-                topological_sort_self_ref(raw_rows, "id", "parent_id")
-            } else {
-                raw_rows.clone()
+            let Some((file_path, expected_rows)) = verified_tables.get(table) else {
+                continue;
             };
+            if *expected_rows == 0 {
+                continue;
+            }
 
             let before_count: i64 =
                 sqlx::query_scalar(&format!("SELECT COUNT(*)::bigint FROM public.{table}"))
@@ -557,154 +611,313 @@ impl PortableArchive {
             .fetch_all(&mut **tx)
             .await?;
 
-            let enc_cols = encrypted_columns_for_table(table);
+            let mut table_inserted: u64 = 0;
 
-            for row_val in &ordered_rows {
-                let mut row_obj = row_val
-                    .as_object()
-                    .ok_or_else(|| {
+            if !table_needs_row_mutation(table, manifest.source_kind) {
+                // Fast zero-AST path: extract only top-level keys with `serde::de::IgnoredAny`,
+                // splice raw JSONL lines directly into `[line1,line2,...]`, and bulk-insert via
+                // `jsonb_populate_recordset(NULL::public.<table>, $1::text::jsonb)`.
+                use std::io::BufRead as _;
+                let f = std::fs::File::open(file_path)?;
+                let mut reader = std::io::BufReader::with_capacity(128 * 1024, f);
+                let mut line_buf = String::new();
+                let mut line_no = 0usize;
+                let mut batch_sig: Option<ColSignature> = None;
+                let mut batch_json = String::with_capacity(IMPORT_BATCH_MAX_BYTES.min(512 * 1024));
+                let mut batch_count: usize = 0;
+
+                loop {
+                    line_buf.clear();
+                    let read_n = reader.read_line(&mut line_buf)?;
+                    if read_n == 0 {
+                        break;
+                    }
+                    line_no += 1;
+                    let trimmed = line_buf.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let sig = extract_top_level_col_signature(&columns, trimmed).map_err(|e| {
                         DbError::archive(
+                            "invalid_jsonl",
+                            format!(
+                                "Invalid JSON object in data/{table}.jsonl line {line_no}: {e}"
+                            ),
+                        )
+                    })?;
+
+                    let must_flush = batch_count > 0
+                        && (batch_sig.as_ref() != Some(&sig)
+                            || batch_count >= IMPORT_BATCH_MAX_ROWS
+                            || batch_json.len().saturating_add(trimmed.len() + 2)
+                                > IMPORT_BATCH_MAX_BYTES);
+
+                    if must_flush {
+                        batch_json.push(']');
+                        flush_import_batch_json(
+                            tx,
+                            table,
+                            &columns,
+                            batch_sig.as_ref().expect("non-empty batch has signature"),
+                            &batch_json,
+                        )
+                        .await?;
+                        table_inserted += batch_count as u64;
+                        batch_json.clear();
+                        batch_count = 0;
+                        let done_now = total_records + table_inserted;
+                        if last_progress_emit.elapsed() >= std::time::Duration::from_millis(250) {
+                            let frac = if planned_total_records > 0 {
+                                (done_now as f64 / planned_total_records as f64).min(1.0)
+                            } else {
+                                1.0
+                            };
+                            on_progress(
+                                15.0 + 75.0 * frac,
+                                table,
+                                format!(
+                                    "Importing {table} ({done_now}/{planned_total_records} records)"
+                                ),
+                            );
+                            last_progress_emit = std::time::Instant::now();
+                        }
+                    }
+
+                    if batch_count == 0 {
+                        batch_sig = Some(sig);
+                        batch_json.push('[');
+                    } else {
+                        batch_json.push(',');
+                    }
+                    batch_json.push_str(trimmed);
+                    batch_count += 1;
+                }
+
+                if batch_count > 0 {
+                    batch_json.push(']');
+                    flush_import_batch_json(
+                        tx,
+                        table,
+                        &columns,
+                        batch_sig.as_ref().expect("non-empty batch has signature"),
+                        &batch_json,
+                    )
+                    .await?;
+                    table_inserted += batch_count as u64;
+                }
+            } else {
+                // Mutating / self-referencing tables (encrypted columns, system_settings secrets,
+                // assets path normalization, device-link resets, group_tasks topological sort).
+                let raw_text = tokio::fs::read_to_string(file_path).await?;
+                let mut parsed_rows = Vec::with_capacity(*expected_rows as usize);
+                for (line_no, line) in raw_text.lines().enumerate() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+                        DbError::archive(
+                            "invalid_jsonl",
+                            format!(
+                                "Invalid JSON in data/{table}.jsonl line {}: {e}",
+                                line_no + 1
+                            ),
+                        )
+                    })?;
+                    parsed_rows.push(val);
+                }
+                let ordered_rows = if table == "group_tasks" {
+                    topological_sort_self_ref(&parsed_rows, "id", "parent_id")
+                } else {
+                    parsed_rows
+                };
+
+                let enc_cols = encrypted_columns_for_table(table);
+                let is_self_ref = table == "group_tasks";
+                let mut batch_sig: Option<ColSignature> = None;
+                let mut batch_json = String::with_capacity(256 * 1024);
+                let mut batch_count: usize = 0;
+                let mut batch_self_ids: HashSet<String> = HashSet::new();
+
+                for row_val in ordered_rows {
+                    let Value::Object(mut row_obj) = row_val else {
+                        return Err(DbError::archive(
                             "invalid_jsonl_row",
                             format!("Expected JSON object row in table '{table}'"),
-                        )
-                    })?
-                    .clone();
+                        ));
+                    };
 
-                // Spec 010.8: Strip personal Slack credentials BEFORE `process_encrypted_column`
-                // so a tampered or foreign-key archive JSONL row for `slack-stealth` can never be
-                // decrypted, re-encrypted, or imported with live session secrets.
-                if table == "plugin_connections"
-                    && row_obj.get("plugin_key").and_then(Value::as_str) == Some("slack-stealth")
-                {
-                    row_obj.insert("secrets_enc".to_owned(), Value::Null);
-                }
+                    if table == "plugin_connections"
+                        && row_obj.get("plugin_key").and_then(Value::as_str)
+                            == Some("slack-stealth")
+                    {
+                        row_obj.insert("secrets_enc".to_owned(), Value::Null);
+                    }
 
-                // Re-encrypt or verify encrypted BYTEA columns.
-                for &col in enc_cols {
-                    reencrypted_fields += process_encrypted_column(
-                        &mut row_obj,
-                        col,
-                        opts.source_auth_secret.as_deref(),
-                        &opts.target_auth_secret,
-                    )?;
-                }
+                    for &col in enc_cols {
+                        reencrypted_fields += process_encrypted_column(
+                            &mut row_obj,
+                            col,
+                            opts.source_auth_secret.as_deref(),
+                            &opts.target_auth_secret,
+                        )?;
+                    }
 
-                // Re-encrypt or verify base64 AES-256-GCM secrets stored inside `system_settings` JSONB.
-                if table == "system_settings"
-                    && let Some(ns) = row_obj
-                        .get("namespace")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                    && let Some(val) = row_obj.get_mut("value")
-                {
-                    reencrypted_fields += legacy_crypto::process_system_setting_secrets(
-                        &ns,
-                        val,
-                        opts.source_auth_secret.as_deref(),
-                        &opts.target_auth_secret,
-                    )?;
-                }
+                    if table == "system_settings"
+                        && let Some(ns) = row_obj
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                        && let Some(val) = row_obj.get_mut("value")
+                    {
+                        reencrypted_fields += legacy_crypto::process_system_setting_secrets(
+                            &ns,
+                            val,
+                            opts.source_auth_secret.as_deref(),
+                            &opts.target_auth_secret,
+                        )?;
+                    }
 
-                // Normalize `assets.storage_path` to BotSeat's canonical 2-char prefix sharding layout.
-                if table == "assets"
-                    && let Some(sha) = row_obj
-                        .get("sha256")
-                        .and_then(Value::as_str)
-                        .filter(|s| s.len() >= 2 && s.is_char_boundary(2))
-                        .map(ToOwned::to_owned)
-                {
-                    row_obj.insert(
-                        "storage_path".to_owned(),
-                        Value::String(format!("{}/{sha}", &sha[0..2])),
-                    );
-                }
+                    if table == "assets"
+                        && let Some(sha) = row_obj
+                            .get("sha256")
+                            .and_then(Value::as_str)
+                            .filter(|s| s.len() >= 2 && s.is_char_boundary(2))
+                            .map(ToOwned::to_owned)
+                    {
+                        row_obj.insert(
+                            "storage_path".to_owned(),
+                            Value::String(format!("{}/{sha}", &sha[0..2])),
+                        );
+                    }
 
-                // Clear auth_session_id when importing legacy v1 where sessions are skipped.
-                if manifest.source_kind == ArchiveSourceKind::BotseatV1
-                    && matches!(table, "push_devices" | "host_machines")
-                {
-                    row_obj.insert("auth_session_id".to_owned(), Value::Null);
-                }
+                    if manifest.source_kind == ArchiveSourceKind::BotseatV1
+                        && matches!(table, "push_devices" | "host_machines")
+                    {
+                        row_obj.insert("auth_session_id".to_owned(), Value::Null);
+                    }
 
-                // Spec 013.2: never carry over standing Messages auto-send or per-recipient allowlists
-                // across archive imports so the user must explicitly re-enable trust on the target host.
-                if table == "host_machines" {
-                    row_obj.insert(
-                        "messages_send_without_asking".to_owned(),
-                        Value::Bool(false),
-                    );
-                    row_obj.insert(
-                        "messages_allowed_recipients".to_owned(),
-                        Value::Array(Vec::new()),
-                    );
-                }
+                    if table == "host_machines" {
+                        row_obj.insert(
+                            "messages_send_without_asking".to_owned(),
+                            Value::Bool(false),
+                        );
+                        row_obj.insert(
+                            "messages_allowed_recipients".to_owned(),
+                            Value::Array(Vec::new()),
+                        );
+                    }
 
-                // Spec 010.5 (`FP-101`) & Spec 010.7: Portable Archive never embeds live personal
-                // device-link session keys (`session.db` / Signal account keys) because cloning
-                // ratchet keys causes instant session revocation. Reset persistent device-link
-                // connections to `needs_auth` and clear stale cursors/leases so the user cleanly
-                // re-links on the target host while keeping account labels, settings, and routines intact.
-                if table == "plugin_connections" {
-                    let plugin_key_str = row_obj.get("plugin_key").and_then(Value::as_str);
-                    let is_slack = plugin_key_str == Some("slack-stealth");
-                    let is_persistent_device_link = matches!(
-                        plugin_key_str,
-                        Some("whatsapp" | "signal" | "slack-stealth")
-                    ) || row_obj
-                        .get("config")
-                        .and_then(|c| c.get("persistentState"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if is_persistent_device_link {
-                        row_obj.insert("status".to_owned(), Value::String("needs_auth".to_owned()));
-                        row_obj.insert("device_link_state".to_owned(), Value::Null);
-                        row_obj.insert("poll_lease_owner".to_owned(), Value::Null);
-                        row_obj.insert("poll_lease_expires_at".to_owned(), Value::Null);
-                        if is_slack {
-                            row_obj.insert("secrets_enc".to_owned(), Value::Null);
-                        }
-                        if let Some(cfg) = row_obj.get_mut("config").and_then(Value::as_object_mut)
-                        {
-                            cfg.remove("event_cursor");
+                    if table == "plugin_connections" {
+                        let plugin_key_str = row_obj.get("plugin_key").and_then(Value::as_str);
+                        let is_slack = plugin_key_str == Some("slack-stealth");
+                        let is_persistent_device_link = matches!(
+                            plugin_key_str,
+                            Some("whatsapp" | "signal" | "slack-stealth")
+                        ) || row_obj
+                            .get("config")
+                            .and_then(|c| c.get("persistentState"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if is_persistent_device_link {
+                            row_obj.insert(
+                                "status".to_owned(),
+                                Value::String("needs_auth".to_owned()),
+                            );
+                            row_obj.insert("device_link_state".to_owned(), Value::Null);
+                            row_obj.insert("poll_lease_owner".to_owned(), Value::Null);
+                            row_obj.insert("poll_lease_expires_at".to_owned(), Value::Null);
                             if is_slack {
-                                for k in [
-                                    "sessionHealth",
-                                    "sessionExpiredReason",
-                                    "sessionExpiredAt",
-                                    "teamId",
-                                    "workspaceName",
-                                    "userId",
-                                    "userName",
-                                    "workspaceDomain",
-                                    "lastVerifiedAt",
-                                    "authMethod",
-                                ] {
-                                    cfg.remove(k);
+                                row_obj.insert("secrets_enc".to_owned(), Value::Null);
+                            }
+                            if let Some(cfg) =
+                                row_obj.get_mut("config").and_then(Value::as_object_mut)
+                            {
+                                cfg.remove("event_cursor");
+                                if is_slack {
+                                    for k in [
+                                        "sessionHealth",
+                                        "sessionExpiredReason",
+                                        "sessionExpiredAt",
+                                        "teamId",
+                                        "workspaceName",
+                                        "userId",
+                                        "userName",
+                                        "workspaceDomain",
+                                        "lastVerifiedAt",
+                                        "authMethod",
+                                    ] {
+                                        cfg.remove(k);
+                                    }
                                 }
                             }
                         }
                     }
+
+                    let sig = ColSignature::from_row(&columns, &row_obj);
+                    let self_ref_depends_on_batch = is_self_ref
+                        && row_obj
+                            .get("parent_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|pid| batch_self_ids.contains(pid));
+                    let self_id = if is_self_ref {
+                        row_obj
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    } else {
+                        None
+                    };
+                    let serialized = serde_json::to_string(&Value::Object(row_obj))?;
+
+                    let must_flush = batch_count > 0
+                        && (batch_sig.as_ref() != Some(&sig)
+                            || batch_count >= IMPORT_BATCH_MAX_ROWS
+                            || batch_json.len().saturating_add(serialized.len() + 2)
+                                > IMPORT_BATCH_MAX_BYTES
+                            || self_ref_depends_on_batch);
+
+                    if must_flush {
+                        batch_json.push(']');
+                        flush_import_batch_json(
+                            tx,
+                            table,
+                            &columns,
+                            batch_sig.as_ref().expect("non-empty batch has signature"),
+                            &batch_json,
+                        )
+                        .await?;
+                        table_inserted += batch_count as u64;
+                        batch_json.clear();
+                        batch_count = 0;
+                        batch_self_ids.clear();
+                    }
+
+                    if batch_count == 0 {
+                        batch_sig = Some(sig);
+                        batch_json.push('[');
+                    } else {
+                        batch_json.push(',');
+                    }
+                    batch_json.push_str(&serialized);
+                    batch_count += 1;
+                    if let Some(id) = self_id {
+                        batch_self_ids.insert(id);
+                    }
                 }
 
-                // Only project known non-generated columns present in this JSON object so omitted
-                // columns naturally fall back to PostgreSQL table DEFAULT expressions instead of NULL.
-                let present_cols: Vec<&String> = columns
-                    .iter()
-                    .filter(|c| row_obj.contains_key(c.as_str()))
-                    .collect();
-                let col_list = present_cols
-                    .iter()
-                    .map(|c| format!("\"{c}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let insert_sql = format!(
-                    "INSERT INTO public.{table} ({col_list}) SELECT {col_list} FROM jsonb_populate_record(NULL::public.{table}, $1::jsonb)"
-                );
-
-                sqlx::query(&insert_sql)
-                    .bind(Value::Object(row_obj))
-                    .execute(&mut **tx)
+                if batch_count > 0 {
+                    batch_json.push(']');
+                    flush_import_batch_json(
+                        tx,
+                        table,
+                        &columns,
+                        batch_sig.as_ref().expect("non-empty batch has signature"),
+                        &batch_json,
+                    )
                     .await?;
+                    table_inserted += batch_count as u64;
+                }
             }
 
             // Pre-commit transactional row-count verification for this table.
@@ -712,7 +925,7 @@ impl PortableArchive {
                 sqlx::query_scalar(&format!("SELECT COUNT(*)::bigint FROM public.{table}"))
                     .fetch_one(&mut **tx)
                     .await?;
-            let expected_delta = ordered_rows.len() as i64;
+            let expected_delta = *expected_rows as i64;
             if after_count - before_count != expected_delta {
                 return Err(DbError::archive(
                     "record_count_mismatch",
@@ -724,10 +937,30 @@ impl PortableArchive {
             }
 
             tables_imported += 1;
-            total_records += ordered_rows.len() as u64;
+            total_records += table_inserted;
+            if last_progress_emit.elapsed() >= std::time::Duration::from_millis(250)
+                || total_records == planned_total_records
+            {
+                let frac = if planned_total_records > 0 {
+                    (total_records as f64 / planned_total_records as f64).min(1.0)
+                } else {
+                    1.0
+                };
+                on_progress(
+                    15.0 + 75.0 * frac,
+                    table,
+                    format!("Imported {table} ({total_records}/{planned_total_records} records)"),
+                );
+                last_progress_emit = std::time::Instant::now();
+            }
         }
 
         // Step 4: Backfill post-0001 invariants (primary bot per owner) & reset BIGSERIAL sequences.
+        on_progress(
+            92.0,
+            "finalize",
+            "Finalizing sequences and persisting assets".to_owned(),
+        );
         sqlx::query(
             r#"
             WITH earliest AS (
@@ -762,25 +995,252 @@ impl PortableArchive {
 
         // Step 5: Persist verified content-addressed assets to target asset_root using BotSeat's
         // canonical `<asset_root>/<sha[0..2]>/<sha256>` layout (`AssetStore::blob_path`).
-        tokio::fs::create_dir_all(&opts.asset_root).await?;
-        for (sha, bytes) in &verified_assets {
-            if sha.len() >= 2 {
-                let prefix_dir = opts.asset_root.join(&sha[0..2]);
-                tokio::fs::create_dir_all(&prefix_dir).await?;
-                tokio::fs::write(prefix_dir.join(sha), bytes).await?;
-            } else {
-                tokio::fs::write(opts.asset_root.join(sha), bytes).await?;
+        let asset_root = opts.asset_root.clone();
+        let assets_count = verified_asset_files.len();
+        tokio::task::spawn_blocking(move || -> Result<(), DbError> {
+            std::fs::create_dir_all(&asset_root)?;
+            for (sha, src_path) in &verified_asset_files {
+                let dst_path = if sha.len() >= 2 {
+                    let prefix_dir = asset_root.join(&sha[0..2]);
+                    std::fs::create_dir_all(&prefix_dir)?;
+                    prefix_dir.join(sha)
+                } else {
+                    asset_root.join(sha)
+                };
+                std::fs::copy(src_path, dst_path)?;
             }
-        }
+            Ok(())
+        })
+        .await
+        .map_err(|e| {
+            DbError::archive("asset_copy_failed", format!("Asset copy panicked: {e}"))
+        })??;
+
+        on_progress(
+            100.0,
+            "done",
+            format!(
+                "Imported {} records across {} tables ({} assets)",
+                total_records, tables_imported, assets_count
+            ),
+        );
 
         Ok(ImportSummary {
             tables_imported,
             total_records,
-            assets_imported: verified_assets.len(),
+            assets_imported: assets_count,
             reencrypted_fields,
             max_event_sequence,
         })
     }
+}
+
+const IMPORT_BATCH_MAX_ROWS: usize = 1000;
+const IMPORT_BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+fn table_needs_row_mutation(table: &str, source_kind: ArchiveSourceKind) -> bool {
+    !encrypted_columns_for_table(table).is_empty()
+        || matches!(
+            table,
+            "system_settings" | "assets" | "host_machines" | "plugin_connections" | "group_tasks"
+        )
+        || (source_kind == ArchiveSourceKind::BotseatV1 && table == "push_devices")
+}
+
+fn verify_jsonl_file_streaming(
+    file_path: &Path,
+    entry_path: &str,
+    expected_sha: &str,
+    expected_count: u64,
+) -> Result<(), DbError> {
+    use std::io::BufRead as _;
+
+    let f = std::fs::File::open(file_path)?;
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, f);
+    let mut hasher = Sha256Context::new(&SHA256);
+    let mut buf = Vec::with_capacity(32 * 1024);
+    let mut line_count = 0u64;
+
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf);
+        let text = std::str::from_utf8(&buf).map_err(|e| {
+            DbError::archive(
+                "invalid_utf8",
+                format!("Invalid UTF-8 in {entry_path}: {e}"),
+            )
+        })?;
+        if !text.trim().is_empty() {
+            line_count += 1;
+        }
+    }
+
+    let actual_sha = hex::encode(hasher.finish().as_ref());
+    if actual_sha != expected_sha {
+        return Err(DbError::archive(
+            "checksum_mismatch",
+            format!(
+                "JSONL checksum mismatch for '{entry_path}': expected {expected_sha}, got {actual_sha}"
+            ),
+        ));
+    }
+    if line_count != expected_count {
+        return Err(DbError::archive(
+            "record_count_mismatch",
+            format!(
+                "Record count mismatch for '{entry_path}': manifest says {expected_count}, file has {line_count}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_asset_file_streaming(
+    asset_file: &Path,
+    expected_sha: &str,
+    expected_size: u64,
+) -> Result<(), DbError> {
+    use std::io::Read as _;
+
+    let mut f = std::fs::File::open(asset_file)?;
+    let mut hasher = Sha256Context::new(&SHA256);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    if total != expected_size {
+        return Err(DbError::archive(
+            "asset_size_mismatch",
+            format!(
+                "Asset '{expected_sha}' byte size mismatch: expected {expected_size}, got {total}"
+            ),
+        ));
+    }
+    let actual_sha = hex::encode(hasher.finish().as_ref());
+    if actual_sha != expected_sha {
+        return Err(DbError::archive(
+            "asset_checksum_mismatch",
+            format!("Asset checksum mismatch for '{expected_sha}': got {actual_sha}"),
+        ));
+    }
+    Ok(())
+}
+
+fn extract_top_level_col_signature(
+    columns: &[String],
+    json_line: &str,
+) -> Result<ColSignature, serde_json::Error> {
+    let keys: HashMap<std::borrow::Cow<'_, str>, serde::de::IgnoredAny> =
+        serde_json::from_str(json_line)?;
+    if columns.len() <= 128 {
+        let mut mask = 0u128;
+        for (idx, col) in columns.iter().enumerate() {
+            if keys.contains_key(col.as_str()) {
+                mask |= 1u128 << idx;
+            }
+        }
+        Ok(ColSignature::Mask(mask))
+    } else {
+        let indices = columns
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, col)| keys.contains_key(col.as_str()).then_some(idx))
+            .collect();
+        Ok(ColSignature::Wide(indices))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ColSignature {
+    Mask(u128),
+    Wide(Vec<usize>),
+}
+
+impl ColSignature {
+    fn from_row(columns: &[String], row: &Map<String, Value>) -> Self {
+        if columns.len() <= 128 {
+            let mut mask = 0u128;
+            for (idx, col) in columns.iter().enumerate() {
+                if row.contains_key(col.as_str()) {
+                    mask |= 1u128 << idx;
+                }
+            }
+            Self::Mask(mask)
+        } else {
+            let indices = columns
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, col)| row.contains_key(col.as_str()).then_some(idx))
+                .collect();
+            Self::Wide(indices)
+        }
+    }
+
+    fn column_list(&self, columns: &[String]) -> String {
+        let mut out = String::new();
+        match self {
+            Self::Mask(mask) => {
+                for (idx, col) in columns.iter().enumerate() {
+                    if (mask & (1u128 << idx)) != 0 {
+                        if !out.is_empty() {
+                            out.push_str(", ");
+                        }
+                        out.push('"');
+                        out.push_str(col);
+                        out.push('"');
+                    }
+                }
+            }
+            Self::Wide(indices) => {
+                for &idx in indices {
+                    if !out.is_empty() {
+                        out.push_str(", ");
+                    }
+                    out.push('"');
+                    out.push_str(&columns[idx]);
+                    out.push('"');
+                }
+            }
+        }
+        out
+    }
+}
+
+async fn flush_import_batch_json(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table: &str,
+    columns: &[String],
+    sig: &ColSignature,
+    batch_json: &str,
+) -> Result<(), DbError> {
+    if batch_json.is_empty() {
+        return Ok(());
+    }
+    let col_list = sig.column_list(columns);
+    if col_list.is_empty() {
+        return Err(DbError::archive(
+            "invalid_jsonl_row",
+            format!("Archive row for table '{table}' contained no recognized columns"),
+        ));
+    }
+    let insert_sql = format!(
+        "INSERT INTO public.{table} ({col_list}) SELECT {col_list} FROM jsonb_populate_recordset(NULL::public.{table}, $1::text::jsonb)"
+    );
+    sqlx::query(&insert_sql)
+        .bind(batch_json)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// Topologically sort self-referencing rows (e.g. multi-level `group_tasks`) so parents always
@@ -917,21 +1377,29 @@ pub(crate) async fn export_assets_from_entries(
     asset_entries: &[(String, String, i64)],
     asset_root: Option<&Path>,
     agent_data_root: Option<&Path>,
+    extra_asset_files: Option<&HashMap<String, PathBuf>>,
     assets_out_dir: &Path,
 ) -> Result<Vec<AssetDigest>, DbError> {
     let required_blobs: Vec<&(String, String, i64)> = asset_entries
         .iter()
         .filter(|(_, _, size)| *size > 0)
         .collect();
-    if required_blobs.is_empty() && (asset_entries.is_empty() || asset_root.is_none()) {
+    let has_extra = extra_asset_files.is_some_and(|m| !m.is_empty());
+    if required_blobs.is_empty()
+        && (asset_entries.is_empty() || (asset_root.is_none() && !has_extra))
+    {
         return Ok(Vec::new());
     }
-    let root = asset_root.ok_or_else(|| {
-        DbError::archive(
+    if asset_root.is_none()
+        && !required_blobs
+            .iter()
+            .all(|(sha, _, _)| extra_asset_files.is_some_and(|m| m.contains_key(sha)))
+    {
+        return Err(DbError::archive(
             "missing_asset_root",
             "Source database contains assets, so ExportOptions.asset_root must be provided",
-        )
-    })?;
+        ));
+    }
 
     let mut digests = Vec::new();
     let mut seen = HashSet::new();
@@ -939,19 +1407,25 @@ pub(crate) async fn export_assets_from_entries(
         if !seen.insert(sha.clone()) {
             continue;
         }
-        let mut candidates = Vec::with_capacity(6);
-        // 1. OutcomeGo canonical `<asset_root>/<sha256>.blob`
-        candidates.push(root.join(format!("{sha}.blob")));
-        // 2. BotSeat v2 canonical `<asset_root>/<sha[0..2]>/<sha256>`
-        if sha.len() >= 2 {
-            candidates.push(root.join(&sha[0..2]).join(sha));
+        let mut candidates = Vec::with_capacity(7);
+        // 0. Explicitly resolved files (e.g. legacy OutcomeGo bot avatars under agent-data/agents/)
+        if let Some(extra_path) = extra_asset_files.and_then(|m| m.get(sha)) {
+            candidates.push(extra_path.clone());
         }
-        // 3. Explicit relative storage_path
-        if !storage_path.is_empty() {
-            candidates.push(root.join(storage_path));
+        if let Some(root) = asset_root {
+            // 1. OutcomeGo canonical `<asset_root>/<sha256>.blob`
+            candidates.push(root.join(format!("{sha}.blob")));
+            // 2. BotSeat v2 canonical `<asset_root>/<sha[0..2]>/<sha256>`
+            if sha.len() >= 2 {
+                candidates.push(root.join(&sha[0..2]).join(sha));
+            }
+            // 3. Explicit relative storage_path
+            if !storage_path.is_empty() {
+                candidates.push(root.join(storage_path));
+            }
+            // 4. Flat `<asset_root>/<sha256>`
+            candidates.push(root.join(sha));
         }
-        // 4. Flat `<asset_root>/<sha256>`
-        candidates.push(root.join(sha));
         // 5. OutcomeGo agent-data attachment fallback
         if let Some(ad_root) = agent_data_root {
             candidates.push(ad_root.join("attachments").join(sha));
@@ -986,22 +1460,70 @@ pub(crate) async fn export_assets_from_entries(
     Ok(digests)
 }
 
-/// Compute a deterministic recursive SHA-256 digest of a workspace directory tree.
+/// Compute a deterministic recursive SHA-256 digest of a workspace directory tree using hardware-
+/// accelerated `ring` SHA-256 and buffered streaming reads on a blocking thread so large workspaces
+/// stay fast even in unoptimized debug builds and never load entire files into RAM.
 pub async fn hash_directory_tree(root: &Path) -> Result<String, DbError> {
+    hash_directory_tree_with_progress(root, |_, _| {}).await
+}
+
+/// Same as [`hash_directory_tree`], invoking `on_progress(bytes_hashed, total_bytes)` periodically.
+pub async fn hash_directory_tree_with_progress<F>(
+    root: &Path,
+    on_progress: F,
+) -> Result<String, DbError>
+where
+    F: FnMut(u64, u64) + Send + 'static,
+{
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || hash_directory_tree_blocking(&root, on_progress))
+        .await
+        .map_err(|e| DbError::archive("hash_task_failed", format!("Hash task panicked: {e}")))?
+}
+
+fn hash_directory_tree_blocking<F>(root: &Path, mut on_progress: F) -> Result<String, DbError>
+where
+    F: FnMut(u64, u64),
+{
+    use std::io::Read as _;
+
     let mut files = Vec::new();
     collect_files_sorted(root, root, &mut files)?;
     files.sort();
 
-    let mut hasher = Sha256::new();
+    let mut sized: Vec<(String, u64)> = Vec::with_capacity(files.len());
+    let mut total_bytes = 0u64;
     for rel in files {
+        let len = std::fs::metadata(root.join(&rel))?.len();
+        total_bytes = total_bytes.saturating_add(len);
+        sized.push((rel, len));
+    }
+
+    let mut hasher = Sha256Context::new(&SHA256);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done_bytes = 0u64;
+    let mut last_emit = std::time::Instant::now();
+    for (rel, len) in sized {
         let full = root.join(&rel);
-        let bytes = tokio::fs::read(&full).await?;
+        let mut f = std::fs::File::open(&full)?;
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
-        hasher.update((bytes.len() as u64).to_be_bytes());
-        hasher.update(&bytes);
+        hasher.update(&len.to_be_bytes());
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            done_bytes = done_bytes.saturating_add(n as u64);
+            if last_emit.elapsed() >= std::time::Duration::from_millis(250) {
+                on_progress(done_bytes, total_bytes);
+                last_emit = std::time::Instant::now();
+            }
+        }
     }
-    Ok(hex::encode(hasher.finalize()))
+    on_progress(done_bytes, total_bytes);
+    Ok(hex::encode(hasher.finish().as_ref()))
 }
 
 fn collect_files_sorted(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), DbError> {
@@ -1051,5 +1573,31 @@ mod tests {
         let sorted = topological_sort_self_ref(&rows, "id", "parent_id");
         let ids: Vec<&str> = sorted.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(ids, vec!["lvl1", "lvl2", "lvl3", "lvl4"]);
+    }
+
+    #[test]
+    fn col_signature_distinguishes_omitted_default_columns() {
+        let cols = vec![
+            "id".to_owned(),
+            "name".to_owned(),
+            "role".to_owned(),
+            "created_at".to_owned(),
+        ];
+        let r1 = json!({"id": "1", "name": "a", "created_at": "t"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let r2 = json!({"id": "2", "name": "b", "role": "admin", "created_at": "t"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let s1 = ColSignature::from_row(&cols, &r1);
+        let s2 = ColSignature::from_row(&cols, &r2);
+        assert_ne!(s1, s2);
+        assert_eq!(s1.column_list(&cols), "\"id\", \"name\", \"created_at\"");
+        assert_eq!(
+            s2.column_list(&cols),
+            "\"id\", \"name\", \"role\", \"created_at\""
+        );
     }
 }

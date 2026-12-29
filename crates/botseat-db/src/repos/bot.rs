@@ -116,6 +116,7 @@ impl BotRepo {
               AND archived_at IS NULL
               AND status = 'active'
               AND enterprise_lifecycle = 'active'
+              AND COALESCE((preferences->>'hidden_from_sidebar')::boolean, false) = false
             ORDER BY is_primary DESC, created_at ASC, id ASC
             "#,
         )
