@@ -618,6 +618,33 @@ export function ChatView({
     },
     [api],
   );
+
+  const handleActOnCredentialApproval = useCallback(
+    async (
+      action: "approve" | "deny",
+      approvalId: string,
+      options?: {
+        allowInRoutines?: boolean;
+        grantMode?: "once" | "temporary" | "permanent";
+        grantDurationSeconds?: number;
+      },
+    ) => {
+      if (!api) return;
+      if (action === "deny") {
+        if (!api.denyApprovalRequest) return;
+        await api.denyApprovalRequest(approvalId);
+      } else {
+        if (!api.approveApprovalRequest) return;
+        await api.approveApprovalRequest(approvalId, {
+          grantMode: options?.grantMode,
+          allowInRoutines: options?.allowInRoutines === true,
+          grantDurationSeconds: options?.grantDurationSeconds,
+        });
+      }
+      setLocalRefreshSeq((s) => s + 1);
+    },
+    [api],
+  );
   const [localQueuedEntries, setLocalQueuedEntries] = useState<DurableSendEntry[]>([]);
   const [awaitingReplyByChannel, setAwaitingReplyByChannel] = useState<
     Record<string, { startedAt: number; lastBotMessageId: string | null } | undefined>
@@ -2289,6 +2316,9 @@ export function ChatView({
                       }
                       onActOnPluginWrite={(action, approvalId) =>
                         handleActOnPluginWrite(action, approvalId)
+                      }
+                      onActOnCredentialApproval={(action, approvalId, opts) =>
+                        handleActOnCredentialApproval(action, approvalId, opts)
                       }
                       onSubmitSecret={(payload) => handleSubmitSecret(msg.id, payload)}
                       onRefreshCard={handleRefreshChannel}

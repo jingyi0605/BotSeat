@@ -93,6 +93,12 @@ export function isCardCaption(card: ChatInteractiveCard, text: string) {
     case "plugin_tool_write":
       return text === card.storageSummary ||
         text === `Approval required for plugin tool ${card.pluginKey}:${card.toolName}`;
+    case "credential_read_approval":
+      return (
+        text ===
+          `Approval requested to read [${card.fields.join(", ")}] for '${card.itemTitle}' (${card.accountLabel ?? ""}) to sign in on ${card.targetHostname}` ||
+        /^Approval requested to read \[[^\]]*\] for '.*' \(.*\) to sign in on .+$/s.test(text)
+      );
     default:
       return false;
   }

@@ -22,6 +22,7 @@ import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import type {
   ChatInteractiveCard,
+  CredentialGrantMode,
   ExternalDraftCardState,
   ExternalDraftContent,
 } from "../../lib/types";
@@ -55,6 +56,15 @@ export interface ChatCardRendererProps {
   onActOnPluginWrite?: (
     action: "approve_once" | "approve_always" | "deny",
     approvalId: string,
+  ) => Promise<void>;
+  onActOnCredentialApproval?: (
+    action: "approve" | "deny",
+    approvalId: string,
+    options?: {
+      allowInRoutines?: boolean;
+      grantMode?: CredentialGrantMode;
+      grantDurationSeconds?: number;
+    },
   ) => Promise<void>;
   onSubmitSecret?: (payload: SecretSubmissionPayload) => Promise<void>;
   onRefreshCard?: () => Promise<void>;
@@ -92,6 +102,7 @@ export function ChatCardRenderer({
   onActOnExternalDraft,
   onActOnIMessageSend,
   onActOnPluginWrite,
+  onActOnCredentialApproval,
   onSubmitSecret,
   onRefreshCard,
   onOpenBot,
@@ -102,8 +113,15 @@ export function ChatCardRenderer({
     translateVars(locale, key, vars);
   const tr = (key: RichMessageKey) => translateRich(locale, key);
   const [busy, setBusy] = useState(false);
+  const [credGrantMode, setCredGrantMode] = useState<CredentialGrantMode>("once");
+  const [credTempDuration, setCredTempDuration] = useState<string>("3600");
   const [error, setError] = useState<{ key: RichMessageKey; detail?: string } | null>(null);
   const errorText = error && [tr(error.key), error.detail].filter(Boolean).join(" ");
+
+  useEffect(() => {
+    setCredGrantMode("once");
+    setCredTempDuration("3600");
+  }, [card.cardId]);
 
   // Question state (single, multi, or free-text)
   const [selectedOption, setSelectedOption] = useState<string>(
@@ -1190,6 +1208,283 @@ export function ChatCardRenderer({
             >
               {t("cardPluginWriteDeny")}
             </Button>
+          </div>
+        )}
+      </Card>
+    );
+  }
+
+  if (card.kind === "credential_read_approval") {
+    const isPending = card.cardState === "pending";
+    const statusTone =
+      card.cardState === "approved"
+        ? "success"
+        : card.cardState === "rejected" || card.cardState === "expired"
+          ? "danger"
+          : "warning";
+    const statusLabel =
+      card.cardState === "approved"
+        ? t("cardCredApprovalApproved")
+        : card.cardState === "rejected"
+          ? t("cardCredApprovalRejected")
+          : card.cardState === "expired"
+            ? t("cardCredApprovalExpired")
+            : t("cardCredApprovalPending");
+    const providerLabel =
+      card.provider === "1password"
+        ? "1Password"
+        : card.provider === "bitwarden"
+          ? "Bitwarden"
+          : card.provider;
+    const rawAccount = (card.accountLabel ?? "").trim();
+    const subtitleParts: string[] = [];
+    if (rawAccount && rawAccount.toLowerCase().includes(providerLabel.toLowerCase())) {
+      subtitleParts.push(rawAccount);
+    } else {
+      subtitleParts.push(providerLabel);
+      if (rawAccount) subtitleParts.push(rawAccount);
+    }
+    const vaultTag = (card.vaultName ?? card.vaultAccount ?? "").trim();
+    if (
+      vaultTag &&
+      !subtitleParts.some((p) => p.toLowerCase().includes(vaultTag.toLowerCase()))
+    ) {
+      subtitleParts.push(vaultTag);
+    }
+    const subtitleText = subtitleParts.filter(Boolean).join(" · ");
+    const itemUris = card.itemUris ?? [];
+    const shortItemId =
+      card.itemId && card.itemId.length > 12 ? `${card.itemId.slice(0, 8)}…` : card.itemId;
+    const vaultItemSummary = [
+      card.vaultItemTitle && card.vaultItemTitle !== card.itemTitle ? card.vaultItemTitle : null,
+      shortItemId ? `#${shortItemId}` : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const fieldLabel = (f: string) =>
+      f === "username"
+        ? t("cardCredApprovalFieldUsername")
+        : f === "password"
+          ? t("cardCredApprovalFieldPassword")
+          : f === "totp"
+            ? t("cardCredApprovalFieldTotp")
+            : f;
+
+    const tempDurationOptions = [
+      { value: "1800", label: t("cardCredApprovalDur30m") },
+      { value: "3600", label: t("cardCredApprovalDur1h") },
+      { value: "28800", label: t("cardCredApprovalDur8h") },
+      { value: "86400", label: t("cardCredApprovalDur24h") },
+    ];
+
+    const formatShortExpiry = (iso: string | null | undefined) => {
+      if (!iso) return null;
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return null;
+      return d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+    };
+
+    const handleCredDecision = async (action: "approve" | "deny") => {
+      if (!card.approvalId || !onActOnCredentialApproval) return;
+      await runGuarded(async () => {
+        if (action === "deny") {
+          await onActOnCredentialApproval("deny", card.approvalId!, {
+            grantMode: "once",
+            allowInRoutines: false,
+          });
+          return;
+        }
+        await onActOnCredentialApproval("approve", card.approvalId!, {
+          grantMode: credGrantMode,
+          allowInRoutines: credGrantMode === "permanent",
+          grantDurationSeconds:
+            credGrantMode === "temporary" ? Number(credTempDuration) : undefined,
+        });
+      });
+    };
+
+    return (
+      <Card accentStripe={statusTone} className="p-4 space-y-3" data-testid="card-credential-read-approval">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <span className="bs-card-icon" data-tone={statusTone}>
+              <KeyRound strokeWidth={1.75} />
+            </span>
+            <div className="min-w-0">
+              <div className="text-h3 text-[var(--text-primary)] truncate">
+                {card.itemTitle || card.vaultItemTitle || t("cardCredApprovalTitle")}
+              </div>
+              <div className="text-caption text-[var(--text-secondary)] truncate">
+                {subtitleText}
+              </div>
+            </div>
+          </div>
+          <Badge tone={statusTone} dot>
+            {statusLabel}
+          </Badge>
+        </div>
+
+        <div className="grid grid-cols-1 gap-1.5 text-caption text-[var(--text-secondary)] rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] px-3 py-2">
+          {vaultItemSummary && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[var(--text-tertiary)] shrink-0">
+                {t("cardCredApprovalItemLabel")}
+              </span>
+              <span
+                className="font-mono text-[var(--text-primary)] truncate"
+                title={card.itemId ?? undefined}
+              >
+                {vaultItemSummary}
+              </span>
+            </div>
+          )}
+          {itemUris.length > 0 && (
+            <div className="flex items-start justify-between gap-2">
+              <span className="text-[var(--text-tertiary)] shrink-0">
+                {t("cardCredApprovalUriLabel")}
+              </span>
+              <div className="flex flex-col items-end min-w-0 gap-0.5">
+                {itemUris.slice(0, 2).map((uri, idx) => (
+                  <span
+                    key={`${uri}-${idx}`}
+                    className="font-mono text-[var(--text-primary)] truncate max-w-full"
+                    title={uri}
+                  >
+                    {uri}
+                  </span>
+                ))}
+                {itemUris.length > 2 && (
+                  <span className="text-[var(--text-tertiary)]">+{itemUris.length - 2}</span>
+                )}
+              </div>
+            </div>
+          )}
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[var(--text-tertiary)] shrink-0">{t("cardCredApprovalSiteLabel")}</span>
+            <span className="font-mono text-[var(--text-primary)] truncate">{card.targetHostname}</span>
+          </div>
+          {card.fields.length > 0 && (
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-[var(--text-tertiary)] shrink-0">{t("cardCredApprovalFieldsLabel")}</span>
+              <div className="flex items-center gap-1 flex-wrap">
+                {card.fields.map((f) => (
+                  <Badge key={f} tone="neutral" size="sm">
+                    {fieldLabel(f)}
+                  </Badge>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {card.cardState === "approved" && (card.grantMode === "permanent" || card.allowInRoutines) && (
+          <div className="flex items-center gap-1.5">
+            <Badge tone="info" size="sm" data-testid="cred-approval-remembered-badge">
+              {t("cardCredApprovalRememberedBadge")}
+            </Badge>
+          </div>
+        )}
+
+        {card.cardState === "approved" && card.grantMode === "temporary" && (
+          <div className="flex items-center gap-1.5">
+            <Badge tone="info" size="sm" data-testid="cred-approval-temp-badge">
+              {formatShortExpiry(card.grantExpiresAt)
+                ? tv("cardCredApprovalTempBadge", {
+                    time: formatShortExpiry(card.grantExpiresAt)!,
+                  })
+                : t("cardCredApprovalTempBadgePlain")}
+            </Badge>
+          </div>
+        )}
+
+        {errorText && (
+          <div
+            role="alert"
+            className="flex items-center gap-1.5 text-caption text-[var(--status-danger-fg)]"
+          >
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span>{errorText}</span>
+          </div>
+        )}
+
+        {isPending && card.approvalId && (
+          <div className="space-y-2.5">
+            <div
+              role="radiogroup"
+              aria-label={t("cardCredApprovalTitle")}
+              className="flex flex-col gap-1.5 text-caption text-[var(--text-secondary)]"
+            >
+              {(["once", "temporary", "permanent"] as const).map((mode) => {
+                const selected = credGrantMode === mode;
+                const labelText =
+                  mode === "once"
+                    ? t("cardCredApprovalGrantModeOnce")
+                    : mode === "temporary"
+                      ? t("cardCredApprovalGrantModeTemp")
+                      : t("cardCredApprovalGrantModePermanent");
+                return (
+                  <div key={mode} className="flex flex-wrap items-center gap-2">
+                    <label className="flex items-center gap-2 cursor-pointer select-none">
+                      <input
+                        type="radio"
+                        name={`cred-grant-mode-${card.cardId}`}
+                        data-testid={`cred-approval-mode-${mode}`}
+                        className="sr-only"
+                        checked={selected}
+                        disabled={busy || disabled}
+                        onChange={() => setCredGrantMode(mode)}
+                      />
+                      <span
+                        aria-hidden="true"
+                        className="inline-flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors"
+                        style={{
+                          borderColor: selected ? "var(--accent)" : "var(--border-default, var(--border-subtle))",
+                          backgroundColor: selected ? "var(--accent)" : "var(--bg-canvas-elevated)",
+                        }}
+                      >
+                        {selected && <span className="size-1.5 rounded-full bg-white" />}
+                      </span>
+                      <span className={selected ? "text-[var(--text-primary)] font-medium" : undefined}>
+                        {labelText}
+                      </span>
+                    </label>
+                    {mode === "temporary" && selected && (
+                      <div className="w-[104px]">
+                        <Select
+                          variant="inspector"
+                          value={credTempDuration}
+                          onValueChange={setCredTempDuration}
+                          options={tempDurationOptions}
+                          disabled={busy || disabled}
+                          aria-label={t("cardCredApprovalDurationLabel")}
+                          data-testid="cred-approval-duration-select"
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="primary"
+                size="sm"
+                loading={busy}
+                disabled={disabled || !onActOnCredentialApproval}
+                onClick={() => void handleCredDecision("approve")}
+              >
+                {t("cardCredApprovalApprove")}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                loading={busy}
+                disabled={disabled || !onActOnCredentialApproval}
+                onClick={() => void handleCredDecision("deny")}
+              >
+                {t("cardCredApprovalDeny")}
+              </Button>
+            </div>
           </div>
         )}
       </Card>

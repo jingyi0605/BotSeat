@@ -482,4 +482,130 @@ describe("Chat card translations", () => {
     rerender(<ChatCardRenderer card={card} locale="en-US" />);
     for (const text of en) expect(container).toHaveTextContent(text);
   });
+
+  it("maps credential_read_approval (both type and legacy cardKind) and forwards allowInRoutines opt-in", async () => {
+    const legacyMapped = mapCard({
+      cardKind: "credential_read_approval",
+      cardState: "pending",
+      approvalId: "appr-cred-1",
+      provider: "bitwarden",
+      accountLabel: "Bitwarden / Vaultwarden",
+      vaultAccount: "ops@example.com",
+      itemId: "fb5cb1d5-1234-5678-9abc-def012345678",
+      itemTitle: "10.255.0.75（Unraid 登录）",
+      vaultItemTitle: "10.255.0.75",
+      itemUris: ["http://10.255.0.75/login", "https://ua.jacksonz.cn:4443/login"],
+      targetHostname: "10.255.0.75",
+      fields: ["username", "password"],
+    });
+    expect(legacyMapped.kind).toBe("credential_read_approval");
+    expect(
+      isCardCaption(
+        legacyMapped,
+        "Approval requested to read [username, password] for '10.255.0.75（Unraid 登录）' (Bitwarden / Vaultwarden) to sign in on 10.255.0.75",
+      ),
+    ).toBe(true);
+    expect(isCardCaption(legacyMapped, "Custom note from bot")).toBe(false);
+
+    const card = mapCard({
+      type: "credential-read-approval",
+      cardKind: "credential_read_approval",
+      cardState: "pending",
+      approvalId: "appr-cred-2",
+      provider: "bitwarden",
+      accountLabel: "Bitwarden / Vaultwarden",
+      vaultAccount: "ops@example.com",
+      itemId: "fb5cb1d5-1234-5678-9abc-def012345678",
+      itemTitle: "Unraid Web",
+      vaultItemTitle: "10.255.0.75",
+      itemUris: ["http://10.255.0.75/login"],
+      targetHostname: "10.255.0.75",
+      fields: ["password", "totp"],
+    });
+
+    const onAct = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(
+      <ChatCardRenderer card={card} locale="zh-CN" onActOnCredentialApproval={onAct} />,
+    );
+    const cardEl = screen.getByTestId("card-credential-read-approval");
+    expect(cardEl).toHaveTextContent("Unraid Web");
+    expect(cardEl).toHaveTextContent("10.255.0.75");
+    expect(cardEl).toHaveTextContent("http://10.255.0.75/login");
+    expect(cardEl).toHaveTextContent("#fb5cb1d5…");
+    expect(cardEl).toHaveTextContent("Bitwarden / Vaultwarden · ops@example.com");
+    expect(cardEl).not.toHaveTextContent("Bitwarden · Bitwarden / Vaultwarden");
+
+    // Default mode is "once"
+    const onceRadio = screen.getByTestId("cred-approval-mode-once") as HTMLInputElement;
+    const tempRadio = screen.getByTestId("cred-approval-mode-temporary") as HTMLInputElement;
+    const permRadio = screen.getByTestId("cred-approval-mode-permanent") as HTMLInputElement;
+    expect(onceRadio.checked).toBe(true);
+    expect(tempRadio.checked).toBe(false);
+    expect(permRadio.checked).toBe(false);
+    expect(screen.queryByTestId("cred-approval-duration-select")).toBeNull();
+
+    // Selecting "temporary" reveals the duration dropdown (default 1h = 3600s) and submits grantDurationSeconds
+    fireEvent.click(tempRadio);
+    expect(tempRadio.checked).toBe(true);
+    const durTrigger = screen.getByTestId("cred-approval-duration-select");
+    expect(durTrigger).toHaveTextContent("1 小时");
+    fireEvent.click(durTrigger);
+    fireEvent.click(screen.getByRole("option", { name: "8 小时" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "批准" }));
+    await waitFor(() => {
+      expect(onAct).toHaveBeenCalledWith("approve", "appr-cred-2", {
+        grantMode: "temporary",
+        allowInRoutines: false,
+        grantDurationSeconds: 28800,
+      });
+    });
+
+    // Selecting "permanent" submits grantMode="permanent" + allowInRoutines=true
+    onAct.mockClear();
+    fireEvent.click(permRadio);
+    fireEvent.click(screen.getByRole("button", { name: "批准" }));
+    await waitFor(() => {
+      expect(onAct).toHaveBeenCalledWith("approve", "appr-cred-2", {
+        grantMode: "permanent",
+        allowInRoutines: true,
+        grantDurationSeconds: undefined,
+      });
+    });
+
+    const tempApprovedCard = mapCard({
+      type: "credential-read-approval",
+      cardState: "approved",
+      approvalId: "appr-cred-2",
+      provider: "1password",
+      itemTitle: "Unraid Web",
+      targetHostname: "10.255.0.75",
+      fields: ["password", "totp"],
+      grantMode: "temporary",
+      allowInRoutines: false,
+      grantExpiresAt: "2026-12-29T12:30:00Z",
+      routineGrantId: "grant-temp",
+    });
+    rerender(
+      <ChatCardRenderer card={tempApprovedCard} locale="zh-CN" onActOnCredentialApproval={onAct} />,
+    );
+    expect(screen.getByTestId("cred-approval-temp-badge")).toHaveTextContent("短期免审批");
+
+    const approvedCard = mapCard({
+      type: "credential-read-approval",
+      cardState: "approved",
+      approvalId: "appr-cred-2",
+      provider: "1password",
+      itemTitle: "Unraid Web",
+      targetHostname: "10.255.0.75",
+      fields: ["password", "totp"],
+      grantMode: "permanent",
+      allowInRoutines: true,
+      routineGrantId: "grant-1",
+    });
+    rerender(<ChatCardRenderer card={approvedCard} locale="zh-CN" onActOnCredentialApproval={onAct} />);
+    expect(screen.getByTestId("cred-approval-remembered-badge")).toHaveTextContent(
+      "长期免审批 · 含定时任务",
+    );
+  });
 });

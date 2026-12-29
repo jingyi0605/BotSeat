@@ -270,7 +270,9 @@ export function mapMetadataToInteractiveCard(
       ? meta.type
       : typeof meta.cardType === "string"
         ? meta.cardType
-        : null;
+        : typeof meta.cardKind === "string"
+          ? meta.cardKind
+          : null;
   if (!metaType) return undefined;
 
   if (metaType === "question") {
@@ -473,6 +475,51 @@ export function mapMetadataToInteractiveCard(
         typeof meta.allowedRecipient === "string" ? meta.allowedRecipient : null,
       sentUnder: meta.sentUnder === true,
       sendError: typeof meta.sendError === "string" ? meta.sendError : null,
+    };
+  }
+
+  if (metaType === "credential-read-approval" || meta.cardKind === "credential_read_approval") {
+    const rawState = typeof meta.cardState === "string" ? meta.cardState : "pending";
+    const cardState =
+      rawState === "approved" || rawState === "consumed"
+        ? "approved"
+        : rawState === "rejected" || rawState === "denied"
+          ? "rejected"
+          : rawState === "expired"
+            ? "expired"
+            : "pending";
+    const rawFields = Array.isArray(meta.fields)
+      ? meta.fields.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+      : [];
+    const rawUris = Array.isArray(meta.itemUris)
+      ? meta.itemUris.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+      : [];
+    return {
+      kind: "credential_read_approval",
+      cardId: messageId,
+      approvalId: typeof meta.approvalId === "string" ? meta.approvalId : null,
+      provider: typeof meta.provider === "string" ? meta.provider : "bitwarden",
+      accountLabel: typeof meta.accountLabel === "string" ? meta.accountLabel : null,
+      vaultAccount: typeof meta.vaultAccount === "string" ? meta.vaultAccount : null,
+      vaultName: typeof meta.vaultName === "string" ? meta.vaultName : null,
+      connectionId: typeof meta.connectionId === "string" ? meta.connectionId : null,
+      itemId: typeof meta.itemId === "string" ? meta.itemId : null,
+      vaultId: typeof meta.vaultId === "string" ? meta.vaultId : null,
+      itemTitle: typeof meta.itemTitle === "string" ? meta.itemTitle : "",
+      vaultItemTitle: typeof meta.vaultItemTitle === "string" ? meta.vaultItemTitle : null,
+      itemUris: rawUris,
+      targetHostname: typeof meta.targetHostname === "string" ? meta.targetHostname : "",
+      fields: rawFields,
+      cardState,
+      grantMode:
+        meta.grantMode === "temporary" || meta.grantMode === "permanent" || meta.grantMode === "once"
+          ? meta.grantMode
+          : meta.allowInRoutines === true
+            ? "permanent"
+            : undefined,
+      allowInRoutines: meta.allowInRoutines === true,
+      grantExpiresAt: typeof meta.grantExpiresAt === "string" ? meta.grantExpiresAt : null,
+      routineGrantId: typeof meta.routineGrantId === "string" ? meta.routineGrantId : null,
     };
   }
 
@@ -1088,9 +1135,18 @@ export interface WorkspaceApi {
   ): Promise<StorageBotAccessSnapshot>;
   approveApprovalRequest?(
     approvalId: string,
-    options?: { alwaysAllowTool?: boolean },
+    options?: {
+      alwaysAllowTool?: boolean;
+      allowInRoutines?: boolean;
+      grantMode?: import("./types").CredentialGrantMode;
+      grantDurationSeconds?: number;
+    },
   ): Promise<Record<string, unknown>>;
   denyApprovalRequest?(approvalId: string): Promise<Record<string, unknown>>;
+  listRoutineCredentialGrants?(botId?: string): Promise<import("./types").RoutineCredentialGrant[]>;
+  revokeRoutineCredentialGrant?(
+    grantId: string,
+  ): Promise<{ ok: boolean; revoked: boolean; id: string }>;
 
   // Spec 012 Task 2.3 — Settings, VNC One-Time Ticket & Live Voice Opus
   getSettingsWorkspace(): Promise<SettingsWorkspaceSnapshot>;
@@ -5047,13 +5103,32 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async approveApprovalRequest(
     approvalId: string,
-    options?: { alwaysAllowTool?: boolean },
+    options?: {
+      alwaysAllowTool?: boolean;
+      allowInRoutines?: boolean;
+      grantMode?: import("./types").CredentialGrantMode;
+      grantDurationSeconds?: number;
+    },
   ): Promise<Record<string, unknown>> {
+    const payload: Record<string, unknown> = {
+      alwaysAllowTool: options?.alwaysAllowTool === true,
+      allowInRoutines:
+        options?.grantMode === "permanent" || options?.allowInRoutines === true,
+    };
+    if (options?.grantMode) {
+      payload.grantMode = options.grantMode;
+    }
+    if (
+      options?.grantMode === "temporary" &&
+      typeof options.grantDurationSeconds === "number"
+    ) {
+      payload.grantDurationSeconds = options.grantDurationSeconds;
+    }
     return this.request<Record<string, unknown>>(
       `/api/approvals/${encodeURIComponent(approvalId)}/approve`,
       {
         method: "POST",
-        body: JSON.stringify({ alwaysAllowTool: options?.alwaysAllowTool === true }),
+        body: JSON.stringify(payload),
       },
     );
   }
@@ -5062,6 +5137,26 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<Record<string, unknown>>(
       `/api/approvals/${encodeURIComponent(approvalId)}/deny`,
       { method: "POST", body: JSON.stringify({}) },
+    );
+  }
+
+  async listRoutineCredentialGrants(
+    botId?: string,
+  ): Promise<import("./types").RoutineCredentialGrant[]> {
+    const qs = botId ? `?botId=${encodeURIComponent(botId)}` : "";
+    const raw = await this.request<{ grants?: import("./types").RoutineCredentialGrant[] }>(
+      `/api/credentials/routine-grants${qs}`,
+      { method: "GET" },
+    );
+    return Array.isArray(raw.grants) ? raw.grants : [];
+  }
+
+  async revokeRoutineCredentialGrant(
+    grantId: string,
+  ): Promise<{ ok: boolean; revoked: boolean; id: string }> {
+    return this.request<{ ok: boolean; revoked: boolean; id: string }>(
+      `/api/credentials/routine-grants/${encodeURIComponent(grantId)}`,
+      { method: "DELETE" },
     );
   }
 
