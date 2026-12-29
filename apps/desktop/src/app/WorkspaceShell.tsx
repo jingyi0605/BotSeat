@@ -334,6 +334,8 @@ const PANE_SLIDE_MS = 400;
  * iframes, charts) report their new heights for the new width a few hundred ms later.
  */
 const REFLOW_SETTLE_MS = 450;
+/** Minimum gap kept between the sidebar row context menu and the window edges. */
+const CONTEXT_MENU_VIEWPORT_PADDING = 8;
 
 /**
  * Runs `change` (which re-wraps the chat column) without moving what the reader sees: a
@@ -1212,6 +1214,25 @@ export function WorkspaceShell({
       window.removeEventListener("pointerdown", close);
       window.removeEventListener("keydown", onKey);
     };
+  }, [contextMenu]);
+
+  // Keep the cursor-anchored menu fully inside the window: shift it left/up
+  // when it would overflow the right/bottom edge (measured before paint).
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const [contextMenuPos, setContextMenuPos] = useState<{ left: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const menu = contextMenuRef.current;
+    if (!contextMenu || !menu) {
+      setContextMenuPos(null);
+      return;
+    }
+    const pad = CONTEXT_MENU_VIEWPORT_PADDING;
+    const maxLeft = Math.max(pad, window.innerWidth - menu.offsetWidth - pad);
+    const maxTop = Math.max(pad, window.innerHeight - menu.offsetHeight - pad);
+    setContextMenuPos({
+      left: Math.min(Math.max(pad, contextMenu.x), maxLeft),
+      top: Math.min(Math.max(pad, contextMenu.y), maxTop),
+    });
   }, [contextMenu]);
 
   const t = (key: AppMessageKey) => translate(locale, key);
@@ -2843,9 +2864,14 @@ export function WorkspaceShell({
       {/* Sidebar Bot Row Right-Click Context Menu (Pin / Unpin / Move to section) */}
       {contextMenu && (
         <div
+          ref={contextMenuRef}
           role="menu"
           className="bs-menu bs-glass-overlay fixed min-w-[148px]"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
+          style={{
+            left: contextMenuPos?.left ?? contextMenu.x,
+            top: contextMenuPos?.top ?? contextMenu.y,
+            maxHeight: `calc(100vh - ${CONTEXT_MENU_VIEWPORT_PADDING * 2}px)`,
+          }}
           onPointerDown={(e) => e.stopPropagation()}
         >
           <button
