@@ -1636,7 +1636,7 @@
       "name": "InvokeEnterpriseTemplate"
     },
     "ListAgents": {
-      "description": "Return every active bot belonging to the current user (returns authoritative bots list and activeCount, excluding deleted, archived, or inactive bots).",
+      "description": "Return every active bot belonging to the current user (returns authoritative bots list and activeCount, excluding deleted, archived, or inactive bots). Each bot carries the sidebar section (group) it is filed under as sectionId and sectionName, null when unsectioned.",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -1722,7 +1722,7 @@
       "name": "ListMemory"
     },
     "ListSections": {
-      "description": "Return the user's configured sidebar sections with each section's stable ID and label. Pass a returned ID to CreateAgent to file a newly created teammate under that section; omit section_id in CreateAgent when no custom sections exist.",
+      "description": "Return the user's configured sidebar sections (groups) with each section's stable ID, label, and the bots and group chats filed under it; bots outside any section appear in unsectionedBots. Use it to resolve requests that name a section, such as pulling everyone in a section into a group chat.",
       "inputSchema": {
         "properties": {},
         "type": "object"
