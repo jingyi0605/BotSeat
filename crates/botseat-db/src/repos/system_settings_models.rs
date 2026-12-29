@@ -46,7 +46,23 @@ pub struct InferenceSelectionSettings {
 pub struct WebProviderCheckRecord {
     pub status: String,
     pub message: String,
+    #[serde(deserialize_with = "deserialize_lenient_utc")]
     pub checked_at: DateTime<Utc>,
+}
+
+/// Accepts RFC 3339 timestamps as well as legacy timezone-less values
+/// (e.g. `2026-10-30T02:45:21.025`), which are interpreted as UTC.
+fn deserialize_lenient_utc<'de, D>(deserializer: D) -> Result<DateTime<Utc>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&raw) {
+        return Ok(dt.with_timezone(&Utc));
+    }
+    chrono::NaiveDateTime::parse_from_str(&raw, "%Y-%m-%dT%H:%M:%S%.f")
+        .map(|naive| naive.and_utc())
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -754,5 +770,30 @@ fn build_public_web_view(
         fetch,
         search_providers,
         fetch_providers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_provider_entries_accept_legacy_naive_checked_at() {
+        let raw = json!({
+            "search:exa": {
+                "check": { "status": "passed", "message": "ok", "checkedAt": "2026-11-11T13:38:16.846" },
+                "encryptedSecret": "x",
+                "secretFingerprint": "y"
+            },
+            "fetch:exa": {
+                "check": { "status": "passed", "message": "ok", "checkedAt": "2026-10-30T02:45:21.025Z" }
+            }
+        });
+        let entries: BTreeMap<String, StoredWebProviderEntry> =
+            serde_json::from_value(raw).unwrap();
+        let legacy = entries["search:exa"].check.as_ref().unwrap().checked_at;
+        assert_eq!(legacy.to_rfc3339(), "2026-11-11T13:38:16.846+00:00");
+        let modern = entries["fetch:exa"].check.as_ref().unwrap().checked_at;
+        assert_eq!(modern.to_rfc3339(), "2026-10-30T02:45:21.025+00:00");
     }
 }
