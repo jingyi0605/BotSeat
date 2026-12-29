@@ -189,8 +189,8 @@ export const Mascot = memo(
                 <stop offset="100%" stopColor="#d4e6ff" />
               </linearGradient>
 
-              <filter id={`${id}-glow`} x="-35%" y="-35%" width="170%" height="170%">
-                <feGaussianBlur stdDeviation="2.1" result="blur" />
+              <filter id={`${id}-glow`} x="-25%" y="-25%" width="150%" height="150%">
+                <feGaussianBlur stdDeviation="0.9" result="blur" />
                 <feMerge>
                   <feMergeNode in="blur" />
                   <feMergeNode in="SourceGraphic" />
@@ -202,16 +202,15 @@ export const Mascot = memo(
               </clipPath>
             </defs>
 
-            {/* Back half of the tilted luminous orbital ring */}
+            {/* Back half of the tilted orbital ring */}
             <g ref={ringBack} transform="rotate(-14 50 54)">
               <path
                 d="M 5 54 A 45 14 0 0 1 95 54"
                 fill="none"
                 stroke={`url(#${id}-ring)`}
-                strokeWidth="3.2"
+                strokeWidth="2.6"
                 strokeLinecap="round"
-                opacity="0.52"
-                filter={`url(#${id}-glow)`}
+                opacity="0.46"
               />
             </g>
 
@@ -259,24 +258,14 @@ export const Mascot = memo(
               </g>
             </g>
 
-            {/* Front gleaming half of the orbital ring */}
+            {/* Front half of the orbital ring */}
             <g ref={ringFront} transform="rotate(-14 50 54)">
               <path
                 d="M 5 54 A 45 14 0 0 0 95 54"
                 fill="none"
-                stroke="#85d2ff"
-                strokeWidth="5.2"
-                strokeLinecap="round"
-                opacity="0.34"
-                filter={`url(#${id}-glow)`}
-              />
-              <path
-                d="M 5 54 A 45 14 0 0 0 95 54"
-                fill="none"
                 stroke={`url(#${id}-ring)`}
-                strokeWidth="2.4"
+                strokeWidth="2.2"
                 strokeLinecap="round"
-                filter={`url(#${id}-glow)`}
               />
             </g>
           </svg>

@@ -181,8 +181,7 @@ body {
   border-radius: 50%;
   background: radial-gradient(circle at 32% 28%, #eef4ff 0%, #99b6ff 34%, #5259c9 72%, #232a64 100%);
   box-shadow:
-    0 2px 5px rgb(18 24 66 / 45%),
-    0 0 6px rgb(120 198 255 / 42%),
+    0 2px 4px rgb(18 24 66 / 36%),
     inset 0 -1px 1.5px rgb(14 18 48 / 38%),
     inset 0 0 0 0.6px rgb(255 255 255 / 55%);
   transform: scale(0);
@@ -199,19 +198,19 @@ body {
   border-radius: 50%;
   opacity: 0;
   background: #7ccbff;
-  box-shadow: 0 0 7px rgb(124 203 255 / 80%);
+  box-shadow: 0 0 3px rgb(124 203 255 / 45%);
 }
 
 .screenbot-sparks i[data-tone="1"] {
   background: #ffffff;
-  box-shadow: 0 0 7px rgb(255 255 255 / 85%);
+  box-shadow: 0 0 3px rgb(255 255 255 / 50%);
   width: 4px;
   height: 4px;
 }
 
 .screenbot-sparks i[data-tone="2"] {
   background: #c7a4ff;
-  box-shadow: 0 0 7px rgb(199 164 255 / 78%);
+  box-shadow: 0 0 3px rgb(199 164 255 / 42%);
   width: 5px;
   height: 5px;
 }

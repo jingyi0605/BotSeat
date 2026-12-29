@@ -120,7 +120,7 @@ export function DelegationsPanel({
         if (rows.length === 0) return null;
         return (
           <section key={section.key} className="mb-5" aria-label={section.label}>
-            <h3 className="mb-2 px-1 text-[12px] font-semibold uppercase tracking-wide text-[var(--text-tertiary)]">
+            <h3 className="mb-2 px-1 text-[12px] font-medium text-[var(--text-tertiary)]">
               {section.label} · {rows.length}
             </h3>
             <div className="space-y-2">

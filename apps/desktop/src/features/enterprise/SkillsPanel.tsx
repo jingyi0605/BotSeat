@@ -98,7 +98,7 @@ export function SkillsPanel({ client, t, bots, paused, onChanged }: SkillsPanelP
         </Banner>
       ) : null}
 
-      <h3 className="mb-2 px-1 text-[12px] font-semibold uppercase tracking-wide text-[var(--text-tertiary)]">
+      <h3 className="mb-2 px-1 text-[12px] font-medium text-[var(--text-tertiary)]">
         {t("skillsInstalled")}
       </h3>
       {data.data && data.data.installed.length === 0 ? <EmptyState>{t("emptyInstalledSkills")}</EmptyState> : null}
@@ -128,7 +128,7 @@ export function SkillsPanel({ client, t, bots, paused, onChanged }: SkillsPanelP
         ))}
       </div>
 
-      <h3 className="mb-2 px-1 text-[12px] font-semibold uppercase tracking-wide text-[var(--text-tertiary)]">
+      <h3 className="mb-2 px-1 text-[12px] font-medium text-[var(--text-tertiary)]">
         {t("skillsCatalog")}
       </h3>
       {data.data && data.data.catalog.length === 0 ? <EmptyState>{t("emptySkillCatalog")}</EmptyState> : null}

@@ -437,7 +437,7 @@ export function TemplateCenterPanel({ client, t, locale, paused, onOpenBot, onCh
         ))}
       </div>
 
-      <h3 className="mb-2 mt-6 px-1 text-[12px] font-semibold uppercase tracking-wide text-[var(--text-tertiary)]">
+      <h3 className="mb-2 mt-6 px-1 text-[12px] font-medium text-[var(--text-tertiary)]">
         {t("provenanceTitle")}
       </h3>
       <ErrorBar error={provenance.error ?? reauthError} t={t} onRetry={provenance.reload} />
