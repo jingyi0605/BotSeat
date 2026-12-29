@@ -56,6 +56,55 @@ pub enum ConsumeCredentialApprovalOutcome {
     FieldAlreadyConsumed(String),
 }
 
+/// Non-secret persisted pre-authorization allowing a specific bot to read explicitly approved
+/// Bitwarden / 1Password Login fields without re-prompting (`Spec 010.4.1`).
+/// Supports both short-term interactive chat grants (`allow_in_chat = true`, `allow_in_routines = false`,
+/// `expires_at = Some(...)`) and permanent grants including routines (`allow_in_chat = true`,
+/// `allow_in_routines = true`, `expires_at = None`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineCredentialGrant {
+    pub id: Uuid,
+    pub owner_user_id: String,
+    pub bot_id: Uuid,
+    pub connection_id: Uuid,
+    pub provider: String,
+    pub item_id: String,
+    pub vault_id: String,
+    pub item_title: String,
+    pub account_label: String,
+    pub target_hostname: String,
+    pub allowed_fields: Vec<String>,
+    pub allow_in_chat: bool,
+    pub allow_in_routines: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub source_approval_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_status: Option<String>,
+}
+
+/// Input parameters for upserting (or merging allowed fields into) a [`RoutineCredentialGrant`].
+#[derive(Debug, Clone)]
+pub struct UpsertRoutineCredentialGrantInput {
+    pub owner_user_id: String,
+    pub bot_id: Uuid,
+    pub connection_id: Uuid,
+    pub provider: String,
+    pub item_id: String,
+    pub vault_id: String,
+    pub item_title: String,
+    pub account_label: String,
+    pub target_hostname: String,
+    pub allowed_fields: Vec<String>,
+    pub allow_in_chat: bool,
+    pub allow_in_routines: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub source_approval_id: Option<Uuid>,
+}
+
 /// Complete Spec 010 repository facade over Domain 7 tables `59..71`.
 #[derive(Debug, Clone)]
 pub struct Spec010PluginRepo {
@@ -2689,6 +2738,353 @@ impl Spec010PluginRepo {
     }
 
     // -------------------------------------------------------------------------
+    // Spec 010.4.1: routine_credential_grants (pre-authorized routine reads)
+    // -------------------------------------------------------------------------
+
+    /// Persist or merge (`allowed_fields` union) a remembered routine credential grant
+    /// strictly scoped to `(owner_user_id, bot_id, connection_id, item_id, vault_id, target_hostname)`.
+    pub async fn upsert_routine_credential_grant(
+        &self,
+        input: &UpsertRoutineCredentialGrantInput,
+    ) -> Result<RoutineCredentialGrant, DbError> {
+        let mut clean_fields: Vec<String> = Vec::new();
+        for f in &input.allowed_fields {
+            let trimmed = f.trim();
+            if matches!(trimmed, "username" | "password" | "totp")
+                && !clean_fields.iter().any(|x| x == trimmed)
+            {
+                clean_fields.push(trimmed.to_owned());
+            }
+        }
+        clean_fields.sort();
+        if clean_fields.is_empty() {
+            return Err(DbError::Core(botseat_core::CoreError::validation(
+                "invalid_routine_credential_fields",
+                "Routine credential grant requires at least one valid field (username, password, totp)",
+            )));
+        }
+
+        let id = new_uuid_v7();
+        let row = sqlx::query(
+            r#"
+            INSERT INTO routine_credential_grants (
+                id, owner_user_id, bot_id, connection_id, provider,
+                item_id, vault_id, item_title, account_label,
+                target_hostname, allowed_fields, allow_in_chat, allow_in_routines, expires_at,
+                source_approval_id, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now(), now())
+            ON CONFLICT (owner_user_id, bot_id, connection_id, item_id, vault_id, target_hostname, allow_in_routines)
+            DO UPDATE SET
+                item_title = CASE
+                    WHEN EXCLUDED.item_title <> '' THEN EXCLUDED.item_title
+                    ELSE routine_credential_grants.item_title
+                END,
+                account_label = CASE
+                    WHEN EXCLUDED.account_label <> '' THEN EXCLUDED.account_label
+                    ELSE routine_credential_grants.account_label
+                END,
+                allowed_fields = CASE
+                    WHEN routine_credential_grants.expires_at IS NOT NULL
+                         AND routine_credential_grants.expires_at <= now()
+                    THEN EXCLUDED.allowed_fields
+                    ELSE ARRAY(
+                        SELECT DISTINCT f
+                        FROM unnest(routine_credential_grants.allowed_fields || EXCLUDED.allowed_fields) AS f
+                        ORDER BY f
+                    )
+                END,
+                allow_in_chat = CASE
+                    WHEN routine_credential_grants.expires_at IS NOT NULL
+                         AND routine_credential_grants.expires_at <= now()
+                    THEN EXCLUDED.allow_in_chat
+                    ELSE routine_credential_grants.allow_in_chat OR EXCLUDED.allow_in_chat
+                END,
+                allow_in_routines = CASE
+                    WHEN routine_credential_grants.expires_at IS NOT NULL
+                         AND routine_credential_grants.expires_at <= now()
+                    THEN EXCLUDED.allow_in_routines
+                    ELSE routine_credential_grants.allow_in_routines OR EXCLUDED.allow_in_routines
+                END,
+                expires_at = CASE
+                    WHEN routine_credential_grants.expires_at IS NOT NULL
+                         AND routine_credential_grants.expires_at <= now()
+                    THEN EXCLUDED.expires_at
+                    WHEN routine_credential_grants.expires_at IS NULL OR EXCLUDED.expires_at IS NULL
+                    THEN NULL
+                    ELSE GREATEST(routine_credential_grants.expires_at, EXCLUDED.expires_at)
+                END,
+                source_approval_id = COALESCE(EXCLUDED.source_approval_id, routine_credential_grants.source_approval_id),
+                updated_at = now()
+            RETURNING
+                id, owner_user_id, bot_id, connection_id, provider,
+                item_id, vault_id, item_title, account_label,
+                target_hostname, allowed_fields, allow_in_chat, allow_in_routines, expires_at,
+                source_approval_id, created_at, updated_at, last_used_at
+            "#,
+        )
+        .bind(id)
+        .bind(&input.owner_user_id)
+        .bind(input.bot_id)
+        .bind(input.connection_id)
+        .bind(&input.provider)
+        .bind(&input.item_id)
+        .bind(&input.vault_id)
+        .bind(&input.item_title)
+        .bind(&input.account_label)
+        .bind(&input.target_hostname)
+        .bind(&clean_fields)
+        .bind(input.allow_in_chat)
+        .bind(input.allow_in_routines)
+        .bind(input.expires_at)
+        .bind(input.source_approval_id)
+        .fetch_one(&self.pool)
+        .await?;
+
+        row_to_routine_credential_grant(&row, None)
+    }
+
+    /// List active (non-expired) remembered credential grants owned by `owner_user_id`,
+    /// optionally filtered by `bot_id` and/or `connection_id`, joined with live `plugin_connections.status`.
+    pub async fn list_routine_credential_grants(
+        &self,
+        owner_user_id: &str,
+        bot_id: Option<Uuid>,
+        connection_id: Option<Uuid>,
+    ) -> Result<Vec<RoutineCredentialGrant>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                g.id, g.owner_user_id, g.bot_id, g.connection_id, g.provider,
+                g.item_id, g.vault_id, g.item_title, g.account_label,
+                g.target_hostname, g.allowed_fields, g.allow_in_chat, g.allow_in_routines, g.expires_at,
+                g.source_approval_id, g.created_at, g.updated_at, g.last_used_at,
+                pc.status AS connection_status
+            FROM routine_credential_grants g
+            INNER JOIN plugin_connections pc ON pc.id = g.connection_id
+            WHERE g.owner_user_id = $1
+              AND (g.expires_at IS NULL OR g.expires_at > now())
+              AND (NULLIF(BTRIM(pc.config->>'ownerUserId'), '') IS NULL OR BTRIM(pc.config->>'ownerUserId') = $1)
+              AND ($2::uuid IS NULL OR g.bot_id = $2)
+              AND ($3::uuid IS NULL OR g.connection_id = $3)
+            ORDER BY g.updated_at DESC, g.created_at DESC
+            "#,
+        )
+        .bind(owner_user_id)
+        .bind(bot_id)
+        .bind(connection_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter()
+            .map(|r| {
+                let status: Option<String> = r.try_get("connection_status").ok();
+                row_to_routine_credential_grant(r, status)
+            })
+            .collect()
+    }
+
+    /// Fast check for Worker routine turn planning: does `bot_id` have at least one active
+    /// routine-eligible credential grant (`allow_in_routines = true`, not expired) backed by a
+    /// `ready` Bitwarden/1Password connection?
+    pub async fn has_active_routine_credential_grants(
+        &self,
+        owner_user_id: &str,
+        bot_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let exists: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                FROM routine_credential_grants g
+                INNER JOIN plugin_connections pc ON pc.id = g.connection_id
+                WHERE g.owner_user_id = $1
+                  AND g.bot_id = $2
+                  AND g.allow_in_routines = TRUE
+                  AND (g.expires_at IS NULL OR g.expires_at > now())
+                  AND (NULLIF(BTRIM(pc.config->>'ownerUserId'), '') IS NULL OR BTRIM(pc.config->>'ownerUserId') = $1)
+                  AND pc.status = 'ready'
+                  AND cardinality(g.allowed_fields) > 0
+            )
+            "#,
+        )
+        .bind(owner_user_id)
+        .bind(bot_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists)
+    }
+
+    /// Find an active pre-authorized credential grant matching the exact bot, connection,
+    /// item, optional vault, optional target hostname, and requested fields subset (backed by a
+    /// `ready` connection). When `for_routine` is `true`, requires `allow_in_routines = TRUE`;
+    /// otherwise requires `allow_in_chat = TRUE`. When `stamp_used` is `true`, atomically stamps
+    /// `last_used_at = now()` on the single matched row.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn find_matching_credential_grant(
+        &self,
+        owner_user_id: &str,
+        bot_id: Uuid,
+        connection_id: Uuid,
+        item_id: &str,
+        vault_id: Option<&str>,
+        target_hostname: Option<&str>,
+        requested_fields: &[String],
+        for_routine: bool,
+        stamp_used: bool,
+    ) -> Result<Option<RoutineCredentialGrant>, DbError> {
+        if requested_fields.is_empty() {
+            return Ok(None);
+        }
+        let norm_vault = vault_id.map(str::trim).filter(|s| !s.is_empty());
+        let norm_host = target_hostname
+            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let row = if stamp_used {
+            sqlx::query(
+                r#"
+                WITH matched AS (
+                    SELECT g.id, pc.status AS connection_status
+                    FROM routine_credential_grants g
+                    INNER JOIN plugin_connections pc ON pc.id = g.connection_id
+                    WHERE g.owner_user_id = $1
+                      AND g.bot_id = $2
+                      AND g.connection_id = $3
+                      AND g.item_id = $4
+                      AND ($5::text IS NULL OR g.vault_id = '' OR g.vault_id = $5)
+                      AND ($6::text IS NULL OR g.target_hostname = $6)
+                      AND (g.expires_at IS NULL OR g.expires_at > now())
+                      AND (($8::bool AND g.allow_in_routines = TRUE) OR (NOT $8::bool AND g.allow_in_chat = TRUE))
+                      AND (NULLIF(BTRIM(pc.config->>'ownerUserId'), '') IS NULL OR BTRIM(pc.config->>'ownerUserId') = $1)
+                      AND pc.status = 'ready'
+                      AND $7::text[] <@ g.allowed_fields
+                    ORDER BY g.updated_at DESC, g.created_at DESC
+                    LIMIT 1
+                )
+                UPDATE routine_credential_grants g
+                SET last_used_at = now()
+                FROM matched m
+                WHERE g.id = m.id
+                RETURNING
+                    g.id, g.owner_user_id, g.bot_id, g.connection_id, g.provider,
+                    g.item_id, g.vault_id, g.item_title, g.account_label,
+                    g.target_hostname, g.allowed_fields, g.allow_in_chat, g.allow_in_routines, g.expires_at,
+                    g.source_approval_id, g.created_at, g.updated_at, g.last_used_at,
+                    m.connection_status
+                "#,
+            )
+            .bind(owner_user_id)
+            .bind(bot_id)
+            .bind(connection_id)
+            .bind(item_id)
+            .bind(norm_vault)
+            .bind(norm_host)
+            .bind(requested_fields)
+            .bind(for_routine)
+            .fetch_optional(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT
+                    g.id, g.owner_user_id, g.bot_id, g.connection_id, g.provider,
+                    g.item_id, g.vault_id, g.item_title, g.account_label,
+                    g.target_hostname, g.allowed_fields, g.allow_in_chat, g.allow_in_routines, g.expires_at,
+                    g.source_approval_id, g.created_at, g.updated_at, g.last_used_at,
+                    pc.status AS connection_status
+                FROM routine_credential_grants g
+                INNER JOIN plugin_connections pc ON pc.id = g.connection_id
+                WHERE g.owner_user_id = $1
+                  AND g.bot_id = $2
+                  AND g.connection_id = $3
+                  AND g.item_id = $4
+                  AND ($5::text IS NULL OR g.vault_id = '' OR g.vault_id = $5)
+                  AND ($6::text IS NULL OR g.target_hostname = $6)
+                  AND (g.expires_at IS NULL OR g.expires_at > now())
+                  AND (($8::bool AND g.allow_in_routines = TRUE) OR (NOT $8::bool AND g.allow_in_chat = TRUE))
+                  AND (NULLIF(BTRIM(pc.config->>'ownerUserId'), '') IS NULL OR BTRIM(pc.config->>'ownerUserId') = $1)
+                  AND pc.status = 'ready'
+                  AND $7::text[] <@ g.allowed_fields
+                ORDER BY g.updated_at DESC, g.created_at DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(owner_user_id)
+            .bind(bot_id)
+            .bind(connection_id)
+            .bind(item_id)
+            .bind(norm_vault)
+            .bind(norm_host)
+            .bind(requested_fields)
+            .bind(for_routine)
+            .fetch_optional(&self.pool)
+            .await?
+        };
+
+        match row {
+            Some(r) => {
+                let status: Option<String> = r.try_get("connection_status").ok();
+                Ok(Some(row_to_routine_credential_grant(&r, status)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Backwards-compatible wrapper for routine-scoped matching.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn find_matching_routine_credential_grant(
+        &self,
+        owner_user_id: &str,
+        bot_id: Uuid,
+        connection_id: Uuid,
+        item_id: &str,
+        vault_id: Option<&str>,
+        target_hostname: Option<&str>,
+        requested_fields: &[String],
+    ) -> Result<Option<RoutineCredentialGrant>, DbError> {
+        self.find_matching_credential_grant(
+            owner_user_id,
+            bot_id,
+            connection_id,
+            item_id,
+            vault_id,
+            target_hostname,
+            requested_fields,
+            true,
+            true,
+        )
+        .await
+    }
+
+    /// Revoke a remembered routine credential grant owned by `owner_user_id`.
+    pub async fn delete_routine_credential_grant(
+        &self,
+        owner_user_id: &str,
+        grant_id: Uuid,
+    ) -> Result<Option<RoutineCredentialGrant>, DbError> {
+        let row = sqlx::query(
+            r#"
+            DELETE FROM routine_credential_grants
+            WHERE id = $1 AND owner_user_id = $2
+            RETURNING
+                id, owner_user_id, bot_id, connection_id, provider,
+                item_id, vault_id, item_title, account_label,
+                target_hostname, allowed_fields, allow_in_chat, allow_in_routines, expires_at,
+                source_approval_id, created_at, updated_at, last_used_at
+            "#,
+        )
+        .bind(grant_id)
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(r) => Ok(Some(row_to_routine_credential_grant(&r, None)?)),
+            None => Ok(None),
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // 71. process_secrets (plugin global env uniqueness)
     // -------------------------------------------------------------------------
 
@@ -3127,5 +3523,32 @@ fn row_to_storage_bot_grant(r: &sqlx::postgres::PgRow) -> Result<StorageBotGrant
         require_write_approval: r.try_get("require_write_approval")?,
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
+    })
+}
+
+fn row_to_routine_credential_grant(
+    r: &sqlx::postgres::PgRow,
+    connection_status: Option<String>,
+) -> Result<RoutineCredentialGrant, DbError> {
+    Ok(RoutineCredentialGrant {
+        id: r.try_get("id")?,
+        owner_user_id: r.try_get("owner_user_id")?,
+        bot_id: r.try_get("bot_id")?,
+        connection_id: r.try_get("connection_id")?,
+        provider: r.try_get("provider")?,
+        item_id: r.try_get("item_id")?,
+        vault_id: r.try_get("vault_id")?,
+        item_title: r.try_get("item_title")?,
+        account_label: r.try_get("account_label")?,
+        target_hostname: r.try_get("target_hostname")?,
+        allowed_fields: r.try_get("allowed_fields")?,
+        allow_in_chat: r.try_get("allow_in_chat")?,
+        allow_in_routines: r.try_get("allow_in_routines")?,
+        expires_at: r.try_get("expires_at")?,
+        source_approval_id: r.try_get("source_approval_id")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+        last_used_at: r.try_get("last_used_at")?,
+        connection_status,
     })
 }

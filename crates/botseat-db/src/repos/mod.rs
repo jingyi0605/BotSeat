@@ -72,7 +72,8 @@ pub use spec005_routines::{
 };
 pub use spec005_skills::{Spec005SkillRepo, normalize_skill_slug};
 pub use spec010_plugins::{
-    ConsumeCredentialApprovalOutcome, InboundReceiptOutcome, Spec010PluginRepo,
+    ConsumeCredentialApprovalOutcome, InboundReceiptOutcome, RoutineCredentialGrant,
+    Spec010PluginRepo, UpsertRoutineCredentialGrantInput,
 };
 pub use spec011_assets::Spec011AssetsRepo;
 pub use spec011_collab::Spec011CollabRepo;

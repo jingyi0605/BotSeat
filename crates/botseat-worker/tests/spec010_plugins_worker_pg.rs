@@ -68,7 +68,10 @@ async fn isolated_pg_pool() -> PgPool {
     let mut u = Url::parse(&base_url).unwrap();
     u.set_path(&format!("/{db_name}"));
     let pool = PgPoolFactory::connect_test(u.as_str()).await.unwrap();
-    assert_eq!(run_migrations(&pool).await.unwrap().table_count, 84);
+    assert_eq!(
+        run_migrations(&pool).await.unwrap().table_count,
+        botseat_db::EXPECTED_PHYSICAL_TABLE_COUNT
+    );
     pool
 }
 
