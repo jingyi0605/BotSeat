@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 use crate::errors::{CliError, CliResult};
 use crate::migrate_source::ssh::parse_probe_output;
 use crate::migrate_source::{
-    DiscoverOutcomeGoResponse, SourceTransportKind, parse_env_text, unpack_tar_gz_bytes_safely,
+    DiscoverOutcomeGoResponse, SourceTransportKind, expand_local_tilde, parse_env_text,
+    shell_quote, unpack_tar_gz_reader_safely_with_progress,
 };
 
 fn candidate_local_dirs(custom_dir: Option<&Path>, env: &BTreeMap<String, String>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(d) = custom_dir {
-        dirs.push(d.to_path_buf());
+        dirs.push(expand_local_tilde(&d.to_string_lossy(), env));
     }
     for key in ["OUTCOMEGO_HOME", "BOTSEAT_HOME"] {
         if let Some(v) = env.get(key).filter(|s| !s.trim().is_empty()) {
@@ -44,6 +45,7 @@ fn candidate_local_dirs(custom_dir: Option<&Path>, env: &BTreeMap<String, String
         if let Some(home) = env.get("HOME").filter(|s| !s.trim().is_empty()) {
             dirs.push(PathBuf::from(home.trim()).join(".botseat"));
             dirs.push(PathBuf::from(home.trim()).join(".outcomego"));
+            dirs.push(PathBuf::from(home.trim()).join("outcomego"));
         }
     }
 
@@ -87,7 +89,7 @@ pub fn discover_local_instances(
             if p.is_file() {
                 has_compose = true;
                 if let Ok(text) = std::fs::read_to_string(&p)
-                    && text.contains("botseat_postgres")
+                    && (text.contains("botseat_postgres") || text.contains("outcomego_postgres"))
                 {
                     is_legacy = true;
                 }
@@ -103,9 +105,13 @@ pub fn discover_local_instances(
             if let Ok(raw) = std::fs::read_to_string(&env_path) {
                 let parsed = parse_env_text(&raw);
                 has_auth = parsed
-                    .get("BOTSEAT_AUTH_SECRET")
+                    .get("OUTCOMEGO_AUTH_SECRET")
+                    .or_else(|| parsed.get("BOTSEAT_AUTH_SECRET"))
                     .is_some_and(|s| !s.trim().is_empty());
-                if let Some(v) = parsed.get("BOTSEAT_VERSION") {
+                if let Some(v) = parsed
+                    .get("OUTCOMEGO_VERSION")
+                    .or_else(|| parsed.get("BOTSEAT_VERSION"))
+                {
                     ver = v.clone();
                 }
                 if let Some(p) = parsed.get("COMPOSE_PROJECT_NAME") {
@@ -163,6 +169,64 @@ pub fn discover_local_instances(
     {
         for l in String::from_utf8_lossy(&ps_out.stdout).lines() {
             lines.push(l.to_owned());
+        }
+    }
+
+    if let Ok(srv_out) = Command::new("docker")
+        .args([
+            "ps",
+            "-aq",
+            "--filter",
+            "label=com.docker.compose.service=server",
+        ])
+        .output()
+        && srv_out.status.success()
+    {
+        for cid in String::from_utf8_lossy(&srv_out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let proj = Command::new("docker")
+                .args([
+                    "inspect",
+                    "-f",
+                    "{{index .Config.Labels \"com.docker.compose.project\"}}",
+                    cid,
+                ])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_default();
+            if proj.is_empty() {
+                continue;
+            }
+            if let Ok(env_out) = Command::new("docker")
+                .args([
+                    "inspect",
+                    "-f",
+                    "{{range .Config.Env}}{{println .}}{{end}}",
+                    cid,
+                ])
+                .output()
+                && env_out.status.success()
+            {
+                let env_map = parse_env_text(&String::from_utf8_lossy(&env_out.stdout));
+                let ver = env_map
+                    .get("OUTCOMEGO_VERSION")
+                    .or_else(|| env_map.get("BOTSEAT_VERSION"))
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                let has_auth = env_map
+                    .get("OUTCOMEGO_AUTH_SECRET")
+                    .or_else(|| env_map.get("BOTSEAT_AUTH_SECRET"))
+                    .is_some_and(|s| !s.trim().is_empty());
+                lines.push(format!(
+                    "CENV|{proj}|{ver}|{}",
+                    if has_auth { 1 } else { 0 }
+                ));
+            }
         }
     }
 
@@ -391,18 +455,72 @@ fn pick_local_helper_image() -> String {
     "alpine:3.22".to_owned()
 }
 
+/// Best-effort probe of approximate byte sizes for local Docker volumes in a single helper call.
+pub fn probe_local_volume_sizes(targets: &[(&str, Option<&str>)]) -> BTreeMap<String, u64> {
+    if targets.is_empty() {
+        return BTreeMap::new();
+    }
+    let img = pick_local_helper_image();
+    let mut args = vec!["run".to_owned(), "--rm".to_owned()];
+    let mut du_cmds = String::new();
+    for (idx, (vol, sub)) in targets.iter().enumerate() {
+        args.push("-v".to_owned());
+        args.push(format!("{vol}:/v{idx}:ro"));
+        let target_path = match sub.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sp) => format!("/v{idx}/{}", sp.trim_start_matches('/')),
+            None => format!("/v{idx}"),
+        };
+        let path_q = shell_quote(&target_path);
+        du_cmds.push_str(&format!(
+            "if [ -d {path_q} ]; then kb=$(du -sk {path_q} 2>/dev/null | awk '{{print $1}}'); echo \"SZ|{idx}|${{kb:-0}}\"; fi; "
+        ));
+    }
+    args.extend([
+        "--entrypoint".to_owned(),
+        "sh".to_owned(),
+        img,
+        "-c".to_owned(),
+        du_cmds,
+    ]);
+    let mut out_map = BTreeMap::new();
+    if let Ok(out) = Command::new("docker").args(&args).output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(rest) = line.trim().strip_prefix("SZ|")
+                && let Some((idx_s, kb_s)) = rest.split_once('|')
+                && let (Ok(idx), Ok(kb)) = (idx_s.parse::<usize>(), kb_s.trim().parse::<u64>())
+                && let Some((vol, _)) = targets.get(idx)
+            {
+                out_map.insert((*vol).to_owned(), kb.saturating_mul(1024));
+            }
+        }
+    }
+    out_map
+}
+
 /// Stream a local Docker volume (or subdirectory) via `tar -czf -` and safely unpack into `dst_dir`.
 pub fn pull_local_volume_to_dir(
     volume_name: &str,
     sub_path: Option<&str>,
     dst_dir: &Path,
 ) -> CliResult<u64> {
+    pull_local_volume_to_dir_with_progress(volume_name, sub_path, dst_dir, |_, _| {})
+}
+
+/// Same as `pull_local_volume_to_dir`, reporting periodic `(files_unpacked, bytes_unpacked)`.
+pub fn pull_local_volume_to_dir_with_progress<F: FnMut(u64, u64)>(
+    volume_name: &str,
+    sub_path: Option<&str>,
+    dst_dir: &Path,
+    on_progress: F,
+) -> CliResult<u64> {
     let img = pick_local_helper_image();
     let src_dir = match sub_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(sp) => format!("/src/{}", sp.trim_start_matches('/')),
         None => "/src".to_owned(),
     };
-    let out = Command::new("docker")
+    let mut child = Command::new("docker")
         .args([
             "run",
             "--rm",
@@ -416,19 +534,46 @@ pub fn pull_local_volume_to_dir(
             "_",
             &src_dir,
         ])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| {
             CliError::unknown(format!(
                 "Failed to extract local Docker volume '{volume_name}': {e}"
             ))
         })?;
-    if !out.status.success() {
+
+    let stdout = child.stdout.take().ok_or_else(|| {
+        CliError::unknown(format!(
+            "Failed to capture stdout for local Docker volume '{volume_name}'"
+        ))
+    })?;
+    let stderr = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let unpack_res = unpack_tar_gz_reader_safely_with_progress(stdout, dst_dir, on_progress);
+    let status = child.wait().map_err(|e| {
+        CliError::unknown(format!(
+            "Failed waiting for local Docker volume '{volume_name}': {e}"
+        ))
+    })?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
         return Err(CliError::unknown(format!(
             "Failed to read local Docker volume '{volume_name}': {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            stderr_text.trim()
         )));
     }
-    unpack_tar_gz_bytes_safely(&out.stdout, dst_dir)
+    unpack_res
 }
 
 /// Roll back only paths in the staged tree, including a partially extracted archive.

@@ -126,17 +126,20 @@ pub async fn run(ctx: &CommandContext, cmd: &MigrateCommand) -> CliResult<String
                     target_agent_data_root,
                 },
                 &mut redactor,
-                |stage, status, msg| {
+                |stage, status, percent, msg| {
                     if emit_progress {
-                        let line = serde_json::json!({
+                        let mut ev = serde_json::json!({
                             "schemaVersion": 1,
                             "ts": chrono::Utc::now().to_rfc3339(),
                             "type": "stage",
                             "stage": stage,
                             "status": status,
                             "message": msg,
-                        })
-                        .to_string();
+                        });
+                        if let Some(pct) = percent {
+                            ev["percent"] = serde_json::json!(pct.round());
+                        }
+                        let line = ev.to_string();
                         if stream_stdout {
                             emit_stdout_line_flushed(&line);
                         }
@@ -470,7 +473,7 @@ fn resolve_auth_secret(
 
 async fn detect_legacy_v1_schema(pool: &PgPool) -> bool {
     sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = '_prisma_migrations')",
+        "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('_prisma_migrations', 'botseat_user', 'outcomego_user'))",
     )
     .fetch_one(pool)
     .await
@@ -565,29 +568,51 @@ fn setup_url(raw: &str) -> CliResult<String> {
 }
 
 async fn setup_response(res: reqwest::Result<reqwest::Response>) -> CliResult<serde_json::Value> {
-    let response = res.map_err(|_| CliError::unknown("Could not reach the destination server"))?;
+    let response =
+        res.map_err(|e| CliError::unknown(format!("Could not reach the destination server: {e}")))?;
     let status = response.status();
-    let data = response
-        .json::<serde_json::Value>()
-        .await
-        .unwrap_or_default();
+    let body_text = response.text().await.unwrap_or_default();
+    let data = serde_json::from_str::<serde_json::Value>(&body_text).unwrap_or_default();
     if !status.is_success() {
-        let msg = match data["error"]["code"].as_str() {
+        let code = data["error"]["code"].as_str();
+        let detail = data["error"]["message"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let msg = match code {
             Some("workspace_read_only") => {
                 "workspace_read_only: Make the destination workspace writable or clear Copy workspace files"
+                    .to_owned()
             }
-            Some("migration_storage") => {
-                "migration_storage: Check destination permissions and file conflicts"
+            Some("migration_storage") => match detail {
+                Some(d) => format!("migration_storage: {d}"),
+                None => {
+                    "migration_storage: Check destination permissions and file conflicts".to_owned()
+                }
+            },
+            Some("server_busy") => {
+                "server_busy: Stop running bots on the destination and retry".to_owned()
             }
-            Some("server_busy") => "server_busy: Stop running bots on the destination and retry",
             Some("owner_already_exists") => {
-                "owner_already_exists: The destination was already initialized"
+                "owner_already_exists: The destination was already initialized".to_owned()
             }
             Some("invalid_setup_code" | "local_setup_required") => {
-                "invalid_setup_code: Request a new code on the destination server"
+                "invalid_setup_code: Request a new code on the destination server".to_owned()
             }
-            _ => {
-                "Destination rejected migration. Check server compatibility and the selected source"
+            Some(other) => match detail {
+                Some(d) => format!("Destination rejected migration ({status} {other}): {d}"),
+                None => format!("Destination rejected migration ({status} {other})"),
+            },
+            None => {
+                let snippet = body_text.trim();
+                if snippet.is_empty() {
+                    format!(
+                        "Destination rejected migration ({status}). Check server compatibility and the selected source"
+                    )
+                } else {
+                    let preview: String = snippet.chars().take(240).collect();
+                    format!("Destination rejected migration ({status}): {preview}")
+                }
             }
         };
         return Err(CliError::invalid_input(msg));
@@ -620,9 +645,20 @@ async fn push(ctx: &CommandContext) -> CliResult<String> {
         .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| CliError::invalid_input("Destination does not support migration"))?;
     let mut lines = Vec::new();
-    let mut emit = |stage: &str, status: &str, msg: &str| {
-        let line = serde_json::json!({"schemaVersion":1,"type":"stage","stage":stage,"status":status,"message":msg}).to_string();
-        if ctx.stream_stdout {
+    let stream_stdout = ctx.stream_stdout;
+    let mut emit = |stage: &str, status: &str, percent: Option<f64>, msg: &str| {
+        let mut ev = serde_json::json!({
+            "schemaVersion": 1,
+            "type": "stage",
+            "stage": stage,
+            "status": status,
+            "message": msg,
+        });
+        if let Some(pct) = percent {
+            ev["percent"] = serde_json::json!(pct.round());
+        }
+        let line = ev.to_string();
+        if stream_stdout {
             emit_stdout_line_flushed(&line);
         } else {
             lines.push(line);
@@ -644,24 +680,54 @@ async fn push(ctx: &CommandContext) -> CliResult<String> {
         e.message = redactor.redact(&e.message);
         e
     })?;
+
+    emit(
+        "upload",
+        "started",
+        Some(0.0),
+        "Packing migration archive for upload",
+    );
+    let mut pack_roots: Vec<(String, PathBuf)> = vec![(
+        "archive".to_owned(),
+        staging.path().join("portable-archive"),
+    )];
+    for (enabled, src, dest) in [
+        (req.copy_workspace, "src-workspace", "workspace"),
+        (req.copy_agent_data, "src-agent-data", "agent-data"),
+    ] {
+        let path = staging.path().join(src);
+        if enabled && path.is_dir() {
+            pack_roots.push((dest.to_owned(), path));
+        }
+    }
+    let total_pack_bytes = sum_dir_bytes(&pack_roots);
     let mut file = tempfile::tempfile()?;
     {
         let mut tar = tar::Builder::new(&mut file);
         tar.follow_symlinks(false);
-        tar.append_dir_all("archive", staging.path().join("portable-archive"))?;
-        for (enabled, src, dest) in [
-            (req.copy_workspace, "src-workspace", "workspace"),
-            (req.copy_agent_data, "src-agent-data", "agent-data"),
-        ] {
-            let path = staging.path().join(src);
-            if enabled && path.is_dir() {
-                tar.append_dir_all(dest, path)?;
-            }
+        let mut packed_bytes = 0u64;
+        let mut packed_files = 0u64;
+        let mut last_emit = std::time::Instant::now();
+        for (dest_prefix, src_root) in &pack_roots {
+            append_dir_with_progress(
+                &mut tar,
+                src_root,
+                Path::new(dest_prefix),
+                &mut packed_files,
+                &mut packed_bytes,
+                total_pack_bytes,
+                &mut last_emit,
+                &mut emit,
+            )?;
         }
         tar.finish()?;
     }
+    // Release the pulled staging tree immediately once everything is packed into the tar file
+    // so temporary disk usage on small system partitions stays bounded during upload.
+    drop(staging);
     use std::io::Seek;
     file.rewind()?;
+    let total_upload_bytes = file.metadata()?.len();
     if ctx
         .env
         .get("BOTSEAT_BOOTSTRAP_CANCEL_FILE")
@@ -669,21 +735,179 @@ async fn push(ctx: &CommandContext) -> CliResult<String> {
     {
         return Err(CliError::invalid_input("Migration cancelled"));
     }
+
     emit(
-        "import_db",
-        "started",
-        "Uploading to the selected BotSeat server",
+        "upload",
+        "running",
+        Some(35.0),
+        &format!(
+            "Uploading archive · 0 B / {}",
+            crate::migrate_source::format_bytes_human(total_upload_bytes)
+        ),
     );
-    let mut result = setup_response(
-        client
-            .post(format!("{endpoint}/import"))
-            .bearer_auth(ticket)
-            .header(reqwest::header::CONTENT_LENGTH, file.metadata()?.len())
-            .body(tokio::fs::File::from_std(file))
-            .send()
-            .await,
-    )
-    .await?;
+
+    let cancel_path = ctx
+        .env
+        .get("BOTSEAT_BOOTSTRAP_CANCEL_FILE")
+        .map(PathBuf::from);
+    let tokio_file = tokio::fs::File::from_std(file);
+    let upload_stream = futures_util::stream::unfold(
+        (
+            tokio_file,
+            0u64,
+            std::time::Instant::now(),
+            stream_stdout,
+            cancel_path.clone(),
+            false,
+        ),
+        move |(mut f, mut sent, mut last_emit, stream_out, cancel, mut upload_finished)| async move {
+            use tokio::io::AsyncReadExt as _;
+            if cancel.as_deref().is_some_and(Path::exists) {
+                return Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "Migration cancelled",
+                    )),
+                    (f, sent, last_emit, stream_out, cancel, upload_finished),
+                ));
+            }
+            let mut buf = vec![0u8; 256 * 1024];
+            match f.read(&mut buf).await {
+                Ok(0) => {
+                    if stream_out && !upload_finished {
+                        let done_upload = serde_json::json!({
+                            "schemaVersion": 1,
+                            "type": "stage",
+                            "stage": "upload",
+                            "status": "completed",
+                            "percent": 100.0,
+                            "message": format!(
+                                "Uploaded {} to destination server",
+                                crate::migrate_source::format_bytes_human(total_upload_bytes)
+                            ),
+                        })
+                        .to_string();
+                        emit_stdout_line_flushed(&done_upload);
+                        let start_import = serde_json::json!({
+                            "schemaVersion": 1,
+                            "type": "stage",
+                            "stage": "import_db",
+                            "status": "started",
+                            "percent": 5.0,
+                            "message": "Upload complete; waiting for destination server to start import",
+                        })
+                        .to_string();
+                        emit_stdout_line_flushed(&start_import);
+                    }
+                    None
+                }
+                Ok(n) => {
+                    buf.truncate(n);
+                    sent = sent.saturating_add(n as u64);
+                    if stream_out {
+                        if sent >= total_upload_bytes && !upload_finished {
+                            upload_finished = true;
+                            let done_upload = serde_json::json!({
+                                "schemaVersion": 1,
+                                "type": "stage",
+                                "stage": "upload",
+                                "status": "completed",
+                                "percent": 100.0,
+                                "message": format!(
+                                    "Uploaded {} to destination server",
+                                    crate::migrate_source::format_bytes_human(total_upload_bytes)
+                                ),
+                            })
+                            .to_string();
+                            emit_stdout_line_flushed(&done_upload);
+                            let start_import = serde_json::json!({
+                                "schemaVersion": 1,
+                                "type": "stage",
+                                "stage": "import_db",
+                                "status": "started",
+                                "percent": 5.0,
+                                "message": "Upload complete; destination server is unpacking and importing archive",
+                            })
+                            .to_string();
+                            emit_stdout_line_flushed(&start_import);
+                        } else if !upload_finished
+                            && last_emit.elapsed() >= std::time::Duration::from_millis(250)
+                        {
+                            let frac = if total_upload_bytes > 0 {
+                                (sent as f64 / total_upload_bytes as f64).min(1.0)
+                            } else {
+                                1.0
+                            };
+                            let pct = (35.0 + frac * 64.0).round();
+                            let line = serde_json::json!({
+                                "schemaVersion": 1,
+                                "type": "stage",
+                                "stage": "upload",
+                                "status": "running",
+                                "percent": pct,
+                                "message": format!(
+                                    "Uploading archive · {} / {}",
+                                    crate::migrate_source::format_bytes_human(sent),
+                                    crate::migrate_source::format_bytes_human(total_upload_bytes)
+                                ),
+                            })
+                            .to_string();
+                            emit_stdout_line_flushed(&line);
+                            last_emit = std::time::Instant::now();
+                        }
+                    }
+                    Some((
+                        Ok(bytes::Bytes::from(buf)),
+                        (f, sent, last_emit, stream_out, cancel, upload_finished),
+                    ))
+                }
+                Err(err) => Some((
+                    Err(err),
+                    (f, sent, last_emit, stream_out, cancel, upload_finished),
+                )),
+            }
+        },
+    );
+
+    let response = client
+        .post(format!("{endpoint}/import"))
+        .bearer_auth(ticket)
+        .header("x-botseat-async-import", "1")
+        .header(reqwest::header::CONTENT_LENGTH, total_upload_bytes)
+        .body(reqwest::Body::wrap_stream(upload_stream))
+        .send()
+        .await;
+    if !stream_stdout {
+        emit(
+            "upload",
+            "completed",
+            Some(100.0),
+            &format!(
+                "Uploaded {} to destination server",
+                crate::migrate_source::format_bytes_human(total_upload_bytes)
+            ),
+        );
+        emit(
+            "import_db",
+            "started",
+            Some(5.0),
+            "Upload complete; destination server is unpacking and importing archive",
+        );
+    }
+    let initial = setup_response(response).await?;
+    let mut result = if let Some(job_id) = initial["jobId"].as_str() {
+        poll_async_import_job(
+            &client,
+            &endpoint,
+            ticket,
+            job_id,
+            cancel_path.as_deref(),
+            &mut emit,
+        )
+        .await?
+    } else {
+        initial
+    };
     if !result["username"].is_string() || !result["migrationSummary"].is_object() {
         return Err(CliError::unknown(
             "Check the destination before retrying migration",
@@ -691,13 +915,250 @@ async fn push(ctx: &CommandContext) -> CliResult<String> {
     }
     result["url"] = input.target_url.into();
     result["migrationSummary"]["warnings"] = warnings.into();
+    let imported_records = result["migrationSummary"]["totalRecords"]
+        .as_u64()
+        .unwrap_or(0);
+    let imported_tables = result["migrationSummary"]["tablesImported"]
+        .as_u64()
+        .unwrap_or(0);
+    emit(
+        "import_db",
+        "completed",
+        Some(100.0),
+        &format!("Imported {imported_records} records across {imported_tables} tables"),
+    );
     emit(
         "restore_files",
         "completed",
+        Some(100.0),
         "Restored data on the selected BotSeat server",
     );
     lines.push(serde_json::json!({"schemaVersion":1,"type":"result","result":result}).to_string());
     Ok(lines.join("\n"))
+}
+
+async fn poll_async_import_job<F>(
+    client: &reqwest::Client,
+    endpoint: &str,
+    ticket: &str,
+    job_id: &str,
+    cancel_path: Option<&Path>,
+    emit: &mut F,
+) -> CliResult<serde_json::Value>
+where
+    F: FnMut(&str, &str, Option<f64>, &str),
+{
+    let status_url = format!("{endpoint}/import/{job_id}");
+    let poll_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| client.clone());
+
+    let mut import_db_completed = false;
+    let mut last_stage = String::new();
+    let mut last_percent: Option<f64> = None;
+    let mut last_message = String::new();
+    let mut disconnect_since: Option<std::time::Instant> = None;
+    let mut warned_disconnect = false;
+
+    loop {
+        if cancel_path.is_some_and(Path::exists) {
+            return Err(CliError::invalid_input("Migration cancelled"));
+        }
+
+        match poll_client
+            .get(&status_url)
+            .bearer_auth(ticket)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                disconnect_since = None;
+                warned_disconnect = false;
+                let data: serde_json::Value = resp.json().await.unwrap_or_default();
+                let status = data["status"].as_str().unwrap_or("running");
+                let stage = data["stage"].as_str().unwrap_or("import_db");
+                let percent = data["percent"].as_f64();
+                let message = data["message"]
+                    .as_str()
+                    .unwrap_or("Importing migration data");
+
+                if stage == "restore_files" && !import_db_completed {
+                    emit(
+                        "import_db",
+                        "completed",
+                        Some(100.0),
+                        "Database import completed",
+                    );
+                    import_db_completed = true;
+                }
+
+                match status {
+                    "completed" => {
+                        return Ok(data["result"].clone());
+                    }
+                    "failed" => {
+                        let code = data["error"]["code"].as_str().unwrap_or("import_failed");
+                        let detail = data["error"]["message"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(message);
+                        return Err(CliError::invalid_input(format!("{code}: {detail}")));
+                    }
+                    _ => {
+                        let changed = stage != last_stage
+                            || percent != last_percent
+                            || message != last_message;
+                        if changed {
+                            emit(stage, "running", percent, message);
+                            last_stage = stage.to_owned();
+                            last_percent = percent;
+                            last_message = message.to_owned();
+                        }
+                    }
+                }
+            }
+            Ok(resp)
+                if matches!(
+                    resp.status(),
+                    reqwest::StatusCode::BAD_GATEWAY
+                        | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        | reqwest::StatusCode::GATEWAY_TIMEOUT
+                ) =>
+            {
+                let since = *disconnect_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() > Duration::from_secs(90) {
+                    return Err(CliError::unknown(
+                        "Destination server remained unavailable while checking migration status",
+                    ));
+                }
+                if !warned_disconnect {
+                    warned_disconnect = true;
+                    let stage_now = if import_db_completed {
+                        "restore_files"
+                    } else {
+                        "import_db"
+                    };
+                    emit(
+                        stage_now,
+                        "running",
+                        last_percent,
+                        "Reconnecting to destination server to check migration status...",
+                    );
+                }
+            }
+            Ok(resp) => {
+                return setup_response(Ok(resp)).await;
+            }
+            Err(_) => {
+                let since = *disconnect_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() > Duration::from_secs(90) {
+                    return Err(CliError::unknown(
+                        "Lost connection to destination server while checking migration status",
+                    ));
+                }
+                if !warned_disconnect {
+                    warned_disconnect = true;
+                    let stage_now = if import_db_completed {
+                        "restore_files"
+                    } else {
+                        "import_db"
+                    };
+                    emit(
+                        stage_now,
+                        "running",
+                        last_percent,
+                        "Reconnecting to destination server to check migration status...",
+                    );
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+}
+
+fn sum_dir_bytes(roots: &[(String, PathBuf)]) -> u64 {
+    fn walk(dir: &Path, total: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(&entry.path(), total);
+            } else if meta.is_file() {
+                *total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    let mut total = 0u64;
+    for (_, root) in roots {
+        walk(root, &mut total);
+    }
+    total
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_dir_with_progress<W: std::io::Write>(
+    tar: &mut tar::Builder<W>,
+    src_dir: &Path,
+    dest_dir: &Path,
+    packed_files: &mut u64,
+    packed_bytes: &mut u64,
+    total_bytes: u64,
+    last_emit: &mut std::time::Instant,
+    emit: &mut impl FnMut(&str, &str, Option<f64>, &str),
+) -> CliResult<()> {
+    tar.append_dir(dest_dir, src_dir)?;
+    let mut entries: Vec<_> = std::fs::read_dir(src_dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let src_path = entry.path();
+        let meta = std::fs::symlink_metadata(&src_path)?;
+        let dest_path = dest_dir.join(entry.file_name());
+        if meta.is_dir() {
+            append_dir_with_progress(
+                tar,
+                &src_path,
+                &dest_path,
+                packed_files,
+                packed_bytes,
+                total_bytes,
+                last_emit,
+                emit,
+            )?;
+        } else if meta.is_file() {
+            tar.append_path_with_name(&src_path, &dest_path)?;
+            *packed_files = packed_files.saturating_add(1);
+            *packed_bytes = packed_bytes.saturating_add(meta.len());
+            if last_emit.elapsed() >= std::time::Duration::from_millis(250) {
+                let frac = if total_bytes > 0 {
+                    (*packed_bytes as f64 / total_bytes as f64).min(1.0)
+                } else {
+                    1.0
+                };
+                let pct = (frac * 34.0).clamp(1.0, 34.0);
+                emit(
+                    "upload",
+                    "running",
+                    Some(pct),
+                    &format!(
+                        "Packing archive · {} / {} · {} files",
+                        crate::migrate_source::format_bytes_human(*packed_bytes),
+                        crate::migrate_source::format_bytes_human(total_bytes),
+                        *packed_files
+                    ),
+                );
+                *last_emit = std::time::Instant::now();
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

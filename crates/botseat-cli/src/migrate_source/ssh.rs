@@ -18,7 +18,8 @@ use crate::config::atomic::write_atomic_0600;
 use crate::errors::{CliError, CliResult};
 use crate::migrate_source::{
     DiscoverOutcomeGoResponse, DiscoveredOutcomeGoInstance, MIGRATE_DISCOVER_SCHEMA_VERSION,
-    SourceTransportKind, SshAuthSpec, SshConnectionSpec, shell_quote,
+    SourceTransportKind, SshAuthSpec, SshConnectionSpec, expand_local_tilde,
+    legacy_postgres_volume_project, shell_quote, volume_matches_legacy_project,
 };
 
 pub const INTERNAL_SSH_ASKPASS_ENV: &str = "BOTSEAT_INTERNAL_SSH_ASKPASS_FILE";
@@ -76,7 +77,15 @@ fn build_ssh_command(
             key_path,
             passphrase,
         } => {
-            cmd.arg("-i").arg(key_path.trim());
+            let expanded_key = expand_local_tilde(key_path, &BTreeMap::new());
+            if !expanded_key.is_file() {
+                return Err(CliError::invalid_input(format!(
+                    "SSH private key file not found: {}",
+                    expanded_key.display()
+                ))
+                .with_field("keyPath"));
+            }
+            cmd.arg("-i").arg(&expanded_key);
             cmd.arg("-o").arg("IdentitiesOnly=yes");
             if let Some(pp) = passphrase.as_deref().filter(|s| !s.is_empty()) {
                 let guard = AskPassGuard::create(pp)?;
@@ -167,6 +176,10 @@ pub fn discover_remote_instances(spec: &SshConnectionSpec) -> CliResult<Discover
     let probe_script = format!(
         r#"sh -c '
 CUSTOM_DIR="$1"
+case "$CUSTOM_DIR" in
+  "~") CUSTOM_DIR="$HOME" ;;
+  "~/"*) CUSTOM_DIR="$HOME/${{CUSTOM_DIR#~/}}" ;;
+esac
 if ! command -v docker >/dev/null 2>&1; then
   echo "DOCKER_MISSING=1"
   exit 0
@@ -176,14 +189,14 @@ if ! docker info >/dev/null 2>&1; then
   exit 0
 fi
 echo "DOCKER_OK=1"
-for d in "$CUSTOM_DIR" "$HOME/.botseat" "$HOME/.outcomego" "${{XDG_CONFIG_HOME:-$HOME/.config}}/botseat" "${{XDG_CONFIG_HOME:-$HOME/.config}}/outcomego"; do
+for d in "$CUSTOM_DIR" "$HOME/.botseat" "$HOME/.outcomego" "$HOME/outcomego" "${{XDG_CONFIG_HOME:-$HOME/.config}}/botseat" "${{XDG_CONFIG_HOME:-$HOME/.config}}/outcomego"; do
   [ -n "$d" ] && [ -d "$d" ] || continue
   HAS_COMPOSE=0
   IS_LEGACY=0
   for cf in "$d/docker-compose.yml" "$d/compose.yaml" "$d/compose.yml"; do
     if [ -f "$cf" ]; then
       HAS_COMPOSE=1
-      if grep -q "botseat_postgres" "$cf" 2>/dev/null; then
+      if [ -r "$cf" ] && grep -Eq "(botseat|outcomego)_postgres" "$cf" 2>/dev/null; then
         IS_LEGACY=1
       fi
     fi
@@ -194,15 +207,19 @@ for d in "$CUSTOM_DIR" "$HOME/.botseat" "$HOME/.outcomego" "${{XDG_CONFIG_HOME:-
   PROJ=""
   if [ -f "$d/.env" ]; then
     HAS_ENV=1
-    if grep -q "^BOTSEAT_AUTH_SECRET=.\+" "$d/.env" 2>/dev/null; then HAS_AUTH=1; fi
-    VER=$(grep -E "^BOTSEAT_VERSION=" "$d/.env" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d "\"\047\r")
-    PROJ=$(grep -E "^COMPOSE_PROJECT_NAME=" "$d/.env" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d "\"\047\r")
+    if [ -r "$d/.env" ]; then
+      if grep -qE "^(OUTCOMEGO_AUTH_SECRET|BOTSEAT_AUTH_SECRET)=.+" "$d/.env" 2>/dev/null; then HAS_AUTH=1; fi
+      VER=$(grep -E "^(OUTCOMEGO_VERSION|BOTSEAT_VERSION)=" "$d/.env" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d "\"\047\r")
+      PROJ=$(grep -E "^COMPOSE_PROJECT_NAME=" "$d/.env" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d "\"\047\r")
+    fi
   fi
-  if [ -z "$PROJ" ] && [ -f "$d/installation.json" ]; then
-    PROJ=$(grep -oE "\"projectName\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" "$d/installation.json" 2>/dev/null | head -n1 | sed "s/.*:\"[[:space:]]*//;s/\"$//")
-  fi
-  if [ -z "$VER" ] && [ -f "$d/installation.json" ]; then
-    VER=$(grep -oE "\"version\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" "$d/installation.json" 2>/dev/null | head -n1 | sed "s/.*:\"[[:space:]]*//;s/\"$//")
+  if [ -r "$d/installation.json" ]; then
+    if [ -z "$PROJ" ]; then
+      PROJ=$(grep -oE "\"projectName\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" "$d/installation.json" 2>/dev/null | head -n1 | sed "s/.*:\"[[:space:]]*//;s/\"$//")
+    fi
+    if [ -z "$VER" ]; then
+      VER=$(grep -oE "\"version\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" "$d/installation.json" 2>/dev/null | head -n1 | sed "s/.*:\"[[:space:]]*//;s/\"$//")
+    fi
   fi
   if [ "$HAS_COMPOSE" = "1" ] || [ "$HAS_ENV" = "1" ]; then
     echo "DIR|$d|$PROJ|$VER|$IS_LEGACY|$HAS_AUTH"
@@ -210,6 +227,15 @@ for d in "$CUSTOM_DIR" "$HOME/.botseat" "$HOME/.outcomego" "${{XDG_CONFIG_HOME:-
 done
 docker volume ls --format "VOL|{{{{.Name}}}}" 2>/dev/null || true
 docker ps -a --format "CTR|{{{{.Names}}}}|{{{{.Label \"com.docker.compose.project\"}}}}|{{{{.Label \"com.docker.compose.service\"}}}}|{{{{.Label \"com.docker.compose.project.working_dir\"}}}}|{{{{.State}}}}" 2>/dev/null || true
+for cid in $(docker ps -aq --filter "label=com.docker.compose.service=server" 2>/dev/null); do
+  cproj=$(docker inspect -f "{{{{index .Config.Labels \"com.docker.compose.project\"}}}}" "$cid" 2>/dev/null)
+  [ -n "$cproj" ] || continue
+  cenv=$(docker inspect -f "{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}" "$cid" 2>/dev/null)
+  cver=$(printf "%s\n" "$cenv" | grep -E "^(OUTCOMEGO_VERSION|BOTSEAT_VERSION)=" | head -n1 | cut -d= -f2- | tr -d "\r")
+  cauth=0
+  if printf "%s\n" "$cenv" | grep -qE "^(OUTCOMEGO_AUTH_SECRET|BOTSEAT_AUTH_SECRET)=.+"; then cauth=1; fi
+  echo "CENV|$cproj|$cver|$cauth"
+done
 ' _ {custom_dir_q}"#
     );
 
@@ -228,6 +254,7 @@ pub fn parse_probe_output(
     let mut dir_records: Vec<(String, String, Option<String>, bool, bool)> = Vec::new();
     let mut project_services: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
     let mut project_working_dirs: BTreeMap<String, String> = BTreeMap::new();
+    let mut project_cenv: BTreeMap<String, (Option<String>, bool)> = BTreeMap::new();
 
     for line in stdout.lines() {
         let line = line.trim();
@@ -274,6 +301,22 @@ pub fn parse_probe_output(
                         .push((svc.to_owned(), state.eq_ignore_ascii_case("running")));
                 }
             }
+        } else if let Some(rest) = line.strip_prefix("CENV|") {
+            let parts: Vec<&str> = rest.split('|').collect();
+            if parts.len() >= 3 {
+                let proj = parts[0].trim();
+                let ver = parts[1].trim();
+                let has_auth = parts[2].trim() == "1";
+                if !proj.is_empty() {
+                    let entry = project_cenv
+                        .entry(proj.to_owned())
+                        .or_insert_with(|| (None, false));
+                    if entry.0.is_none() && !ver.is_empty() {
+                        entry.0 = Some(ver.to_owned());
+                    }
+                    entry.1 |= has_auth;
+                }
+            }
         } else if let Some(rest) = line.strip_prefix("DIR|") {
             let parts: Vec<&str> = rest.split('|').collect();
             if parts.len() >= 5 {
@@ -291,15 +334,11 @@ pub fn parse_probe_output(
         }
     }
 
-    // Identify every Compose project that owns a legacy `botseat_postgres` volume.
+    // Identify every Compose project that owns a legacy `outcomego_postgres` or `botseat_postgres` volume.
     let mut legacy_projects: BTreeSet<String> = BTreeSet::new();
     for vol in &all_volumes {
-        if vol == "botseat_postgres" {
-            legacy_projects.insert("botseat".to_owned());
-        } else if let Some(prefix) = vol.strip_suffix("_botseat_postgres")
-            && !prefix.is_empty()
-        {
-            legacy_projects.insert(prefix.to_owned());
+        if let Some(proj) = legacy_postgres_volume_project(vol) {
+            legacy_projects.insert(proj);
         }
     }
 
@@ -320,20 +359,16 @@ pub fn parse_probe_output(
             "botseat".to_owned()
         };
         let has_pg_vol = legacy_projects.contains(&proj)
-            || all_volumes.iter().any(|v| {
-                v == &format!("{proj}_botseat_postgres")
-                    || (proj == "botseat" && v == "botseat_postgres")
-            });
+            || all_volumes
+                .iter()
+                .any(|v| legacy_postgres_volume_project(v).as_deref() == Some(proj.as_str()));
         // Skip BotSeat v2 installations that only have `botseat_worker_pg` and no legacy compose/volume.
         if !is_legacy && !has_pg_vol {
             continue;
         }
         let matching_vols: Vec<String> = all_volumes
             .iter()
-            .filter(|v| {
-                v.starts_with(&format!("{proj}_botseat_"))
-                    || (proj == "botseat" && v.starts_with("botseat_"))
-            })
+            .filter(|v| volume_matches_legacy_project(v, &proj))
             .cloned()
             .collect();
         let running_services: Vec<String> = project_services
@@ -342,6 +377,9 @@ pub fn parse_probe_output(
             .flatten()
             .filter_map(|(s, running)| if *running { Some(s.clone()) } else { None })
             .collect();
+        let (cenv_ver, cenv_auth) = project_cenv.get(&proj).cloned().unwrap_or((None, false));
+        let resolved_ver = ver.or(cenv_ver);
+        let resolved_auth = has_auth || cenv_auth;
 
         seen_projects.insert(proj.clone());
         let id = match ssh_host {
@@ -358,28 +396,25 @@ pub fn parse_probe_output(
             label,
             install_dir: Some(dir),
             compose_project: proj,
-            version: ver,
+            version: resolved_ver,
             running: !running_services.is_empty(),
             running_services,
             volumes: matching_vols,
             has_postgres_volume: has_pg_vol,
-            has_env_secrets: has_auth,
+            has_env_secrets: resolved_auth,
             ssh_host: ssh_host.map(ToOwned::to_owned),
         });
     }
 
-    // Also surface any Docker Compose project that has a `*_botseat_postgres` volume even if its
-    // directory is outside standard `~/.botseat` / `~/.outcomego` paths!
+    // Also surface any Docker Compose project that has a legacy `*_outcomego_postgres` /
+    // `*_botseat_postgres` volume even if its directory is outside standard paths.
     for proj in legacy_projects {
         if seen_projects.contains(&proj) {
             continue;
         }
         let matching_vols: Vec<String> = all_volumes
             .iter()
-            .filter(|v| {
-                v.starts_with(&format!("{proj}_botseat_"))
-                    || (proj == "botseat" && v.starts_with("botseat_"))
-            })
+            .filter(|v| volume_matches_legacy_project(v, &proj))
             .cloned()
             .collect();
         let running_services: Vec<String> = project_services
@@ -389,6 +424,7 @@ pub fn parse_probe_output(
             .filter_map(|(s, running)| if *running { Some(s.clone()) } else { None })
             .collect();
         let working_dir = project_working_dirs.get(&proj).cloned();
+        let (cenv_ver, cenv_auth) = project_cenv.get(&proj).cloned().unwrap_or((None, false));
         let id = match ssh_host {
             Some(h) => format!("ssh:{h}:{proj}"),
             None => format!("local:{proj}"),
@@ -405,12 +441,12 @@ pub fn parse_probe_output(
             label,
             install_dir: working_dir,
             compose_project: proj,
-            version: None,
+            version: cenv_ver,
             running: !running_services.is_empty(),
             running_services,
             volumes: matching_vols,
             has_postgres_volume: true,
-            has_env_secrets: false,
+            has_env_secrets: cenv_auth,
             ssh_host: ssh_host.map(ToOwned::to_owned),
         });
     }
@@ -631,6 +667,59 @@ exit 1
     })
 }
 
+/// Best-effort probe of approximate byte sizes for remote Docker volumes (or subdirectories) in a
+/// single lightweight SSH call so `pull_files` can display accurate progress percentages.
+pub fn probe_remote_volume_sizes(
+    spec: &SshConnectionSpec,
+    targets: &[(&str, Option<&str>)],
+) -> BTreeMap<String, u64> {
+    if targets.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut mount_args = String::new();
+    let mut du_cmds = String::new();
+    for (idx, (vol, sub)) in targets.iter().enumerate() {
+        let mount_spec = format!("{vol}:/v{idx}:ro");
+        mount_args.push_str(" -v ");
+        mount_args.push_str(&shell_quote(&mount_spec));
+        let target_path = match sub.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sp) => format!("/v{idx}/{}", sp.trim_start_matches('/')),
+            None => format!("/v{idx}"),
+        };
+        let path_q = shell_quote(&target_path);
+        du_cmds.push_str(&format!(
+            "if [ -d {path_q} ]; then kb=$(du -sk {path_q} 2>/dev/null | awk '{{print $1}}'); echo \"SZ|{idx}|${{kb:-0}}\"; fi; "
+        ));
+    }
+    let du_cmds_q = shell_quote(&du_cmds);
+    let remote_cmd = format!(
+        r#"sh -c '
+IMG=""
+for cand in alpine:3.22 alpine:latest postgres:17-alpine busybox:latest; do
+  if docker image inspect "$cand" >/dev/null 2>&1; then IMG="$cand"; break; fi
+done
+if [ -z "$IMG" ]; then
+  IMG=$(docker images --format "{{{{.Repository}}}}:{{{{.Tag}}}}" | grep -E "alpine|postgres" | head -n1)
+fi
+if [ -z "$IMG" ]; then exit 0; fi
+docker run --rm{mount_args} --entrypoint sh "$IMG" -c {du_cmds_q}
+'"#
+    );
+    let mut out_map = BTreeMap::new();
+    if let Ok(text) = run_ssh_text(spec, &remote_cmd) {
+        for line in text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("SZ|")
+                && let Some((idx_s, kb_s)) = rest.split_once('|')
+                && let (Ok(idx), Ok(kb)) = (idx_s.parse::<usize>(), kb_s.trim().parse::<u64>())
+                && let Some((vol, _)) = targets.get(idx)
+            {
+                out_map.insert((*vol).to_owned(), kb.saturating_mul(1024));
+            }
+        }
+    }
+    out_map
+}
+
 /// Stream a Docker volume (or subdirectory inside it) from the remote host over SSH as a tar.gz
 /// archive and safely unpack it into `dst_dir`. Uses an already-cached local Alpine/Postgres image
 /// on the remote host so zero external pulls are required.
@@ -639,6 +728,18 @@ pub fn pull_remote_volume_to_dir(
     volume_name: &str,
     sub_path: Option<&str>,
     dst_dir: &Path,
+) -> CliResult<u64> {
+    pull_remote_volume_to_dir_with_progress(spec, volume_name, sub_path, dst_dir, |_, _| {})
+}
+
+/// Same as `pull_remote_volume_to_dir`, invoking `on_progress(files_unpacked, bytes_unpacked)`
+/// periodically as entries stream out of SSH.
+pub fn pull_remote_volume_to_dir_with_progress<F: FnMut(u64, u64)>(
+    spec: &SshConnectionSpec,
+    volume_name: &str,
+    sub_path: Option<&str>,
+    dst_dir: &Path,
+    on_progress: F,
 ) -> CliResult<u64> {
     let vol_q = shell_quote(volume_name);
     let sub_expr = match sub_path.map(str::trim).filter(|s| !s.is_empty()) {
@@ -663,8 +764,51 @@ docker run --rm -v "$VOL:/src:ro" --entrypoint sh "$IMG" -c "if [ -d \"\$1\" ]; 
 ' _ {vol_q} {sub_q}"#
     );
 
-    let tar_gz_bytes = run_ssh_bytes(spec, &cmd)?;
-    crate::migrate_source::unpack_tar_gz_bytes_safely(&tar_gz_bytes, dst_dir)
+    let (mut ssh_cmd, _guard) = build_ssh_command(spec, &[])?;
+    ssh_cmd.arg(&cmd);
+    ssh_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = ssh_cmd.spawn().map_err(|e| {
+        CliError::unknown(format!(
+            "Failed to launch system `ssh` client (ensure OpenSSH is installed): {e}"
+        ))
+    })?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| CliError::unknown("Failed to capture SSH volume stream stdout"))?;
+    let stderr = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let unpack_res = crate::migrate_source::unpack_tar_gz_reader_safely_with_progress(
+        stdout,
+        dst_dir,
+        on_progress,
+    );
+    let status = child
+        .wait()
+        .map_err(|e| CliError::unknown(format!("Failed waiting for SSH volume stream: {e}")))?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        let trimmed = stderr_text.trim();
+        if !trimmed.is_empty() {
+            return Err(classify_ssh_error(trimmed));
+        }
+        return unpack_res.and_then(|_| {
+            Err(CliError::unknown(format!(
+                "Remote SSH volume pull for '{volume_name}' exited with status {status}"
+            )))
+        });
+    }
+    unpack_res
 }
 
 #[cfg(test)]
@@ -727,5 +871,58 @@ CTR|customog-postgres-1|customog|postgres|/srv/custom-og|exited
             remote_dir: None,
         };
         assert!(empty_pw.validate().is_err());
+    }
+
+    #[test]
+    fn parses_outcomego_prefixed_volumes_and_container_env_fallback_skipping_v2() {
+        let sample = r#"
+DOCKER_OK=1
+DIR|/home/ubuntu/.botseat|botseat|0.1.0-beta.7|0|1
+DIR|/home/ubuntu/outcomego|||0|0
+VOL|botseat_botseat_worker_pg
+VOL|botseat_botseat_assets
+VOL|outcomego_outcomego_postgres
+VOL|outcomego_outcomego_assets
+VOL|outcomego_outcomego_agent_data
+VOL|outcomego_outcomego_computer_home
+VOL|outcomego_outcomego_workspace
+CTR|botseat-worker-1|botseat|worker|/home/ubuntu/.botseat|running
+CTR|outcomego-server-1|outcomego|server|/home/ubuntu/outcomego|running
+CTR|outcomego-postgres-1|outcomego|postgres|/home/ubuntu/outcomego|running
+CENV|outcomego|0.10.2|1
+"#;
+        let resp =
+            parse_probe_output(sample, SourceTransportKind::Ssh, Some("10.255.0.45")).unwrap();
+        assert!(resp.warnings.is_empty());
+        assert_eq!(resp.instances.len(), 1);
+
+        let inst = &resp.instances[0];
+        assert_eq!(inst.compose_project, "outcomego");
+        assert_eq!(inst.install_dir.as_deref(), Some("/home/ubuntu/outcomego"));
+        assert_eq!(inst.version.as_deref(), Some("0.10.2"));
+        assert!(inst.running);
+        assert!(inst.has_postgres_volume);
+        assert!(inst.has_env_secrets);
+        assert_eq!(inst.volumes.len(), 5);
+    }
+
+    #[test]
+    fn build_ssh_command_rejects_missing_private_key_with_clear_error() {
+        let spec = SshConnectionSpec {
+            host: "10.255.0.45".to_owned(),
+            port: 22,
+            username: "ubuntu".to_owned(),
+            auth: SshAuthSpec::Key {
+                key_path: "~/.ssh/definitely_missing_botseat_test_key_99999".to_owned(),
+                passphrase: None,
+            },
+            remote_dir: None,
+        };
+        let err = match build_ssh_command(&spec, &[]) {
+            Err(e) => e,
+            Ok(_) => panic!("expected missing private key to fail"),
+        };
+        assert!(err.message.contains("SSH private key file not found"));
+        assert_eq!(err.field.as_deref(), Some("keyPath"));
     }
 }
