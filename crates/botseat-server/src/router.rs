@@ -284,6 +284,8 @@ pub fn build_api_router(state: AppState) -> Router {
     let router = crate::voice::mount_voice_routes(router);
     // Outcome delivery, decision inbox, human work, reviews, recovery & Materials Space (`Spec 006`)
     let router = outcome::mount_outcome_routes(router);
+    // Storage usage summary and targeted cleanup (`Spec 022`)
+    let router = crate::storage::mount_storage_routes(router);
     let cors_config = state.config.clone();
     let cors_layer = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(
