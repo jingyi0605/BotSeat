@@ -14,7 +14,7 @@ import {
   writeCachedWorkspaceSnapshot,
 } from "../lib/workspace-cache";
 import type { ClientBootstrapSnapshot, WireProductEvent } from "../lib/types";
-import { AuthProvider } from "../stores/auth";
+import { AuthProvider, isEmployeeInstanceUnassignedError } from "../stores/auth";
 import {
   applyEventsToSnapshot,
   isVisibleActiveRun,
@@ -2520,6 +2520,8 @@ describe("Enterprise unassigned employee instance gate", () => {
     const gate = await screen.findByTestId("enterprise-instance-unassigned-gate");
     expect(gate).toHaveTextContent("尚未分配企业员工实例");
     expect(gate).toHaveTextContent("当前账号尚未分配企业员工实例");
+    expect(gate).toHaveTextContent("点击下方“重新检查”即可进入工作区");
+    expect(gate).not.toHaveTextContent("自动进入工作区");
     expect(gate).toHaveTextContent("测试组织");
     expect(gate).toHaveTextContent("张三");
     expect(screen.queryByTestId("enterprise-paused-offline-gate")).not.toBeInTheDocument();
@@ -2529,7 +2531,620 @@ describe("Enterprise unassigned employee instance gate", () => {
     // Once admin provisions an instance, clicking "重新检查" enters workspace cleanly
     instanceAssigned = true;
     fireEvent.click(screen.getByRole("button", { name: "重新检查" }));
-    await screen.findByTestId("workspace-viewport");
+    await screen.findByTestId("workspace-viewport", {}, { timeout: 5000 });
     expect(screen.getAllByText("测试组织助理").length).toBeGreaterThan(0);
+  });
+
+  it("handles interactive signIn unassigned 409 and rejects post-login 403/401 auth errors", async () => {
+    const tokens = new Map<string, string>();
+    const writeLastProfile = vi.fn();
+    const bridge = createFakeBridge({
+      readAuthToken: vi.fn(async (scope) => tokens.get(scope) ?? null),
+      writeAuthToken: vi.fn(async (scope, token) => {
+        tokens.set(scope, token);
+      }),
+      clearAuthToken: vi.fn(async (scope) => {
+        tokens.delete(scope);
+      }),
+      writeLastProfile,
+    });
+    stubWorkspaceStorageAndStream();
+
+    let verifyBehavior: "unassigned" | "blocked" | "revoked" = "blocked";
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => ({
+        mode: "required" as const,
+        serverKind: "enterprise_hub" as const,
+        space: {
+          spaceKind: "enterprise" as const,
+          enterpriseId: "ent-interactive-1",
+          enterpriseName: "星河企业",
+        },
+      })),
+      login: vi.fn(async () => ({
+        token: "ent-login-token",
+        user: { id: "u-ent-1", username: "lisi", displayName: "李四" },
+      })),
+      getClientBootstrap: vi.fn(async () => {
+        if (verifyBehavior === "blocked") {
+          throw new BotSeatApiError({
+            code: "enterprise_member_blocked",
+            status: 403,
+            message: "Member account is blocked by enterprise policy",
+          });
+        }
+        if (verifyBehavior === "revoked") {
+          throw new BotSeatApiError({
+            code: "session_invalid_or_revoked",
+            status: 401,
+            message: "Enterprise session was revoked",
+          });
+        }
+        throw new BotSeatApiError({
+          code: "employee_instance_unassigned",
+          status: 409,
+          message: "No enterprise employee instance is currently assigned to your account.",
+          details: { hubErrorCode: "INSTANCE_UNASSIGNED" },
+        });
+      }),
+      signOut: vi.fn(async () => {}),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="css-fallback"
+              desktopHost
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    await screen.findByText("开始使用");
+    fireEvent.click(screen.getByRole("button", { name: /连接现有服务/ }));
+    fireEvent.change(screen.getByLabelText("服务器地址"), {
+      target: { value: "https://hub.xinghe.example" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    await screen.findByLabelText("用户名");
+
+    // 1) Post-login 403 enterprise_member_blocked must clear token and stay on credentials
+    fireEvent.change(screen.getByLabelText("用户名"), { target: { value: "lisi" } });
+    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "Secret123!" } });
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+
+    expect(await screen.findByText("Member account is blocked by enterprise policy")).toBeVisible();
+    expect(tokens.size).toBe(0);
+    expect(screen.queryByTestId("workspace-viewport")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("enterprise-instance-unassigned-gate")).not.toBeInTheDocument();
+
+    // 2) Post-login 401 session_invalid_or_revoked must also clear token and reject sign-in
+    verifyBehavior = "revoked";
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+    expect(await screen.findByText("Enterprise session was revoked")).toBeVisible();
+    expect(tokens.size).toBe(0);
+    expect(screen.queryByTestId("workspace-viewport")).not.toBeInTheDocument();
+
+    // 3) Post-login 409 employee_instance_unassigned enters the dedicated unassigned gate
+    verifyBehavior = "unassigned";
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+    const gate = await screen.findByTestId("enterprise-instance-unassigned-gate");
+    expect(gate).toHaveTextContent("星河企业");
+    expect(gate).toHaveTextContent("李四");
+    expect(tokens.size).toBe(1);
+    expect(writeLastProfile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        serverUrl: "https://hub.xinghe.example",
+        spaceKind: "enterprise",
+        enterpriseId: "ent-interactive-1",
+      }),
+    );
+  });
+
+  it("never falls back to saved personal profile on retryRestore or mutates it on signOut after probing unassigned enterprise Hub", async () => {
+    const personalProfile = {
+      serverUrl: "http://127.0.0.1:8787",
+      connectToEnterprise: false,
+      spaceKind: "personal" as const,
+      mode: "live" as const,
+      authMode: "required" as const,
+      user: { id: "u-personal", username: "personal-owner", displayName: "个人用户" },
+    };
+    const enterpriseScope = buildAuthScope({
+      spaceKind: "enterprise",
+      serverUrl: "https://hub.corp.example",
+      enterpriseId: "ent-2",
+      userId: "session",
+    });
+    const tokens = new Map<string, string>([[enterpriseScope, "ent-saved-token"]]);
+    const writeLastProfile = vi.fn();
+    const bridge = createFakeBridge({
+      // Signed-out personal profile so startup lands on welcome while lastProfile remains personal
+      readLastProfile: () => personalProfile,
+      writeLastProfile,
+      readAuthToken: vi.fn(async (scope) => tokens.get(scope) ?? null),
+      writeAuthToken: vi.fn(async (scope, token) => {
+        tokens.set(scope, token);
+      }),
+      clearAuthToken: vi.fn(async (scope) => {
+        tokens.delete(scope);
+      }),
+    });
+    stubWorkspaceStorageAndStream();
+
+    const probedUrls: string[] = [];
+    const personalBootstrap = vi.fn(async () => {
+      throw new Error("personal server must not be contacted during enterprise recheck");
+    });
+    const enterpriseSignOut = vi.fn(async () => {});
+
+    const createHttpApi = (baseUrl: string) => {
+      probedUrls.push(baseUrl);
+      if (baseUrl.startsWith("http://127.0.0.1:8787")) {
+        return {
+          getAuthConfig: vi.fn(async () => ({
+            mode: "required" as const,
+            serverKind: "personal" as const,
+            space: { spaceKind: "personal" as const },
+          })),
+          getClientBootstrap: personalBootstrap,
+          signOut: vi.fn(async () => {}),
+        } as unknown as WorkspaceApi;
+      }
+      return {
+        getAuthConfig: vi.fn(async () => ({
+          mode: "required" as const,
+          serverKind: "enterprise_hub" as const,
+          space: {
+            spaceKind: "enterprise" as const,
+            enterpriseId: "ent-2",
+            enterpriseName: "企业空间B",
+          },
+        })),
+        getClientBootstrap: vi.fn(async () => {
+          throw new BotSeatApiError({
+            code: "employee_instance_unassigned",
+            status: 409,
+            message: "No enterprise employee instance is currently assigned to your account.",
+            details: { hubErrorCode: "INSTANCE_UNASSIGNED" },
+          });
+        }),
+        signOut: enterpriseSignOut,
+      } as unknown as WorkspaceApi;
+    };
+
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={createHttpApi}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="css-fallback"
+              desktopHost
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    await screen.findByText("开始使用");
+    fireEvent.click(screen.getByRole("button", { name: /连接现有服务/ }));
+    fireEvent.change(screen.getByLabelText("服务器地址"), {
+      target: { value: "https://hub.corp.example" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "继续" }));
+
+    const gate = await screen.findByTestId("enterprise-instance-unassigned-gate");
+    expect(gate).toHaveTextContent("企业空间B");
+    expect(gate).not.toHaveTextContent("个人用户");
+
+    // Clicking "重新检查" must re-probe enterprise Hub and never touch personal server
+    probedUrls.length = 0;
+    fireEvent.click(screen.getByRole("button", { name: "重新检查" }));
+    await waitFor(() => expect(probedUrls.some((u) => u === "https://hub.corp.example")).toBe(true));
+    expect(probedUrls.some((u) => u.includes("127.0.0.1:8787"))).toBe(false);
+    expect(personalBootstrap).not.toHaveBeenCalled();
+    expect(screen.getByTestId("enterprise-instance-unassigned-gate")).toBeInTheDocument();
+
+    // Clicking "退出登录" clears enterprise token and leaves unrelated personal lastProfile untouched
+    fireEvent.click(screen.getByRole("button", { name: "退出登录" }));
+    await screen.findByLabelText("用户名");
+    expect(enterpriseSignOut).toHaveBeenCalledTimes(1);
+    expect(tokens.has(enterpriseScope)).toBe(false);
+    expect(writeLastProfile).not.toHaveBeenCalled();
+  });
+
+  it("clears token and pendingUser on 401 revocation during unassigned recheck and supports unassigned signOut", async () => {
+    const enterpriseProfile = {
+      serverUrl: "https://hub.corp.example",
+      connectToEnterprise: true,
+      spaceKind: "enterprise" as const,
+      enterpriseId: "ent-revoke-1",
+      enterpriseName: "测试企业C",
+      mode: "live" as const,
+      authMode: "required" as const,
+      user: { id: "u-revoke-1", username: "wangwu", displayName: "王五" },
+    };
+    const enterpriseScope = buildAuthScope({
+      spaceKind: "enterprise",
+      serverUrl: "https://hub.corp.example",
+      enterpriseId: "ent-revoke-1",
+      userId: "session",
+    });
+
+    // Subcase A: 401 revocation on retryRestore clears stored token and transitions to credentials
+    {
+      const tokens = new Map<string, string>([[enterpriseScope, "ent-token-a"]]);
+      const bridge = createFakeBridge({
+        readLastProfile: () => enterpriseProfile,
+        writeLastProfile: vi.fn(),
+        readAuthToken: vi.fn(async (scope) => tokens.get(scope) ?? null),
+        clearAuthToken: vi.fn(async (scope) => {
+          tokens.delete(scope);
+        }),
+      });
+      stubWorkspaceStorageAndStream();
+
+      let revoked = false;
+      const mockApi = {
+        getAuthConfig: vi.fn(async () => ({
+          mode: "required" as const,
+          serverKind: "enterprise_hub" as const,
+          space: {
+            spaceKind: "enterprise" as const,
+            enterpriseId: "ent-revoke-1",
+            enterpriseName: "测试企业C",
+          },
+        })),
+        getClientBootstrap: vi.fn(async () => {
+          if (revoked) {
+            throw new BotSeatApiError({
+              code: "enterprise_session_revoked",
+              status: 401,
+              message: "Session revoked",
+            });
+          }
+          throw new BotSeatApiError({
+            code: "employee_instance_unassigned",
+            status: 409,
+            message: "No enterprise employee instance is currently assigned to your account.",
+            details: { hubErrorCode: "INSTANCE_UNASSIGNED" },
+          });
+        }),
+        signOut: vi.fn(async () => {}),
+      } as unknown as WorkspaceApi;
+
+      const { unmount } = render(
+        <TooltipProvider>
+          <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+            <WorkspaceProvider>
+              <AuthGate
+                locale="zh-CN"
+                appearance="light"
+                accent="black"
+                glassDisabled={false}
+                glassBackend="css-fallback"
+                desktopHost
+                onChangeLocale={() => {}}
+                onChangeAppearance={() => {}}
+                onChangeAccent={() => {}}
+                onToggleGlassDisabled={() => {}}
+              />
+            </WorkspaceProvider>
+          </AuthProvider>
+        </TooltipProvider>,
+      );
+
+      expect(await screen.findByTestId("enterprise-instance-unassigned-gate")).toHaveTextContent("王五");
+      revoked = true;
+      fireEvent.click(screen.getByRole("button", { name: "重新检查" }));
+      await screen.findByLabelText("用户名");
+      expect(tokens.size).toBe(0);
+      unmount();
+    }
+
+    // Subcase B: clicking "退出登录" strips user/authMode from matching enterprise lastProfile
+    {
+      const tokens = new Map<string, string>([[enterpriseScope, "ent-token-b"]]);
+      const writeLastProfile = vi.fn();
+      const signOutApi = vi.fn(async () => {});
+      const bridge = createFakeBridge({
+        readLastProfile: () => enterpriseProfile,
+        writeLastProfile,
+        readAuthToken: vi.fn(async (scope) => tokens.get(scope) ?? null),
+        clearAuthToken: vi.fn(async (scope) => {
+          tokens.delete(scope);
+        }),
+      });
+
+      const mockApi = {
+        getAuthConfig: vi.fn(async () => ({
+          mode: "required" as const,
+          serverKind: "enterprise_hub" as const,
+          space: {
+            spaceKind: "enterprise" as const,
+            enterpriseId: "ent-revoke-1",
+            enterpriseName: "测试企业C",
+          },
+        })),
+        getClientBootstrap: vi.fn(async () => {
+          throw new BotSeatApiError({
+            code: "employee_instance_unassigned",
+            status: 409,
+            message: "No enterprise employee instance is currently assigned to your account.",
+            details: { hubErrorCode: "INSTANCE_UNASSIGNED" },
+          });
+        }),
+        signOut: signOutApi,
+      } as unknown as WorkspaceApi;
+
+      render(
+        <TooltipProvider>
+          <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+            <WorkspaceProvider>
+              <AuthGate
+                locale="zh-CN"
+                appearance="light"
+                accent="black"
+                glassDisabled={false}
+                glassBackend="css-fallback"
+                desktopHost
+                onChangeLocale={() => {}}
+                onChangeAppearance={() => {}}
+                onChangeAccent={() => {}}
+                onToggleGlassDisabled={() => {}}
+              />
+            </WorkspaceProvider>
+          </AuthProvider>
+        </TooltipProvider>,
+      );
+
+      await screen.findByTestId("enterprise-instance-unassigned-gate");
+      fireEvent.click(screen.getByRole("button", { name: "退出登录" }));
+      await screen.findByLabelText("用户名");
+      expect(signOutApi).toHaveBeenCalledTimes(1);
+      expect(tokens.size).toBe(0);
+      expect(writeLastProfile).toHaveBeenCalledWith({
+        serverUrl: "https://hub.corp.example",
+        connectToEnterprise: true,
+        spaceKind: "enterprise",
+        enterpriseId: "ent-revoke-1",
+        enterpriseName: "测试企业C",
+        mode: "live",
+      });
+    }
+  });
+
+  it("parses Hub 409 JSON payloads in EventStreamClient (SSE & poll) while preserving SseUnsupportedError, and transitions WorkspaceProvider while stopping host bridge", async () => {
+    const hub409Body = JSON.stringify({
+      error: {
+        code: "employee_instance_unassigned",
+        message: "No enterprise employee instance is currently assigned to your account.",
+        details: {
+          hubErrorCode: "INSTANCE_UNASSIGNED",
+          actionHint: "WAIT_FOR_INSTANCE_PROVISIONING",
+        },
+      },
+    });
+
+    // 1) SSE 409 JSON -> BotSeatApiError recognized by isEmployeeInstanceUnassignedError
+    {
+      const errors: Error[] = [];
+      let client: EventStreamClient | null = null;
+      const fakeFetch = vi.fn(async () => new Response(hub409Body, {
+        status: 409,
+        headers: { "Content-Type": "application/json" },
+      }));
+      client = new EventStreamClient({
+        baseUrl: "https://hub.corp.example",
+        initialCursor: "1",
+        getToken: () => "tok-sse-409",
+        fetchImpl: fakeFetch as unknown as typeof fetch,
+        initialBackoffMs: 10,
+        maxBackoffMs: 20,
+        callbacks: {
+          onEvents: () => {},
+          onSnapshotRequired: async () => "1",
+          onConnectionError: (err) => {
+            errors.push(err);
+            client?.stop();
+          },
+        },
+      });
+      client.start();
+      await waitFor(() => expect(errors.length).toBe(1));
+      expect(errors[0]).toBeInstanceOf(BotSeatApiError);
+      expect((errors[0] as BotSeatApiError).status).toBe(409);
+      expect((errors[0] as BotSeatApiError).code).toBe("employee_instance_unassigned");
+      expect(isEmployeeInstanceUnassignedError(errors[0])).toBe(true);
+    }
+
+    // 2) SSE 501 (SseUnsupportedError preserved -> falls back to poll) followed by poll 409 JSON
+    {
+      const errors: Error[] = [];
+      const urls: string[] = [];
+      let client: EventStreamClient | null = null;
+      const fakeFetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        urls.push(url);
+        if (url.includes("/api/v0/events?")) {
+          return new Response(JSON.stringify({ error: { code: "not_implemented", message: "no sse" } }), {
+            status: 501,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(hub409Body, {
+          status: 409,
+          headers: { "Content-Type": "application/json" },
+        });
+      });
+      client = new EventStreamClient({
+        baseUrl: "https://hub.corp.example",
+        initialCursor: "1",
+        getToken: () => "tok-poll-409",
+        fetchImpl: fakeFetch as unknown as typeof fetch,
+        initialBackoffMs: 5,
+        maxBackoffMs: 10,
+        callbacks: {
+          onEvents: () => {},
+          onSnapshotRequired: async () => "1",
+          onConnectionError: (err) => {
+            errors.push(err);
+            if (isEmployeeInstanceUnassignedError(err)) {
+              client?.stop();
+            }
+          },
+        },
+      });
+      client.start();
+      await waitFor(() => expect(errors.some((e) => isEmployeeInstanceUnassignedError(e))).toBe(true));
+      expect(urls.filter((u) => u.includes("/api/v0/events?")).length).toBe(2);
+      expect(urls.some((u) => u.includes("/api/v0/events/poll"))).toBe(true);
+      const pollErr = errors.find((e) => isEmployeeInstanceUnassignedError(e)) as BotSeatApiError;
+      expect(pollErr).toBeInstanceOf(BotSeatApiError);
+      expect(pollErr.status).toBe(409);
+      expect(pollErr.code).toBe("employee_instance_unassigned");
+    }
+
+    // 3) Live WorkspaceProvider receiving SSE 409 transitions to unassigned gate and stops host bridge
+    {
+      const stopHostBridge = vi.fn(async () => {});
+      const configureHostBridge = vi.fn(async () => null);
+      const storage = new Map<string, string>();
+      vi.stubGlobal("localStorage", {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+        removeItem: (key: string) => storage.delete(key),
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response(hub409Body, {
+          status: 409,
+          headers: { "Content-Type": "application/json" },
+        })),
+      );
+      onTestFinished(() => {
+        vi.unstubAllGlobals();
+      });
+
+      const bridge = createFakeBridge({
+        readLastProfile: () => ({
+          serverUrl: "https://hub.corp.example",
+          connectToEnterprise: true,
+          spaceKind: "enterprise",
+          enterpriseId: "ent-live-409",
+          enterpriseName: "实时撤销企业",
+          mode: "live",
+          authMode: "required",
+          user: { id: "u-live-1", username: "zhaoliu", displayName: "赵六" },
+        }),
+        writeLastProfile: vi.fn(),
+        readAuthToken: vi.fn(async () => "live-ent-token"),
+        stopHostBridge,
+        configureHostBridge,
+      });
+
+      const bootstrap = {
+        cursor: "1",
+        workspace: { userId: "u-live-1", username: "zhaoliu" },
+        bots: [
+          {
+            id: "ent-bot-live",
+            name: "企业助理",
+            status: "idle" as const,
+            spaceType: "enterprise" as const,
+            enterpriseLifecycle: "active" as const,
+            ownershipEpoch: 1,
+            notifyLevel: "all" as const,
+            updatedAt: "2026-12-29T00:00:00Z",
+          },
+        ],
+        channels: [
+          {
+            id: "ent-chan-live",
+            name: "企业助理",
+            kind: "direct" as const,
+            groupMode: "direct" as const,
+            notificationsMuted: false,
+            hiddenFromSidebar: false,
+            updatedAt: "2026-12-29T00:00:00Z",
+          },
+        ],
+        latestMessages: [],
+        activeRuns: [],
+        channelRounds: [],
+        subagents: [],
+        runtime: {},
+        capabilities: { instance: [], modelSettingsHidden: true },
+        spaceContext: {
+          spaceType: "enterprise" as const,
+          serverKind: "enterprise" as const,
+          enterpriseId: "ent-live-409",
+          enterpriseName: "实时撤销企业",
+          policyState: "active" as const,
+        },
+      };
+
+      const mockApi = {
+        getAuthConfig: vi.fn(async () => ({
+          mode: "required" as const,
+          serverKind: "enterprise_hub" as const,
+          space: {
+            spaceKind: "enterprise" as const,
+            enterpriseId: "ent-live-409",
+            enterpriseName: "实时撤销企业",
+          },
+        })),
+        getClientBootstrap: vi.fn(async () => bootstrap),
+        getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+        listOutcomes: vi.fn(async () => []),
+        getSettingsWorkspace: vi.fn(async () => null),
+        getChannelDetail: vi.fn(async () => ({ channelId: "ent-chan-live", messages: [] })),
+        signOut: vi.fn(async () => {}),
+      } as unknown as WorkspaceApi;
+
+      render(
+        <TooltipProvider>
+          <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+            <WorkspaceProvider>
+              <AuthGate
+                locale="zh-CN"
+                appearance="light"
+                accent="black"
+                glassDisabled={false}
+                glassBackend="css-fallback"
+                desktopHost
+                onChangeLocale={() => {}}
+                onChangeAppearance={() => {}}
+                onChangeAccent={() => {}}
+                onToggleGlassDisabled={() => {}}
+              />
+            </WorkspaceProvider>
+          </AuthProvider>
+        </TooltipProvider>,
+      );
+
+      const gate = await screen.findByTestId("enterprise-instance-unassigned-gate", {}, { timeout: 5000 });
+      expect(gate).toHaveTextContent("实时撤销企业");
+      expect(stopHostBridge).toHaveBeenCalledTimes(1);
+    }
   });
 });

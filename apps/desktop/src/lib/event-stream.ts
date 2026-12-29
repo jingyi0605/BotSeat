@@ -1,3 +1,4 @@
+import { BotSeatApiError } from "./api-client";
 import type { WireProductEvent } from "./types";
 
 export type StreamTransport = "sse" | "poll" | "disconnected";
@@ -38,6 +39,46 @@ class SseUnsupportedError extends Error {
 
 function isSseUnsupportedStatus(status: number): boolean {
   return status === 404 || status === 405 || status === 406 || status === 501;
+}
+
+async function parseStreamHttpError(
+  response: Response,
+  fallbackMessage: string,
+): Promise<Error> {
+  let text = "";
+  try {
+    text = await response.text();
+  } catch {
+    text = "";
+  }
+  if (text) {
+    try {
+      const parsed = JSON.parse(text) as {
+        error?: { code?: unknown; message?: unknown; details?: unknown };
+      };
+      const errObj =
+        parsed && typeof parsed === "object" && parsed.error && typeof parsed.error === "object"
+          ? parsed.error
+          : null;
+      if (errObj && (typeof errObj.code === "string" || typeof errObj.message === "string")) {
+        return new BotSeatApiError({
+          code:
+            typeof errObj.code === "string" && errObj.code.trim()
+              ? errObj.code
+              : `http_${response.status}`,
+          message:
+            typeof errObj.message === "string" && errObj.message.trim()
+              ? errObj.message
+              : fallbackMessage,
+          status: response.status,
+          details: errObj.details,
+        });
+      }
+    } catch {
+      // Fall back to generic Error when the response body is not JSON.
+    }
+  }
+  return new Error(fallbackMessage);
 }
 
 function createLinkedAbortController(parent: AbortSignal): {
@@ -326,15 +367,18 @@ export class EventStreamClient {
       return;
     }
     if (!response.ok) {
-      cleanup();
-      if (this.attemptController === attempt) {
-        this.attemptController = null;
-      }
       const msg = `SSE stream unavailable (${response.status})`;
-      if (isSseUnsupportedStatus(response.status)) {
-        throw new SseUnsupportedError(msg);
+      try {
+        if (isSseUnsupportedStatus(response.status)) {
+          throw new SseUnsupportedError(msg);
+        }
+        throw await parseStreamHttpError(response, msg);
+      } finally {
+        cleanup();
+        if (this.attemptController === attempt) {
+          this.attemptController = null;
+        }
       }
-      throw new Error(msg);
     }
     if (!response.body) {
       cleanup();
@@ -460,7 +504,7 @@ export class EventStreamClient {
         return;
       }
       if (!response.ok) {
-        throw new Error(`Long-poll failed (${response.status})`);
+        throw await parseStreamHttpError(response, `Long-poll failed (${response.status})`);
       }
 
       this.connected = true;

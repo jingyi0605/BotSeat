@@ -1152,6 +1152,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           setLoadError(err.message);
           if (session.spaceKind === "enterprise") {
             if (isEmployeeInstanceUnassignedError(err)) {
+              client.stop();
               markEnterpriseInstanceUnassigned(err);
               return;
             }

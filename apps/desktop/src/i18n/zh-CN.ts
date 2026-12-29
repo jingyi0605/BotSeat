@@ -421,7 +421,7 @@ export const ZH_CN = {
   enterpriseInstanceUnassignedDesc:
     "当前账号尚未分配企业员工实例。请保持在企业空间，并联系企业管理员为您开通后重试。",
   enterpriseInstanceUnassignedHint:
-    "您的企业账号已通过身份验证，待管理员在 Hub 管理后台为您分配工作实例后即可自动进入工作区。",
+    "您的企业账号已通过身份验证，待管理员在 Hub 管理后台为您分配工作实例后，点击下方“重新检查”即可进入工作区。",
   enterpriseCheckAgainBtn: "重新检查",
   enterpriseInstanceUnassignedOrg: "当前企业",
   enterpriseInstanceUnassignedAccount: "已登录账号",
