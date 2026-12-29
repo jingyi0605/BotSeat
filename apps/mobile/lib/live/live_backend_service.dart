@@ -4066,20 +4066,77 @@ class LiveBackendService extends ChangeNotifier {
     controller.updateSettings((cur) => cur.copyWith(updateChannel: confirmed));
   }
 
-  Future<void> refreshTokenUsage() => _syncTokenUsage();
+  Future<void> refreshTokenUsage({PersonalUsagePeriod? activePeriod}) => _syncTokenUsage(activePeriod: activePeriod);
 
-  Future<void> _syncTokenUsage() async {
+  /// Fetches 4-dimensional personal token usage details for a specific period (`today`, `7d`, `30d`, `current_month`, `all`).
+  /// Personal space only; enterprise spaces strictly use the 8-field read-only summary endpoint.
+  Future<PersonalTokenUsageDetails?> fetchTokenUsageDetails(PersonalUsagePeriod period) async {
+    if (!controller.isLive || controller.isEnterprise) return null;
+    final tzOffset = DateTime.now().timeZoneOffset.inMinutes;
+    final raw = await ffi.apiRequest(
+      method: 'GET',
+      apiPath: '/api/v0/workspace/token-usage/details?period=${period.apiValue}&tzOffsetMinutes=$tzOffset',
+    );
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return null;
+    final parsed = PersonalTokenUsageDetails.fromJson(decoded, fallbackPeriod: period);
+    final cur = controller.tokenUsage;
+    final nextMap = Map<PersonalUsagePeriod, PersonalTokenUsageDetails>.of(cur.detailsByPeriod)..[period] = parsed;
+    List<int>? nextDaily;
+    if (period == PersonalUsagePeriod.currentMonth && parsed.byPeriod.isNotEmpty) {
+      nextDaily = <int>[for (final b in parsed.byPeriod) b.totalTokens ?? 0];
+    }
+    controller.applyTokenUsage(
+      cur.copyWith(
+        monthTotal: period == PersonalUsagePeriod.currentMonth ? parsed.summary.totalTokens : null,
+        today: period == PersonalUsagePeriod.today ? parsed.summary.totalTokens : null,
+        thisWeek: period == PersonalUsagePeriod.last7d ? parsed.summary.totalTokens : null,
+        dailyTotals: nextDaily,
+        detailsByPeriod: nextMap,
+      ),
+    );
+    if (period == PersonalUsagePeriod.currentMonth) {
+      controller.updateSettings((s) => s.copyWith(tokenThisMonthLabel: _formatTokenCount(parsed.summary.totalTokens)));
+    }
+    return parsed;
+  }
+
+  Future<void> _syncTokenUsage({PersonalUsagePeriod? activePeriod}) async {
     try {
       int? monthTotal;
       int? todayTokens;
       int? weekTokens;
+      int? inputTokens;
+      int? outputTokens;
+      int? invocationCount;
+      int? knownInvocationCount;
+      int? unknownInvocationCount;
+      String? status;
+      String? windowLabel;
+      String? updatedAt;
       List<int> dailyTotals = const <int>[];
+      final detailsByPeriod = <PersonalUsagePeriod, PersonalTokenUsageDetails>{
+        if (!controller.isEnterprise) ...controller.tokenUsage.detailsByPeriod,
+      };
 
       final summaryRaw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/workspace/token-usage?window=30d');
       final summaryDecoded = jsonDecode(summaryRaw);
       if (summaryDecoded is Map) {
+        status = _nonEmptyString(summaryDecoded['status']);
+        windowLabel = _nonEmptyString(summaryDecoded['windowLabel']);
+        updatedAt = _nonEmptyString(summaryDecoded['updatedAt']);
         final rawTotal = summaryDecoded['totalTokens'] ?? summaryDecoded['monthTotalTokens'];
         if (rawTotal is num) monthTotal = rawTotal.toInt();
+        final rawIn = summaryDecoded['inputTokens'];
+        if (rawIn is num) inputTokens = rawIn.toInt();
+        final rawOut = summaryDecoded['outputTokens'];
+        if (rawOut is num) outputTokens = rawOut.toInt();
+        final rawCalls = summaryDecoded['invocationCount'];
+        if (rawCalls is num) invocationCount = rawCalls.toInt();
+        final rawKnown = summaryDecoded['knownInvocationCount'];
+        if (rawKnown is num) knownInvocationCount = rawKnown.toInt();
+        final rawUnknown = summaryDecoded['unknownInvocationCount'];
+        if (rawUnknown is num) unknownInvocationCount = rawUnknown.toInt();
         final rawToday = summaryDecoded['todayTokens'];
         if (rawToday is num) todayTokens = rawToday.toInt();
         final rawWeek = summaryDecoded['weekTokens'];
@@ -4088,55 +4145,47 @@ class LiveBackendService extends ChangeNotifier {
 
       if (!controller.isEnterprise) {
         final tzOffset = DateTime.now().timeZoneOffset.inMinutes;
+        final periodsToFetch = <PersonalUsagePeriod>{
+          PersonalUsagePeriod.currentMonth,
+          PersonalUsagePeriod.today,
+          PersonalUsagePeriod.last7d,
+          if (activePeriod != null) activePeriod,
+        }.toList(growable: false);
+
         final results = await Future.wait<String?>(<Future<String?>>[
-          ffi
-              .apiRequest(
-                method: 'GET',
-                apiPath: '/api/v0/workspace/token-usage/details?period=current_month&tzOffsetMinutes=$tzOffset',
-              )
-              .catchError((_) => ''),
-          ffi
-              .apiRequest(
-                method: 'GET',
-                apiPath: '/api/v0/workspace/token-usage/details?period=today&tzOffsetMinutes=$tzOffset',
-              )
-              .catchError((_) => ''),
-          ffi
-              .apiRequest(
-                method: 'GET',
-                apiPath: '/api/v0/workspace/token-usage/details?period=7d&tzOffsetMinutes=$tzOffset',
-              )
-              .catchError((_) => ''),
+          for (final period in periodsToFetch)
+            ffi
+                .apiRequest(
+                  method: 'GET',
+                  apiPath: '/api/v0/workspace/token-usage/details?period=${period.apiValue}&tzOffsetMinutes=$tzOffset',
+                )
+                .catchError((_) => ''),
         ]);
 
-        if (results[0] != null && results[0]!.isNotEmpty) {
-          final monthDetail = jsonDecode(results[0]!);
-          if (monthDetail is Map) {
-            final sum = monthDetail['summary'];
-            if (sum is Map && sum['totalTokens'] is num) {
-              monthTotal = (sum['totalTokens'] as num).toInt();
-            }
-            final buckets = (monthDetail['byPeriod'] as List? ?? const <dynamic>[]).whereType<Map>();
-            final parsedDaily = <int>[
-              for (final b in buckets) (b['totalTokens'] is num ? (b['totalTokens'] as num).toInt() : 0),
-            ];
+        for (var i = 0; i < periodsToFetch.length; i++) {
+          final raw = results[i];
+          if (raw == null || raw.isEmpty) continue;
+          final decoded = jsonDecode(raw);
+          if (decoded is! Map) continue;
+          final period = periodsToFetch[i];
+          final parsed = PersonalTokenUsageDetails.fromJson(decoded, fallbackPeriod: period);
+          detailsByPeriod[period] = parsed;
+          if (period == PersonalUsagePeriod.currentMonth) {
+            if (parsed.summary.totalTokens != null) monthTotal = parsed.summary.totalTokens;
+            if (parsed.summary.inputTokens != null) inputTokens = parsed.summary.inputTokens;
+            if (parsed.summary.outputTokens != null) outputTokens = parsed.summary.outputTokens;
+            invocationCount = parsed.summary.invocationCount;
+            knownInvocationCount = parsed.summary.knownInvocationCount;
+            unknownInvocationCount = parsed.summary.unknownInvocationCount;
+            status = parsed.resolvedStatus;
+            final parsedDaily = <int>[for (final b in parsed.byPeriod) b.totalTokens ?? 0];
             if (parsedDaily.isNotEmpty) {
               dailyTotals = parsedDaily;
             }
-          }
-        }
-        if (results[1] != null && results[1]!.isNotEmpty) {
-          final todayDetail = jsonDecode(results[1]!);
-          if (todayDetail is Map && todayDetail['summary'] is Map) {
-            final t = todayDetail['summary']['totalTokens'];
-            if (t is num) todayTokens = t.toInt();
-          }
-        }
-        if (results[2] != null && results[2]!.isNotEmpty) {
-          final weekDetail = jsonDecode(results[2]!);
-          if (weekDetail is Map && weekDetail['summary'] is Map) {
-            final w = weekDetail['summary']['totalTokens'];
-            if (w is num) weekTokens = w.toInt();
+          } else if (period == PersonalUsagePeriod.today && parsed.summary.totalTokens != null) {
+            todayTokens = parsed.summary.totalTokens;
+          } else if (period == PersonalUsagePeriod.last7d && parsed.summary.totalTokens != null) {
+            weekTokens = parsed.summary.totalTokens;
           }
         }
       }
@@ -4148,11 +4197,19 @@ class LiveBackendService extends ChangeNotifier {
           today: todayTokens,
           thisWeek: weekTokens,
           lastMonth: null,
+          status: status,
+          inputTokens: inputTokens,
+          outputTokens: outputTokens,
+          invocationCount: invocationCount,
+          knownInvocationCount: knownInvocationCount,
+          unknownInvocationCount: unknownInvocationCount,
+          windowLabel: windowLabel,
+          updatedAt: updatedAt,
+          detailsByPeriod:
+              controller.isEnterprise ? const <PersonalUsagePeriod, PersonalTokenUsageDetails>{} : detailsByPeriod,
         ),
       );
-      controller.updateSettings(
-        (cur) => cur.copyWith(tokenThisMonthLabel: _formatTokenCount(monthTotal)),
-      );
+      controller.updateSettings((cur) => cur.copyWith(tokenThisMonthLabel: _formatTokenCount(monthTotal)));
     } catch (err) {
       debugPrint('[LiveBackendService] _syncTokenUsage failed: $err');
     }
