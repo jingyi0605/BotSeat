@@ -344,7 +344,7 @@ fn real_docker_dual_container_stub_lifecycle_with_real_health_probe_and_zero_lef
     volumes:
       - botseat_worker_pg:/data/postgres
       - botseat_agent_data:/data/agent-data
-      - botseat_workspace:/workspace:ro
+      - botseat_workspace:/workspace
       - botseat_voice_models:/voice-models
     depends_on:
       - computer

@@ -31,7 +31,7 @@ pub const FRESH_WORKER_PG_VOLUME: &str = "botseat_worker_pg";
 /// - `computer` sets `mem_limit` == `memswap_limit` (75% cap, disables swap) for Linux `nsdelegate` closure
 /// - `BOTSEAT_API_PORT` (host) cleanly separated from `BOTSEAT_PORT` (container)
 /// - Uses fresh `botseat_worker_pg` (NEVER `botseat_postgres`), dual-mounted `botseat_agent_data`,
-///   read-only `botseat_workspace:ro`, and writable `botseat_voice_models:/voice-models` on `worker`
+///   writable `botseat_workspace:/workspace`, and writable `botseat_voice_models:/voice-models` on `worker`
 ///   (for dynamic on-demand `voice-local` runtime + models).
 pub fn generate_dual_container_compose(image_prefix: &str) -> String {
     let prefix = image_prefix.trim_end_matches('/');
@@ -76,7 +76,7 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       - botseat_worker_pg:/data/postgres
       - botseat_assets:/data/assets
       - botseat_agent_data:/data/agent-data
-      - botseat_workspace:/workspace:ro
+      - botseat_workspace:/workspace
       - botseat_voice_models:/voice-models
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${{BOTSEAT_PORT:-8787}}/api/v0/health || exit 1"]
@@ -546,7 +546,8 @@ mod tests {
         ));
         assert!(!yaml.contains("depends_on:\n      - computer"));
         assert!(yaml.contains("botseat_worker_pg:/data/postgres"));
-        assert!(yaml.contains("botseat_workspace:/workspace:ro"));
+        assert!(yaml.contains("botseat_workspace:/workspace"));
+        assert!(!yaml.contains("botseat_workspace:/workspace:ro"));
         assert!(yaml.contains("botseat_voice_models:/voice-models"));
         assert!(!yaml.contains("botseat_voice_models:/voice-models:ro"));
         assert!(!yaml.contains("botseat-voice-local"));

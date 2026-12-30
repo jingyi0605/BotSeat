@@ -339,10 +339,15 @@ pub async fn run(ctx: &CommandContext, args: &DoctorArgs) -> CliResult<String> {
                 "legacy read-only `botseat_voice_models:/voice-models:ro` found; update compose.yaml so `/voice-models` is writable for dynamic voice-local",
             );
         }
+        if compose_text.contains("botseat_workspace:/workspace:ro") {
+            volume_issues.push(
+                "legacy read-only `botseat_workspace:/workspace:ro` found; update compose.yaml so `/workspace` is writable for workspace migration",
+            );
+        }
         for required_mount in [
             "botseat_worker_pg:/data/postgres",
             "botseat_agent_data:/data/agent-data",
-            "botseat_workspace:/workspace:ro",
+            "botseat_workspace:/workspace",
             "botseat_voice_models:/voice-models",
         ] {
             if !compose_text.contains(required_mount) {
@@ -358,7 +363,7 @@ pub async fn run(ctx: &CommandContext, args: &DoctorArgs) -> CliResult<String> {
                 CheckStatus::Fail
             },
             if volume_issues.is_empty() {
-                "Verified botseat_worker_pg, dual-mounted botseat_agent_data, read-only worker workspace, and voice-models volume".to_owned()
+                "Verified botseat_worker_pg, dual-mounted botseat_agent_data, writable worker workspace, and voice-models volume".to_owned()
             } else {
                 format!("Volume contract violations: {}", volume_issues.join(", "))
             },
