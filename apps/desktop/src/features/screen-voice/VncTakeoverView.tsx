@@ -378,7 +378,6 @@ export function VncTakeoverView({
     );
   }
 
-  const checking = live && canvasState === "checking" && !fullscreen;
   const controlling = grant !== null;
   const ready = canvasState === "connected";
 
@@ -455,10 +454,18 @@ export function VncTakeoverView({
         <Monitor className="w-6 h-6 opacity-75" strokeWidth={1.5} />
       </div>
     ) : (
-      <div className="absolute inset-0 z-[2] flex flex-col items-center justify-center gap-2.5 px-4 text-center bg-[#1b1d1f]/85 text-white/70 pointer-events-none">
+      <div
+        role="status"
+        data-testid="vnc-loading-overlay"
+        className="absolute inset-0 z-[2] flex flex-col items-center justify-center gap-2.5 px-4 text-center bg-[#1b1d1f]/85 text-white/70 pointer-events-none"
+      >
         <Spinner size={18} />
         <span className="text-micro">
-          {canvasState === "reconnecting" ? t("vncReconnecting") : t("vncConnecting")}
+          {canvasState === "checking" && !fullscreen
+            ? t("vncChecking")
+            : canvasState === "reconnecting"
+              ? t("vncReconnecting")
+              : t("vncConnecting")}
         </span>
       </div>
     );
@@ -500,13 +507,8 @@ export function VncTakeoverView({
 
   return (
     <div className="flex flex-col gap-2" data-testid="vnc-takeover-panel">
-      {checking && (
-        <p role="status" className="text-center text-caption text-[var(--text-tertiary)]">
-          {t("vncChecking")}
-        </p>
-      )}
       <div
-        hidden={checking}
+        data-testid="vnc-preview"
         className="bs-vnc-preview"
         data-controlling={controlling || undefined}
         data-placeholder={isPlaceholder || undefined}
@@ -537,7 +539,7 @@ export function VncTakeoverView({
         ) : (
           <>
             {canvas}
-            {api && canvasState !== "unavailable" && (
+            {api && ready && (
               // Takes the click before noVNC does: the inline preview is always read-only.
               <div
                 role="button"
@@ -570,7 +572,7 @@ export function VncTakeoverView({
         )}
       </div>
 
-      <p hidden={checking} className="text-micro text-[var(--text-tertiary)] text-center truncate">
+      <p className="text-micro text-[var(--text-tertiary)] text-center truncate">
         {translateVars(locale, "vncCaption", { name: botName })}
       </p>
 
