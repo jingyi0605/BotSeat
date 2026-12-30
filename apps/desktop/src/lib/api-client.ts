@@ -799,7 +799,7 @@ export interface NotificationRouteView {
   relayUrl: string | null;
   official: boolean;
   relayRegistered: boolean;
-  termsAcceptedVersion: string | null;
+  termsAcceptedVersion: number | null;
   termsAcceptedAt: string | null;
   termsOutdated: boolean;
   canManage: boolean;
@@ -808,8 +808,8 @@ export interface NotificationRouteView {
 }
 
 export interface OfficialPushTermsView {
-  version: string;
-  minVersion: string;
+  version: number;
+  minVersion: number;
   summary: Record<string, string>;
   termsUrl: string;
   privacyUrl: string;
@@ -1383,7 +1383,7 @@ export interface WorkspaceApi {
   getNotificationRoute?(): Promise<NotificationRouteView>;
   getOfficialPushTerms?(): Promise<OfficialPushTermsView>;
   putNotificationRoute?(
-    body: { mode: "relay"; acceptedTermsVersion: string } | { mode: "local_only" },
+    body: { mode: "relay"; acceptedTermsVersion: number } | { mode: "local_only" },
   ): Promise<NotificationRouteView>;
   patchNotificationPreferences?(patch: {
     desktopEnabled?: boolean;
@@ -4522,7 +4522,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   }
 
   async putNotificationRoute(
-    body: { mode: "relay"; acceptedTermsVersion: string } | { mode: "local_only" },
+    body: { mode: "relay"; acceptedTermsVersion: number } | { mode: "local_only" },
   ): Promise<NotificationRouteView> {
     return this.request<NotificationRouteView>("/api/notification-route", {
       method: "PUT",

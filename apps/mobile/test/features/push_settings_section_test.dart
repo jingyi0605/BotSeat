@@ -25,7 +25,7 @@ PushRouteInfo route({
       'managedByEnterprise': managedByEnterprise,
       'enterpriseRouteConfigured': enterpriseRouteConfigured,
       'termsOutdated': termsOutdated,
-      'termsAcceptedVersion': official ? '2026-12-30' : null,
+      'termsAcceptedVersion': official ? 3 : null,
       'termsAcceptedAt': official ? '2026-12-30T08:00:00Z' : null,
       'device': device,
     });
@@ -88,8 +88,8 @@ void main() {
           calls.add('$method $apiPath ${bodyJson ?? ''}'.trim());
           if (apiPath.contains('official-terms')) {
             return jsonEncode(<String, dynamic>{
-              'version': '2026-12-30',
-              'minVersion': '2026-12-30',
+              'version': 3,
+              'minVersion': 1,
               'summary': <String, String>{'zh-CN': '中文摘要', 'en-US': 'English summary'},
               'termsUrl': 'https://push.botseat.cc/terms',
               'privacyUrl': 'https://push.botseat.cc/privacy',
@@ -170,7 +170,7 @@ void main() {
       final put = calls.firstWhere((c) => c.startsWith('PUT /api/v0/notification-route'));
       expect(jsonDecode(put.split(' ').skip(2).join(' ')), <String, dynamic>{
         'mode': 'relay',
-        'acceptedTermsVersion': '2026-12-30',
+        'acceptedTermsVersion': 3,
       });
       await disposeApp(tester, controller);
     });
