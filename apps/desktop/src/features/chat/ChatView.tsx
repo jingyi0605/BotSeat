@@ -2854,8 +2854,8 @@ export function ChatView({
               ...visiblePreviews.map((preview, previewIndex) => {
                 const previewBot = previewBotFor(preview);
                 const leading = previewIndex === 0 && inFlightQueue.length === 0;
-                return (
-                  <Fragment key={`run:${preview.runId}`}>
+                const previewBody = (
+                  <>
                     {leading && previewGapTimestamp && (
                       <IdleGapTimestamp
                         createdAt={previewGapTimestamp}
@@ -2895,7 +2895,12 @@ export function ChatView({
                         </>
                       }
                     />
-                  </Fragment>
+                  </>
+                );
+                return virtualWindow.active ? (
+                  <div key={`run:${preview.runId}`}>{previewBody}</div>
+                ) : (
+                  <Fragment key={`run:${preview.runId}`}>{previewBody}</Fragment>
                 );
               }),
               ]}

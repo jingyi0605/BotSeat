@@ -29,7 +29,10 @@ export function useSmoothStreamText(
   const pacerRef = useRef<StreamPacer | null>(null);
   if (pacerRef.current === null) {
     pacerRef.current = new StreamPacer(text, frameNow(), {
-      revealed: !animated || text.length > INSTANT_REVEAL_CHARS,
+      // A live preview mounts with `live: true` and updates in place when the final message lands.
+      // Mounting fresh with `live: false` means the message is already final (e.g. virtual scroll
+      // remount or fallback after preview unmount), so never replay the reveal from character 0.
+      revealed: !animated || !live || text.length > INSTANT_REVEAL_CHARS,
     });
   }
   const pacer = pacerRef.current;

@@ -111,6 +111,25 @@ describe("Spec 016.1 — StreamPacer", () => {
     expect(pacer.shownLength).toBeLessThanOrEqual("Hello ".length);
   });
 
+  it("preserves revealed progress when persisted text strips leading or trailing whitespace", () => {
+    const pacer = new StreamPacer("\n\n好的！  ", 0, { revealed: true });
+    pacer.update("好的！", 100);
+    expect(pacer.text).toBe("好的！");
+    expect(pacer.caughtUp).toBe(true);
+
+    const partial = new StreamPacer("\n\n好的，处理中", 0);
+    // Advance until "\n\n好的" (4 chars) is shown.
+    let t = 0;
+    while (partial.shownLength < 4 && t < 2_000) {
+      t += FRAME;
+      partial.tick(t);
+    }
+    const before = partial.text.trimStart();
+    partial.update("好的，处理中！", t + 20);
+    expect(partial.text.length).toBeGreaterThanOrEqual(before.length);
+    expect("好的，处理中！".startsWith(partial.text)).toBe(true);
+  });
+
   it("does not spend reveal time on syntax that renders invisibly", () => {
     // List markers are revealed together with the first visible character.
     expect(skipHiddenSyntax("Intro\n- item", 7)).toBe("Intro\n- ".length);
@@ -209,6 +228,20 @@ describe("Spec 016.1 — streaming Markdown keeps DOM stable", () => {
     const { container } = render(<MarkdownText content="Final reply" />);
     expect(container.querySelector(".bs-stream-word")).toBeNull();
     expect(screen.getByText("Final reply")).toBeInTheDocument();
+  });
+
+  it("reveals short final text immediately when SmoothStreamContent mounts with live=false", () => {
+    const { container } = render(
+      <SmoothStreamContent
+        text="好的！"
+        live={false}
+        render={(content, streaming) => <MarkdownText content={content} animate={streaming} />}
+      />,
+    );
+    const root = container.querySelector(".bs-stream-content");
+    expect(root).not.toHaveAttribute("data-streaming");
+    expect(container.querySelector(".bs-stream-word")).toBeNull();
+    expect(screen.getByText("好的！")).toBeInTheDocument();
   });
 
   it("keeps unclosed html-preview in loading skeleton instead of flashing HTML code while awaiting delivery", async () => {
@@ -423,4 +456,115 @@ describe("Spec 016.1 — preview to persisted message hand-off", () => {
     consoleError.mockRestore();
     },
   );
+
+  it("keeps the preview row when a short reply lands in a virtualized transcript (>120 messages)", async () => {
+    const consoleError = vi.spyOn(console, "error");
+    const api = new DemoWorkspaceApi("personal");
+    const baseMs = Date.parse("2026-12-23T00:00:00Z");
+    const initialMessages: ChatMessage[] = Array.from({ length: 125 }, (_, i) => ({
+      id: `m-${i}`,
+      channelId: "chan-alpha",
+      senderKind: i % 2 === 0 ? "user" : "bot",
+      senderBotId: i % 2 === 0 ? undefined : "bot-alpha",
+      senderName: i % 2 === 0 ? "Me" : "Alpha",
+      content: `Message ${i}`,
+      createdAt: new Date(baseMs + i * 1_000).toISOString(),
+    }));
+    const finalText = "好的！";
+    const finalTime = new Date(baseMs + 126 * 1_000).toISOString();
+    let persisted = false;
+    vi.spyOn(api, "getChannelActivity").mockResolvedValue([]);
+    vi.spyOn(api, "getChannelDetail").mockImplementation(async (channelId) => ({
+      channelId,
+      messages: persisted
+        ? [
+            ...initialMessages,
+            {
+              id: "b-short",
+              channelId: "chan-alpha",
+              senderKind: "bot",
+              senderBotId: "bot-alpha",
+              senderName: "Alpha",
+              content: finalText,
+              createdAt: finalTime,
+              sourceRunId: "run-virtual-short",
+            },
+          ]
+        : initialMessages,
+    }));
+
+    const script: ReplyPreviewSnapshot[] = [
+      {
+        channelId: "chan-alpha",
+        revision: 1,
+        active: true,
+        clientId: "text:run-virtual-short",
+        botId: "bot-alpha",
+        runId: "run-virtual-short",
+        text: finalText,
+        retracted: false,
+        reason: null,
+        updatedAt: finalTime,
+      },
+      {
+        channelId: "chan-alpha",
+        revision: 2,
+        active: false,
+        clientId: "text:run-virtual-short",
+        botId: "bot-alpha",
+        runId: "run-virtual-short",
+        text: "",
+        retracted: true,
+        reason: "delivered",
+        updatedAt: finalTime,
+      },
+    ];
+    let served = 0;
+    let releaseNext: (() => void) | null = null;
+    const gate = () => new Promise<void>((resolve) => (releaseNext = resolve));
+    (api as DemoWorkspaceApi & Pick<WorkspaceApi, "getReplyPreview">).getReplyPreview = vi.fn(
+      async (_channelId: string, _after: number, _timeout: number, signal?: AbortSignal) => {
+        if (served >= script.length) {
+          return new Promise<ReplyPreviewSnapshot>((_, reject) =>
+            signal?.addEventListener("abort", () => reject(new Error("aborted"))),
+          );
+        }
+        if (served > 0) await gate();
+        const snap = script[served]!;
+        served += 1;
+        if (snap.reason === "delivered") persisted = true;
+        return snap;
+      },
+    );
+
+    render(
+      <TooltipProvider>
+        <ChatView
+          api={api}
+          authScope="test-smooth-streaming-virtualized"
+          channelId="chan-alpha"
+          channelTitle="Alpha"
+          defaultBotId="bot-alpha"
+          bots={[BOT]}
+          locale="zh-CN"
+          enterprisePaused={false}
+          isEnterprise={false}
+          refreshSeq={0}
+        />
+      </TooltipProvider>,
+    );
+
+    const row = await screen.findByTestId("chat-streaming-preview");
+    expect(screen.getByTestId("chat-transcript")).toHaveAttribute("data-virtualized", "true");
+    await waitFor(() => expect(row.textContent).toContain(finalText));
+
+    releaseNext!();
+    await waitFor(() => expect(screen.getByTestId("chat-message-b-short")).toBeInTheDocument());
+    expect(screen.getByTestId("chat-message-b-short")).toBe(row);
+    expect(screen.queryByTestId("chat-streaming-preview")).toBeNull();
+    expect(row.querySelector(".bs-stream-content")).not.toHaveAttribute("data-streaming");
+    expect(row.textContent).toContain(finalText);
+    expect(consoleError.mock.calls.some((args) => String(args[0]).includes("same key"))).toBe(false);
+    consoleError.mockRestore();
+  });
 });
