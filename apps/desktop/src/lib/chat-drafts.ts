@@ -54,8 +54,8 @@ const hydratedScopes = new WeakMap<HostBridge, Set<string>>();
 
 /**
  * Computes the isolation key for a conversation draft within an auth scope:
- * - 1:1 bot conversations isolate strictly by `bot:<botId>`.
- * - Group conversations (or standalone channel views without a bot id) isolate by `channel:<channelId>`.
+ * - Primary 1:1 bot conversations (`bot_dm`) isolate strictly by `bot:<botId>` (preserving legacy drafts).
+ * - Temporary sessions (`bot_side_chat`), group conversations, and standalone channels isolate by `channel:<channelId>`.
  */
 export function resolveChatDraftKey(params: {
   channelId: string | null;
@@ -64,13 +64,24 @@ export function resolveChatDraftKey(params: {
 }): string | null {
   const botId = params.defaultBotId?.trim();
   const channelId = params.channelId?.trim();
-  if (params.channelKind !== "group" && botId) {
+  if (params.channelKind === "bot_side_chat" || params.channelKind === "group") {
+    return channelId ? `channel:${channelId}` : null;
+  }
+  if (botId) {
     return `bot:${botId}`;
   }
   if (channelId) {
     return `channel:${channelId}`;
   }
   return null;
+}
+
+/**
+ * Computes the isolated draft key for a parallel task's targeted instruction composer (`task:<taskId>`).
+ */
+export function resolveTaskDraftKey(taskId: string | null | undefined): string | null {
+  const trimmed = taskId?.trim();
+  return trimmed ? `task:${trimmed}` : null;
 }
 
 export function toChatDraftReply(msg: ChatMessage | ChatDraftReply | null | undefined): ChatDraftReply | null {

@@ -9,17 +9,23 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { BotSeatApiError } from "../lib/api-client";
+import { clearChatDraft, writeChatDraft, type ChatDraftReply } from "../lib/chat-drafts";
 import { EventStreamClient, type StreamTransport } from "../lib/event-stream";
 import { dispatchMemoryEvent, resetMemoryEventState } from "../lib/memory-events";
 import type {
   ActiveRunSummary,
   ActivityPanelOverview,
   BotSummary,
+  BotTaskView,
   ChannelActivityRun,
   ChannelSummary,
   ChannelUnread,
   ClientBootstrapSnapshot,
+  CreateQuickTaskInput,
+  CreateSideChatInput,
   SearchHit,
+  SideChatView,
   UserTimeZoneView,
   WireProductEvent,
 } from "../lib/types";
@@ -67,6 +73,28 @@ export interface WorkspaceContextValue {
   preferencesEventSeq: number;
   timeZoneEventSeq: number;
   latestTimeZone: UserTimeZoneView | null;
+  // Spec 023 — Parallel tasks & temporary sessions (`bot_tasks`, `bot_side_chat`)
+  botTasksByBot: Record<string, BotTaskView[]>;
+  sideChatsByBot: Record<string, SideChatView[]>;
+  activeSideChatByBot: Record<string, string | null>;
+  parallelTasksUnsupported: boolean;
+  sideChatsUnsupported: boolean;
+  taskEventSeq: number;
+  sideChatEventSeq: number;
+  refreshBotTasks: (botId: string) => Promise<void>;
+  refreshSideChats: (botId: string) => Promise<void>;
+  openSideChat: (botId: string, channelId: string) => void;
+  returnToPrimaryDm: (botId: string) => void;
+  createSideChat: (
+    botId: string,
+    input?: Partial<CreateSideChatInput> & { quotedReply?: ChatDraftReply | null },
+  ) => Promise<SideChatView | null>;
+  renameSideChat: (botId: string, channelId: string, name: string) => Promise<SideChatView | null>;
+  closeSideChat: (botId: string, channelId: string) => Promise<void>;
+  deleteSideChat: (botId: string, channelId: string) => Promise<void>;
+  createQuickTask: (botId: string, input: CreateQuickTaskInput) => Promise<BotTaskView | null>;
+  deleteBotTask: (botId: string, taskId: string) => Promise<void>;
+  clearFinishedBotTasks: (botId: string) => Promise<void>;
   setActiveSection: (section: WorkspaceNavSection) => void;
   selectBot: (botId: string) => void;
   selectChannel: (channelId: string) => void;
@@ -587,6 +615,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [preferencesEventSeq, setPreferencesEventSeq] = useState(0);
   const [timeZoneEventSeq, setTimeZoneEventSeq] = useState(0);
   const [latestTimeZone, setLatestTimeZone] = useState<UserTimeZoneView | null>(null);
+  const [botTasksByBot, setBotTasksByBot] = useState<Record<string, BotTaskView[]>>({});
+  const [sideChatsByBot, setSideChatsByBot] = useState<Record<string, SideChatView[]>>({});
+  const [activeSideChatByBot, setActiveSideChatByBot] = useState<Record<string, string | null>>({});
+  const [parallelTasksUnsupported, setParallelTasksUnsupported] = useState(false);
+  const [sideChatsUnsupported, setSideChatsUnsupported] = useState(false);
+  const [taskEventSeq, setTaskEventSeq] = useState(0);
+  const [sideChatEventSeq, setSideChatEventSeq] = useState(0);
+  const sideChatsByBotRef = useRef<Record<string, SideChatView[]>>({});
+  sideChatsByBotRef.current = sideChatsByBot;
 
   const streamRef = useRef<EventStreamClient | null>(null);
   const snapshotRef = useRef<ClientBootstrapSnapshot | null>(null);
@@ -790,6 +827,253 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [session?.authScope, session?.mode, refreshUnread, clearLegacyUnread],
   );
 
+  const isCollectionRouteMissing = (err: unknown): boolean =>
+    err instanceof BotSeatApiError &&
+    err.status === 404 &&
+    err.code !== "bot_not_found" &&
+    err.code !== "task_not_found" &&
+    err.code !== "side_chat_not_found";
+
+  const refreshBotTasks = useCallback(
+    async (botId: string) => {
+      if (!api?.listBotTasks || !botId) return;
+      try {
+        const list = await api.listBotTasks(botId, { includeCompleted: true, limit: 30 });
+        setParallelTasksUnsupported(false);
+        setBotTasksByBot((prev) => ({ ...prev, [botId]: list }));
+      } catch (err) {
+        if (isCollectionRouteMissing(err)) {
+          setParallelTasksUnsupported(true);
+        }
+      }
+    },
+    [api],
+  );
+
+  const refreshSideChats = useCallback(
+    async (botId: string) => {
+      if (!api?.listSideChats || !botId) return;
+      try {
+        const list = await api.listSideChats(botId);
+        setSideChatsUnsupported(false);
+        setSideChatsByBot((prev) => ({ ...prev, [botId]: list }));
+        setActiveSideChatByBot((prev) => {
+          const cur = prev[botId];
+          if (cur && !list.some((sc) => sc.channelId === cur)) {
+            return { ...prev, [botId]: null };
+          }
+          return prev;
+        });
+      } catch (err) {
+        if (isCollectionRouteMissing(err)) {
+          setSideChatsUnsupported(true);
+        }
+      }
+    },
+    [api],
+  );
+
+  const openSideChat = useCallback(
+    (botId: string, channelId: string) => {
+      setSelectedBotId(botId);
+      setActiveSection("chat");
+      setActiveSideChatByBot((prev) => ({ ...prev, [botId]: channelId }));
+      clearLegacyUnread(channelId);
+      const existing = (sideChatsByBotRef.current[botId] ?? []).find(
+        (sc) => sc.channelId === channelId,
+      );
+      if (existing && !existing.isOpen && api?.updateSideChat) {
+        void api
+          .updateSideChat(botId, channelId, { isOpen: true })
+          .then((updated) => {
+            setSideChatsByBot((prev) => ({
+              ...prev,
+              [botId]: (prev[botId] ?? []).map((sc) =>
+                sc.channelId === channelId ? updated : sc,
+              ),
+            }));
+          })
+          .catch(() => {});
+      }
+    },
+    [api, clearLegacyUnread],
+  );
+
+  const returnToPrimaryDm = useCallback((botId: string) => {
+    setSelectedBotId(botId);
+    setActiveSection("chat");
+    setActiveSideChatByBot((prev) => ({ ...prev, [botId]: null }));
+    const snap = snapshotRef.current;
+    const bot = snap?.bots.find((b) => b.id === botId);
+    if (bot) {
+      setSelectedChannelId(resolveBotDirectChannelId(bot, snap));
+    }
+  }, []);
+
+  const createSideChat = useCallback(
+    async (
+      botId: string,
+      input?: Partial<CreateSideChatInput> & { quotedReply?: ChatDraftReply | null },
+    ): Promise<SideChatView | null> => {
+      if (!api?.createSideChat || !botId) return null;
+      const clientId =
+        input?.clientId?.trim() ||
+        `sc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const res = await api.createSideChat(botId, {
+        clientId,
+        name: input?.name ?? null,
+        initialMessage: input?.initialMessage ?? null,
+      });
+      if (input?.quotedReply) {
+        writeChatDraft(
+          session?.authScope ?? "default",
+          `channel:${res.sideChat.channelId}`,
+          { text: "", replyTo: input.quotedReply },
+          { bridge },
+        );
+      }
+      setSideChatsUnsupported(false);
+      setSideChatsByBot((prev) => {
+        const list = prev[botId] ?? [];
+        const exists = list.some((sc) => sc.channelId === res.sideChat.channelId);
+        return {
+          ...prev,
+          [botId]: exists
+            ? list.map((sc) =>
+                sc.channelId === res.sideChat.channelId ? res.sideChat : sc,
+              )
+            : [res.sideChat, ...list],
+        };
+      });
+      setSelectedBotId(botId);
+      setActiveSection("chat");
+      setActiveSideChatByBot((prev) => ({ ...prev, [botId]: res.sideChat.channelId }));
+      return res.sideChat;
+    },
+    [api, bridge, session?.authScope],
+  );
+
+  const renameSideChat = useCallback(
+    async (botId: string, channelId: string, name: string): Promise<SideChatView | null> => {
+      if (!api?.updateSideChat || !botId || !channelId) return null;
+      const trimmed = name.trim();
+      if (!trimmed) return null;
+      const updated = await api.updateSideChat(botId, channelId, { name: trimmed });
+      setSideChatsByBot((prev) => ({
+        ...prev,
+        [botId]: (prev[botId] ?? []).map((sc) =>
+          sc.channelId === channelId ? updated : sc,
+        ),
+      }));
+      return updated;
+    },
+    [api],
+  );
+
+  const closeSideChat = useCallback(
+    async (botId: string, channelId: string): Promise<void> => {
+      setActiveSideChatByBot((prev) =>
+        prev[botId] === channelId ? { ...prev, [botId]: null } : prev,
+      );
+      if (!api?.updateSideChat || !botId || !channelId) return;
+      try {
+        const updated = await api.updateSideChat(botId, channelId, { isOpen: false });
+        setSideChatsByBot((prev) => ({
+          ...prev,
+          [botId]: (prev[botId] ?? []).map((sc) =>
+            sc.channelId === channelId ? updated : sc,
+          ),
+        }));
+      } catch {
+        void refreshSideChats(botId);
+      }
+    },
+    [api, refreshSideChats],
+  );
+
+  const deleteSideChat = useCallback(
+    async (botId: string, channelId: string): Promise<void> => {
+      if (!api?.deleteSideChat || !botId || !channelId) return;
+      await api.deleteSideChat(botId, channelId);
+      clearChatDraft(session?.authScope ?? "default", `channel:${channelId}`, { bridge });
+      setSideChatsByBot((prev) => ({
+        ...prev,
+        [botId]: (prev[botId] ?? []).filter((sc) => sc.channelId !== channelId),
+      }));
+      setActiveSideChatByBot((prev) =>
+        prev[botId] === channelId ? { ...prev, [botId]: null } : prev,
+      );
+      void refreshBotTasks(botId);
+    },
+    [api, bridge, refreshBotTasks, session?.authScope],
+  );
+
+  const createQuickTask = useCallback(
+    async (botId: string, input: CreateQuickTaskInput): Promise<BotTaskView | null> => {
+      if (!api?.createQuickTask || !botId) return null;
+      const res = await api.createQuickTask(botId, input);
+      setParallelTasksUnsupported(false);
+      setBotTasksByBot((prev) => {
+        const list = prev[botId] ?? [];
+        const exists = list.some((t) => t.id === res.task.id);
+        return {
+          ...prev,
+          [botId]: exists
+            ? list.map((t) => (t.id === res.task.id ? res.task : t))
+            : [res.task, ...list],
+        };
+      });
+      return res.task;
+    },
+    [api],
+  );
+
+  const deleteBotTask = useCallback(
+    async (botId: string, taskId: string): Promise<void> => {
+      if (!botId || !taskId) return;
+      clearChatDraft(session?.authScope ?? "default", `task:${taskId}`, { bridge });
+      setBotTasksByBot((prev) => ({
+        ...prev,
+        [botId]: (prev[botId] ?? []).filter((t) => t.id !== taskId),
+      }));
+      if (!api?.deleteBotTask) return;
+      try {
+        await api.deleteBotTask(botId, taskId);
+      } catch {
+        void refreshBotTasks(botId);
+      }
+    },
+    [api, bridge, refreshBotTasks, session?.authScope],
+  );
+
+  const clearFinishedBotTasks = useCallback(
+    async (botId: string): Promise<void> => {
+      if (!botId) return;
+      const scope = session?.authScope ?? "default";
+      setBotTasksByBot((prev) => {
+        const list = prev[botId] ?? [];
+        for (const t of list) {
+          if (t.status === "completed" || t.status === "failed" || t.status === "cancelled") {
+            clearChatDraft(scope, `task:${t.id}`, { bridge });
+          }
+        }
+        return {
+          ...prev,
+          [botId]: list.filter(
+            (t) => t.status !== "completed" && t.status !== "failed" && t.status !== "cancelled",
+          ),
+        };
+      });
+      if (!api?.clearFinishedBotTasks) return;
+      try {
+        await api.clearFinishedBotTasks(botId);
+      } catch {
+        void refreshBotTasks(botId);
+      }
+    },
+    [api, bridge, refreshBotTasks, session?.authScope],
+  );
+
   const nudgeReconnect = useCallback(() => {
     streamRef.current?.nudgeReconnect();
     void refreshSnapshot();
@@ -826,6 +1110,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     setSearchHits([]);
     setLegacyUnread({});
     setChannelEventSeq({});
+    setBotTasksByBot({});
+    setSideChatsByBot({});
+    setActiveSideChatByBot({});
+    setParallelTasksUnsupported(false);
+    setSideChatsUnsupported(false);
     setCursor(cached?.cursor ?? "0");
     setTransport("disconnected");
     setReconnectSeq(0);
@@ -887,6 +1176,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const hasSnapshot = snapshot !== null;
 
+  // Load parallel tasks & temporary sessions for the active bot on selection or reconnect.
+  useEffect(() => {
+    if (!api || !selectedBotId || !hasSnapshot) return;
+    void refreshBotTasks(selectedBotId);
+    void refreshSideChats(selectedBotId);
+  }, [api, selectedBotId, hasSnapshot, reconnectSeq, refreshBotTasks, refreshSideChats]);
+
   // Start the live event stream once the initial bootstrap snapshot is ready, and
   // automatically re-sync the snapshot + active views whenever the stream recovers from disconnect.
   useEffect(() => {
@@ -933,8 +1229,46 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           let routineChanged = false;
           let timeZoneChanged = false;
           let nextTimeZonePayload: UserTimeZoneView | null = null;
+          const taskBotsToRefresh = new Set<string>();
+          const sideChatBotsToRefresh = new Set<string>();
+          const deletedSideChats: Array<{ botId: string; channelId: string }> = [];
 
           for (const ev of events) {
+            if (ev.topic === "bot_task.updated") {
+              const bid =
+                typeof ev.payload.botId === "string" && ev.payload.botId
+                  ? ev.payload.botId
+                  : selectedBotRef.current;
+              if (bid) taskBotsToRefresh.add(bid);
+              continue;
+            }
+            if (ev.topic === "side_chat.created" || ev.topic === "side_chat.updated") {
+              const bid =
+                typeof ev.payload.botId === "string" && ev.payload.botId
+                  ? ev.payload.botId
+                  : selectedBotRef.current;
+              if (bid) sideChatBotsToRefresh.add(bid);
+              continue;
+            }
+            if (ev.topic === "side_chat.deleted") {
+              const bid =
+                typeof ev.payload.botId === "string" && ev.payload.botId
+                  ? ev.payload.botId
+                  : (selectedBotRef.current ?? "");
+              const cid = String(ev.payload.channelId ?? ev.entityId ?? "");
+              if (cid) {
+                deletedSideChats.push({ botId: bid, channelId: cid });
+              }
+              if (bid) {
+                sideChatBotsToRefresh.add(bid);
+                taskBotsToRefresh.add(bid);
+              }
+              continue;
+            }
+            if (ev.topic === "snapshot.required" && selectedBotRef.current) {
+              taskBotsToRefresh.add(selectedBotRef.current);
+              sideChatBotsToRefresh.add(selectedBotRef.current);
+            }
             if (
               ev.topic === "routine.created" ||
               ev.topic === "routine.updated" ||
@@ -1001,6 +1335,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             }
             const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
             if (!channelId) continue;
+
+            // Keep temporary session previews, titles, and unread counts fresh when messages arrive in a side chat.
+            if (ev.payload.channelKind === "bot_side_chat") {
+              const scBotId =
+                typeof ev.payload.botId === "string" && ev.payload.botId
+                  ? ev.payload.botId
+                  : Object.entries(sideChatsByBotRef.current).find(([, list]) =>
+                      list.some((sc) => sc.channelId === channelId),
+                    )?.[0];
+              if (scBotId) sideChatBotsToRefresh.add(scBotId);
+            }
 
             const numericSeq = Number(ev.sequence) || Date.now();
             seqUpdates[channelId] = numericSeq;
@@ -1069,6 +1414,49 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             topic === "settings.preferences.updated" || topic === "notification.presence.changed"
           )) {
             setPreferencesEventSeq((n) => n + 1);
+          }
+          if (deletedSideChats.length > 0) {
+            for (const { channelId } of deletedSideChats) {
+              clearChatDraft(session.authScope, `channel:${channelId}`, { bridge });
+            }
+            setSideChatsByBot((prev) => {
+              const next = { ...prev };
+              for (const { botId, channelId } of deletedSideChats) {
+                if (botId && next[botId]) {
+                  next[botId] = next[botId].filter((sc) => sc.channelId !== channelId);
+                } else {
+                  for (const key of Object.keys(next)) {
+                    next[key] = next[key].filter((sc) => sc.channelId !== channelId);
+                  }
+                }
+              }
+              return next;
+            });
+            setActiveSideChatByBot((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              for (const { channelId } of deletedSideChats) {
+                for (const key of Object.keys(next)) {
+                  if (next[key] === channelId) {
+                    next[key] = null;
+                    changed = true;
+                  }
+                }
+              }
+              return changed ? next : prev;
+            });
+          }
+          if (taskBotsToRefresh.size > 0) {
+            setTaskEventSeq((n) => n + 1);
+            for (const bid of taskBotsToRefresh) {
+              void refreshBotTasks(bid);
+            }
+          }
+          if (sideChatBotsToRefresh.size > 0) {
+            setSideChatEventSeq((n) => n + 1);
+            for (const bid of sideChatBotsToRefresh) {
+              void refreshSideChats(bid);
+            }
           }
           if (routineChanged) {
             setRoutineEventSeq((n) => n + 1);
@@ -1186,6 +1574,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, [clearLegacyUnread]);
 
   const selectChannel = useCallback((channelId: string) => {
+    // Resolve temporary session (`bot_side_chat`) BEFORE falling back to bootstrap channels/DM.
+    const matchedSideChatEntry = Object.entries(sideChatsByBotRef.current).find(([, list]) =>
+      list.some((sc) => sc.channelId === channelId),
+    );
+    if (matchedSideChatEntry) {
+      openSideChat(matchedSideChatEntry[0], channelId);
+      return;
+    }
+
     const snap = snapshotRef.current;
     if (snap) {
       const knownChannel = snap.channels.find((c) => c.id === channelId);
@@ -1197,11 +1594,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
       const matchedBot = snap.bots.find((b) => resolveBotDirectChannelId(b, snap) === channelId);
       setSelectedBotId(matchedBot ? matchedBot.id : null);
+      if (matchedBot) {
+        setActiveSideChatByBot((prev) =>
+          prev[matchedBot.id] ? { ...prev, [matchedBot.id]: null } : prev,
+        );
+      }
     }
     setSelectedChannelId(channelId);
     setActiveSection("chat");
     clearLegacyUnread(channelId);
-  }, [clearLegacyUnread]);
+  }, [clearLegacyUnread, openSideChat]);
 
   const runSearch = useCallback(
     async (query: string) => {
@@ -1250,6 +1652,24 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       preferencesEventSeq,
       timeZoneEventSeq,
       latestTimeZone,
+      botTasksByBot,
+      sideChatsByBot,
+      activeSideChatByBot,
+      parallelTasksUnsupported,
+      sideChatsUnsupported,
+      taskEventSeq,
+      sideChatEventSeq,
+      refreshBotTasks,
+      refreshSideChats,
+      openSideChat,
+      returnToPrimaryDm,
+      createSideChat,
+      renameSideChat,
+      closeSideChat,
+      deleteSideChat,
+      createQuickTask,
+      deleteBotTask,
+      clearFinishedBotTasks,
       setActiveSection,
       selectBot,
       selectChannel,
@@ -1288,6 +1708,24 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       preferencesEventSeq,
       timeZoneEventSeq,
       latestTimeZone,
+      botTasksByBot,
+      sideChatsByBot,
+      activeSideChatByBot,
+      parallelTasksUnsupported,
+      sideChatsUnsupported,
+      taskEventSeq,
+      sideChatEventSeq,
+      refreshBotTasks,
+      refreshSideChats,
+      openSideChat,
+      returnToPrimaryDm,
+      createSideChat,
+      renameSideChat,
+      closeSideChat,
+      deleteSideChat,
+      createQuickTask,
+      deleteBotTask,
+      clearFinishedBotTasks,
       selectBot,
       selectChannel,
       runSearch,

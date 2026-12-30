@@ -24,6 +24,7 @@ import {
   Copy,
   HardDrive,
   History,
+  MessageSquarePlus,
   Mic,
   OctagonX,
   Paperclip,
@@ -314,6 +315,10 @@ export interface ChatViewProps {
   onOpenOutcome?: (outcomeId: string) => void;
   /** Optional callback to refresh workspace bots/channels (defaults to WorkspaceContext.refreshSnapshot). */
   onRefreshWorkspace?: () => Promise<void> | void;
+  /** Optional bar rendered inside the measured composer dock directly above the input glass surface. */
+  aboveComposerBar?: ReactNode;
+  /** Starts a new temporary session quoting the selected bot message. */
+  onStartSideChatFromMessage?: (msg: ChatMessage) => void | Promise<void>;
 }
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
@@ -357,6 +362,8 @@ export function ChatView({
   onOpenRoutine,
   onOpenOutcome,
   onRefreshWorkspace,
+  aboveComposerBar,
+  onStartSideChatFromMessage,
 }: ChatViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const isGroupChat = channelKind === "group";
@@ -450,6 +457,9 @@ export function ChatView({
     pendingFilesRef.current = nextFiles;
     setDraft(nextText);
     setReplyTo(nextReply);
+    if (channelKind === "bot_side_chat" && nextReply) {
+      window.requestAnimationFrame(() => composerInputRef.current?.focus());
+    }
     setPendingFiles(nextFiles);
     setAttachError(null);
   }
@@ -1458,7 +1468,7 @@ export function ChatView({
     if (!contextMenu) return [];
     const targetMsg = contextMenu.message;
     const hasContent = getMessageCopyText(targetMsg).length > 0;
-    return [
+    const items: ContextMenuItemSpec[] = [
       {
         id: "copy",
         label: translate(locale, "chatMenuCopy"),
@@ -1481,13 +1491,25 @@ export function ChatView({
         onSelect: () => handleReplyMessage(targetMsg),
       },
     ];
+    if (onStartSideChatFromMessage && !isGroupChat && targetMsg.senderKind === "bot") {
+      items.push({
+        id: "side-chat",
+        label: translate(locale, "chatMenuSideChat"),
+        icon: <MessageSquarePlus strokeWidth={1.75} />,
+        disabled: enterprisePaused,
+        onSelect: () => void onStartSideChatFromMessage(targetMsg),
+      });
+    }
+    return items;
   }, [
     contextMenu,
     enterprisePaused,
     handleCopyMessage,
     handleReplyMessage,
     handleShareMessage,
+    isGroupChat,
     locale,
+    onStartSideChatFromMessage,
   ]);
 
   // Initial load + live incremental refresh whenever SSE updates `refreshSeq` for this channel.
@@ -1889,6 +1911,7 @@ export function ChatView({
       ? {
           senderName: resolveSenderDisplayName(replyTarget),
           excerpt: buildReplyExcerpt(replyTarget),
+          fullContent: getMessageCopyText(replyTarget).slice(0, 2000),
         }
       : null;
     setSending(true);
@@ -2963,24 +2986,44 @@ export function ChatView({
             </div>
           ) : (
             <ChatEmptyState
+              variant={channelKind === "bot_side_chat" ? "side_chat" : "default"}
+              badgeLabel={
+                channelKind === "bot_side_chat" ? t("inspectorSideChatsTitle") : undefined
+              }
               bot={isGroupChat ? null : emptyStateBot}
-              title={isGroupChat ? channelTitle : (emptyStateBot?.name ?? channelTitle)}
+              title={
+                channelKind === "bot_side_chat"
+                  ? t("chatEmptySideChatTitle")
+                  : isGroupChat
+                    ? channelTitle
+                    : (emptyStateBot?.name ?? channelTitle)
+              }
               subtitle={
-                isGroupChat ? null : (emptyStateBot?.title ?? emptyStateBot?.description ?? null)
+                isGroupChat || channelKind === "bot_side_chat"
+                  ? null
+                  : (emptyStateBot?.title ?? emptyStateBot?.description ?? null)
               }
               hint={
-                isGroupChat
-                  ? t("chatEmptyGroupHint")
-                  : tv("chatEmptyDmHint", { name: emptyStateBot?.name ?? channelTitle })
+                channelKind === "bot_side_chat"
+                  ? t("chatEmptySideChatHint")
+                  : isGroupChat
+                    ? t("chatEmptyGroupHint")
+                    : tv("chatEmptyDmHint", { name: emptyStateBot?.name ?? channelTitle })
               }
               starters={
                 isGroupChat || enterprisePaused
                   ? []
-                  : [
-                      t("chatEmptyStarterHello"),
-                      t("chatEmptyStarterAbilities"),
-                      t("chatEmptyStarterTask"),
-                    ]
+                  : channelKind === "bot_side_chat"
+                    ? [
+                        t("chatEmptySideChatStarterDetail"),
+                        t("chatEmptySideChatStarterDraft"),
+                        t("chatEmptySideChatStarterCheck"),
+                      ]
+                    : [
+                        t("chatEmptyStarterHello"),
+                        t("chatEmptyStarterAbilities"),
+                        t("chatEmptyStarterTask"),
+                      ]
               }
               onStarter={(text) => {
                 updateDraft(text);
@@ -3086,6 +3129,7 @@ export function ChatView({
             </Banner>
           </div>
         )}
+        {aboveComposerBar}
 
         <div className="max-w-[var(--bs-chat-max,760px)] mx-auto bs-composer-glass px-3.5 py-2 space-y-2">
           {/* Inline @ Skill & Bot Mention Popover */}
@@ -3329,7 +3373,11 @@ export function ChatView({
                     ? t("composerEnterprisePausedPlaceholder")
                     : pendingFiles.length > 0
                       ? t("composerAttachmentPlaceholder")
-                      : `${t("composerSendToPrefix")} ${channelTitle} ${t("composerSendToSuffix")}`
+                      : channelKind === "bot_side_chat"
+                        ? tv("composerSideChatPlaceholder", {
+                            name: emptyStateBot?.name ?? channelTitle,
+                          })
+                        : `${t("composerSendToPrefix")} ${channelTitle} ${t("composerSendToSuffix")}`
                 }
                 className="bs-composer-textarea flex-1 min-w-0 text-body text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none disabled:cursor-not-allowed"
               />

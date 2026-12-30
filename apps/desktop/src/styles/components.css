@@ -1506,6 +1506,131 @@
     outline-offset: 2px;
   }
 
+  /* Floating Liquid Glass header bar inside a Temporary Session pane.
+   * Mirrors `.bs-chat-bot-pill` vertical alignment (`--bs-titlebar-center`) and
+   * stacks strictly ABOVE the `data-tauri-drag-region` overlay (`--z-sticky`)
+   * so menu/close buttons remain 100% interactive while empty space stays draggable. */
+  .bs-side-chat-header {
+    position: absolute;
+    top: calc(var(--bs-titlebar-center) - 18px);
+    left: 16px;
+    right: 16px;
+    height: 36px;
+    z-index: calc(var(--z-sticky) + 1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+
+  .bs-side-chat-back-pill {
+    position: absolute;
+    left: 0;
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 36px;
+    padding: 0 13px 0 10px;
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      transform var(--duration-normal) var(--ease-spring),
+      background-color var(--duration-fast) var(--ease-standard),
+      box-shadow var(--duration-normal) var(--ease-standard);
+  }
+
+  .bs-side-chat-header[data-desktop-host="true"][data-sidebar-collapsed="true"] .bs-side-chat-back-pill {
+    left: calc(var(--macos-traffic-lights-inset) + 32px);
+  }
+
+  .bs-side-chat-back-pill:hover {
+    transform: translateY(-1px);
+  }
+
+  .bs-side-chat-back-pill:active {
+    transform: scale(0.97);
+    transition-duration: var(--duration-fast);
+  }
+
+  .bs-side-chat-back-pill:focus-visible {
+    outline: 2px solid var(--accent-ring);
+    outline-offset: 2px;
+  }
+
+  .bs-side-chat-title-pill {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 36px;
+    max-width: min(300px, calc(100% - 176px));
+    padding: 3px 14px 3px 5px;
+    color: var(--text-primary);
+    user-select: none;
+  }
+
+  .bs-side-chat-title-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border-radius: var(--radius-pill);
+    flex-shrink: 0;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+
+  .bs-side-chat-actions-pill {
+    position: absolute;
+    right: 0;
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: 36px;
+    padding: 3px;
+  }
+
+  .bs-side-chat-action-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-pill);
+    color: var(--text-secondary);
+    background: transparent;
+    cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard),
+      transform var(--duration-fast) var(--ease-spring);
+  }
+
+  .bs-side-chat-action-btn:hover {
+    color: var(--text-primary);
+    background: color-mix(in srgb, var(--text-primary) 10%, transparent);
+  }
+
+  .bs-side-chat-action-btn:active {
+    transform: scale(0.92);
+  }
+
+  .bs-side-chat-action-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--shadow-focus);
+  }
+
+  .bs-side-chat-pane {
+    position: relative;
+    background: color-mix(in srgb, var(--bg-surface-subtle) 18%, transparent);
+  }
+
   /* Top workspace banners (disconnect / outage / tray notice): match & clear floating chat controls */
   .bs-workspace-banner-slot {
     position: relative;

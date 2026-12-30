@@ -176,6 +176,9 @@
    * Short blur and uniform low-opacity tint keep passing content translucent with no white rim. */
   [data-glass-disabled="false"] .bs-chat-bot-pill,
   [data-glass-disabled="false"] .bs-chat-voice-pill,
+  [data-glass-disabled="false"] .bs-side-chat-title-pill,
+  [data-glass-disabled="false"] .bs-side-chat-actions-pill,
+  [data-glass-disabled="false"] .bs-side-chat-back-pill,
   [data-glass-disabled="false"] .bs-sidebar-account-btn,
   [data-glass-disabled="false"] .bs-connect-apps {
     --blur-capsule: 5px;
@@ -197,19 +200,25 @@
   /* Chat canvas pills add a small-range outer canvas feather so scrolling text
    * softens cleanly before reaching the capsule edge. */
   [data-glass-disabled="false"] .bs-chat-bot-pill,
-  [data-glass-disabled="false"] .bs-chat-voice-pill {
+  [data-glass-disabled="false"] .bs-chat-voice-pill,
+  [data-glass-disabled="false"] .bs-side-chat-title-pill,
+  [data-glass-disabled="false"] .bs-side-chat-actions-pill,
+  [data-glass-disabled="false"] .bs-side-chat-back-pill {
     box-shadow: var(--shadow-chat-bot-pill);
     text-shadow:
       0 0 4px var(--bg-canvas-elevated),
       0 0 8px color-mix(in srgb, var(--bg-canvas-elevated) 72%, transparent);
   }
 
-  [data-glass-disabled="false"] .bs-chat-voice-pill > svg {
+  [data-glass-disabled="false"] .bs-chat-voice-pill > svg,
+  [data-glass-disabled="false"] .bs-side-chat-actions-pill svg,
+  [data-glass-disabled="false"] .bs-side-chat-back-pill svg {
     filter: drop-shadow(0 0 3px var(--bg-canvas-elevated));
   }
 
   [data-glass-disabled="false"] .bs-chat-bot-pill:hover,
   [data-glass-disabled="false"] .bs-chat-voice-pill:hover,
+  [data-glass-disabled="false"] .bs-side-chat-back-pill:hover,
   [data-glass-disabled="false"] .bs-sidebar-account-btn:is(:hover, [data-state="open"]),
   [data-glass-disabled="false"] .bs-connect-apps:is(:hover, [data-expanded="true"]) {
     background-color: color-mix(in srgb, var(--bg-glass-floating) 46%, var(--text-primary) 6%);
@@ -695,6 +704,231 @@
     padding: 0 5px;
     font-size: 10.5px;
     border-radius: 4.5px;
+  }
+
+  /* --------------------------------------------------------------------------
+   * Composer-adjacent activity capsule (parallel tasks + temporary sessions).
+   * Same neutral liquid-glass recipe as `.bs-scroll-to-bottom-btn`: no tinted
+   * glow, no tinted capsule. Live state is a single quiet 6px dot that breathes
+   * inside the neutral count chip; waiting approval is a static amber dot.
+   * ------------------------------------------------------------------------ */
+  .bs-composer-activity-pill {
+    position: relative;
+    isolation: isolate;
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    height: 32px;
+    padding: 0 9px 0 12px;
+    border-radius: var(--radius-pill);
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--text-secondary);
+    background-color: var(--composer-glass-bg);
+    background-image: linear-gradient(180deg, var(--composer-glass-sheen) 0%, transparent 56%);
+    backdrop-filter: blur(var(--blur-capsule)) saturate(190%);
+    -webkit-backdrop-filter: blur(var(--blur-capsule)) saturate(190%);
+    box-shadow: var(--shadow-floating);
+    cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard),
+      box-shadow var(--duration-fast) var(--ease-standard),
+      transform var(--duration-fast) var(--ease-standard);
+  }
+
+  .bs-composer-activity-pill::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    padding: 1px;
+    border-radius: inherit;
+    background: linear-gradient(
+      148deg,
+      var(--composer-glass-rim-hi) 0%,
+      var(--composer-glass-rim-mid) 30%,
+      var(--composer-glass-rim-lo) 55%,
+      var(--composer-glass-rim-mid) 80%,
+      var(--composer-glass-rim-hi) 100%
+    );
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+
+  .bs-composer-activity-pill[data-compact="true"] {
+    gap: 8px;
+    padding: 0 8px 0 10px;
+  }
+
+  .bs-composer-activity-pill[data-compact="true"] .bs-activity-segment {
+    gap: 5px;
+  }
+
+  .bs-composer-activity-pill:hover,
+  .bs-composer-activity-pill[data-expanded="true"] {
+    color: var(--text-primary);
+    background-color: var(--composer-glass-bg-focus);
+  }
+
+  .bs-composer-activity-pill:active {
+    transform: scale(0.97);
+  }
+
+  .bs-composer-activity-pill:focus-visible {
+    outline: none;
+    box-shadow: var(--shadow-floating), var(--shadow-focus);
+  }
+
+  [data-glass-disabled="true"] .bs-composer-activity-pill {
+    background-color: var(--bg-surface-card);
+    background-image: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-card);
+  }
+
+  [data-glass-disabled="true"] .bs-composer-activity-pill::before {
+    display: none;
+  }
+
+  .bs-activity-segment {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
+  .bs-activity-segment-label {
+    font-weight: 500;
+    letter-spacing: 0.01em;
+  }
+
+  .bs-activity-divider {
+    flex: none;
+    width: 1px;
+    height: 12px;
+    background: var(--border-hairline);
+  }
+
+  /* Line icon: neutral by default, quietly tinted only when it carries meaning */
+  .bs-activity-icon {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    color: var(--text-tertiary);
+    transition: color var(--duration-fast) var(--ease-standard);
+  }
+
+  .bs-composer-activity-pill:hover .bs-activity-icon,
+  .bs-composer-activity-pill[data-expanded="true"] .bs-activity-icon {
+    color: var(--text-secondary);
+  }
+
+  .bs-activity-icon[data-tone="warning"] {
+    color: var(--status-warning-dot);
+  }
+
+  /* Compact neutral count chip; the live dot (if any) sits before the number */
+  .bs-composer-activity-count {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: var(--radius-pill);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+    background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  }
+
+  .bs-composer-activity-count[data-accent="true"] {
+    color: var(--accent-text);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+
+  /* Quiet 6px status dot: soft opacity breathing only, no halo or glow */
+  .bs-activity-dot {
+    flex: none;
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 9999px;
+    background: var(--status-success-dot);
+  }
+
+  .bs-activity-dot[data-tone="live"] {
+    animation: bs-activity-dot-breathe 2.4s var(--ease-standard) infinite;
+  }
+
+  .bs-activity-dot[data-tone="warning"] {
+    background: var(--status-warning-dot);
+  }
+
+  .bs-activity-dot[data-tone="accent"] {
+    background: var(--accent);
+  }
+
+  .bs-composer-activity-popover {
+    animation: bs-activity-popover-in var(--duration-normal) var(--ease-spring) both;
+    transform-origin: bottom right;
+  }
+
+  .bs-activity-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px 2px;
+  }
+
+  .bs-activity-section-count {
+    font-size: 11px;
+    line-height: 16px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-tertiary);
+  }
+
+  @keyframes bs-activity-popover-in {
+    from {
+      opacity: 0;
+      transform: translateY(4px) scale(0.98);
+    }
+  }
+
+  @keyframes bs-activity-dot-breathe {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
+  }
+
+  [data-window-inactive="true"] .bs-activity-dot[data-tone="live"] {
+    animation-play-state: paused;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .bs-composer-activity-popover,
+    .bs-activity-dot[data-tone="live"] {
+      animation: none;
+    }
   }
 }
 

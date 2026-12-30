@@ -22,14 +22,25 @@ import type {
   BotMemorySnapshotSummary,
   BotMemoryUpdateInput,
   BotSummary,
+  BotTaskDetailView,
+  BotTaskView,
   BotTemplateMutationAction,
   BotTemplateMutationResult,
   BotTemplateRecipe,
   BrowserNetworkConfigView,
   CreateOrUpdateRoutineInput,
+  CreateQuickTaskInput,
+  CreateQuickTaskResult,
+  CreateSideChatInput,
+  CreateSideChatResult,
+  DeleteSideChatResult,
   GroupCoordinationUpdateInput,
   GroupTasksSummaryView,
+  PostBotTaskMessageResult,
   RoutineExecutionView,
+  ShareBotTaskResult,
+  SideChatView,
+  StopBotTaskResult,
   UpdateBotInput,
   BrowserNetworkEgressView,
   BrowserNetworkQualityView,
@@ -6101,5 +6112,205 @@ export class DemoWorkspaceApi implements WorkspaceApi {
 
   async listRoutineExecutions(_routineId: string): Promise<RoutineExecutionView[]> {
     return [];
+  }
+
+  private demoBotTasks: Map<string, BotTaskDetailView[]> = new Map();
+  private demoSideChats: Map<string, SideChatView[]> = new Map();
+
+  async listBotTasks(botId: string): Promise<BotTaskView[]> {
+    return (this.demoBotTasks.get(botId) ?? []).map(({ messages: _m, ...rest }) => rest);
+  }
+
+  async createQuickTask(
+    botId: string,
+    input: CreateQuickTaskInput,
+  ): Promise<CreateQuickTaskResult> {
+    const now = new Date().toISOString();
+    const id = `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const subagentId = `sub-${id}`;
+    const task: BotTaskDetailView = {
+      id,
+      botId,
+      ownerUserId: "demo-user",
+      ownershipEpoch: 1,
+      originChannelId: input.originChannelId || `chan-${botId}`,
+      originChannelName: null,
+      originChannelKind: "bot_dm",
+      assignmentNo: 1,
+      generation: 1,
+      deliveryMode: "panel",
+      viewedGeneration: 0,
+      hasUnreadResult: false,
+      activeSubagentId: subagentId,
+      title: input.title?.trim() || input.prompt.trim().slice(0, 40),
+      status: "running",
+      workspaceSubdir: `/workspace/tasks/${id}`,
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+    };
+    const list = this.demoBotTasks.get(botId) ?? [];
+    this.demoBotTasks.set(botId, [task, ...list]);
+    return { task, taskId: id, subagentId, duplicate: false };
+  }
+
+  async getBotTask(botId: string, taskId: string): Promise<BotTaskDetailView> {
+    const found = (this.demoBotTasks.get(botId) ?? []).find((t) => t.id === taskId);
+    if (!found) {
+      throw new BotSeatApiError({ code: "task_not_found", message: "Task not found", status: 404 });
+    }
+    return found;
+  }
+
+  async sendBotTaskMessage(
+    botId: string,
+    taskId: string,
+    input: { content: string; clientId: string; generation?: number },
+  ): Promise<PostBotTaskMessageResult> {
+    const found = await this.getBotTask(botId, taskId);
+    const now = new Date().toISOString();
+    const msg = {
+      id: `tmsg-${Date.now()}`,
+      subagentId: found.activeSubagentId ?? `sub-${taskId}`,
+      taskId,
+      senderKind: "user_steer",
+      clientId: input.clientId,
+      sequence: found.messages.length + 1,
+      content: input.content,
+      consumedAt: null,
+      createdAt: now,
+    };
+    const wasTerminal = found.status === "completed" || found.status === "failed";
+    found.messages = [...found.messages, msg];
+    if (wasTerminal) {
+      found.status = "queued";
+      found.generation += 1;
+    }
+    found.updatedAt = now;
+    return {
+      task: { ...found },
+      message: msg,
+      delivery: wasTerminal ? "resumed" : found.status === "waiting_approval" ? "waiting_approval" : "queued",
+      duplicate: false,
+    };
+  }
+
+  async stopBotTask(botId: string, taskId: string): Promise<StopBotTaskResult> {
+    const found = await this.getBotTask(botId, taskId);
+    found.status = "cancelled";
+    found.updatedAt = new Date().toISOString();
+    return {
+      task: { ...found },
+      cancelledSubagentIds: found.activeSubagentId ? [found.activeSubagentId] : [],
+      cancelledRunIds: [],
+      cancelledApprovalIds: [],
+      cancelTransportPending: false,
+    };
+  }
+
+  async markBotTaskViewed(botId: string, taskId: string): Promise<BotTaskDetailView> {
+    const found = await this.getBotTask(botId, taskId);
+    found.viewedGeneration = found.generation;
+    found.hasUnreadResult = false;
+    return { ...found };
+  }
+
+  async shareBotTaskResult(botId: string, taskId: string): Promise<ShareBotTaskResult> {
+    const found = await this.getBotTask(botId, taskId);
+    const now = new Date().toISOString();
+    return {
+      message: {
+        id: `share-${taskId}-g${found.generation}`,
+        channelId: found.originChannelId,
+        senderKind: "bot",
+        senderBotId: botId,
+        senderName: "Bot",
+        content: found.resultSummary ?? found.title,
+        createdAt: now,
+      },
+      duplicate: false,
+    };
+  }
+
+  async deleteBotTask(
+    botId: string,
+    taskId: string,
+  ): Promise<{ deleted: boolean; taskId: string }> {
+    const list = this.demoBotTasks.get(botId) ?? [];
+    this.demoBotTasks.set(
+      botId,
+      list.filter((t) => t.id !== taskId),
+    );
+    return { deleted: true, taskId };
+  }
+
+  async clearFinishedBotTasks(
+    botId: string,
+  ): Promise<{ deletedIds: string[]; deletedCount: number }> {
+    const list = this.demoBotTasks.get(botId) ?? [];
+    const deletedIds = list
+      .filter((t) => t.status === "completed" || t.status === "failed" || t.status === "cancelled")
+      .map((t) => t.id);
+    const keep = new Set(deletedIds);
+    this.demoBotTasks.set(
+      botId,
+      list.filter((t) => !keep.has(t.id)),
+    );
+    return { deletedIds, deletedCount: deletedIds.length };
+  }
+
+  async listSideChats(botId: string): Promise<SideChatView[]> {
+    return [...(this.demoSideChats.get(botId) ?? [])];
+  }
+
+  async createSideChat(
+    botId: string,
+    input: CreateSideChatInput,
+  ): Promise<CreateSideChatResult> {
+    const now = new Date().toISOString();
+    const channelId = `side-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const sideChat: SideChatView = {
+      channelId,
+      botId,
+      name: input.name?.trim() || input.initialMessage?.trim().slice(0, 24) || "临时会话",
+      isOpen: true,
+      unreadCount: 0,
+      lastMessagePreview: input.initialMessage?.trim() || null,
+      activeTaskCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const list = this.demoSideChats.get(botId) ?? [];
+    this.demoSideChats.set(botId, [sideChat, ...list]);
+    return { sideChat, duplicate: false };
+  }
+
+  async updateSideChat(
+    botId: string,
+    channelId: string,
+    input: { name?: string; isOpen?: boolean },
+  ): Promise<SideChatView> {
+    const list = this.demoSideChats.get(botId) ?? [];
+    const idx = list.findIndex((c) => c.channelId === channelId);
+    if (idx < 0) {
+      throw new BotSeatApiError({ code: "side_chat_not_found", message: "Not found", status: 404 });
+    }
+    const next: SideChatView = {
+      ...list[idx],
+      ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+      ...(typeof input.isOpen === "boolean" ? { isOpen: input.isOpen } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    list[idx] = next;
+    return next;
+  }
+
+  async deleteSideChat(botId: string, channelId: string): Promise<DeleteSideChatResult> {
+    const list = this.demoSideChats.get(botId) ?? [];
+    this.demoSideChats.set(
+      botId,
+      list.filter((c) => c.channelId !== channelId),
+    );
+    return { ok: true, deleted: true, channelId, cancelTransportPending: false };
   }
 }

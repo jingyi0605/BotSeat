@@ -22,6 +22,8 @@ import type {
   BotMemorySnapshotDetail,
   BotMemorySnapshotSummary,
   BotMemoryUpdateInput,
+  BotTaskDetailView,
+  BotTaskView,
   BotTemplateCardState,
   BotTemplateMutationAction,
   BotTemplateMutationResult,
@@ -30,11 +32,20 @@ import type {
   BrowserNetworkEgressView,
   BrowserNetworkQualityView,
   CreateOrUpdateRoutineInput,
+  CreateQuickTaskInput,
+  CreateQuickTaskResult,
+  CreateSideChatInput,
+  CreateSideChatResult,
+  DeleteSideChatResult,
   GroupCoordinationUpdateInput,
   GroupTasksSummaryView,
   MemorySnapshotChange,
   MemorySnapshotFact,
+  PostBotTaskMessageResult,
   RoutineExecutionView,
+  ShareBotTaskResult,
+  SideChatView,
+  StopBotTaskResult,
   UpdateBotInput,
   CalendarFeedConfig,
   CalendarFeedRecord,
@@ -790,6 +801,7 @@ export const DESKTOP_CLIENT_CAPABILITIES = [
   "hide_model_settings_v1",
   "enterprise_disconnect_fail_closed_v1",
   "bot_ownership_guard_v1",
+  "parallelTasksV1",
 ] as const;
 
 export const CLIENT_CAPABILITIES_HEADER = "x-botseat-client-capabilities";
@@ -1590,6 +1602,44 @@ export interface WorkspaceApi {
   updateRoutine?(routineId: string, input: Partial<CreateOrUpdateRoutineInput>): Promise<BotRoutine>;
   deleteRoutine?(routineId: string): Promise<void>;
   listRoutineExecutions?(routineId: string): Promise<RoutineExecutionView[]>;
+
+  // Spec 023 — Parallel Tasks & Temporary Sessions
+  listBotTasks?(
+    botId: string,
+    options?: { includeCompleted?: boolean; limit?: number },
+  ): Promise<BotTaskView[]>;
+  createQuickTask?(botId: string, input: CreateQuickTaskInput): Promise<CreateQuickTaskResult>;
+  getBotTask?(botId: string, taskId: string): Promise<BotTaskDetailView>;
+  sendBotTaskMessage?(
+    botId: string,
+    taskId: string,
+    input: { content: string; clientId: string; generation?: number },
+  ): Promise<PostBotTaskMessageResult>;
+  stopBotTask?(
+    botId: string,
+    taskId: string,
+    input?: { generation?: number },
+  ): Promise<StopBotTaskResult>;
+  markBotTaskViewed?(
+    botId: string,
+    taskId: string,
+    input?: { generation?: number },
+  ): Promise<BotTaskDetailView>;
+  shareBotTaskResult?(
+    botId: string,
+    taskId: string,
+    input?: { generation?: number },
+  ): Promise<ShareBotTaskResult>;
+  deleteBotTask?(botId: string, taskId: string): Promise<{ deleted: boolean; taskId: string }>;
+  clearFinishedBotTasks?(botId: string): Promise<{ deletedIds: string[]; deletedCount: number }>;
+  listSideChats?(botId: string): Promise<SideChatView[]>;
+  createSideChat?(botId: string, input: CreateSideChatInput): Promise<CreateSideChatResult>;
+  updateSideChat?(
+    botId: string,
+    channelId: string,
+    input: { name?: string; isOpen?: boolean },
+  ): Promise<SideChatView>;
+  deleteSideChat?(botId: string, channelId: string): Promise<DeleteSideChatResult>;
 }
 
 function resolveFetchImpl(custom?: typeof fetch): typeof fetch {
@@ -1640,6 +1690,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     const headers: Record<string, string> = {
       Accept: "application/json",
       [CLIENT_CAPABILITIES_HEADER]: DESKTOP_CLIENT_CAPABILITIES.join(","),
+      "x-botseat-capabilities": "parallelTasksV1",
       ...extra,
     };
     const token = this.getToken();
@@ -2158,6 +2209,9 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         metadata.replyPreview = {
           senderName: options.replyPreview.senderName,
           excerpt: options.replyPreview.excerpt,
+          ...(options.replyPreview.fullContent
+            ? { fullContent: options.replyPreview.fullContent }
+            : {}),
         };
       }
     }
@@ -5910,6 +5964,176 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         error: typeof r.error === "string" ? r.error : null,
       };
     });
+  }
+
+  async listBotTasks(
+    botId: string,
+    options?: { includeCompleted?: boolean; limit?: number },
+  ): Promise<BotTaskView[]> {
+    const params = new URLSearchParams();
+    params.set("includeCompleted", String(options?.includeCompleted ?? true));
+    params.set("limit", String(options?.limit ?? 20));
+    const raw = await this.request<{ tasks?: BotTaskView[] }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/tasks?${params.toString()}`,
+      { method: "GET" },
+    );
+    return Array.isArray(raw.tasks) ? raw.tasks : [];
+  }
+
+  async createQuickTask(
+    botId: string,
+    input: CreateQuickTaskInput,
+  ): Promise<CreateQuickTaskResult> {
+    return this.request<CreateQuickTaskResult>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/tasks`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          prompt: input.prompt,
+          clientId: input.clientId,
+          ...(input.originChannelId ? { originChannelId: input.originChannelId } : {}),
+          ...(input.title ? { title: input.title } : {}),
+          ...(input.subagentType ? { subagentType: input.subagentType } : {}),
+          deliveryMode: "panel",
+        }),
+      },
+    );
+  }
+
+  async getBotTask(botId: string, taskId: string): Promise<BotTaskDetailView> {
+    const raw = await this.request<{ task: BotTaskDetailView }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/tasks/${encodeURIComponent(taskId)}`,
+      { method: "GET" },
+    );
+    return raw.task;
+  }
+
+  async sendBotTaskMessage(
+    botId: string,
+    taskId: string,
+    input: { content: string; clientId: string; generation?: number },
+  ): Promise<PostBotTaskMessageResult> {
+    return this.request<PostBotTaskMessageResult>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/tasks/${encodeURIComponent(taskId)}/messages`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  async stopBotTask(
+    botId: string,
+    taskId: string,
+    input?: { generation?: number },
+  ): Promise<StopBotTaskResult> {
+    return this.request<StopBotTaskResult>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/tasks/${encodeURIComponent(taskId)}/stop`,
+      {
+        method: "POST",
+        body: JSON.stringify(input ?? {}),
+      },
+    );
+  }
+
+  async markBotTaskViewed(
+    botId: string,
+    taskId: string,
+    input?: { generation?: number },
+  ): Promise<BotTaskDetailView> {
+    const raw = await this.request<{ task: BotTaskDetailView }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/tasks/${encodeURIComponent(taskId)}/view`,
+      {
+        method: "POST",
+        body: JSON.stringify(input ?? {}),
+      },
+    );
+    return raw.task;
+  }
+
+  async shareBotTaskResult(
+    botId: string,
+    taskId: string,
+    input?: { generation?: number },
+  ): Promise<ShareBotTaskResult> {
+    return this.request<ShareBotTaskResult>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/tasks/${encodeURIComponent(taskId)}/share`,
+      {
+        method: "POST",
+        body: JSON.stringify(input ?? {}),
+      },
+    );
+  }
+
+  async deleteBotTask(
+    botId: string,
+    taskId: string,
+  ): Promise<{ deleted: boolean; taskId: string }> {
+    return this.request<{ deleted: boolean; taskId: string }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/tasks/${encodeURIComponent(taskId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  async clearFinishedBotTasks(
+    botId: string,
+  ): Promise<{ deletedIds: string[]; deletedCount: number }> {
+    return this.request<{ deletedIds: string[]; deletedCount: number }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/tasks`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  async listSideChats(botId: string): Promise<SideChatView[]> {
+    const raw = await this.request<{ sideChats?: SideChatView[] }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/side-chats`,
+      { method: "GET" },
+    );
+    return Array.isArray(raw.sideChats) ? raw.sideChats : [];
+  }
+
+  async createSideChat(
+    botId: string,
+    input: CreateSideChatInput,
+  ): Promise<CreateSideChatResult> {
+    return this.request<CreateSideChatResult>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/side-chats`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          clientId: input.clientId,
+          ...(input.name ? { name: input.name } : {}),
+          ...(input.initialMessage ? { initialMessage: input.initialMessage } : {}),
+          deliveryMode: "panel",
+        }),
+      },
+    );
+  }
+
+  async updateSideChat(
+    botId: string,
+    channelId: string,
+    input: { name?: string; isOpen?: boolean },
+  ): Promise<SideChatView> {
+    const raw = await this.request<{ sideChat: SideChatView }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/side-chats/${encodeURIComponent(channelId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(input),
+      },
+    );
+    return raw.sideChat;
+  }
+
+  async deleteSideChat(botId: string, channelId: string): Promise<DeleteSideChatResult> {
+    return this.request<DeleteSideChatResult>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/side-chats/${encodeURIComponent(channelId)}`,
+      { method: "DELETE" },
+    );
   }
 }
 
