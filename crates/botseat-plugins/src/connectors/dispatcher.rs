@@ -189,8 +189,12 @@ pub async fn dispatch_builtin_connector_tool(
             if tool_name == "list_peers" {
                 return Ok(list_external_peers(values, args));
             }
-            let base = get_cfg(values, secrets, "WECHAT_ILINK_BASE_URL");
+            let base = get_cfg(values, secrets, "WECHAT_ILINK_BASE_URL").unwrap_or_else(|| {
+                crate::connectors::comm::WECHAT_ILINK_DEFAULT_BASE_URL.to_owned()
+            });
             let token = get_cfg(values, secrets, "WECHAT_BOT_TOKEN");
+            let owner_user_id = get_cfg(values, secrets, "WECHAT_ILINK_USER_ID")
+                .or_else(|| get_cfg(values, secrets, "WECHAT_OWNER_PEER_ID"));
             if tool_name == "connection_status" {
                 let peers_count = list_external_peers(values, &json!({}))
                     .get("peers")
@@ -205,25 +209,30 @@ pub async fn dispatch_builtin_connector_tool(
                     "baseUrl": base,
                 }));
             }
-            let base = base.ok_or_else(|| missing_cfg(plugin_key, "WECHAT_ILINK_BASE_URL"))?;
-            let client =
-                if base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost") {
-                    WechatIlinkClient::for_simulator(base, token)?
-                } else {
-                    WechatIlinkClient::production(&base, token)?
-                };
+            let client = if crate::url_guard::is_loopback_http_url(&base) {
+                WechatIlinkClient::for_simulator(base, token)?
+            } else {
+                WechatIlinkClient::production(&base, token)?
+            };
             match tool_name {
                 "device_link_start" => client.start_qr_link().await,
                 "device_link_finish" => {
                     let sid = args
                         .get("sessionId")
+                        .or_else(|| args.get("qrcode"))
                         .and_then(Value::as_str)
                         .ok_or_else(|| {
                             CoreError::validation("invalid_args", "sessionId required")
                         })?;
                     client.finish_qr_link(sid).await
                 }
-                "device_link_status" => client.qr_link_status().await,
+                "device_link_status" => {
+                    let sid = args
+                        .get("sessionId")
+                        .or_else(|| args.get("qrcode"))
+                        .and_then(Value::as_str);
+                    client.qr_link_status_for(sid).await
+                }
                 "device_link_cancel" => {
                     let sid = args
                         .get("sessionId")
@@ -236,13 +245,27 @@ pub async fn dispatch_builtin_connector_tool(
                 "device_link_remove" => client.remove_account().await,
                 "poll_messages" => {
                     let cursor = args.get("cursor").and_then(Value::as_str);
-                    client.poll_updates(cursor).await
+                    client
+                        .poll_updates_with_owner(cursor, owner_user_id.as_deref())
+                        .await
                 }
                 "deliver_message" => {
-                    let peer_id = args.get("peerId").and_then(Value::as_str).unwrap_or("");
+                    let peer_id = args
+                        .get("peerId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| CoreError::validation("invalid_args", "peerId required"))?;
                     let raw_text = args.get("text").and_then(Value::as_str).unwrap_or("");
                     let text = botseat_core::chat::render_plain_fallback(raw_text);
-                    let ids = client.send_text_chunks(peer_id, &text).await?;
+                    let context_token = args
+                        .get("contextToken")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let ids = client
+                        .send_text_chunks_with_context(peer_id, &text, context_token)
+                        .await?;
                     Ok(json!({ "messageIds": ids }))
                 }
                 _ => Err(CoreError::not_found(

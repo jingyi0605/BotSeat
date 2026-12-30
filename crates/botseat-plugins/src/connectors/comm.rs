@@ -6,9 +6,13 @@ use std::time::{Duration, Instant};
 
 use aes::Aes128;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use botseat_core::CoreError;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use crate::manifest::{RuntimeAssetPin, verify_runtime_asset_bytes};
 use crate::redactor::redact_text;
@@ -17,6 +21,20 @@ use crate::url_guard::validate_wechat_ilink_url;
 // =============================================================================
 // #1 WeChat iLink (AES-128-ECB media crypto, 500/1GiB disk queue, 1800-char chunking, 60s/20 limit)
 // =============================================================================
+
+pub const WECHAT_ILINK_DEFAULT_BASE_URL: &str = "https://ilinkai.weixin.qq.com";
+const WECHAT_ILINK_CHANNEL_VERSION: &str = "1.0.0";
+const WECHAT_ILINK_APP_ID: &str = "bot";
+const WECHAT_ILINK_CLIENT_VERSION: &str = "65536"; // (1 << 16) | (0 << 8) | 0
+const WECHAT_ILINK_QR_BOT_TYPE: &str = "3";
+const WECHAT_ILINK_SESSION_EXPIRED: i64 = -14;
+const WECHAT_ILINK_ITEM_TYPE_TEXT: i64 = 1;
+const WECHAT_ILINK_ITEM_TYPE_IMAGE: i64 = 2;
+const WECHAT_ILINK_ITEM_TYPE_VOICE: i64 = 3;
+const WECHAT_ILINK_ITEM_TYPE_FILE: i64 = 4;
+const WECHAT_ILINK_ITEM_TYPE_VIDEO: i64 = 5;
+const WECHAT_ILINK_MESSAGE_TYPE_BOT: i64 = 2;
+const WECHAT_ILINK_MESSAGE_STATE_FINISH: i64 = 2;
 
 pub const WECHAT_MAX_CHUNK_CHARS: usize = 1_800;
 pub const WECHAT_MAX_QR_REFRESHES: u32 = 3;
@@ -166,7 +184,94 @@ pub struct WechatIlinkClient {
     base_url: String,
     bot_token: Option<String>,
     strict_domain_check: bool,
+    poll_timeout: Duration,
     client: reqwest::Client,
+}
+
+fn generate_wechat_ilink_uin() -> String {
+    let n: u32 = rand::random();
+    STANDARD.encode(n.to_string().as_bytes())
+}
+
+fn ilink_base_info() -> Value {
+    json!({ "channel_version": WECHAT_ILINK_CHANNEL_VERSION })
+}
+
+fn ilink_numeric(v: Option<&Value>) -> Option<i64> {
+    match v? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn ilink_identifier(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_ilink_inbound_text(item_list: Option<&Value>) -> String {
+    let Some(items) = item_list.and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for item in items {
+        let Some(kind) = ilink_numeric(item.get("type")) else {
+            continue;
+        };
+        match kind {
+            WECHAT_ILINK_ITEM_TYPE_TEXT => {
+                if let Some(t) = item
+                    .get("text_item")
+                    .and_then(|ti| ti.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(t.to_owned());
+                }
+            }
+            WECHAT_ILINK_ITEM_TYPE_VOICE => {
+                if let Some(t) = item
+                    .get("voice_item")
+                    .and_then(|vi| vi.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(t.to_owned());
+                } else {
+                    parts.push("[voice message]".to_owned());
+                }
+            }
+            WECHAT_ILINK_ITEM_TYPE_IMAGE => parts.push("[image]".to_owned()),
+            WECHAT_ILINK_ITEM_TYPE_FILE => {
+                let name = item
+                    .get("file_item")
+                    .and_then(|fi| fi.get("file_name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match name {
+                    Some(n) => parts.push(format!("[file: {n}]")),
+                    None => parts.push("[file]".to_owned()),
+                }
+            }
+            WECHAT_ILINK_ITEM_TYPE_VIDEO => parts.push("[video]".to_owned()),
+            _ => {}
+        }
+    }
+    parts.join("\n")
 }
 
 impl WechatIlinkClient {
@@ -181,6 +286,7 @@ impl WechatIlinkClient {
             base_url: parsed.as_str().trim_end_matches('/').to_owned(),
             bot_token,
             strict_domain_check: true,
+            poll_timeout: Duration::from_secs(10),
             client,
         })
     }
@@ -199,8 +305,14 @@ impl WechatIlinkClient {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             bot_token,
             strict_domain_check: false,
+            poll_timeout: Duration::from_secs(2),
             client,
         })
+    }
+
+    pub fn with_poll_timeout(mut self, timeout: Duration) -> Self {
+        self.poll_timeout = timeout;
+        self
     }
 
     fn verify_url(&self, full_url: &str) -> Result<(), CoreError> {
@@ -210,45 +322,212 @@ impl WechatIlinkClient {
         Ok(())
     }
 
-    pub async fn start_qr_link(&self) -> Result<Value, CoreError> {
-        let url = format!("{}/ilink/qr/start", self.base_url);
-        self.verify_url(&url)?;
-        let resp = self
-            .client
-            .post(&url)
-            .send()
-            .await
-            .map_err(|e| CoreError::unavailable("wechat_qr_failed", e.to_string()))?;
-        resp.json()
-            .await
-            .map_err(|e| CoreError::unavailable("wechat_qr_failed", e.to_string()))
+    fn with_ilink_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        include_auth: bool,
+    ) -> reqwest::RequestBuilder {
+        req = req
+            .header("AuthorizationType", "ilink_bot_token")
+            .header("X-WECHAT-UIN", generate_wechat_ilink_uin())
+            .header("iLink-App-Id", WECHAT_ILINK_APP_ID)
+            .header("iLink-App-ClientVersion", WECHAT_ILINK_CLIENT_VERSION);
+        if include_auth
+            && let Some(ref tok) = self.bot_token
+            && !tok.trim().is_empty()
+        {
+            req = req.bearer_auth(tok.trim());
+        }
+        req
     }
 
-    pub async fn poll_updates(&self, cursor: Option<&str>) -> Result<Value, CoreError> {
-        let url = format!("{}/ilink/getupdates", self.base_url);
-        self.verify_url(&url)?;
-        let mut req = self
-            .client
-            .post(&url)
-            .json(&json!({ "cursor": cursor.unwrap_or_default() }));
-        if let Some(ref tok) = self.bot_token {
-            req = req.bearer_auth(tok);
+    async fn parse_ilink_json(resp: reqwest::Response, err_code: &str) -> Result<Value, CoreError> {
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CoreError::unavailable(
+                err_code,
+                format!("WeChat iLink returned HTTP {}", status.as_u16()),
+            ));
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| CoreError::unavailable("wechat_poll_failed", e.to_string()))?;
         let val: Value = resp
             .json()
             .await
-            .map_err(|e| CoreError::unavailable("wechat_poll_failed", e.to_string()))?;
-        if val.get("errcode").and_then(Value::as_i64) == Some(-14) {
+            .map_err(|e| CoreError::unavailable(err_code, format!("Invalid iLink JSON: {e}")))?;
+        let ret = ilink_numeric(val.get("ret")).unwrap_or(0);
+        let errc = ilink_numeric(val.get("errcode")).unwrap_or(0);
+        if ret == WECHAT_ILINK_SESSION_EXPIRED || errc == WECHAT_ILINK_SESSION_EXPIRED {
             return Err(CoreError::unauthorized(
                 "wechat_session_expired",
                 "WeChat iLink session expired (-14); re-link required",
             ));
         }
+        let biz_code = if ret != 0 { ret } else { errc };
+        if biz_code != 0 {
+            return Err(CoreError::unavailable(
+                err_code,
+                format!("WeChat iLink error code ({biz_code})"),
+            ));
+        }
         Ok(val)
+    }
+
+    pub async fn start_qr_link(&self) -> Result<Value, CoreError> {
+        let url = format!(
+            "{}/ilink/bot/get_bot_qrcode?bot_type={}",
+            self.base_url, WECHAT_ILINK_QR_BOT_TYPE
+        );
+        self.verify_url(&url)?;
+        let resp = self
+            .with_ilink_headers(self.client.get(&url), false)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| CoreError::unavailable("wechat_qr_failed", e.to_string()))?;
+        let val = Self::parse_ilink_json(resp, "wechat_qr_failed").await?;
+        let qrcode = val
+            .get("qrcode")
+            .or_else(|| val.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::unavailable("wechat_qr_failed", "iLink get_bot_qrcode missing qrcode")
+            })?;
+        let qrcode_content = val
+            .get("qrcode_img_content")
+            .or_else(|| val.get("qrcodeContent"))
+            .or_else(|| val.get("qr"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::unavailable(
+                    "wechat_qr_failed",
+                    "iLink get_bot_qrcode missing qrcode_img_content",
+                )
+            })?;
+        Ok(json!({
+            "qrcode": qrcode,
+            "qrcodeContent": qrcode_content,
+            "sessionId": qrcode,
+            "qr": qrcode_content,
+        }))
+    }
+
+    pub async fn poll_updates(&self, cursor: Option<&str>) -> Result<Value, CoreError> {
+        self.poll_updates_with_owner(cursor, None).await
+    }
+
+    pub async fn poll_updates_with_owner(
+        &self,
+        cursor: Option<&str>,
+        owner_user_id: Option<&str>,
+    ) -> Result<Value, CoreError> {
+        let url = format!("{}/ilink/bot/getupdates", self.base_url);
+        self.verify_url(&url)?;
+        let cur_buf = cursor.unwrap_or_default();
+        let req = self
+            .with_ilink_headers(self.client.post(&url), true)
+            .timeout(self.poll_timeout)
+            .json(&json!({
+                "get_updates_buf": cur_buf,
+                "base_info": ilink_base_info(),
+            }));
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) if e.is_timeout() => {
+                // Tencent iLink holds `/ilink/bot/getupdates` open when idle; client timeout is an
+                // empty poll result, NOT a transport error.
+                return Ok(json!({
+                    "messages": [],
+                    "nextCursor": cur_buf,
+                    "timedOut": true,
+                }));
+            }
+            Err(e) => return Err(CoreError::unavailable("wechat_poll_failed", e.to_string())),
+        };
+        let val = Self::parse_ilink_json(resp, "wechat_poll_failed").await?;
+
+        let next_cursor = val
+            .get("get_updates_buf")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(cur_buf);
+        let long_polling_timeout_ms = ilink_numeric(val.get("longpolling_timeout_ms"));
+
+        let mut context_tokens = Map::new();
+        let mut envelopes: Vec<Value> = Vec::new();
+        if let Some(raw_msgs) = val.get("msgs").and_then(Value::as_array) {
+            for msg in raw_msgs {
+                if ilink_numeric(msg.get("message_type")) == Some(WECHAT_ILINK_MESSAGE_TYPE_BOT) {
+                    continue;
+                }
+                let Some(message_id) = ilink_identifier(msg.get("message_id")) else {
+                    continue;
+                };
+                let Some(from_user_id) = ilink_identifier(msg.get("from_user_id")) else {
+                    continue;
+                };
+                let text = extract_ilink_inbound_text(msg.get("item_list"));
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let group_id = ilink_identifier(msg.get("group_id"));
+                let (peer_id, peer_type) = match group_id {
+                    Some(gid) => (gid, "group"),
+                    None => (from_user_id.clone(), "direct"),
+                };
+                let is_owner = owner_user_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|owner| from_user_id == owner);
+                if peer_type == "direct"
+                    && is_owner
+                    && let Some(ct) = msg
+                        .get("context_token")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    context_tokens.insert(peer_id.clone(), Value::String(ct.to_owned()));
+                }
+                let occurred_at = ilink_numeric(msg.get("create_time_ms"))
+                    .filter(|&ms| ms > 0)
+                    .and_then(DateTime::<Utc>::from_timestamp_millis)
+                    .unwrap_or_else(Utc::now);
+                let ack_cursor = if next_cursor.is_empty() {
+                    message_id.clone()
+                } else {
+                    next_cursor.to_owned()
+                };
+                envelopes.push(json!({
+                    "ackCursor": ack_cursor,
+                    "providerMessageId": message_id,
+                    "peer": {
+                        "id": peer_id,
+                        "type": peer_type,
+                    },
+                    "sender": {
+                        "id": from_user_id,
+                        "isAccountOwner": is_owner,
+                    },
+                    "text": text,
+                    "occurredAt": occurred_at.to_rfc3339(),
+                    "media": [],
+                    "mediaFailures": [],
+                }));
+            }
+        } else if let Some(preformatted) = val.get("messages").and_then(Value::as_array) {
+            envelopes = preformatted.clone();
+        }
+
+        Ok(json!({
+            "messages": envelopes,
+            "nextCursor": next_cursor,
+            "contextTokens": context_tokens,
+            "longPollingTimeoutMs": long_polling_timeout_ms,
+            "timedOut": false,
+        }))
     }
 
     pub async fn send_text_chunks(
@@ -256,101 +535,148 @@ impl WechatIlinkClient {
         peer_id: &str,
         text: &str,
     ) -> Result<Vec<String>, CoreError> {
-        let url = format!("{}/ilink/sendmessage", self.base_url);
+        self.send_text_chunks_with_context(peer_id, text, None)
+            .await
+    }
+
+    pub async fn send_text_chunks_with_context(
+        &self,
+        peer_id: &str,
+        text: &str,
+        context_token: Option<&str>,
+    ) -> Result<Vec<String>, CoreError> {
+        let url = format!("{}/ilink/bot/sendmessage", self.base_url);
         self.verify_url(&url)?;
         let chunks = wechat_split_chunks(text);
         let mut message_ids = Vec::with_capacity(chunks.len());
+        let ctx_tok = context_token.map(str::trim).filter(|s| !s.is_empty());
         for chunk in chunks {
-            let mut req = self.client.post(&url).json(&json!({
-                "peerId": peer_id,
-                "text": chunk,
-            }));
-            if let Some(ref tok) = self.bot_token {
-                req = req.bearer_auth(tok);
+            let client_id = format!("bs-{}", Uuid::new_v4().simple());
+            let mut msg_obj = Map::new();
+            msg_obj.insert("from_user_id".to_owned(), json!(""));
+            msg_obj.insert("to_user_id".to_owned(), json!(peer_id));
+            msg_obj.insert("client_id".to_owned(), json!(client_id));
+            msg_obj.insert(
+                "message_type".to_owned(),
+                json!(WECHAT_ILINK_MESSAGE_TYPE_BOT),
+            );
+            msg_obj.insert(
+                "message_state".to_owned(),
+                json!(WECHAT_ILINK_MESSAGE_STATE_FINISH),
+            );
+            if let Some(tok) = ctx_tok {
+                msg_obj.insert("context_token".to_owned(), json!(tok));
             }
-            let resp = req
+            msg_obj.insert(
+                "item_list".to_owned(),
+                json!([{
+                    "type": WECHAT_ILINK_ITEM_TYPE_TEXT,
+                    "text_item": { "text": chunk },
+                }]),
+            );
+            let resp = self
+                .with_ilink_headers(self.client.post(&url), true)
+                .timeout(Duration::from_secs(15))
+                .json(&json!({
+                    "msg": Value::Object(msg_obj),
+                    "base_info": ilink_base_info(),
+                }))
                 .send()
                 .await
                 .map_err(|e| CoreError::unavailable("wechat_send_failed", e.to_string()))?;
-            let val: Value = resp
-                .json()
-                .await
-                .map_err(|e| CoreError::unavailable("wechat_send_failed", e.to_string()))?;
+            let val = Self::parse_ilink_json(resp, "wechat_send_failed").await?;
             message_ids.push(
-                val.get("messageId")
-                    .or_else(|| val.get("message_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("ok")
-                    .to_owned(),
+                ilink_identifier(val.get("messageId").or_else(|| val.get("message_id")))
+                    .unwrap_or(client_id),
             );
         }
         Ok(message_ids)
     }
 
     pub async fn finish_qr_link(&self, session_id: &str) -> Result<Value, CoreError> {
-        let url = format!("{}/ilink/qr/finish", self.base_url);
-        self.verify_url(&url)?;
-        let resp = self
-            .client
-            .post(&url)
-            .json(&json!({ "sessionId": session_id }))
-            .send()
-            .await
-            .map_err(|e| CoreError::unavailable("wechat_qr_failed", e.to_string()))?;
-        resp.json()
-            .await
-            .map_err(|e| CoreError::unavailable("wechat_qr_failed", e.to_string()))
+        self.qr_link_status_for(Some(session_id)).await
     }
 
     pub async fn qr_link_status(&self) -> Result<Value, CoreError> {
-        let url = format!("{}/ilink/qr/status", self.base_url);
-        self.verify_url(&url)?;
-        let mut req = self.client.get(&url);
-        if let Some(ref tok) = self.bot_token {
-            req = req.bearer_auth(tok);
+        self.qr_link_status_for(None).await
+    }
+
+    pub async fn qr_link_status_for(&self, qrcode: Option<&str>) -> Result<Value, CoreError> {
+        let mut parsed_url =
+            url::Url::parse(&format!("{}/ilink/bot/get_qrcode_status", self.base_url))
+                .map_err(|e| CoreError::validation("invalid_wechat_url", e.to_string()))?;
+        if let Some(code) = qrcode.map(str::trim).filter(|s| !s.is_empty()) {
+            parsed_url.query_pairs_mut().append_pair("qrcode", code);
         }
-        let resp = req
+        let url_str = parsed_url.to_string();
+        self.verify_url(&url_str)?;
+        let resp = match self
+            .with_ilink_headers(self.client.get(&url_str), false)
+            .timeout(self.poll_timeout)
             .send()
             .await
-            .map_err(|e| CoreError::unavailable("wechat_status_failed", e.to_string()))?;
-        resp.json()
-            .await
-            .map_err(|e| CoreError::unavailable("wechat_status_failed", e.to_string()))
+        {
+            Ok(r) => r,
+            Err(e) if e.is_timeout() => {
+                return Ok(json!({ "status": "wait", "linked": false }));
+            }
+            Err(e) => {
+                return Err(CoreError::unavailable(
+                    "wechat_status_failed",
+                    e.to_string(),
+                ));
+            }
+        };
+        let val = Self::parse_ilink_json(resp, "wechat_status_failed").await?;
+        let status = val.get("status").and_then(Value::as_str).unwrap_or("wait");
+        let bot_token = val
+            .get("bot_token")
+            .or_else(|| val.get("botToken"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let base_url = val
+            .get("baseurl")
+            .or_else(|| val.get("baseUrl"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ilink_bot_id =
+            ilink_identifier(val.get("ilink_bot_id").or_else(|| val.get("ilinkBotId")));
+        let ilink_user_id =
+            ilink_identifier(val.get("ilink_user_id").or_else(|| val.get("ilinkUserId")));
+        let redirect_host = val
+            .get("redirect_host")
+            .or_else(|| val.get("redirectHost"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Ok(json!({
+            "status": status,
+            "linked": status == "confirmed",
+            "botToken": bot_token,
+            "baseUrl": base_url,
+            "ilinkBotId": ilink_bot_id,
+            "ilinkUserId": ilink_user_id,
+            "redirectHost": redirect_host,
+        }))
     }
 
     pub async fn cancel_qr_link(&self, session_id: &str) -> Result<Value, CoreError> {
-        let url = format!("{}/ilink/qr/cancel", self.base_url);
-        self.verify_url(&url)?;
-        let resp = self
-            .client
-            .post(&url)
-            .json(&json!({ "sessionId": session_id }))
-            .send()
-            .await
-            .map_err(|e| CoreError::unavailable("wechat_qr_failed", e.to_string()))?;
-        resp.json()
-            .await
-            .map_err(|e| CoreError::unavailable("wechat_qr_failed", e.to_string()))
+        Ok(json!({ "cancelled": true, "sessionId": session_id }))
     }
 
     pub async fn remove_account(&self) -> Result<Value, CoreError> {
-        let url = format!("{}/ilink/account/remove", self.base_url);
-        self.verify_url(&url)?;
-        let mut req = self.client.post(&url);
-        if let Some(ref tok) = self.bot_token {
-            req = req.bearer_auth(tok);
+        let url = format!("{}/ilink/bot/msg/notifystop", self.base_url);
+        if self.verify_url(&url).is_ok() {
+            let _ = self
+                .with_ilink_headers(self.client.post(&url), true)
+                .timeout(Duration::from_secs(5))
+                .json(&json!({ "base_info": ilink_base_info() }))
+                .send()
+                .await;
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| CoreError::unavailable("wechat_remove_failed", e.to_string()))?;
-        if !resp.status().is_success() {
-            return Ok(json!({ "removed": true }));
-        }
-        Ok(resp
-            .json()
-            .await
-            .unwrap_or_else(|_| json!({ "removed": true })))
+        Ok(json!({ "removed": true }))
     }
 
     pub fn connection_status(&self, peers_count: usize) -> Value {
@@ -460,6 +786,7 @@ pub fn list_external_peers(values: &Value, args: &Value) -> Value {
 
     // Also include explicit paired owner hints when present in config values
     for (key, display) in [
+        ("WECHAT_ILINK_USER_ID", "WeChat Owner"),
         ("WECHAT_OWNER_PEER_ID", "WeChat Owner"),
         ("FEISHU_OWNER_OPEN_ID", "Feishu Owner"),
         ("DINGTALK_OWNER_STAFF_ID", "DingTalk Owner"),

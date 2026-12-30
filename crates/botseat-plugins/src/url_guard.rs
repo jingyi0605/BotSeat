@@ -236,7 +236,8 @@ pub async fn validate_ssrf_safe_url_with_dns(
     Ok((parsed, addrs))
 }
 
-/// Strictly enforce WeChat iLink domain allowlist (`https://*.weixin.qq.com`, zero redirects).
+/// Strictly enforce WeChat iLink domain allowlist (`https://*.weixin.qq.com`, zero redirects,
+/// no embedded credentials or fragments).
 pub fn validate_wechat_ilink_url(raw: &str) -> Result<Url, CoreError> {
     let parsed = Url::parse(raw.trim()).map_err(|e| {
         CoreError::validation("invalid_wechat_url", format!("Invalid WeChat URL: {e}"))
@@ -247,6 +248,12 @@ pub fn validate_wechat_ilink_url(raw: &str) -> Result<Url, CoreError> {
             "WeChat iLink strictly requires HTTPS",
         ));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return Err(CoreError::forbidden(
+            "wechat_domain_not_allowed",
+            "WeChat iLink URL must not contain credentials or fragments",
+        ));
+    }
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     if host != "weixin.qq.com" && !host.ends_with(".weixin.qq.com") {
         return Err(CoreError::forbidden(
@@ -255,6 +262,48 @@ pub fn validate_wechat_ilink_url(raw: &str) -> Result<Url, CoreError> {
         ));
     }
     Ok(parsed)
+}
+
+/// Strictly check whether `raw` is a plaintext `http://` loopback simulator URL (`localhost`,
+/// `127.0.0.0/8`, or `[::1]`) with no embedded credentials. Rejects prefix spoofing such as
+/// `http://localhost.evil.com`, `http://127.0.0.1.nip.io`, or `http://localhost@169.254.169.254`.
+pub fn is_loopback_http_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    match parsed.host() {
+        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Validate a bare WeChat iLink `redirect_host` (pure hostname, no userinfo/path/query/fragment)
+/// and return its normalized `https://<host>` base URL.
+pub fn validate_wechat_redirect_host(host: &str) -> Result<String, CoreError> {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(CoreError::forbidden(
+            "wechat_domain_not_allowed",
+            "Invalid WeChat iLink redirect host",
+        ));
+    }
+    let candidate = format!("https://{trimmed}");
+    let parsed = validate_wechat_ilink_url(&candidate)?;
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
 #[cfg(test)]
@@ -282,6 +331,22 @@ mod tests {
 
         assert!(validate_wechat_ilink_url("https://ilinkai.weixin.qq.com/ilink/bot").is_ok());
         assert!(validate_wechat_ilink_url("https://evil.weixin.qq.com.attacker.test/").is_err());
+        assert!(validate_wechat_ilink_url("https://user@ilinkai.weixin.qq.com/").is_err());
         assert!(validate_wechat_ilink_url("http://ilinkai.weixin.qq.com/").is_err());
+
+        assert!(is_loopback_http_url("http://127.0.0.1:8080"));
+        assert!(is_loopback_http_url("http://localhost:9000/base"));
+        assert!(is_loopback_http_url("http://[::1]:8080"));
+        assert!(!is_loopback_http_url("http://localhost.attacker.com"));
+        assert!(!is_loopback_http_url("http://127.0.0.1.nip.io"));
+        assert!(!is_loopback_http_url("http://localhost@169.254.169.254"));
+        assert!(!is_loopback_http_url("https://127.0.0.1:8080"));
+
+        assert_eq!(
+            validate_wechat_redirect_host("ilink2.weixin.qq.com").unwrap(),
+            "https://ilink2.weixin.qq.com"
+        );
+        assert!(validate_wechat_redirect_host("evil@ilinkai.weixin.qq.com/x").is_err());
+        assert!(validate_wechat_redirect_host("evil.example.com").is_err());
     }
 }
