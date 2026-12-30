@@ -1319,18 +1319,18 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
 
     render(
       <RichMarkdown
-        content="Read docs at https://docs.example.com/guide/start"
+        content="Read docs at [Docs](https://docs.example.com/guide/start)"
         locale="en-US"
         appearance="light"
         bridge={bridge}
       />,
     );
-    await waitFor(() => {
-      expect(bridge.fetchLinkFavicon).toHaveBeenCalledWith(
-        "https://docs.example.com/guide/start",
-      );
-      expect(screen.getByTestId("link-favicon-chips")).toBeTruthy();
-    });
+    expect(screen.getByRole("link", { name: "Docs" })).toHaveAttribute(
+      "href",
+      "https://docs.example.com/guide/start",
+    );
+    expect(screen.queryByTestId("link-favicon-chips")).toBeNull();
+    expect(bridge.fetchLinkFavicon).not.toHaveBeenCalled();
   });
 
   it("shows only locale-matching release notes in the release notes dialog and keeps update actions visible even when configured is false", async () => {
