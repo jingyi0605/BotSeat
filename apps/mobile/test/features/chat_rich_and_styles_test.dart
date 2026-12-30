@@ -165,6 +165,75 @@ void main() {
       await disposeApp(tester, controller);
     });
 
+    testWidgets('consecutive assistant messages show bottom action + time bars and wider spacing', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      final t1 = DateTime(2026, 12, 31, 0, 34).toUtc().toIso8601String();
+      final t2 = DateTime(2026, 12, 31, 0, 35).toUtc().toIso8601String();
+      final t3 = DateTime(2026, 12, 31, 0, 36).toUtc().toIso8601String();
+      controller.applyMessages('conv-engineer', <ChatMessage>[
+        ChatMessage(
+          id: 'sys-1',
+          conversationId: 'conv-engineer',
+          role: ChatRole.system,
+          kind: ChatBlockKind.text,
+          text: LocalizedText.same('系统通知消息'),
+          data: <String, Object?>{'createdAt': t1},
+        ),
+        ChatMessage(
+          id: 'b-seq-1',
+          conversationId: 'conv-engineer',
+          role: ChatRole.assistant,
+          kind: ChatBlockKind.text,
+          text: LocalizedText.same('第一条连续机器人回复'),
+          data: <String, Object?>{'createdAt': t2},
+        ),
+        ChatMessage(
+          id: 'b-seq-2',
+          conversationId: 'conv-engineer',
+          role: ChatRole.assistant,
+          kind: ChatBlockKind.text,
+          text: LocalizedText.same('第二条连续机器人回复'),
+          data: <String, Object?>{'createdAt': t3},
+        ),
+      ]);
+
+      await pumpScreen(tester, controller, ChatScreen(conversationId: 'conv-engineer', draftStore: ChatDraftStore()));
+
+      // System messages must not render the assistant action bar.
+      expect(byKey('chat-msg-actions-sys-1'), findsNothing);
+
+      final bar1 = byKey('chat-msg-actions-b-seq-1');
+      final bar2 = byKey('chat-msg-actions-b-seq-2');
+      expect(bar1, findsOneWidget);
+      expect(bar2, findsOneWidget);
+      expect(find.descendant(of: bar1, matching: find.text('00:35')), findsOneWidget);
+      expect(find.descendant(of: bar2, matching: find.text('00:36')), findsOneWidget);
+
+      // Consecutive assistant messages use the widened 16px separation.
+      final assistantGap =
+          tester.getTopLeft(byKey('chat-msg-b-seq-2')).dy - tester.getBottomLeft(byKey('chat-msg-b-seq-1')).dy;
+      expect(assistantGap, 16.0);
+
+      // Tapping reply on the first bot message quotes that specific message into the composer quote bar.
+      await tapAndPump(
+        tester,
+        find.descendant(of: bar1, matching: find.byIcon(BotSeatIcons.reply)),
+        frames: 4,
+      );
+      expect(byKey('composer-quote-bar'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: byKey('composer-quote-bar'),
+          matching: find.textContaining('第一条连续机器人回复'),
+        ),
+        findsOneWidget,
+      );
+
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
     testWidgets('live server snake_case history renders user messages right-aligned with global accent bubble',
         (tester) async {
       useViewport(tester, logical: kTallViewport);

@@ -502,6 +502,7 @@ class _ChatScreenState extends State<ChatScreen> {
         role: ChatRole.assistant,
         kind: ChatBlockKind.text,
         text: text,
+        data: <String, Object?>{'createdAt': DateTime.now().toUtc().toIso8601String()},
       ),
     ]);
   }
@@ -959,6 +960,27 @@ class _ChatScreenState extends State<ChatScreen> {
     return '${local.year}/${local.month}/${local.day} $time';
   }
 
+  static String? _formatMessageTime(ChatMessage msg) {
+    final dt = DateTime.tryParse(msg.data['createdAt']?.toString() ?? '');
+    if (dt == null) return null;
+    final local = dt.toLocal();
+    final hh = local.hour.toString().padLeft(2, '0');
+    final mm = local.minute.toString().padLeft(2, '0');
+    return '$hh:$mm';
+  }
+
+  Future<void> _copyMessageText(String text) async {
+    if (text.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: text));
+    playHaptic(HapticEffect.lightTap);
+  }
+
+  void _quoteMessage({required String messageId, required String author, required String excerpt}) {
+    if (excerpt.isEmpty) return;
+    playHaptic(HapticEffect.lightTap);
+    setState(() => _quote = QuotedReply(messageId: messageId, author: author, excerpt: excerpt));
+  }
+
   List<Widget> _buildThread(
     BuildContext context,
     List<ChatMessage> messages,
@@ -1022,9 +1044,15 @@ class _ChatScreenState extends State<ChatScreen> {
           groupPosition: groupPos,
         ),
       ));
-      out.add(SizedBox(
-        height: msg.kind == ChatBlockKind.timeDivider ? 10 : (continuesNext ? 6 : 20),
-      ));
+      final double rowSpacing;
+      if (msg.kind == ChatBlockKind.timeDivider) {
+        rowSpacing = 10;
+      } else if (continuesNext) {
+        rowSpacing = msg.role == ChatRole.assistant ? 16 : 6;
+      } else {
+        rowSpacing = 20;
+      }
+      out.add(SizedBox(height: rowSpacing));
       i++;
     }
     return out;
@@ -1165,6 +1193,21 @@ class _ChatScreenState extends State<ChatScreen> {
     final card = msg.data['card'];
     if (card is String && card != RichCardType.markdown) return _buildRichCard(msg, card, s);
 
+    final isAssistant = msg.role == ChatRole.assistant;
+    final startsGroup = groupPosition == MessageGroupPosition.single || groupPosition == MessageGroupPosition.first;
+    final showGroupSender = isAssistant && (conv?.isGroup ?? false) && startsGroup;
+    BotProfile? senderBot;
+    if (isAssistant) {
+      final senderBotId = msg.data['senderBotId']?.toString();
+      if (senderBotId != null && senderBotId.isNotEmpty) {
+        senderBot = controller.botById(senderBotId);
+      }
+      senderBot ??= (conv != null && conv.botIds.isNotEmpty) ? controller.botById(conv.botIds.first) : null;
+    }
+    final authorName = isAssistant
+        ? (senderBot?.name.resolve(s.locale) ?? s.tr('机器人', 'Bot'))
+        : s.tr('系统', 'System');
+
     final rawPresentation = msg.data['presentation'];
     final hasPresentation = rawPresentation is Map;
     final hasBubbleContent = hasPresentation || caption.isNotEmpty;
@@ -1172,7 +1215,7 @@ class _ChatScreenState extends State<ChatScreen> {
     void handleBotLongPress() => _showMessageActions(
           context,
           messageId: msg.id,
-          author: s.tr('机器人', 'Bot'),
+          author: authorName,
           copyText: copyText,
         );
 
@@ -1209,25 +1252,16 @@ class _ChatScreenState extends State<ChatScreen> {
           )
         : buildBotBody(null);
 
-    final startsGroup = groupPosition == MessageGroupPosition.single || groupPosition == MessageGroupPosition.first;
-    final showGroupSender = (conv?.isGroup ?? false) && startsGroup;
-    BotProfile? senderBot;
-    if (showGroupSender) {
-      final senderBotId = msg.data['senderBotId']?.toString();
-      if (senderBotId != null && senderBotId.isNotEmpty) {
-        senderBot = controller.botById(senderBotId);
-      }
-      senderBot ??= (conv != null && conv.botIds.isNotEmpty) ? controller.botById(conv.botIds.first) : null;
-    }
+    final timeLabel = isAssistant ? _formatMessageTime(msg) : null;
+    if (!isAssistant && !showGroupSender && replyPreview == null) return mainContent;
 
-    if (!showGroupSender && replyPreview == null) return mainContent;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         if (showGroupSender && senderBot != null)
           GroupBotSenderHeader(
-            name: senderBot.name.resolve(s.locale),
+            name: authorName,
             avatar: BotAvatar(
               spec: senderBot.avatar,
               size: 22,
@@ -1241,6 +1275,17 @@ class _ChatScreenState extends State<ChatScreen> {
             alignRight: false,
           ),
         mainContent,
+        if (isAssistant)
+          _BotMessageActionBar(
+            key: ValueKey<String>('chat-msg-actions-${msg.id}'),
+            copyLabel: s.tr('复制文本', 'Copy text'),
+            replyLabel: s.tr('引用回复', 'Reply with quote'),
+            timeLabel: timeLabel,
+            onCopy: copyText.isNotEmpty ? () => unawaited(_copyMessageText(copyText)) : null,
+            onReply: copyText.isNotEmpty
+                ? () => _quoteMessage(messageId: msg.id, author: authorName, excerpt: copyText)
+                : null,
+          ),
       ],
     );
   }
@@ -1387,6 +1432,115 @@ class _BotBubble extends StatelessWidget {
       behavior: HitTestBehavior.opaque,
       onLongPress: onLongPress,
       child: content,
+    );
+  }
+}
+
+/// Persistent low-contrast action and timestamp bar placed beneath frameless assistant messages.
+/// Visually anchors the end of each message so consecutive bot replies are clearly separated.
+class _BotMessageActionBar extends StatelessWidget {
+  const _BotMessageActionBar({
+    super.key,
+    required this.copyLabel,
+    required this.replyLabel,
+    this.timeLabel,
+    this.onCopy,
+    this.onReply,
+  });
+
+  final String copyLabel;
+  final String replyLabel;
+  final String? timeLabel;
+  final VoidCallback? onCopy;
+  final VoidCallback? onReply;
+
+  @override
+  Widget build(BuildContext context) {
+    final hasActions = onCopy != null || onReply != null;
+    final hasTime = timeLabel != null && timeLabel!.isNotEmpty;
+    if (!hasActions && !hasTime) return const SizedBox.shrink();
+    final theme = BotSeatTheme.of(context);
+    final muted = theme.palette.muted.withValues(alpha: 0.72);
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 1),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: <Widget>[
+          if (onCopy != null)
+            _BotActionIconButton(
+              icon: BotSeatIcons.copy,
+              label: copyLabel,
+              color: muted,
+              trailingGap: onReply != null ? 10 : (hasTime ? 7 : 0),
+              onTap: onCopy!,
+            ),
+          if (onReply != null)
+            _BotActionIconButton(
+              icon: BotSeatIcons.reply,
+              label: replyLabel,
+              color: muted,
+              trailingGap: hasTime ? 7 : 0,
+              onTap: onReply!,
+            ),
+          if (hasTime) ...<Widget>[
+            if (hasActions)
+              Padding(
+                padding: const EdgeInsets.only(right: 7),
+                child: Text(
+                  '·',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    height: 1.2,
+                    color: muted.withValues(alpha: 0.7),
+                  ),
+                ),
+              ),
+            Text(
+              timeLabel!,
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.2,
+                color: muted,
+                fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _BotActionIconButton extends StatelessWidget {
+  const _BotActionIconButton({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.trailingGap,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final Color color;
+  final double trailingGap;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: label,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(0, 6, trailingGap, 6),
+          child: Icon(icon, size: 14, color: color),
+        ),
+      ),
     );
   }
 }
