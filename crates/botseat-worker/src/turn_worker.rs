@@ -876,6 +876,7 @@ impl JobHandler for BotWakeMultiplexHandler {
             kind,
             "channel_round"
                 | "subagent_run"
+                | "subagent_completion"
                 | "user_turn"
                 | "question_answered"
                 | "secret_submitted"
