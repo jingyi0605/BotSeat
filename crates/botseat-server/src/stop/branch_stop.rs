@@ -39,7 +39,7 @@ pub async fn list_channel_branches(
         .fetch_optional(&state.pool)
         .await?;
 
-    if kind.as_deref() != Some("bot_dm") {
+    if !matches!(kind.as_deref(), Some("bot_dm" | "bot_side_chat")) {
         return Err(ApiError::not_found(
             "channel_not_found",
             "Bot DM channel not found",
@@ -128,7 +128,7 @@ pub async fn stop_channel_branch(
             .fetch_optional(&state.pool)
             .await?;
 
-    if channel_kind.as_deref() != Some("bot_dm") {
+    if !matches!(channel_kind.as_deref(), Some("bot_dm" | "bot_side_chat")) {
         return Err(ApiError::not_found(
             "channel_not_found",
             "Bot DM channel not found",

@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use botseat_core::chat::{
     UserFormReceiptStatus, UserFormSpec, normalize_process_secret_name, parse_user_form_receipt,
@@ -48,7 +48,7 @@ pub async fn list_channels(
         .list_channels_for_owner(&auth.user_id)
         .await?
         .into_iter()
-        .filter(|c| c.kind != ChannelKind::AgentDm)
+        .filter(|c| !matches!(c.kind, ChannelKind::AgentDm | ChannelKind::BotSideChat))
         .collect();
     Ok(Json(json!({ "channels": channels })))
 }
@@ -310,6 +310,12 @@ pub async fn get_conversation(
             .metadata
             .get("botId")
             .and_then(Value::as_str)
+            .or_else(|| {
+                ch.metadata
+                    .get("sideChat")
+                    .and_then(|s| s.get("botId"))
+                    .and_then(Value::as_str)
+            })
             .and_then(|s| Uuid::parse_str(s).ok());
         let bot = match primary_bot_id {
             Some(bid) => bot_repo.get_bot(bid).await?,
@@ -385,6 +391,7 @@ pub async fn get_conversation(
 pub async fn post_conversation_message(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
     Path(conversation_id): Path<Uuid>,
     Json(req): Json<PostMessageRequest>,
 ) -> ApiResult<Response> {
@@ -408,7 +415,14 @@ pub async fn post_conversation_message(
         ));
     };
 
-    post_channel_message(State(state), Extension(auth), Path(channel_id), Json(req)).await
+    post_channel_message(
+        State(state),
+        Extension(auth),
+        headers,
+        Path(channel_id),
+        Json(req),
+    )
+    .await
 }
 
 // ----------------------------------------------------------------------------
@@ -606,6 +620,7 @@ pub struct PostMessageRequest {
     pub client_id: Option<String>,
     pub root_message_id: Option<Uuid>,
     pub metadata: Option<Value>,
+    pub delivery_mode: Option<String>,
 }
 
 /// `POST /api/v0/channels/:id/messages` -> `202`
@@ -616,6 +631,7 @@ pub struct PostMessageRequest {
 pub async fn post_channel_message(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
     Path(channel_id): Path<Uuid>,
     Json(req): Json<PostMessageRequest>,
 ) -> ApiResult<Response> {
@@ -681,20 +697,36 @@ pub async fn post_channel_message(
         .verify_channel_access(channel_id, &auth.user_id, auth.actor_ownership_epoch)
         .await?;
 
-    let attachments_meta = req.metadata.clone();
+    let mut effective_metadata = req.metadata.clone();
+    let supports_panel = crate::spec023::client_supports_parallel_tasks(&headers, None)
+        || req
+            .delivery_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("panel"));
+    if supports_panel {
+        let mut obj = effective_metadata
+            .take()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        obj.entry("deliveryMode".to_owned())
+            .or_insert_with(|| json!("panel"));
+        effective_metadata = Some(Value::Object(obj));
+    }
+
+    let attachments_meta = effective_metadata.clone();
     let send_res = chat_repo
         .send_user_message_atomic(
             channel_id,
             &req.content,
             req.client_id.as_deref(),
             req.root_message_id,
-            req.metadata,
+            effective_metadata,
         )
         .await?;
 
-    // Index `bot_dm` message attachments into `library_entries` bound to this bot
+    // Index `bot_dm` and `bot_side_chat` message attachments into `library_entries` bound to this bot
     if !send_res.was_duplicate
-        && channel.kind == ChannelKind::BotDm
+        && matches!(channel.kind, ChannelKind::BotDm | ChannelKind::BotSideChat)
         && let Some(atts) = attachments_meta
             .as_ref()
             .and_then(|m| m.get("attachments"))
@@ -705,6 +737,13 @@ pub async fn post_channel_message(
             .metadata
             .get("botId")
             .and_then(Value::as_str)
+            .or_else(|| {
+                channel
+                    .metadata
+                    .get("sideChat")
+                    .and_then(|s| s.get("botId"))
+                    .and_then(Value::as_str)
+            })
             .and_then(|s| Uuid::parse_str(s).ok());
         if let Some(bot_id) = dm_bot_id {
             let mut tx = state.pool.begin().await?;

@@ -2082,6 +2082,12 @@ pub async fn invoke_plugin_tool(
 
                 let now = Utc::now();
                 let approval_id = new_uuid_v7();
+                let (run_origin_cid, run_subagent_id, run_task_id, run_task_gen) =
+                    crate::plugins::drafts_and_bitwarden::resolve_run_approval_context(
+                        &state.pool,
+                        req.run_id,
+                    )
+                    .await;
                 let approval = ApprovalRequest {
                     id: approval_id,
                     kind: ApprovalKind::HostAction,
@@ -2103,6 +2109,10 @@ pub async fn invoke_plugin_tool(
                         "argsHash": args_hash,
                         "isDestructive": is_destructive,
                         "arguments": req.arguments,
+                        "originChannelId": run_origin_cid.map(|id| id.to_string()),
+                        "subagentId": run_subagent_id.map(|id| id.to_string()),
+                        "taskId": run_task_id.map(|id| id.to_string()),
+                        "generation": run_task_gen,
                     }),
                     decision_payload: None,
                     expires_at: Some(now + Duration::minutes(15)),
@@ -2113,11 +2123,12 @@ pub async fn invoke_plugin_tool(
                 };
                 let (mut saved, _created_new) = repo.insert_or_get_approval(&approval).await?;
 
-                // Link a real approval card message in owner's bot_dm channel when bot_id is provided (`P1-5`)
+                // Link a real approval card message in the originating conversation (`bot_dm` or `bot_side_chat`)
                 if saved.channel_id.is_none()
                     && let Some(bot_id) = req.bot_id
                 {
-                    let channel_id = resolve_owner_bot_dm_channel(&state, bot_id, None).await?;
+                    let channel_id =
+                        resolve_owner_bot_dm_channel(&state, bot_id, run_origin_cid).await?;
                     let msg_id = new_uuid_v7();
                     let card_meta = json!({
                         "cardType": "plugin-tool-write",

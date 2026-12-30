@@ -305,6 +305,7 @@ pub fn build_api_router(state: AppState) -> Router {
         );
 
     let router = crate::spec005::mount_routes(router);
+    let router = crate::spec023::mount_spec023_routes(router);
     let router = crate::model_gateway::mount_model_gateway_routes(router);
     // Enterprise space, collab, two-phase handover, templates/skills & enterprise plugin center (`Spec 011`)
     let router = crate::enterprise::mount_enterprise_routes(router);

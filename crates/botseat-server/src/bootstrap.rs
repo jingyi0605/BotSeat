@@ -248,14 +248,14 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
         })
         .collect::<Result<_, _>>()?;
 
-    // 4. Visible channels (exclude internal agent_dm channels; A2A messages project onto bot_dm)
+    // 4. Visible channels (exclude internal agent_dm & Spec 023 bot_side_chat channels)
     let channel_rows = sqlx::query(
         r#"
         SELECT id, kind, name, description, avatar_path, group_mode, notifications_muted,
                hidden_from_sidebar, metadata, updated_at
         FROM channels
         WHERE archived_at IS NULL
-          AND kind <> 'agent_dm'
+          AND kind NOT IN ('agent_dm', 'bot_side_chat')
         ORDER BY updated_at DESC
         LIMIT 200
         "#,
@@ -312,7 +312,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
         })
         .collect::<Result<_, _>>()?;
 
-    // 5. Latest message per visible channel
+    // 5. Latest message per visible channel (exclude agent_dm, bot_side_chat, and task_anchor rows)
     let msg_rows = sqlx::query(
         r#"
         SELECT DISTINCT ON (m.channel_id)
@@ -320,7 +320,8 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
         FROM channel_messages m
         INNER JOIN channels c ON c.id = m.channel_id
         WHERE c.archived_at IS NULL
-          AND c.kind <> 'agent_dm'
+          AND c.kind NOT IN ('agent_dm', 'bot_side_chat')
+          AND COALESCE(m.metadata->>'kind', '') <> 'task_anchor'
         ORDER BY m.channel_id, m.sequence DESC
         "#,
     )
@@ -469,6 +470,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
         "runtime": health.runtime,
         "capabilities": {
             "instance": state.config.instance_capabilities(),
+            "parallelTasksV1": true,
             "mandatoryClient": if state.config.is_enterprise() {
                 let snap = state.enterprise_policy.snapshot();
                 botseat_core::enterprise::compute_effective_mandatory_client_capabilities(

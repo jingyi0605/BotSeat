@@ -3,6 +3,7 @@
 //! (2026-12-22 architecture revision: `FP-048` + `FP-056-BYO`).
 
 pub mod boat;
+pub mod concurrency;
 pub mod daytona;
 pub mod docker;
 pub mod e2b;
@@ -31,6 +32,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use boat::{BoatConfig, BoatDriver};
+pub use concurrency::{
+    GUI_RESOURCE_LOCK_NS, PgAdvisoryResourceGuard, SHARED_FILE_WRITE_LOCK_NS,
+    WORKSPACE_ARCHIVE_LOCK_NS, clear_workspace_hydrated, is_workspace_hydrated, lock_subkey,
+    mark_workspace_hydrated, normalize_lexical_path, resolve_task_scoped_path,
+};
 pub use daytona::{DaytonaConfig, DaytonaDriver};
 pub use docker::{DockerComputerConfig, DockerComputerDriver};
 pub use e2b::{E2bConfig, E2bDriver};

@@ -394,7 +394,11 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
     let has_channel = frozen.map_or(ctx.channel_id.is_some(), |f| f.has_channel);
     let is_primary = frozen.map_or(ctx.is_primary_bot, |f| f.is_primary_bot);
     let is_group = frozen.map_or(ctx.channel_kind == Some(ChannelKind::Group), |f| f.is_group);
-    let is_dm = !is_group && ctx.channel_kind == Some(ChannelKind::BotDm);
+    let is_dm = !is_group
+        && matches!(
+            ctx.channel_kind,
+            Some(ChannelKind::BotDm | ChannelKind::BotSideChat)
+        );
     let is_coordinated = frozen.map_or(
         is_group && ctx.group_mode == Some(GroupMode::Coordinated),
         |f| f.is_coordinated_group,
@@ -937,7 +941,7 @@ pub fn render_rich_output_guidance(
 ) -> String {
     if !matches!(
         ctx.channel_kind,
-        Some(ChannelKind::BotDm | ChannelKind::Group)
+        Some(ChannelKind::BotDm | ChannelKind::BotSideChat | ChannelKind::Group)
     ) {
         return String::new();
     }
@@ -1052,6 +1056,7 @@ impl InternalToolsHttpClient {
             "botId": ctx.bot_id,
             "runId": ctx.run_id,
             "channelId": ctx.channel_id,
+            "userMessageId": ctx.user_message_id,
             "runOrigin": ctx.run_origin,
             "isSubagent": ctx.is_subagent,
             "subagentType": ctx.subagent_type,

@@ -17,7 +17,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::stop::{
     clear_run_cancel_pending, compute_background_work_pending, resolve_computer_target,
-    stop_subagents_recursive, suppress_background_shells_in_tx,
+    stop_non_delegated_subagents_recursive, suppress_background_shells_in_tx,
 };
 
 /// `POST /api/v0/runs/:id/cancel`
@@ -163,8 +163,9 @@ pub async fn cancel_run(state: &AppState, auth: &AuthContext, run_id: Uuid) -> A
         status.as_str()
     };
 
-    // Stop associated subagents (and retry any subagents with `cancelTransportPending = true`)
-    if let Err(err) = stop_subagents_recursive(state, &[run_id]).await {
+    // Ordinary foreground Stop stops non-delegated internal subagents ONLY, preserving
+    // already-delegated durable parallel tasks (`bot_tasks`) (`Spec 023` §2.3.2 & §7.5).
+    if let Err(err) = stop_non_delegated_subagents_recursive(state, &[run_id]).await {
         return Err(ApiError::unavailable(
             "turn_cancel_incomplete",
             format!("Subagent cancellation incomplete: {err}"),

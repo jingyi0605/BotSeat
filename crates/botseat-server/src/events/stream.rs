@@ -79,6 +79,7 @@ pub fn build_snapshot_required(
 #[serde(rename_all = "camelCase")]
 pub struct EventStreamQuery {
     pub after: Option<String>,
+    pub capabilities: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,6 +87,7 @@ pub struct EventStreamQuery {
 pub struct EventPollQuery {
     pub after: Option<String>,
     pub wait_ms: Option<String>,
+    pub capabilities: Option<String>,
 }
 
 /// Parse non-negative decimal integer cursor from query `after` or `Last-Event-ID` header.
@@ -157,6 +159,152 @@ fn visible_to(event: &ProductEvent, user_id: &str) -> bool {
     ) || event.entity_id.as_deref() == Some(user_id)
 }
 
+fn is_spec023_topic(topic: &str) -> bool {
+    use botseat_core::event_topics::*;
+    matches!(
+        topic,
+        BOT_TASK_UPDATED | SIDE_CHAT_CREATED | SIDE_CHAT_UPDATED | SIDE_CHAT_DELETED
+    )
+}
+
+fn extract_event_channel_id(ev: &ProductEvent) -> Option<uuid::Uuid> {
+    ev.payload
+        .get("channelId")
+        .or_else(|| ev.payload.get("originChannelId"))
+        .and_then(Value::as_str)
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        .or_else(|| {
+            if ev.topic.starts_with("channel.") {
+                ev.entity_id
+                    .as_deref()
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
+            } else {
+                None
+            }
+        })
+}
+
+/// Filter a batch of public events for a specific user/space/capability level.
+/// - Legacy clients (`!supports_parallel_tasks`) never receive `bot_task.*`, `side_chat.*`, or
+///   `channel.*` events emitted for `bot_side_chat` channels.
+/// - Enterprise spaces restrict `bot_task.*`, `side_chat.*`, and `bot_side_chat` channel events
+///   to the bot's current owner and active ownership epoch.
+async fn filter_events_for_client(
+    state: &AppState,
+    user_id: &str,
+    supports_parallel_tasks: bool,
+    device_filter: Option<&str>,
+    events: Vec<ProductEvent>,
+) -> Vec<ProductEvent> {
+    use std::collections::HashSet;
+
+    let is_enterprise = state.config.is_enterprise();
+    let mut candidate_channel_ids: Vec<uuid::Uuid> = Vec::new();
+    let mut candidate_bot_ids: Vec<uuid::Uuid> = Vec::new();
+
+    for ev in &events {
+        if !supports_parallel_tasks
+            && ev.topic.starts_with("channel.")
+            && ev.payload.get("channelKind").and_then(Value::as_str) != Some("bot_side_chat")
+            && let Some(cid) = extract_event_channel_id(ev)
+        {
+            candidate_channel_ids.push(cid);
+        }
+        if is_enterprise
+            && (is_spec023_topic(&ev.topic) || ev.topic.starts_with("channel."))
+            && let Some(bid) = ev
+                .payload
+                .get("botId")
+                .and_then(Value::as_str)
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        {
+            candidate_bot_ids.push(bid);
+        }
+    }
+
+    let visible_legacy_channel_ids: HashSet<uuid::Uuid> = if !candidate_channel_ids.is_empty() {
+        candidate_channel_ids.sort();
+        candidate_channel_ids.dedup();
+        sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT id FROM channels WHERE id = ANY($1) AND kind <> 'bot_side_chat'",
+        )
+        .bind(&candidate_channel_ids)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+    } else {
+        HashSet::new()
+    };
+
+    let owned_bots: std::collections::HashMap<uuid::Uuid, i32> = if is_enterprise
+        && !candidate_bot_ids.is_empty()
+    {
+        candidate_bot_ids.sort();
+        candidate_bot_ids.dedup();
+        sqlx::query_as::<_, (uuid::Uuid, i32)>(
+            "SELECT id, ownership_epoch FROM bots WHERE id = ANY($1) AND owner_user_id = $2 AND enterprise_lifecycle = 'active' AND archived_at IS NULL",
+        )
+        .bind(&candidate_bot_ids)
+        .bind(user_id)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    events
+        .into_iter()
+        .filter(|ev| {
+            if !matches_device_filter(ev, user_id, device_filter) {
+                return false;
+            }
+            if !supports_parallel_tasks {
+                if is_spec023_topic(&ev.topic) {
+                    return false;
+                }
+                if ev.payload.get("channelKind").and_then(Value::as_str) == Some("bot_side_chat") {
+                    return false;
+                }
+                if ev.topic.starts_with("channel.")
+                    && ev.topic != botseat_core::event_topics::CHANNEL_DELETED
+                    && let Some(cid) = extract_event_channel_id(ev)
+                    && !visible_legacy_channel_ids.contains(&cid)
+                {
+                    return false;
+                }
+            }
+            if is_enterprise && is_spec023_topic(&ev.topic) {
+                if let Some(owner) = ev.payload.get("ownerUserId").and_then(Value::as_str)
+                    && owner != user_id
+                {
+                    return false;
+                }
+                if let Some(bid) = ev
+                    .payload
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                {
+                    let Some(&cur_epoch) = owned_bots.get(&bid) else {
+                        return false;
+                    };
+                    if let Some(ev_epoch) = ev.payload.get("ownershipEpoch").and_then(Value::as_i64)
+                        && ev_epoch as i32 != cur_epoch
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .collect()
+}
+
 /// `GET /api/v0/events/poll?after=<seq>&waitMs=<0..=25000>`.
 pub async fn poll_events(
     Extension(auth): Extension<AuthContext>,
@@ -166,6 +314,8 @@ pub async fn poll_events(
 ) -> ApiResult<Json<Value>> {
     let mut cursor = parse_cursor(query.after.as_deref(), &headers)?;
     let wait_ms = parse_wait_ms(query.wait_ms.as_deref())?;
+    let supports_parallel_tasks =
+        crate::spec023::client_supports_parallel_tasks(&headers, query.capabilities.as_deref());
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     let repo = EventLogRepo::new(state.pool.clone());
 
@@ -189,11 +339,18 @@ pub async fn poll_events(
                 return Ok(Json(json!({ "events": [ev] })));
             }
             PublicEventWindow::Events {
-                mut events,
+                events,
                 scanned_through,
             } => {
                 let full_batch = events.len() == EVENT_BATCH_LIMIT as usize;
-                events.retain(|ev| visible_to(ev, &auth.user_id));
+                let events = filter_events_for_client(
+                    &state,
+                    &auth.user_id,
+                    supports_parallel_tasks,
+                    None,
+                    events,
+                )
+                .await;
                 if !events.is_empty() {
                     let wire: Vec<WireProductEvent> = events.into_iter().map(Into::into).collect();
                     return Ok(Json(json!({ "events": wire })));
@@ -227,6 +384,7 @@ struct SseLoopState {
     cursor: i64,
     sent_connected: bool,
     shutdown: CancellationToken,
+    supports_parallel_tasks: bool,
     /// `Some(installationId)` restricts the stream to `notification.deliver` events for one device.
     device_filter: Option<String>,
     _session_guard: Option<LiveSessionStreamGuard>,
@@ -243,7 +401,15 @@ pub async fn stream_events(
     Query(query): Query<EventStreamQuery>,
 ) -> ApiResult<Response> {
     let cursor = parse_cursor(query.after.as_deref(), &headers)?;
-    Ok(sse_response(state, auth, cursor, None))
+    let supports_parallel_tasks =
+        crate::spec023::client_supports_parallel_tasks(&headers, query.capabilities.as_deref());
+    Ok(sse_response(
+        state,
+        auth,
+        cursor,
+        None,
+        supports_parallel_tasks,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -281,7 +447,13 @@ pub async fn stream_notifications(
             .fetch_one(&state.pool)
             .await?
     };
-    Ok(sse_response(state, auth, cursor, Some(installation_id)))
+    Ok(sse_response(
+        state,
+        auth,
+        cursor,
+        Some(installation_id),
+        true,
+    ))
 }
 
 fn matches_device_filter(ev: &ProductEvent, user_id: &str, filter: Option<&str>) -> bool {
@@ -300,6 +472,7 @@ fn sse_response(
     auth: AuthContext,
     cursor: i64,
     device_filter: Option<String>,
+    supports_parallel_tasks: bool,
 ) -> Response {
     let repo = EventLogRepo::new(state.pool.clone());
     let shutdown = state.shutdown.child_token();
@@ -315,6 +488,7 @@ fn sse_response(
         cursor,
         sent_connected: false,
         shutdown,
+        supports_parallel_tasks,
         device_filter,
         _session_guard: session_guard,
     };
@@ -365,13 +539,18 @@ fn sse_response(
                     return Some((Ok(Bytes::from(frame)), ctx));
                 }
                 Ok(PublicEventWindow::Events {
-                    mut events,
+                    events,
                     scanned_through,
                 }) => {
                     let full_batch = events.len() == EVENT_BATCH_LIMIT as usize;
-                    events.retain(|ev| {
-                        matches_device_filter(ev, &ctx.user_id, ctx.device_filter.as_deref())
-                    });
+                    let events = filter_events_for_client(
+                        &ctx.state,
+                        &ctx.user_id,
+                        ctx.supports_parallel_tasks,
+                        ctx.device_filter.as_deref(),
+                        events,
+                    )
+                    .await;
                     if !events.is_empty() {
                         let mut buf = String::with_capacity(events.len() * 256);
                         for ev in events {

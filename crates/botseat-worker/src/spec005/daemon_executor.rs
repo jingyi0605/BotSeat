@@ -15,7 +15,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use botseat_core::bot::{MAX_AVATAR_BYTES, sniff_avatar_image};
 use botseat_core::chat::CompactionConfig;
-use botseat_core::enums::{ChannelKind, GroupMode, JobQueueName, SpaceType};
+use botseat_core::enums::{BotTaskDeliveryMode, ChannelKind, GroupMode, JobQueueName, SpaceType};
 use botseat_core::execution_env::{
     BotEnvironmentMode, ExecutionEnvironmentRouter, RouteExecutionDecision, RouteExecutionRequest,
     SaidLog, VOICE_NARRATION_MAX_PER_TURN, VOICE_NARRATION_OPENING_RESERVE_MS,
@@ -39,8 +39,9 @@ use botseat_core::tool_contracts::{canonical_json_string, sha256_short_hex};
 use botseat_core::voice::{VOICE_DIGEST_SILENT_SOURCE, apply_voice_digest_isolation};
 use botseat_core::{CoreError, EnterprisePluginPolicyHook};
 use botseat_db::{
-    ComputersRepo, DbError, JobQueueRepo, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo,
-    Spec005GroupRepo, Spec005MemoryRepo, Spec005RoutineRepo, TaskSettingsRepo,
+    ComputersRepo, CreateTaskWithSubagentInput, DbError, JobQueueRepo, Spec005BotRepo,
+    Spec005CalendarRepo, Spec005ChatRepo, Spec005GroupRepo, Spec005MemoryRepo, Spec005RoutineRepo,
+    Spec023Repo, TaskSettingsRepo,
 };
 use botseat_messaging::{MessageImage, PromptCacheHints, inspect_image_for_vision};
 use chrono::{DateTime, Utc};
@@ -53,8 +54,8 @@ use uuid::Uuid;
 use crate::agent_loop::{
     AgentTurnConfig, AgentTurnMessage, CALL_TOOL_NAME, CustomToolHandler, DynamicToolCatalog,
     FIND_TOOLS_NAME, ModelToolCall, ModelTurnInput, ModelTurnProvider, NativeAgentLoop,
-    ToolDescriptor, ToolExecutionOutput, VoiceToolNarratorHook, WebSearchProvider,
-    read_sandbox_binary_file,
+    StepBoundaryAction, StepBoundaryHook, ToolDescriptor, ToolExecutionOutput,
+    VoiceToolNarratorHook, WebSearchProvider, read_sandbox_binary_file,
 };
 use crate::model_provider::{
     RoutedModelRuntime, TurnModelContext, VoiceSpeechStreamContext, post_group_speech_chunk,
@@ -65,7 +66,7 @@ use crate::sandbox::{
     AgentHomeStore, NoneDriver, SandboxDriverRegistry, SandboxExecutionDriver,
     SandboxInstanceHandle, build_driver_from_computer,
 };
-use crate::spec005::compaction::maybe_compact_channel_context;
+use crate::spec005::compaction::maybe_compact_channel_context_up_to;
 use crate::spec005::executor::{
     BotRunExecutor, BotTurnOutcome, BotTurnRequest, CurationTurnRequest, RoutineTurnRequest,
     SubagentTurnRequest,
@@ -362,13 +363,45 @@ impl DaemonBotRunExecutor {
                 if let (Some(store), Some(staging_root)) =
                     (&self.home_store, &self.workspace_staging_dir)
                 {
-                    let staging = staging_root.join(&bot_id_str);
-                    if let Err(err) = driver.import_workspace(&handle, &staging, store).await {
-                        warn!(
-                            bot_id = %bot.id,
-                            error = %err,
-                            "Sandbox workspace import failed; continuing with live sandbox handle"
-                        );
+                    // Spec 023 §2.3.3: Coordinate workspace archive import under cross-worker
+                    // advisory lock so cold-start imports happen ONCE and NEVER overwrite live
+                    // files written by a concurrently running sibling task.
+                    let cancel = CancellationToken::new();
+                    let archive_guard = crate::sandbox::PgAdvisoryResourceGuard::acquire_with_wait(
+                        &self.pool,
+                        crate::sandbox::WORKSPACE_ARCHIVE_LOCK_NS,
+                        &bot_id_str,
+                        std::time::Duration::from_secs(30),
+                        &cancel,
+                        "workspace_archive_busy",
+                        "Workspace archive import is busy",
+                    )
+                    .await
+                    .ok();
+                    let active_sibling_leases: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM bot_run_leases WHERE bot_id = $1 AND expires_at >= now()",
+                    )
+                    .bind(bot.id)
+                    .fetch_one(&self.pool)
+                    .await
+                    .unwrap_or(0);
+                    let should_import = active_sibling_leases <= 1
+                        && !crate::sandbox::is_workspace_hydrated(&bot_id_str);
+                    if should_import {
+                        let staging = staging_root.join(&bot_id_str);
+                        match driver.import_workspace(&handle, &staging, store).await {
+                            Ok(_) => crate::sandbox::mark_workspace_hydrated(&bot_id_str),
+                            Err(err) => {
+                                warn!(
+                                    bot_id = %bot.id,
+                                    error = %err,
+                                    "Sandbox workspace import failed; continuing with live sandbox handle"
+                                );
+                            }
+                        }
+                    }
+                    if let Some(g) = archive_guard {
+                        g.release().await;
                     }
                 }
                 if let Some(wd) = &self.watchdog {
@@ -452,14 +485,16 @@ impl DaemonBotRunExecutor {
         Arc::new(bridge)
     }
 
-    /// Loads the recent channel transcript as model messages. When `peer_view_bot_id` is set
-    /// (agent-to-agent channels), messages authored by other bots are presented as `user` turns
-    /// prefixed with the sender name, so the running bot does not mistake them for its own words.
+    /// Loads the recent channel transcript as model messages, strictly capped at `max_sequence`
+    /// when provided (`Spec 023` §2.3.1) and excluding hidden `task_anchor` system rows.
+    /// When `peer_view_bot_id` is set (agent-to-agent channels), messages authored by other bots
+    /// are presented as `user` turns prefixed with the sender name.
     async fn load_recent_channel_history(
         &self,
         channel_id: Uuid,
         limit: i64,
         peer_view_bot_id: Option<Uuid>,
+        max_sequence: Option<i64>,
     ) -> Result<(Vec<AgentTurnMessage>, String), DbError> {
         let rows = sqlx::query(
             r#"
@@ -468,6 +503,8 @@ impl DaemonBotRunExecutor {
                 SELECT sequence, sender_kind, sender_bot_id, content, metadata
                 FROM channel_messages
                 WHERE channel_id = $1
+                  AND COALESCE(metadata->>'kind', '') <> 'task_anchor'
+                  AND ($3::bigint IS NULL OR sequence <= $3)
                 ORDER BY sequence DESC
                 LIMIT $2
             ) recent
@@ -477,6 +514,7 @@ impl DaemonBotRunExecutor {
         )
         .bind(channel_id)
         .bind(limit.clamp(1, 50))
+        .bind(max_sequence)
         .fetch_all(&self.pool)
         .await?;
 
@@ -485,66 +523,9 @@ impl DaemonBotRunExecutor {
         for row in rows {
             let sender: String = row.try_get("sender_kind")?;
             let sender_bot_id: Option<Uuid> = row.try_get("sender_bot_id")?;
-            let mut content: String = row.try_get("content")?;
+            let raw_content: String = row.try_get("content")?;
             let metadata: Value = row.try_get("metadata")?;
-            if let Some(atts) = metadata.get("attachments").and_then(Value::as_array)
-                && !atts.is_empty()
-            {
-                let summaries: Vec<String> = atts
-                    .iter()
-                    .filter_map(|att| {
-                        let sha = att.get("sha256").and_then(Value::as_str).or_else(|| {
-                            att.get("assetRef")
-                                .and_then(Value::as_str)
-                                .and_then(|r| r.strip_prefix("asset:"))
-                        })?;
-                        let name = att
-                            .get("fileName")
-                            .or_else(|| att.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("attachment");
-                        let mime = att
-                            .get("mimeType")
-                            .and_then(Value::as_str)
-                            .unwrap_or("application/octet-stream");
-                        Some(format!("{name} ({mime}, assetSha256: {sha})"))
-                    })
-                    .collect();
-                if !summaries.is_empty() {
-                    if !content.is_empty() {
-                        content.push('\n');
-                    }
-                    content.push_str(&format!("[Attached files: {}]", summaries.join(", ")));
-                }
-            }
-            if let Some(receipt) = metadata.get("secretReceipt").and_then(Value::as_object)
-                && receipt.get("stored").and_then(Value::as_bool) == Some(true)
-                && let Some(secret_name) = receipt.get("name").and_then(Value::as_str)
-            {
-                if !content.is_empty() {
-                    content.push('\n');
-                }
-                content.push_str(&format!(
-                    "[Secret submitted: {secret_name} is securely stored and injected as ${secret_name} in sandbox Shell commands]"
-                ));
-            }
-            if let Some(raw_receipt) = metadata.get("userFormReceipt")
-                && let Ok(receipt) = serde_json::from_value::<botseat_core::chat::UserFormReceipt>(
-                    raw_receipt.clone(),
-                )
-            {
-                let summary = botseat_core::chat::format_user_form_receipt_summary(&receipt);
-                if !content.is_empty() {
-                    content.push('\n');
-                }
-                content.push_str(&format!("[User form submitted: {summary}]"));
-            }
-            for note in botseat_core::chat::format_card_status_annotations(&metadata) {
-                if !content.is_empty() {
-                    content.push('\n');
-                }
-                content.push_str(&note);
-            }
+            let content = format_channel_message_content(raw_content, &metadata);
             let is_peer = sender == "agent"
                 && peer_view_bot_id.is_some()
                 && sender_bot_id.is_some()
@@ -3203,8 +3184,78 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         };
         let internal_client = self.internal_tools_client();
 
-        // Production compaction check & Epoch session loading (`Spec 004.2` §3.2.2)
-        let context_session = match maybe_compact_channel_context(
+        // Spec 023 §2.3.1: Anchor exact target `user_message_id` and compute upper sequence bound
+        // BEFORE compaction and history loading so queued later messages are NEVER swallowed.
+        let (target_user_seq, exact_user_prompt): (Option<i64>, Option<String>) =
+            if let Some(umid) = req.user_message_id {
+                let msg_row = sqlx::query(
+                    r#"
+                    SELECT sequence, content, metadata
+                    FROM channel_messages
+                    WHERE channel_id = $1 AND id = $2
+                    "#,
+                )
+                .bind(req.channel_id)
+                .bind(umid)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or_else(|| {
+                    DbError::Core(CoreError::not_found(
+                        "user_message_not_found",
+                        format!(
+                            "Target user_message_id '{umid}' was not found in channel '{}'",
+                            req.channel_id
+                        ),
+                    ))
+                })?;
+                let seq: i64 = msg_row.try_get("sequence")?;
+                let content: String = msg_row.try_get("content")?;
+                let metadata: Value = msg_row.try_get("metadata")?;
+                let formatted = format_channel_message_content(content, &metadata);
+                (Some(seq), Some(formatted))
+            } else {
+                // For non-user turns (e.g. background_revival / question_answered), cap upper_seq
+                // strictly below the earliest queued/running `user_turn` in this channel so we
+                // never advance `through_channel_seq` past unconsumed user input.
+                let earliest_pending_user_seq: Option<i64> = sqlx::query_scalar(
+                    r#"
+                    SELECT MIN(m.sequence)
+                    FROM job_queue jq
+                    JOIN channel_messages m
+                      ON m.channel_id = $1
+                     AND m.id::text = jq.payload->>'messageId'
+                    WHERE jq.queue_name = 'bot-wake'
+                      AND jq.status IN ('queued', 'running')
+                      AND jq.payload->>'kind' = 'user_turn'
+                      AND jq.payload->>'channelId' = $2
+                    "#,
+                )
+                .bind(req.channel_id)
+                .bind(req.channel_id.to_string())
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten();
+                let upper_seq: Option<i64> = sqlx::query_scalar(
+                    r#"
+                    SELECT MAX(sequence)
+                    FROM channel_messages
+                    WHERE channel_id = $1
+                      AND COALESCE(metadata->>'kind', '') <> 'task_anchor'
+                      AND ($2::bigint IS NULL OR sequence < $2)
+                    "#,
+                )
+                .bind(req.channel_id)
+                .bind(earliest_pending_user_seq)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten();
+                (upper_seq, None)
+            };
+
+        // Production compaction check & Epoch session loading (`Spec 004.2` §3.2.2 + Spec 023 §2.3.1)
+        let context_session = match maybe_compact_channel_context_up_to(
             &self.pool,
             req.bot_id,
             req.channel_id,
@@ -3215,6 +3266,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             )
             .expect("default compaction config is valid"),
             false,
+            target_user_seq,
         )
         .await
         {
@@ -3456,8 +3508,8 @@ impl BotRunExecutor for DaemonBotRunExecutor {
 
         // Layer 2: Prefer Epoch `modelReplayLog` (preserves tool_calls, tool_results, FindTools schemas,
         // and Layer 3 reminders byte-identically across turns); fall back to recent `channel_messages`
-        // only on the first turn of a fresh/compacted Epoch.
-        let (fallback_history, latest_user_msg) = self
+        // bounded strictly by `target_user_seq` only on the first turn of a fresh/compacted Epoch.
+        let (fallback_history, fallback_latest_user_msg) = self
             .load_recent_channel_history(
                 req.channel_id,
                 20,
@@ -3466,8 +3518,10 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     Some(ChannelKind::AgentDm | ChannelKind::Group)
                 )
                 .then_some(req.bot_id),
+                target_user_seq,
             )
             .await?;
+        let latest_user_msg = exact_user_prompt.unwrap_or(fallback_latest_user_msg);
         let replay_history =
             replay_log_to_agent_messages(&snapshot_state.model_replay_log, session_epoch);
         let (history, visible_find_tools_in_history) = if !replay_history.is_empty() {
@@ -3665,46 +3719,33 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         }
 
         // 3c-2. Preserve inter-turn channel continuity (group peer replies, routine pushes,
-        // scheduled_once reminders, and multi-user messages that arrived after the previous replayed
-        // turn) inside Layer 3 so Layer 2 `modelReplayLog` stays 100% byte-identical (`Spec 004.2`).
+        // scheduled_once reminders, and intervening messages strictly BEFORE `target_user_seq`)
+        // inside Layer 3 so Layer 2 `modelReplayLog` stays 100% byte-identical (`Spec 004.2` + `Spec 023`).
         if !history.is_empty()
             && let Some(last_replayed_seq) = snapshot_state.latest_replay_channel_seq(session_epoch)
         {
-            let latest_user_seq: Option<i64> = if let Some(umid) = req.user_message_id {
-                sqlx::query_scalar(
-                    "SELECT sequence FROM channel_messages WHERE channel_id = $1 AND id = $2",
-                )
-                .bind(req.channel_id)
-                .bind(umid)
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten()
-            } else {
-                sqlx::query_scalar(
-                    "SELECT MAX(sequence) FROM channel_messages WHERE channel_id = $1 AND sender_kind = 'user'",
-                )
-                .bind(req.channel_id)
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten()
-            };
+            let replayed_run_ids: BTreeSet<String> = snapshot_state
+                .model_replay_log
+                .iter()
+                .filter(|e| e.epoch == session_epoch)
+                .filter_map(|e| e.run_id.clone())
+                .collect();
             let intervening_rows = sqlx::query(
                 r#"
-                SELECT m.sequence, m.sender_kind, m.sender_bot_id, m.content, m.metadata, b.name AS sender_name
+                SELECT m.sequence, m.sender_kind, m.sender_bot_id, m.source_run_id, m.content, m.metadata, b.name AS sender_name
                 FROM channel_messages m
                 LEFT JOIN bots b ON b.id = m.sender_bot_id
                 WHERE m.channel_id = $1
                   AND m.sequence > $2
-                  AND ($3::bigint IS NULL OR m.sequence <> $3)
+                  AND COALESCE(m.metadata->>'kind', '') <> 'task_anchor'
+                  AND ($3::bigint IS NULL OR m.sequence < $3)
                 ORDER BY m.sequence ASC
                 LIMIT 30
                 "#,
             )
             .bind(req.channel_id)
             .bind(last_replayed_seq)
-            .bind(latest_user_seq)
+            .bind(target_user_seq)
             .fetch_all(&self.pool)
             .await
             .unwrap_or_default();
@@ -3717,9 +3758,15 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 for r in intervening_rows {
                     let sk: String = r.try_get("sender_kind").unwrap_or_default();
                     let sbot: Option<Uuid> = r.try_get("sender_bot_id").ok().flatten();
+                    let srun: Option<Uuid> = r.try_get("source_run_id").ok().flatten();
                     let sname: Option<String> = r.try_get("sender_name").ok().flatten();
                     let content: String = r.try_get("content").unwrap_or_default();
                     let meta: Value = r.try_get("metadata").unwrap_or_else(|_| json!({}));
+                    if let Some(rid) = srun
+                        && replayed_run_ids.contains(&rid.to_string())
+                    {
+                        continue;
+                    }
                     let is_voice_msg = meta.get("voice").is_some_and(Value::is_object);
                     if content.trim().is_empty() {
                         continue;
@@ -3915,6 +3962,36 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         }
         if let Some(ws) = &self.web_search {
             agent_loop = agent_loop.with_web_search_provider(Arc::clone(ws));
+        }
+
+        // Spec 023 §2.3.1: Attach foreground step-boundary handoff hook for direct DM / Side Chat user turns
+        if !is_silent_digest
+            && req.origin == "user"
+            && matches!(
+                channel_kind,
+                Some(ChannelKind::BotDm | ChannelKind::BotSideChat)
+            )
+            && let Some(cur_seq) = target_user_seq
+        {
+            let delivery_mode = req
+                .payload
+                .get("deliveryMode")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<BotTaskDeliveryMode>().ok())
+                .unwrap_or(BotTaskDeliveryMode::Panel);
+            agent_loop = agent_loop.with_step_boundary_hook(Arc::new(ForegroundHandoffStepHook {
+                pool: self.pool.clone(),
+                bot_id: req.bot_id,
+                owner_user_id: bot.owner_user_id.clone(),
+                ownership_epoch: bot.ownership_epoch,
+                channel_id: req.channel_id,
+                origin_message_id: req.user_message_id,
+                parent_run_id: req.run_id,
+                current_user_seq: cur_seq,
+                original_user_prompt: base_user_prompt.clone(),
+                delivery_mode,
+                reminder_injected: AtomicBool::new(false),
+            }));
         }
 
         let initial_history_len = history.len();
@@ -4156,14 +4233,10 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     },
                 );
             }
-            let through_channel_seq: Option<i64> = sqlx::query_scalar(
-                "SELECT MAX(sequence) FROM channel_messages WHERE channel_id = $1",
-            )
-            .bind(req.channel_id)
-            .fetch_optional(&self.pool)
-            .await
-            .ok()
-            .flatten();
+            // Spec 023 §2.3.1: Anchor `through_channel_seq` strictly at the consumed turn's
+            // sequence (`target_user_seq`), NEVER an unbounded end-of-turn `MAX(sequence)`, so
+            // any user message arriving while this turn executed is preserved for its own turn.
+            let through_channel_seq = target_user_seq;
             snapshot_state.model_replay_log.push(ReplayTurnEntry {
                 epoch: session_epoch,
                 user_content: user_prompt.clone(),
@@ -4171,6 +4244,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 find_tools_delivered: outcome.delivered_find_tools.clone(),
                 sections_delivered: sections_delivered_this_turn,
                 through_channel_seq,
+                run_id: Some(req.run_id.to_string()),
             });
             snapshot_state.prune_replay_for_epoch(session_epoch);
             let merged_snapshot =
@@ -4302,6 +4376,41 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     .and_then(|r| ReasoningLevel::parse(r).ok()),
             )
         };
+        let chat_repo = Spec005ChatRepo::new(self.pool.clone());
+        let sub_ctx = chat_repo
+            .get_or_create_context_session(
+                req.parent_bot_id,
+                "subagent",
+                &req.subagent_id.to_string(),
+            )
+            .await?;
+        let _ = sqlx::query(
+            "UPDATE runs SET context_session_id = $2, updated_at = now() WHERE id = $1",
+        )
+        .bind(req.run_id)
+        .bind(sub_ctx.id)
+        .execute(&self.pool)
+        .await;
+        let sub_epoch = sub_ctx.compaction_epoch;
+        let mut sub_snapshot = PromptSnapshotState::from_snapshot_value(&sub_ctx.prompt_snapshot);
+        let sub_replay_history =
+            replay_log_to_agent_messages(&sub_snapshot.model_replay_log, sub_epoch);
+        let sub_visible_find_tools = if !sub_replay_history.is_empty() {
+            sub_snapshot.visible_find_tools_in_context(sub_epoch)
+        } else {
+            BTreeMap::new()
+        };
+
+        let sub_cache_hints = PromptCacheHints {
+            cache_key: Some(format!(
+                "botseat:{}:subagent:{}:e{}",
+                req.parent_bot_id, req.subagent_id, sub_epoch
+            )),
+            layer0_system_chars: None,
+            enable_breakpoints: true,
+            compaction_epoch: Some(sub_epoch),
+            frozen_prefix_sha: None,
+        };
         let model_provider = self.model_runtime.provider_for_turn(TurnModelContext {
             owner_user_id: parent_bot.owner_user_id.clone(),
             bot_id: Some(req.parent_bot_id),
@@ -4315,7 +4424,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             reasoning_override,
             voice_stream: None,
             preview_publisher: None,
-            cache_hints: None,
+            cache_hints: Some(sub_cache_hints),
         });
 
         let is_zero_tool = stype.is_zero_tool();
@@ -4486,13 +4595,60 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             &disabled_tool_set,
         );
 
+        // Drain any steering instructions already queued before this execution/resume starts
+        let spec023 = Spec023Repo::new(self.pool.clone());
+        let initial_steers = spec023
+            .consume_pending_subagent_messages(req.subagent_id)
+            .await
+            .unwrap_or_default();
+        let effective_sub_prompt = if sub_replay_history.is_empty() {
+            if initial_steers.is_empty() {
+                req.prompt.clone()
+            } else {
+                let steer_block = initial_steers
+                    .iter()
+                    .map(|m| format!("- [#{seq}] {}", m.content, seq = m.sequence))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "{}\n\n<system_reminder>\nAdditional steering instructions:\n{}\n</system_reminder>",
+                    req.prompt, steer_block
+                )
+            }
+        } else if !initial_steers.is_empty() {
+            let steer_block = initial_steers
+                .iter()
+                .map(|m| format!("- [#{seq}] {}", m.content, seq = m.sequence))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "<system_reminder>\nContinuing task with new steering / approval updates:\n{}\n</system_reminder>",
+                steer_block
+            )
+        } else {
+            "<system_reminder>\nContinue this task from your prior context and finish cleanly.\n</system_reminder>"
+                .to_owned()
+        };
+
+        agent_loop = agent_loop.with_step_boundary_hook(Arc::new(SubagentStepHook {
+            pool: self.pool.clone(),
+            subagent_id: req.subagent_id,
+            run_id: req.run_id,
+            task_id: req.task_id,
+        }));
+
+        let initial_sub_history_len = sub_replay_history.len();
         let cfg = AgentTurnConfig {
             run_id: req.run_id,
             bot_id: req.parent_bot_id.to_string(),
+            channel_id: req.parent_channel_id.map(|id| id.to_string()),
             system_prompt: Some(system_prompt),
+            initial_messages: sub_replay_history,
             allowed_tools,
+            visible_find_tools_in_history: sub_visible_find_tools,
             disabled_tools: disabled_tool_set,
             freeze_sandbox_tools: Some(live_has_sandbox),
+            default_working_directory: req.workspace_subdir.clone(),
             ..AgentTurnConfig::default()
         };
 
@@ -4516,7 +4672,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let sub_run_result = agent_loop
             .run_turn(
                 &cfg,
-                &req.prompt,
+                &effective_sub_prompt,
                 sandbox_handle_opt.as_ref(),
                 home_store_pair,
                 CancellationToken::new(),
@@ -4526,6 +4682,28 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         sub_purge_guard.purge_now().await;
 
         let outcome = sub_run_result.map_err(DbError::Core)?;
+
+        // Persist subagent replay log for seamless resume (`Task(resume)` / approval / steering)
+        if !outcome.interrupted {
+            let sys_offset = usize::from(cfg.system_prompt.is_some());
+            let generated_start =
+                (sys_offset + initial_sub_history_len + 1).min(outcome.messages.len());
+            let generated_slice = &outcome.messages[generated_start..];
+            sub_snapshot.model_replay_log.push(ReplayTurnEntry {
+                epoch: sub_epoch,
+                user_content: effective_sub_prompt,
+                messages: agent_messages_to_replay(generated_slice),
+                find_tools_delivered: outcome.delivered_find_tools.clone(),
+                sections_delivered: BTreeMap::new(),
+                through_channel_seq: None,
+                run_id: Some(req.run_id.to_string()),
+            });
+            sub_snapshot.prune_replay_for_epoch(sub_epoch);
+            let merged = sub_snapshot.merge_into_snapshot_value(&sub_ctx.prompt_snapshot);
+            let _ = chat_repo
+                .update_context_session_prompt_snapshot_if_epoch(sub_ctx.id, sub_epoch, &merged)
+                .await;
+        }
 
         self.persist_computer_workspace_revision(
             computer_opt,
@@ -4539,6 +4717,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 "subagentType": req.subagent_type,
                 "text": outcome.final_text,
                 "stepsExecuted": outcome.steps_executed,
+                "waitingApproval": outcome.paused_for_approval,
             })),
             partial: false,
         })
@@ -5009,6 +5188,322 @@ async fn write_bytes_to_sandbox(
     bytes: &[u8],
 ) -> Result<(), CoreError> {
     sandbox.write_file_bytes(handle, box_path, bytes).await
+}
+
+/// Format a channel message together with its quoted reply, attachments, secret receipts,
+/// user forms, and card status annotations so exact `user_message_id` targeting produces
+/// the same rich prompt representation as `load_recent_channel_history`.
+fn format_channel_message_content(mut content: String, metadata: &Value) -> String {
+    if let Some(preview) = metadata.get("replyPreview").and_then(Value::as_object)
+        && let Some(quoted) = preview
+            .get("fullContent")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                preview
+                    .get("excerpt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    {
+        let sender = preview
+            .get("senderName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("previous message");
+        let quote_header = format!("[Quoted message from {sender}]: {quoted}");
+        if content.is_empty() {
+            content = quote_header;
+        } else {
+            content = format!("{quote_header}\n\n{content}");
+        }
+    }
+    if let Some(atts) = metadata.get("attachments").and_then(Value::as_array)
+        && !atts.is_empty()
+    {
+        let summaries: Vec<String> = atts
+            .iter()
+            .filter_map(|att| {
+                let sha = att.get("sha256").and_then(Value::as_str).or_else(|| {
+                    att.get("assetRef")
+                        .and_then(Value::as_str)
+                        .and_then(|r| r.strip_prefix("asset:"))
+                })?;
+                let name = att
+                    .get("fileName")
+                    .or_else(|| att.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("attachment");
+                let mime = att
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream");
+                Some(format!("{name} ({mime}, assetSha256: {sha})"))
+            })
+            .collect();
+        if !summaries.is_empty() {
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            content.push_str(&format!("[Attached files: {}]", summaries.join(", ")));
+        }
+    }
+    if let Some(receipt) = metadata.get("secretReceipt").and_then(Value::as_object)
+        && receipt.get("stored").and_then(Value::as_bool) == Some(true)
+        && let Some(secret_name) = receipt.get("name").and_then(Value::as_str)
+    {
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(&format!(
+            "[Secret submitted: {secret_name} is securely stored and injected as ${secret_name} in sandbox Shell commands]"
+        ));
+    }
+    if let Some(raw_receipt) = metadata.get("userFormReceipt")
+        && let Ok(receipt) =
+            serde_json::from_value::<botseat_core::chat::UserFormReceipt>(raw_receipt.clone())
+    {
+        let summary = botseat_core::chat::format_user_form_receipt_summary(&receipt);
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(&format!("[User form submitted: {summary}]"));
+    }
+    for note in botseat_core::chat::format_card_status_annotations(metadata) {
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(&note);
+    }
+    content
+}
+
+/// Foreground step-boundary handoff hook (`Spec 023` §2.3.1):
+/// detects newly queued user messages in the same channel between steps, injects a single
+/// Layer 3 `<system_reminder>` (without leaking the new message body), and if the model
+/// continues executing multi-step work without delegating, persists the remaining work into
+/// a durable `bot_tasks` + `subagents` background execution and yields the foreground cleanly.
+struct ForegroundHandoffStepHook {
+    pool: PgPool,
+    bot_id: Uuid,
+    owner_user_id: String,
+    ownership_epoch: i32,
+    channel_id: Uuid,
+    origin_message_id: Option<Uuid>,
+    parent_run_id: Uuid,
+    current_user_seq: i64,
+    original_user_prompt: String,
+    delivery_mode: BotTaskDeliveryMode,
+    reminder_injected: AtomicBool,
+}
+
+impl ForegroundHandoffStepHook {
+    async fn has_queued_newer_user_message(&self) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                FROM channel_messages
+                WHERE channel_id = $1
+                  AND sender_kind = 'user'
+                  AND sequence > $2
+            )
+            "#,
+        )
+        .bind(self.channel_id)
+        .bind(self.current_user_seq)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or(false)
+    }
+
+    fn build_handoff_prompt(&self, messages: &[AgentTurnMessage]) -> String {
+        let mut progress_lines = Vec::new();
+        for m in messages.iter().rev().take(8).rev() {
+            if m.role == "tool" {
+                let name = m.tool_name.as_deref().unwrap_or("tool");
+                let snippet = botseat_core::subagent::truncate_utf8_chars(&m.content, 600);
+                progress_lines.push(format!("- Completed tool `{name}`: {snippet}"));
+            } else if m.role == "assistant" && !m.content.trim().is_empty() {
+                let snippet = botseat_core::subagent::truncate_utf8_chars(&m.content, 400);
+                progress_lines.push(format!("- Assistant progress: {snippet}"));
+            }
+        }
+        if progress_lines.is_empty() {
+            self.original_user_prompt.clone()
+        } else {
+            format!(
+                "Original user request:\n{}\n\nCompleted progress so far (do NOT repeat already-executed side effects):\n{}\n\nContinue and complete the remaining work thoroughly.",
+                self.original_user_prompt,
+                progress_lines.join("\n")
+            )
+        }
+    }
+}
+
+#[async_trait]
+impl StepBoundaryHook for ForegroundHandoffStepHook {
+    async fn before_step(
+        &self,
+        _step_index: usize,
+        steps_executed: usize,
+        delegated_any: bool,
+        messages: &[AgentTurnMessage],
+    ) -> Result<StepBoundaryAction, CoreError> {
+        if steps_executed == 0 || delegated_any {
+            return Ok(StepBoundaryAction::Continue);
+        }
+        if !self.has_queued_newer_user_message().await {
+            return Ok(StepBoundaryAction::Continue);
+        }
+        if !self.reminder_injected.swap(true, Ordering::AcqRel) {
+            return Ok(StepBoundaryAction::InjectUserReminder(
+                "<system_reminder>\nA newer user message is waiting in this conversation. If your remaining work requires further tool steps or long processing, immediately delegate it to the background using CallTool('builtin', 'Task', ...) while preserving completed progress, send a brief confirmation, and end this turn so the foreground can respond promptly.\n</system_reminder>"
+                    .to_owned(),
+            ));
+        }
+
+        // Model did not delegate after the reminder and continues running multi-step work:
+        // durably hand off remaining work via the same `Spec023Repo::create_task_with_subagent` path.
+        if steps_executed >= 2 {
+            let spec023 = Spec023Repo::new(self.pool.clone());
+            let handoff_prompt = self.build_handoff_prompt(messages);
+            match spec023
+                .create_task_with_subagent(&CreateTaskWithSubagentInput {
+                    bot_id: self.bot_id,
+                    owner_user_id: self.owner_user_id.clone(),
+                    ownership_epoch: self.ownership_epoch,
+                    origin_channel_id: self.channel_id,
+                    origin_message_id: self.origin_message_id,
+                    assignment_no: 1,
+                    delivery_mode: self.delivery_mode,
+                    parent_run_id: self.parent_run_id,
+                    launch_call_id: format!("handoff:{}", self.parent_run_id),
+                    raw_subagent_type: Some("executor".to_owned()),
+                    title: None,
+                    prompt: handoff_prompt,
+                    model: None,
+                    executor_profile: None,
+                    inference_provider: None,
+                    inference_reasoning: None,
+                })
+                .await
+            {
+                Ok((task, _sub, _dup)) => {
+                    return Ok(StepBoundaryAction::YieldWithSummary(format!(
+                        "好的，「{}」已转入后台继续处理，完成后会更新进度。",
+                        task.title
+                    )));
+                }
+                Err(err) => {
+                    warn!(
+                        run_id = %self.parent_run_id,
+                        error = %err,
+                        "Runtime background handoff failed; continuing foreground turn"
+                    );
+                }
+            }
+        }
+        Ok(StepBoundaryAction::Continue)
+    }
+}
+
+/// Subagent step-boundary hook (`Spec 023` §2.3.2):
+/// 1. Drains ordered steering messages from `subagent_messages` before every step and right before
+///    committing completion, injecting them as Layer 3 `role = "user"` `<system_reminder>` entries.
+/// 2. Detects pending approval requests linked to this run/task and pauses the subagent cleanly into
+///    `waiting_approval`, releasing the worker slot and lease until the user decides.
+struct SubagentStepHook {
+    pool: PgPool,
+    subagent_id: Uuid,
+    run_id: Uuid,
+    task_id: Option<Uuid>,
+}
+
+impl SubagentStepHook {
+    async fn has_pending_approval(&self) -> bool {
+        let task_id_str = self.task_id.map(|id| id.to_string());
+        sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                FROM approval_requests
+                WHERE status IN ('verification_pending', 'approval_pending', 'pending')
+                  AND (
+                      run_id = $1
+                      OR ($2::text IS NOT NULL AND request_payload->>'taskId' = $2)
+                      OR request_payload->>'subagentId' = $3
+                  )
+            )
+            "#,
+        )
+        .bind(self.run_id)
+        .bind(task_id_str)
+        .bind(self.subagent_id.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn drain_steering_reminder(&self) -> Option<String> {
+        let spec023 = Spec023Repo::new(self.pool.clone());
+        let msgs = spec023
+            .consume_pending_subagent_messages(self.subagent_id)
+            .await
+            .ok()?;
+        if msgs.is_empty() {
+            return None;
+        }
+        let body = msgs
+            .iter()
+            .map(|m| format!("- [#{seq}] {}", m.content, seq = m.sequence))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(format!(
+            "<system_reminder>\nNew steering instructions received for this task. Apply them before finishing:\n{body}\n</system_reminder>"
+        ))
+    }
+}
+
+#[async_trait]
+impl StepBoundaryHook for SubagentStepHook {
+    async fn before_step(
+        &self,
+        _step_index: usize,
+        steps_executed: usize,
+        _delegated_any: bool,
+        _messages: &[AgentTurnMessage],
+    ) -> Result<StepBoundaryAction, CoreError> {
+        if steps_executed > 0 && self.has_pending_approval().await {
+            return Ok(StepBoundaryAction::PauseForApproval(
+                "等待用户审批后继续执行。".to_owned(),
+            ));
+        }
+        if let Some(reminder) = self.drain_steering_reminder().await {
+            return Ok(StepBoundaryAction::InjectUserReminder(reminder));
+        }
+        Ok(StepBoundaryAction::Continue)
+    }
+
+    async fn before_finish(
+        &self,
+        _steps_executed: usize,
+        _delegated_any: bool,
+        _messages: &[AgentTurnMessage],
+    ) -> Result<StepBoundaryAction, CoreError> {
+        if self.has_pending_approval().await {
+            return Ok(StepBoundaryAction::PauseForApproval(
+                "等待用户审批后继续执行。".to_owned(),
+            ));
+        }
+        if let Some(reminder) = self.drain_steering_reminder().await {
+            return Ok(StepBoundaryAction::InjectUserReminder(reminder));
+        }
+        Ok(StepBoundaryAction::Continue)
+    }
 }
 
 #[cfg(test)]

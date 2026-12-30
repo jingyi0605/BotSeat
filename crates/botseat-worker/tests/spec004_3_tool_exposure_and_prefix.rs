@@ -427,6 +427,9 @@ async fn set_mcp_instructions_and_file_transfer_respect_epoch_prefix_freeze() {
                 executor_profile: None,
                 inference_provider: None,
                 inference_reasoning: None,
+                task_id: None,
+                task_generation: None,
+                workspace_subdir: None,
             })
             .await
             .unwrap();
