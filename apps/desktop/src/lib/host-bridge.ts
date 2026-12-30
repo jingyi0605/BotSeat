@@ -442,13 +442,6 @@ export interface EnginePreflightSnapshot {
   managedEngine?: Record<string, unknown> | null;
 }
 
-export interface CliVersionReconcileStatusView {
-  cliAvailable: boolean;
-  installedVersion?: string | null;
-  expectedVersion: string;
-  needsReconcile: boolean;
-}
-
 export interface LocalDeployProgressEvent {
   deployId?: string;
   kind: string;
@@ -844,8 +837,6 @@ export interface HostBridge {
     includeContainerEngines?: boolean,
   ): Promise<EnginePreflightSnapshot>;
   localDeployEnsureCli?(version?: string): Promise<string>;
-  localDeployCliReconcileStatus?(): Promise<CliVersionReconcileStatusView>;
-  localDeployReconcileCli?(): Promise<string>;
   localDeployStart?(req: {
     engine: string;
     apiPort: number;
@@ -1598,25 +1589,6 @@ export const hostBridge: HostBridge = {
       throw new Error("CLI verification download is only available in the desktop app");
     }
     return invoke<string>("local_deploy_ensure_cli", { version });
-  },
-
-  async localDeployCliReconcileStatus(): Promise<CliVersionReconcileStatusView> {
-    if (!isTauriDesktop()) {
-      return {
-        cliAvailable: false,
-        installedVersion: null,
-        expectedVersion: "0.1.0",
-        needsReconcile: false,
-      };
-    }
-    return invoke<CliVersionReconcileStatusView>("local_deploy_cli_reconcile_status");
-  },
-
-  async localDeployReconcileCli(): Promise<string> {
-    if (!isTauriDesktop()) {
-      throw new Error("CLI reconciliation is only available in the desktop app");
-    }
-    return invoke<string>("local_deploy_reconcile_cli");
   },
 
   async localDeployStart(request): Promise<CliCommandOutcome> {

@@ -1,24 +1,20 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Check,
-  CheckCircle2,
   CircleCheck,
-  Download,
   LoaderCircle,
   Server,
-  ShieldAlert,
   ShieldCheck,
   TriangleAlert,
   Wifi,
 } from "lucide-react";
-import { Badge, Banner, Button } from "../../components/ui";
+import { Badge, Banner } from "../../components/ui";
 import type { AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { cn } from "../../lib/cn";
 import {
   formatDesktopError,
   hostBridge,
-  type CliVersionReconcileStatusView,
   type HostBridge,
 } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
@@ -163,9 +159,6 @@ export function UpdatesSection({
   const [channelSaving, setChannelSaving] = useState(false);
   const [serverChannel, setServerChannel] = useState<"stable" | "beta" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [cliReconcile, setCliReconcile] = useState<CliVersionReconcileStatusView | null>(null);
-  const [reconcilingCli, setReconcilingCli] = useState(false);
-  const [cliSyncedNotice, setCliSyncedNotice] = useState(false);
   const syncedServerChannelRef = useRef<"stable" | "beta" | null>(null);
 
   const clientVersion = clientUpdate?.currentVersion ?? null;
@@ -222,20 +215,6 @@ export function UpdatesSection({
     if (next) setBusyBots(next.bots ?? []);
     return next?.bots ?? [];
   }, [api]);
-
-  useEffect(() => {
-    if (isHostedWeb) return;
-    let active = true;
-    void bridge
-      .localDeployCliReconcileStatus?.()
-      .then((res) => {
-        if (active) setCliReconcile(res);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [bridge, isHostedWeb]);
 
   useEffect(() => {
     if (!api) return;
@@ -395,23 +374,6 @@ export function UpdatesSection({
     }
   };
 
-  const handleReconcileCli = async () => {
-    if (!bridge.localDeployReconcileCli) return;
-    setReconcilingCli(true);
-    setActionError(null);
-    setCliSyncedNotice(false);
-    try {
-      await bridge.localDeployReconcileCli();
-      setCliSyncedNotice(true);
-      const next = await bridge.localDeployCliReconcileStatus?.().catch(() => null);
-      if (next) setCliReconcile(next);
-    } catch (err) {
-      setActionError(formatDesktopError(err));
-    } finally {
-      setReconcilingCli(false);
-    }
-  };
-
   const mismatchMessage = isHostedWeb
     ? null
     : compatibility === "server-update-required"
@@ -552,33 +514,6 @@ export function UpdatesSection({
           </a>
         </p>
       ) : null}
-
-      {!isHostedWeb && cliReconcile?.needsReconcile && (
-        <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />} className="mb-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span>
-              {t("updatesCliSyncNeeded")} (CLI v{cliReconcile.installedVersion} → v
-              {cliReconcile.expectedVersion})
-            </span>
-            <Button
-              type="button"
-              variant="secondary"
-              size="xs"
-              loading={reconcilingCli}
-              leftIcon={<Download strokeWidth={1.75} />}
-              onClick={() => void handleReconcileCli()}
-            >
-              {t("updatesCliSyncBtn")}
-            </Button>
-          </div>
-        </Banner>
-      )}
-
-      {cliSyncedNotice && (
-        <Banner tone="success" icon={<CheckCircle2 strokeWidth={1.75} />} className="mb-4">
-          {t("updatesCliSynced")}
-        </Banner>
-      )}
 
       {(!isEnterprise || !isHostedWeb) && (
         <>

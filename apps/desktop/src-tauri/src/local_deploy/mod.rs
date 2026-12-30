@@ -97,15 +97,6 @@ pub struct EnginePreflightSnapshot {
     pub managed_engine: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CliVersionReconcileStatus {
-    pub cli_available: bool,
-    pub installed_version: Option<String>,
-    pub expected_version: String,
-    pub needs_reconcile: bool,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalDeployStartRequest {
@@ -1107,109 +1098,6 @@ fn detect_free_disk_bytes(target_dir: &Path) -> u64 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SimpleSemver {
-    major: u64,
-    minor: u64,
-    patch: u64,
-    prerelease: Option<String>,
-}
-
-impl SimpleSemver {
-    fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-        let without_build = trimmed.split('+').next()?.trim();
-        let (core, pre) = match without_build.split_once('-') {
-            Some((c, p)) => {
-                if p.is_empty() {
-                    return None;
-                }
-                (c, Some(p.to_string()))
-            }
-            None => (without_build, None),
-        };
-        let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u64>().ok()?;
-        let minor = parts.next()?.parse::<u64>().ok()?;
-        let patch = parts.next()?.parse::<u64>().ok()?;
-        if parts.next().is_some() {
-            return None;
-        }
-        Some(Self {
-            major,
-            minor,
-            patch,
-            prerelease: pre,
-        })
-    }
-}
-
-impl Ord for SimpleSemver {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        match (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)) {
-            Ordering::Equal => match (&self.prerelease, &other.prerelease) {
-                (None, None) => Ordering::Equal,
-                (None, Some(_)) => Ordering::Greater,
-                (Some(_), None) => Ordering::Less,
-                (Some(a), Some(b)) => {
-                    let a_ids: Vec<&str> = a.split('.').collect();
-                    let b_ids: Vec<&str> = b.split('.').collect();
-                    for (ai, bi) in a_ids.iter().zip(b_ids.iter()) {
-                        let ord = match (ai.parse::<u64>(), bi.parse::<u64>()) {
-                            (Ok(an), Ok(bn)) => an.cmp(&bn),
-                            (Ok(_), Err(_)) => Ordering::Less,
-                            (Err(_), Ok(_)) => Ordering::Greater,
-                            (Err(_), Err(_)) => ai.cmp(bi),
-                        };
-                        if ord != Ordering::Equal {
-                            return ord;
-                        }
-                    }
-                    a_ids.len().cmp(&b_ids.len())
-                }
-            },
-            ord => ord,
-        }
-    }
-}
-
-impl PartialOrd for SimpleSemver {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Parses `botseat --version` stdout (e.g. `"botseat 0.1.0"`, `"botseat version 0.1.0"`,
-/// or `"v0.1.0"`) into a validated semver string. Requires the character after an optional
-/// leading `v`/`V` to be an ASCII digit so words like `"version"` are skipped cleanly.
-pub fn parse_cli_version_output(raw: &str) -> Option<String> {
-    let first_line = raw.lines().next()?.trim();
-    for part in first_line.split_whitespace() {
-        let candidate = part.strip_prefix(['v', 'V']).unwrap_or(part);
-        if !candidate.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        if SimpleSemver::parse(candidate).is_some() {
-            return Some(candidate.to_string());
-        }
-    }
-    None
-}
-
-/// Returns `true` ONLY when the installed standalone `botseat` CLI semver is strictly older
-/// than the running desktop version (`installed < expected`). Never silently downgrades a newer
-/// CLI that the user already upgraded via `botseat update` (Req 6.5).
-pub fn cli_version_needs_reconcile(installed: Option<&str>, desktop_version: &str) -> bool {
-    let Some(expected) = SimpleSemver::parse(desktop_version) else {
-        return false;
-    };
-    let Some(actual) = installed.and_then(SimpleSemver::parse) else {
-        return false;
-    };
-    actual < expected
-}
-
 fn emit_progress(app: &AppHandle, event: LocalDeployProgressEvent) {
     let _ = app.emit_to(MAIN_WINDOW_LABEL, LOCAL_DEPLOY_PROGRESS_EVENT, event);
 }
@@ -1559,64 +1447,6 @@ pub async fn local_deploy_ensure_cli(
         .await?;
 
     Ok(result.destination.to_string_lossy().into_owned())
-}
-
-/// Checks whether the installed standalone `botseat` CLI version matches the running desktop version
-/// so post-self-update CLI reconciliation can be offered/triggered (Spec 012 Req 6.5).
-#[tauri::command]
-pub async fn local_deploy_cli_reconcile_status(
-    window: WebviewWindow,
-    app: AppHandle,
-    manager: State<'_, LocalDeployManager>,
-) -> DesktopResult<CliVersionReconcileStatus> {
-    ensure_main_window(&window, "local_deploy_cli_reconcile_status")?;
-    let expected_version = app.package_info().version.to_string();
-    let (cli_path, cli_available) = manager.resolve_cli_path();
-    if !cli_available {
-        return Ok(CliVersionReconcileStatus {
-            cli_available: false,
-            installed_version: None,
-            expected_version,
-            needs_reconcile: false,
-        });
-    }
-
-    let out = tokio::time::timeout(
-        Duration::from_secs(2),
-        Command::new(&cli_path)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output(),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok);
-
-    let installed_version = out
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_cli_version_output(&String::from_utf8_lossy(&o.stdout)));
-    let needs_reconcile =
-        cli_version_needs_reconcile(installed_version.as_deref(), &expected_version);
-
-    Ok(CliVersionReconcileStatus {
-        cli_available: true,
-        installed_version,
-        expected_version,
-        needs_reconcile,
-    })
-}
-
-/// Reconciles (upgrades/syncs) the standalone `botseat` CLI binary to match the current desktop
-/// version through `VerifiedDownloader` (Spec 012 Req 6.5).
-#[tauri::command]
-pub async fn local_deploy_reconcile_cli(
-    window: WebviewWindow,
-    app: AppHandle,
-    manager: State<'_, LocalDeployManager>,
-) -> DesktopResult<String> {
-    ensure_main_window(&window, "local_deploy_reconcile_cli")?;
-    let expected = format!("v{}", app.package_info().version);
-    local_deploy_ensure_cli(window, app, manager, Some(expected)).await
 }
 
 #[tauri::command]
@@ -2735,37 +2565,10 @@ mod tests {
     }
 
     #[test]
-    fn detects_host_ram_and_free_disk_and_cli_version_reconcile() {
+    fn detects_host_ram_and_free_disk() {
         let (mem, disk) = detect_host_memory_and_disk(&std::env::temp_dir());
         assert!(mem > 0, "expected positive host RAM bytes");
         assert!(disk > 0, "expected positive free disk bytes");
-
-        assert_eq!(
-            parse_cli_version_output("botseat 0.1.0\n").as_deref(),
-            Some("0.1.0")
-        );
-        assert_eq!(
-            parse_cli_version_output("botseat version 0.1.0\n").as_deref(),
-            Some("0.1.0")
-        );
-        assert_eq!(parse_cli_version_output("v0.2.3").as_deref(), Some("0.2.3"));
-        assert_eq!(parse_cli_version_output("botseat version unknown"), None);
-        assert_eq!(parse_cli_version_output("vxyz"), None);
-        assert_eq!(parse_cli_version_output("1.2"), None);
-        assert_eq!(parse_cli_version_output(""), None);
-
-        // Older installed CLI needs upgrade
-        assert!(cli_version_needs_reconcile(Some("0.1.0"), "0.2.0"));
-        assert!(cli_version_needs_reconcile(Some("0.2.0-beta.1"), "0.2.0"));
-        // Equal versions do not need reconcile
-        assert!(!cli_version_needs_reconcile(Some("v0.2.0"), "0.2.0"));
-        // Newer installed CLI (e.g. user ran `botseat update`) must NEVER be downgraded
-        assert!(!cli_version_needs_reconcile(Some("0.3.0"), "0.2.0"));
-        assert!(!cli_version_needs_reconcile(Some("v0.2.1"), "0.2.0"));
-        assert!(!cli_version_needs_reconcile(Some("0.2.0"), "0.2.0-beta.1"));
-        // Missing or garbage fails safe (no silent overwrite)
-        assert!(!cli_version_needs_reconcile(None, "0.2.0"));
-        assert!(!cli_version_needs_reconcile(Some("garbage"), "0.2.0"));
     }
 
     #[test]
