@@ -147,6 +147,7 @@ pub fn run() {
             app.manage(prefs_store);
             app.manage(shortcuts_store);
             app.manage(notification_controller);
+            notifications::install(app.handle());
             app.manage(durable_send_store);
             app.manage(chat_drafts_store);
             app.manage(screenbot_controller);

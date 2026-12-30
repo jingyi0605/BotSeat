@@ -59,9 +59,10 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSProcessInfo", "NSGeometry", "NSArray", "NSObject", "NSValue"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSProcessInfo", "NSGeometry", "NSArray", "NSObject", "NSValue", "NSBundle", "NSDictionary", "NSError"] }
 objc2-core-foundation = { version = "0.3", features = ["CFRunLoop", "block2"] }
 objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSVisualEffectView", "NSAppearance", "NSColor", "NSWorkspace", "NSRunningApplication", "NSResponder", "NSPasteboard", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl"] }
+objc2-user-notifications = { version = "0.3", features = ["UNUserNotificationCenter", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "block2"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Isolation", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Threading"] }
