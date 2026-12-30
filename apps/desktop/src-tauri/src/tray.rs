@@ -409,9 +409,11 @@ pub fn init_system_tray(app: &AppHandle) {
         return;
     };
 
+    let tooltip = app.config().product_name.as_deref().unwrap_or("BotSeat");
+
     // Left click always opens the main window; the menu only appears on right click.
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("BotSeat")
+        .tooltip(tooltip)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| match event {
             TrayIconEvent::Click {

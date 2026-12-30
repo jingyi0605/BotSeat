@@ -13,7 +13,7 @@ case "${1:-}" in
     exec pnpm dev --port 5175 --strictPort
     ;;
   "")
-    exec pnpm tauri dev --config '{"build":{"devUrl":"http://127.0.0.1:5175","beforeDevCommand":"pnpm dev --port 5175 --strictPort"}}'
+    exec pnpm tauri dev --config '{"identifier":"dev.botseat.desktop.dev","productName":"BotSeat Dev","build":{"devUrl":"http://127.0.0.1:5175","beforeDevCommand":"pnpm dev --port 5175 --strictPort"}}'
     ;;
   *)
     echo "Usage: $0 [--web]" >&2
