@@ -53,6 +53,15 @@ fn default_update_track() -> String {
     "stable".to_string()
 }
 
+/// Returns `"beta"` for prerelease app versions (such as `0.1.0-beta.9`) and `"stable"` otherwise.
+pub fn default_update_track_for_version(version: &str) -> &'static str {
+    let trimmed = version.trim().trim_start_matches(['v', 'V']);
+    match semver::Version::parse(trimmed) {
+        Ok(ver) if !ver.pre.is_empty() => "beta",
+        _ => "stable",
+    }
+}
+
 impl Default for DesktopPrefs {
     fn default() -> Self {
         Self {
@@ -94,7 +103,15 @@ pub struct PrefsStore {
 
 impl PrefsStore {
     pub fn load_or_default(path: PathBuf) -> Self {
-        let prefs = read_prefs_from_disk(&path).unwrap_or_default();
+        Self::load_or_default_for_version(path, "0.0.0")
+    }
+
+    pub fn load_or_default_for_version(path: PathBuf, app_version: &str) -> Self {
+        let fallback_track = default_update_track_for_version(app_version);
+        let prefs = read_prefs_from_disk(&path, fallback_track).unwrap_or_else(|| DesktopPrefs {
+            update_track: fallback_track.to_string(),
+            ..DesktopPrefs::default()
+        });
         Self {
             path,
             inner: Mutex::new(prefs),
@@ -106,7 +123,8 @@ impl PrefsStore {
             .path()
             .app_data_dir()
             .unwrap_or_else(|_| std::env::temp_dir().join("botseat-desktop"));
-        Self::load_or_default(base_dir.join("desktop-prefs.json"))
+        let version = app.package_info().version.to_string();
+        Self::load_or_default_for_version(base_dir.join("desktop-prefs.json"), &version)
     }
 
     pub fn get(&self) -> DesktopPrefs {
@@ -189,9 +207,19 @@ pub fn parse_truthy_env(raw: Option<&str>) -> bool {
     )
 }
 
-fn read_prefs_from_disk(path: &Path) -> Option<DesktopPrefs> {
+fn read_prefs_from_disk(path: &Path, fallback_track: &str) -> Option<DesktopPrefs> {
     let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let has_explicit_track = value
+        .as_object()
+        .and_then(|obj| obj.get("updateTrack"))
+        .and_then(serde_json::Value::as_str)
+        .is_some();
+    let mut prefs: DesktopPrefs = serde_json::from_value(value).ok()?;
+    if !has_explicit_track {
+        prefs.update_track = fallback_track.to_string();
+    }
+    Some(prefs)
 }
 
 fn write_prefs_atomic(path: &Path, prefs: &DesktopPrefs) -> DesktopResult<()> {
@@ -289,5 +317,36 @@ mod tests {
         assert!(!parse_truthy_env(Some("0")));
         assert!(!parse_truthy_env(Some("false")));
         assert!(!parse_truthy_env(None));
+    }
+
+    #[test]
+    fn defaults_update_track_to_beta_for_prerelease_versions() {
+        assert_eq!(default_update_track_for_version("0.1.0-beta.9"), "beta");
+        assert_eq!(default_update_track_for_version("v0.1.0-rc.1"), "beta");
+        assert_eq!(default_update_track_for_version("0.1.0"), "stable");
+        assert_eq!(default_update_track_for_version("invalid"), "stable");
+
+        let dir = tempdir().unwrap();
+
+        let missing = dir.path().join("missing-prefs.json");
+        let beta_store = PrefsStore::load_or_default_for_version(missing, "0.1.0-beta.9");
+        assert_eq!(beta_store.get().update_track, "beta");
+
+        let stable_store = PrefsStore::load_or_default_for_version(
+            dir.path().join("stable-missing.json"),
+            "0.1.0",
+        );
+        assert_eq!(stable_store.get().update_track, "stable");
+
+        let without_track = dir.path().join("legacy-prefs.json");
+        fs::write(&without_track, r#"{"locale":"en-US"}"#).unwrap();
+        let migrated = PrefsStore::load_or_default_for_version(without_track, "0.1.0-beta.9");
+        assert_eq!(migrated.get().locale, "en-US");
+        assert_eq!(migrated.get().update_track, "beta");
+
+        let explicit_stable = dir.path().join("explicit-stable.json");
+        fs::write(&explicit_stable, r#"{"updateTrack":"stable"}"#).unwrap();
+        let preserved = PrefsStore::load_or_default_for_version(explicit_stable, "0.1.0-beta.9");
+        assert_eq!(preserved.get().update_track, "stable");
     }
 }
