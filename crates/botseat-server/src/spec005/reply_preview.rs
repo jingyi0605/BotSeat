@@ -132,7 +132,7 @@ impl ReplyPreviewBroker {
             return None;
         }
         let client_id = format!("text:{assistant_id}");
-        let truncated = truncate_reply_preview(accumulated_text);
+        let truncated = truncate_reply_preview(accumulated_text.trim_start());
         let now = Utc::now();
 
         let mut guard = self.channels.lock().unwrap();
@@ -331,5 +331,18 @@ mod tests {
         assert!(snap.active);
         assert!(!snap.retracted);
         assert_eq!(snap.text.chars().count(), MAX_REPLY_PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn trims_leading_whitespace_on_publish_delta() {
+        let broker = ReplyPreviewBroker::new();
+        let ch = Uuid::new_v4();
+        let bot = Uuid::new_v4();
+
+        let snap = broker
+            .publish_delta(ch, bot, "run-trim", "\n\n  好的！")
+            .unwrap();
+        assert!(snap.active);
+        assert_eq!(snap.text, "好的！");
     }
 }
