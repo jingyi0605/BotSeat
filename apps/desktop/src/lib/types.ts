@@ -158,6 +158,7 @@ export interface SpaceContext {
   serverKind: SpaceKind;
   enterpriseId?: string | null;
   enterpriseName?: string | null;
+  instanceId?: string | null;
   policyState: string;
 }
 
