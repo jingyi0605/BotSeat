@@ -713,36 +713,37 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.meta.outputs.version }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          TRACK="stable"
-          if [[ "$VERSION" == *-* ]]; then
-            TRACK="beta"
-          fi
           if [[ -n "${TAURI_UPDATER_PUBKEY:-}" && -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
-            TRACK="$TRACK" node -e '
+            node -e '
               const fs = require("node:fs");
               const cfg = {
+                bundle: { createUpdaterArtifacts: true },
                 plugins: {
                   updater: {
                     pubkey: process.env.TAURI_UPDATER_PUBKEY,
                     endpoints: [
-                      `https://releases.botseat.dev/desktop/${process.env.TRACK}/latest.json`
+                      `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/releases/latest/download/latest.json`
                     ]
                   }
                 }
               };
               fs.writeFileSync("apps/desktop/src-tauri/tauri.release.override.json", JSON.stringify(cfg, null, 2));
             '
+            echo "BOTSEAT_DESKTOP_UPDATER_SIGNED=1" >> "$GITHUB_ENV"
           else
-            echo "::warning::TAURI_UPDATER_PUBKEY / TAURI_SIGNING_PRIVATE_KEY not configured; building unsigned desktop installer without updater signatures."
+            echo "::warning::TAURI_UPDATER_PUBKEY / TAURI_SIGNING_PRIVATE_KEY not configured; building desktop installer without Tauri updater signatures."
             node -e '
               const fs = require("node:fs");
               const cfg = { bundle: { createUpdaterArtifacts: false } };
               fs.writeFileSync("apps/desktop/src-tauri/tauri.release.override.json", JSON.stringify(cfg, null, 2));
             '
+            echo "BOTSEAT_DESKTOP_UPDATER_SIGNED=0" >> "$GITHUB_ENV"
           fi
 
       # Same secret/variable names as the OutcomeGo release pipeline, so the shared Developer ID
@@ -866,7 +867,7 @@ jobs:
             spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
           done
 
-      - name: Stage Desktop release artifacts (1 installer per platform/arch)
+      - name: Stage Desktop release artifacts (installers & signed updater payloads)
         shell: bash
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -883,17 +884,34 @@ jobs:
               DMG=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n 1 || true)
               test -n "$DMG" || { echo "Missing macOS DMG in $BUNDLE_DIR/dmg" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
               cp "$DMG" "dist/desktop/BotSeat-${VERSION}-mac-${a}.dmg"
+              if [ "${BOTSEAT_DESKTOP_UPDATER_SIGNED:-0}" = "1" ]; then
+                TAR=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name "*.app.tar.gz" | head -n 1 || true)
+                SIG=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name "*.app.tar.gz.sig" | head -n 1 || true)
+                test -n "$TAR" && test -n "$SIG" || { echo "Missing macOS updater .app.tar.gz/.sig in $BUNDLE_DIR/macos" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
+                cp "$TAR" "dist/desktop/BotSeat-${VERSION}-mac-${a}.app.tar.gz"
+                cp "$SIG" "dist/desktop/BotSeat-${VERSION}-mac-${a}.app.tar.gz.sig"
+              fi
             done
           elif [ "${{ runner.os }}" = "Windows" ]; then
             BUNDLE_DIR="apps/desktop/src-tauri/target/${TARGET}/release/bundle"
             EXE=$(find "$BUNDLE_DIR/nsis" -maxdepth 1 -name "*-setup.exe" | head -n 1 || true)
             test -n "$EXE" || { echo "Missing Windows NSIS installer in $BUNDLE_DIR/nsis" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
             cp "$EXE" "dist/desktop/BotSeat-${VERSION}-win-${ARCH}-setup.exe"
+            if [ "${BOTSEAT_DESKTOP_UPDATER_SIGNED:-0}" = "1" ]; then
+              SIG=$(find "$BUNDLE_DIR/nsis" -maxdepth 1 -name "*-setup.exe.sig" | head -n 1 || true)
+              test -n "$SIG" || { echo "Missing Windows updater -setup.exe.sig in $BUNDLE_DIR/nsis" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
+              cp "$SIG" "dist/desktop/BotSeat-${VERSION}-win-${ARCH}-setup.exe.sig"
+            fi
           else
             BUNDLE_DIR="apps/desktop/src-tauri/target/${TARGET}/release/bundle"
             APPIMAGE=$(find "$BUNDLE_DIR/appimage" -maxdepth 1 -name "*.AppImage" | head -n 1 || true)
             test -n "$APPIMAGE" || { echo "Missing Linux AppImage in $BUNDLE_DIR/appimage" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
             cp "$APPIMAGE" "dist/desktop/BotSeat-${VERSION}-linux-${ARCH}.AppImage"
+            if [ "${BOTSEAT_DESKTOP_UPDATER_SIGNED:-0}" = "1" ]; then
+              SIG=$(find "$BUNDLE_DIR/appimage" -maxdepth 1 -name "*.AppImage.sig" | head -n 1 || true)
+              test -n "$SIG" || { echo "Missing Linux updater .AppImage.sig in $BUNDLE_DIR/appimage" >&2; ls -laR "$BUNDLE_DIR"; exit 1; }
+              cp "$SIG" "dist/desktop/BotSeat-${VERSION}-linux-${ARCH}.AppImage.sig"
+            fi
           fi
           ls -lh dist/desktop
 
@@ -1179,6 +1197,20 @@ jobs:
             cp THIRD-PARTY-NOTICES release-bundle/THIRD-PARTY-NOTICES
           fi
 
+      - name: Generate desktop updater latest.json (when updater signatures are present)
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          DL_BASE: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
+          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          node scripts/release/generate-desktop-updater-manifest.mjs \
+            --version "$VERSION" \
+            --bundle-dir release-bundle \
+            --download-base "$DL_BASE" \
+            --release-url "$RELEASE_URL"
+
       - name: Assemble unified SHA256SUMS
         shell: bash
         env:
@@ -1208,6 +1240,17 @@ jobs:
             botseat-daemon-windows-x86_64.exe
             botseat-web.tar.gz
           )
+          if [ -f "release-bundle/latest.json" ]; then
+            ASSETS+=(
+              "BotSeat-${VERSION}-mac-arm64.app.tar.gz"
+              "BotSeat-${VERSION}-mac-arm64.app.tar.gz.sig"
+              "BotSeat-${VERSION}-mac-x86_64.app.tar.gz"
+              "BotSeat-${VERSION}-mac-x86_64.app.tar.gz.sig"
+              "BotSeat-${VERSION}-win-x86_64-setup.exe.sig"
+              "BotSeat-${VERSION}-linux-x86_64.AppImage.sig"
+              latest.json
+            )
+          fi
           if [ "$RELEASE_WINDOWS_ENGINE" = "true" ]; then
             ASSETS+=(botseat-engine-windows-x86_64.tar.gz)
           fi

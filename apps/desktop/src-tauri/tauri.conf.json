@@ -46,7 +46,7 @@
     "updater": {
       "pubkey": "",
       "endpoints": [
-        "https://releases.botseat.dev/desktop/stable/latest.json"
+        "https://github.com/jingyi0605/BotSeat/releases/latest/download/latest.json"
       ]
     },
     "deep-link": {

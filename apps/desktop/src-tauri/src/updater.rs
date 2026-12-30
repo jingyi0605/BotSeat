@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -19,8 +19,6 @@ use crate::window::{MAIN_WINDOW_LABEL, ensure_main_window};
 pub const MAX_RELEASE_NOTES_CHARS: usize = 64_000;
 pub const DESKTOP_UPDATE_CHANGED_EVENT: &str = "desktop-update:changed";
 const TRUNCATION_NOTICE: &str = "\n\n[Release notes truncated at 64,000 characters]";
-const DEFAULT_TRACK_ENDPOINT_TEMPLATE: &str =
-    "https://releases.botseat.dev/desktop/{{track}}/latest.json";
 const DEFAULT_GITHUB_REPOSITORY: &str = "jingyi0605/BotSeat";
 /// Delay before the first background check so launch work is not competing with it.
 pub const AUTO_CHECK_INITIAL_DELAY: Duration = Duration::from_secs(15);
@@ -84,6 +82,7 @@ struct GithubReleaseDownloadInfo {
     asset_name: Option<String>,
     asset_url: Option<String>,
     checksums_url: Option<String>,
+    updater_manifest_url: Option<String>,
 }
 
 /// One updater transition. It is folded into [`DesktopUpdateSnapshot`] by
@@ -280,6 +279,7 @@ pub struct DesktopUpdaterState {
     cached_notes: Mutex<Option<(String, String, bool)>>,
     downloaded_bytes: Mutex<Option<(String, Vec<u8>)>>,
     github_release: Mutex<Option<GithubReleaseDownloadInfo>>,
+    resolved_feed_url: Mutex<Option<(String, Url)>>,
     downloaded_installer: Mutex<Option<(String, PathBuf)>>,
     last_check: Mutex<Option<(DesktopUpdateCheckResult, i64)>>,
     operations_in_flight: AtomicUsize,
@@ -421,6 +421,25 @@ impl DesktopUpdaterState {
             .cloned()
     }
 
+    fn set_resolved_feed_url(&self, track: &str, url: Url) {
+        if let Ok(mut g) = self.resolved_feed_url.lock() {
+            *g = Some((track.to_owned(), url));
+        }
+    }
+
+    fn get_resolved_feed_url(&self, track: &str) -> Option<Url> {
+        let g = self.resolved_feed_url.lock().ok()?;
+        g.as_ref()
+            .filter(|(t, _)| t.eq_ignore_ascii_case(track))
+            .map(|(_, url)| url.clone())
+    }
+
+    fn clear_resolved_feed_url(&self) {
+        if let Ok(mut g) = self.resolved_feed_url.lock() {
+            *g = None;
+        }
+    }
+
     fn set_downloaded_installer(&self, version: String, path: PathBuf) {
         if let Ok(mut g) = self.downloaded_installer.lock() {
             *g = Some((version, path));
@@ -475,19 +494,29 @@ pub fn validate_update_track(track: &str) -> DesktopResult<String> {
     }
 }
 
-/// Resolves the HTTPS update feed endpoint for the chosen track (`stable` / `beta`).
-pub fn resolve_track_endpoint(track: &str) -> Option<Url> {
+/// Returns an explicit HTTPS updater feed override from `BOTSEAT_UPDATER_ENDPOINT` when set.
+fn resolve_explicit_updater_endpoint(track: &str) -> Option<Url> {
     let template = std::env::var("BOTSEAT_UPDATER_ENDPOINT")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_TRACK_ENDPOINT_TEMPLATE.to_string());
+        .filter(|s| !s.trim().is_empty())?;
     let substituted = template.trim().replace("{{track}}", track);
     let url = Url::parse(&substituted).ok()?;
-    if url.scheme() == "https" {
-        Some(url)
-    } else {
-        None
+    (url.scheme() == "https").then_some(url)
+}
+
+/// Resolves the HTTPS update feed endpoint for the chosen track (`stable` / `beta`).
+/// Defaults to GitHub Releases (`latest.json` on latest release for `stable`; releases API for `beta`).
+pub fn resolve_track_endpoint(track: &str) -> Option<Url> {
+    if let Some(explicit) = resolve_explicit_updater_endpoint(track) {
+        return Some(explicit);
     }
+    let repo = github_repository();
+    let raw = if track.eq_ignore_ascii_case("beta") {
+        format!("https://api.github.com/repos/{repo}/releases?per_page=10")
+    } else {
+        format!("https://github.com/{repo}/releases/latest/download/latest.json")
+    };
+    Url::parse(&raw).ok()
 }
 
 /// Parse a SemVer string leniently (trimming optional leading `desktop-v` or `v`).
@@ -547,6 +576,20 @@ fn find_checksums_asset_url(assets: &[serde_json::Value]) -> Option<String> {
     })
 }
 
+fn find_updater_manifest_asset_url(assets: &[serde_json::Value]) -> Option<String> {
+    assets.iter().find_map(|asset| {
+        let name = asset.get("name").and_then(serde_json::Value::as_str)?;
+        if name == "latest.json" {
+            asset
+                .get("browser_download_url")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        }
+    })
+}
+
 /// Extract the expected lowercase SHA-256 hex digest for `asset_name` from a `SHA256SUMS` manifest.
 pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
     for line in sums_text.lines() {
@@ -592,6 +635,7 @@ fn evaluate_github_releases_with_assets(
         Option<String>,
         Option<String>,
         Option<(String, String)>,
+        Option<String>,
         Option<String>,
     );
     let mut best_desktop: Option<Candidate> = None;
@@ -642,6 +686,7 @@ fn evaluate_github_releases_with_assets(
                 std::env::consts::ARCH,
             );
             let checksums_url = find_checksums_asset_url(assets);
+            let updater_manifest_url = find_updater_manifest_asset_url(assets);
             (
                 parsed.clone(),
                 ver_str,
@@ -650,18 +695,19 @@ fn evaluate_github_releases_with_assets(
                 html_url,
                 platform_asset,
                 checksums_url,
+                updater_manifest_url,
             )
         };
         if is_desktop_tag {
             if best_desktop
                 .as_ref()
-                .is_none_or(|(b, _, _, _, _, _, _)| parsed > *b)
+                .is_none_or(|(b, _, _, _, _, _, _, _)| parsed > *b)
             {
                 best_desktop = Some(make_entry());
             }
         } else if best_any
             .as_ref()
-            .is_none_or(|(b, _, _, _, _, _, _)| parsed > *b)
+            .is_none_or(|(b, _, _, _, _, _, _, _)| parsed > *b)
         {
             best_any = Some(make_entry());
         }
@@ -679,8 +725,16 @@ fn evaluate_github_releases_with_assets(
 
     let best = best_desktop.or(best_any);
 
-    if let Some((best_ver, best_str, pub_date, body, html_url, platform_asset, checksums_url)) =
-        best
+    if let Some((
+        best_ver,
+        best_str,
+        pub_date,
+        body,
+        html_url,
+        platform_asset,
+        checksums_url,
+        updater_manifest_url,
+    )) = best
     {
         let is_newer = current_parsed
             .as_ref()
@@ -705,6 +759,7 @@ fn evaluate_github_releases_with_assets(
                 asset_name,
                 asset_url: asset_url.clone(),
                 checksums_url,
+                updater_manifest_url,
             };
             return EvaluatedGithubRelease {
                 result: DesktopUpdateCheckResult {
@@ -980,7 +1035,345 @@ fn open_external_url_fallback(url: &str) -> DesktopResult<()> {
         .map_err(|e| DesktopError::new("UPDATER_INSTALL_FAILED", e.to_string()))
 }
 
-fn launch_downloaded_installer(app: &AppHandle, path: &std::path::Path) -> DesktopResult<()> {
+/// Given the running executable path on macOS (e.g.
+/// `/Applications/BotSeat.app/Contents/MacOS/botseat-desktop`), returns the enclosing `.app`
+/// bundle path when it is eligible for in-place replacement. Rejects non-bundle paths (such as
+/// `cargo tauri dev`), mounted DMG volumes (`/Volumes/...`), and Gatekeeper App Translocation
+/// read-only paths (`/AppTranslocation/`).
+pub fn resolve_macos_replaceable_app_bundle(exe_path: &Path) -> Option<PathBuf> {
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_bundle = contents_dir.parent()?;
+    if !app_bundle
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    {
+        return None;
+    }
+    let path_str = app_bundle.to_string_lossy();
+    if path_str.starts_with("/Volumes/") || path_str.contains("/AppTranslocation/") {
+        return None;
+    }
+    Some(app_bundle.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(
+        ".botseat-update-write-probe-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct DmgMountGuard {
+    mount_point: PathBuf,
+    attached: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl DmgMountGuard {
+    fn detach_now(&mut self) {
+        if !self.attached {
+            return;
+        }
+        self.attached = false;
+        let ok = std::process::Command::new("hdiutil")
+            .args(["detach", "-quiet"])
+            .arg(&self.mount_point)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let _ = std::process::Command::new("hdiutil")
+                .args(["detach", "-force", "-quiet"])
+                .arg(&self.mount_point)
+                .status();
+        }
+        let _ = std::fs::remove_dir(&self.mount_point);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for DmgMountGuard {
+    fn drop(&mut self) {
+        self.detach_now();
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_APP_SWAP_SCRIPT: &str = r#"
+pid="$1"
+target="$2"
+staged="$3"
+backup="$4"
+dmg="$5"
+i=0
+while kill -0 "$pid" 2>/dev/null; do
+  i=$((i + 1))
+  if [ "$i" -ge 150 ]; then
+    break
+  fi
+  sleep 0.1
+done
+rm -rf "$backup"
+if mv "$target" "$backup"; then
+  if mv "$staged" "$target"; then
+    rm -rf "$backup"
+    rm -f "$dmg"
+    open "$target"
+    exit 0
+  else
+    mv "$backup" "$target" 2>/dev/null || true
+    rm -rf "$staged"
+    exit 1
+  fi
+else
+  rm -rf "$staged"
+  exit 1
+fi
+"#;
+
+#[cfg(target_os = "macos")]
+fn stage_macos_dmg_app_bundle(
+    dmg_path: &Path,
+    target_app: &Path,
+    expected_bundle_id: &str,
+) -> DesktopResult<(PathBuf, PathBuf)> {
+    let parent_dir = target_app.parent().ok_or_else(|| {
+        DesktopError::new(
+            "UPDATER_INSTALL_FAILED",
+            "Target application bundle has no parent directory.",
+        )
+    })?;
+    let mount_point =
+        std::env::temp_dir().join(format!("botseat-dmg-mount-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&mount_point)
+        .map_err(|e| DesktopError::new("UPDATER_INSTALL_FAILED", e.to_string()))?;
+
+    let attach_out = std::process::Command::new("hdiutil")
+        .args([
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-noautoopen",
+            "-mountpoint",
+        ])
+        .arg(&mount_point)
+        .arg(dmg_path)
+        .output()
+        .map_err(|e| {
+            DesktopError::new(
+                "UPDATER_INSTALL_FAILED",
+                format!("hdiutil attach failed: {e}"),
+            )
+        })?;
+
+    if !attach_out.status.success() {
+        let _ = std::fs::remove_dir(&mount_point);
+        let stderr = String::from_utf8_lossy(&attach_out.stderr);
+        return Err(DesktopError::new(
+            "UPDATER_INSTALL_FAILED",
+            format!("Failed to mount update DMG: {}", stderr.trim()),
+        ));
+    }
+
+    let mut mount_guard = DmgMountGuard {
+        mount_point: mount_point.clone(),
+        attached: true,
+    };
+
+    let target_name = target_app
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("BotSeat.app");
+
+    let mut mounted_app = mount_point.join(target_name);
+    if !mounted_app.is_dir() {
+        let entries = std::fs::read_dir(&mount_point)
+            .map_err(|e| DesktopError::new("UPDATER_INSTALL_FAILED", e.to_string()))?;
+        let mut candidates: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            })
+            .collect();
+        if candidates.len() != 1 {
+            return Err(DesktopError::new(
+                "UPDATER_INSTALL_FAILED",
+                "Update DMG does not contain a valid application bundle.",
+            ));
+        }
+        mounted_app = candidates.remove(0);
+    }
+
+    let info_plist_path = mounted_app.join("Contents").join("Info.plist");
+    if !info_plist_path.is_file() {
+        return Err(DesktopError::new(
+            "UPDATER_INSTALL_FAILED",
+            "Mounted update bundle is missing Contents/Info.plist.",
+        ));
+    }
+    let plist_check = std::process::Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :CFBundleIdentifier"])
+        .arg(&info_plist_path)
+        .output()
+        .map_err(|e| DesktopError::new("UPDATER_INSTALL_FAILED", e.to_string()))?;
+    let mounted_bundle_id = String::from_utf8_lossy(&plist_check.stdout)
+        .trim()
+        .to_owned();
+    if !plist_check.status.success() || mounted_bundle_id != expected_bundle_id {
+        return Err(DesktopError::new(
+            "UPDATER_INSTALL_FAILED",
+            format!(
+                "Update bundle identifier mismatch: expected {expected_bundle_id}, got {mounted_bundle_id}"
+            ),
+        ));
+    }
+
+    // If the running app has a valid code signature, require the new bundle to verify too.
+    let current_signed = std::process::Command::new("codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(target_app)
+        .status()
+        .is_ok_and(|s| s.success());
+    if current_signed {
+        let verify_new = std::process::Command::new("codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&mounted_app)
+            .output()
+            .map_err(|e| DesktopError::new("UPDATER_INSTALL_FAILED", e.to_string()))?;
+        if !verify_new.status.success() {
+            let stderr = String::from_utf8_lossy(&verify_new.stderr);
+            return Err(DesktopError::new(
+                "UPDATER_INSTALL_FAILED",
+                format!(
+                    "Downloaded update failed macOS code signature verification: {}",
+                    stderr.trim()
+                ),
+            ));
+        }
+    }
+
+    let token = uuid::Uuid::new_v4();
+    let staged_app = parent_dir.join(format!(".{target_name}.updating-{token}"));
+    let backup_app = parent_dir.join(format!(".{target_name}.backup-{token}"));
+
+    let ditto_out = std::process::Command::new("ditto")
+        .arg(&mounted_app)
+        .arg(&staged_app)
+        .output()
+        .map_err(|e| DesktopError::new("UPDATER_INSTALL_FAILED", format!("ditto failed: {e}")))?;
+
+    mount_guard.detach_now();
+
+    if !ditto_out.status.success() {
+        let _ = std::fs::remove_dir_all(&staged_app);
+        let stderr = String::from_utf8_lossy(&ditto_out.stderr);
+        return Err(DesktopError::new(
+            "UPDATER_INSTALL_FAILED",
+            format!(
+                "Failed to stage updated application bundle: {}",
+                stderr.trim()
+            ),
+        ));
+    }
+
+    Ok((staged_app, backup_app))
+}
+
+/// Stages the `.app` from a verified downloaded `.dmg` onto the same filesystem as the running
+/// bundle and schedules an atomic swap + relaunch after the current process exits.
+///
+/// Returns `Ok(true)` when in-place replacement has been scheduled and `app.exit(0)` initiated,
+/// or `Ok(false)` when the running binary is not an in-place-replaceable `.app` bundle (e.g.
+/// dev builds, `/Volumes/...`, App Translocation, or a non-writable `/Applications` directory)
+/// so the caller can fall back to opening the DMG in Finder.
+#[cfg(target_os = "macos")]
+async fn install_macos_dmg_in_place(app: &AppHandle, dmg_path: &Path) -> DesktopResult<bool> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let current_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)));
+    let Some(target_app) = current_exe
+        .as_deref()
+        .and_then(resolve_macos_replaceable_app_bundle)
+    else {
+        return Ok(false);
+    };
+    let Some(parent_dir) = target_app.parent().map(Path::to_path_buf) else {
+        return Ok(false);
+    };
+    if !is_dir_writable(&parent_dir) {
+        return Ok(false);
+    }
+
+    let expected_bundle_id = app.config().identifier.clone();
+    let dmg_owned = dmg_path.to_path_buf();
+    let target_owned = target_app.clone();
+
+    let (staged_app, backup_app) = tokio::task::spawn_blocking(move || {
+        stage_macos_dmg_app_bundle(&dmg_owned, &target_owned, &expected_bundle_id)
+    })
+    .await
+    .map_err(|e| DesktopError::new("UPDATER_INSTALL_FAILED", e.to_string()))??;
+
+    let pid = std::process::id().to_string();
+    let spawn_res = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(MACOS_APP_SWAP_SCRIPT)
+        .arg("--")
+        .arg(&pid)
+        .arg(&target_app)
+        .arg(&staged_app)
+        .arg(&backup_app)
+        .arg(dmg_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+
+    if let Err(err) = spawn_res {
+        let _ = std::fs::remove_dir_all(&staged_app);
+        return Err(DesktopError::new(
+            "UPDATER_INSTALL_FAILED",
+            format!("Failed to spawn update relaunch helper: {err}"),
+        ));
+    }
+
+    if let Some(tray) = app.try_state::<TrayController>() {
+        tray.mark_quitting();
+    }
+    app.exit(0);
+    Ok(true)
+}
+
+async fn launch_downloaded_installer(app: &AppHandle, path: &std::path::Path) -> DesktopResult<()> {
     #[cfg(target_os = "windows")]
     {
         if let Some(tray) = app.try_state::<TrayController>() {
@@ -997,7 +1390,14 @@ fn launch_downloaded_installer(app: &AppHandle, path: &std::path::Path) -> Deskt
 
     #[cfg(target_os = "macos")]
     {
-        let _ = app;
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dmg"))
+            && install_macos_dmg_in_place(app, path).await?
+        {
+            return Ok(());
+        }
         std::process::Command::new("open")
             .arg(path)
             .spawn()
@@ -1177,6 +1577,7 @@ pub async fn desktop_update_set_track(
     if previous != updated.update_track {
         // The old answer belongs to the other channel; re-check so the badge follows the switch.
         state.clear_last_check();
+        state.clear_resolved_feed_url();
         emit_update_changed(
             &app,
             DesktopUpdateChangedEvent {
@@ -1363,6 +1764,67 @@ pub fn spawn_background_update_checks(app: AppHandle) {
     });
 }
 
+enum ResolvedSignedFeed {
+    Endpoint(Url),
+    UpToDate { no_release: bool },
+}
+
+/// Resolves the HTTPS `latest.json` feed URL for a signed Tauri updater build.
+///
+/// Honors `BOTSEAT_UPDATER_ENDPOINT` when explicitly configured; otherwise discovers the
+/// `latest.json` asset on the newest matching GitHub Release for `track` (`stable` or `beta`),
+/// cleanly reporting `UpToDate` when no newer release (or no GA release yet) is published.
+async fn resolve_signed_updater_endpoint(
+    state: &DesktopUpdaterState,
+    current_version: &str,
+    track: &str,
+    allow_cached: bool,
+) -> Result<ResolvedSignedFeed, (DesktopUpdateFailureKind, String)> {
+    if let Some(explicit) = resolve_explicit_updater_endpoint(track) {
+        return Ok(ResolvedSignedFeed::Endpoint(explicit));
+    }
+    if allow_cached && let Some(cached) = state.get_resolved_feed_url(track) {
+        return Ok(ResolvedSignedFeed::Endpoint(cached));
+    }
+
+    let evaluated = check_github_releases_fallback(current_version, track).await?;
+    if !evaluated.result.available {
+        state.clear_resolved_feed_url();
+        return Ok(ResolvedSignedFeed::UpToDate {
+            no_release: evaluated.no_release,
+        });
+    }
+
+    if let (Some(ver), Some(notes)) = (&evaluated.result.version, &evaluated.result.notes) {
+        state.set_notes(ver.clone(), notes.clone(), evaluated.result.notes_truncated);
+    }
+
+    let manifest_url_raw = evaluated
+        .download_info
+        .as_ref()
+        .and_then(|d| d.updater_manifest_url.as_deref())
+        .ok_or_else(|| {
+            let ver = evaluated.result.version.as_deref().unwrap_or("latest");
+            (
+                DesktopUpdateFailureKind::FeedMalformed,
+                format!("Release v{ver} is missing signed updater manifest latest.json"),
+            )
+        })?;
+
+    let url = Url::parse(manifest_url_raw)
+        .ok()
+        .filter(|u| u.scheme() == "https")
+        .ok_or_else(|| {
+            (
+                DesktopUpdateFailureKind::FeedMalformed,
+                "Release updater manifest URL must be a valid HTTPS URL".to_owned(),
+            )
+        })?;
+
+    state.set_resolved_feed_url(track, url.clone());
+    Ok(ResolvedSignedFeed::Endpoint(url))
+}
+
 async fn run_update_check(
     app: &AppHandle,
     state: &DesktopUpdaterState,
@@ -1442,10 +1904,66 @@ async fn run_update_check(
         };
     }
 
-    let builder_res = match resolve_track_endpoint(&track) {
-        Some(endpoint) => app.updater_builder().endpoints(vec![endpoint]),
-        None => Ok(app.updater_builder()),
-    };
+    let feed_url =
+        match resolve_signed_updater_endpoint(state, &current_version, &track, false).await {
+            Ok(ResolvedSignedFeed::Endpoint(url)) => url,
+            Ok(ResolvedSignedFeed::UpToDate { no_release }) => {
+                emit_check_event(
+                    app,
+                    &track,
+                    DesktopUpdateChangedEvent {
+                        phase: "up-to-date".to_string(),
+                        version: None,
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        failure_kind: None,
+                        error_message: no_release.then(|| MSG_NO_PUBLISHED_RELEASE.to_owned()),
+                    },
+                );
+                return DesktopUpdateCheckResult {
+                    current_version,
+                    track,
+                    available: false,
+                    version: None,
+                    pub_date: None,
+                    notes: None,
+                    notes_truncated: false,
+                    failure_kind: None,
+                    error_message: None,
+                    release_url: None,
+                    download_url: None,
+                };
+            }
+            Err((kind, msg)) => {
+                emit_check_event(
+                    app,
+                    &track,
+                    DesktopUpdateChangedEvent {
+                        phase: "error".to_string(),
+                        version: None,
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        failure_kind: Some(kind),
+                        error_message: Some(msg.clone()),
+                    },
+                );
+                return DesktopUpdateCheckResult {
+                    current_version,
+                    track,
+                    available: false,
+                    version: None,
+                    pub_date: None,
+                    notes: None,
+                    notes_truncated: false,
+                    failure_kind: Some(kind),
+                    error_message: Some(msg),
+                    release_url: None,
+                    download_url: None,
+                };
+            }
+        };
+
+    let builder_res = app.updater_builder().endpoints(vec![feed_url]);
 
     let updater = match builder_res.and_then(|b| b.build()) {
         Ok(u) => u,
@@ -1482,13 +2000,20 @@ async fn run_update_check(
 
     match updater.check().await {
         Ok(Some(update)) => {
-            let (notes, truncated) = match update.body.as_deref() {
-                Some(raw) => {
-                    let (capped, was_truncated) = cap_release_notes(raw);
-                    state.set_notes(update.version.clone(), capped.clone(), was_truncated);
-                    (Some(capped), was_truncated)
+            // Prefer rich GitHub release markdown notes cached during discovery when present.
+            let (notes, truncated) = if let Some((_, cached_notes, cached_trunc)) =
+                state.get_notes(Some(&update.version))
+            {
+                (Some(cached_notes), cached_trunc)
+            } else {
+                match update.body.as_deref() {
+                    Some(raw) => {
+                        let (capped, was_truncated) = cap_release_notes(raw);
+                        state.set_notes(update.version.clone(), capped.clone(), was_truncated);
+                        (Some(capped), was_truncated)
+                    }
+                    None => (None, false),
                 }
-                None => (None, false),
             };
             emit_check_event(
                 app,
@@ -1639,13 +2164,17 @@ async fn download_update(
         return Ok(Some(info.version));
     }
 
-    let builder = match resolve_track_endpoint(&track) {
-        Some(endpoint) => app
-            .updater_builder()
-            .endpoints(vec![endpoint])
-            .map_err(|e| DesktopError::internal(format!("Updater endpoint config error: {e}")))?,
-        None => app.updater_builder(),
+    let endpoint = match resolve_signed_updater_endpoint(state, &current_version, &track, true)
+        .await
+        .map_err(|(_, msg)| DesktopError::new("UPDATER_ERROR", msg))?
+    {
+        ResolvedSignedFeed::Endpoint(url) => url,
+        ResolvedSignedFeed::UpToDate { .. } => return Ok(None),
     };
+    let builder = app
+        .updater_builder()
+        .endpoints(vec![endpoint])
+        .map_err(|e| DesktopError::internal(format!("Updater endpoint config error: {e}")))?;
     let updater = builder
         .build()
         .map_err(|e| DesktopError::new("UPDATER_ERROR", e.to_string()))?;
@@ -1774,17 +2303,21 @@ async fn install_update(
             Some(existing) => existing,
             None => download_github_release_installer(app, state, &info, &current_version).await?,
         };
-        launch_downloaded_installer(app, &installer_path)?;
+        launch_downloaded_installer(app, &installer_path).await?;
         return Ok(true);
     }
 
-    let builder = match resolve_track_endpoint(&track) {
-        Some(endpoint) => app
-            .updater_builder()
-            .endpoints(vec![endpoint])
-            .map_err(|e| DesktopError::internal(format!("Updater endpoint config error: {e}")))?,
-        None => app.updater_builder(),
+    let endpoint = match resolve_signed_updater_endpoint(state, &current_version, &track, true)
+        .await
+        .map_err(|(_, msg)| DesktopError::new("UPDATER_ERROR", msg))?
+    {
+        ResolvedSignedFeed::Endpoint(url) => url,
+        ResolvedSignedFeed::UpToDate { .. } => return Ok(false),
     };
+    let builder = app
+        .updater_builder()
+        .endpoints(vec![endpoint])
+        .map_err(|e| DesktopError::internal(format!("Updater endpoint config error: {e}")))?;
     let updater = builder
         .build()
         .map_err(|e| DesktopError::new("UPDATER_ERROR", e.to_string()))?;
@@ -2120,5 +2653,116 @@ mod tests {
             parse_sha256_for_asset(&sums, "BotSeat-0.1.0-beta.5-win-x86_64-setup.exe").as_deref(),
             Some(sha.as_str())
         );
+
+        let with_manifest = vec![serde_json::json!({
+            "name": "latest.json",
+            "browser_download_url": "https://github.com/jingyi0605/BotSeat/releases/download/v0.1.0-beta.10/latest.json"
+        })];
+        assert_eq!(
+            find_updater_manifest_asset_url(&with_manifest).as_deref(),
+            Some(
+                "https://github.com/jingyi0605/BotSeat/releases/download/v0.1.0-beta.10/latest.json"
+            )
+        );
+    }
+
+    #[test]
+    fn resolves_github_releases_default_endpoints_and_macos_app_bundle_eligibility() {
+        if std::env::var("BOTSEAT_UPDATER_ENDPOINT").is_err() {
+            let stable = resolve_track_endpoint("stable").expect("stable endpoint");
+            assert!(
+                stable
+                    .as_str()
+                    .ends_with("/releases/latest/download/latest.json"),
+                "unexpected stable endpoint: {stable}"
+            );
+            let beta = resolve_track_endpoint("beta").expect("beta endpoint");
+            assert!(
+                beta.as_str().contains("/releases?per_page=10"),
+                "unexpected beta endpoint: {beta}"
+            );
+        }
+
+        assert_eq!(
+            resolve_macos_replaceable_app_bundle(Path::new(
+                "/Applications/BotSeat.app/Contents/MacOS/botseat-desktop"
+            )),
+            Some(PathBuf::from("/Applications/BotSeat.app"))
+        );
+        assert_eq!(
+            resolve_macos_replaceable_app_bundle(Path::new(
+                "/Users/alice/Applications/BotSeat.app/Contents/MacOS/BotSeat"
+            )),
+            Some(PathBuf::from("/Users/alice/Applications/BotSeat.app"))
+        );
+        assert_eq!(
+            resolve_macos_replaceable_app_bundle(Path::new(
+                "/Volumes/BotSeat/BotSeat.app/Contents/MacOS/BotSeat"
+            )),
+            None
+        );
+        assert_eq!(
+            resolve_macos_replaceable_app_bundle(Path::new(
+                "/private/var/folders/xx/yy/T/AppTranslocation/1234/d/BotSeat.app/Contents/MacOS/BotSeat"
+            )),
+            None
+        );
+        assert_eq!(
+            resolve_macos_replaceable_app_bundle(Path::new(
+                "/Users/alice/botseat-rs/apps/desktop/src-tauri/target/debug/botseat-desktop"
+            )),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stages_valid_macos_dmg_bundle_and_rejects_mismatched_bundle_id() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target_app = tmp.path().join("BotSeat.app");
+        std::fs::create_dir_all(target_app.join("Contents/MacOS")).unwrap();
+
+        let dmg_src = tmp.path().join("dmg-src");
+        let src_app = dmg_src.join("BotSeat.app");
+        std::fs::create_dir_all(src_app.join("Contents/MacOS")).unwrap();
+        std::fs::write(
+            src_app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.botseat.desktop</string>
+<key>CFBundleShortVersionString</key><string>0.1.0-beta.10</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        std::fs::write(src_app.join("Contents/MacOS/BotSeat"), "new-binary").unwrap();
+
+        let dmg_path = tmp.path().join("BotSeat-test.dmg");
+        let created = std::process::Command::new("hdiutil")
+            .args(["create", "-volname", "BotSeatTest", "-srcfolder"])
+            .arg(&dmg_src)
+            .args(["-ov", "-format", "UDZO"])
+            .arg(&dmg_path)
+            .output()
+            .expect("hdiutil create");
+        assert!(
+            created.status.success(),
+            "hdiutil create failed: {}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+
+        let mismatch = stage_macos_dmg_app_bundle(&dmg_path, &target_app, "dev.other.app");
+        assert!(mismatch.is_err(), "expected bundle id mismatch to fail");
+
+        let (staged, backup) =
+            stage_macos_dmg_app_bundle(&dmg_path, &target_app, "dev.botseat.desktop")
+                .expect("expected valid dmg to stage");
+        assert!(staged.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(staged.join("Contents/MacOS/BotSeat")).unwrap(),
+            "new-binary"
+        );
+        assert_eq!(staged.parent(), target_app.parent());
+        assert_eq!(backup.parent(), target_app.parent());
     }
 }
