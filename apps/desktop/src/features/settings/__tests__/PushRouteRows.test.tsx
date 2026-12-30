@@ -16,8 +16,8 @@ const base: NotificationRouteView = {
   enterpriseRouteConfigured: false,
 };
 const terms = {
-  version: "2026-12-01",
-  minVersion: "2026-12-01",
+  version: 3,
+  minVersion: 1,
   summary: { "zh-CN": "中文摘要", "en-US": "English summary" },
   termsUrl: "https://botseat.cc/terms",
   privacyUrl: "https://botseat.cc/privacy",
@@ -34,7 +34,7 @@ function mk(route: Partial<NotificationRouteView>, put = vi.fn()) {
 
 describe("PushRouteRows", () => {
   it("requires consent and sends acceptedTermsVersion", async () => {
-    const put = vi.fn().mockResolvedValue({ ...base, mode: "relay", official: true, termsAcceptedVersion: "2026-12-01" });
+    const put = vi.fn().mockResolvedValue({ ...base, mode: "relay", official: true, termsAcceptedVersion: 3 });
     render(<PushRouteRows api={mk({}, put)} locale="en-US" />);
     fireEvent.click(await screen.findByText("Enable BotSeat official push service"));
     expect(await screen.findByText("English summary")).toBeTruthy();
@@ -44,7 +44,7 @@ describe("PushRouteRows", () => {
     expect(confirm.disabled).toBe(false);
     fireEvent.click(confirm);
     await waitFor(() =>
-      expect(put).toHaveBeenCalledWith({ mode: "relay", acceptedTermsVersion: "2026-12-01" }),
+      expect(put).toHaveBeenCalledWith({ mode: "relay", acceptedTermsVersion: 3 }),
     );
     expect(await screen.findByText("Disable official push service")).toBeTruthy();
   });
@@ -53,7 +53,7 @@ describe("PushRouteRows", () => {
     const put = vi.fn().mockResolvedValue(base);
     render(
       <PushRouteRows
-        api={mk({ mode: "relay", official: true, termsAcceptedVersion: "v1", termsAcceptedAt: "2026-12-01T00:00:00Z" }, put)}
+        api={mk({ mode: "relay", official: true, termsAcceptedVersion: 1, termsAcceptedAt: "2026-12-01T00:00:00Z" }, put)}
         locale="zh-CN"
       />,
     );

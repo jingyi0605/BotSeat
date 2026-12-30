@@ -18,7 +18,7 @@ use base64::engine::general_purpose::STANDARD;
 use botseat_core::models::{NewEvent, User};
 use botseat_db::{EventLogRepo, IdentityRepo, hash_password_argon2id};
 use chrono::{Duration, Utc};
-use common::{TestApp, response_json};
+use common::{ENTERPRISE_CAPS_HEADER, TestApp, response_json};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -68,7 +68,8 @@ async fn call(
     let builder = Request::builder()
         .method(method)
         .uri(uri)
-        .header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .header("x-botseat-client-capabilities", ENTERPRISE_CAPS_HEADER);
     let req = match body {
         Some(b) => builder
             .header(header::CONTENT_TYPE, "application/json")
@@ -395,4 +396,142 @@ async fn personal_instance_rejects_enterprise_internal_route() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(err["error"]["code"], "enterprise_only");
+}
+
+#[tokio::test]
+async fn official_relay_requires_current_terms_version() {
+    let (relay, regs) = start_relay().await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut cfg = botseat_server::ServerConfig::for_tests(tmp.path().to_path_buf());
+    // Staging override replaces the official relay; consent is still required.
+    cfg.push_relay_url_override = Some(relay.clone());
+    let app = TestApp::with_config(cfg, tmp).await;
+    let token = seed_user_and_token(&app, "owner-2").await;
+
+    let (st, terms) = call(
+        &app,
+        Method::GET,
+        "/api/notification-route/official-terms",
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(terms["version"], 1);
+
+    // Missing and wrong versions are refused with the terms attached.
+    for body in [
+        json!({ "mode": "relay" }),
+        json!({ "mode": "relay", "acceptedTermsVersion": 0 }),
+        json!({ "mode": "relay", "relayUrl": "https://push.botseat.cc/" }),
+    ] {
+        let (st, err) = call(
+            &app,
+            Method::PUT,
+            "/api/notification-route",
+            &token,
+            Some(body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{err}");
+        assert_eq!(err["error"]["code"], "terms_acceptance_required");
+    }
+    assert!(regs.lock().unwrap().is_empty());
+
+    // Current version: the explicit official URL is normalised so the override applies.
+    let (st, route) = call(
+        &app,
+        Method::PUT,
+        "/api/notification-route",
+        &token,
+        Some(json!({
+            "mode": "relay",
+            "relayUrl": "https://push.botseat.cc",
+            "acceptedTermsVersion": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{route}");
+    assert_eq!(route["official"], true);
+    assert_eq!(route["relayUrl"], relay);
+    assert_eq!(route["termsAcceptedVersion"], 1);
+    assert_eq!(route["relayRegistered"], true);
+    assert_eq!(regs.lock().unwrap()[0]["acceptedTermsVersion"], 1);
+}
+
+#[tokio::test]
+async fn enterprise_instance_refuses_personal_route_changes() {
+    let app = TestApp::new_enterprise("ent-2", None).await;
+    let token = seed_user_and_token(&app, "member-1").await;
+    let (st, err) = call(
+        &app,
+        Method::PUT,
+        "/api/notification-route",
+        &token,
+        Some(json!({ "mode": "relay", "relayUrl": "https://relay.example.com" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{err}");
+    assert_eq!(err["error"]["code"], "route_managed_by_enterprise");
+}
+
+#[tokio::test]
+async fn notification_stream_only_sends_own_device_and_replays_from_cursor() {
+    use futures_util::StreamExt;
+    use std::time::Duration as StdDuration;
+
+    let app = TestApp::new_personal().await;
+    let token = seed_user_and_token(&app, "user-s").await;
+    let repo = EventLogRepo::new(app.pool.clone());
+    let deliver = |user: &str, device: &str, body: &str| NewEvent {
+        topic: botseat_core::event_topics::NOTIFICATION_DELIVER.to_owned(),
+        entity_id: Some(user.to_owned()),
+        payload: json!({ "installationId": device, "notification": { "body": body } }),
+    };
+    let head = repo
+        .append(&deliver("user-s", "dev-s", "before-cursor"))
+        .await
+        .unwrap()
+        .sequence;
+    // Written while the device was "offline": only the first one belongs to it.
+    repo.append(&deliver("user-s", "dev-s", "mine-1"))
+        .await
+        .unwrap();
+    repo.append(&deliver("user-s", "dev-other", "other-device"))
+        .await
+        .unwrap();
+    repo.append(&deliver("user-x", "dev-s", "other-user"))
+        .await
+        .unwrap();
+    repo.append(&NewEvent {
+        topic: botseat_core::event_topics::NOTIFICATION_DELIVER.to_owned(),
+        entity_id: Some("user-s".to_owned()),
+        payload: json!({ "notification": { "body": "no-device" } }),
+    })
+    .await
+    .unwrap();
+
+    let resp = app
+        .send(
+            Request::builder()
+                .uri(format!(
+                    "/api/notification-stream?installationId=dev-s&cursor={head}"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+    let mut seen = String::new();
+    while let Ok(Some(Ok(chunk))) =
+        tokio::time::timeout(StdDuration::from_millis(800), stream.next()).await
+    {
+        seen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(seen.contains("mine-1"), "{seen}");
+    for leaked in ["before-cursor", "other-device", "other-user", "no-device"] {
+        assert!(!seen.contains(leaked), "{leaked} leaked: {seen}");
+    }
 }

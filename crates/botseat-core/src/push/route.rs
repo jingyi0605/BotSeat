@@ -62,6 +62,13 @@ impl PushRouteSettings {
         resolve_relay_url(self.relay_url.as_deref(), env_override)
     }
 
+    /// Whether the route targets the official BotSeat relay: no explicit URL (official default,
+    /// possibly replaced by the `BOTSEAT_PUSH_RELAY_URL` staging override) or the official URL.
+    /// The official relay always requires terms consent.
+    pub fn uses_official_relay(&self) -> bool {
+        self.relay_url.as_deref().is_none_or(is_official_relay_url)
+    }
+
     pub fn is_managed_by_enterprise(&self) -> bool {
         self.managed_by.as_deref() == Some(PUSH_ROUTE_MANAGED_BY_ENTERPRISE)
     }
@@ -122,6 +129,16 @@ mod tests {
         assert!(!route.allows_provider(PushProvider::Fcm));
         route.mode = PushRouteMode::Direct;
         assert!(route.allows_provider(PushProvider::Fcm));
+    }
+
+    #[test]
+    fn official_relay_detection_ignores_staging_override() {
+        let mut route = PushRouteSettings::default();
+        assert!(route.uses_official_relay());
+        route.relay_url = Some(format!("{OFFICIAL_PUSH_RELAY_URL}/"));
+        assert!(route.uses_official_relay());
+        route.relay_url = Some("https://relay.example.com".into());
+        assert!(!route.uses_official_relay());
     }
 
     #[test]

@@ -11,7 +11,7 @@ use botseat_core::models::NewEvent;
 use botseat_core::push::{
     EnvelopeRef, OFFICIAL_APNS_TOPIC, PUSH_ENVELOPE_VERSION, PUSH_NONCE_LEN, PUSH_RELAY_URL_ENV,
     PushEnvelopePlain, PushRouteSettings, RelayPushProvider, RelayPushRequest, RelayPushResult,
-    apns_envelope_payload, fcm_envelope_data, is_official_relay_url, seal,
+    apns_envelope_payload, fcm_envelope_data, seal,
 };
 use botseat_db::{DbError, EventLogRepo, decrypt_secret, encrypt_secret};
 use chrono::{DateTime, Utc};
@@ -550,7 +550,7 @@ impl PushNotificationDispatcher {
 
         let accepted = match route.terms_accepted_version {
             Some(v) => v,
-            None if is_official_relay_url(url) => return Ok(Err(DeviceOutcome::Skipped)),
+            None if route.uses_official_relay() => return Ok(Err(DeviceOutcome::Skipped)),
             None => 1,
         };
         match self.relay.register(url, accepted).await {

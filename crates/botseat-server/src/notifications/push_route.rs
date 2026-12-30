@@ -12,9 +12,9 @@ use base64::engine::general_purpose::STANDARD;
 use botseat_core::enums::{PushProvider, PushRouteMode, SettingsNamespace};
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::push::{
-    PUSH_RELAY_URL_ENV, PUSH_ROUTE_ENTERPRISE_ADMIN, PUSH_ROUTE_MANAGED_BY_ENTERPRISE,
-    PushRouteSettings, RelayRegisterRequest, RelayRegisterResponse, RelayTermsInfo,
-    is_official_relay_url,
+    PUSH_ROUTE_ENTERPRISE_ADMIN, PUSH_ROUTE_MANAGED_BY_ENTERPRISE, PushRouteSettings,
+    RelayRegisterRequest, RelayRegisterResponse, RelayTermsInfo, is_official_relay_url,
+    resolve_relay_url,
 };
 use botseat_db::{IdentityRepo, encrypt_secret};
 use chrono::{DateTime, Utc};
@@ -26,10 +26,8 @@ use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
-fn relay_env_override() -> Option<String> {
-    std::env::var(PUSH_RELAY_URL_ENV)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+fn relay_override(state: &AppState) -> Option<&str> {
+    state.config.push_relay_url_override.as_deref()
 }
 
 fn http_client() -> reqwest::Client {
@@ -145,7 +143,7 @@ async fn route_view(
     installation_id: Option<&str>,
 ) -> ApiResult<Value> {
     let (route, _) = load_route(state).await?;
-    let relay_url = route.effective_relay_url(relay_env_override().as_deref());
+    let relay_url = route.effective_relay_url(relay_override(state));
     let is_enterprise = state.config.is_enterprise();
     let managed = is_enterprise || route.is_managed_by_enterprise();
 
@@ -187,7 +185,7 @@ async fn route_view(
     Ok(json!({
         "mode": route.mode,
         "relayUrl": relay_url,
-        "official": is_official_relay_url(&relay_url),
+        "official": route.uses_official_relay(),
         "relayRegistered": route.instance_token_enc.is_some(),
         "termsAcceptedVersion": route.terms_accepted_version,
         "termsAcceptedAt": route.terms_accepted_at,
@@ -224,8 +222,7 @@ pub async fn get_official_terms(
     State(state): State<AppState>,
     Extension(_auth): Extension<AuthContext>,
 ) -> ApiResult<Json<RelayTermsInfo>> {
-    let (route, _) = load_route(&state).await?;
-    let relay_url = route.effective_relay_url(relay_env_override().as_deref());
+    let relay_url = resolve_relay_url(None, relay_override(&state));
     Ok(Json(fetch_terms(&relay_url).await?))
 }
 
@@ -252,7 +249,8 @@ async fn apply_route_change(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.trim_end_matches('/').to_owned());
+        .map(|s| s.trim_end_matches('/').to_owned())
+        .filter(|s| !is_official_relay_url(s));
     if let Some(url) = relay_url_input.as_deref()
         && !(url.starts_with("https://") || url.starts_with("http://127.0.0.1"))
     {
@@ -270,10 +268,9 @@ async fn apply_route_change(
     };
 
     if req.mode == PushRouteMode::Relay {
-        let effective_url = next.effective_relay_url(relay_env_override().as_deref());
-        let same_relay =
-            current.effective_relay_url(relay_env_override().as_deref()) == effective_url;
-        if is_official_relay_url(&effective_url) {
+        let effective_url = next.effective_relay_url(relay_override(state));
+        let same_relay = current.effective_relay_url(relay_override(state)) == effective_url;
+        if next.uses_official_relay() {
             let terms = fetch_terms(&effective_url).await?;
             if req.accepted_terms_version != Some(terms.version) {
                 return Err(ApiError::conflict(

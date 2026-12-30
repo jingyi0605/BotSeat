@@ -97,7 +97,7 @@ class PushRouteInfo {
         relayUrl: j['relayUrl']?.toString(),
         official: j['official'] == true,
         relayRegistered: j['relayRegistered'] == true,
-        termsAcceptedVersion: j['termsAcceptedVersion']?.toString(),
+        termsAcceptedVersion: (j['termsAcceptedVersion'] as num?)?.toInt(),
         termsAcceptedAt: j['termsAcceptedAt']?.toString(),
         termsOutdated: j['termsOutdated'] == true,
         canManage: j['canManage'] == true,
@@ -112,7 +112,7 @@ class PushRouteInfo {
   final String? relayUrl;
   final bool official;
   final bool relayRegistered;
-  final String? termsAcceptedVersion;
+  final int? termsAcceptedVersion;
   final String? termsAcceptedAt;
   final bool termsOutdated;
   final bool canManage;
@@ -139,7 +139,7 @@ class OfficialTerms {
   factory OfficialTerms.fromJson(Map<String, dynamic> j) {
     final summary = (j['summary'] as Map?)?.cast<String, dynamic>() ?? const <String, dynamic>{};
     return OfficialTerms(
-      version: (j['version'] ?? '').toString(),
+      version: (j['version'] as num?)?.toInt() ?? 0,
       summaryZh: (summary['zh-CN'] ?? '').toString(),
       summaryEn: (summary['en-US'] ?? '').toString(),
       termsUrl: (j['termsUrl'] ?? '').toString(),
@@ -147,7 +147,7 @@ class OfficialTerms {
     );
   }
 
-  final String version;
+  final int version;
   final String summaryZh;
   final String summaryEn;
   final String termsUrl;

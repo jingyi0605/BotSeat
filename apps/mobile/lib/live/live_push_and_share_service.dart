@@ -424,7 +424,7 @@ class LivePushAndShareGateway {
   }
 
   /// `PUT /api/notification-route`. Throws on `terms_acceptance_required` etc.
-  Future<void> putRoute({required PushRouteMode mode, String? relayUrl, String? acceptedTermsVersion}) async {
+  Future<void> putRoute({required PushRouteMode mode, String? relayUrl, int? acceptedTermsVersion}) async {
     await _api(
       'PUT',
       '/api/v0/notification-route',
