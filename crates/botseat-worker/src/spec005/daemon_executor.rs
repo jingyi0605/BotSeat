@@ -15,7 +15,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use botseat_core::bot::{MAX_AVATAR_BYTES, sniff_avatar_image};
 use botseat_core::chat::CompactionConfig;
-use botseat_core::enums::{ChannelKind, GroupMode, SpaceType};
+use botseat_core::enums::{ChannelKind, GroupMode, JobQueueName, SpaceType};
 use botseat_core::execution_env::{
     BotEnvironmentMode, ExecutionEnvironmentRouter, RouteExecutionDecision, RouteExecutionRequest,
     SaidLog, VOICE_NARRATION_MAX_PER_TURN, VOICE_NARRATION_OPENING_RESERVE_MS,
@@ -23,7 +23,7 @@ use botseat_core::execution_env::{
 };
 use botseat_core::inference::ReasoningLevel;
 use botseat_core::model_governance::WorkspaceModelGuard;
-use botseat_core::models::{Bot, Computer, Routine};
+use botseat_core::models::{Bot, Computer, EnqueueJob, Routine};
 use botseat_core::prompt_sections::{
     PrefixFreezeSnapshot, PromptSnapshotState, ReplayMessage, ReplayToolCall, ReplayTurnEntry,
     RoutineStatusItem, SectionReceipt, bound_replay_tool_output, decide_automation_status_delta,
@@ -39,8 +39,8 @@ use botseat_core::tool_contracts::{canonical_json_string, sha256_short_hex};
 use botseat_core::voice::{VOICE_DIGEST_SILENT_SOURCE, apply_voice_digest_isolation};
 use botseat_core::{CoreError, EnterprisePluginPolicyHook};
 use botseat_db::{
-    ComputersRepo, DbError, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo, Spec005GroupRepo,
-    Spec005MemoryRepo, Spec005RoutineRepo, TaskSettingsRepo,
+    ComputersRepo, DbError, JobQueueRepo, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo,
+    Spec005GroupRepo, Spec005MemoryRepo, Spec005RoutineRepo, TaskSettingsRepo,
 };
 use botseat_messaging::{MessageImage, PromptCacheHints, inspect_image_for_vision};
 use chrono::{DateTime, Utc};
@@ -824,10 +824,12 @@ impl CustomToolHandler for ChannelSendToUserHandler {
                 ));
             }
             let Some(cid) = self.channel_id else {
-                return Err(CoreError::unavailable(
-                    "send_to_user_not_bound",
-                    "SendToUser is not bound to a delivery channel in this turn",
-                ));
+                let msg = if self.internal_ctx.run_origin == "a2a" {
+                    "SendToUser is unavailable during direct colleague A2A turns; write your reply directly in your final assistant response instead."
+                } else {
+                    "SendToUser is not bound to a delivery channel in this turn"
+                };
+                return Err(CoreError::unavailable("send_to_user_not_bound", msg));
             };
 
             let structured_type = args.get("type").and_then(Value::as_str).filter(|t| {
@@ -3839,7 +3841,11 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let has_internal_client = internal_client.is_some();
         let send_handler = Arc::new(ChannelSendToUserHandler {
             pool: self.pool.clone(),
-            channel_id: Some(req.channel_id),
+            channel_id: if a2a_reply_to.is_some() {
+                None
+            } else {
+                Some(req.channel_id)
+            },
             bot_id: req.bot_id,
             run_id: req.run_id,
             is_silent_digest,
@@ -4021,18 +4027,66 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         if let Some(peer_bot_id) = a2a_reply_to {
             // Agent-to-agent reply: deliver the final text back to the peer bot as an A2A message
             // so it is projected into both bots' home DMs like a `SendToAgent` call.
+            // Skip if this run already explicitly sent an A2A message to `peer_bot_id` via `SendToAgent`.
             if !is_silent_pass {
-                let _ = Spec005GroupRepo::new(self.pool.clone())
-                    .send_agent_dm_message(
-                        &bot.owner_user_id,
-                        req.bot_id,
-                        peer_bot_id,
-                        Some(req.run_id),
-                        trimmed,
-                        &[],
+                let already_sent_in_run: bool = sqlx::query_scalar(
+                    r#"
+                    SELECT EXISTS(
+                        SELECT 1
+                        FROM channel_messages
+                        WHERE source_run_id = $1
+                          AND sender_bot_id = $2
+                          AND metadata->>'toBotId' = $3
                     )
-                    .await?;
-                self.notify_wakeup();
+                    "#,
+                )
+                .bind(req.run_id)
+                .bind(req.bot_id)
+                .bind(peer_bot_id.to_string())
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(false);
+                if !already_sent_in_run {
+                    let (agent_channel_id, reply_msg_id) = Spec005GroupRepo::new(self.pool.clone())
+                        .send_agent_dm_message(
+                            &bot.owner_user_id,
+                            req.bot_id,
+                            peer_bot_id,
+                            Some(req.run_id),
+                            trimmed,
+                            &[],
+                        )
+                        .await?;
+                    if req.payload.get("kind").and_then(Value::as_str) == Some("agent_dm_message")
+                        && peer_bot_id != req.bot_id
+                    {
+                        let origin_channel_id = req
+                            .payload
+                            .get("originChannelId")
+                            .and_then(Value::as_str)
+                            .and_then(|s| Uuid::parse_str(s).ok());
+                        let mut reply_wake = EnqueueJob::new(
+                            JobQueueName::BotWake,
+                            json!({
+                                "kind": "agent_dm_reply",
+                                "botId": peer_bot_id,
+                                "channelId": origin_channel_id,
+                                "originChannelId": origin_channel_id,
+                                "agentChannelId": agent_channel_id,
+                                "messageId": reply_msg_id,
+                                "fromBotId": req.bot_id,
+                                "fromBotName": bot.name,
+                                "content": trimmed,
+                                "workspaceRefs": [],
+                            }),
+                        );
+                        reply_wake.dedupe_key = Some(format!("agent-dm-reply:{reply_msg_id}"));
+                        let _ = JobQueueRepo::new(self.pool.clone())
+                            .enqueue_deduped(&reply_wake)
+                            .await?;
+                    }
+                    self.notify_wakeup();
+                }
             }
         } else if !is_silent_digest
             && !is_silent_pass

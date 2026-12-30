@@ -1138,6 +1138,188 @@ impl JobHandler for BotWakeQueueHandler {
                         .await?;
                 }
             }
+            "agent_dm_message" => {
+                let bot_id = job
+                    .payload
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let channel_id = job
+                    .payload
+                    .get("channelId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let from_bot_id = job
+                    .payload
+                    .get("fromBotId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                if let (Some(bid), Some(cid), Some(from_id)) = (bot_id, channel_id, from_bot_id)
+                    && bid != from_id
+                {
+                    let active: bool = sqlx::query_scalar(
+                        r#"
+                        SELECT EXISTS(
+                            SELECT 1
+                            FROM bots b
+                            INNER JOIN channels c ON c.id = $2
+                            WHERE b.id = $1
+                              AND b.status = 'active'
+                              AND b.enterprise_lifecycle = 'active'
+                              AND b.archived_at IS NULL
+                              AND c.archived_at IS NULL
+                        )
+                        "#,
+                    )
+                    .bind(bid)
+                    .bind(cid)
+                    .fetch_one(&self.pool)
+                    .await?;
+                    if !active {
+                        return Ok(());
+                    }
+                    let from_name = job
+                        .payload
+                        .get("fromBotName")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("colleague bot");
+                    let content = job
+                        .payload
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let workspace_refs: Vec<&str> = job
+                        .payload
+                        .get("workspaceRefs")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let prompt = render_agent_dm_incoming_prompt(
+                        from_name,
+                        from_id,
+                        content,
+                        &workspace_refs,
+                    );
+                    let mut turn_payload = job.payload.clone();
+                    if let Some(obj) = turn_payload.as_object_mut() {
+                        obj.insert("a2aReplyToBotId".to_owned(), json!(from_id));
+                        obj.insert("prompt".to_owned(), json!(prompt));
+                        obj.insert("replacePrompt".to_owned(), json!(true));
+                    }
+                    let _ = self
+                        .process_scoped_bot_turn(
+                            bid,
+                            cid,
+                            None,
+                            BotLeaseScope::Foreground.as_scope_key(),
+                            "a2a",
+                            turn_payload,
+                        )
+                        .await?;
+                }
+            }
+            "agent_dm_reply" => {
+                let bot_id = job
+                    .payload
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let from_bot_id = job
+                    .payload
+                    .get("fromBotId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                if let (Some(bid), Some(from_id)) = (bot_id, from_bot_id)
+                    && bid != from_id
+                {
+                    let explicit_cid = job
+                        .payload
+                        .get("channelId")
+                        .or_else(|| job.payload.get("originChannelId"))
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok());
+                    let resolved_cid = match explicit_cid {
+                        Some(cid) => {
+                            let valid: bool = sqlx::query_scalar(
+                                "SELECT EXISTS(SELECT 1 FROM channels WHERE id = $1 AND archived_at IS NULL AND kind <> 'agent_dm')",
+                            )
+                            .bind(cid)
+                            .fetch_one(&self.pool)
+                            .await?;
+                            if valid {
+                                Some(cid)
+                            } else {
+                                self.resolve_active_bot_dm_channel(bid).await?
+                            }
+                        }
+                        None => self.resolve_active_bot_dm_channel(bid).await?,
+                    };
+                    if let Some(cid) = resolved_cid {
+                        let active: bool = sqlx::query_scalar(
+                            r#"
+                            SELECT EXISTS(
+                                SELECT 1
+                                FROM bots b
+                                INNER JOIN channels c ON c.id = $2
+                                WHERE b.id = $1
+                                  AND b.status = 'active'
+                                  AND b.enterprise_lifecycle = 'active'
+                                  AND b.archived_at IS NULL
+                                  AND c.archived_at IS NULL
+                            )
+                            "#,
+                        )
+                        .bind(bid)
+                        .bind(cid)
+                        .fetch_one(&self.pool)
+                        .await?;
+                        if !active {
+                            return Ok(());
+                        }
+                        let from_name = job
+                            .payload
+                            .get("fromBotName")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("colleague bot");
+                        let content = job
+                            .payload
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let workspace_refs: Vec<&str> = job
+                            .payload
+                            .get("workspaceRefs")
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+                        let prompt = render_agent_dm_reply_prompt(
+                            from_name,
+                            from_id,
+                            content,
+                            &workspace_refs,
+                        );
+                        let mut revival_payload = job.payload.clone();
+                        if let Some(obj) = revival_payload.as_object_mut() {
+                            obj.insert("prompt".to_owned(), json!(prompt));
+                            obj.insert("replacePrompt".to_owned(), json!(true));
+                        }
+                        let _ = self
+                            .process_scoped_bot_turn(
+                                bid,
+                                cid,
+                                None,
+                                BotLeaseScope::Foreground.as_scope_key(),
+                                "background_revival",
+                                revival_payload,
+                            )
+                            .await?;
+                    }
+                }
+            }
             "user_turn"
             | "question_answered"
             | "secret_submitted"
@@ -1516,6 +1698,58 @@ fn render_subagent_revival_prompt(
     }
     lines.push(
         "Review this subagent output, continue any remaining steps if needed, and report the outcome clearly to the user."
+            .to_owned(),
+    );
+    lines.push("</system_reminder>".to_owned());
+    lines.join("\n")
+}
+
+fn render_agent_dm_incoming_prompt(
+    from_name: &str,
+    from_bot_id: Uuid,
+    content: &str,
+    workspace_refs: &[&str],
+) -> String {
+    let mut lines = vec![
+        "<system_reminder>".to_owned(),
+        format!("Direct colleague message (A2A) from bot \"{from_name}\" (id={from_bot_id}):"),
+        truncate_utf8_chars(content.trim(), 16_000),
+    ];
+    if !workspace_refs.is_empty() {
+        lines.push(format!(
+            "Workspace references: {}",
+            workspace_refs.join(", ")
+        ));
+    }
+    lines.push(
+        "Use your tools if needed to gather accurate facts, then reply directly in your final response. Your final text reply will be delivered back to this colleague bot automatically (do not call SendToAgent to the same sender unless handing off to a third bot). Output `(pass)` only if no response is needed."
+            .to_owned(),
+    );
+    lines.push("</system_reminder>".to_owned());
+    lines.join("\n")
+}
+
+fn render_agent_dm_reply_prompt(
+    from_name: &str,
+    from_bot_id: Uuid,
+    content: &str,
+    workspace_refs: &[&str],
+) -> String {
+    let mut lines = vec![
+        "<system_reminder>".to_owned(),
+        format!(
+            "Colleague bot \"{from_name}\" (id={from_bot_id}) replied to your direct A2A message:"
+        ),
+        truncate_utf8_chars(content.trim(), 16_000),
+    ];
+    if !workspace_refs.is_empty() {
+        lines.push(format!(
+            "Workspace references: {}",
+            workspace_refs.join(", ")
+        ));
+    }
+    lines.push(
+        "Incorporate this reply into your ongoing work and report the update to the user if they are waiting on it. Do not send a courtesy acknowledgment back via SendToAgent unless you genuinely need additional information."
             .to_owned(),
     );
     lines.push("</system_reminder>".to_owned());
