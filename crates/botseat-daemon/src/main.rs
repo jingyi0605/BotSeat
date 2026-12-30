@@ -446,13 +446,16 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         })
     };
 
-    let web_search_provider: Arc<dyn WebSearchProvider> = Arc::new(DbWebSearchProvider::new(
-        pool.clone(),
-        config.auth_secret.clone(),
-        config.is_enterprise(),
-        Some(internal_server_url.clone()),
-        config.control_token.clone(),
-    ));
+    let web_search_provider: Arc<dyn WebSearchProvider> = Arc::new(
+        DbWebSearchProvider::new(
+            pool.clone(),
+            config.auth_secret.clone(),
+            config.is_enterprise(),
+            Some(internal_server_url.clone()),
+            config.control_token.clone(),
+        )
+        .with_enterprise_owner_user_id(config.enterprise_owner_user_id.clone()),
+    );
 
     let daemon_bot_executor: Arc<dyn botseat_worker::spec005::BotRunExecutor> = Arc::new(
         DaemonBotRunExecutor::new(pool.clone(), Arc::clone(&model_runtime))
