@@ -219,6 +219,13 @@ impl PushNotificationDispatcher {
                     parsed.installation_id.as_deref(),
                 )
                 .await?;
+            let devices: Vec<_> = match parsed.retry_device_ids.as_deref() {
+                Some(pending) => devices
+                    .into_iter()
+                    .filter(|d| pending.contains(&d.id))
+                    .collect(),
+                None => devices,
+            };
             if devices.is_empty() {
                 self.mark_delivered(row.id).await?;
                 continue;
@@ -228,6 +235,7 @@ impl PushNotificationDispatcher {
             let plain_body = prepare_push_body(parsed.body.as_deref());
 
             let mut transient: Option<(String, Option<u64>)> = None;
+            let mut retry_device_ids: Vec<Uuid> = Vec::new();
             let mut any_sent = false;
             let mut any_suppressed = false;
             let mut terms_outdated = false;
@@ -279,6 +287,7 @@ impl PushNotificationDispatcher {
                     DeviceOutcome::Transient { error, retry_after } => {
                         let merged = transient.as_ref().and_then(|(_, r)| *r).max(retry_after);
                         transient = Some((error, merged));
+                        retry_device_ids.push(device.id);
                         PushDeliveryResult::Retry
                     }
                     DeviceOutcome::Rejected(reason) => {
@@ -302,7 +311,8 @@ impl PushNotificationDispatcher {
             if let Some((err_msg, retry_after)) = transient {
                 let backoff = retry_backoff_secs(row.attempts)
                     .max(retry_after.map(|s| s.min(3600) as i64).unwrap_or(0));
-                self.mark_failed_retry(row.id, &err_msg, backoff).await?;
+                self.mark_failed_retry(row.id, &err_msg, backoff, &retry_device_ids)
+                    .await?;
                 report.failed_retryable += 1;
             } else {
                 self.mark_delivered(row.id).await?;
@@ -927,19 +937,22 @@ impl PushNotificationDispatcher {
         id: Uuid,
         error: &str,
         backoff_secs: i64,
+        retry_device_ids: &[Uuid],
     ) -> Result<(), DbError> {
         sqlx::query(
             r#"
             UPDATE outbox_deliveries
             SET status = 'failed',
                 last_error = $2,
-                available_at = now() + make_interval(secs => $3)
+                available_at = now() + make_interval(secs => $3),
+                payload = payload || jsonb_build_object('retryDeviceIds', $4::jsonb)
             WHERE id = $1
             "#,
         )
         .bind(id)
         .bind(error)
         .bind(backoff_secs as f64)
+        .bind(serde_json::json!(retry_device_ids))
         .execute(&self.pool)
         .await?;
         Ok(())

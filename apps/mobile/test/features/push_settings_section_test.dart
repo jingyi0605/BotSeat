@@ -51,9 +51,16 @@ void main() {
     });
 
     test('manual choices stay while usable and fall back when the route changes', () {
-      const manualUp = AndroidPushCapabilities(channel: PushChannel.unifiedPush, channelManual: true);
+      const manualUp = AndroidPushCapabilities(
+        channel: PushChannel.unifiedPush,
+        channelManual: true,
+        unifiedPushDistributors: <String>['io.heckel.ntfy'],
+      );
       expect(chooseAndroidChannel(route: route(mode: 'relay'), caps: manualUp), PushChannel.unifiedPush);
-      expect(chooseAndroidChannel(route: route(), caps: manualUp), PushChannel.keepConnection);
+      // UnifiedPush is not limited by local_only (requirements 7.2).
+      expect(chooseAndroidChannel(route: route(), caps: manualUp), PushChannel.unifiedPush);
+      const manualUpNoDistributor = AndroidPushCapabilities(channel: PushChannel.unifiedPush, channelManual: true);
+      expect(chooseAndroidChannel(route: route(), caps: manualUpNoDistributor), PushChannel.keepConnection);
       const manualKeep = AndroidPushCapabilities(fcmAvailable: true, channel: PushChannel.keepConnection, channelManual: true);
       expect(chooseAndroidChannel(route: route(mode: 'relay'), caps: manualKeep), PushChannel.keepConnection);
       const autoFcm = AndroidPushCapabilities(fcmAvailable: true, channel: PushChannel.fcm);

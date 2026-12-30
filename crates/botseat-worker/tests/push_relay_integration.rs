@@ -503,3 +503,66 @@ async fn bot_messages_enqueue_push_for_owner_with_active_device() {
         .unwrap();
     assert_eq!(report.delivered, 1);
 }
+
+#[tokio::test]
+async fn transient_failure_retries_only_pending_devices() {
+    let pool = isolated_pool().await;
+    let (base, mock) = start_mock().await;
+    set_route(&pool, json!({ "mode": "relay", "termsAcceptedVersion": 1 })).await;
+    let user = seed_user(&pool).await;
+    let fcm = seed_device(
+        &pool,
+        &user,
+        "android-fcm-0004",
+        "android",
+        "fcm",
+        "fcm-token-retry-abcdefgh",
+        true,
+    )
+    .await;
+    seed_device(
+        &pool,
+        &user,
+        "android-local-0004",
+        "android",
+        "local_stream",
+        "local:android-local-0004",
+        true,
+    )
+    .await;
+    mock.lock().unwrap().push_script.push((
+        200,
+        json!({ "result": "retry", "reason": "rate_limited", "retryAfterSeconds": 1 }),
+    ));
+    let outbox = enqueue_message(&pool, &user).await;
+    dispatcher(&pool, &base).drain().await.unwrap();
+
+    let payload: Value = sqlx::query_scalar("SELECT payload FROM outbox_deliveries WHERE id = $1")
+        .bind(outbox)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(payload["retryDeviceIds"], json!([fcm.to_string()]));
+
+    sqlx::query("UPDATE outbox_deliveries SET available_at = now() WHERE id = $1")
+        .bind(outbox)
+        .execute(&pool)
+        .await
+        .unwrap();
+    dispatcher(&pool, &base).drain().await.unwrap();
+
+    let local_events: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE topic = 'notification.deliver'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        local_events, 1,
+        "local_stream device must not be notified twice"
+    );
+    assert_eq!(mock.lock().unwrap().pushes.len(), 2);
+    assert_eq!(
+        device_state(&pool, fcm).await.1.as_deref(),
+        Some("delivered")
+    );
+}
