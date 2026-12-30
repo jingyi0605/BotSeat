@@ -161,7 +161,7 @@ BotSeat 是自托管产品。服务端已有基于发件箱的推送投递器（
 
 #### 验收标准
 
-1. WHEN Android App 首次启用通知 THEN System SHALL 按以下规则自动选择：服务端路由为 `relay` / `direct` 且设备有 Google 服务时用 FCM；否则默认开启保持连接模式；UnifiedPush 仅在用户手动选择时使用。用户可随时手动更改。
+1. WHEN Android App 首次启用通知 THEN System SHALL 按以下规则自动选择：服务端路由为 `relay` 且协议有效、设备有 Google 服务时用 FCM（官方安装包的 FCM/APNs 令牌只能经发布方凭据送达，`direct` 下按本地推送处理）；否则默认开启保持连接模式；UnifiedPush 仅在用户手动选择时使用。用户可随时手动更改。
 2. WHEN 服务端路由从 `local_only` 切换为 `relay` / `direct`（或反向） THEN System SHALL 在下次 App 启动或回到前台时按规则 1 重新选择通道，并提示用户。
 3. WHEN 用户打开“推送与通知”设置 THEN System SHALL 以单选列表展示推送方式（本地推送 / BotSeat 官方推送 / UnifiedPush，iOS 无 UnifiedPush），并只展示当前所选方式的设置：本地推送为通知权限、电池优化、自启动；官方推送为服务状态、协议版本与停用；UnifiedPush 为分发器与登记状态；三者都含最近一次投递结果与时间。
 4. WHEN 用户点击“发送测试推送” THEN System SHALL 经当前通道发送一条测试提醒，并展示投递结果。
@@ -183,7 +183,7 @@ BotSeat 是自托管产品。服务端已有基于发件箱的推送投递器（
 
 #### 验收标准
 
-1. WHEN 服务器所有者在移动端设置的推送方式中选择“BotSeat 官方推送”且服务器尚未开启官方推送服务 THEN System SHALL 从官方中继读取当前协议版本，展示协议摘要（中继会接触哪些数据、不会接触哪些数据、第三方 Apple/Google/Cloudflare、费用与可用性说明）与完整协议、隐私说明链接（以独立弹出面板展示，不与设置项平铺），并要求勾选同意；取消则保持原推送方式。
+1. WHEN 服务器所有者在移动端设置的推送方式中选择“BotSeat 官方推送”且服务器尚未开启官方推送服务 THEN System SHALL 从官方中继读取当前协议版本，展示协议摘要（中继会接触哪些数据、不会接触哪些数据、第三方 Apple/Google/Cloudflare、费用与可用性说明）与完整协议、隐私说明链接（以独立弹出面板展示，不与设置项平铺），并要求勾选同意；选择后立即弹出协议，同意后直接进入已开启状态，取消则选中项退回原推送方式。
 2. WHEN 服务器所有者同意 THEN System SHALL 记录同意的协议版本、时间与操作账号，将路由切换为 `relay`（官方地址），并向中继注册实例。
 3. WHEN 非服务器所有者的普通成员打开推送设置 THEN System SHALL 只展示当前路由，不提供开启入口。
 4. WHEN 发布方提高中继要求的最低协议版本 THEN System SHALL 使旧版本实例的投递返回 `terms_outdated`，服务端停止经中继投递并回退为仅本地通知效果，设置页提示服务器所有者重新阅读并同意新版本。

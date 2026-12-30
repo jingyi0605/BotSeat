@@ -121,6 +121,10 @@ class PushRouteInfo {
   final PushDeviceInfo? device;
 
   bool get backgroundEnabled => mode != PushRouteMode.localOnly;
+
+  /// Relay route with current terms: the only route that can reach the official app's APNs / FCM
+  /// tokens (they are bound to the publisher's credentials, so a server's own `direct` keys cannot).
+  bool get relayActive => mode == PushRouteMode.relay && !termsOutdated;
 }
 
 @immutable
@@ -186,8 +190,8 @@ class AndroidPushCapabilities {
   final String? unifiedPushEndpoint;
 }
 
-/// Android auto channel selection (`design.md` §3.3.8): FCM when the route reaches a relay/direct
-/// sender and Google Play services + Firebase config exist, otherwise keep-connection. UnifiedPush
+/// Android auto channel selection (`design.md` §2.3.2a): FCM when the relay route is active and
+/// Google Play services + Firebase config exist, otherwise keep-connection. UnifiedPush
 /// is chosen only manually. A manual choice stays while still usable.
 PushChannel chooseAndroidChannel({
   required PushRouteInfo? route,
@@ -196,7 +200,7 @@ PushChannel chooseAndroidChannel({
   final current = caps.channel;
   if (caps.channelManual && current != null) {
     final usable = switch (current) {
-      PushChannel.fcm => caps.fcmAvailable && (route?.backgroundEnabled ?? false),
+      PushChannel.fcm => caps.fcmAvailable && (route?.relayActive ?? false),
       // UnifiedPush goes to a distributor the user chose, so it works under local_only too
       // (requirements 7.2); it only needs an installed distributor.
       PushChannel.unifiedPush => caps.unifiedPushDistributors.isNotEmpty || caps.unifiedPushEndpoint != null,
@@ -205,7 +209,7 @@ PushChannel chooseAndroidChannel({
     };
     if (usable) return current;
   }
-  if ((route?.backgroundEnabled ?? false) && caps.fcmAvailable) return PushChannel.fcm;
+  if ((route?.relayActive ?? false) && caps.fcmAvailable) return PushChannel.fcm;
   return PushChannel.keepConnection;
 }
 

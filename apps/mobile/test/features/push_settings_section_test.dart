@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/settings/push_settings_section.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/live/live_push_and_share_service.dart';
@@ -39,13 +40,16 @@ void main() {
       expect(pushMethodFor(isAndroid: true), PushMethod.local);
       expect(pushMethodFor(isAndroid: false, route: route()), PushMethod.local);
       expect(pushMethodFor(isAndroid: false, route: route(mode: 'relay')), PushMethod.official);
+      expect(pushMethodFor(isAndroid: false, route: route(mode: 'direct')), PushMethod.local);
     });
 
     test('android auto selection prefers FCM only when relay/direct and Play services exist', () {
       const withFcm = AndroidPushCapabilities(fcmAvailable: true);
       const withoutFcm = AndroidPushCapabilities();
       expect(chooseAndroidChannel(route: route(mode: 'relay'), caps: withFcm), PushChannel.fcm);
-      expect(chooseAndroidChannel(route: route(mode: 'direct'), caps: withFcm), PushChannel.fcm);
+      // The official app's FCM tokens are only reachable through the relay.
+      expect(chooseAndroidChannel(route: route(mode: 'direct'), caps: withFcm), PushChannel.keepConnection);
+      expect(chooseAndroidChannel(route: route(mode: 'relay', termsOutdated: true), caps: withFcm), PushChannel.keepConnection);
       expect(chooseAndroidChannel(route: route(mode: 'relay'), caps: withoutFcm), PushChannel.keepConnection);
       expect(chooseAndroidChannel(route: route(), caps: withFcm), PushChannel.keepConnection);
       expect(chooseAndroidChannel(route: null, caps: withFcm), PushChannel.keepConnection);
@@ -238,36 +242,37 @@ void main() {
       await disposeApp(tester, controller);
     });
 
-    testWidgets('direct server switches channel without terms and offers the official relay', (tester) async {
+    testWidgets('direct server still asks for the terms; cancel restores the previous method', (tester) async {
       tall(tester);
       final controller = makeController();
       final gw = gateway(controller, route(mode: 'direct'));
       await pumpScreen(tester, controller, host(gw));
+      Finder checkIn(String row) =>
+          find.descendant(of: key(row), matching: find.byIcon(BotSeatIcons.check));
+      expect(checkIn('push-method-local'), findsOneWidget);
+
       await tester.tap(key('push-method-official'));
       await pumpFrames(tester, frames: 6);
-      expect(key('push-terms-sheet'), findsNothing);
-      expect(native, contains('selectChannel fcm'));
+      expect(key('push-terms-sheet'), findsOneWidget);
+      expect(checkIn('push-method-official'), findsOneWidget);
+      expect(checkIn('push-method-local'), findsNothing);
 
-      gw.syncState.value = PushSyncState(
-        channel: PushChannel.fcm,
-        route: route(mode: 'direct'),
-        capabilities: const AndroidPushCapabilities(fcmAvailable: true),
-      );
-      await pumpFrames(tester);
-      expect(key('push-official-switch-relay'), findsOneWidget);
-      expect(key('push-official-disable'), findsNothing);
+      await tester.tap(key('push-consent-cancel'));
+      await pumpFrames(tester, frames: 6);
+      expect(checkIn('push-method-local'), findsOneWidget);
+      expect(checkIn('push-method-official'), findsNothing);
+      expect(key('push-detail-local'), findsOneWidget);
+      expect(native.any((c) => c.startsWith('selectChannel')), isFalse);
       await disposeApp(tester, controller);
     });
 
-    testWidgets('enabled relay shows status, re-accept and a confirmed disable', (tester) async {
+    testWidgets('active relay selects the official method and shows status and a confirmed disable', (tester) async {
       tall(tester);
       final controller = makeController();
-      final gw =
-          gateway(controller, route(mode: 'relay', official: true, termsOutdated: true), channel: PushChannel.fcm);
+      final gw = gateway(controller, route(mode: 'relay', official: true), channel: PushChannel.fcm);
       await pumpScreen(tester, controller, host(gw));
       expect(key('push-detail-official'), findsOneWidget);
       expect(find.text('已开启 · 条款 v3'), findsOneWidget);
-      expect(key('push-official-reaccept'), findsOneWidget);
       await tester.ensureVisible(key('push-official-disable'));
       await tester.tap(key('push-official-disable'));
       await pumpFrames(tester, frames: 6);
@@ -276,6 +281,18 @@ void main() {
       await pumpFrames(tester, frames: 6);
       expect(calls.any((c) => c.startsWith('PUT /api/v0/notification-route') && c.contains('local_only')), isTrue,
           reason: calls.toString());
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('outdated terms fall back to local and selecting official asks again', (tester) async {
+      tall(tester);
+      final controller = makeController();
+      final gw = gateway(controller, route(mode: 'relay', official: true, termsOutdated: true));
+      await pumpScreen(tester, controller, host(gw));
+      expect(find.text('服务条款已更新，选择后重新同意即可恢复'), findsOneWidget);
+      await tester.tap(key('push-method-official'));
+      await pumpFrames(tester, frames: 6);
+      expect(key('push-terms-sheet'), findsOneWidget);
       await disposeApp(tester, controller);
     });
 
