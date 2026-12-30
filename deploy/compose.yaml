@@ -44,7 +44,7 @@ services:
       - botseat_worker_pg:/data/postgres
       - botseat_assets:/data/assets
       - botseat_agent_data:/data/agent-data
-      - botseat_workspace:/workspace:ro
+      - botseat_workspace:/workspace
       - botseat_voice_models:/voice-models
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${BOTSEAT_PORT:-8787}/api/v0/health || exit 1"]
