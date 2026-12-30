@@ -6,5 +6,9 @@
 	<array>
 		<string>group.dev.botseat.mobile</string>
 	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)dev.botseat.mobile</string>
+	</array>
 </dict>
 </plist>
