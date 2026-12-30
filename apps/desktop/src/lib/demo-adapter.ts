@@ -111,8 +111,10 @@ import type {
   PluginInstallationRecord,
   PluginManagementSnapshot,
   PluginManifestSummary,
+  PluginMessagingBindingView,
   PluginNotificationSubscription,
   PluginNotificationTestOutcome,
+  UpsertPluginMessagingBindingRequest,
   PluginOAuthExchangeResult,
   PluginSkillInput,
   PluginSkillSummary,
@@ -194,6 +196,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   private demoPluginConnections: PluginConnection[];
   private demoPluginSecrets = new Map<string, Record<string, string>>();
   private demoPluginNotifications = new Map<string, PluginNotificationSubscription>();
+  private demoPluginMessaging = new Map<string, PluginMessagingBindingView>();
   private demoConnectionSeq = 10;
   private pluginSkills: PluginSkillSummary[] = [
     {
@@ -3350,6 +3353,67 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       };
     }
     return { sent: true, retryable: false, error: null };
+  }
+
+  async getPluginMessagingBinding(connectionId: string): Promise<PluginMessagingBindingView> {
+    const conn = this.requireDemoConnection(connectionId);
+    const existing = this.demoPluginMessaging.get(connectionId);
+    if (existing) return structuredClone(existing);
+    const replyWindowHours = conn.pluginKey === "wechat" ? 24 : null;
+    return {
+      supported: [
+        "wechat",
+        "feishu",
+        "feishu-bot",
+        "dingtalk",
+        "dingtalk-bot",
+        "whatsapp",
+      ].includes(conn.pluginKey),
+      platform: conn.pluginKey,
+      replyWindowHours,
+      binding: null,
+      diagnostics: {
+        lastInboundAt: null,
+        lastReminderAt: null,
+        lastReminderOutcome: null,
+        knownPeers: 0,
+      },
+    };
+  }
+
+  async savePluginMessagingBinding(
+    connectionId: string,
+    req: UpsertPluginMessagingBindingRequest,
+  ): Promise<PluginMessagingBindingView> {
+    const conn = this.requireDemoConnection(connectionId);
+    const prev = await this.getPluginMessagingBinding(connectionId);
+    const replyWindowHours = req.replyWindowHours ?? prev.replyWindowHours;
+    const next: PluginMessagingBindingView = {
+      supported: true,
+      platform: prev.platform ?? conn.pluginKey,
+      replyWindowHours,
+      binding: {
+        id: prev.binding?.id || `demo-msg-${connectionId}`,
+        platform: prev.platform ?? conn.pluginKey,
+        connectionId,
+        botId: req.botId,
+        enabled: req.enabled,
+        replyWindowHours,
+        reminderEnabled: Boolean(req.reminderEnabled),
+        reminderTime: req.reminderTime || "20:00",
+        timeZone: req.timeZone || "UTC",
+        updatedAt: new Date().toISOString(),
+      },
+      diagnostics: prev.diagnostics,
+    };
+    this.demoPluginMessaging.set(connectionId, structuredClone(next));
+    return structuredClone(next);
+  }
+
+  async deletePluginMessagingBinding(connectionId: string): Promise<{ deleted: boolean }> {
+    this.requireDemoConnection(connectionId);
+    const had = this.demoPluginMessaging.delete(connectionId);
+    return { deleted: had };
   }
 
   async importCustomConnector(

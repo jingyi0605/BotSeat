@@ -1839,6 +1839,43 @@ export interface PluginNotificationTestOutcome {
   error?: string | null;
 }
 
+export interface PluginMessagingBinding {
+  id: string;
+  platform: string;
+  connectionId: string;
+  botId: string;
+  enabled: boolean;
+  replyWindowHours: number | null;
+  reminderEnabled: boolean;
+  reminderTime: string;
+  timeZone: string;
+  updatedAt?: string | null;
+}
+
+export interface PluginMessagingDiagnostics {
+  lastInboundAt: string | null;
+  lastReminderAt: string | null;
+  lastReminderOutcome: string | null;
+  knownPeers: number;
+}
+
+export interface PluginMessagingBindingView {
+  supported: boolean;
+  platform: string | null;
+  replyWindowHours: number | null;
+  binding: PluginMessagingBinding | null;
+  diagnostics: PluginMessagingDiagnostics;
+}
+
+export interface UpsertPluginMessagingBindingRequest {
+  botId: string;
+  enabled: boolean;
+  replyWindowHours?: number | null;
+  reminderEnabled?: boolean;
+  reminderTime?: string | null;
+  timeZone?: string;
+}
+
 /** `{ en, zhCn }` localized text pair returned by the plugin center. */
 export interface PluginLocalizedTextView {
   en: string;

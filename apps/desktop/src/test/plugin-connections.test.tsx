@@ -1372,3 +1372,139 @@ describe("Online market — empty search result", () => {
     expect(screen.getByText(/没有找到匹配的在线应用/)).toBeInTheDocument();
   });
 });
+
+describe("WeChat external messaging binding settings (MessagingBlock)", () => {
+  it("renders bot selector, auto-wake toggle, and 24h keep-alive reminder in WeChat detail view", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    await api.togglePluginInstall("wechat", true);
+    const saveSpy = vi.spyOn(api, "savePluginMessagingBinding");
+    const deleteSpy = vi.spyOn(api, "deletePluginMessagingBinding");
+
+    const wechatPlugin: PluginItem = {
+      id: "wechat",
+      name: "微信 iLink",
+      source: "marketplace",
+      description: "WeChat",
+      installed: true,
+      connected: true,
+      authKind: "qr",
+      version: "1.0.0",
+      connectionStatus: "ready",
+    };
+    const bots = [
+      {
+        id: "bot-dodo",
+        name: "哆哆",
+        status: "active",
+        spaceType: "personal" as const,
+        enterpriseLifecycle: "active",
+        ownershipEpoch: 1,
+        notifyLevel: "all",
+        updatedAt: "2026-12-30T00:00:00Z",
+      },
+      {
+        id: "bot-rd",
+        name: "研发总监",
+        status: "active",
+        spaceType: "personal" as const,
+        enterpriseLifecycle: "active",
+        ownershipEpoch: 1,
+        notifyLevel: "all",
+        updatedAt: "2026-12-30T00:00:00Z",
+      },
+    ];
+
+    render(<ConnectionPanel api={api} plugin={wechatPlugin} bots={bots} locale="zh-CN" />);
+    const openBtn = await screen.findByRole("button", { name: /配置 微信 iLink/ });
+    fireEvent.click(openBtn);
+
+    const msgBlock = await screen.findByTestId(/messaging-block-/);
+    expect(within(msgBlock).getByText("机器人对话与自动唤醒")).toBeInTheDocument();
+    expect(within(msgBlock).getByText("每日保活提醒")).toBeInTheDocument();
+
+    // Pick Bot "哆哆" and enable 24h daily keep-alive reminder at 21:15
+    const botSelect = within(msgBlock).getByLabelText("指定接收消息的机器人");
+    fireEvent.click(botSelect);
+    fireEvent.click(await screen.findByRole("option", { name: "哆哆" }));
+
+    const reminderSwitch = within(msgBlock).getByRole("switch", { name: "每日保活提醒" });
+    fireEvent.click(reminderSwitch);
+    const timeInput = within(msgBlock).getByLabelText("提醒时间");
+    fireEvent.change(timeInput, { target: { value: "21:15" } });
+
+    const saveBtn = within(msgBlock).getByRole("button", { name: "保存绑定设置" });
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          botId: "bot-dodo",
+          enabled: true,
+          replyWindowHours: 24,
+          reminderEnabled: true,
+          reminderTime: "21:15",
+        }),
+      );
+    });
+
+    // Diagnostics & unbind button appear after saving
+    expect(await within(msgBlock).findByText("最近收信")).toBeInTheDocument();
+    const unbindBtn = within(msgBlock).getByRole("button", { name: "解除绑定" });
+    fireEvent.click(unbindBtn);
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("renders external source badge on user messages and delivery status on AI replies", async () => {
+    const {
+      ExternalDeliveryStatus,
+      ExternalSourceBadge,
+      externalDeliveryOf,
+      externalSourceOf,
+    } = await import("../features/chat/ExternalMessageMeta");
+
+    expect(externalSourceOf({ external: { platform: "wechat" } })).toBe("wechat");
+    expect(externalSourceOf({})).toBeNull();
+
+    const sentState = externalDeliveryOf({
+      externalDelivery: { id: "d1", platform: "wechat", status: "delivered", error: null },
+    });
+    expect(sentState).toEqual({ id: "d1", platform: "wechat", status: "sent", code: null });
+
+    const failedState = externalDeliveryOf({
+      externalDelivery: {
+        id: "d2",
+        platform: "wechat",
+        status: "failed",
+        error: "wechat_session_expired",
+      },
+    });
+    const uncertainState = externalDeliveryOf({
+      externalDelivery: { id: "d3", platform: "wechat", status: "uncertain", code: null },
+    });
+
+    const { container } = render(
+      <div>
+        <ExternalSourceBadge platform="wechat" locale="zh-CN" />
+        {sentState && <ExternalDeliveryStatus state={sentState} locale="zh-CN" />}
+        {failedState && <ExternalDeliveryStatus state={failedState} locale="zh-CN" />}
+        {uncertainState && <ExternalDeliveryStatus state={uncertainState} locale="zh-CN" />}
+      </div>,
+    );
+
+    expect(container.querySelector('[data-external-source="wechat"]')?.textContent).toContain(
+      "来自 微信",
+    );
+    expect(container.querySelector('[data-external-delivery="sent"]')?.textContent).toContain(
+      "已发送至微信",
+    );
+    expect(container.querySelector('[data-external-delivery="failed"]')?.textContent).toContain(
+      "账号登录态已过期",
+    );
+    expect(container.querySelector('[data-external-delivery="uncertain"]')?.textContent).toContain(
+      "不会重复发送",
+    );
+  });
+});
