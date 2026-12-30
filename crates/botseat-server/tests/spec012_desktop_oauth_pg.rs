@@ -585,3 +585,417 @@ async fn desktop_oauth_callback_mode_loopback_and_deep_link_pkce_e2e() {
     assert_eq!(st_cancel, StatusCode::OK);
     assert_eq!(cancel_res["cancelled"], true);
 }
+
+#[tokio::test]
+async fn dynamic_mcp_oauth_discovery_dcr_and_tool_discovery_e2e() {
+    // Spin up a local mock Notion-like Remote HTTP MCP + OAuth 2.1 DCR server
+    #[derive(Default)]
+    struct DynamicMockState {
+        registered_clients: Mutex<Vec<Value>>,
+        codes: Mutex<HashMap<String, IssuedAuthCode>>,
+        token_requests: Mutex<Vec<HashMap<String, String>>>,
+        mcp_calls: Mutex<Vec<String>>,
+    }
+
+    let mock_state = Arc::new(DynamicMockState::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let b_probe = base.clone();
+    let b_prm = base.clone();
+    let b_as = base.clone();
+    let b_iss = base.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/mcp",
+            get(move || {
+                let b = b_probe.clone();
+                async move {
+                    let mut resp = StatusCode::UNAUTHORIZED.into_response();
+                    let hdr = format!(
+                        r#"Bearer realm="OAuth", resource_metadata="{b}/.well-known/oauth-protected-resource/mcp", scope="default""#
+                    );
+                    resp.headers_mut().insert(
+                        header::WWW_AUTHENTICATE,
+                        axum::http::HeaderValue::from_str(&hdr).unwrap(),
+                    );
+                    resp
+                }
+            })
+            .post(
+                |AxumState(st): AxumState<Arc<DynamicMockState>>,
+                 headers: axum::http::HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != "Bearer notion-dynamic-access-token" {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })))
+                            .into_response();
+                    }
+                    let method = body
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let id = body.get("id").cloned().unwrap_or(json!(1));
+                    st.mcp_calls.lock().unwrap().push(method.clone());
+                    let resp = match method.as_str() {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "serverInfo": { "name": "mock-notion-mcp", "version": "1.0.0" },
+                                "capabilities": { "tools": {} }
+                            }
+                        }),
+                        "notifications/initialized" => {
+                            return StatusCode::ACCEPTED.into_response();
+                        }
+                        "tools/list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    {
+                                        "name": "notion-search",
+                                        "description": "Search Notion pages and databases",
+                                        "inputSchema": { "type": "object" },
+                                        "annotations": { "readOnlyHint": true }
+                                    }
+                                ]
+                            }
+                        }),
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "method not found" }
+                        }),
+                    };
+                    (StatusCode::OK, Json(resp)).into_response()
+                },
+            ),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(move || {
+                let b = b_prm.clone();
+                async move {
+                    Json(json!({
+                        "resource": b,
+                        "authorization_servers": [b],
+                        "scopes_supported": ["default"]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(move || {
+                let b = b_as.clone();
+                async move {
+                    Json(json!({
+                        "issuer": b,
+                        "authorization_endpoint": format!("{b}/authorize"),
+                        "token_endpoint": format!("{b}/token"),
+                        "registration_endpoint": format!("{b}/register"),
+                        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+                        "code_challenge_methods_supported": ["S256"]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/register",
+            post(
+                |AxumState(st): AxumState<Arc<DynamicMockState>>, Json(body): Json<Value>| async move {
+                    st.registered_clients.lock().unwrap().push(body);
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "client_id": "notion-dcr-client-42",
+                            "token_endpoint_auth_method": "none"
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/authorize",
+            get(move |AxumState(st): AxumState<Arc<DynamicMockState>>, Query(params): Query<HashMap<String, String>>| {
+                let iss = b_iss.clone();
+                async move {
+                    let client_id = params.get("client_id").cloned().unwrap_or_default();
+                    let redirect_uri = params.get("redirect_uri").cloned().unwrap_or_default();
+                    let oauth_state = params.get("state").cloned().unwrap_or_default();
+                    let code_challenge = params.get("code_challenge").cloned().unwrap_or_default();
+                    let code = format!("dyn_code_{}", uuid::Uuid::new_v4().simple());
+                    st.codes.lock().unwrap().insert(
+                        code.clone(),
+                        IssuedAuthCode {
+                            client_id,
+                            redirect_uri: redirect_uri.clone(),
+                            code_challenge,
+                        },
+                    );
+                    let mut loc = url::Url::parse(&redirect_uri).unwrap();
+                    loc.query_pairs_mut()
+                        .append_pair("code", &code)
+                        .append_pair("state", &oauth_state)
+                        .append_pair("iss", &iss);
+                    Redirect::temporary(loc.as_str())
+                }
+            }),
+        )
+        .route(
+            "/token",
+            post(
+                |AxumState(st): AxumState<Arc<DynamicMockState>>, Form(form): Form<HashMap<String, String>>| async move {
+                    st.token_requests.lock().unwrap().push(form.clone());
+                    let code = form.get("code").map(String::as_str).unwrap_or("");
+                    let client_id = form.get("client_id").map(String::as_str).unwrap_or("");
+                    let redirect_uri = form.get("redirect_uri").map(String::as_str).unwrap_or("");
+                    let code_verifier = form.get("code_verifier").map(String::as_str).unwrap_or("");
+                    let Some(issued) = st.codes.lock().unwrap().remove(code) else {
+                        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant" })))
+                            .into_response();
+                    };
+                    let expected_challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .encode(Sha256::digest(code_verifier.as_bytes()));
+                    if issued.client_id != client_id
+                        || issued.redirect_uri != redirect_uri
+                        || issued.code_challenge != expected_challenge
+                        || form.contains_key("client_secret")
+                    {
+                        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant" })))
+                            .into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "access_token": "notion-dynamic-access-token",
+                            "refresh_token": "notion-dynamic-refresh-token",
+                            "token_type": "Bearer",
+                            "expires_in": 3600
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .with_state(mock_state.clone());
+
+    let _srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(tmp.path().to_path_buf());
+    cfg.public_url = Some("https://botseat.example.com".to_owned());
+    let app = TestApp::with_config(cfg, tmp).await;
+    let cookie = setup_owner_cookie(&app).await;
+
+    // Install built-in Notion plugin and override MCP_URL in config to point to our local mock server
+    let (st_inst, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/install",
+        &cookie,
+        Some(json!({ "pluginKey": "notion" })),
+    )
+    .await;
+    assert!(st_inst.is_success());
+
+    let (st_mgmt, mgmt) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugin-management",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_mgmt, StatusCode::OK);
+    let notion_inst = mgmt["installations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["plugin_key"] == "notion")
+        .expect("notion installation");
+    assert_eq!(
+        notion_inst["manifest"]["connections"][0]["oauth"]["registration"], "dynamic",
+        "manifest={}",
+        notion_inst["manifest"]
+    );
+
+    let cid = mgmt["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["plugin_key"] == "notion")
+        .expect("notion connection")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (st_cfg, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v0/plugin-connections/{cid}/configuration"),
+        &cookie,
+        Some(json!({
+            "values": { "MCP_URL": format!("{base}/mcp") },
+            "secrets": {}
+        })),
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK);
+
+    // Start OAuth with ZERO clientId and ZERO authorizationEndpoint (pure dynamic MCP OAuth)
+    let loopback_redirect = "http://127.0.0.1:43912/callback";
+    let desktop_state = "dynamic_notion_state_0123456789abcd";
+    let (st_start, started) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{cid}/authenticate"),
+        &cookie,
+        Some(json!({
+            "redirectUri": loopback_redirect,
+            "state": desktop_state,
+            "oauthCallbackMode": "desktop",
+            "force": true
+        })),
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::OK, "start failed: {started}");
+    assert_eq!(started["state"], desktop_state);
+    assert_eq!(started["oauthCallbackMode"], "desktop");
+    let auth_url = started["authorizationUrl"].as_str().unwrap();
+    let parsed_auth = url::Url::parse(auth_url).unwrap();
+    let q: HashMap<String, String> = parsed_auth.query_pairs().into_owned().collect();
+    assert_eq!(
+        q.get("client_id").map(String::as_str),
+        Some("notion-dcr-client-42")
+    );
+    assert_eq!(q.get("scope").map(String::as_str), Some("default"));
+    assert_eq!(q.get("resource").map(String::as_str), Some(base.as_str()));
+    assert_eq!(mock_state.registered_clients.lock().unwrap().len(), 1);
+
+    // Simulate browser visit to mock provider /authorize -> capture 302 code & iss
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let auth_resp = http.get(auth_url).send().await.unwrap();
+    assert!(auth_resp.status().is_redirection());
+    let location = auth_resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let cb_parsed = url::Url::parse(location).unwrap();
+    let cb_q: HashMap<String, String> = cb_parsed.query_pairs().into_owned().collect();
+    let code = cb_q.get("code").unwrap().clone();
+    let iss = cb_q.get("iss").unwrap().clone();
+    assert_eq!(iss, base);
+
+    // Mismatched `iss` is rejected (RFC 9207) without breaking future valid starts
+    let (st_bad_iss, bad_iss) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{cid}/authenticate/callback"),
+        &cookie,
+        Some(json!({
+            "state": desktop_state,
+            "code": code,
+            "redirectUri": loopback_redirect,
+            "oauthCallbackMode": "desktop",
+            "iss": "https://evil.example.com"
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_iss, StatusCode::BAD_REQUEST, "{bad_iss}");
+    assert_eq!(bad_iss["error"]["code"], "plugin_oauth_issuer_invalid");
+
+    // Re-start without `force` reuses the cached dynamic client (no second DCR call!)
+    let desktop_state_2 = "dynamic_notion_state_second_0123456";
+    let (st_start2, started2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{cid}/authenticate"),
+        &cookie,
+        Some(json!({
+            "redirectUri": loopback_redirect,
+            "state": desktop_state_2,
+            "oauthCallbackMode": "desktop",
+            "force": false
+        })),
+    )
+    .await;
+    assert_eq!(st_start2, StatusCode::OK, "{started2}");
+    assert_eq!(
+        mock_state.registered_clients.lock().unwrap().len(),
+        1,
+        "cached dynamic client should be reused for matching redirect_uri & issuer"
+    );
+
+    let auth_resp_2 = http
+        .get(started2["authorizationUrl"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    let loc2 = auth_resp_2
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let cb_q2: HashMap<String, String> = url::Url::parse(loc2)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+    let code2 = cb_q2.get("code").unwrap().clone();
+
+    // Complete callback with valid `iss` -> exchanges token AND auto-discovers MCP tools
+    let (st_cb, cb_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{cid}/authenticate/callback"),
+        &cookie,
+        Some(json!({
+            "state": desktop_state_2,
+            "code": code2,
+            "redirectUri": loopback_redirect,
+            "oauthCallbackMode": "desktop",
+            "iss": base
+        })),
+    )
+    .await;
+    assert_eq!(st_cb, StatusCode::OK, "callback failed: {cb_res}");
+    assert_eq!(cb_res["authenticated"], true);
+    assert_eq!(cb_res["connection"]["status"], "ready");
+
+    // Verify token request passed RFC 8707 `resource` and NO `client_secret`
+    let token_reqs = mock_state.token_requests.lock().unwrap();
+    assert_eq!(token_reqs.len(), 1);
+    assert_eq!(
+        token_reqs[0].get("resource").map(String::as_str),
+        Some(base.as_str())
+    );
+    assert!(!token_reqs[0].contains_key("client_secret"));
+
+    // Verify MCP initialize + tools/list ran automatically and populated `tool_snapshot`
+    let mcp_calls = mock_state.mcp_calls.lock().unwrap();
+    assert!(mcp_calls.iter().any(|m| m == "initialize"));
+    assert!(mcp_calls.iter().any(|m| m == "tools/list"));
+    let tools = cb_res["connection"]["config"]["tool_snapshot"]
+        .as_array()
+        .expect("tool_snapshot should be populated");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "notion-search");
+}

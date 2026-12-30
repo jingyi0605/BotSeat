@@ -14,8 +14,13 @@ use botseat_core::models::NewEvent;
 use botseat_db::{EventLogRepo, Spec010PluginRepo};
 use botseat_plugins::connectors::find_builtin_manifest;
 use botseat_plugins::host_gate::filter_bot_visible_tools;
-use botseat_plugins::manifest::{PluginConnectorDef, PluginManifest, sha256_hex_bytes};
-use botseat_plugins::mcp_client::{McpTransport, parse_mcp_call_json_content};
+use botseat_plugins::manifest::{
+    ConnectorAuth, ConnectorTransport, PluginConnectorDef, PluginManifest, sha256_hex_bytes,
+};
+use botseat_plugins::mcp_client::{
+    DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport, parse_mcp_call_json_content,
+};
+use botseat_plugins::mcp_oauth::{CachedDynamicClient, discover_and_register_mcp_oauth};
 use botseat_plugins::redactor::redact_text;
 use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
@@ -158,12 +163,15 @@ fn constant_time_str_eq(left: &str, right: &str) -> bool {
     bool::from(left.as_bytes().ct_eq(right.as_bytes()))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartOAuthRequest {
-    pub authorization_endpoint: String,
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    #[serde(default)]
     pub token_endpoint: Option<String>,
-    pub client_id: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
     #[serde(default, alias = "redirectUrl")]
     pub redirect_uri: Option<String>,
     #[serde(default)]
@@ -192,6 +200,31 @@ fn is_loopback_host(url: &Url) -> bool {
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     }
+}
+
+fn resolve_oauth_mcp_http_endpoint(
+    cfg: &Value,
+    conn_def: Option<&PluginConnectorDef>,
+) -> Option<String> {
+    if let Some(explicit) = cfg
+        .get("url")
+        .or_else(|| cfg.get("values").and_then(|v| v.get("MCP_URL")))
+        .or_else(|| cfg.get("values").and_then(|v| v.get("mcpUrl")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("${"))
+    {
+        return Some(explicit.to_owned());
+    }
+    let def = conn_def?;
+    if def.transport != ConnectorTransport::Http {
+        return None;
+    }
+    def.endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("${"))
+        .map(str::to_owned)
 }
 
 /// Validate OAuth 2.1 `authorizationEndpoint`: strictly `https://` (allowing `http://` only
@@ -326,6 +359,76 @@ pub async fn start_oauth(
         }
     };
 
+    // Validate redirect_uri and optional custom state BEFORE any outbound discovery / DCR requests.
+    validate_oauth_redirect_uri(&final_redirect_uri)?;
+    let custom_oauth_state = match req
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => {
+            if custom.len() < 16
+                || custom.len() > 256
+                || !custom
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Err(ApiError::bad_request(
+                    "plugin_oauth_state_invalid",
+                    "Provided OAuth state must be 16..256 URL-safe characters",
+                ));
+            }
+            Some(custom.to_owned())
+        }
+        None => None,
+    };
+
+    // Load manifest & connector definition for dynamic MCP OAuth discovery / policy checks.
+    let manifest = crate::plugins::connections::load_plugin_manifest(&repo, &conn.plugin_key).await;
+    let conn_def = manifest
+        .as_ref()
+        .and_then(|m| m.connections.first())
+        .cloned();
+    if conn_def
+        .as_ref()
+        .and_then(|d| d.oauth.as_ref())
+        .and_then(|o| o.supports_loopback_redirect)
+        == Some(false)
+        && (callback_mode != OAuthCallbackMode::Server
+            || !final_redirect_uri.starts_with("https://"))
+    {
+        return Err(ApiError::conflict(
+            "plugin_oauth_https_required",
+            "This provider requires an HTTPS server callback. Configure an HTTPS public URL and select Automatic or Server callback.",
+        ));
+    }
+
+    let req_auth_ep = req
+        .authorization_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let req_token_ep = req
+        .token_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let req_client_id = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let req_scope = req
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     // If not forced and no custom state was provided, reuse an identical unexpired pending flow
     // for the same connection/session/mode/redirectUri/endpoints/scope.
     if !req.force && req.state.is_none() {
@@ -333,17 +436,24 @@ pub async fn start_oauth(
         let existing = {
             let guard = state.plugins.oauth_states.lock().expect("oauth_states");
             guard.iter().find_map(|(st, pending)| {
+                let auth_ep_matches = req_auth_ep
+                    .as_deref()
+                    .is_none_or(|ep| pending.authorization_url.starts_with(ep));
+                let client_id_matches = req_client_id
+                    .as_deref()
+                    .is_none_or(|cid| pending.client_id == cid);
+                let token_ep_matches =
+                    req_token_ep.is_none() || pending.token_endpoint == req_token_ep;
+                let scope_matches = req_scope.is_none() || pending.scope == req_scope;
                 if pending.connection_id == id
                     && pending.owner_user_id == auth.user_id
                     && pending.session_id == auth.session_id
                     && pending.callback_mode == callback_mode
                     && pending.redirect_uri == final_redirect_uri
-                    && pending.client_id == req.client_id
-                    && pending.scope == req.scope
-                    && pending.token_endpoint == req.token_endpoint
-                    && pending
-                        .authorization_url
-                        .starts_with(req.authorization_endpoint.trim())
+                    && auth_ep_matches
+                    && client_id_matches
+                    && token_ep_matches
+                    && scope_matches
                     && pending.expires_at > now
                 {
                     Some((st.clone(), pending.authorization_url.clone()))
@@ -363,41 +473,245 @@ pub async fn start_oauth(
         }
     }
 
+    // Resolve OAuth endpoints and client credentials:
+    // - If explicit `authorizationEndpoint` + `clientId` are supplied, use them directly (manual OAuth).
+    // - Otherwise, for Remote HTTP MCP OAuth connectors (e.g. Notion, Linear, Granola), run
+    //   RFC 9728 / RFC 8414 discovery + RFC 7591 dynamic client registration automatically.
+    let mut next_config = conn.config.clone();
+    let mcp_http_endpoint = resolve_oauth_mcp_http_endpoint(&conn.config, conn_def.as_ref());
+    let supports_dynamic_mcp = conn_def.as_ref().is_some_and(|d| {
+        d.transport == ConnectorTransport::Http
+            && d.auth == ConnectorAuth::Oauth
+            && (d.oauth.as_ref().is_none_or(|o| o.is_dynamic())
+                || d.oauth.as_ref().and_then(|o| o.registration).is_none())
+    });
+
+    let (
+        resolved_auth_ep,
+        resolved_token_ep,
+        resolved_client_id,
+        resolved_scope,
+        resolved_issuer,
+        resolved_resource,
+        resolved_token_auth_method,
+        resolved_dynamic_secret,
+        dynamic_mcp_oauth,
+    ) = if let (Some(ep), Some(cid)) = (req_auth_ep.clone(), req_client_id.clone()) {
+        (
+            ep,
+            req_token_ep,
+            cid,
+            req_scope,
+            None,
+            None,
+            conn_def
+                .as_ref()
+                .and_then(|d| d.oauth.as_ref())
+                .and_then(|o| o.token_endpoint_auth_method.clone()),
+            None,
+            false,
+        )
+    } else if supports_dynamic_mcp && let Some(ref mcp_ep) = mcp_http_endpoint {
+        let existing_secrets = repo
+            .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let oauth_meta = conn.config.get("oauthMeta");
+        let same_callback = oauth_meta
+            .and_then(|m| m.get("redirectUri"))
+            .and_then(Value::as_str)
+            .is_some_and(|u| u == final_redirect_uri);
+        let cached_client = if !req.force && same_callback {
+            oauth_meta
+                .and_then(|m| m.get("clientId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|cid| CachedDynamicClient {
+                    client_id: cid.to_owned(),
+                    client_secret: existing_secrets
+                        .get("OAUTH_DYNAMIC_CLIENT_SECRET")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    token_endpoint_auth_method: oauth_meta
+                        .and_then(|m| m.get("tokenEndpointAuthMethod"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    issuer: oauth_meta
+                        .and_then(|m| m.get("issuer"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                })
+        } else {
+            None
+        };
+        let preferred_auth_method = conn_def
+            .as_ref()
+            .and_then(|d| d.oauth.as_ref())
+            .and_then(|o| o.token_endpoint_auth_method.as_deref())
+            .or(Some("none"));
+        let requested_scope = req_scope.as_deref().or_else(|| {
+            conn_def
+                .as_ref()
+                .and_then(|d| d.oauth.as_ref())
+                .and_then(|o| o.scope.as_deref())
+        });
+
+        let discovered = discover_and_register_mcp_oauth(
+            mcp_ep,
+            &final_redirect_uri,
+            preferred_auth_method,
+            requested_scope,
+            cached_client.as_ref(),
+        )
+        .await
+        .map_err(|err| {
+            let safe_msg = err.message().to_owned();
+            ApiError::conflict("plugin_oauth_failed", safe_msg)
+        })?;
+
+        if discovered.registered_new_client {
+            if let Some(cfg_obj) = next_config.as_object_mut() {
+                let mut meta = cfg_obj
+                    .get("oauthMeta")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                meta.insert("clientId".to_owned(), json!(&discovered.client_id));
+                meta.insert("redirectUri".to_owned(), json!(&final_redirect_uri));
+                meta.insert(
+                    "tokenEndpoint".to_owned(),
+                    json!(&discovered.token_endpoint),
+                );
+                meta.insert(
+                    "tokenEndpointAuthMethod".to_owned(),
+                    json!(&discovered.token_endpoint_auth_method),
+                );
+                if let Some(ref iss) = discovered.issuer {
+                    meta.insert("issuer".to_owned(), json!(iss));
+                }
+                if let Some(ref res) = discovered.resource {
+                    meta.insert("resource".to_owned(), json!(res));
+                }
+                cfg_obj.insert("oauthMeta".to_owned(), Value::Object(meta));
+            }
+            let mut updated_secrets = existing_secrets;
+            let mut secrets_changed = false;
+            if let Some(ref dyn_secret) = discovered.client_secret {
+                updated_secrets["OAUTH_DYNAMIC_CLIENT_SECRET"] = json!(dyn_secret);
+                secrets_changed = true;
+            } else if let Some(obj) = updated_secrets.as_object_mut()
+                && obj.remove("OAUTH_DYNAMIC_CLIENT_SECRET").is_some()
+            {
+                secrets_changed = true;
+            }
+            if secrets_changed {
+                repo.set_connection_secrets(id, &state.config.auth_secret, &updated_secrets)
+                    .await?;
+            }
+        }
+
+        (
+            req_auth_ep.unwrap_or(discovered.authorization_endpoint),
+            Some(req_token_ep.unwrap_or(discovered.token_endpoint)),
+            req_client_id.unwrap_or(discovered.client_id),
+            req_scope.or(discovered.scope),
+            discovered.issuer,
+            discovered.resource,
+            Some(discovered.token_endpoint_auth_method),
+            discovered.client_secret,
+            true,
+        )
+    } else {
+        let values = conn.config.get("values");
+        let fallback_cid = req_client_id.or_else(|| {
+            [
+                "OAUTH_CLIENT_ID",
+                "GOOGLE_CLIENT_ID",
+                "ONEDRIVE_CLIENT_ID",
+                "clientId",
+            ]
+            .iter()
+            .find_map(|k| {
+                values
+                    .and_then(|v| v.get(*k))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        });
+        let fallback_auth_ep = req_auth_ep
+            .or_else(|| {
+                values
+                    .and_then(|v| v.get("OAUTH_AUTHORIZATION_ENDPOINT"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                conn_def
+                    .as_ref()
+                    .and_then(|d| d.oauth.as_ref())
+                    .and_then(|o| o.authorization_endpoint.clone())
+            });
+        let fallback_token_ep = req_token_ep
+            .or_else(|| {
+                values
+                    .and_then(|v| v.get("OAUTH_TOKEN_ENDPOINT"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                conn_def
+                    .as_ref()
+                    .and_then(|d| d.oauth.as_ref())
+                    .and_then(|o| o.token_endpoint.clone())
+            });
+        let (Some(ep), Some(cid)) = (fallback_auth_ep, fallback_cid) else {
+            return Err(ApiError::bad_request(
+                "plugin_oauth_client_id_required",
+                "OAuth clientId and authorizationEndpoint are required for this connection",
+            ));
+        };
+        (
+            ep,
+            fallback_token_ep,
+            cid,
+            req_scope.or_else(|| {
+                conn_def
+                    .as_ref()
+                    .and_then(|d| d.oauth.as_ref())
+                    .and_then(|o| o.scope.clone())
+            }),
+            None,
+            None,
+            conn_def
+                .as_ref()
+                .and_then(|d| d.oauth.as_ref())
+                .and_then(|o| o.token_endpoint_auth_method.clone()),
+            None,
+            false,
+        )
+    };
+
     let mut raw_state = [0u8; 24];
     let mut raw_verifier = [0u8; 32];
     rand::rng().fill_bytes(&mut raw_state);
     rand::rng().fill_bytes(&mut raw_verifier);
 
-    let oauth_state = match req
-        .state
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(custom) => {
-            if custom.len() < 16
-                || custom.len() > 256
-                || !custom
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            {
-                return Err(ApiError::bad_request(
-                    "plugin_oauth_state_invalid",
-                    "Provided OAuth state must be 16..256 URL-safe characters",
-                ));
-            }
-            custom.to_owned()
-        }
-        None => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_state),
-    };
+    let oauth_state = custom_oauth_state
+        .unwrap_or_else(|| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_state));
     let code_verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_verifier);
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(code_verifier.as_bytes()));
 
-    let mut auth_url = validate_oauth_authorization_endpoint(&req.authorization_endpoint)?;
-    if let Some(uri) = req_redirect {
-        validate_oauth_redirect_uri(uri)?;
-    }
+    let mut auth_url = validate_oauth_authorization_endpoint(&resolved_auth_ep)?;
     let is_google_auth = auth_url
         .host_str()
         .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"));
@@ -408,13 +722,18 @@ pub async fn start_oauth(
     {
         let mut qp = auth_url.query_pairs_mut();
         qp.append_pair("response_type", "code");
-        qp.append_pair("client_id", &req.client_id);
+        qp.append_pair("client_id", &resolved_client_id);
         qp.append_pair("redirect_uri", &final_redirect_uri);
         qp.append_pair("state", &oauth_state);
         qp.append_pair("code_challenge", &challenge);
         qp.append_pair("code_challenge_method", "S256");
-        if let Some(ref scope) = req.scope {
+        if let Some(ref scope) = resolved_scope {
             qp.append_pair("scope", scope);
+        }
+        if let Some(ref resource) = resolved_resource
+            && !existing_keys.contains("resource")
+        {
+            qp.append_pair("resource", resource);
         }
         if is_google_auth {
             if !existing_keys.contains("access_type") {
@@ -449,9 +768,14 @@ pub async fn start_oauth(
                 session_id: auth.session_id.clone(),
                 code_verifier,
                 redirect_uri: final_redirect_uri.clone(),
-                token_endpoint: req.token_endpoint,
-                client_id: req.client_id,
-                scope: req.scope,
+                token_endpoint: resolved_token_ep,
+                client_id: resolved_client_id,
+                scope: resolved_scope,
+                issuer: resolved_issuer,
+                resource: resolved_resource,
+                token_endpoint_auth_method: resolved_token_auth_method,
+                dynamic_client_secret: resolved_dynamic_secret,
+                dynamic_mcp_oauth,
                 callback_mode,
                 mobile_handoff,
                 authorization_url: authorization_url.clone(),
@@ -464,7 +788,7 @@ pub async fn start_oauth(
     repo.update_connection_state(
         id,
         PluginConnectionStatus::NeedsAuth,
-        &conn.config,
+        &next_config,
         None,
         None,
     )
@@ -581,6 +905,15 @@ pub async fn post_oauth_callback(
         expected_mode,
         req_redirect,
     )?;
+
+    if let (Some(actual_iss), Some(expected_iss)) = (iss_opt, pending.issuer.as_deref())
+        && actual_iss != expected_iss
+    {
+        return Err(ApiError::bad_request(
+            "plugin_oauth_issuer_invalid",
+            "OAuth issuer did not match.",
+        ));
+    }
 
     if let Some(oauth_err) = error_opt {
         let cancelled = oauth_err == "access_denied";
@@ -730,7 +1063,15 @@ pub async fn post_manual_auth(
                 "Manual OAuth callback URL must contain single non-empty state and code parameters",
             ));
         }
-        return complete_oauth_exchange(&state, &auth, id, &states[0], &codes[0]).await;
+        return complete_oauth_exchange(
+            &state,
+            &auth,
+            id,
+            &states[0],
+            &codes[0],
+            issuers.first().map(String::as_str),
+        )
+        .await;
     }
 
     if let Some(tok) = req.access_token.filter(|s| !s.trim().is_empty()) {
@@ -1094,8 +1435,17 @@ async fn complete_oauth_exchange(
     connection_id: Uuid,
     oauth_state: &str,
     code: &str,
+    iss_opt: Option<&str>,
 ) -> ApiResult<Json<Value>> {
     let pending = consume_pending_oauth_state(state, auth, connection_id, oauth_state, None, None)?;
+    if let (Some(actual_iss), Some(expected_iss)) = (iss_opt, pending.issuer.as_deref())
+        && actual_iss != expected_iss
+    {
+        return Err(ApiError::bad_request(
+            "plugin_oauth_issuer_invalid",
+            "OAuth issuer did not match.",
+        ));
+    }
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let conn = repo.get_connection(connection_id).await?.ok_or_else(|| {
         ApiError::not_found(
@@ -1124,25 +1474,52 @@ async fn complete_oauth_exchange_with_pending(
             .decrypt_connection_secrets(conn, &state.config.auth_secret)
             .await
             .unwrap_or_else(|_| json!({}));
-        let client_secret = existing_secrets
-            .get("OAUTH_CLIENT_SECRET")
-            .or_else(|| existing_secrets.get("GOOGLE_CLIENT_SECRET"))
-            .or_else(|| existing_secrets.get("ONEDRIVE_CLIENT_SECRET"))
-            .and_then(Value::as_str)
+        let auth_method = pending
+            .token_endpoint_auth_method
+            .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .filter(|s| !s.is_empty());
+        let client_secret = if auth_method == Some("none") {
+            None
+        } else {
+            pending.dynamic_client_secret.clone().or_else(|| {
+                let dynamic_slot = if pending.dynamic_mcp_oauth {
+                    existing_secrets.get("OAUTH_DYNAMIC_CLIENT_SECRET")
+                } else {
+                    None
+                };
+                dynamic_slot
+                    .or_else(|| existing_secrets.get("OAUTH_CLIENT_SECRET"))
+                    .or_else(|| existing_secrets.get("GOOGLE_CLIENT_SECRET"))
+                    .or_else(|| existing_secrets.get("ONEDRIVE_CLIENT_SECRET"))
+                    .or_else(|| existing_secrets.get("clientSecret"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        };
         let mut form: Vec<(&str, String)> = vec![
             ("grant_type", "authorization_code".to_owned()),
             ("code", code.to_owned()),
-            ("client_id", pending.client_id.clone()),
             ("redirect_uri", pending.redirect_uri.clone()),
             ("code_verifier", pending.code_verifier.clone()),
         ];
-        if let Some(ref cs) = client_secret {
-            form.push(("client_secret", cs.clone()));
+        if let Some(ref res) = pending.resource {
+            form.push(("resource", res.clone()));
         }
-        let resp = match client.post(token_url).form(&form).send().await {
+        let mut req_builder = client.post(token_url);
+        if auth_method == Some("client_secret_basic")
+            && let Some(ref cs) = client_secret
+        {
+            req_builder = req_builder.basic_auth(&pending.client_id, Some(cs));
+        } else {
+            form.push(("client_id", pending.client_id.clone()));
+            if let Some(ref cs) = client_secret {
+                form.push(("client_secret", cs.clone()));
+            }
+        }
+        let resp = match req_builder.form(&form).send().await {
             Ok(r) => r,
             Err(e) => {
                 let mut redact_items: Vec<&str> = vec![code, &pending.code_verifier];
@@ -1208,6 +1585,9 @@ async fn complete_oauth_exchange_with_pending(
     if let Some(ref rt) = new_refresh {
         secrets["refresh_token"] = json!(rt);
     }
+    if let Some(ref dyn_secret) = pending.dynamic_client_secret {
+        secrets["OAUTH_DYNAMIC_CLIENT_SECRET"] = json!(dyn_secret);
+    }
     let mut unified_oauth = token_payload.clone();
     if let Some(obj) = unified_oauth.as_object_mut() {
         if let Some(ref at) = new_access {
@@ -1243,8 +1623,18 @@ async fn complete_oauth_exchange_with_pending(
             meta.insert("tokenEndpoint".to_owned(), json!(te));
         }
         meta.insert("clientId".to_owned(), json!(pending.client_id));
+        meta.insert("redirectUri".to_owned(), json!(pending.redirect_uri));
         if let Some(ref sc) = pending.scope {
             meta.insert("scope".to_owned(), json!(sc));
+        }
+        if let Some(ref iss) = pending.issuer {
+            meta.insert("issuer".to_owned(), json!(iss));
+        }
+        if let Some(ref res) = pending.resource {
+            meta.insert("resource".to_owned(), json!(res));
+        }
+        if let Some(ref am) = pending.token_endpoint_auth_method {
+            meta.insert("tokenEndpointAuthMethod".to_owned(), json!(am));
         }
         if let Some(ref subj) = new_subject {
             meta.insert("subject".to_owned(), json!(subj));
@@ -1264,6 +1654,52 @@ async fn complete_oauth_exchange_with_pending(
             .await;
     }
 
+    // For dynamic HTTP MCP OAuth flows (e.g. Notion), immediately discover and persist
+    // `tool_snapshot` just like OutcomeGo's `finishOAuth -> discover()`.
+    if pending.dynamic_mcp_oauth {
+        let manifest =
+            crate::plugins::connections::load_plugin_manifest(&repo, &conn.plugin_key).await;
+        let conn_def = manifest
+            .as_ref()
+            .and_then(|m| m.connections.first())
+            .cloned();
+        if let Some(endpoint) = crate::plugins::connections::resolve_http_mcp_endpoint(
+            &next_config,
+            conn_def.as_ref(),
+            manifest.as_ref(),
+            &secrets,
+        ) {
+            let headers = crate::plugins::connections::build_http_mcp_headers(&secrets);
+            let probe_res = async {
+                let client = HttpMcpClient::new(&endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
+                    .map_err(|e| e.to_core_error())?;
+                client.initialize().await.map_err(|e| e.to_core_error())?;
+                client.list_tools().await.map_err(|e| e.to_core_error())
+            }
+            .await;
+            match probe_res {
+                Ok(discovered) => {
+                    let visible = filter_bot_visible_tools(conn_def.as_ref(), &discovered);
+                    next_config["tool_snapshot"] =
+                        serde_json::to_value(&visible).unwrap_or_else(|_| json!([]));
+                }
+                Err(err) => {
+                    let mut secret_vals: Vec<&str> = Vec::new();
+                    if let Some(ref at) = new_access {
+                        secret_vals.push(at.as_str());
+                    }
+                    let safe_msg = redact_text(err.message(), &secret_vals);
+                    tracing::warn!(
+                        connection_id = %connection_id,
+                        plugin_key = %conn.plugin_key,
+                        error = %safe_msg,
+                        "Post-OAuth HTTP MCP tool discovery failed; worker will retry on next run"
+                    );
+                }
+            }
+        }
+    }
+
     let updated = repo
         .update_connection_state(
             connection_id,
@@ -1274,6 +1710,20 @@ async fn complete_oauth_exchange_with_pending(
         )
         .await?
         .unwrap_or_else(|| conn.clone());
+
+    if let Ok(mut tx) = state.pool.begin().await {
+        let _ = EventLogRepo::append_in_tx(
+            &mut tx,
+            &NewEvent {
+                topic: event_topics::PLUGIN_CONNECTION_READY.to_owned(),
+                entity_id: Some(connection_id.to_string()),
+                payload: json!({"connectionId": connection_id, "pluginKey": updated.plugin_key}),
+            },
+        )
+        .await;
+        let _ = tx.commit().await;
+        state.wakeup.notify();
+    }
 
     Ok(Json(
         json!({ "authenticated": true, "connection": updated }),
@@ -1457,24 +1907,38 @@ pub async fn ensure_fresh_oauth_access_token(
         ));
     };
 
-    let client_secret = secrets
-        .get("OAUTH_CLIENT_SECRET")
-        .or_else(|| secrets.get("GOOGLE_CLIENT_SECRET"))
-        .or_else(|| secrets.get("ONEDRIVE_CLIENT_SECRET"))
+    let auth_method = meta
+        .and_then(|m| m.get("tokenEndpointAuthMethod"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resource = meta
+        .and_then(|m| m.get("resource"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let client_secret = if auth_method == Some("none") {
+        None
+    } else {
+        secrets
+            .get("OAUTH_DYNAMIC_CLIENT_SECRET")
+            .or_else(|| secrets.get("OAUTH_CLIENT_SECRET"))
+            .or_else(|| secrets.get("GOOGLE_CLIENT_SECRET"))
+            .or_else(|| secrets.get("ONEDRIVE_CLIENT_SECRET"))
+            .or_else(|| secrets.get("clientSecret"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
 
     let mut form: Vec<(&str, String)> = vec![
         ("grant_type", "refresh_token".to_owned()),
         ("refresh_token", rt.clone()),
     ];
-    if let Some(ref cid) = client_id {
-        form.push(("client_id", cid.clone()));
-    }
-    if let Some(ref cs) = client_secret {
-        form.push(("client_secret", cs.clone()));
+    if let Some(ref res) = resource {
+        form.push(("resource", res.clone()));
     }
 
     let client = reqwest::Client::builder()
@@ -1482,10 +1946,28 @@ pub async fn ensure_fresh_oauth_access_token(
         .build()
         .map_err(|e| ApiError::unavailable("storage_upstream_unavailable", e.to_string()))?;
 
-    let resp = match client.post(&endpoint).form(&form).send().await {
+    let mut req_builder = client.post(&endpoint);
+    if auth_method == Some("client_secret_basic")
+        && let (Some(cid), Some(cs)) = (client_id.as_deref(), client_secret.as_deref())
+    {
+        req_builder = req_builder.basic_auth(cid, Some(cs));
+    } else {
+        if let Some(ref cid) = client_id {
+            form.push(("client_id", cid.clone()));
+        }
+        if let Some(ref cs) = client_secret {
+            form.push(("client_secret", cs.clone()));
+        }
+    }
+
+    let resp = match req_builder.form(&form).send().await {
         Ok(r) => r,
         Err(e) => {
-            let safe = redact_text(&e.to_string(), &[&rt]);
+            let mut redact_items: Vec<&str> = vec![&rt];
+            if let Some(ref cs) = client_secret {
+                redact_items.push(cs.as_str());
+            }
+            let safe = redact_text(&e.to_string(), &redact_items);
             // Transient network error: preserve current connection status (do NOT flip to NeedsAuth)
             return Err(ApiError::unavailable("storage_upstream_unavailable", safe));
         }
