@@ -214,7 +214,9 @@ PushChannel chooseAndroidChannel({
   if (caps.channelManual && current != null) {
     final usable = switch (current) {
       PushChannel.fcm => caps.fcmAvailable && (route?.backgroundEnabled ?? false),
-      PushChannel.unifiedPush => route?.backgroundEnabled ?? false,
+      // UnifiedPush goes to a distributor the user chose, so it works under local_only too
+      // (requirements 7.2); it only needs an installed distributor.
+      PushChannel.unifiedPush => caps.unifiedPushDistributors.isNotEmpty || caps.unifiedPushEndpoint != null,
       PushChannel.keepConnection => true,
       PushChannel.apns => false,
     };

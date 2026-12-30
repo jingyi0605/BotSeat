@@ -432,3 +432,12 @@
 - Workers Rate Limiting 绑定在免费方案是否可用；不可用时改用 Durable Object 计数。
 - Durable Objects 免费额度是否满足令牌缓存需要；不满足时改用 Workers KV（每小时少量写入）。
 - UnifiedPush Android 连接库当前版本是否强制 RFC 8291 加密（决定 §2.3.4 第 3 步是否实施）。
+
+### 8.3 独立复核遗留项（2026-12-30 第 1 轮）
+
+第 1 轮独立复核的 2 个重要问题已修复：Android 手动选择 UnifiedPush 时不再受 `local_only` 限制（需求 7.2）；某台设备瞬时失败时只重试该设备（outbox 载荷记录 `retryDeviceIds`），已送达的设备不会重复收到提醒。以下次要项经评估暂不处理：
+
+- `final_only` 被暂缓的提醒依赖每 15 秒重新判定放行，`release_held_for_run` 沿用 origin/main 现状无生产调用方；对应 run 被删除时该行会持续暂缓。属既有行为，不在本 Spec 范围。
+- 服务端设置页与 Worker 对“未保存路由时默认 `direct`”的判定来源不同（配置是否存在 / 客户端是否构造成功），凭据无效时设置页显示 `direct` 而投递为 `skipped`，可从设备最近投递结果看出。
+- 同一设备重新登记且未带 `payloadKey` 时旧密钥被清除；当前移动端每次登记都会携带密钥，仅影响旧客户端。
+- `local_stream` 提醒明文写入本机服务器 `events` 表，随事件表统一保留策略处理，不经过任何第三方。

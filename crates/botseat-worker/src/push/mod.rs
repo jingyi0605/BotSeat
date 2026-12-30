@@ -73,6 +73,10 @@ pub struct PushOutboxPayload {
     pub held: Option<String>,
     #[serde(default)]
     pub data: serde_json::Value,
+    /// Devices still pending after a transient failure; retries only target these so devices
+    /// that already received the notification are not notified twice.
+    #[serde(default)]
+    pub retry_device_ids: Option<Vec<uuid::Uuid>>,
 }
 
 /// Aggregated online presence and notification preference routing view.
