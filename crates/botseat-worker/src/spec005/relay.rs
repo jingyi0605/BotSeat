@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use botseat_core::CoreError;
-use botseat_core::enums::ChannelDeliveryStatus;
+use botseat_core::enums::{ChannelDeliveryStatus, JobQueueName};
 use botseat_core::event_topics;
 use botseat_core::group::BotLeaseScope;
 use botseat_core::ids::new_uuid_v7;
-use botseat_core::models::{JobRecord, NewEvent};
+use botseat_core::models::{EnqueueJob, JobRecord, NewEvent, Subagent};
 use botseat_core::voice::{VOICE_DIGEST_SILENT_SOURCE, apply_voice_digest_isolation};
 use botseat_db::{
     DbError, EventLogRepo, JobQueueRepo, RuntimeRepo, Spec005BotRepo, Spec005GroupRepo,
@@ -678,25 +678,147 @@ impl BotWakeQueueHandler {
                 Ok(())
             }
             Ok(Some(outcome)) => {
-                let _ = group_repo
-                    .update_subagent_status(subagent_id, "completed", outcome.result_summary, None)
-                    .await?;
+                let result_text =
+                    extract_agent_reply_text(outcome.result_summary.as_ref()).map(str::to_owned);
+                let transitioned = sqlx::query(
+                    r#"
+                    UPDATE subagents
+                    SET status = 'completed',
+                        result = COALESCE($2, result),
+                        error = NULL,
+                        updated_at = now()
+                    WHERE id = $1
+                      AND status IN ('queued', 'running')
+                    "#,
+                )
+                .bind(subagent_id)
+                .bind(&outcome.result_summary)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                    > 0;
                 let _ = runtime_repo
                     .release_bot_lease(sub.parent_bot_id, &scope, lease.lease_token)
                     .await?;
+                if transitioned {
+                    let _ = self
+                        .enqueue_subagent_completion_wake(
+                            &sub,
+                            "completed",
+                            result_text.as_deref(),
+                            None,
+                        )
+                        .await;
+                }
                 Ok(())
             }
             Err(err) => {
                 let err_msg = err.to_string();
-                let _ = group_repo
-                    .update_subagent_status(subagent_id, "failed", None, Some(&err_msg))
-                    .await;
+                let transitioned = sqlx::query(
+                    r#"
+                    UPDATE subagents
+                    SET status = 'failed',
+                        error = $2,
+                        updated_at = now()
+                    WHERE id = $1
+                      AND status IN ('queued', 'running')
+                    "#,
+                )
+                .bind(subagent_id)
+                .bind(&err_msg)
+                .execute(&self.pool)
+                .await
+                .map(|r| r.rows_affected() > 0)
+                .unwrap_or(false);
                 let _ = runtime_repo
                     .release_bot_lease(sub.parent_bot_id, &scope, lease.lease_token)
                     .await;
+                if transitioned {
+                    let _ = self
+                        .enqueue_subagent_completion_wake(&sub, "failed", None, Some(&err_msg))
+                        .await;
+                }
                 Err(err)
             }
         }
+    }
+
+    async fn resolve_active_bot_dm_channel(&self, bot_id: Uuid) -> Result<Option<Uuid>, DbError> {
+        sqlx::query_scalar(
+            r#"
+            SELECT c.id
+            FROM channels c
+            INNER JOIN channel_members cm ON cm.channel_id = c.id
+            WHERE c.kind = 'bot_dm'
+              AND c.archived_at IS NULL
+              AND cm.bot_id = $1
+            ORDER BY c.created_at ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(bot_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(DbError::from)
+    }
+
+    async fn enqueue_subagent_completion_wake(
+        &self,
+        sub: &Subagent,
+        status: &str,
+        result_text: Option<&str>,
+        error_text: Option<&str>,
+    ) -> Result<(), DbError> {
+        let channel_id = match sub.parent_channel_id {
+            Some(cid) => {
+                let visible: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM channels WHERE id = $1 AND archived_at IS NULL AND kind <> 'agent_dm')",
+                )
+                .bind(cid)
+                .fetch_one(&self.pool)
+                .await?;
+                if visible {
+                    Some(cid)
+                } else {
+                    self.resolve_active_bot_dm_channel(sub.parent_bot_id)
+                        .await?
+                }
+            }
+            None => {
+                self.resolve_active_bot_dm_channel(sub.parent_bot_id)
+                    .await?
+            }
+        };
+        let Some(channel_id) = channel_id else {
+            return Ok(());
+        };
+        let prompt = render_subagent_revival_prompt(
+            sub.id,
+            &sub.subagent_type,
+            sub.description.as_deref(),
+            status,
+            result_text,
+            error_text,
+        );
+        let mut job = EnqueueJob::new(
+            JobQueueName::BotWake,
+            json!({
+                "kind": "subagent_completion",
+                "botId": sub.parent_bot_id,
+                "channelId": channel_id,
+                "sourceRunId": sub.parent_run_id,
+                "subagentId": sub.id,
+                "subagentType": sub.subagent_type,
+                "status": status,
+                "prompt": prompt,
+                "replacePrompt": true,
+            }),
+        );
+        job.dedupe_key = Some(format!("subagent-completion:{}", sub.id));
+        let _ = JobQueueRepo::new(self.pool.clone())
+            .enqueue_deduped(&job)
+            .await?;
+        Ok(())
     }
 }
 
@@ -932,6 +1054,88 @@ impl JobHandler for BotWakeQueueHandler {
                     .and_then(|s| Uuid::parse_str(s).ok())
                 {
                     self.process_subagent_job(sid).await?;
+                }
+            }
+            "subagent_completion" => {
+                let bot_id = job
+                    .payload
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let channel_id = job
+                    .payload
+                    .get("channelId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let source_run_id = job
+                    .payload
+                    .get("sourceRunId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let subagent_id = job
+                    .payload
+                    .get("subagentId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                if let (Some(bid), Some(cid)) = (bot_id, channel_id) {
+                    if let Some(src_rid) = source_run_id {
+                        let source_cancelled: bool = sqlx::query_scalar(
+                            "SELECT COALESCE((SELECT status = 'cancelled' FROM runs WHERE id = $1), false)",
+                        )
+                        .bind(src_rid)
+                        .fetch_one(&self.pool)
+                        .await?;
+                        if source_cancelled {
+                            return Ok(());
+                        }
+                    }
+                    if let Some(sid) = subagent_id {
+                        let stopped: bool = sqlx::query_scalar(
+                            "SELECT COALESCE((SELECT status IN ('stopped', 'cancelled') FROM subagents WHERE id = $1), false)",
+                        )
+                        .bind(sid)
+                        .fetch_one(&self.pool)
+                        .await?;
+                        if stopped {
+                            return Ok(());
+                        }
+                    }
+                    let active: bool = sqlx::query_scalar(
+                        r#"
+                        SELECT EXISTS(
+                            SELECT 1
+                            FROM bots b
+                            INNER JOIN channels c ON c.id = $2
+                            WHERE b.id = $1
+                              AND b.status = 'active'
+                              AND b.enterprise_lifecycle = 'active'
+                              AND b.archived_at IS NULL
+                              AND c.archived_at IS NULL
+                        )
+                        "#,
+                    )
+                    .bind(bid)
+                    .bind(cid)
+                    .fetch_one(&self.pool)
+                    .await?;
+                    if !active {
+                        return Ok(());
+                    }
+                    let mut revival_payload = job.payload.clone();
+                    if let Some(obj) = revival_payload.as_object_mut() {
+                        obj.entry("replacePrompt".to_owned())
+                            .or_insert_with(|| json!(true));
+                    }
+                    let _ = self
+                        .process_scoped_bot_turn(
+                            bid,
+                            cid,
+                            None,
+                            BotLeaseScope::Foreground.as_scope_key(),
+                            "background_revival",
+                            revival_payload,
+                        )
+                        .await?;
                 }
             }
             "user_turn"
@@ -1271,4 +1475,49 @@ fn extract_agent_reply_text(summary: Option<&Value>) -> Option<&str> {
         }
     }
     None
+}
+
+fn truncate_utf8_chars(input: &str, max_chars: usize) -> String {
+    let mut iter = input.chars();
+    let prefix: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{prefix}\n...(truncated)")
+    } else {
+        prefix
+    }
+}
+
+fn render_subagent_revival_prompt(
+    subagent_id: Uuid,
+    subagent_type: &str,
+    description: Option<&str>,
+    status: &str,
+    result_text: Option<&str>,
+    error_text: Option<&str>,
+) -> String {
+    const MAX_RESULT_CHARS: usize = 16_000;
+    let mut lines = vec![
+        "<system_reminder>".to_owned(),
+        format!("Subagent finished (id={subagent_id}, type={subagent_type}, status={status})."),
+    ];
+    if let Some(desc) = description.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("Task description: {desc}"));
+    }
+    if let Some(res) = result_text.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push("Subagent result:".to_owned());
+        lines.push(truncate_utf8_chars(res, MAX_RESULT_CHARS));
+    } else if let Some(err) = error_text.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!(
+            "Subagent error: {}",
+            truncate_utf8_chars(err, 4_000)
+        ));
+    } else {
+        lines.push("Subagent finished without a text payload.".to_owned());
+    }
+    lines.push(
+        "Review this subagent output, continue any remaining steps if needed, and report the outcome clearly to the user."
+            .to_owned(),
+    );
+    lines.push("</system_reminder>".to_owned());
+    lines.join("\n")
 }

@@ -4416,6 +4416,19 @@ pub async fn post_internal_tool_call(
                 .await?
                 .ok_or_else(|| ApiError::not_found("subagent_not_found", "Subagent not found"))?;
             if let Some(child_run_id) = sub.current_run_id {
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE runs
+                    SET status = 'cancelled',
+                        completed_at = COALESCE(completed_at, now()),
+                        updated_at = now()
+                    WHERE id = $1
+                      AND status IN ('queued', 'running')
+                    "#,
+                )
+                .bind(child_run_id)
+                .execute(&state.pool)
+                .await;
                 state
                     .plugins
                     .purge_run_leases(sub.parent_bot_id, Some(child_run_id));
