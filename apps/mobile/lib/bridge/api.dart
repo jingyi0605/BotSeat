@@ -89,6 +89,11 @@ Future<List<OutboxMessageEntry>> flushOutbox() => RustLib.instance.api.crateApiF
 Future<String> probeServer({required String serverUrl, required MobileSpaceKind spaceKind}) =>
     RustLib.instance.api.crateApiProbeServer(serverUrl: serverUrl, spaceKind: spaceKind);
 
+/// Credentials of the active space for native background push code (Spec 014.1): the Android
+/// keep-connection service and FCM / UnifiedPush re-registration run without Flutter.
+Future<NativePushCredentials?> nativePushCredentials() =>
+    RustLib.instance.api.crateApiNativePushCredentials();
+
 /// Execute an authenticated JSON request against the active space via Rust Core,
 /// enforcing enterprise write-path guards, capability headers, 401 halt, and secret redaction.
 Future<String> apiRequest({required String method, required String apiPath, String? bodyJson}) =>

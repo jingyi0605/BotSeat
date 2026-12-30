@@ -23,8 +23,8 @@ use crate::storage::StorageManager;
 use crate::sync::{SyncConfig, SyncEngine};
 use crate::types::{
     BootstrapSnapshot, ChannelFeedDelta, DraftPayload, HeartbeatEvent, LocalAttachmentRef,
-    MobileHandshake, MobileInitConfig, MobileSpaceSession, OutboxMessageEntry, ProjectionDelta,
-    SendMessageRequest, SignInRequest, SpacePolicySnapshot,
+    MobileHandshake, MobileInitConfig, MobileSpaceSession, NativeHeader, NativePushCredentials,
+    OutboxMessageEntry, ProjectionDelta, SendMessageRequest, SignInRequest, SpacePolicySnapshot,
 };
 use crate::voice::{
     LiveVoiceEvent, MobileVoiceManager, StartLiveVoiceRequest, VoiceSessionHandleDto,
@@ -400,6 +400,29 @@ impl MobileCoreRuntime {
                 e.to_string(),
             )
         })
+    }
+
+    /// Server URL, session token and required headers of the active space for native
+    /// background push code. `None` when no token is stored (auth-disabled servers).
+    pub fn native_push_credentials(&self) -> Result<Option<NativePushCredentials>, MobileError> {
+        let session = self.active_session()?;
+        let Some(token) = self
+            .storage
+            .load_session_token(&session.space_partition_key)?
+            .filter(|t| !t.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(NativePushCredentials {
+            server_url: session.server_url.trim_end_matches('/').to_owned(),
+            token,
+            headers: self
+                .http
+                .space_header_pairs(session.space_kind)
+                .into_iter()
+                .map(|(name, value)| NativeHeader { name, value })
+                .collect(),
+        }))
     }
 
     pub async fn api_request(

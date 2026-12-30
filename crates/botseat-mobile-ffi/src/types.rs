@@ -142,6 +142,23 @@ pub struct MobileSpaceSession {
     pub has_token: bool,
 }
 
+/// HTTP header name/value pair handed to native background code.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeHeader {
+    pub name: String,
+    pub value: String,
+}
+
+/// Credentials for native background push code (Android keep-connection service, FCM /
+/// UnifiedPush re-registration) that must call the active space's server without Flutter.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativePushCredentials {
+    pub server_url: String,
+    pub token: String,
+    /// Space intent / client capability headers required by the server (excluding auth).
+    pub headers: Vec<NativeHeader>,
+}
+
 /// Sign-in request for `POST /api/v0/auth/login`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignInRequest {

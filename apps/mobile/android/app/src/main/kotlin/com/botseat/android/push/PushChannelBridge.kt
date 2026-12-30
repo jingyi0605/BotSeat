@@ -44,6 +44,8 @@ class PushChannelBridge(private val activity: Activity) : MethodChannel.MethodCa
                 "configureCredentials" -> {
                     config.serverUrl = call.argument<String>("serverUrl")
                     config.sessionToken = call.argument<String>("token")
+                    config.extraHeadersJson = call.argument<Map<String, String>>("headers")
+                        ?.let { org.json.JSONObject(it as Map<*, *>).toString() }
                     config.installationId = call.argument<String>("installationId")
                     config.scope = call.argument<String>("scope")
                     result.success(true)

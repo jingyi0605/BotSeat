@@ -398,6 +398,56 @@ class MobileSpaceSession {
           hasToken == other.hasToken;
 }
 
+/// HTTP header name/value pair handed to native background code.
+class NativeHeader {
+  final String name;
+  final String value;
+
+  const NativeHeader({
+    required this.name,
+    required this.value,
+  });
+
+  @override
+  int get hashCode => name.hashCode ^ value.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NativeHeader &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          value == other.value;
+}
+
+/// Credentials for native background push code (Android keep-connection service, FCM /
+/// UnifiedPush re-registration) that must call the active space's server without Flutter.
+class NativePushCredentials {
+  final String serverUrl;
+  final String token;
+
+  /// Space intent / client capability headers required by the server (excluding auth).
+  final List<NativeHeader> headers;
+
+  const NativePushCredentials({
+    required this.serverUrl,
+    required this.token,
+    required this.headers,
+  });
+
+  @override
+  int get hashCode => serverUrl.hashCode ^ token.hashCode ^ headers.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NativePushCredentials &&
+          runtimeType == other.runtimeType &&
+          serverUrl == other.serverUrl &&
+          token == other.token &&
+          headers == other.headers;
+}
+
 /// Durable offline outbox item persisted per space partition.
 class OutboxMessageEntry {
   final String clientId;

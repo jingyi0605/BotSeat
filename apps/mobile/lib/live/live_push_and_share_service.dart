@@ -87,7 +87,21 @@ typedef ApiRequestFn = Future<String> Function({
 /// Session credentials handed to Android native background code (keep-connection service).
 /// Native code has no Flutter engine, so it needs its own copy of the server URL and bearer token.
 /// Returns null when the credentials cannot be read (see `PushSyncState.needsCredentials`).
-typedef NativeSessionCredentialsProvider = Future<({String serverUrl, String token})?> Function();
+typedef NativeSessionCredentialsProvider =
+    Future<({String serverUrl, String token, Map<String, String> headers})?> Function();
+
+/// Default provider: reads the active space's server URL, session token and required headers
+/// from Rust Core so native background push code can reach the server without Flutter.
+Future<({String serverUrl, String token, Map<String, String> headers})?>
+    rustCoreNativeCredentials() async {
+  final creds = await ffi.nativePushCredentials();
+  if (creds == null) return null;
+  return (
+    serverUrl: creds.serverUrl,
+    token: creds.token,
+    headers: {for (final h in creds.headers) h.name: h.value},
+  );
+}
 typedef PendingShareClearer = Future<void> Function();
 typedef PresenceSeqProvider = Future<int> Function();
 
@@ -337,6 +351,7 @@ class LivePushAndShareGateway {
       await _androidCall('configureCredentials', <String, Object?>{
         'serverUrl': creds.serverUrl,
         'token': creds.token,
+        'headers': creds.headers,
         'installationId': installationId,
         'scope': scope,
       });
