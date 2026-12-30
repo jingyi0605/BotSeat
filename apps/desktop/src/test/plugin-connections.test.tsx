@@ -772,7 +772,7 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
     expect(onUpdated).toHaveBeenCalledWith(expect.objectContaining({ status: "ready" }));
   });
 
-  it("unifies desktop OAuth state with Tauri, requires real clientId, supports web postMessage callback, cancel and manual fallback (P0-1 & P0-2)", async () => {
+  it("supports zero-config one-click dynamic OAuth for Notion (desktop loopback, web postMessage with iss, cancel, manual fallback) and keeps clientId validation for manual OAuth apps", async () => {
     const api = new DemoWorkspaceApi("personal");
     await api.togglePluginInstall("notion", true);
     const mgmt = await api.getPluginManagement();
@@ -819,31 +819,25 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
       />,
     );
 
-    // P0-2: Without clientId, does NOT fabricate one; opens OAuth params with hint
-    fireEvent.click(screen.getByRole("button", { name: "前往浏览器授权" }));
-    expect(startSpy).not.toHaveBeenCalled();
-    expect(screen.getByText(/填写有效的 OAuth Client ID/)).toBeInTheDocument();
+    // Dynamic OAuth (Notion): shows auto-registration hint and starts directly on click with NO clientId input
+    expect(screen.getByText(/无需手动创建密钥或填写 Client ID/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "回调方式设置" }));
+    expect(screen.queryByLabelText("Client ID")).toBeNull();
+    expect(screen.queryByLabelText("授权端点 URL")).toBeNull();
 
-    // Fill real clientId + tokenEndpoint + scope -> passes Tauri state to server (P0-1)
-    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "real-notion-cid" } });
-    fireEvent.change(screen.getByLabelText(/Token 端点/), {
-      target: { value: "https://api.notion.com/v1/oauth/token" },
-    });
-    fireEvent.change(screen.getByLabelText(/授权范围/), { target: { value: "read write" } });
     fireEvent.click(screen.getByRole("button", { name: "前往浏览器授权" }));
     await screen.findByText("等待在浏览器中完成授权...");
     expect(startSpy).toHaveBeenCalledWith(
       conn.id,
       expect.objectContaining({
-        clientId: "real-notion-cid",
-        tokenEndpoint: "https://api.notion.com/v1/oauth/token",
-        scope: "read write",
         state: tauriState,
         redirectUri: "http://127.0.0.1:41234/callback",
         oauthCallbackMode: "desktop",
-        force: true,
+        force: false,
       }),
     );
+    expect(startSpy.mock.calls[0][1]).not.toHaveProperty("clientId");
+    expect(startSpy.mock.calls[0][1]).not.toHaveProperty("authorizationEndpoint");
     expect(openExternalUrl).toHaveBeenCalledTimes(1);
 
     // Cancel OAuth passes state + redirectUri
@@ -924,7 +918,7 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
       expect(webOpenExternal).not.toHaveBeenCalled();
       expect(openSpy).toHaveBeenCalledTimes(1);
       const [popupUrl, popupTarget, popupFeatures] = openSpy.mock.calls[0];
-      expect(String(popupUrl)).toContain("https://api.notion.com/v1/oauth/authorize");
+      expect(String(popupUrl)).toContain("https://mcp.notion.com/authorize");
       expect(popupTarget).toBe("_blank");
       expect(String(popupFeatures ?? "")).not.toMatch(/noopener|noreferrer/i);
 
@@ -937,6 +931,7 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
               type: "botseat:plugin-oauth-callback",
               state: webResult.state,
               code: "web-popup-code",
+              iss: "https://mcp.notion.com",
             },
           }),
         );
@@ -945,6 +940,7 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
         expect(callbackSpy).toHaveBeenCalledWith(conn.id, {
           state: webResult.state,
           code: "web-popup-code",
+          iss: "https://mcp.notion.com",
         }),
       );
     } finally {
@@ -965,6 +961,47 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
       }),
     );
     await waitFor(() => expect(screen.queryByLabelText(/回调链接/)).toBeNull());
+
+    // External needs_auth (e.g. token expired or page refresh without local active flow)
+    // must still show the primary Authorize button (never dead-end the user)
+    rerender(
+      <AuthBlock
+        api={api}
+        bridge={mockBridge}
+        connection={{ ...conn, status: "needs_auth" }}
+        connector={connector}
+        locale="zh-CN"
+        run={(_id, fn) => fn()}
+        onConnectionUpdated={onUpdated}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "前往浏览器授权" })).toBeInTheDocument();
+    expect(screen.queryByText("等待在浏览器中完成授权...")).toBeNull();
+
+    // Manual OAuth connector (e.g. Google Calendar) still requires explicit Client ID
+    const manualConnector = {
+      ...connector,
+      id: "calendar",
+      transport: "builtin" as const,
+      oauth: { registration: "manual" as const },
+      endpoint: "botseat://google-calendar",
+    };
+    const startCallsBeforeManual = startSpy.mock.calls.length;
+    rerender(
+      <AuthBlock
+        api={api}
+        bridge={mockBridge}
+        connection={{ ...conn, pluginKey: "google-calendar", status: "disconnected" }}
+        connector={manualConnector}
+        locale="zh-CN"
+        run={(_id, fn) => fn()}
+        onConnectionUpdated={onUpdated}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "前往浏览器授权" }));
+    expect(startSpy.mock.calls.length).toBe(startCallsBeforeManual);
+    expect(screen.getByText(/填写有效的 OAuth Client ID/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Client ID")).toBeInTheDocument();
   });
 
   it("supports oauthCallbackMode=desktop loopback port, botseat:// deep-link callback, and access_denied cancellation (Spec 012 C3)", async () => {
@@ -1050,8 +1087,7 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "OAuth 应用参数设置" }));
-    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "c3-client-id" } });
+    fireEvent.click(screen.getByRole("button", { name: "回调方式设置" }));
     expect((screen.getByLabelText("OAuth 回调模式") as HTMLSelectElement).value).toBe("desktop");
     expect((screen.getByLabelText(/桌面端回环端口/) as HTMLInputElement).value).toBe("43210");
 
@@ -1152,8 +1188,7 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "OAuth 应用参数设置" }));
-    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "persist-cid" } });
+    fireEvent.click(screen.getByRole("button", { name: "回调方式设置" }));
 
     // Changing callback mode persists immediately via PUT /configuration
     fireEvent.change(screen.getByLabelText("OAuth 回调模式"), { target: { value: "desktop" } });

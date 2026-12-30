@@ -1384,10 +1384,21 @@ export interface PluginSetupFieldText {
   placeholder?: string | null;
 }
 
+export interface PluginConnectorOAuthSummary {
+  registration?: "dynamic" | "manual";
+  clientType?: string;
+  tokenEndpointAuthMethod?: string;
+  supportsLoopbackRedirect?: boolean;
+  authorizationEndpoint?: string;
+  tokenEndpoint?: string;
+  scope?: string;
+}
+
 export interface PluginConnectorSummary {
   id: string;
   transport: "http" | "stdio" | "builtin";
   auth: "none" | "oauth" | "token";
+  oauth?: PluginConnectorOAuthSummary | null;
   endpoint?: string | null;
   setupFields: PluginSetupField[];
   setupInstructions?: string | null;
@@ -1779,9 +1790,9 @@ export interface DshPairResult {
 }
 
 export interface StartPluginOAuthRequest {
-  authorizationEndpoint: string;
+  authorizationEndpoint?: string;
   tokenEndpoint?: string;
-  clientId: string;
+  clientId?: string;
   redirectUri?: string;
   scope?: string;
   state?: string;

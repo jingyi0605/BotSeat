@@ -971,6 +971,12 @@ export class DemoWorkspaceApi implements WorkspaceApi {
             id: "notion",
             transport: "http",
             auth: "oauth",
+            oauth: {
+              registration: "dynamic",
+              clientType: "public",
+              tokenEndpointAuthMethod: "none",
+              supportsLoopbackRedirect: true,
+            },
             endpoint: "https://mcp.notion.com/mcp",
             setupFields: [],
             hasDeviceLink: false,
@@ -3247,8 +3253,12 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     conn.status = "needs_auth";
     conn.lastError = null;
     this.syncDemoPluginSummary(conn.pluginKey);
-    const url = new URL(req.authorizationEndpoint || "https://example.com/oauth/authorize");
-    url.searchParams.set("client_id", req.clientId);
+    const defaultAuthEndpoint =
+      conn.pluginKey === "notion"
+        ? "https://mcp.notion.com/authorize"
+        : "https://example.com/oauth/authorize";
+    const url = new URL(req.authorizationEndpoint || defaultAuthEndpoint);
+    url.searchParams.set("client_id", req.clientId || "demo-dynamic-client");
     url.searchParams.set("redirect_uri", redirectUri);
     url.searchParams.set("state", state);
     if (req.scope) {

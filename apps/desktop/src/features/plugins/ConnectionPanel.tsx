@@ -545,101 +545,48 @@ export function ConnectionPanel({
 
           {conn.lastError && <Banner tone="danger">{conn.lastError}</Banner>}
 
-          {!readonly && (
-            <div className="bs-plugin-conn-actions" data-testid={`lifecycle-bar-${conn.id}`}>
-              {conn.status === "ready" && (
-                <>
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    leftIcon={<Zap strokeWidth={1.75} />}
-                    loading={isBusy}
-                    onClick={() => handleTest(conn)}
-                  >
-                    {t("pcConnTest")}
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    leftIcon={<RefreshCw strokeWidth={1.75} />}
-                    disabled={isBusy}
-                    onClick={() => handleConnect(conn, true)}
-                  >
-                    {t("pcConnReconnect")}
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant={confirmingDisconnect ? "danger" : "ghost"}
-                    leftIcon={<Unplug strokeWidth={1.75} />}
-                    disabled={isBusy}
-                    onClick={() => handleDisconnect(conn)}
-                  >
-                    {confirmingDisconnect ? t("pcConnConfirmDisconnect") : t("pcConnDisconnect")}
-                  </Button>
-                </>
-              )}
+          {!readonly &&
+            !(
+              primaryConnector?.auth === "oauth" &&
+              (conn.status === "disconnected" ||
+                conn.status === "error" ||
+                conn.status === "revoked")
+            ) && (
+              <div className="bs-plugin-conn-actions" data-testid={`lifecycle-bar-${conn.id}`}>
+                {conn.status === "ready" && (
+                  <>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      leftIcon={<Zap strokeWidth={1.75} />}
+                      loading={isBusy}
+                      onClick={() => handleTest(conn)}
+                    >
+                      {t("pcConnTest")}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      leftIcon={<RefreshCw strokeWidth={1.75} />}
+                      disabled={isBusy}
+                      onClick={() => handleConnect(conn, true)}
+                    >
+                      {t("pcConnReconnect")}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant={confirmingDisconnect ? "danger" : "ghost"}
+                      leftIcon={<Unplug strokeWidth={1.75} />}
+                      disabled={isBusy}
+                      onClick={() => handleDisconnect(conn)}
+                    >
+                      {confirmingDisconnect ? t("pcConnConfirmDisconnect") : t("pcConnDisconnect")}
+                    </Button>
+                  </>
+                )}
 
-              {conn.status === "disconnected" && (
-                <>
-                  <Button
-                    size="xs"
-                    variant="primary"
-                    leftIcon={<Plug strokeWidth={1.75} />}
-                    loading={isBusy}
-                    onClick={() => handleConnect(conn, false)}
-                  >
-                    {t("pcConnConnect")}
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    leftIcon={<Zap strokeWidth={1.75} />}
-                    disabled={isBusy || !configuredOk}
-                    onClick={() => handleTest(conn)}
-                  >
-                    {t("pcConnTest")}
-                  </Button>
-                </>
-              )}
-
-              {conn.status === "error" && (
-                <>
-                  <Button
-                    size="xs"
-                    variant="primary"
-                    leftIcon={<RefreshCw strokeWidth={1.75} />}
-                    loading={isBusy}
-                    onClick={() => handleConnect(conn, true)}
-                  >
-                    {t("pcConnRetry")}
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    leftIcon={<Zap strokeWidth={1.75} />}
-                    disabled={isBusy}
-                    onClick={() => handleTest(conn)}
-                  >
-                    {t("pcConnTest")}
-                  </Button>
-                </>
-              )}
-
-              {conn.status === "revoked" && primaryConnector?.auth !== "oauth" && (
-                <Button
-                  size="xs"
-                  variant="primary"
-                  leftIcon={<RefreshCw strokeWidth={1.75} />}
-                  loading={isBusy}
-                  onClick={() => handleConnect(conn, true)}
-                >
-                  {t("pcConnReauth")}
-                </Button>
-              )}
-
-              {conn.status === "needs_auth" && (
-                <>
-                  {primaryConnector?.auth !== "oauth" && !primaryConnector?.hasDeviceLink && (
+                {conn.status === "disconnected" && primaryConnector?.auth !== "oauth" && (
+                  <>
                     <Button
                       size="xs"
                       variant="primary"
@@ -649,20 +596,79 @@ export function ConnectionPanel({
                     >
                       {t("pcConnConnect")}
                     </Button>
-                  )}
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      leftIcon={<Zap strokeWidth={1.75} />}
+                      disabled={isBusy || !configuredOk}
+                      onClick={() => handleTest(conn)}
+                    >
+                      {t("pcConnTest")}
+                    </Button>
+                  </>
+                )}
+
+                {conn.status === "error" && primaryConnector?.auth !== "oauth" && (
+                  <>
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      leftIcon={<RefreshCw strokeWidth={1.75} />}
+                      loading={isBusy}
+                      onClick={() => handleConnect(conn, true)}
+                    >
+                      {t("pcConnRetry")}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      leftIcon={<Zap strokeWidth={1.75} />}
+                      disabled={isBusy}
+                      onClick={() => handleTest(conn)}
+                    >
+                      {t("pcConnTest")}
+                    </Button>
+                  </>
+                )}
+
+                {conn.status === "revoked" && primaryConnector?.auth !== "oauth" && (
                   <Button
                     size="xs"
-                    variant={confirmingDisconnect ? "danger" : "ghost"}
-                    leftIcon={<Unplug strokeWidth={1.75} />}
-                    disabled={isBusy}
-                    onClick={() => handleDisconnect(conn)}
+                    variant="primary"
+                    leftIcon={<RefreshCw strokeWidth={1.75} />}
+                    loading={isBusy}
+                    onClick={() => handleConnect(conn, true)}
                   >
-                    {confirmingDisconnect ? t("pcConnConfirmDisconnect") : t("pcConnDisconnect")}
+                    {t("pcConnReauth")}
                   </Button>
-                </>
-              )}
-            </div>
-          )}
+                )}
+
+                {conn.status === "needs_auth" && (
+                  <>
+                    {primaryConnector?.auth !== "oauth" && !primaryConnector?.hasDeviceLink && (
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        leftIcon={<Plug strokeWidth={1.75} />}
+                        loading={isBusy}
+                        onClick={() => handleConnect(conn, false)}
+                      >
+                        {t("pcConnConnect")}
+                      </Button>
+                    )}
+                    <Button
+                      size="xs"
+                      variant={confirmingDisconnect ? "danger" : "ghost"}
+                      leftIcon={<Unplug strokeWidth={1.75} />}
+                      disabled={isBusy}
+                      onClick={() => handleDisconnect(conn)}
+                    >
+                      {confirmingDisconnect ? t("pcConnConfirmDisconnect") : t("pcConnDisconnect")}
+                    </Button>
+                  </>
+                )}
+              </div>
+            )}
 
           {!readonly && conn.pluginKey === "slack-stealth" && (
             <SlackConnectBlock
@@ -714,6 +720,7 @@ export function ConnectionPanel({
 
           {!readonly && (
             <AuthBlock
+              key={conn.id}
               api={api}
               bridge={bridge}
               authScope={authScope}
@@ -912,9 +919,11 @@ export function ConnectionPanel({
                 ? valueSummary
                 : isZeroConfig && conn.status === "ready"
                   ? t("pcConnReadyNoConfig")
-                  : !configuredOk && setupFields.length > 0 && !readonly
-                    ? t("pcConnClickToSetup")
-                    : t("pcConnDetailSubtitle");
+                  : primaryConnector?.auth === "oauth" && conn.status !== "ready" && !readonly
+                    ? t("pcConnOauthClickToSignIn")
+                    : !configuredOk && setupFields.length > 0 && !readonly
+                      ? t("pcConnClickToSetup")
+                      : t("pcConnDetailSubtitle");
 
             return (
               <div
