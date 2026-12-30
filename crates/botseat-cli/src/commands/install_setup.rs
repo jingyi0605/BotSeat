@@ -970,12 +970,13 @@ async fn run_install_inner(
             return Err(err);
         }
 
-        crate::update::agent::install_update_agent_service(
+        let agent_outcome = crate::update::agent::install_update_agent_service(
             &ctx.paths,
             &ctx.env,
             ctx.runner.as_ref(),
             ctx.manage_os_services,
         );
+        report_update_agent_install(rep, &agent_outcome);
         return Ok(InstallSummary {
             version,
             root: ctx.paths.root.clone(),
@@ -1306,12 +1307,13 @@ async fn run_install_inner(
         return Err(err);
     }
 
-    crate::update::agent::install_update_agent_service(
+    let agent_outcome = crate::update::agent::install_update_agent_service(
         &ctx.paths,
         &ctx.env,
         ctx.runner.as_ref(),
         ctx.manage_os_services,
     );
+    report_update_agent_install(rep, &agent_outcome);
 
     let effective_port: u16 = env_map
         .get("BOTSEAT_API_PORT")
@@ -1336,6 +1338,35 @@ async fn run_install_inner(
         api_port: effective_port,
         log_path: rep.log_path().map(Path::to_path_buf),
     })
+}
+
+fn report_update_agent_install(
+    rep: &mut InstallReporter,
+    outcome: &crate::update::agent::UpdateAgentInstallOutcome,
+) {
+    use crate::update::agent::UpdateAgentInstallOutcome;
+    match outcome {
+        UpdateAgentInstallOutcome::Skipped => {}
+        UpdateAgentInstallOutcome::Installed { backend } => {
+            rep.detail(&format!("update agent service registered ({backend})"));
+        }
+        UpdateAgentInstallOutcome::FallbackDetached { reason } => {
+            rep.detail(&format!(
+                "update agent OS service registration failed ({reason}); started detached fallback"
+            ));
+            rep.warn(
+                "Background update agent started in detached mode (OS service registration failed); after a reboot, run `botseat start` to re-enable in-app updates.",
+                "后台更新代理已以独立进程方式启动（系统服务注册失败）；主机重启后请运行 `botseat start` 以恢复应用内更新。",
+            );
+        }
+        UpdateAgentInstallOutcome::Failed { reason } => {
+            rep.detail(&format!("update agent failed to start ({reason})"));
+            rep.warn(
+                "Background update agent could not be started; run `botseat start` on the server to enable updates from the app.",
+                "后台更新代理未能启动；请在服务器上运行 `botseat start` 以启用应用内更新。",
+            );
+        }
+    }
 }
 
 pub async fn run_setup(ctx: &CommandContext, args: &SetupArgs) -> CliResult<String> {
