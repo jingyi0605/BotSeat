@@ -36,6 +36,7 @@ import { SectionLabel, SettingsGroup, SettingsRow } from "./SettingsUi";
 import { ACCEPTED_AVATAR_TYPES, MAX_DISPLAY_NAME_CHARS, useUserProfile } from "./useUserProfile";
 import { UserAvatar } from "../../components/brand/UserAvatar";
 import { useOptionalAuth } from "../../stores/auth";
+import { PushRouteRows } from "./PushRouteRows";
 import { LocationSharingRow } from "./LocationSharingRow";
 import { DesktopAutostartRows } from "./DesktopAutostartRows";
 import { useOptionalWorkspace } from "../../stores/workspace";
@@ -846,6 +847,8 @@ export function GeneralSection({
             />
           </>
         ) : null}
+
+        <PushRouteRows api={api ?? undefined} locale={locale} />
 
         <SettingsRow
           title={t("settingsNotificationsTestBtn")}
