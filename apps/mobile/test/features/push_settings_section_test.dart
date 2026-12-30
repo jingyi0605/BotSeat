@@ -32,12 +32,13 @@ PushRouteInfo route({
 
 void main() {
   group('push state mapping', () {
-    test('notices distinguish enterprise and personal local-only routes', () {
-      expect(pushNoticeFor(route(managedByEnterprise: true)), PushNotice.enterpriseNotEnabled);
-      expect(pushNoticeFor(route()), PushNotice.serverNotEnabled);
-      expect(pushNoticeFor(route(mode: 'relay')), PushNotice.none);
-      expect(pushNoticeFor(route(managedByEnterprise: true, enterpriseRouteConfigured: true, mode: 'relay')), PushNotice.none);
-      expect(pushNoticeFor(null), PushNotice.none);
+    test('push method follows the Android channel and the iOS route', () {
+      expect(pushMethodFor(isAndroid: true, channel: PushChannel.keepConnection), PushMethod.local);
+      expect(pushMethodFor(isAndroid: true, channel: PushChannel.fcm), PushMethod.official);
+      expect(pushMethodFor(isAndroid: true, channel: PushChannel.unifiedPush), PushMethod.unifiedPush);
+      expect(pushMethodFor(isAndroid: true), PushMethod.local);
+      expect(pushMethodFor(isAndroid: false, route: route()), PushMethod.local);
+      expect(pushMethodFor(isAndroid: false, route: route(mode: 'relay')), PushMethod.official);
     });
 
     test('android auto selection prefers FCM only when relay/direct and Play services exist', () {
@@ -61,7 +62,8 @@ void main() {
       expect(chooseAndroidChannel(route: route(), caps: manualUp), PushChannel.unifiedPush);
       const manualUpNoDistributor = AndroidPushCapabilities(channel: PushChannel.unifiedPush, channelManual: true);
       expect(chooseAndroidChannel(route: route(), caps: manualUpNoDistributor), PushChannel.keepConnection);
-      const manualKeep = AndroidPushCapabilities(fcmAvailable: true, channel: PushChannel.keepConnection, channelManual: true);
+      const manualKeep =
+          AndroidPushCapabilities(fcmAvailable: true, channel: PushChannel.keepConnection, channelManual: true);
       expect(chooseAndroidChannel(route: route(mode: 'relay'), caps: manualKeep), PushChannel.keepConnection);
       const autoFcm = AndroidPushCapabilities(fcmAvailable: true, channel: PushChannel.fcm);
       expect(chooseAndroidChannel(route: route(), caps: autoFcm), PushChannel.keepConnection);
@@ -77,17 +79,23 @@ void main() {
       });
       expect(r.backgroundEnabled, isTrue);
       expect(r.device?.lastResult, 'delivered');
-      expect(r.showOfficialEntry, isTrue);
-      expect(route(managedByEnterprise: true).showOfficialEntry, isFalse);
-      expect(route(canManage: false).showOfficialEntry, isFalse);
+      expect(route(managedByEnterprise: true).managedByEnterprise, isTrue);
     });
   });
 
   group('PushSettingsSection', () {
     late List<String> calls;
+    late List<String> native;
 
-    LivePushAndShareGateway gateway(dynamic controller, PushRouteInfo r, {bool android = true}) {
+    LivePushAndShareGateway gateway(
+      dynamic controller,
+      PushRouteInfo r, {
+      bool android = true,
+      PushChannel channel = PushChannel.keepConnection,
+      bool fcmAvailable = true,
+    }) {
       calls = <String>[];
+      native = <String>[];
       final gw = LivePushAndShareGateway(
         controller: controller,
         platformOverride: android ? 'android' : 'ios',
@@ -104,12 +112,15 @@ void main() {
           }
           return '{}';
         },
-        pushChannelOverride: (method, [args]) async => null,
+        pushChannelOverride: (method, [args]) async {
+          native.add(method == 'selectChannel' ? '$method ${(args as Map?)?['channel']}' : method);
+          return null;
+        },
       );
       gw.syncState.value = PushSyncState(
-        channel: android ? PushChannel.keepConnection : PushChannel.apns,
+        channel: android ? channel : PushChannel.apns,
         route: r,
-        capabilities: const AndroidPushCapabilities(fcmAvailable: false),
+        capabilities: AndroidPushCapabilities(fcmAvailable: fcmAvailable),
       );
       return gw;
     }
@@ -127,81 +138,160 @@ void main() {
           ],
         );
 
-    testWidgets('shows route, channel and personal local-only explanation', (tester) async {
+    void tall(WidgetTester tester) {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(800, 3200);
       addTearDown(tester.view.reset);
+    }
+
+    Finder key(String k) => find.byKey(ValueKey<String>(k));
+
+    testWidgets('shows three methods and only the selected method settings', (tester) async {
+      tall(tester);
       final controller = makeController();
       final gw = gateway(controller, route());
       await pumpScreen(tester, controller, host(gw));
-      expect(find.byKey(const ValueKey<String>('push-route-notice')), findsOneWidget);
-      expect(find.text('服务器未开启后台推送'), findsOneWidget);
-      expect(find.byKey(const ValueKey<String>('push-official-enable')), findsOneWidget);
-      expect(find.byKey(const ValueKey<String>('push-switch-unifiedpush')), findsOneWidget);
+      expect(key('push-method-local'), findsOneWidget);
+      expect(key('push-method-official'), findsOneWidget);
+      expect(key('push-method-unifiedPush'), findsOneWidget);
+      expect(find.text('本地推送'), findsWidgets);
+      expect(find.text('BotSeat 官方推送'), findsOneWidget);
+      expect(key('push-detail-local'), findsOneWidget);
+      expect(key('push-detail-official'), findsNothing);
+      expect(key('push-detail-unifiedpush'), findsNothing);
+      expect(key('push-terms-summary'), findsNothing);
       await disposeApp(tester, controller);
     });
 
-    testWidgets('enterprise without relay is read-only with admin message and no official entry', (tester) async {
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(800, 3200);
-      addTearDown(tester.view.reset);
+    testWidgets('before the first sync nothing is selected and no settings are shown', (tester) async {
+      tall(tester);
+      final controller = makeController();
+      final gw = gateway(controller, route());
+      gw.syncState.value = null;
+      await pumpScreen(tester, controller, host(gw));
+      expect(find.text('正在检测…'), findsWidgets);
+      expect(key('push-detail-local'), findsNothing);
+      expect(key('push-detail-official'), findsNothing);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('iOS lists local and official only', (tester) async {
+      tall(tester);
+      final controller = makeController();
+      final gw = gateway(controller, route(), android: false);
+      await pumpScreen(tester, controller, host(gw, android: false));
+      expect(key('push-method-unifiedPush'), findsNothing);
+      expect(key('push-detail-local'), findsOneWidget);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('enterprise without relay explains the admin and blocks the official method', (tester) async {
+      tall(tester);
       final controller = makeController();
       final gw = gateway(controller, route(managedByEnterprise: true, canManage: false));
       await pumpScreen(tester, controller, host(gw));
       expect(find.text('企业管理员尚未开启后台推送'), findsOneWidget);
-      expect(find.byKey(const ValueKey<String>('push-official-enable')), findsNothing);
+      await tester.tap(key('push-method-official'));
+      await pumpFrames(tester);
+      expect(calls.any((c) => c.contains('official-terms')), isFalse);
       await disposeApp(tester, controller);
     });
 
-    testWidgets('official consent requires the checkbox before PUT with the terms version', (tester) async {
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(800, 3200);
-      addTearDown(tester.view.reset);
+    testWidgets('choosing official opens the terms sheet and PUTs only after agreement', (tester) async {
+      tall(tester);
       final controller = makeController();
       final gw = gateway(controller, route());
       await pumpScreen(tester, controller, host(gw));
-      await tester.ensureVisible(find.byKey(const ValueKey<String>('push-official-enable')));
-      await tester.tap(find.byKey(const ValueKey<String>('push-official-enable')));
-      await pumpFrames(tester);
+      await tester.tap(key('push-method-official'));
+      await pumpFrames(tester, frames: 6);
+      expect(key('push-terms-sheet'), findsOneWidget);
       expect(find.text('中文摘要'), findsOneWidget);
 
-      await tester.ensureVisible(find.byKey(const ValueKey<String>('push-consent-confirm')));
-      await tester.tap(find.byKey(const ValueKey<String>('push-consent-confirm')));
+      await tester.tap(key('push-consent-confirm'));
       await pumpFrames(tester);
       expect(calls.any((c) => c.startsWith('PUT')), isFalse);
 
-      await tester.tap(find.byKey(const ValueKey<String>('push-consent-check')));
+      await tester.tap(key('push-consent-check'));
       await pumpFrames(tester);
-      await tester.tap(find.byKey(const ValueKey<String>('push-consent-confirm')));
-      await pumpFrames(tester);
+      await tester.tap(key('push-consent-confirm'));
+      await pumpFrames(tester, frames: 6);
       final put = calls.firstWhere((c) => c.startsWith('PUT /api/v0/notification-route'));
       expect(jsonDecode(put.split(' ').skip(2).join(' ')), <String, dynamic>{
         'mode': 'relay',
         'acceptedTermsVersion': 3,
       });
+      expect(native, contains('selectChannel fcm'));
       await disposeApp(tester, controller);
     });
 
-    testWidgets('enabled relay shows accepted version, disable action and re-accept prompt', (tester) async {
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(800, 3200);
-      addTearDown(tester.view.reset);
+    testWidgets('cancelling the terms sheet keeps the route unchanged', (tester) async {
+      tall(tester);
       final controller = makeController();
-      final gw = gateway(controller, route(mode: 'relay', official: true, termsOutdated: true));
+      final gw = gateway(controller, route());
       await pumpScreen(tester, controller, host(gw));
-      expect(find.byKey(const ValueKey<String>('push-official-accepted')), findsOneWidget);
-      expect(find.byKey(const ValueKey<String>('push-official-reaccept')), findsOneWidget);
-      await tester.ensureVisible(find.byKey(const ValueKey<String>('push-official-disable')));
-      await tester.tap(find.byKey(const ValueKey<String>('push-official-disable')));
+      await tester.tap(key('push-method-official'));
+      await pumpFrames(tester, frames: 6);
+      await tester.tap(key('push-consent-cancel'));
+      await pumpFrames(tester, frames: 6);
+      expect(calls.any((c) => c.startsWith('PUT')), isFalse);
+      expect(native.any((c) => c.startsWith('selectChannel')), isFalse);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('direct server switches channel without terms and offers the official relay', (tester) async {
+      tall(tester);
+      final controller = makeController();
+      final gw = gateway(controller, route(mode: 'direct'));
+      await pumpScreen(tester, controller, host(gw));
+      await tester.tap(key('push-method-official'));
+      await pumpFrames(tester, frames: 6);
+      expect(key('push-terms-sheet'), findsNothing);
+      expect(native, contains('selectChannel fcm'));
+
+      gw.syncState.value = PushSyncState(
+        channel: PushChannel.fcm,
+        route: route(mode: 'direct'),
+        capabilities: const AndroidPushCapabilities(fcmAvailable: true),
+      );
       await pumpFrames(tester);
-      expect(calls.any((c) => c.startsWith('PUT /api/v0/notification-route') && c.contains('local_only')), isTrue, reason: calls.toString());
+      expect(key('push-official-switch-relay'), findsOneWidget);
+      expect(key('push-official-disable'), findsNothing);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('enabled relay shows status, re-accept and a confirmed disable', (tester) async {
+      tall(tester);
+      final controller = makeController();
+      final gw =
+          gateway(controller, route(mode: 'relay', official: true, termsOutdated: true), channel: PushChannel.fcm);
+      await pumpScreen(tester, controller, host(gw));
+      expect(key('push-detail-official'), findsOneWidget);
+      expect(find.text('已开启 · 条款 v3'), findsOneWidget);
+      expect(key('push-official-reaccept'), findsOneWidget);
+      await tester.ensureVisible(key('push-official-disable'));
+      await tester.tap(key('push-official-disable'));
+      await pumpFrames(tester, frames: 6);
+      expect(calls.any((c) => c.startsWith('PUT')), isFalse);
+      await tester.tap(find.byKey(const ValueKey<String>('confirm-sheet-confirm')));
+      await pumpFrames(tester, frames: 6);
+      expect(calls.any((c) => c.startsWith('PUT /api/v0/notification-route') && c.contains('local_only')), isTrue,
+          reason: calls.toString());
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('unifiedpush settings show distributor state', (tester) async {
+      tall(tester);
+      final controller = makeController();
+      final gw = gateway(controller, route(), channel: PushChannel.unifiedPush);
+      await pumpScreen(tester, controller, host(gw));
+      expect(key('push-detail-unifiedpush'), findsOneWidget);
+      expect(key('push-up-distributor'), findsOneWidget);
+      expect(key('push-detail-local'), findsNothing);
       await disposeApp(tester, controller);
     });
 
     testWidgets('test push posts and shows the polled delivery result', (tester) async {
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(800, 3200);
-      addTearDown(tester.view.reset);
+      tall(tester);
       final controller = makeController();
       final gw = LivePushAndShareGateway(
         controller: controller,
@@ -210,7 +300,12 @@ void main() {
           if (method == 'GET') {
             return jsonEncode(<String, dynamic>{
               'mode': 'relay',
-              'device': <String, dynamic>{'provider': 'fcm', 'active': true, 'localOnlyRoute': false, 'lastResult': 'delivered'},
+              'device': <String, dynamic>{
+                'provider': 'fcm',
+                'active': true,
+                'localOnlyRoute': false,
+                'lastResult': 'delivered'
+              },
             });
           }
           return '{"outboxId":"o1"}';
@@ -218,8 +313,8 @@ void main() {
       );
       gw.syncState.value = PushSyncState(channel: PushChannel.fcm, route: route(mode: 'relay'));
       await pumpScreen(tester, controller, host(gw));
-      await tester.ensureVisible(find.byKey(const ValueKey<String>('push-test-row')));
-      await tester.tap(find.byKey(const ValueKey<String>('push-test-row')));
+      await tester.ensureVisible(key('push-test-row'));
+      await tester.tap(key('push-test-row'));
       await pumpFrames(tester, frames: 5);
       expect(find.text('测试结果：delivered'), findsOneWidget);
       await disposeApp(tester, controller);

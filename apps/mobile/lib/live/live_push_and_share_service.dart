@@ -495,14 +495,15 @@ class LivePushAndShareGateway {
     String? activeChannelId,
   }) async {
     if (!controller.isLive) return false;
-    final int seq;
-    if (nextPresenceSeqOverride != null) {
-      seq = await nextPresenceSeqOverride!();
-    } else {
-      seq = (await ffi.nextPresenceSeq()).toInt();
-    }
     final platform = _presencePlatform();
     try {
+      // Inside the try: the sequence read fails while no space session is active yet (cold start).
+      final int seq;
+      if (nextPresenceSeqOverride != null) {
+        seq = await nextPresenceSeqOverride!();
+      } else {
+        seq = (await ffi.nextPresenceSeq()).toInt();
+      }
       await ffi.apiRequest(
         method: 'POST',
         apiPath: '/api/v0/notification-presence',

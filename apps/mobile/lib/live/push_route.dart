@@ -121,9 +121,6 @@ class PushRouteInfo {
   final PushDeviceInfo? device;
 
   bool get backgroundEnabled => mode != PushRouteMode.localOnly;
-
-  /// Whether the "enable official push service" entry is shown (owners of personal servers only).
-  bool get showOfficialEntry => canManage && !managedByEnterprise;
 }
 
 @immutable
@@ -187,20 +184,6 @@ class AndroidPushCapabilities {
   final PushChannel? channel;
   final bool channelManual;
   final String? unifiedPushEndpoint;
-}
-
-/// Why the user sees no background push (settings explanations, `requirements.md` 需求 5/8).
-enum PushNotice {
-  none,
-  enterpriseNotEnabled,
-  serverNotEnabled,
-}
-
-PushNotice pushNoticeFor(PushRouteInfo? route) {
-  if (route == null || route.backgroundEnabled) return PushNotice.none;
-  if (route.managedByEnterprise && !route.enterpriseRouteConfigured) return PushNotice.enterpriseNotEnabled;
-  if (route.managedByEnterprise) return PushNotice.none;
-  return PushNotice.serverNotEnabled;
 }
 
 /// Android auto channel selection (`design.md` §3.3.8): FCM when the route reaches a relay/direct
