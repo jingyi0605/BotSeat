@@ -1753,6 +1753,7 @@ pub async fn import_custom_mcp(
                     CustomMcpTransport::Stdio => ConnectorTransport::Stdio,
                 },
                 auth: ConnectorAuth::None,
+                oauth: None,
                 endpoint: srv.url.clone(),
                 command: srv.command.clone(),
                 args: srv.args.clone(),

@@ -1413,6 +1413,7 @@ pub async fn install_online_directory_app(
                     } else {
                         ConnectorAuth::Token
                     },
+                    oauth: None,
                     endpoint: Some(endpoint.clone()),
                     command: None,
                     args: Vec::new(),
@@ -1593,6 +1594,7 @@ pub async fn install_online_directory_app(
                     id: "local".to_owned(),
                     transport: ConnectorTransport::Stdio,
                     auth: ConnectorAuth::None,
+                    oauth: None,
                     endpoint: None,
                     command: Some(cmd.clone()),
                     args: app.package_args.clone(),
