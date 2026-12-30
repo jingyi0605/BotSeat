@@ -24,7 +24,7 @@ use botseat_core::chat::{
 use botseat_core::enums::{
     BotStatus, BotTodoStatus, ChannelKind, EnterpriseLifecycle, GroupMode, GroupTaskStatus,
     MemoryScope, MemoryTier, MemoryVisibility, OutcomeKind, PluginConnectionStatus,
-    PluginInstallationStatus, RoutineScheduleKind, SpaceType,
+    PluginInstallationStatus, RoutineExecutionKind, RoutineScheduleKind, SpaceType,
 };
 use botseat_core::group::{
     DelegationAssignmentInput, GroupGoalReviewDecision, GroupGoalStatus, GroupTaskAction,
@@ -3172,6 +3172,37 @@ pub async fn post_internal_tool_call(
                     state.wakeup.notify();
                     Ok(Json(json!({ "ok": true, "routine": updated })))
                 }
+                "run" | "trigger" => {
+                    let target = req
+                        .arguments
+                        .get("id")
+                        .or_else(|| req.arguments.get("routineId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ApiError::bad_request(
+                                "invalid_request",
+                                "UpdateRoutine(run) requires 'id' or 'routineId'",
+                            )
+                        })?;
+                    let existing = resolve_bot_routine(target).await?;
+                    let exec = r_repo
+                        .trigger_routine_execution(
+                            existing.id,
+                            RoutineExecutionKind::Test,
+                            None,
+                            Some(Utc::now()),
+                            None,
+                        )
+                        .await?;
+                    state.wakeup.notify();
+                    Ok(Json(json!({
+                        "ok": true,
+                        "routine": existing,
+                        "execution": exec,
+                    })))
+                }
                 "delete" => {
                     let target = req
                         .arguments
@@ -3198,7 +3229,7 @@ pub async fn post_internal_tool_call(
                 other => Err(ApiError::bad_request(
                     "invalid_action",
                     format!(
-                        "Unsupported UpdateRoutine action '{other}' (expected create, get, list, update, pause, resume, or delete)"
+                        "Unsupported UpdateRoutine action '{other}' (expected create, get, list, update, pause, resume, run, or delete)"
                     ),
                 )),
             }
