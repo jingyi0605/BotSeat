@@ -196,10 +196,49 @@ string_enum! {
     /// Channel category (`channels.kind`).
     pub enum ChannelKind {
         BotDm => "bot_dm",
+        BotSideChat => "bot_side_chat",
         AgentDm => "agent_dm",
         Group => "group",
         ExternalDm => "external_dm",
         EnterpriseChannel => "enterprise_channel",
+    }
+}
+
+string_enum! {
+    /// Durable user-facing parallel task lifecycle (`bot_tasks.status`).
+    pub enum BotTaskStatus {
+        Queued => "queued",
+        Running => "running",
+        WaitingApproval => "waiting_approval",
+        Completed => "completed",
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
+}
+
+impl BotTaskStatus {
+    pub const fn is_active(&self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::WaitingApproval)
+    }
+
+    pub const fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+string_enum! {
+    /// Delivery channel mode recorded at task creation (`bot_tasks.delivery_mode`).
+    pub enum BotTaskDeliveryMode {
+        Panel => "panel",
+        Legacy => "legacy",
+    }
+}
+
+string_enum! {
+    /// Origin of a steering message delivered to a subagent (`subagent_messages.sender_kind`).
+    pub enum SubagentMessageSenderKind {
+        ParentAgent => "parent_agent",
+        UserSteer => "user_steer",
     }
 }
 

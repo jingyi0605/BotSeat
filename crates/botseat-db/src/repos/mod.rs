@@ -26,6 +26,7 @@ pub mod spec011_assets;
 pub mod spec011_collab;
 pub mod spec011_handover;
 pub mod spec011_plugins;
+pub mod spec023_tasks_side_chats;
 pub mod system_settings_models;
 pub mod task_settings;
 pub mod voice;
@@ -86,6 +87,11 @@ pub use spec011_handover::{
     StageImportReport,
 };
 pub use spec011_plugins::Spec011PluginRepo;
+pub use spec023_tasks_side_chats::{
+    BeginDeleteSideChatOutcome, BotTaskDetailView, BotTaskRunStep, BotTaskView, CancelTaskOutcome,
+    CreateQuickTaskInput, CreateSideChatInput, CreateSideChatOutcome, CreateTaskWithSubagentInput,
+    SideChatView, Spec023Repo, SteerTaskOutcome,
+};
 pub use system_settings_models::{
     InferenceSelectionSettings, ModelSettingsRepo, PublicTranscriptionSettings,
     PublicWebProviderState, PublicWebProvidersView, ResolvedWebRuntimeProvider,

@@ -94,7 +94,7 @@ pub const NOTIFICATION_PRESENCE_CHANGED: &str = "notification.presence.changed";
 pub const NOTIFICATION_DELIVER: &str = "notification.deliver";
 pub const DRAFT_NOTIFICATION_PUBLISHED: &str = "draft.notification.published";
 
-// 7. Subagents (10)
+// 7. Subagents, Parallel Tasks & Side Chats (14)
 pub const SUBAGENT_CREATED: &str = "subagent.created";
 pub const SUBAGENT_MESSAGE_ACCEPTED: &str = "subagent.message_accepted";
 pub const SUBAGENT_PROGRESS: &str = "subagent.progress";
@@ -105,6 +105,10 @@ pub const SUBAGENT_RECOVERY_SCHEDULED: &str = "subagent.recovery_scheduled";
 pub const SUBAGENT_COMPLETED: &str = "subagent.completed";
 pub const SUBAGENT_FAILED: &str = "subagent.failed";
 pub const SUBAGENT_STOPPED: &str = "subagent.stopped";
+pub const BOT_TASK_UPDATED: &str = "bot_task.updated";
+pub const SIDE_CHAT_CREATED: &str = "side_chat.created";
+pub const SIDE_CHAT_UPDATED: &str = "side_chat.updated";
+pub const SIDE_CHAT_DELETED: &str = "side_chat.deleted";
 
 // 8. Routines (9)
 pub const ROUTINE_CREATED: &str = "routine.created";
@@ -267,7 +271,7 @@ pub const ALL_PUBLIC_EVENT_TOPICS: &[&str] = &[
     NOTIFICATION_PRESENCE_CHANGED,
     NOTIFICATION_DELIVER,
     DRAFT_NOTIFICATION_PUBLISHED,
-    // 7. Subagents (10)
+    // 7. Subagents, Parallel Tasks & Side Chats (14)
     SUBAGENT_CREATED,
     SUBAGENT_MESSAGE_ACCEPTED,
     SUBAGENT_PROGRESS,
@@ -278,6 +282,10 @@ pub const ALL_PUBLIC_EVENT_TOPICS: &[&str] = &[
     SUBAGENT_COMPLETED,
     SUBAGENT_FAILED,
     SUBAGENT_STOPPED,
+    BOT_TASK_UPDATED,
+    SIDE_CHAT_CREATED,
+    SIDE_CHAT_UPDATED,
+    SIDE_CHAT_DELETED,
     // 8. Routines (9)
     ROUTINE_CREATED,
     ROUTINE_UPDATED,
@@ -374,7 +382,7 @@ mod tests {
 
         assert_eq!(public_set.len(), ALL_PUBLIC_EVENT_TOPICS.len());
         assert_eq!(internal_set.len(), ALL_INTERNAL_OUTCOME_TOPICS.len());
-        assert_eq!(ALL_PUBLIC_EVENT_TOPICS.len(), 129);
+        assert_eq!(ALL_PUBLIC_EVENT_TOPICS.len(), 133);
         assert_eq!(ALL_INTERNAL_OUTCOME_TOPICS.len(), 24);
 
         for topic in ALL_PUBLIC_EVENT_TOPICS {

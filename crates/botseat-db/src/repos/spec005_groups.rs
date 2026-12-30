@@ -1873,7 +1873,7 @@ impl Spec005GroupRepo {
             RETURNING id, parent_bot_id, child_bot_id, parent_run_id, request_run_id, parent_channel_id,
                       current_run_id, launch_call_id, subagent_type, model, executor_profile,
                       inference_provider, inference_reasoning, description, prompt, status,
-                      attempts_json, result, error, created_at, updated_at
+                      task_id, task_generation, attempts_json, result, error, created_at, updated_at
             "#,
         )
         .bind(id)
@@ -1931,7 +1931,7 @@ impl Spec005GroupRepo {
             SELECT id, parent_bot_id, child_bot_id, parent_run_id, request_run_id, parent_channel_id,
                    current_run_id, launch_call_id, subagent_type, model, executor_profile,
                    inference_provider, inference_reasoning, description, prompt, status,
-                   attempts_json, result, error, created_at, updated_at
+                   task_id, task_generation, attempts_json, result, error, created_at, updated_at
             FROM subagents WHERE id = $1
             "#,
         )
@@ -1960,7 +1960,7 @@ impl Spec005GroupRepo {
             RETURNING id, parent_bot_id, child_bot_id, parent_run_id, request_run_id, parent_channel_id,
                       current_run_id, launch_call_id, subagent_type, model, executor_profile,
                       inference_provider, inference_reasoning, description, prompt, status,
-                      attempts_json, result, error, created_at, updated_at
+                      task_id, task_generation, attempts_json, result, error, created_at, updated_at
             "#,
         )
         .bind(subagent_id)
@@ -2012,7 +2012,7 @@ impl Spec005GroupRepo {
         let secs = stale_after_secs.max(0) as f64;
         let rows = sqlx::query(
             r#"
-            SELECT id, parent_bot_id, parent_channel_id, attempts_json
+            SELECT id, parent_bot_id, parent_channel_id, task_id, task_generation, attempts_json
             FROM subagents s
             WHERE s.status = 'running'
               AND s.updated_at <= now() - make_interval(secs => $1)
@@ -2037,6 +2037,8 @@ impl Spec005GroupRepo {
             let sid: Uuid = r.try_get("id")?;
             let parent_bot_id: Uuid = r.try_get("parent_bot_id")?;
             let parent_channel_id: Option<Uuid> = r.try_get("parent_channel_id")?;
+            let task_id: Option<Uuid> = r.try_get("task_id")?;
+            let task_generation: Option<i64> = r.try_get("task_generation")?;
             let mut attempts: Vec<Value> = r
                 .try_get::<Value, _>("attempts_json")?
                 .as_array()
@@ -2065,10 +2067,15 @@ impl Spec005GroupRepo {
                         "kind": "subagent_run",
                         "subagentId": sid,
                         "parentBotId": parent_bot_id,
+                        "taskId": task_id,
+                        "taskGeneration": task_generation,
                         "attempt": next_attempt,
                     }),
                 );
-                wake_job.dedupe_key = Some(format!("subagent-run:{sid}:{next_attempt}"));
+                wake_job.dedupe_key = Some(format!(
+                    "subagent-run:{sid}:g{}:a{next_attempt}",
+                    task_generation.unwrap_or(1)
+                ));
                 let _ = JobQueueRepo::enqueue_in_tx(&mut tx, &wake_job).await?;
 
                 EventLogRepo::append_in_tx(
@@ -2078,6 +2085,7 @@ impl Spec005GroupRepo {
                         entity_id: Some(sid.to_string()),
                         payload: json!({
                             "subagentId": sid,
+                            "taskId": task_id,
                             "parentBotId": parent_bot_id,
                             "parentChannelId": parent_channel_id,
                             "attempt": next_attempt,
@@ -2087,12 +2095,71 @@ impl Spec005GroupRepo {
                 .await?;
                 retried += 1;
             } else {
+                let fail_reason = "orphaned after crash recovery attempts exhausted";
                 sqlx::query(
-                    "UPDATE subagents SET status = 'failed', current_run_id = NULL, error = 'orphaned after crash recovery attempts exhausted', updated_at = now() WHERE id = $1",
+                    "UPDATE subagents SET status = 'failed', current_run_id = NULL, error = $2, updated_at = now() WHERE id = $1",
                 )
                 .bind(sid)
+                .bind(fail_reason)
                 .execute(&mut *tx)
                 .await?;
+
+                // Sync linked user-facing bot_task and emit bot_task.updated (Spec 023 §2.3.2)
+                if let Some(tid) = task_id {
+                    let updated_task_row = sqlx::query(
+                        r#"
+                        UPDATE bot_tasks
+                        SET status = 'failed',
+                            last_error = $2,
+                            completed_at = COALESCE(completed_at, now()),
+                            updated_at = now()
+                        WHERE id = $1
+                          AND status NOT IN ('completed', 'cancelled')
+                          AND ($3::bigint IS NULL OR generation = $3)
+                        RETURNING id, bot_id, owner_user_id, ownership_epoch, origin_channel_id,
+                                  origin_message_id, assignment_no, generation, delivery_mode,
+                                  viewed_generation, result_ref, active_subagent_id, latest_run_id,
+                                  title, status, workspace_subdir, result_summary, last_error,
+                                  created_at, updated_at, completed_at
+                        "#,
+                    )
+                    .bind(tid)
+                    .bind(fail_reason)
+                    .bind(task_generation)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(tr) = updated_task_row {
+                        let task = crate::repos::spec023_tasks_side_chats::row_to_bot_task(&tr)?;
+                        crate::repos::spec023_tasks_side_chats::emit_bot_task_updated_in_tx(
+                            &mut tx, &task,
+                        )
+                        .await?;
+                    }
+                }
+
+                // Enqueue deduplicated terminal failure completion wake so parent / user is always notified
+                if let Some(ch_id) = parent_channel_id {
+                    let gen_tag = task_generation.unwrap_or(1);
+                    let mut wake_job = EnqueueJob::new(
+                        JobQueueName::BotWake,
+                        json!({
+                            "kind": "subagent_completion",
+                            "subagentId": sid,
+                            "botId": parent_bot_id,
+                            "parentBotId": parent_bot_id,
+                            "channelId": ch_id,
+                            "taskId": task_id,
+                            "taskGeneration": task_generation,
+                            "status": "failed",
+                            "error": fail_reason,
+                        }),
+                    );
+                    wake_job.dedupe_key = Some(format!(
+                        "subagent-completion:{sid}:g{gen_tag}:orphan-failed"
+                    ));
+                    let _ = JobQueueRepo::enqueue_in_tx(&mut tx, &wake_job).await?;
+                }
+
                 EventLogRepo::append_in_tx(
                     &mut tx,
                     &NewEvent {
@@ -2100,6 +2167,7 @@ impl Spec005GroupRepo {
                         entity_id: Some(sid.to_string()),
                         payload: json!({
                             "subagentId": sid,
+                            "taskId": task_id,
                             "parentBotId": parent_bot_id,
                             "parentChannelId": parent_channel_id,
                             "status": "failed",
@@ -2457,7 +2525,7 @@ fn row_to_group_goal(r: &sqlx::postgres::PgRow) -> Result<GroupGoal, DbError> {
     })
 }
 
-fn row_to_subagent(r: &sqlx::postgres::PgRow) -> Result<Subagent, DbError> {
+pub(crate) fn row_to_subagent(r: &sqlx::postgres::PgRow) -> Result<Subagent, DbError> {
     Ok(Subagent {
         id: r.try_get("id")?,
         parent_bot_id: r.try_get("parent_bot_id")?,
@@ -2475,6 +2543,8 @@ fn row_to_subagent(r: &sqlx::postgres::PgRow) -> Result<Subagent, DbError> {
         description: r.try_get("description")?,
         prompt: r.try_get("prompt")?,
         status: r.try_get("status")?,
+        task_id: r.try_get("task_id").ok().flatten(),
+        task_generation: r.try_get("task_generation").ok().flatten(),
         attempts_json: r.try_get("attempts_json")?,
         result: r.try_get("result")?,
         error: r.try_get("error")?,

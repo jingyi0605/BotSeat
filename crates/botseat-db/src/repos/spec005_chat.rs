@@ -17,6 +17,7 @@ use botseat_core::error::CoreError;
 use botseat_core::event_topics;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{Channel, ChannelMessage, ContextSession, EnqueueJob, NewEvent};
+use botseat_core::subagent::normalize_side_chat_title;
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -555,6 +556,7 @@ impl Spec005ChatRepo {
             LEFT JOIN channel_members cm ON cm.channel_id = c.id
             LEFT JOIN bots b ON b.id = cm.bot_id
             WHERE c.archived_at IS NULL
+              AND c.kind <> 'bot_side_chat'
               AND (b.owner_user_id = $1 OR c.metadata->>'ownerUserId' = $1)
             ORDER BY c.updated_at DESC
             "#,
@@ -609,6 +611,38 @@ impl Spec005ChatRepo {
         .await?;
 
         if !bot_rows.is_empty() {
+            if channel.kind == ChannelKind::BotSideChat {
+                if channel.archived_at.is_some()
+                    || channel
+                        .metadata
+                        .get("sideChat")
+                        .and_then(|v| v.get("deletingAt"))
+                        .and_then(Value::as_str)
+                        .is_some()
+                {
+                    return Err(DbError::Core(CoreError::not_found(
+                        "side_chat_not_found",
+                        "Temporary session is not available",
+                    )));
+                }
+                let sc_epoch = channel
+                    .metadata
+                    .get("sideChat")
+                    .and_then(|v| v.get("ownershipEpoch"))
+                    .and_then(Value::as_i64)
+                    .map(|v| v as i32);
+                if let Some(ep) = sc_epoch {
+                    for r in &bot_rows {
+                        let bot_epoch: i32 = r.try_get("ownership_epoch")?;
+                        if ep != bot_epoch {
+                            return Err(DbError::Core(CoreError::forbidden(
+                                "ownership_epoch_stale",
+                                "Temporary session belongs to a previous ownership epoch",
+                            )));
+                        }
+                    }
+                }
+            }
             for r in &bot_rows {
                 let bot_owner: String = r.try_get("owner_user_id")?;
                 let bot_epoch: i32 = r.try_get("ownership_epoch")?;
@@ -651,6 +685,7 @@ impl Spec005ChatRepo {
                    client_id_scope, content, metadata, created_at, updated_at
             FROM channel_messages
             WHERE channel_id = $1
+              AND COALESCE(metadata->>'kind', '') <> 'task_anchor'
               AND ($2::bigint IS NULL OR sequence < $2)
             ORDER BY sequence DESC
             LIMIT $3
@@ -1200,6 +1235,11 @@ impl Spec005ChatRepo {
         .await?;
         let msg = row_to_message(&row)?;
 
+        let channel_kind: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM channels WHERE id = $1")
+                .bind(channel_id)
+                .fetch_optional(&mut *tx)
+                .await?;
         EventLogRepo::append_in_tx(
             &mut tx,
             &NewEvent {
@@ -1207,6 +1247,7 @@ impl Spec005ChatRepo {
                 entity_id: Some(channel_id.to_string()),
                 payload: json!({
                     "channelId": channel_id,
+                    "channelKind": channel_kind,
                     "messageId": msg.id,
                     "sequence": msg.sequence,
                     "senderKind": msg.sender_kind,
@@ -1237,6 +1278,32 @@ impl Spec005ChatRepo {
     ) -> Result<SendMessageResult, DbError> {
         let mut tx = self.pool.begin().await?;
         lock_channel_in_tx(&mut tx, channel_id).await?;
+
+        // Fence writes to archived or deleting temporary sessions before touching messages
+        let ch_info = sqlx::query(
+            "SELECT kind, name, metadata, archived_at FROM channels WHERE id = $1 FOR UPDATE",
+        )
+        .bind(channel_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let ch_kind = ch_info
+            .as_ref()
+            .and_then(|r| r.try_get::<String, _>("kind").ok());
+        if let Some(ref ch_row) = ch_info {
+            let archived_at: Option<chrono::DateTime<Utc>> = ch_row.try_get("archived_at")?;
+            let meta: Value = ch_row.try_get("metadata")?;
+            let deleting = meta
+                .get("sideChat")
+                .and_then(|v| v.get("deletingAt"))
+                .and_then(Value::as_str)
+                .is_some();
+            if archived_at.is_some() || deleting {
+                return Err(DbError::Core(CoreError::conflict(
+                    "channel_not_writable",
+                    "Channel is archived or being deleted",
+                )));
+            }
+        }
 
         // Inside-lock idempotency re-check (`Spec 005` §6.2)
         if let Some(cid) = client_id
@@ -1306,6 +1373,12 @@ impl Spec005ChatRepo {
         let msg = row_to_message(&row)?;
         super::LibraryRepo::index_group_files_in_tx(&mut tx, &msg).await?;
 
+        let delivery_mode = msg
+            .metadata
+            .get("deliveryMode")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
         EventLogRepo::append_in_tx(
             &mut tx,
             &NewEvent {
@@ -1313,6 +1386,7 @@ impl Spec005ChatRepo {
                 entity_id: Some(channel_id.to_string()),
                 payload: json!({
                     "channelId": channel_id,
+                    "channelKind": ch_kind.as_deref(),
                     "messageId": msg.id,
                     "sequence": msg.sequence,
                     "senderKind": msg.sender_kind,
@@ -1323,43 +1397,107 @@ impl Spec005ChatRepo {
         )
         .await?;
 
-        // For `bot_dm` channels, atomically enqueue a `BotWake` (`kind = "user_turn"`) job in the same transaction (`P1-8` / `P1-9`)
-        let ch_info = sqlx::query("SELECT kind, metadata FROM channels WHERE id = $1")
-            .bind(channel_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if let Some(ch_row) = ch_info
-            && ch_row.try_get::<String, _>("kind")? == "bot_dm"
-        {
-            let ch_meta: Value = ch_row.try_get("metadata")?;
-            let meta_bot = ch_meta
-                .get("botId")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok());
-            let dm_bot_id = match meta_bot {
-                Some(bid) => Some(bid),
-                None => {
-                    sqlx::query_scalar::<_, Uuid>(
-                        "SELECT bot_id FROM channel_members WHERE channel_id = $1 ORDER BY ordinal ASC LIMIT 1",
-                    )
-                    .bind(channel_id)
-                    .fetch_optional(&mut *tx)
-                    .await?
+        // For `bot_dm` and `bot_side_chat` channels, atomically enqueue a `BotWake` (`kind = "user_turn"`)
+        // job in the same transaction (`P1-8` / `P1-9` / Spec 023).
+        if let Some(ch_row) = ch_info {
+            let kind_str: String = ch_row.try_get("kind")?;
+            if kind_str == "bot_dm" || kind_str == "bot_side_chat" {
+                let mut ch_meta: Value = ch_row.try_get("metadata")?;
+                let meta_bot = ch_meta
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .or_else(|| {
+                        ch_meta
+                            .get("sideChat")
+                            .and_then(|v| v.get("botId"))
+                            .and_then(Value::as_str)
+                            .and_then(|s| Uuid::parse_str(s).ok())
+                    });
+                let dm_bot_id = match meta_bot {
+                    Some(bid) => Some(bid),
+                    None => {
+                        sqlx::query_scalar::<_, Uuid>(
+                            "SELECT bot_id FROM channel_members WHERE channel_id = $1 ORDER BY ordinal ASC LIMIT 1",
+                        )
+                        .bind(channel_id)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                    }
+                };
+
+                // Auto-title an unnamed temporary session from its first user message unless explicitly renamed.
+                if kind_str == "bot_side_chat" {
+                    let current_name: Option<String> = ch_row.try_get("name")?;
+                    let user_renamed = ch_meta
+                        .get("sideChat")
+                        .and_then(|v| v.get("userRenamed"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let needs_auto_title = !user_renamed
+                        && matches!(
+                            current_name.as_deref().map(str::trim),
+                            None | Some("") | Some("临时会话") | Some("Temporary Session")
+                        )
+                        && !content.trim().is_empty();
+                    if needs_auto_title {
+                        let auto_title = normalize_side_chat_title(content);
+                        if let Some(sc) = ch_meta.get_mut("sideChat").and_then(Value::as_object_mut)
+                        {
+                            sc.insert("autoTitled".to_owned(), Value::Bool(true));
+                        }
+                        sqlx::query(
+                            "UPDATE channels SET name = $2, metadata = $3, updated_at = now() WHERE id = $1",
+                        )
+                        .bind(channel_id)
+                        .bind(&auto_title)
+                        .bind(&ch_meta)
+                        .execute(&mut *tx)
+                        .await?;
+                        if let Some(bot_id) = dm_bot_id {
+                            let is_open = ch_meta
+                                .get("sideChat")
+                                .and_then(|v| v.get("isOpen"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true);
+                            EventLogRepo::append_in_tx(
+                                &mut tx,
+                                &NewEvent {
+                                    topic: event_topics::SIDE_CHAT_UPDATED.to_owned(),
+                                    entity_id: Some(channel_id.to_string()),
+                                    payload: json!({
+                                        "botId": bot_id,
+                                        "channelId": channel_id,
+                                        "name": auto_title,
+                                        "isOpen": is_open,
+                                    }),
+                                },
+                            )
+                            .await?;
+                        }
+                    } else {
+                        sqlx::query("UPDATE channels SET updated_at = now() WHERE id = $1")
+                            .bind(channel_id)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
                 }
-            };
-            if let Some(bot_id) = dm_bot_id {
-                let mut wake_job = EnqueueJob::new(
-                    JobQueueName::BotWake,
-                    json!({
+
+                if let Some(bot_id) = dm_bot_id {
+                    let mut wake_payload = json!({
                         "kind": "user_turn",
                         "channelId": channel_id,
                         "messageId": msg.id,
                         "botId": bot_id,
                         "rootMessageId": root_message_id,
-                    }),
-                );
-                wake_job.dedupe_key = Some(format!("user-turn:{}", msg.id));
-                let _ = JobQueueRepo::enqueue_in_tx(&mut tx, &wake_job).await?;
+                    });
+                    if let Some(dm) = delivery_mode.as_deref() {
+                        wake_payload["deliveryMode"] = json!(dm);
+                    }
+                    let mut wake_job = EnqueueJob::new(JobQueueName::BotWake, wake_payload);
+                    wake_job.dedupe_key = Some(format!("user-turn:{}", msg.id));
+                    let _ = JobQueueRepo::enqueue_in_tx(&mut tx, &wake_job).await?;
+                }
             }
         }
 
@@ -2085,6 +2223,11 @@ impl Spec005ChatRepo {
             enqueue_bot_message_push_in_tx(tx, channel_id, bot_id, source_run_id, &msg).await?;
         }
 
+        let channel_kind: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM channels WHERE id = $1")
+                .bind(channel_id)
+                .fetch_optional(&mut **tx)
+                .await?;
         EventLogRepo::append_in_tx(
             tx,
             &NewEvent {
@@ -2092,6 +2235,7 @@ impl Spec005ChatRepo {
                 entity_id: Some(channel_id.to_string()),
                 payload: json!({
                     "channelId": channel_id,
+                    "channelKind": channel_kind,
                     "messageId": msg.id,
                     "sequence": msg.sequence,
                     "senderKind": msg.sender_kind,

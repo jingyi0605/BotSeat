@@ -88,6 +88,10 @@ pub struct ReplayTurnEntry {
     /// without mutating the frozen replay prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through_channel_seq: Option<i64>,
+    /// Optional run ID that produced this replayed turn so Layer 3 `<recent_channel_updates>`
+    /// never duplicates assistant replies already present in `modelReplayLog`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// Strongly-typed view of the Spec 004.2 fields stored inside `context_sessions.prompt_snapshot`
@@ -566,6 +570,7 @@ mod tests {
             find_tools_delivered: BTreeMap::new(),
             sections_delivered: delivered,
             through_channel_seq: Some(1),
+            run_id: None,
         });
         assert!(decide_automation_status_delta(&state, 1, std::slice::from_ref(&item)).is_none());
 
@@ -590,6 +595,7 @@ mod tests {
             find_tools_delivered: BTreeMap::new(),
             sections_delivered: turn1_sec,
             through_channel_seq: Some(1),
+            run_id: None,
         });
         assert!(slide_state.is_section_visible_in_context(
             1,
@@ -605,6 +611,7 @@ mod tests {
                 find_tools_delivered: BTreeMap::new(),
                 sections_delivered: BTreeMap::new(),
                 through_channel_seq: Some((i + 2) as i64),
+                run_id: None,
             });
         }
         slide_state.prune_replay_for_epoch(1);

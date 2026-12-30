@@ -3,6 +3,36 @@
 use serde::{Deserialize, Serialize};
 
 pub const MAX_SUBAGENT_TITLE_CHARS: usize = 80;
+pub const MAX_TASK_RESULT_SUMMARY_CHARS: usize = 4000;
+pub const MAX_SIDE_CHAT_AUTO_TITLE_CHARS: usize = 32;
+
+/// Deterministically truncate any UTF-8 string on a valid Unicode scalar boundary (`char`),
+/// appending `"..."` when truncated so multi-byte characters are never corrupted.
+pub fn truncate_utf8_chars(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = input.chars().count();
+    if count <= max_chars {
+        return input.to_owned();
+    }
+    if max_chars <= 3 {
+        return input.chars().take(max_chars).collect();
+    }
+    let mut out: String = input.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// Derive a compact single-line temporary session title from an initial message.
+pub fn normalize_side_chat_title(raw: &str) -> String {
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = single_line.trim();
+    if trimmed.is_empty() {
+        return "临时会话".to_owned();
+    }
+    truncate_utf8_chars(trimmed, MAX_SIDE_CHAT_AUTO_TITLE_CHARS)
+}
 
 /// Tools unconditionally restricted to parent bots (never exposed to ANY subagent).
 pub const BASE_PARENT_ONLY_TOOLS: &[&str] = &[
@@ -271,6 +301,13 @@ mod tests {
 
         let title = normalize_subagent_title(None, &"x".repeat(120));
         assert_eq!(title.chars().count(), MAX_SUBAGENT_TITLE_CHARS);
+
+        assert_eq!(truncate_utf8_chars("调研三家竞品最新报价", 5), "调研...");
+        assert_eq!(truncate_utf8_chars("hello", 10), "hello");
+        assert_eq!(
+            normalize_side_chat_title("  帮我分析一下\n供应商报价  "),
+            "帮我分析一下 供应商报价"
+        );
 
         // Spec 004.3: Verify all 7 newly wired tools respect canonical subagent isolation
         let spec004_3 = &[

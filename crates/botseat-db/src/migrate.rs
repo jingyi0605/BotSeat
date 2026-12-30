@@ -6,8 +6,8 @@ use sqlx::PgPool;
 
 use crate::error::DbError;
 
-/// Canonical count of independent physical PG17 tables (83 Spec 002 + 1 Spec 017 `plugin_storage_bot_grants` + 1 Spec 010.4.1 `routine_credential_grants`).
-pub const EXPECTED_PHYSICAL_TABLE_COUNT: i64 = 85;
+/// Canonical count of independent physical PG17 tables (83 Spec 002 + 1 Spec 017 `plugin_storage_bot_grants` + 1 Spec 010.4.1 `routine_credential_grants` + 2 Spec 023 `bot_tasks` / `subagent_messages`).
+pub const EXPECTED_PHYSICAL_TABLE_COUNT: i64 = 87;
 
 /// Marker tables indicating an unmigrated legacy Prisma database (real PG physical names).
 /// Detects legacy installations even if `_prisma_migrations` has been dropped.

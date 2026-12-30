@@ -350,16 +350,16 @@ fn try_parse_route_object(map: &Map<String, Value>) -> Option<PresentationRoute>
 
 /// Resolve place/route ID references (with bot override fields `notes`/`description`/`icon`)
 /// against the 24h plugin reference index and validate the full `presentation` v1 payload.
-/// Strictly rejects `group` and `external_dm` channels (only `bot_dm` is permitted).
+/// Strictly rejects `group` and `external_dm` channels (only `bot_dm` and `bot_side_chat` are permitted).
 pub fn resolve_and_validate_presentation(
     channel_kind: ChannelKind,
     raw: &Value,
     index: &PlaceReferenceIndex,
 ) -> Result<PresentationPayload, CoreError> {
-    if channel_kind != ChannelKind::BotDm {
+    if !matches!(channel_kind, ChannelKind::BotDm | ChannelKind::BotSideChat) {
         return Err(CoreError::forbidden(
             "presentation_channel_unsupported",
-            "Presentation cards are only supported in direct bot_dm channels",
+            "Presentation cards are only supported in direct bot_dm or bot_side_chat channels",
         ));
     }
 

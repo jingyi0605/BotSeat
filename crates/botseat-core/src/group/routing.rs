@@ -2,7 +2,7 @@
 
 use uuid::Uuid;
 
-use crate::enums::GroupMode;
+use crate::enums::{ChannelKind, GroupMode};
 use crate::error::CoreError;
 use crate::group::coordination::MAX_COORDINATED_MEMBERS;
 
@@ -13,6 +13,8 @@ pub const MAX_RELAY_MEMBERS: usize = 6;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BotLeaseScope {
     Foreground,
+    SideChat(Uuid),
+    Subagent(Uuid),
     Outcome(Uuid),
     OutcomeThread(Uuid),
     Automation(Uuid),
@@ -22,9 +24,21 @@ impl BotLeaseScope {
     pub fn as_scope_key(&self) -> String {
         match self {
             Self::Foreground => "foreground".to_owned(),
+            Self::SideChat(id) => format!("side-chat:{id}"),
+            Self::Subagent(id) => format!("subagent:{id}"),
             Self::Outcome(id) => format!("outcome:{id}"),
             Self::OutcomeThread(id) => format!("outcome-thread:{id}"),
             Self::Automation(id) => format!("automation:{id}"),
+        }
+    }
+
+    /// Resolve the session-level foreground lease scope for a channel.
+    /// Primary DM (`bot_dm`) preserves the canonical `"foreground"` lease key;
+    /// temporary sessions (`bot_side_chat`) use an independent `"side-chat:{channel_id}"` scope.
+    pub fn for_channel(kind: ChannelKind, channel_id: Uuid) -> Self {
+        match kind {
+            ChannelKind::BotSideChat => Self::SideChat(channel_id),
+            _ => Self::Foreground,
         }
     }
 }
@@ -134,6 +148,22 @@ mod tests {
         assert!(validate_group_member_count(GroupMode::Coordinated, 25).is_err());
 
         assert_eq!(BotLeaseScope::Foreground.as_scope_key(), "foreground");
+        assert_eq!(
+            BotLeaseScope::SideChat(id1).as_scope_key(),
+            format!("side-chat:{id1}")
+        );
+        assert_eq!(
+            BotLeaseScope::Subagent(id2).as_scope_key(),
+            format!("subagent:{id2}")
+        );
+        assert_eq!(
+            BotLeaseScope::for_channel(ChannelKind::BotDm, id1),
+            BotLeaseScope::Foreground
+        );
+        assert_eq!(
+            BotLeaseScope::for_channel(ChannelKind::BotSideChat, id1),
+            BotLeaseScope::SideChat(id1)
+        );
         assert!(
             BotLeaseScope::Outcome(id1)
                 .as_scope_key()
