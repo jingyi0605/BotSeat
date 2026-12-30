@@ -14,6 +14,7 @@ on:
       - "apps/desktop/package.json"
       - "apps/mobile/pubspec.yaml"
       - "services/pi-model-bridge/package.json"
+      - "services/push-relay/**"
       - "deploy/compose.yaml"
       - "engine-assets/**"
       - "THIRD-PARTY-NOTICES"
@@ -123,8 +124,34 @@ jobs:
       - name: Run ephemeral PG17 integration tests
         run: bash scripts/test-db.sh -p botseat-db --all-targets -- --test-threads=1
 
+  push-relay:
+    needs: source
+    if: >-
+      ${{ !cancelled() && (needs.source.result == 'skipped' ||
+      (needs.source.result == 'success' && needs.source.outputs.reused != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: services/push-relay
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Type check
+        run: bun run typecheck
+
+      - name: Test
+        run: bun run test
+
   checks:
-    needs: [source, quality]
+    needs: [source, quality, push-relay]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -132,5 +159,5 @@ jobs:
       - name: Require complete validation
         env:
           REUSED: ${{ needs.source.result == 'success' && needs.source.outputs.reused == 'true' }}
-          VALIDATED: ${{ needs.quality.result == 'success' }}
+          VALIDATED: ${{ needs.quality.result == 'success' && needs.push-relay.result == 'success' }}
         run: '[[ "$REUSED" == true || "$VALIDATED" == true ]]'

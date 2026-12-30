@@ -74,8 +74,8 @@
 
 ## 阶段 2：官方推送中继（Cloudflare Worker）
 
-- [ ] 2.1 实现中继 Worker
-  - 状态：TODO
+- [x] 2.1 实现中继 Worker
+  - 状态：DONE
   - 这一步到底做什么：新增 `services/push-relay/`（TypeScript + `wrangler`），实现 `GET /v1/terms`、`/terms`、`/privacy`、`POST /v1/instances`、`POST /v1/push`、`GET /v1/health`；含带协议版本的无状态实例凭证、`MIN_TERMS_VERSION` 门槛、封禁列表、来源地址与实例两级限流、APNs topic 白名单、4096 字节上限、上游结果映射；`TokenCache` Durable Object 缓存 APNs JWT（50 分钟）与 FCM OAuth 令牌（WebCrypto RS256 换取）；关闭子请求 URL 追踪，日志不含令牌与密文。`wrangler.jsonc` 不写 `account_id`，密钥只经 `wrangler secret` 注入。CI 增加中继的类型检查与单测。
   - 做完你能看到什么：用 Vitest（`@cloudflare/vitest-pool-workers`）和模拟上游，能完整跑通协议查询、注册、投递、失效令牌、限流、封禁、协议过期。
   - 先依赖什么：1.2
@@ -97,7 +97,7 @@
   - 对应设计：`design.md` §2.3.7、§2.3.8、§3.2.4、§3.3.1～§3.3.4、§7.1
 
 - [ ] 2.2 起草官方推送服务协议与隐私说明
-  - 状态：TODO
+  - 状态：IN_REVIEW
   - 这一步到底做什么：起草中英文《BotSeat 官方推送服务协议》与《隐私说明》（中继会接触的数据、不会接触的数据、Cloudflare/Apple/Google 第三方、免费且无可用性承诺、滥用封禁、可随时关闭与停止服务的通知方式），以及客户端开启弹窗使用的协议摘要；放入 Worker 的 `/terms`、`/privacy` 与 `GET /v1/terms`。
   - 做完你能看到什么：开启弹窗与网页都能看到一致的协议内容和版本号。
   - 先依赖什么：2.1
