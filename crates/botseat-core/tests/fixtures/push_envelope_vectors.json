@@ -1,0 +1,42 @@
+{
+  "description": "BotSeat push envelope v1 test vectors. AES-256-GCM, enc = base64url_nopad(nonce[12] || ciphertext || tag[16]), AAD = \"botseat-push-v1:\" || scope || \":\" || keyVersion. Decrypting `enc` with `keyBase64` must yield JSON equal to `plain`.",
+  "vectors": [
+    {
+      "aad": "botseat-push-v1:0000000000000000000000000000000000000000000000000000000000000000:1",
+      "enc": "AAAAAAAAAAAAAAAAdZ7D_I8dr59jwcdROhaz9LcwJTJP5EIDoura96maf2xsDYPPT5PKZVvjM5q17EVsy2gln1tLZPYl21JHOBlulowOWnOr8WPCteC9o39KL-p_ORT6SMkrL1HKXSfcZfOA5mh9YR492IQpSVYErhOKbRyQalvYTDys4CIXylQUC7JOjqeuxwtiHG8VuZwl7uIYG3p9TueZpdTlPlRiXlZezwhS9BU0xOu_ta2B5ww62uYA3WLx3fr4-UfvbC7QVXZeWJfTc7gpsAQRgTWIf3JkkSAYcqw9lV-p6VBTsfXO71op5skMNp_3Uw",
+      "keyBase64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "keyVersion": 1,
+      "name": "message_ascii",
+      "nonceBase64": "AAAAAAAAAAAAAAAA",
+      "plain": {
+        "body": "Summary ready: 3 findings",
+        "channelId": "0193f2b4-0000-7000-8000-000000000001",
+        "kind": "message",
+        "messageId": "0193f2b4-0000-7000-8000-000000000002",
+        "sentAt": "2026-12-30T08:00:00Z",
+        "title": "Research Bot",
+        "v": 1
+      },
+      "scope": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "aad": "botseat-push-v1:abababababababababababababababababababababababababababababababab:3",
+      "enc": "ABEiM0RVZneImaq7TJM2l-4METYLgyEBINUvg_Mjj2-MRLPcvtKkILHu_FqHIgsNVdnAdSFQKaoXogLaaxyx_OsyFwHn6A0BVILptrt4k8ACYYDgUMTk9YZu-Nx0QX3SRC1q6HY0CpvzeFPBNiWdb5DHImLKnh94YRWcSxU9OsZsbHh5XXjZeljhHu4EmxUREEzoHdke6FHxpe4hjpd6jH-thRTp0Sj7IhwR9BR_kHAqgTuhQAz5zuPxTevHvpOFzBr34wi5l7ogYRC_kL9cga9cYxWqE5P96VqvJZ-QaqtBI1CswRbejAxdXn8bf9NySWElLpfzNZVei8yrvgAQdLqOYqz2NkB8QgWENa0E_Ut3H0SdOYV9eaEJZZz7ulbf-0NuYYi8gVi4is9dtDOgp6BPe6RrZWFiPxZZ0VLFH0m2IkCBHQh--Q",
+      "keyBase64": "//79/Pv6+fj39vX08/Lx8O/u7ezr6uno5+bl5OPi4eA=",
+      "keyVersion": 3,
+      "name": "decision_unicode",
+      "nonceBase64": "ABEiM0RVZneImaq7",
+      "plain": {
+        "body": "需要你确认：是否发布这篇文章？",
+        "channelId": "0193f2b4-0000-7000-8000-000000000010",
+        "decisionId": "0193f2b4-0000-7000-8000-000000000012",
+        "kind": "decision",
+        "sentAt": "2026-12-30T09:30:00+08:00",
+        "threadId": "0193f2b4-0000-7000-8000-000000000011",
+        "title": "写作助手 ✍️",
+        "v": 1
+      },
+      "scope": "abababababababababababababababababababababababababababababababab"
+    }
+  ]
+}

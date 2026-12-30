@@ -580,6 +580,8 @@ dependencies = [
 name = "botseat-core"
 version = "0.1.0-beta.8"
 dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
  "botseat-hub-protocol",
  "chrono",
  "hex",

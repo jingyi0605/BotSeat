@@ -30,8 +30,8 @@
 
 ## 阶段 1：公共契约
 
-- [ ] 1.1 在 `botseat-core` 定义推送契约与加密信封
-  - 状态：TODO
+- [x] 1.1 在 `botseat-core` 定义推送契约与加密信封
+  - 状态：DONE
   - 这一步到底做什么：新增中继协议结构（含协议版本信息 `RelayTermsInfo`）、通道枚举 `PushProvider`、路由枚举 `PushRouteMode { LocalOnly, Relay, Direct }`、`SettingsNamespace::PushRoute`，以及 AES-256-GCM 信封的加密、解密与截断函数，并产出给 Swift / Kotlin / TypeScript 复用的测试向量。
   - 做完你能看到什么：服务端、中继、移动端有同一份协议与信封定义，Rust 单测能证明加解密、AAD 绑定和长度上限正确。
   - 先依赖什么：无
@@ -54,8 +54,8 @@
 
 ### 阶段检查
 
-- [ ] 1.2 阶段 1 检查
-  - 状态：TODO
+- [x] 1.2 阶段 1 检查
+  - 状态：DONE
   - 这一步到底做什么：确认契约稳定、依赖分层正确（`botseat-core` 无网络/数据库依赖），再进入中继与服务端开发。
   - 做完你能看到什么：后续阶段可以并行开发中继、服务端与移动端。
   - 先依赖什么：1.1

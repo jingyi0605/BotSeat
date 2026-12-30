@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+aes-gcm = { workspace = true }
+base64 = { workspace = true }
 botseat-hub-protocol = { workspace = true }
 chrono = { workspace = true }
 hex = { workspace = true }
