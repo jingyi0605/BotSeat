@@ -473,6 +473,28 @@ describe("OutcomeGoMigrateWizard", () => {
     expect(bridge.localMigrateStart).not.toHaveBeenCalled();
   });
 
+  it("replace mode maps structured workspace_read_only API errors to localized guidance", async () => {
+    const bridge = createMockBridge();
+    const apiErr = Object.assign(new Error("Target workspace is read-only"), {
+      code: "workspace_read_only",
+    });
+    const prepareReplace = vi.fn().mockRejectedValue(apiErr);
+    render(
+      <OutcomeGoMigrateWizard
+        locale="zh-CN"
+        bridge={bridge}
+        embedded
+        targetUrl="http://10.255.0.46:8787"
+        prepareReplace={prepareReplace}
+      />,
+    );
+    await screen.findByTestId("migrate-instance-botseat");
+    fireEvent.change(screen.getByTestId("migrate-replace-confirm"), { target: { value: "替换" } });
+    fireEvent.click(screen.getByRole("button", { name: "清除并导入" }));
+    await screen.findByText(/目标工作区为只读.*\/workspace/);
+    expect(bridge.localMigrateStart).not.toHaveBeenCalled();
+  });
+
   it("starts SSH key path empty and distinguishes empty scan results from unscanned state", async () => {
     const bridge = createMockBridge({
       localMigrateDiscoverSsh: vi.fn().mockResolvedValue({

@@ -1402,6 +1402,7 @@ export const ZH_CN = {
   setupCodeInvalid: "初始化码无效或已过期，请在目标服务器上重新生成。",
   setupSecureTransport: "请通过 HTTPS 或本机回环隧道连接，以初始化此服务器。",
   setupWorkspaceReadOnly: "目标工作区为只读。请开放写入或关闭工作区文件迁移，然后重新获取初始化码。",
+  migrateReplaceWorkspaceReadOnly: "目标工作区为只读。请将目标服务器的 /workspace 挂载改为可写后重试，或关闭“迁移工作区文件”。",
   setupStorageConflict: "请检查目标目录权限和文件冲突后重试。",
   setupMigrationHint: "从 OutcomeGo 迁移后，使用原账号登录。",
   entryMigrateExistingData: "迁移已有数据",

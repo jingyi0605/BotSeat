@@ -397,7 +397,18 @@ export function OutcomeGoMigrateWizard({
       try {
         uploadTicket = await prepareReplace(copyWorkspace);
       } catch (err) {
-        setSettingsError(formatDesktopError(err));
+        const apiCode =
+          err && typeof err === "object" && typeof (err as { code?: unknown }).code === "string"
+            ? (err as { code: string }).code
+            : "";
+        const replaceMessages: Record<string, AppMessageKey> = {
+          workspace_read_only: "migrateReplaceWorkspaceReadOnly",
+          owner_required: "migrateReplaceOwnerRequired",
+          server_busy: "migrateReplaceServerBusy",
+          migration_storage: "setupStorageConflict",
+        };
+        const mappedKey = apiCode ? replaceMessages[apiCode] : undefined;
+        setSettingsError(mappedKey ? t(mappedKey) : formatDesktopError(err));
         setPreparing(false);
         onBusyChange?.(false);
         return;
