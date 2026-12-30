@@ -11,6 +11,7 @@ import {
   useAccountMenuUpdate,
 } from "../features/updates/desktopUpdate";
 import { UpdatesSection } from "../features/settings/UpdatesSection";
+import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import type { DesktopUpdateSnapshot, HostBridge } from "../lib/host-bridge";
 
 const snapshot = (extra: Partial<DesktopUpdateSnapshot> = {}): DesktopUpdateSnapshot => ({
@@ -42,10 +43,16 @@ function fakeBridge(initial: DesktopUpdateSnapshot) {
         listeners.delete(cb);
       };
     }),
-    desktopUpdateCheck: vi.fn(async () => {
-      current = snapshot({ status: "available", latestVersion: "0.1.0-beta.7" });
+    desktopUpdateCheck: vi.fn(async (trackOverride?: "stable" | "beta") => {
+      const track = trackOverride ?? current.track;
+      current = snapshot({ status: "available", latestVersion: "0.1.0-beta.7", track });
       notify(current);
-      return { currentVersion: "0.1.0-beta.6", track: "beta", available: true, notesTruncated: false };
+      return { currentVersion: "0.1.0-beta.6", track, available: true, notesTruncated: false };
+    }),
+    desktopUpdateSetTrack: vi.fn(async (track: "stable" | "beta") => {
+      current = { ...current, track };
+      notify(current);
+      return track;
     }),
     desktopUpdateDownload: vi.fn().mockResolvedValue("0.1.0-beta.7"),
     desktopUpdateInstall: vi.fn().mockResolvedValue(true),
@@ -218,5 +225,35 @@ describe("Settings → Updates desktop row", () => {
     await waitFor(() => expect(row).toHaveTextContent("已是最新版本"));
     fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
     await waitFor(() => expect(bridge.desktopUpdateCheck).toHaveBeenCalledTimes(1));
+  });
+
+  it("reconciles local desktop track with a beta server channel and checks on beta", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    await api.putUpdateChannel("beta");
+    const { bridge } = fakeBridge(
+      snapshot({
+        currentVersion: "0.1.0-beta.8",
+        status: "up-to-date",
+        message: "No published desktop release is available yet.",
+        track: "stable",
+      }),
+    );
+
+    render(
+      <UpdatesSection
+        api={api}
+        bridge={bridge}
+        locale="zh-CN"
+        isHostedWeb={false}
+        isEnterprise={false}
+      />,
+    );
+
+    await waitFor(() => expect(bridge.desktopUpdateSetTrack).toHaveBeenCalledWith("beta"));
+    expect(screen.getByRole("button", { name: "开发版" })).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    await waitFor(() => expect(bridge.desktopUpdateCheck).toHaveBeenCalledWith("beta"));
+    expect(await screen.findByText("桌面端 0.1.0-beta.7 可用")).toBeVisible();
   });
 });
