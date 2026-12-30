@@ -16,6 +16,7 @@ import { renderReleaseCompose } from "./render-release-compose.mjs";
 import { RELEASE_TAG_PLACEHOLDER, stampInstaller } from "./stamp-installers.mjs";
 import { checkVersions, readRootVersion, setVersion } from "./version.mjs";
 import { copySources, extractStageRecipe, imageInputs } from "./image-inputs.mjs";
+import { cacheGroupKey, selectCachesToPrune } from "./prune-actions-caches.mjs";
 import { mkdirSync, writeFileSync } from "node:fs";
 import {
   componentIds,
@@ -524,4 +525,70 @@ test("release workflows enforce unified SHA256SUMS.sigstore.json, image reuse, m
   assert.match(warmYml, /CARGO_PROFILE_RELEASE_OPT_LEVEL:\s*"z"/);
   assert.match(warmYml, /CARGO_PROFILE_RELEASE_LTO:\s*"fat"/);
   assert.match(warmYml, /CARGO_PROFILE_RELEASE_CODEGEN_UNITS:\s*"1"/);
+  assert.match(warmYml, /scripts\/release\/prune-actions-caches\.mjs/);
+
+  // Every Swatinem/rust-cache@v2 step across CI and release workflows must restrict saves to
+  // refs/heads/main so PR branches read main caches without crowding out the 10 GiB repo cap.
+  for (const wf of ["ci.yml", "cli-installer.yml", "cli-release.yml", "warm-release-cache.yml"]) {
+    const src = stripComments(readFileSync(join(REPO_ROOT, ".github/workflows", wf), "utf8"));
+    const blocks = src.split("Swatinem/rust-cache@v2").slice(1);
+    assert.ok(blocks.length > 0, `${wf} should use Swatinem/rust-cache@v2`);
+    for (const block of blocks) {
+      const nextStepIdx = block.search(/\n\s+-\s+(?:name|uses|run):/);
+      const stepBody = nextStepIdx === -1 ? block : block.slice(0, nextStepIdx);
+      assert.match(
+        stepBody,
+        /save-if:\s*\$\{\{\s*github\.ref\s*==\s*'refs\/heads\/main'\s*\}\}/,
+        `${wf} rust-cache step must restrict saves to refs/heads/main`
+      );
+    }
+  }
+});
+
+test("prune-actions-caches keeps newest main caches per group and prunes non-main, blocked, and superseded entries", () => {
+  assert.equal(
+    cacheGroupKey("v0-rust-release-native-linux-x86_64-Linux-x64-8df2d88f-66d79a30"),
+    "v0-rust-release-native-linux-x86_64-Linux-x64"
+  );
+  assert.equal(
+    cacheGroupKey("v0-rust-release-desktop-macos-Darwin-arm64-1ff70d99-2faefb52"),
+    "v0-rust-release-desktop-macos-Darwin-arm64"
+  );
+  assert.equal(
+    cacheGroupKey("node-cache-macOS-arm64-pnpm-" + "a".repeat(64)),
+    "node-cache-macOS-arm64-pnpm"
+  );
+  assert.equal(
+    cacheGroupKey("gradle-dependencies-v1-8fc075b909b4c57d9a6d2e9902074033"),
+    "gradle-dependencies-v1"
+  );
+  assert.equal(
+    cacheGroupKey("gradle-home-v1|Linux-X64|warm-android[53d3948b4265641ca50521d720097129]-65d092855a3584f51e0efc8ab68766df0b7dda1e"),
+    "gradle-home-v1|Linux-X64|warm-android"
+  );
+
+  const sample = [
+    { id: 1, ref: "refs/heads/main", created_at: "2026-12-28T00:00:00Z", key: "v0-rust-release-native-linux-x86_64-Linux-x64-8df2d88f-11111111" },
+    { id: 2, ref: "refs/heads/main", created_at: "2026-12-30T00:00:00Z", key: "v0-rust-release-native-linux-x86_64-Linux-x64-8df2d88f-22222222" },
+    { id: 3, ref: "refs/heads/main", created_at: "2026-12-30T00:00:00Z", key: "v0-rust-release-native-linux-aarch64-Linux-arm64-113a47d0-22222222" },
+    { id: 4, ref: "refs/heads/main", created_at: "2026-12-29T00:00:00Z", key: "gradle-dependencies-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+    { id: 5, ref: "refs/heads/main", created_at: "2026-12-30T00:00:00Z", key: "gradle-dependencies-v1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+    { id: 6, ref: "refs/pull/64/merge", created_at: "2026-12-30T01:00:00Z", key: "v0-rust-installer-regression-Darwin-x64-4114a031-66d79a30" },
+    { id: 7, ref: "refs/heads/main", created_at: "2026-12-30T01:00:00Z", key: "buildkit-blob-sha256:deadbeef" },
+    { id: 8, ref: "refs/heads/main", created_at: "2026-12-30T01:00:00Z", key: "flutter-linux-stable-3.50.4-x64-abcd" },
+    { id: 9, ref: "refs/heads/main", created_at: "2026-12-30T00:00:00Z", key: "custom-unknown-cache-key" },
+  ];
+
+  const { keep, remove } = selectCachesToPrune(sample);
+  assert.deepEqual(keep.map((c) => c.id).sort((a, b) => a - b), [2, 3, 5, 9]);
+  assert.deepEqual(
+    remove.map((r) => [r.cache.id, r.reason]).sort((a, b) => a[0] - b[0]),
+    [
+      [1, "superseded-key"],
+      [4, "superseded-key"],
+      [6, "non-main-ref"],
+      [7, "blocked-prefix"],
+      [8, "blocked-prefix"],
+    ]
+  );
 });
