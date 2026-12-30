@@ -778,7 +778,7 @@ async fn run_install_inner(
         .or(prior_port)
         .unwrap_or(8787);
 
-    rep.step("Checking the container engine…", "正在检查容器引擎…");
+    rep.step("Checking the runtime engine…", "正在检查运行引擎…");
     let provider = resolve_engine_provider_for_sandbox(
         args.engine,
         sandbox_provider,
