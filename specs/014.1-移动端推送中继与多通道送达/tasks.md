@@ -116,7 +116,7 @@
   - 对应设计：`design.md` §2.3.2、§3.3.1、§8.1
 
 - [ ] 2.3 部署到发布方域名并实测
-  - 状态：IN_PROGRESS（2026-12-30 已用 `wrangler deploy` 部署到发布方 Cloudflare 账号，自定义域名 `push.botseat.cc` 生效，已写入 `RELAY_SECRET`；`/v1/health` 返回 `ok=true`，`/v1/terms`、`/terms`、`/privacy` 可访问，伪造凭证调用 `/v1/push` 返回 `401 invalid_instance`。待写入 `APNS_KEY_P8`/`APNS_KEY_ID`/`APNS_TEAM_ID` 与 `FCM_SERVICE_ACCOUNT_JSON` 后做真实投递验证）
+  - 状态：IN_PROGRESS（2026-12-30 已用 `wrangler deploy` 部署到发布方 Cloudflare 账号，自定义域名 `push.botseat.cc` 生效；已写入 `RELAY_SECRET`、`APNS_KEY_P8`/`APNS_KEY_ID`/`APNS_TEAM_ID`（团队级、Sandbox & Production 的新 APNs 密钥）与 `FCM_SERVICE_ACCOUNT_JSON`（Firebase 项目 `botseat`，已登记 `com.botseat.android` 与 `com.botseat.android.debug`）；`/v1/health` 返回 `apns=true`、`fcm=true`，以伪造设备令牌冒烟测试 APNs 生产/开发环境均返回 `BadDeviceToken`、FCM 返回 `INVALID_ARGUMENT`，证明上游鉴权通过。待真机令牌完成真实送达验证）
   - 这一步到底做什么：在发布方 Cloudflare 账号上创建 Durable Object、注入密钥、把 Worker 绑定到自定义域名 `push.botseat.cc`，用真实 iPhone 与带 GMS 的 Android 各发一条测试推送；确认 §8.2 中限流绑定、Durable Object 免费额度两项待确认项；编写部署与密钥轮换说明。部署是对外操作，执行前需发布方确认。
   - 做完你能看到什么：`https://push.botseat.cc/v1/health` 返回 `apns`、`fcm` 均为 `true`，真机收到中继转发的提醒。
   - 先依赖什么：2.1、2.2
