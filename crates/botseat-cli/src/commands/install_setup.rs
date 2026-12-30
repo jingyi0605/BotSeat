@@ -7,11 +7,13 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::path::Path;
 use std::process::Command as StdCommand;
 use std::time::Duration;
 
 use crate::args::{InstallArgs, SetupArgs};
 use crate::commands::CommandContext;
+use crate::commands::install_report::{InstallReporter, InstallSummary, render_install_guidance};
 use crate::compose::ComposeProject;
 use crate::compose::ports::{
     DEFAULT_VIEWER_PORT_END, DEFAULT_VIEWER_PORT_START, is_port_free, validate_api_port,
@@ -680,6 +682,21 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
     ensure_no_pending_engine_recovery(&ctx.paths)?;
     let _lock = OperationLockGuard::acquire(&ctx.paths, "install")?;
 
+    let mut rep = InstallReporter::open(ctx);
+    match run_install_inner(ctx, args, &mut rep).await {
+        Ok(summary) => {
+            rep.finish();
+            Ok(render_install_guidance(rep.language(), &summary))
+        }
+        Err(err) => Err(rep.fail(err)),
+    }
+}
+
+async fn run_install_inner(
+    ctx: &CommandContext,
+    args: &InstallArgs,
+    rep: &mut InstallReporter,
+) -> CliResult<InstallSummary> {
     let project_name = args.project_name.as_deref().unwrap_or(DEFAULT_PROJECT_NAME);
     validate_project_name(project_name)?;
 
@@ -728,6 +745,20 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
     } else {
         None
     };
+    if let Some(lang) = wizard_answers.as_ref().and_then(|a| a.language) {
+        rep.set_language(lang);
+    }
+    rep.detail(&format!(
+        "target version {version}, repository {repo}, project {project_name}, sandbox {}, reinstall={}",
+        sandbox_provider.as_str(),
+        prior_manifest.is_some()
+    ));
+    if let Some(ans) = &wizard_answers {
+        rep.detail(&format!(
+            "wizard answers: access_mode={:?}, public_url={:?}, api_port={:?}",
+            ans.access_mode, ans.public_url, ans.api_port
+        ));
+    }
 
     let release_base_override = args
         .release_base_url
@@ -747,6 +778,7 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         .or(prior_port)
         .unwrap_or(8787);
 
+    rep.step("Checking the container engine…", "正在检查容器引擎…");
     let provider = resolve_engine_provider_for_sandbox(
         args.engine,
         sandbox_provider,
@@ -757,6 +789,10 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
     )?;
     if provider.kind().is_native() {
         provider.ensure_ready(ctx.runner.as_ref())?;
+        rep.done(
+            "Using the native engine (no containers)",
+            "使用原生引擎运行（不依赖容器）",
+        );
         let host = detect_host_resources(&ctx.paths.root);
         let concurrency = default_worker_concurrency(host.cpu_cores);
         let mut env_map = generate_initial_env(
@@ -818,6 +854,7 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
             resolved.db_mode.as_str().to_owned(),
         );
         apply_sandbox_provider_to_env(&mut env_map, sandbox_provider);
+        rep.register_secrets(&env_map);
         if let Some(ans) = &wizard_answers {
             if let Some(lang) = ans.language {
                 env_map.insert("BOTSEAT_LANGUAGE".to_owned(), lang.as_str().to_owned());
@@ -842,6 +879,10 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
             .as_ref()
             .is_some_and(|m| m.version != version);
         let native_res: CliResult<()> = async {
+            rep.step(
+                "Downloading and verifying the BotSeat daemon…",
+                "正在下载并校验 BotSeat 守护进程…",
+            );
             let _ = ensure_native_daemon_installed(
                 &ctx.paths,
                 repo,
@@ -852,6 +893,8 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
                 &ctx.env,
             )
             .await?;
+            rep.done("BotSeat daemon ready", "BotSeat 守护进程已就绪");
+            rep.step("Preparing the embedded database…", "正在准备内置数据库…");
             let _ = ensure_native_postgres_ready(
                 &ctx.paths,
                 &mut env_map,
@@ -859,7 +902,12 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
                 ctx.runner.as_ref(),
             )
             .await?;
+            rep.done("Embedded database ready", "内置数据库已就绪");
             write_env_file(&ctx.paths.env_file(), &env_map)?;
+            rep.detail(&format!(
+                "wrote {}",
+                ctx.paths.env_file().display()
+            ));
 
             let mut manifest = prior_manifest.clone().unwrap_or_else(|| {
                 InstallationManifest::new(
@@ -874,8 +922,15 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
             manifest.updated_at = chrono::Utc::now().to_rfc3339();
             manifest.write(&ctx.paths.manifest_file())?;
 
+            rep.step("Starting BotSeat…", "正在启动 BotSeat…");
             let _ = start_native_daemon(&ctx.paths, &env_map, &ctx.env)?;
-            let _ = crate::commands::autostart::apply_native_autostart(ctx, true);
+            if let Err(e) = crate::commands::autostart::apply_native_autostart(ctx, true) {
+                rep.detail(&format!("autostart registration skipped: {}", e.message));
+            }
+            rep.step(
+                "Waiting for the service health check (up to 30s)…",
+                "正在等待服务健康检查通过（最长 30 秒）…",
+            );
 
             let token = env_map
                 .get("BOTSEAT_CONTROL_TOKEN")
@@ -900,6 +955,7 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
+            rep.done("Service is healthy", "服务健康检查通过");
             Ok(())
         }
         .await;
@@ -920,10 +976,23 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
             ctx.runner.as_ref(),
             ctx.manage_os_services,
         );
-        return Ok(format!(
-            "Installed BotSeat {version} natively (engine=native, sandbox={}, url={native_access_url}).",
-            sandbox_provider.as_str()
-        ));
+        return Ok(InstallSummary {
+            version,
+            root: ctx.paths.root.clone(),
+            engine: "native".to_owned(),
+            sandbox: sandbox_provider.as_str().to_owned(),
+            project: None,
+            access_url: native_access_url,
+            access_mode: env_map
+                .get("BOTSEAT_ACCESS_MODE")
+                .cloned()
+                .unwrap_or_else(|| "local".to_owned()),
+            api_port: env_map
+                .get("BOTSEAT_API_PORT")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(initial_api_port),
+            log_path: rep.log_path().map(Path::to_path_buf),
+        });
     }
 
     if provider.kind().is_managed()
@@ -939,15 +1008,31 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
             &ctx.env,
             args.allow_unsigned,
         );
+        rep.step(
+            "Downloading the managed container engine (first install only)…",
+            "正在下载托管容器引擎（仅首次安装需要）…",
+        );
         ensure_managed_engine_assets(provider.kind(), &ctx.paths, &asset_cfg).await?;
     }
     provider.ensure_ready(ctx.runner.as_ref())?;
+    {
+        let kind = provider.kind().as_str();
+        rep.done(
+            &format!("Container engine ready ({kind})"),
+            &format!("容器引擎已就绪（{kind}）"),
+        );
+    }
 
     // P1-5: Always download & verify release Compose from compose_url or official GitHub release URLs.
     let compose_urls = match &args.compose_url {
         Some(u) => vec![u.clone()],
         None => compose_release_urls_with_base(repo, &version, release_base_override),
     };
+    rep.step(
+        &format!("Downloading the release manifest for v{version}…"),
+        &format!("正在下载 v{version} 发布清单…"),
+    );
+    rep.detail(&format!("compose sources: {}", compose_urls.join(", ")));
     let compose_bytes = download_with_fallback(&compose_urls, Duration::from_secs(30)).await?;
     let sums = match &args.checksum_url {
         Some(cu) => String::from_utf8_lossy(
@@ -983,6 +1068,21 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         &version,
         args.allow_unsigned,
     )?;
+    if args.allow_unsigned {
+        rep.warn(
+            "Release manifest checksum verified (signature check skipped: --allow-unsigned)",
+            "发布清单校验和已校验（已按 --allow-unsigned 跳过签名校验）",
+        );
+    } else {
+        rep.done(
+            "Release manifest verified (SHA-256 + signature)",
+            "发布清单校验通过（SHA-256 + 签名）",
+        );
+    }
+    rep.detail(&format!(
+        "compose.yaml sha256 {}",
+        sha256_hex(&compose_bytes)
+    ));
     let compose_yaml = String::from_utf8_lossy(&compose_bytes).into_owned();
 
     let host = detect_host_resources(&ctx.paths.root);
@@ -1059,11 +1159,20 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         resolved.db_mode.as_str().to_owned(),
     );
     apply_sandbox_provider_to_env(&mut env_map, sandbox_provider);
+    rep.register_secrets(&env_map);
+    rep.detail(&format!(
+        "host resources: cpu_cores={}, memory_bytes={}, worker_concurrency={concurrency}",
+        host.cpu_cores, host.memory_bytes
+    ));
 
     let apply_res: CliResult<()> = async {
         ensure_dir_0700(&ctx.paths.root)?;
         write_atomic_0600(&ctx.paths.compose_file(), compose_yaml.as_bytes())?;
         write_env_file(&ctx.paths.env_file(), &env_map)?;
+        rep.done(
+            &format!("Configuration written to {}", ctx.paths.root.display()),
+            &format!("配置已写入 {}", ctx.paths.root.display()),
+        );
 
         let mut manifest = prior_manifest.clone().unwrap_or_else(|| {
             InstallationManifest::new(
@@ -1087,6 +1196,7 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
 
         let mut auto_mirror_override: Option<std::path::PathBuf> = None;
         if let Some(prefix) = &args.image_prefix {
+            rep.detail(&format!("image prefix override: {prefix}"));
             let _ = write_compose_image_override(&ctx.paths, &compose_bytes, prefix, &version);
         } else if provider.kind().is_managed() && compose_yaml.contains("ghcr.io/jingyi0605") {
             let fastest =
@@ -1095,6 +1205,7 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
                 && let Ok(ov) =
                     write_compose_image_override(&ctx.paths, &compose_bytes, &fastest, &version)
             {
+                rep.detail(&format!("auto-selected image mirror: {fastest}"));
                 auto_mirror_override = Some(ov);
             }
         }
@@ -1104,13 +1215,23 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         } else {
             "single-container worker"
         };
+        rep.step(
+            "Pulling container images (first install can take several minutes)…",
+            "正在拉取容器镜像（首次安装可能需要数分钟）…",
+        );
         let mut pull = project.pull(provider.as_ref(), ctx.runner.as_ref(), &[])?;
+        rep.command_output("compose pull", &pull);
         if !pull.success()
             && let Some(ov_path) = auto_mirror_override
         {
             // Fall back to canonical registry in compose.yaml if an auto-probed mirror rejects pulls.
+            rep.warn(
+                "Mirror pull failed; retrying from the official registry…",
+                "镜像加速源拉取失败，正在改用官方镜像仓库重试…",
+            );
             let _ = std::fs::remove_file(&ov_path);
             pull = project.pull(provider.as_ref(), ctx.runner.as_ref(), &[])?;
+            rep.command_output("compose pull (official registry)", &pull);
         }
         if !pull.success() {
             return Err(CliError::new(
@@ -1121,7 +1242,10 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
                 ),
             ));
         }
+        rep.done("Container images pulled", "容器镜像拉取完成");
+        rep.step("Starting service containers…", "正在启动服务容器…");
         let up = project.up(provider.as_ref(), ctx.runner.as_ref())?;
+        rep.command_output("compose up", &up);
         if !up.success() {
             return Err(CliError::new(
                 DeployErrorCode::StackStartFailed,
@@ -1129,6 +1253,11 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
             ));
         }
 
+        rep.done("Containers started", "服务容器已启动");
+        rep.step(
+            "Waiting for the service health check (up to 30s)…",
+            "正在等待服务健康检查通过（最长 30 秒）…",
+        );
         // P1-6: Wait for `/api/v0/health` readiness after starting stack.
         let api_port: u16 = env_map
             .get("BOTSEAT_API_PORT")
@@ -1157,11 +1286,13 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
+        rep.done("Service is healthy", "服务健康检查通过");
         Ok(())
     }
     .await;
 
     if let Err(err) = apply_res {
+        rep.detail("restoring previous configuration after failure");
         // Restore previous configuration cleanly if reinstall failed.
         if let Some(b) = prior_env_bytes {
             let _ = write_atomic_0600(&ctx.paths.env_file(), &b);
@@ -1191,12 +1322,20 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         .cloned()
         .unwrap_or_else(|| format_http_public_url("127.0.0.1", effective_port));
 
-    Ok(format!(
-        "Installed BotSeat {version} into {} (project `{project_name}`, engine `{}`, sandbox `{}`, url `{access_url}`).",
-        ctx.paths.root.display(),
-        provider.kind().as_str(),
-        sandbox_provider.as_str()
-    ))
+    Ok(InstallSummary {
+        version,
+        root: ctx.paths.root.clone(),
+        engine: provider.kind().as_str().to_owned(),
+        sandbox: sandbox_provider.as_str().to_owned(),
+        project: Some(project_name.to_owned()),
+        access_url,
+        access_mode: env_map
+            .get("BOTSEAT_ACCESS_MODE")
+            .cloned()
+            .unwrap_or_else(|| "local".to_owned()),
+        api_port: effective_port,
+        log_path: rep.log_path().map(Path::to_path_buf),
+    })
 }
 
 pub async fn run_setup(ctx: &CommandContext, args: &SetupArgs) -> CliResult<String> {
