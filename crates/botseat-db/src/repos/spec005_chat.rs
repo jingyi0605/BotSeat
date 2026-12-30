@@ -2081,6 +2081,10 @@ impl Spec005ChatRepo {
         .execute(&mut **tx)
         .await?;
 
+        if let Some(bot_id) = sender_bot_id {
+            enqueue_bot_message_push_in_tx(tx, channel_id, bot_id, source_run_id, &msg).await?;
+        }
+
         EventLogRepo::append_in_tx(
             tx,
             &NewEvent {
@@ -2100,6 +2104,71 @@ impl Spec005ChatRepo {
 
         Ok((msg, false))
     }
+}
+
+/// Enqueue a mobile `push.notification` outbox row for the bot owner when they have an active
+/// push device (Spec 014.1). Messages produced inside a run are marked non-final so the
+/// dispatcher can honour `final_only`; the dispatcher releases the last message once the run ends.
+async fn enqueue_bot_message_push_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    channel_id: Uuid,
+    bot_id: Uuid,
+    source_run_id: Option<Uuid>,
+    msg: &ChannelMessage,
+) -> Result<(), DbError> {
+    let Some(row) = sqlx::query(
+        r#"
+        SELECT b.owner_user_id, b.name AS bot_name, c.kind AS channel_kind, c.name AS channel_name
+        FROM bots b
+        JOIN channels c ON c.id = $2
+        WHERE b.id = $1
+          AND c.kind <> 'agent_dm'
+          AND c.archived_at IS NULL
+          AND EXISTS (
+              SELECT 1 FROM push_devices pd WHERE pd.user_id = b.owner_user_id AND pd.active = true
+          )
+        "#,
+    )
+    .bind(bot_id)
+    .bind(channel_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    else {
+        return Ok(());
+    };
+    let owner: String = row.try_get("owner_user_id")?;
+    let bot_name: String = row.try_get("bot_name")?;
+    let channel_kind: String = row.try_get("channel_kind")?;
+    let channel_name: Option<String> = row.try_get("channel_name")?;
+    let title = match channel_name.filter(|n| !n.trim().is_empty()) {
+        Some(name) if channel_kind != "bot_dm" => format!("{bot_name} · {name}"),
+        _ => bot_name,
+    };
+    sqlx::query(
+        r#"
+        INSERT INTO outbox_deliveries (id, channel_key, topic, entity_id, payload, status, attempts, available_at, created_at)
+        VALUES ($1, 'push', 'push.notification', $2, $3, 'pending', 0, now(), now())
+        "#,
+    )
+    .bind(new_uuid_v7())
+    .bind(channel_id.to_string())
+    .bind(json!({
+        "userId": owner,
+        "kind": "message",
+        "title": title,
+        "body": msg.content,
+        "channelId": channel_id,
+        "runId": source_run_id,
+        "isFinal": source_run_id.is_none(),
+        "data": {
+            "kind": "message",
+            "channelId": channel_id,
+            "messageId": msg.id,
+        }
+    }))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 async fn lock_channel_in_tx(

@@ -20,6 +20,7 @@ use crate::health;
 use crate::html_shell;
 use crate::library;
 use crate::middleware::auth::{ApiV0NormalizeLayer, auth_middleware};
+use crate::notifications::push_route;
 use crate::notifications::routes as notif_routes;
 use crate::outcome;
 use crate::runtime_ports;
@@ -120,6 +121,12 @@ pub fn build_api_router(state: AppState) -> Router {
             get(version::get_internal_machines_preferred),
         )
         .route(
+            "/api/internal/enterprise/notification-route",
+            get(push_route::get_internal_enterprise_route)
+                .put(push_route::put_internal_enterprise_route)
+                .delete(push_route::delete_internal_enterprise_route),
+        )
+        .route(
             "/api/internal/server-settings/notifications",
             get(notif_routes::get_internal_notification_settings)
                 .put(notif_routes::put_internal_notification_settings)
@@ -132,6 +139,10 @@ pub fn build_api_router(state: AppState) -> Router {
         // Commit-ordered incremental event stream (`FP-020`)
         .route("/api/events", get(event_stream::stream_events))
         .route("/api/events/poll", get(event_stream::poll_events))
+        .route(
+            "/api/notification-stream",
+            get(event_stream::stream_notifications),
+        )
         // SHA-256 content-addressed assets & full-text search (`FP-021`)
         .route(
             "/api/assets",
@@ -150,6 +161,18 @@ pub fn build_api_router(state: AppState) -> Router {
         .route(
             "/api/notification-devices/{installation_id}",
             delete(notif_routes::delete_notification_device),
+        )
+        .route(
+            "/api/notification-devices/{installation_id}/test",
+            post(push_route::post_test_push),
+        )
+        .route(
+            "/api/notification-route",
+            get(push_route::get_notification_route).put(push_route::put_notification_route),
+        )
+        .route(
+            "/api/notification-route/official-terms",
+            get(push_route::get_official_terms),
         )
         .route(
             "/api/notification-presence",

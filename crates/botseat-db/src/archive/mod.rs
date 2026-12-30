@@ -132,6 +132,7 @@ fn encrypted_columns_for_table(table: &str) -> &'static [&'static str] {
         "plugin_connections" => &["secrets_enc"],
         "process_secrets" => &["secret_enc"],
         "computers" => &["control_token_enc"],
+        "push_devices" => &["payload_key_enc"],
         _ => &[],
     }
 }

@@ -268,7 +268,9 @@ impl WorkerRuntime {
     ) -> Self {
         let job_queue = JobQueueRepo::new(pool.clone());
         let event_log = EventLogRepo::new(pool.clone());
-        let push_dispatcher = PushNotificationDispatcher::new(pool.clone(), apns, fcm);
+        let push_dispatcher = PushNotificationDispatcher::new(pool.clone(), apns, fcm)
+            .with_auth_secret(config.auth_secret.clone())
+            .with_wakeup(on_event_committed.clone());
         let usage_projection = UsageProjectionService::new(pool.clone());
         let plugin_coordinator = Arc::new(
             Spec010BackgroundCoordinator::new(

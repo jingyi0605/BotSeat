@@ -90,6 +90,8 @@ pub const MEMORY_CURATION_CHANGED: &str = "memory.curation.changed";
 pub const TODO_UPDATED: &str = "todo.updated";
 pub const NOTIFICATION_CREATED: &str = "notification.created";
 pub const NOTIFICATION_PRESENCE_CHANGED: &str = "notification.presence.changed";
+/// Spec 014.1: targeted notification for one `local_stream` device; visible only to `entity_id` user.
+pub const NOTIFICATION_DELIVER: &str = "notification.deliver";
 pub const DRAFT_NOTIFICATION_PUBLISHED: &str = "draft.notification.published";
 
 // 7. Subagents (10)
@@ -182,7 +184,7 @@ pub const OUTCOME_SCHEDULE_CHANGED: &str = "outcome.schedule.changed";
 pub const OUTCOME_CALENDAR_SYNC_WRITE: &str = "outcome.calendar_sync.write";
 pub const OUTCOME_OWNER_REASSIGNED: &str = "outcome.owner.reassigned";
 
-/// All 128 public stream topics (including `group_goal.*` and `snapshot.required`).
+/// All 129 public stream topics (including `group_goal.*` and `snapshot.required`).
 pub const ALL_PUBLIC_EVENT_TOPICS: &[&str] = &[
     // 1. Bot (17)
     BOT_CREATED,
@@ -257,12 +259,13 @@ pub const ALL_PUBLIC_EVENT_TOPICS: &[&str] = &[
     SETTINGS_PREFERENCES_UPDATED,
     SETTINGS_TASKS_UPDATED,
     SNAPSHOT_REQUIRED_TOPIC,
-    // 6. Memory, Todos & Notifications (6)
+    // 6. Memory, Todos & Notifications (7)
     MEMORY_CHANGED,
     MEMORY_CURATION_CHANGED,
     TODO_UPDATED,
     NOTIFICATION_CREATED,
     NOTIFICATION_PRESENCE_CHANGED,
+    NOTIFICATION_DELIVER,
     DRAFT_NOTIFICATION_PUBLISHED,
     // 7. Subagents (10)
     SUBAGENT_CREATED,
@@ -371,7 +374,7 @@ mod tests {
 
         assert_eq!(public_set.len(), ALL_PUBLIC_EVENT_TOPICS.len());
         assert_eq!(internal_set.len(), ALL_INTERNAL_OUTCOME_TOPICS.len());
-        assert_eq!(ALL_PUBLIC_EVENT_TOPICS.len(), 128);
+        assert_eq!(ALL_PUBLIC_EVENT_TOPICS.len(), 129);
         assert_eq!(ALL_INTERNAL_OUTCOME_TOPICS.len(), 24);
 
         for topic in ALL_PUBLIC_EVENT_TOPICS {

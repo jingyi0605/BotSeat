@@ -44,6 +44,7 @@
 
 - 用户入口：桌面端、移动端“设置 → 推送与通知”（官方推送服务开启、通道选择、状态、测试推送）；企业空间由 Hub 经内部接口下发。
 - 数据流：业务事件 → `outbox_deliveries`（`topic = 'push.notification'`）→ 投递器按设备通道与路由选择实现 → 回写设备最近投递结果。
+- 实现时发现：原有代码只为角标同步写入推送发件箱，Bot 消息从未产生推送记录。本期在 `Spec005ChatRepo::append_agent_message_in_tx` 中补充生产者：Bot 发出消息（`agent_dm` 频道除外）且其所有者有有效推送设备时，在同一事务内写入 `kind = message` 的发件箱记录（标题为 Bot 名称，群聊为“Bot · 频道名”；运行中产生的消息 `isFinal = false`）。投递器在 `final_only` 下暂存运行中的消息，运行结束后只投递该运行的最后一条 Bot 消息；频道静音时跳过。
 
 ### 2.2 模块职责
 
@@ -81,7 +82,7 @@
 #### 2.3.3 经中继投递（`apns` / `fcm` 设备，路由 `relay`）
 
 1. 投递器认领发件箱记录，按现有逻辑做在线活跃、`final_only`、静音与提醒级别判断。
-2. 读取设备载荷密钥，构造明文信封并加密（§3.2.3），按提供方组装载荷（§3.3.2）。`direct` 路由使用同一载荷格式，只是不经中继；设备没有载荷密钥时（旧客户端）沿用现有明文载荷。
+2. 读取设备载荷密钥，构造明文信封并加密（§3.2.3），按提供方组装载荷（§3.3.2）。`direct` 路由使用同一载荷格式，只是不经中继；设备没有载荷密钥时（旧客户端）`direct` 沿用现有明文载荷，经中继则跳过（记为 `skipped`），保证官方中继永远只接触密文。
 3. 调用中继 `POST /v1/push`；按结果：`delivered` 标记完成；`invalid_token` 停用设备；`retry` 按退避重试；`rejected` 标记失败不重试；`terms_outdated` 标记跳过并把路由状态置为“待重新同意”（不改写 `mode`，设置页提示），在重新同意前对 `apns`/`fcm` 设备按 `local_only` 处理。
 4. 中继返回 `401 invalid_instance` 时清空凭证并重新注册一次（携带已记录的协议版本），再失败标记 `rejected`。
 5. 回写设备 `last_delivery_result`、`last_delivery_at`。
@@ -132,8 +133,9 @@
 
 - `botseat_core::push::envelope`：`PushEnvelopePlain`、`seal(key, key_version, scope, nonce, plain) -> String`、`open(key, key_version, scope, enc)`，以及跨平台测试向量（供 Swift/Kotlin 单测复用）。`nonce` 由调用方生成并传入，`botseat-core` 保持纯函数。
 - `botseat_core::push::relay`：`RelayTermsInfo`、`RelayRegisterRequest/Response`、`RelayPushRequest`、`RelayPushResponse`、`RelayHealth`。中继 Worker 以 TypeScript 类型镜像同一协议，协议字段以 `docs/中继协议.md` 为准。
-- `botseat_core::enums`：新增 `PushProvider { Apns, Fcm, UnifiedPush, LocalStream }`、`PushRouteMode { LocalOnly, Relay, Direct }`、`SettingsNamespace::PushRoute`。
-- `botseat_worker::push`：现有 `ApnsClient`、`FcmClient` 保留在原位；新增 `UnifiedPushClient` 与 `channel` 模块（`PushChannel` trait 及 `RelayChannel`、`DirectApnsChannel`、`DirectFcmChannel`、`UnifiedPushChannel`、`LocalStreamChannel`）。
+- `botseat_core::enums`：新增 `PushProvider { Apns, Fcm, UnifiedPush, LocalStream }`、`PushRouteMode { LocalOnly, Relay, Direct }`、`PushDeliveryResult`、`SettingsNamespace::PushRoute`。
+- `botseat_core::push::route`：`PushRouteSettings`（`push_route` 设置的序列化结构、有效中继地址解析、`allows_provider` 判定），服务端与 worker 共用。
+- `botseat_worker::push`：现有 `ApnsClient`、`FcmClient` 保留在原位；新增 `RelayClient`（`relay.rs`）与 `UnifiedPushClient`（`unifiedpush.rs`）；`PushNotificationDispatcher::deliver_to_device` 按 `provider × 路由` 分派到本地事件流、UnifiedPush、直连或中继（实现采用枚举分派而非 trait，新增通道只需增加一个分支与 `PushProvider` 取值）。
 - `services/push-relay`：`src/index.ts`（路由）、`src/auth.ts`（实例凭证）、`src/apns.ts`、`src/fcm.ts`、`src/token-cache.ts`（Durable Object）、`src/terms/`（协议与隐私说明中英文页面）。
 
 ### 3.2 数据结构
@@ -152,6 +154,8 @@
 | `last_delivery_result` | `TEXT` | 否 | 最近投递结果 | `delivered` / `invalid_token` / `retry` / `rejected` / `skipped` |
 | `last_delivery_at` | `TIMESTAMPTZ` | 否 | 最近投递时间 | |
 
+另增 `notification_scope TEXT`（登记时的 64 位十六进制作用域，作为信封 AAD 的一部分）。`provider` 由触发器在缺省时按 `platform` 补全（兼容旧版归档导入），并约束 `apns` 只能用于 `ios`。`payload_key_enc` 与 `push_route.instanceTokenEnc` 已纳入可移植归档的密钥重加密列表。
+
 `token` 唯一约束保留：`unifiedpush` 存端点 URL，`local_stream` 存 `local:<installationId>`。
 
 注册请求本就携带 `provider` 字段（现有校验只接受 `ios+apns` / `android+fcm`），本期只是把它持久化到新列并放开新取值；旧客户端请求不变，行为不变。`local_only_route` 设备状态不落库，由服务端按当前路由与 `provider` 实时计算。
@@ -160,7 +164,7 @@
 
 | 字段 | 类型 | 必填 | 说明 | 约束 |
 | --- | --- | --- | --- | --- |
-| `mode` | `string` | 是 | `local_only` / `relay` / `direct` | 无记录时视为 `local_only`（个人与企业空间一致） |
+| `mode` | `string` | 是 | `local_only` / `relay` / `direct` | 无记录时视为 `local_only`（个人与企业空间一致）；兼容：无记录但运维已配置自有 APNs 密钥或 `BOTSEAT_FCM_*` 时视为 `direct`，保持升级前行为 |
 | `relayUrl` | `string` | 否 | 中继地址 | 默认官方地址，`https://` |
 | `instanceId` | `string` | 否 | 中继实例 ID | |
 | `instanceTokenEnc` | `string` | 否 | 加密的实例凭证（Base64） | 关闭官方推送时删除 |
@@ -281,7 +285,7 @@
 
 #### 3.3.11 服务端：`GET /api/notification-stream?installationId=…&cursor=…`
 
-- 类型：SSE，复用 `events/stream.rs` 的游标与鉴权机制，只下发 `topic = notification.deliver`、`entity_id` 为当前用户且 `installationId` 匹配的事件；每 25 秒心跳。
+- 类型：SSE，复用 `events/stream.rs` 的游标与鉴权机制，只下发 `topic = notification.deliver`、`entity_id` 为当前用户且 `installationId` 匹配的事件；沿用事件流的 15 秒心跳；未带 `cursor` 时从当前最新序号开始，避免重放历史提醒。
 
 ## 4. 数据与状态模型
 
@@ -353,7 +357,7 @@
 
 ### 6.2 属性 2：内容不出端
 
-*对于任何* 经中继、APNs、FCM 或 UnifiedPush 投递、且设备已登记载荷密钥的提醒，系统都应该满足：传输载荷中除通用文案、作用域标识、密钥版本与角标数外不含任何通知明文。例外：`local_stream` 的 `notification.deliver` 事件以明文保存在自托管服务端事件表中，只对所属用户可见；未登记密钥的旧客户端沿用现有明文载荷。
+*对于任何* 经中继、APNs、FCM 或 UnifiedPush 投递、且设备已登记载荷密钥的提醒，系统都应该满足：传输载荷中除通用文案、作用域标识、密钥版本与角标数外不含任何通知明文。例外：`local_stream` 的 `notification.deliver` 事件以明文保存在自托管服务端事件表中，只对所属用户可见；未登记密钥的旧客户端仅在 `direct` 路由下沿用现有明文载荷，经中继时被跳过。
 
 **验证需求：** 需求 3、非功能需求 3.2
 

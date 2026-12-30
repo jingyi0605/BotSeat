@@ -40,6 +40,15 @@ pub struct RegisterPushDeviceRequest {
     pub time_zone: Option<String>,
     #[serde(default)]
     pub locale: Option<String>,
+    /// Spec 014.1: base64 32-byte end-to-end payload key generated on the device.
+    #[serde(default)]
+    pub payload_key: Option<String>,
+    #[serde(default)]
+    pub payload_key_version: Option<i32>,
+    #[serde(default)]
+    pub webpush_p256dh: Option<String>,
+    #[serde(default)]
+    pub webpush_auth: Option<String>,
 }
 
 /// `POST /api/v0/notification-devices` -> `201`.
@@ -64,7 +73,7 @@ pub async fn register_notification_device(
     }
 
     let raw_token = req.push_token.trim();
-    if !(20..=4096).contains(&raw_token.len()) {
+    if req.provider != "local_stream" && !(20..=4096).contains(&raw_token.len()) {
         return Err(ApiError::bad_request(
             "invalid_push_registration",
             "pushToken length out of bounds",
@@ -106,13 +115,47 @@ pub async fn register_notification_device(
             // Preserve exact case for FCM registration tokens!
             raw_token.to_owned()
         }
+        ("android", "unifiedpush") => {
+            if !raw_token.starts_with("https://") {
+                return Err(ApiError::bad_request(
+                    "invalid_push_registration",
+                    "UnifiedPush pushToken must be an https:// endpoint",
+                ));
+            }
+            raw_token.to_owned()
+        }
+        ("android", "local_stream") => format!("local:{}", req.installation_id.trim()),
         _ => {
             return Err(ApiError::bad_request(
                 "invalid_push_registration",
-                "Invalid platform/provider combination (expected ios+apns or android+fcm)",
+                "Invalid platform/provider combination (expected ios+apns, android+fcm, android+unifiedpush or android+local_stream)",
             ));
         }
     };
+
+    let payload_key_enc = match req.payload_key.as_deref().map(str::trim) {
+        Some(b64) if !b64.is_empty() => {
+            let key = STANDARD
+                .decode(b64)
+                .ok()
+                .filter(|k| k.len() == botseat_core::push::PUSH_PAYLOAD_KEY_LEN)
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_push_registration",
+                        "payloadKey must be base64 encoding of 32 bytes",
+                    )
+                })?;
+            if req.payload_key_version.is_none_or(|v| v < 1) {
+                return Err(ApiError::bad_request(
+                    "invalid_push_registration",
+                    "payloadKeyVersion must be >= 1 when payloadKey is provided",
+                ));
+            }
+            Some(encrypt_secret(&state.config.auth_secret, &key)?)
+        }
+        _ => None,
+    };
+    let payload_key_version = payload_key_enc.as_ref().and(req.payload_key_version);
 
     let auth_required = state.config.effective_auth_mode() == botseat_core::AuthMode::Required;
     let mut tx = state.pool.begin().await?;
@@ -151,10 +194,13 @@ pub async fn register_notification_device(
         r#"
         INSERT INTO push_devices (
             id, user_id, installation_id, platform, token, auth_required, auth_session_id,
-            apns_environment, apns_topic, active, last_seen_at, created_at, updated_at
+            apns_environment, apns_topic, active, last_seen_at, created_at, updated_at,
+            provider, notification_scope, payload_key_enc, payload_key_version,
+            webpush_p256dh, webpush_auth
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, now(), now(), now())
-        RETURNING installation_id, platform, active, last_seen_at
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, now(), now(), now(),
+                $10, $11, $12, $13, $14, $15)
+        RETURNING installation_id, platform, provider, active, last_seen_at
         "#,
     )
     .bind(id)
@@ -166,18 +212,40 @@ pub async fn register_notification_device(
     .bind(&auth.session_id)
     .bind(&req.apns_environment)
     .bind(&req.apns_topic)
+    .bind(&req.provider)
+    .bind(scope.to_ascii_lowercase())
+    .bind(&payload_key_enc)
+    .bind(payload_key_version)
+    .bind(
+        req.webpush_p256dh
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    )
+    .bind(
+        req.webpush_auth
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    )
     .fetch_one(&mut *tx)
     .await?;
 
     tx.commit().await?;
 
+    let installation_id: String = row.try_get("installation_id")?;
+    let route =
+        crate::notifications::push_route::route_status_for(&state, &auth, &installation_id).await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "installationId": row.try_get::<String, _>("installation_id")?,
+            "installationId": installation_id,
             "platform": row.try_get::<String, _>("platform")?,
+            "provider": row.try_get::<String, _>("provider")?,
             "enabled": row.try_get::<bool, _>("active")?,
             "lastSeenAt": row.try_get::<Option<DateTime<Utc>>, _>("last_seen_at")?,
+            "payloadKeyRegistered": payload_key_version.is_some(),
+            "route": route,
         })),
     )
         .into_response())
