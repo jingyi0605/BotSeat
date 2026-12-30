@@ -98,9 +98,9 @@ curl -fsSL https://raw.githubusercontent.com/jingyi0605/BotSeat/main/scripts/rel
 
 Verifies SHA-256 checksums and Sigstore signatures · [Read install.sh](scripts/release/install.sh)
 
-> **Beta:** until `v0.1.0` stable is published, install the latest prerelease with `curl -fsSL https://raw.githubusercontent.com/jingyi0605/BotSeat/main/scripts/release/install.sh | BOTSEAT_UPDATE_CHANNEL=beta sh`
+> **Version selection:** with no stable release published yet, the installer automatically falls back to the latest beta. The `install.sh` attached to each GitHub Release installs exactly that release (`curl -fsSL https://github.com/jingyi0605/BotSeat/releases/download/<tag>/install.sh | sh`). Set `BOTSEAT_VERSION=<tag>` or `BOTSEAT_UPDATE_CHANNEL=stable|beta` on the `sh` side of the pipe to override.
 
-The installer starts a short setup wizard. When it finishes, open **http://127.0.0.1:8787** or connect the desktop or mobile app.
+The installer starts a short setup wizard and reports each step. When it finishes, it prints the access URL, next steps, and common commands; open the URL shown (default **http://127.0.0.1:8787**) or connect the desktop or mobile app. Every run writes a full log to `~/.botseat/logs/install-*.log`.
 
 <details>
 <summary><b>Small VPS (no desktop, 1 container)</b></summary>

@@ -98,9 +98,9 @@ curl -fsSL https://raw.githubusercontent.com/jingyi0605/BotSeat/main/scripts/rel
 
 自动校验 SHA-256 与 Sigstore 签名 · [查看 install.sh](scripts/release/install.sh)
 
-> **Beta 版**：`v0.1.0` 正式版发布前，请用这行安装最新预览版：`curl -fsSL https://raw.githubusercontent.com/jingyi0605/BotSeat/main/scripts/release/install.sh | BOTSEAT_UPDATE_CHANNEL=beta sh`
+> **版本选择**：尚未发布正式版时，安装脚本会自动改用最新 beta 版。每个 GitHub Release 附带的 `install.sh` 默认安装该发布本身（`curl -fsSL https://github.com/jingyi0605/BotSeat/releases/download/<tag>/install.sh | sh`）。如需指定，可在管道右侧 `sh` 前设置 `BOTSEAT_VERSION=<tag>` 或 `BOTSEAT_UPDATE_CHANNEL=stable|beta`。
 
-安装脚本会带你走一遍简单的设置向导。完成后打开 **http://127.0.0.1:8787**，或者用桌面端、手机端连接。
+安装脚本会带你走一遍简单的设置向导，并逐步显示安装进度。完成后会输出访问地址、后续步骤和常用命令；打开提示的地址（默认 **http://127.0.0.1:8787**），或者用桌面端、手机端连接。每次安装的完整日志保存在 `~/.botseat/logs/install-*.log`。
 
 <details>
 <summary><b>小 VPS（不要桌面，只跑 1 个容器）</b></summary>
