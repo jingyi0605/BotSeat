@@ -16,7 +16,7 @@ enum PushMethod { local, official, unifiedPush }
 
 /// Which push method the current state represents.
 PushMethod pushMethodFor({required bool isAndroid, PushChannel? channel, PushRouteInfo? route}) {
-  if (!isAndroid) return (route?.backgroundEnabled ?? false) ? PushMethod.official : PushMethod.local;
+  if (!isAndroid) return (route?.relayActive ?? false) ? PushMethod.official : PushMethod.local;
   return switch (channel) {
     PushChannel.fcm || PushChannel.apns => PushMethod.official,
     PushChannel.unifiedPush => PushMethod.unifiedPush,
@@ -25,7 +25,8 @@ PushMethod pushMethodFor({required bool isAndroid, PushChannel? channel, PushRou
 }
 
 /// "Push & notifications" settings: one method picker, then only the settings of the chosen method.
-/// Choosing the official method on a server that has not opted in opens the terms sheet first.
+/// Choosing the official method while the relay is not active opens the terms sheet right away;
+/// agreeing turns the relay on, cancelling returns the selection to the previous method.
 class PushSettingsSection extends StatefulWidget {
   const PushSettingsSection({
     super.key,
@@ -51,6 +52,9 @@ class _PushSettingsSectionState extends State<PushSettingsSection> {
   String? _error;
   String? _info;
   String? _testResult;
+
+  /// Method shown as selected while a switch (or the terms sheet) is in progress.
+  PushMethod? _pending;
 
   LivePushAndShareGateway get _gw => widget.gateway;
 
@@ -94,28 +98,34 @@ class _PushSettingsSectionState extends State<PushSettingsSection> {
   // ---- Method selection ----
 
   Future<void> _select(PushMethod method, S s) async {
+    if (_pending != null) return;
     final state = _gw.syncState.value;
     if (pushMethodFor(isAndroid: widget.isAndroid, channel: state?.channel, route: state?.route) == method) return;
-    switch (method) {
-      case PushMethod.local:
-        if (widget.isAndroid) {
-          await _switchChannel(PushChannel.keepConnection, s);
-        } else {
-          await _disableOfficial(s);
-        }
-      case PushMethod.official:
-        await _enableOfficial(s);
-      case PushMethod.unifiedPush:
-        await _switchChannel(PushChannel.unifiedPush, s);
+    setState(() => _pending = method);
+    try {
+      switch (method) {
+        case PushMethod.local:
+          if (widget.isAndroid) {
+            await _switchChannel(PushChannel.keepConnection, s);
+          } else {
+            await _disableOfficial(s);
+          }
+        case PushMethod.official:
+          await _enableOfficial(s);
+        case PushMethod.unifiedPush:
+          await _switchChannel(PushChannel.unifiedPush, s);
+      }
+    } finally {
+      // Success shows the new state from syncState; cancel or failure falls back to the previous method.
+      if (mounted) setState(() => _pending = null);
     }
   }
 
-  /// Turning the official relay on needs the current terms accepted; when the server already sends
-  /// background push (relay with current terms, or its own direct credentials) only the channel changes.
-  Future<void> _enableOfficial(S s, {bool forceTerms = false}) async {
+  /// When the relay is not active yet the terms sheet opens immediately; agreeing turns the relay on.
+  /// With an active relay (already agreed by the owner) only this device's channel changes.
+  Future<void> _enableOfficial(S s) async {
     final route = _gw.syncState.value?.route;
-    final serverReady = route != null && route.backgroundEnabled && !route.termsOutdated;
-    if (forceTerms || !serverReady) {
+    if (!(route?.relayActive ?? false)) {
       OfficialTerms? terms;
       await _guard(() async => terms = await _gw.fetchOfficialTerms());
       if (terms == null || !mounted) return;
@@ -198,7 +208,7 @@ class _PushSettingsSectionState extends State<PushSettingsSection> {
       return s.tr('此设备或安装包不支持 Google 推送服务', 'Google push services are unavailable on this device or build');
     }
     if (route == null) return s.tr('正在读取服务器状态…', 'Loading server status…');
-    if (route.backgroundEnabled && !route.termsOutdated) return null;
+    if (route.relayActive) return null;
     if (route.managedByEnterprise) {
       return s.tr('企业管理员尚未开启后台推送', 'Your enterprise admin has not enabled background push');
     }
@@ -214,7 +224,7 @@ class _PushSettingsSectionState extends State<PushSettingsSection> {
     final caps = state?.capabilities;
     // Until the first registration pass finishes nothing is known about channel or capabilities.
     final loading = state == null;
-    final method = pushMethodFor(isAndroid: widget.isAndroid, channel: state?.channel, route: route);
+    final method = _pending ?? pushMethodFor(isAndroid: widget.isAndroid, channel: state?.channel, route: route);
     final officialBlocker = loading ? s.tr('正在检测…', 'Checking…') : _officialBlocker(s, route, caps);
     final methods = <PushMethod>[
       PushMethod.local,
@@ -227,6 +237,9 @@ class _PushSettingsSectionState extends State<PushSettingsSection> {
               ? s.tr('与服务器保持后台连接，不经过任何第三方', 'Keeps a background connection to your server; no third party involved')
               : s.tr('仅在应用打开时显示提醒', 'Alerts only while the app is open'),
           PushMethod.official => officialBlocker ??
+              (route?.mode == PushRouteMode.relay && route!.termsOutdated
+                  ? s.tr('服务条款已更新，选择后重新同意即可恢复', 'Terms were updated; select to agree again and resume')
+                  : null) ??
               s.tr('经 ${widget.isAndroid ? 'Google' : 'Apple'} 系统推送送达，内容端到端加密',
                   'Delivered by ${widget.isAndroid ? 'Google' : 'Apple'} system push, end-to-end encrypted'),
           PushMethod.unifiedPush => loading
@@ -238,7 +251,7 @@ class _PushSettingsSectionState extends State<PushSettingsSection> {
 
     final bool managedLocked = route?.managedByEnterprise == true && !widget.isAndroid;
     bool enabled(PushMethod m) {
-      if (loading || _busy || managedLocked) return false;
+      if (loading || _busy || _pending != null || managedLocked) return false;
       if (m == PushMethod.official) return officialBlocker == null;
       if (m == PushMethod.local && !widget.isAndroid) {
         return route?.canManage == true && !(route?.managedByEnterprise ?? false);
@@ -281,7 +294,7 @@ class _PushSettingsSectionState extends State<PushSettingsSection> {
               ),
           ],
         ),
-        if (!loading) ..._detailSection(s, method, route, caps),
+        if (!loading && _pending == null) ..._detailSection(s, method, route, caps),
       ],
     );
   }
@@ -371,7 +384,6 @@ class _PushSettingsSectionState extends State<PushSettingsSection> {
                   ? s.tr('已开启 · 条款 v${route.termsAcceptedVersion ?? '-'}',
                       'On · terms v${route.termsAcceptedVersion ?? '-'}')
                   : s.tr('已开启 · 自定义中继', 'On · custom relay'),
-          PushRouteMode.direct => s.tr('服务器自有凭据直连', 'Server sends with its own credentials'),
           _ => s.tr('未开启', 'Off'),
         };
         return <Widget>[
@@ -387,20 +399,6 @@ class _PushSettingsSectionState extends State<PushSettingsSection> {
                 title: s.tr('服务状态', 'Service status'),
                 value: status,
               ),
-              if (relay && route!.termsOutdated && ownerCanManage)
-                GroupedRow(
-                  key: const ValueKey<String>('push-official-reaccept'),
-                  icon: BotSeatIcons.doc,
-                  title: s.tr('服务条款已更新，请重新同意', 'Terms updated, please accept again'),
-                  onTap: _busy ? null : () => unawaited(_enableOfficial(s, forceTerms: true)),
-                ),
-              if (route?.mode == PushRouteMode.direct && ownerCanManage)
-                GroupedRow(
-                  key: const ValueKey<String>('push-official-switch-relay'),
-                  icon: BotSeatIcons.cloud,
-                  title: s.tr('改用 BotSeat 官方中继', 'Use the BotSeat official relay instead'),
-                  onTap: _busy ? null : () => unawaited(_enableOfficial(s, forceTerms: true)),
-                ),
               lastResult,
               testRow,
               if (relay && ownerCanManage)
