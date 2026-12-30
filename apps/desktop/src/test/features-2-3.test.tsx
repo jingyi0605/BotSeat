@@ -484,7 +484,14 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     expect(screen.queryByTestId("vnc-rfb-canvas")).toBeNull();
     expect(fetchImpl).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId("vnc-load-live"));
-    expect(screen.getByTestId("vnc-rfb-canvas")).not.toBeVisible();
+    // Clicking keeps the preview container and caption in place with an inline loading spinner.
+    expect(screen.getByTestId("vnc-preview")).toBeVisible();
+    expect(screen.getByText("empty的屏幕")).toBeVisible();
+    const loadingOverlay = screen.getByTestId("vnc-loading-overlay");
+    expect(loadingOverlay).toBeVisible();
+    expect(loadingOverlay).toHaveTextContent("正在检查专用电脑配置…");
+    expect(loadingOverlay.querySelector(".bs-spinner")).not.toBeNull();
+    expect(screen.queryByTestId("vnc-preview-open")).toBeNull();
     for (const [id, hint] of [
       ["empty", "尚未配置专用电脑"],
       ["unassigned", "此机器人尚未分配专用电脑"],
