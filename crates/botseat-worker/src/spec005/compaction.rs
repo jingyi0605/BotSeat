@@ -31,13 +31,38 @@ pub async fn maybe_compact_channel_context(
     cfg: CompactionConfig,
     simulate_failure: bool,
 ) -> Result<CompactionOutcome, DbError> {
+    maybe_compact_channel_context_up_to(
+        pool,
+        bot_id,
+        channel_id,
+        run_id,
+        cfg,
+        simulate_failure,
+        None,
+    )
+    .await
+}
+
+/// Sequence-bounded variant (`Spec 023` §2.3.1): when `max_sequence` is provided, compaction
+/// only summarizes messages at or below `max_sequence` so queued later user turns are never
+/// swallowed into an earlier turn's compaction summary.
+pub async fn maybe_compact_channel_context_up_to(
+    pool: &PgPool,
+    bot_id: Uuid,
+    channel_id: Uuid,
+    run_id: Option<Uuid>,
+    cfg: CompactionConfig,
+    simulate_failure: bool,
+    max_sequence: Option<i64>,
+) -> Result<CompactionOutcome, DbError> {
     let chat_repo = Spec005ChatRepo::new(pool.clone());
     let scope_id = channel_id.to_string();
     let session = chat_repo
         .get_or_create_context_session(bot_id, "channel", &scope_id)
         .await?;
 
-    let messages = chat_repo.list_history(channel_id, None, 200).await?;
+    let before_seq = max_sequence.map(|s| s.saturating_add(1));
+    let messages = chat_repo.list_history(channel_id, before_seq, 200).await?;
     let prev_summary = session
         .prompt_snapshot
         .get("compactionSummary")

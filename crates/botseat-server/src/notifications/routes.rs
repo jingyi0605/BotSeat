@@ -3,7 +3,7 @@
 
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -419,14 +419,18 @@ pub async fn patch_notification_preferences(
 pub struct NotificationStateQuery {
     #[serde(default)]
     pub unread_only: bool,
+    pub capabilities: Option<String>,
 }
 
 /// `GET /api/v0/notification-state` (`REPEATABLE READ READ ONLY` snapshot).
 pub async fn get_notification_state(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
     Query(query): Query<NotificationStateQuery>,
 ) -> ApiResult<Json<Value>> {
+    let supports_parallel_tasks =
+        crate::spec023::client_supports_parallel_tasks(&headers, query.capabilities.as_deref());
     let mut tx: Transaction<'_, Postgres> = state.pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -463,11 +467,15 @@ pub async fn get_notification_state(
     let mut badge_count = 0_i64;
     let mut unread_by_channel = serde_json::Map::new();
     for row in rows {
+        let kind = row.try_get::<&str, _>("kind")?;
+        if !supports_parallel_tasks && kind == "bot_side_chat" {
+            continue;
+        }
         badge_count += row.try_get::<i64, _>("badge_count")?;
         let Some(sequence) = row.try_get::<Option<i64>, _>("message_seq")? else {
             continue;
         };
-        if row.try_get::<&str, _>("kind")? == "agent_dm" {
+        if kind == "agent_dm" {
             continue;
         }
         unread_by_channel.insert(
@@ -490,18 +498,22 @@ pub async fn get_notification_state(
     let routing = compute_notification_routing_in_tx(&mut tx, &auth.user_id, Utc::now()).await?;
 
     let muted_channel_ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM channels WHERE archived_at IS NULL AND notifications_muted = true",
+        "SELECT id FROM channels WHERE archived_at IS NULL AND notifications_muted = true AND ($1::bool OR kind <> 'bot_side_chat')",
     )
+    .bind(supports_parallel_tasks)
     .fetch_all(&mut *tx)
     .await?;
 
     let read_rows = sqlx::query(
         r#"
-        SELECT channel_id, last_read_sequence, last_read_notification_sequence
-        FROM channel_read_states
-        ORDER BY channel_id ASC
+        SELECT rs.channel_id, rs.last_read_sequence, rs.last_read_notification_sequence
+        FROM channel_read_states rs
+        INNER JOIN channels c ON c.id = rs.channel_id
+        WHERE ($1::bool OR c.kind <> 'bot_side_chat')
+        ORDER BY rs.channel_id ASC
         "#,
     )
+    .bind(supports_parallel_tasks)
     .fetch_all(&mut *tx)
     .await?;
 
@@ -518,13 +530,16 @@ pub async fn get_notification_state(
 
     let notif_rows = sqlx::query(
         r#"
-        SELECT sequence, key, channel_id, bot_id, kind, message_sequence, payload, created_at
-        FROM channel_notifications
-        WHERE revoked = false
-        ORDER BY sequence DESC
+        SELECT cn.sequence, cn.key, cn.channel_id, cn.bot_id, cn.kind, cn.message_sequence, cn.payload, cn.created_at
+        FROM channel_notifications cn
+        INNER JOIN channels c ON c.id = cn.channel_id
+        WHERE cn.revoked = false
+          AND ($1::bool OR c.kind <> 'bot_side_chat')
+        ORDER BY cn.sequence DESC
         LIMIT 100
         "#,
     )
+    .bind(supports_parallel_tasks)
     .fetch_all(&mut *tx)
     .await?;
 

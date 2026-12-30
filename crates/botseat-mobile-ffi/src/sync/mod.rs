@@ -269,7 +269,7 @@ impl SyncEngine {
         };
         let url = MobileHttpClient::build_url(
             &self.session.server_url,
-            &format!("/api/v0/events?after={cursor}"),
+            &format!("/api/v0/events?after={cursor}&capabilities=parallelTasksV1"),
         );
         let Ok(headers) = self
             .http
@@ -377,7 +377,7 @@ impl SyncEngine {
             Err(_) => return StepOutcome::TransportFailed,
         };
         let path = format!(
-            "/api/v0/events/poll?after={cursor}&waitMs={}",
+            "/api/v0/events/poll?after={cursor}&waitMs={}&capabilities=parallelTasksV1",
             self.config.poll_wait_ms
         );
         let timeout = Duration::from_millis(self.config.poll_wait_ms + 10_000);

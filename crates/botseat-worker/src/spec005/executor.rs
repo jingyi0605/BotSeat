@@ -4,6 +4,8 @@
 //! handlers and curation runners MUST NEVER fabricate `completed`/`blocked` outcomes or advance
 //! curation baselines; instead they return retryable `unavailable` or release leases as `deferred`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -42,6 +44,9 @@ pub struct SubagentTurnRequest {
     pub executor_profile: Option<String>,
     pub inference_provider: Option<String>,
     pub inference_reasoning: Option<String>,
+    pub task_id: Option<Uuid>,
+    pub task_generation: Option<i64>,
+    pub workspace_subdir: Option<String>,
 }
 
 /// Execution context for a routine execution (`routine_execution`).
@@ -176,6 +181,33 @@ pub fn spawn_lease_heartbeat(
     interval: Duration,
     stop: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_lease_heartbeat_fenced(
+        pool,
+        bot_id,
+        scope,
+        lease_token,
+        extend_secs,
+        interval,
+        stop,
+        None,
+        None,
+    )
+}
+
+/// Fenced lease heartbeat (`Spec 023` §2.3.1): when lease renewal returns `Ok(false)` (lost
+/// ownership), sets `lease_lost` and cancels `exec_cancel` so the stale worker stops immediately.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_lease_heartbeat_fenced(
+    pool: PgPool,
+    bot_id: Uuid,
+    scope: String,
+    lease_token: Uuid,
+    extend_secs: i64,
+    interval: Duration,
+    stop: CancellationToken,
+    lease_lost: Option<Arc<AtomicBool>>,
+    exec_cancel: Option<CancellationToken>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let repo = RuntimeRepo::new(pool);
         let mut ticker = tokio::time::interval(interval);
@@ -189,7 +221,13 @@ pub fn spawn_lease_heartbeat(
                     match repo.renew_bot_lease(bot_id, &scope, lease_token, extend_secs).await {
                         Ok(true) => {}
                         Ok(false) => {
-                            warn!(%bot_id, %scope, "Lease heartbeat lost ownership; stopping heartbeat");
+                            warn!(%bot_id, %scope, "Lease heartbeat lost ownership; fencing stale worker");
+                            if let Some(ref flag) = lease_lost {
+                                flag.store(true, Ordering::Release);
+                            }
+                            if let Some(ref cancel) = exec_cancel {
+                                cancel.cancel();
+                            }
                             break;
                         }
                         Err(err) => {

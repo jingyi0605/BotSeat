@@ -3,18 +3,19 @@
 //! completion, and subagent job handling (`FP-026`, `FP-033`, `FP-034`, `FP-035`).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use botseat_core::CoreError;
-use botseat_core::enums::{ChannelDeliveryStatus, JobQueueName};
+use botseat_core::enums::{BotTaskStatus, ChannelDeliveryStatus, ChannelKind, JobQueueName};
 use botseat_core::event_topics;
 use botseat_core::group::BotLeaseScope;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{EnqueueJob, JobRecord, NewEvent, Subagent};
 use botseat_core::voice::{VOICE_DIGEST_SILENT_SOURCE, apply_voice_digest_isolation};
 use botseat_db::{
-    DbError, EventLogRepo, JobQueueRepo, RuntimeRepo, Spec005BotRepo, Spec005GroupRepo,
+    DbError, EventLogRepo, JobQueueRepo, RuntimeRepo, Spec005BotRepo, Spec005GroupRepo, Spec023Repo,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -25,7 +26,7 @@ use crate::runtime::JobHandler;
 use crate::spec005::curation::run_curation_for_bot;
 use crate::spec005::executor::{
     BotRunExecutor, BotTurnOutcome, BotTurnRequest, SubagentTurnRequest, build_running_run,
-    spawn_lease_heartbeat,
+    spawn_lease_heartbeat, spawn_lease_heartbeat_fenced,
 };
 use crate::spec005::introduction;
 use crate::voice::{
@@ -37,23 +38,34 @@ use crate::voice::{
 const FOREGROUND_LEASE_SECS: i64 = 60;
 const LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Drop the native model/tool future promptly when another process cancels the run.
-/// The conditional terminal write also covers cancellation between two checks.
+/// Drop the native model/tool future promptly when another process cancels the run
+/// OR when the worker's lease heartbeat detects lost lease ownership.
 async fn execute_until_cancelled(
     pool: &PgPool,
     run_id: Uuid,
+    lease_cancel: Option<CancellationToken>,
     turn: impl Future<Output = Result<BotTurnOutcome, DbError>>,
 ) -> Result<Option<BotTurnOutcome>, DbError> {
     let cancelled = async {
         loop {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            if let Ok(Some(true)) =
-                sqlx::query_scalar::<_, bool>("SELECT status = 'cancelled' FROM runs WHERE id = $1")
-                    .bind(run_id)
-                    .fetch_optional(pool)
-                    .await
-            {
-                return;
+            tokio::select! {
+                _ = async {
+                    if let Some(ref tok) = lease_cancel {
+                        tok.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => return,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                    if let Ok(Some(true)) =
+                        sqlx::query_scalar::<_, bool>("SELECT status = 'cancelled' FROM runs WHERE id = $1")
+                            .bind(run_id)
+                            .fetch_optional(pool)
+                            .await
+                    {
+                        return;
+                    }
+                }
             }
         }
     };
@@ -61,6 +73,12 @@ async fn execute_until_cancelled(
         _ = cancelled => return Ok(None),
         result = turn => result,
     };
+    if lease_cancel
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return Ok(None);
+    }
     let (status, summary, error) = match &result {
         Ok(outcome) => ("completed", outcome.result_summary.clone(), None),
         Err(err) => ("failed", None, Some(err.to_string())),
@@ -262,6 +280,7 @@ impl BotWakeQueueHandler {
             let exec_res = execute_until_cancelled(
                 &self.pool,
                 run_id,
+                None,
                 executor.execute_bot_turn(BotTurnRequest {
                     run_id,
                     bot_id,
@@ -384,7 +403,58 @@ impl BotWakeQueueHandler {
         Ok(completed)
     }
 
-    /// Process a direct foreground DM turn (`user_turn` or `question_answered`).
+    /// Resolve the session-level foreground lease scope for `channel_id`:
+    /// primary DM (`bot_dm`) preserves `"foreground"`, temporary sessions (`bot_side_chat`)
+    /// use `"side-chat:{channel_id}"`.
+    async fn resolve_session_lease_scope(&self, channel_id: Uuid) -> Result<String, DbError> {
+        let kind_str: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM channels WHERE id = $1")
+                .bind(channel_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let kind = kind_str
+            .as_deref()
+            .and_then(|s| s.parse::<ChannelKind>().ok())
+            .unwrap_or(ChannelKind::BotDm);
+        Ok(BotLeaseScope::for_channel(kind, channel_id).as_scope_key())
+    }
+
+    /// Check whether an earlier `user_turn` wake for `channel_id` (lower `channel_messages.sequence`)
+    /// is still queued or running in `job_queue`. Guarantees strict FIFO processing per channel.
+    async fn has_earlier_pending_user_turn(
+        &self,
+        channel_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let exists: bool = sqlx::query_scalar(
+            r#"
+            WITH target_msg AS (
+                SELECT sequence FROM channel_messages WHERE channel_id = $1 AND id = $2
+            )
+            SELECT EXISTS(
+                SELECT 1
+                FROM job_queue jq
+                JOIN channel_messages m
+                  ON m.channel_id = $1
+                 AND m.id::text = jq.payload->>'messageId'
+                CROSS JOIN target_msg tm
+                WHERE jq.queue_name = 'bot-wake'
+                  AND jq.status IN ('queued', 'running')
+                  AND jq.payload->>'kind' = 'user_turn'
+                  AND jq.payload->>'channelId' = $3
+                  AND m.sequence < tm.sequence
+            )
+            "#,
+        )
+        .bind(channel_id)
+        .bind(message_id)
+        .bind(channel_id.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists)
+    }
+
+    /// Process a direct foreground DM or temporary-session turn (`user_turn` or interactive callback).
     pub async fn process_direct_bot_turn(
         &self,
         bot_id: Uuid,
@@ -392,20 +462,14 @@ impl BotWakeQueueHandler {
         user_message_id: Option<Uuid>,
         payload: Value,
     ) -> Result<Uuid, DbError> {
-        self.process_scoped_bot_turn(
-            bot_id,
-            channel_id,
-            user_message_id,
-            BotLeaseScope::Foreground.as_scope_key(),
-            "user",
-            payload,
-        )
-        .await
+        let scope = self.resolve_session_lease_scope(channel_id).await?;
+        self.process_scoped_bot_turn(bot_id, channel_id, user_message_id, scope, "user", payload)
+            .await
     }
 
-    /// Process a bot turn under an explicit lease scope (`foreground`, `voice-digest:<id>`,
-    /// `voice-bg:<id>`). For foreground `user_turn`s with `voiceSessionId`, notifies Server
-    /// `/api/internal/voice/reply-ready` so active voice calls speak the reply automatically (`P0-3`).
+    /// Process a bot turn under an explicit lease scope (`foreground`, `side-chat:<id>`,
+    /// `voice-digest:<id>`, `voice-bg:<id>`). For foreground `user_turn`s with `voiceSessionId`,
+    /// notifies Server `/api/internal/voice/reply-ready` so active voice calls speak the reply automatically (`P0-3`).
     pub async fn process_scoped_bot_turn(
         &self,
         bot_id: Uuid,
@@ -418,6 +482,61 @@ impl BotWakeQueueHandler {
         let executor = self.require_executor()?;
         let runtime_repo = RuntimeRepo::new(self.pool.clone());
         let bot_repo = Spec005BotRepo::new(self.pool.clone());
+
+        // Guard channel writability (never run against deleting or archived temporary sessions)
+        let ch_state = sqlx::query(
+            "SELECT archived_at, metadata->'sideChat'->>'deletingAt' AS deleting_at FROM channels WHERE id = $1",
+        )
+        .bind(channel_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(ch_row) = ch_state else {
+            return Ok(Uuid::nil());
+        };
+        let ch_archived: Option<chrono::DateTime<chrono::Utc>> = ch_row.try_get("archived_at")?;
+        let ch_deleting: Option<String> = ch_row.try_get("deleting_at")?;
+        if ch_archived.is_some() || ch_deleting.is_some() {
+            return Ok(Uuid::nil());
+        }
+
+        // Strict FIFO per-channel ordering + idempotent retry for `user_turn` (`Spec 023` §2.3.1)
+        if origin == "user"
+            && let Some(umid) = user_message_id
+        {
+            if let Some(existing_run) =
+                sqlx::query("SELECT id, status FROM runs WHERE user_message_id = $1 LIMIT 1")
+                    .bind(umid)
+                    .fetch_optional(&self.pool)
+                    .await?
+            {
+                let existing_id: Uuid = existing_run.try_get("id")?;
+                let existing_status: String = existing_run.try_get("status")?;
+                if existing_status == "completed" {
+                    return Ok(existing_id);
+                }
+                if existing_status == "running" {
+                    return Err(DbError::Core(CoreError::unavailable(
+                        "bot_foreground_busy",
+                        format!("Run {existing_id} for message {umid} is already running"),
+                    )));
+                }
+                // Prior attempt failed/interrupted; detach user_message_id from dead row so retry can proceed cleanly.
+                sqlx::query("UPDATE runs SET user_message_id = NULL WHERE id = $1")
+                    .bind(existing_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+
+            if self.has_earlier_pending_user_turn(channel_id, umid).await? {
+                return Err(DbError::Core(CoreError::unavailable(
+                    "channel_turn_ordered_wait",
+                    format!(
+                        "Earlier user_turn message is still pending in channel {channel_id}; deferring {umid}"
+                    ),
+                )));
+            }
+        }
+
         let run_id = new_uuid_v7();
 
         let Some(lease) = runtime_repo
@@ -435,6 +554,22 @@ impl BotWakeQueueHandler {
                 format!("Bot {bot_id} lease scope '{scope}' is currently held"),
             )));
         };
+
+        // Re-check FIFO ordering INSIDE the held channel lease to eliminate concurrent claim races
+        if origin == "user"
+            && let Some(umid) = user_message_id
+            && self.has_earlier_pending_user_turn(channel_id, umid).await?
+        {
+            let _ = runtime_repo
+                .release_bot_lease(bot_id, &scope, lease.lease_token)
+                .await;
+            return Err(DbError::Core(CoreError::unavailable(
+                "channel_turn_ordered_wait",
+                format!(
+                    "Earlier user_turn message claimed concurrently in channel {channel_id}; deferring {umid}"
+                ),
+            )));
+        }
 
         let ownership_epoch = bot_repo
             .get_bot(bot_id)
@@ -459,7 +594,9 @@ impl BotWakeQueueHandler {
         }
 
         let hb_stop = CancellationToken::new();
-        let hb_task = spawn_lease_heartbeat(
+        let lease_lost = Arc::new(AtomicBool::new(false));
+        let lease_cancel = CancellationToken::new();
+        let hb_task = spawn_lease_heartbeat_fenced(
             self.pool.clone(),
             bot_id,
             scope.clone(),
@@ -467,6 +604,8 @@ impl BotWakeQueueHandler {
             FOREGROUND_LEASE_SECS,
             LEASE_HEARTBEAT_INTERVAL,
             hb_stop.clone(),
+            Some(Arc::clone(&lease_lost)),
+            Some(lease_cancel.clone()),
         );
 
         let voice_session_id = payload
@@ -522,6 +661,7 @@ impl BotWakeQueueHandler {
         let exec_res = execute_until_cancelled(
             &self.pool,
             run_id,
+            Some(lease_cancel.clone()),
             executor.execute_bot_turn(BotTurnRequest {
                 run_id,
                 bot_id,
@@ -546,6 +686,9 @@ impl BotWakeQueueHandler {
                 let _ = runtime_repo
                     .release_bot_lease(bot_id, &scope, lease.lease_token)
                     .await;
+                let _ = JobQueueRepo::new(self.pool.clone())
+                    .notify_queue(JobQueueName::BotWake)
+                    .await;
                 Ok(run_id)
             }
             Ok(Some(outcome)) => {
@@ -553,6 +696,9 @@ impl BotWakeQueueHandler {
                 let _ = runtime_repo
                     .release_bot_lease(bot_id, &scope, lease.lease_token)
                     .await?;
+                let _ = JobQueueRepo::new(self.pool.clone())
+                    .notify_queue(JobQueueName::BotWake)
+                    .await;
 
                 // Single-chat voice auto-TTS callback (`P0-3`): NEVER fires for silent digest!
                 let override_notifier: Option<Arc<dyn VoiceReplyReadyNotifier>> =
@@ -721,8 +867,20 @@ impl BotWakeQueueHandler {
 
         let runtime_repo = RuntimeRepo::new(self.pool.clone());
         let bot_repo = Spec005BotRepo::new(self.pool.clone());
+        let spec023 = Spec023Repo::new(self.pool.clone());
+        let linked_task = if let Some(tid) = sub.task_id {
+            spec023.get_task(tid).await?
+        } else {
+            None
+        };
+        if let Some(ref task) = linked_task
+            && (task.status == BotTaskStatus::Cancelled
+                || sub.task_generation.is_some_and(|g| g != task.generation))
+        {
+            return Ok(());
+        }
         let run_id = new_uuid_v7();
-        let scope = format!("subagent:{subagent_id}");
+        let scope = BotLeaseScope::Subagent(subagent_id).as_scope_key();
 
         let Some(lease) = runtime_repo
             .acquire_bot_lease(
@@ -769,9 +927,25 @@ impl BotWakeQueueHandler {
         let _ = group_repo
             .update_subagent_status(subagent_id, "running", None, None)
             .await?;
+        if let Some(ref task) = linked_task {
+            let _ = spec023
+                .transition_task_fenced(
+                    task.id,
+                    task.generation,
+                    ownership_epoch,
+                    BotTaskStatus::Running,
+                    Some(run_id),
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+        }
 
         let hb_stop = CancellationToken::new();
-        let hb_task = spawn_lease_heartbeat(
+        let lease_lost = Arc::new(AtomicBool::new(false));
+        let lease_cancel = CancellationToken::new();
+        let hb_task = spawn_lease_heartbeat_fenced(
             self.pool.clone(),
             sub.parent_bot_id,
             scope.clone(),
@@ -779,11 +953,14 @@ impl BotWakeQueueHandler {
             FOREGROUND_LEASE_SECS,
             LEASE_HEARTBEAT_INTERVAL,
             hb_stop.clone(),
+            Some(Arc::clone(&lease_lost)),
+            Some(lease_cancel.clone()),
         );
 
         let exec_res = execute_until_cancelled(
             &self.pool,
             run_id,
+            Some(lease_cancel.clone()),
             executor.execute_subagent_turn(SubagentTurnRequest {
                 run_id,
                 subagent_id,
@@ -795,12 +972,22 @@ impl BotWakeQueueHandler {
                 executor_profile: sub.executor_profile.clone(),
                 inference_provider: sub.inference_provider.clone(),
                 inference_reasoning: sub.inference_reasoning.clone(),
+                task_id: linked_task.as_ref().map(|t| t.id).or(sub.task_id),
+                task_generation: linked_task
+                    .as_ref()
+                    .map(|t| t.generation)
+                    .or(sub.task_generation),
+                workspace_subdir: linked_task.as_ref().map(|t| t.workspace_subdir.clone()),
             }),
         )
         .await;
 
         hb_stop.cancel();
         let _ = hb_task.await;
+
+        if lease_lost.load(Ordering::Acquire) {
+            return Ok(());
+        }
 
         match exec_res {
             Ok(None) => {
@@ -813,6 +1000,41 @@ impl BotWakeQueueHandler {
                 Ok(())
             }
             Ok(Some(outcome)) => {
+                let waiting_approval = outcome
+                    .result_summary
+                    .as_ref()
+                    .and_then(|v| v.get("waitingApproval"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if waiting_approval {
+                    sqlx::query(
+                        "UPDATE subagents SET status = 'waiting', updated_at = now() WHERE id = $1 AND status IN ('queued', 'running')",
+                    )
+                    .bind(subagent_id)
+                    .execute(&self.pool)
+                    .await?;
+                    if let Some(ref task) = linked_task {
+                        let summary_text =
+                            extract_agent_reply_text(outcome.result_summary.as_ref());
+                        let _ = spec023
+                            .transition_task_fenced(
+                                task.id,
+                                task.generation,
+                                ownership_epoch,
+                                BotTaskStatus::WaitingApproval,
+                                Some(run_id),
+                                summary_text,
+                                None,
+                                None,
+                            )
+                            .await?;
+                    }
+                    let _ = runtime_repo
+                        .release_bot_lease(sub.parent_bot_id, &scope, lease.lease_token)
+                        .await?;
+                    return Ok(());
+                }
+
                 let result_text =
                     extract_agent_reply_text(outcome.result_summary.as_ref()).map(str::to_owned);
                 let transitioned = sqlx::query(
@@ -836,14 +1058,37 @@ impl BotWakeQueueHandler {
                     .release_bot_lease(sub.parent_bot_id, &scope, lease.lease_token)
                     .await?;
                 if transitioned {
-                    let _ = self
-                        .enqueue_subagent_completion_wake(
-                            &sub,
-                            "completed",
-                            result_text.as_deref(),
-                            None,
-                        )
-                        .await;
+                    let mut should_revive_foreground = true;
+                    if let Some(ref task) = linked_task {
+                        let updated_task = spec023
+                            .transition_task_fenced(
+                                task.id,
+                                task.generation,
+                                ownership_epoch,
+                                BotTaskStatus::Completed,
+                                Some(run_id),
+                                result_text.as_deref(),
+                                outcome.result_summary.clone(),
+                                None,
+                            )
+                            .await?;
+                        // Only suppress foreground revival if the fenced task update lost the race
+                        // (e.g. task was already cancelled or superseded by a newer generation).
+                        if updated_task.is_none() {
+                            should_revive_foreground = false;
+                        }
+                    }
+                    if should_revive_foreground {
+                        let _ = self
+                            .enqueue_subagent_completion_wake(
+                                &sub,
+                                run_id,
+                                "completed",
+                                result_text.as_deref(),
+                                None,
+                            )
+                            .await;
+                    }
                 }
                 Ok(())
             }
@@ -869,9 +1114,37 @@ impl BotWakeQueueHandler {
                     .release_bot_lease(sub.parent_bot_id, &scope, lease.lease_token)
                     .await;
                 if transitioned {
-                    let _ = self
-                        .enqueue_subagent_completion_wake(&sub, "failed", None, Some(&err_msg))
-                        .await;
+                    let mut should_revive_foreground = true;
+                    if let Some(ref task) = linked_task {
+                        let updated_task = spec023
+                            .transition_task_fenced(
+                                task.id,
+                                task.generation,
+                                ownership_epoch,
+                                BotTaskStatus::Failed,
+                                Some(run_id),
+                                None,
+                                None,
+                                Some(&err_msg),
+                            )
+                            .await
+                            .ok()
+                            .flatten();
+                        if updated_task.is_none() {
+                            should_revive_foreground = false;
+                        }
+                    }
+                    if should_revive_foreground {
+                        let _ = self
+                            .enqueue_subagent_completion_wake(
+                                &sub,
+                                run_id,
+                                "failed",
+                                None,
+                                Some(&err_msg),
+                            )
+                            .await;
+                    }
                 }
                 Err(err)
             }
@@ -900,23 +1173,39 @@ impl BotWakeQueueHandler {
     async fn enqueue_subagent_completion_wake(
         &self,
         sub: &Subagent,
+        run_id: Uuid,
         status: &str,
         result_text: Option<&str>,
         error_text: Option<&str>,
     ) -> Result<(), DbError> {
         let channel_id = match sub.parent_channel_id {
             Some(cid) => {
-                let visible: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM channels WHERE id = $1 AND archived_at IS NULL AND kind <> 'agent_dm')",
+                let row = sqlx::query(
+                    "SELECT kind, archived_at, metadata->'sideChat'->>'deletingAt' AS deleting_at FROM channels WHERE id = $1",
                 )
                 .bind(cid)
-                .fetch_one(&self.pool)
+                .fetch_optional(&self.pool)
                 .await?;
-                if visible {
-                    Some(cid)
-                } else {
-                    self.resolve_active_bot_dm_channel(sub.parent_bot_id)
-                        .await?
+                match row {
+                    Some(r) => {
+                        let kind: String = r.try_get("kind")?;
+                        let archived: Option<chrono::DateTime<chrono::Utc>> =
+                            r.try_get("archived_at")?;
+                        let deleting: Option<String> = r.try_get("deleting_at")?;
+                        if archived.is_none() && deleting.is_none() && kind != "agent_dm" {
+                            Some(cid)
+                        } else if kind == "bot_side_chat" {
+                            // Spec 023 §2.3.2: NEVER fall back a deleted/archived temporary session to bot_dm
+                            None
+                        } else {
+                            self.resolve_active_bot_dm_channel(sub.parent_bot_id)
+                                .await?
+                        }
+                    }
+                    None => {
+                        // Missing channel (e.g. already physically deleted side chat): do NOT route to bot_dm
+                        None
+                    }
                 }
             }
             None => {
@@ -943,13 +1232,16 @@ impl BotWakeQueueHandler {
                 "channelId": channel_id,
                 "sourceRunId": sub.parent_run_id,
                 "subagentId": sub.id,
+                "subagentRunId": run_id,
+                "taskId": sub.task_id,
+                "taskGeneration": sub.task_generation,
                 "subagentType": sub.subagent_type,
                 "status": status,
                 "prompt": prompt,
                 "replacePrompt": true,
             }),
         );
-        job.dedupe_key = Some(format!("subagent-completion:{}", sub.id));
+        job.dedupe_key = Some(format!("subagent-completion:{}:{run_id}", sub.id));
         let _ = JobQueueRepo::new(self.pool.clone())
             .enqueue_deduped(&job)
             .await?;
@@ -1195,6 +1487,7 @@ impl JobHandler for BotWakeQueueHandler {
                 let bot_id = job
                     .payload
                     .get("botId")
+                    .or_else(|| job.payload.get("parentBotId"))
                     .and_then(Value::as_str)
                     .and_then(|s| Uuid::parse_str(s).ok());
                 let channel_id = job
@@ -1212,8 +1505,18 @@ impl JobHandler for BotWakeQueueHandler {
                     .get("subagentId")
                     .and_then(Value::as_str)
                     .and_then(|s| Uuid::parse_str(s).ok());
+                let task_id = job
+                    .payload
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
                 if let (Some(bid), Some(cid)) = (bot_id, channel_id) {
-                    if let Some(src_rid) = source_run_id {
+                    // For legacy non-task subagents, cancelling the source run suppresses revival.
+                    // Independent `bot_tasks` survive ordinary foreground Stop and are guarded by
+                    // their own task status + generation below.
+                    if task_id.is_none()
+                        && let Some(src_rid) = source_run_id
+                    {
                         let source_cancelled: bool = sqlx::query_scalar(
                             "SELECT COALESCE((SELECT status = 'cancelled' FROM runs WHERE id = $1), false)",
                         )
@@ -1235,6 +1538,20 @@ impl JobHandler for BotWakeQueueHandler {
                             return Ok(());
                         }
                     }
+                    // Fence late/stale wakes if the task was cancelled or moved to a newer generation.
+                    if let Some(tid) = task_id {
+                        if let Some(task) =
+                            Spec023Repo::new(self.pool.clone()).get_task(tid).await?
+                        {
+                            let expected_gen =
+                                job.payload.get("taskGeneration").and_then(Value::as_i64);
+                            if task.status == BotTaskStatus::Cancelled
+                                || expected_gen.is_some_and(|g| g != task.generation)
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
                     let active: bool = sqlx::query_scalar(
                         r#"
                         SELECT EXISTS(
@@ -1246,6 +1563,7 @@ impl JobHandler for BotWakeQueueHandler {
                               AND b.enterprise_lifecycle = 'active'
                               AND b.archived_at IS NULL
                               AND c.archived_at IS NULL
+                              AND c.metadata->'sideChat'->>'deletingAt' IS NULL
                         )
                         "#,
                     )
@@ -1261,12 +1579,13 @@ impl JobHandler for BotWakeQueueHandler {
                         obj.entry("replacePrompt".to_owned())
                             .or_insert_with(|| json!(true));
                     }
+                    let session_scope = self.resolve_session_lease_scope(cid).await?;
                     let _ = self
                         .process_scoped_bot_turn(
                             bid,
                             cid,
                             None,
-                            BotLeaseScope::Foreground.as_scope_key(),
+                            session_scope,
                             "background_revival",
                             revival_payload,
                         )
@@ -1442,12 +1761,13 @@ impl JobHandler for BotWakeQueueHandler {
                             obj.insert("prompt".to_owned(), json!(prompt));
                             obj.insert("replacePrompt".to_owned(), json!(true));
                         }
+                        let session_scope = self.resolve_session_lease_scope(cid).await?;
                         let _ = self
                             .process_scoped_bot_turn(
                                 bid,
                                 cid,
                                 None,
-                                BotLeaseScope::Foreground.as_scope_key(),
+                                session_scope,
                                 "background_revival",
                                 revival_payload,
                             )
@@ -1639,6 +1959,7 @@ impl JobHandler for BotWakeQueueHandler {
                               AND b.status = 'active'
                               AND b.archived_at IS NULL
                               AND c.archived_at IS NULL
+                              AND c.metadata->'sideChat'->>'deletingAt' IS NULL
                         )
                         "#,
                     )
@@ -1654,12 +1975,13 @@ impl JobHandler for BotWakeQueueHandler {
                         obj.entry("replacePrompt".to_owned())
                             .or_insert_with(|| json!(true));
                     }
+                    let session_scope = self.resolve_session_lease_scope(cid).await?;
                     let _ = self
                         .process_scoped_bot_turn(
                             bid,
                             cid,
                             None,
-                            BotLeaseScope::Foreground.as_scope_key(),
+                            session_scope,
                             "background_revival",
                             revival_payload,
                         )

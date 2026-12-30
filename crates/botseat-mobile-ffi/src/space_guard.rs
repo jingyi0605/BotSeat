@@ -25,6 +25,7 @@ pub fn mobile_client_capabilities() -> Vec<String> {
         .map(|s| (*s).to_owned())
         .collect();
     caps.push(ENTERPRISE_EXIT_NOTICE_CAPABILITY.to_owned());
+    caps.push("parallelTasksV1".to_owned());
     caps
 }
 

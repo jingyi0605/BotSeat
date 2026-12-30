@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -771,6 +772,14 @@ impl WorkerRuntime {
         };
         let consumer_id = format!("{}:{}:{}", self.config.worker_id, queue_name.as_str(), slot);
         let queues = [queue_name];
+        // Spec 023 §2.3.1: `BotWake` consumers MUST claim 1 job per slot so long foreground or
+        // subagent executions never head-of-line block other jobs sitting in a prefetched batch.
+        let claim_limit = if queue_name == JobQueueName::BotWake {
+            1
+        } else {
+            4
+        };
+        let job_hb_interval = Duration::from_secs(((self.config.job_lease_secs / 3).max(2)) as u64);
 
         loop {
             if cancel.is_cancelled() {
@@ -787,7 +796,12 @@ impl WorkerRuntime {
 
             match self
                 .job_queue
-                .claim_batch(&queues, &consumer_id, self.config.job_lease_secs, 4)
+                .claim_batch(
+                    &queues,
+                    &consumer_id,
+                    self.config.job_lease_secs,
+                    claim_limit,
+                )
                 .await
             {
                 Ok(jobs) if !jobs.is_empty() => {
@@ -798,9 +812,84 @@ impl WorkerRuntime {
                                 queue = job.queue_name.as_str(),
                                 "Executing registered queue job"
                             );
-                            match handler.handle(&job).await {
+                            let hb_stop = CancellationToken::new();
+                            let lease_lost = Arc::new(AtomicBool::new(false));
+                            let hb_job_queue = self.job_queue.clone();
+                            let hb_job_id = job.id;
+                            let hb_lease_secs = self.config.job_lease_secs;
+                            let hb_stop_clone = hb_stop.clone();
+                            let hb_lost_clone = Arc::clone(&lease_lost);
+                            let hb_task = tokio::spawn(async move {
+                                let mut ticker = tokio::time::interval(job_hb_interval);
+                                ticker.set_missed_tick_behavior(
+                                    tokio::time::MissedTickBehavior::Delay,
+                                );
+                                ticker.tick().await;
+                                loop {
+                                    tokio::select! {
+                                        _ = hb_stop_clone.cancelled() => break,
+                                        _ = ticker.tick() => {
+                                            match hb_job_queue
+                                                .heartbeat(hb_job_id, lease_token, hb_lease_secs)
+                                                .await
+                                            {
+                                                Ok(true) => {}
+                                                Ok(false) => {
+                                                    hb_lost_clone.store(true, Ordering::Release);
+                                                    warn!(
+                                                        job_id = %hb_job_id,
+                                                        "Job queue lease lost during execution; fencing completion"
+                                                    );
+                                                    break;
+                                                }
+                                                Err(e) => {
+                                                    warn!(
+                                                        job_id = %hb_job_id,
+                                                        error = %e,
+                                                        "Job queue heartbeat error"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+
+                            let outcome = handler.handle(&job).await;
+                            hb_stop.cancel();
+                            let _ = hb_task.await;
+
+                            if lease_lost.load(Ordering::Acquire) {
+                                warn!(
+                                    job_id = %job.id,
+                                    queue = job.queue_name.as_str(),
+                                    "Skipping finalization for job whose lease token was lost"
+                                );
+                                continue;
+                            }
+
+                            match outcome {
                                 Ok(()) => {
                                     let _ = self.job_queue.complete(job.id, lease_token).await;
+                                }
+                                Err(DbError::Core(ref core_err))
+                                    if matches!(
+                                        core_err.code(),
+                                        "bot_foreground_busy"
+                                            | "channel_turn_ordered_wait"
+                                            | "gui_worker_busy"
+                                            | "subagent_lease_busy"
+                                    ) =>
+                                {
+                                    let _ = self
+                                        .job_queue
+                                        .defer_without_attempt(
+                                            job.id,
+                                            lease_token,
+                                            1,
+                                            Some(core_err.code()),
+                                        )
+                                        .await;
                                 }
                                 Err(err) => {
                                     let backoff = crate::push::retry_backoff_secs(job.attempts);
@@ -822,7 +911,7 @@ impl WorkerRuntime {
 
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
         }
     }

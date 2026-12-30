@@ -96,9 +96,12 @@ impl HomeStoreBackend for LocalVolumeHomeBackend {
 }
 
 /// Manages monotonic `workspace_revision` checkpoints for each bot across sandbox migrations.
+/// Serializes archive writes per `bot_id` and guards against overwriting a non-empty archive
+/// with an empty snapshot after a container crash.
 pub struct AgentHomeStore {
     backend: Arc<dyn HomeStoreBackend>,
     revisions: Mutex<std::collections::HashMap<String, WorkspaceCheckpoint>>,
+    bot_locks: Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl AgentHomeStore {
@@ -111,7 +114,16 @@ impl AgentHomeStore {
         Self {
             backend,
             revisions: Mutex::new(std::collections::HashMap::new()),
+            bot_locks: Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    fn bot_mutex(&self, bot_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.bot_locks.lock().expect("home store bot locks");
+        Arc::clone(
+            map.entry(bot_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     fn archive_key(bot_id: &str) -> String {
@@ -170,6 +182,18 @@ impl AgentHomeStore {
         byte_size: u64,
         file_count: u64,
     ) -> Result<WorkspaceCheckpoint, CoreError> {
+        let bot_lock = self.bot_mutex(bot_id);
+        let _guard = bot_lock.lock().expect("home store bot export lock");
+
+        // Crash-recovery guard (`Spec 023` §2.3.3): never overwrite a previously populated
+        // workspace archive with an empty snapshot (0 files).
+        if file_count == 0
+            && let Some(prev) = self.latest_checkpoint(bot_id)?
+            && prev.file_count > 0
+        {
+            return Ok(prev);
+        }
+
         self.backend
             .put_archive(&Self::archive_key(bot_id), gz_buf)?;
 

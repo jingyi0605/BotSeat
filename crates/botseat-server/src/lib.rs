@@ -28,6 +28,7 @@ pub mod search;
 pub mod settings;
 pub mod spec005;
 pub mod spec007;
+pub mod spec023;
 pub mod state;
 pub mod stop;
 pub mod storage;

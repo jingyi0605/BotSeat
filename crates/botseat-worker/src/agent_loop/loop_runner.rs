@@ -43,7 +43,11 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::plugins::PluginToolBridge;
-use crate::sandbox::{AgentHomeStore, SandboxExecutionDriver, SandboxInstanceHandle};
+use crate::sandbox::{
+    AgentHomeStore, GUI_RESOURCE_LOCK_NS, PgAdvisoryResourceGuard, SHARED_FILE_WRITE_LOCK_NS,
+    SandboxExecutionDriver, SandboxInstanceHandle, WORKSPACE_ARCHIVE_LOCK_NS,
+    resolve_task_scoped_path,
+};
 
 const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const WEB_FETCH_MAX_RAW_BYTES: usize = 2 * 1024 * 1024;
@@ -903,6 +907,8 @@ pub struct AgentTurnConfig {
     pub freeze_sandbox_tools: Option<bool>,
     /// Globally disabled tool identifiers pinned for this Epoch/turn (`Spec 005.3`).
     pub disabled_tools: BTreeSet<String>,
+    /// Optional per-task default sandbox working directory (e.g. `/workspace/tasks/<task_id>`).
+    pub default_working_directory: Option<String>,
 }
 
 impl Default for AgentTurnConfig {
@@ -922,6 +928,7 @@ impl Default for AgentTurnConfig {
             visible_find_tools_in_history: BTreeMap::new(),
             freeze_sandbox_tools: None,
             disabled_tools: BTreeSet::new(),
+            default_working_directory: None,
         }
     }
 }
@@ -937,6 +944,49 @@ pub struct AgentTurnOutcome {
     pub workspace_revision: Option<u64>,
     /// `namespace -> catalog_sha` delivered by `FindTools` during this turn (persisted into Epoch replay log).
     pub delivered_find_tools: BTreeMap<String, String>,
+    /// True when the loop yielded cleanly because a subagent paused for pending user approval.
+    pub paused_for_approval: bool,
+    /// True when the foreground loop gracefully handed off remaining work to a background task.
+    pub handed_off_to_background: bool,
+}
+
+/// Step-boundary control action returned by [`StepBoundaryHook`].
+#[derive(Debug, Clone)]
+pub enum StepBoundaryAction {
+    Continue,
+    /// Append one Layer 3 `role = "user"` `<system_reminder>` (NEVER `role = "system"`).
+    InjectUserReminder(String),
+    /// Foreground handed off remaining work to background; finish cleanly with `summary`.
+    YieldWithSummary(String),
+    /// Subagent paused waiting for user approval; checkpoint and exit cleanly.
+    PauseForApproval(String),
+}
+
+/// Optional step-boundary hook invoked between agent loop steps and before terminal commit
+/// (`Spec 023` §2.3.1 & §2.3.2): powers foreground mid-turn handoff, subagent steering inbox
+/// consumption, and `waiting_approval` clean pause without mutating Layer 0–2 prefix caches.
+#[async_trait]
+pub trait StepBoundaryHook: Send + Sync {
+    async fn before_step(
+        &self,
+        step_index: usize,
+        steps_executed: usize,
+        delegated_any: bool,
+        messages: &[AgentTurnMessage],
+    ) -> Result<StepBoundaryAction, CoreError>;
+
+    /// Invoked right before the loop commits completion (`tool_calls.is_empty()`).
+    /// Returning `InjectUserReminder` causes the loop to continue for another step (e.g. steering
+    /// arrived just as the subagent was about to finish).
+    async fn before_finish(
+        &self,
+        steps_executed: usize,
+        delegated_any: bool,
+        messages: &[AgentTurnMessage],
+    ) -> Result<StepBoundaryAction, CoreError> {
+        let _ = (steps_executed, delegated_any, messages);
+        Ok(StepBoundaryAction::Continue)
+    }
 }
 
 /// Optional slow-tool voice narrator hook for single-chat DM voice turns (`Spec 009`, `FP-058`).
@@ -956,6 +1006,7 @@ pub struct NativeAgentLoop {
     plugin_tools: Option<Arc<dyn PluginToolBridge>>,
     custom_tools: Option<Arc<dyn CustomToolHandler>>,
     voice_narrator: Option<Arc<dyn VoiceToolNarratorHook>>,
+    step_hook: Option<Arc<dyn StepBoundaryHook>>,
     http: reqwest::Client,
     pool: Option<PgPool>,
     catalog: DynamicToolCatalog,
@@ -978,6 +1029,7 @@ impl NativeAgentLoop {
             plugin_tools: None,
             custom_tools: None,
             voice_narrator: None,
+            step_hook: None,
             http,
             pool: None,
             catalog: DynamicToolCatalog::with_defaults(),
@@ -1006,6 +1058,11 @@ impl NativeAgentLoop {
 
     pub fn with_voice_tool_narrator(mut self, narrator: Arc<dyn VoiceToolNarratorHook>) -> Self {
         self.voice_narrator = Some(narrator);
+        self
+    }
+
+    pub fn with_step_boundary_hook(mut self, hook: Arc<dyn StepBoundaryHook>) -> Self {
+        self.step_hook = Some(hook);
         self
     }
 
@@ -1041,6 +1098,9 @@ impl NativeAgentLoop {
         let mut final_text = String::new();
         let mut sequence = 0i32;
         let mut sent_to_user_in_turn = false;
+        let mut delegated_any = false;
+        let mut paused_for_approval = false;
+        let mut handed_off_to_background = false;
         let mut empty_turn_retries = 0usize;
         let mut visible_find_tools = cfg.visible_find_tools_in_history.clone();
         let mut delivered_find_tools: BTreeMap<String, String> = BTreeMap::new();
@@ -1108,7 +1168,7 @@ impl NativeAgentLoop {
         }
         static_available_tools.sort_by(|a, b| a.name.cmp(&b.name));
 
-        for _ in 0..cfg.max_steps {
+        for step_index in 0..cfg.max_steps {
             if cancel.is_cancelled() {
                 return self
                     .finish_with_checkpoint(
@@ -1124,9 +1184,43 @@ impl NativeAgentLoop {
                             messages,
                             workspace_revision: None,
                             delivered_find_tools,
+                            paused_for_approval,
+                            handed_off_to_background,
                         },
                     )
                     .await;
+            }
+
+            if let Some(ref hook) = self.step_hook {
+                match hook
+                    .before_step(step_index, steps_executed, delegated_any, &messages)
+                    .await?
+                {
+                    StepBoundaryAction::Continue => {}
+                    StepBoundaryAction::InjectUserReminder(reminder) => {
+                        messages.push(AgentTurnMessage::new("user", reminder));
+                    }
+                    StepBoundaryAction::YieldWithSummary(summary) => {
+                        handed_off_to_background = true;
+                        final_text = summary.clone();
+                        messages.push(AgentTurnMessage::new("assistant", summary.clone()));
+                        sequence += 1;
+                        self.persist_run_item(
+                            cfg.run_id,
+                            sequence,
+                            RunItemKind::AgentMessage,
+                            "completed",
+                            json!({ "text": summary }),
+                        )
+                        .await;
+                        break;
+                    }
+                    StepBoundaryAction::PauseForApproval(summary) => {
+                        paused_for_approval = true;
+                        final_text = summary;
+                        break;
+                    }
+                }
             }
 
             let max_output_tokens =
@@ -1255,6 +1349,28 @@ impl NativeAgentLoop {
                     )
                     .await;
                     return Err(CoreError::unavailable(code, err_msg));
+                }
+                // Before committing terminal completion, give `step_hook` one chance to inject
+                // newly arrived steering instructions or pause for pending approval (`Spec 023` §2.3.2).
+                if let Some(ref hook) = self.step_hook {
+                    match hook
+                        .before_finish(steps_executed, delegated_any, &messages)
+                        .await?
+                    {
+                        StepBoundaryAction::Continue => {}
+                        StepBoundaryAction::InjectUserReminder(reminder) => {
+                            messages.push(AgentTurnMessage::new("user", reminder));
+                            continue;
+                        }
+                        StepBoundaryAction::YieldWithSummary(summary) => {
+                            handed_off_to_background = true;
+                            final_text = summary;
+                        }
+                        StepBoundaryAction::PauseForApproval(summary) => {
+                            paused_for_approval = true;
+                            final_text = summary;
+                        }
+                    }
                 }
                 break;
             }
@@ -1564,6 +1680,8 @@ impl NativeAgentLoop {
                                     messages,
                                     workspace_revision: None,
                                     delivered_find_tools,
+                                    paused_for_approval,
+                                    handed_off_to_background,
                                 },
                             )
                             .await;
@@ -1628,6 +1746,9 @@ impl NativeAgentLoop {
                         Ok(tool_out) => {
                             if p.effective_tool_name == "SendToUser" {
                                 sent_to_user_in_turn = true;
+                            }
+                            if p.effective_tool_name == "Task" {
+                                delegated_any = true;
                             }
                             let is_untrusted =
                                 self.catalog.is_untrusted_tool(&p.effective_tool_name)
@@ -1767,6 +1888,8 @@ impl NativeAgentLoop {
                 messages,
                 workspace_revision: None,
                 delivered_find_tools,
+                paused_for_approval,
+                handed_off_to_background,
             },
         )
         .await
@@ -1949,7 +2072,17 @@ impl NativeAgentLoop {
                     .get("cwd")
                     .or_else(|| args.get("working_directory"))
                     .and_then(|v| v.as_str())
-                    .map(str::to_owned);
+                    .map(|p| resolve_task_scoped_path(p, cfg.default_working_directory.as_deref()))
+                    .or_else(|| cfg.default_working_directory.clone());
+                let effective_command = if let Some(ref task_dir) = cfg.default_working_directory
+                    && cwd.as_deref() == Some(task_dir.as_str())
+                {
+                    // Ensure isolated per-task directory exists before running command
+                    let escaped = task_dir.replace('\'', "'\\''");
+                    format!("mkdir -p '{escaped}' && {command}")
+                } else {
+                    command.to_owned()
+                };
                 let timeout_ms = args
                     .get("timeoutMs")
                     .or_else(|| args.get("block_until_ms"))
@@ -1979,7 +2112,7 @@ impl NativeAgentLoop {
                         &SandboxExecRequest {
                             bot_id: cfg.bot_id.clone(),
                             run_id: Some(cfg.run_id.to_string()),
-                            command: command.to_owned(),
+                            command: effective_command,
                             cwd,
                             timeout_ms,
                             channel_id: cfg.channel_id.clone(),
@@ -2157,17 +2290,14 @@ impl NativeAgentLoop {
                 ))
             }
             "ReadFile" => {
-                let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                let raw_path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
                     CoreError::validation("invalid_tool_args", "ReadFile requires 'path'")
                 })?;
+                let path =
+                    resolve_task_scoped_path(raw_path, cfg.default_working_directory.as_deref());
                 let res = self
                     .sandbox
-                    .fs_op(
-                        handle,
-                        &SandboxFsOp::ReadFile {
-                            path: path.to_owned(),
-                        },
-                    )
+                    .fs_op(handle, &SandboxFsOp::ReadFile { path: path.clone() })
                     .await?;
                 if res.ok {
                     if let Some(b64) = res.content_base64.as_deref() {
@@ -2189,7 +2319,8 @@ impl NativeAgentLoop {
                     // still calls `fs::read_to_string` on binary image files.
                     if err_text.contains("valid UTF-8")
                         && let Ok(bytes) =
-                            read_sandbox_binary_file(self.sandbox.as_ref(), handle, cfg, path).await
+                            read_sandbox_binary_file(self.sandbox.as_ref(), handle, cfg, &path)
+                                .await
                         && sniff_avatar_image(&bytes).is_some_and(|f| f.is_raster())
                     {
                         return format_inspected_image_output(
@@ -2201,23 +2332,47 @@ impl NativeAgentLoop {
                 }
             }
             "WriteFile" => {
-                let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                let raw_path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
                     CoreError::validation("invalid_tool_args", "WriteFile requires 'path'")
                 })?;
+                let path =
+                    resolve_task_scoped_path(raw_path, cfg.default_working_directory.as_deref());
                 let content = args
                     .get("content")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
+                // Serialize concurrent writes to the same canonical path across workers (`Spec 023` §2.3.3).
+                let file_guard = if let Some(ref pool) = self.pool {
+                    let lock_key = format!("{}:{}", cfg.bot_id, path);
+                    Some(
+                        PgAdvisoryResourceGuard::acquire_with_wait(
+                            pool,
+                            SHARED_FILE_WRITE_LOCK_NS,
+                            &lock_key,
+                            Duration::from_secs(15),
+                            cancel,
+                            "shared_file_write_busy",
+                            "Another task is currently writing to this file",
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
                 let res = self
                     .sandbox
                     .fs_op(
                         handle,
                         &SandboxFsOp::WriteFile {
-                            path: path.to_owned(),
+                            path: path.clone(),
                             content: content.to_owned(),
                         },
                     )
-                    .await?;
+                    .await;
+                if let Some(g) = file_guard {
+                    g.release().await;
+                }
+                let res = res?;
                 if res.ok {
                     Ok(ToolExecutionOutput::text(format!("Wrote '{path}'")))
                 } else {
@@ -2228,15 +2383,12 @@ impl NativeAgentLoop {
                 }
             }
             "ListDir" => {
-                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+                let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+                let path =
+                    resolve_task_scoped_path(raw_path, cfg.default_working_directory.as_deref());
                 let res = self
                     .sandbox
-                    .fs_op(
-                        handle,
-                        &SandboxFsOp::ListDir {
-                            path: path.to_owned(),
-                        },
-                    )
+                    .fs_op(handle, &SandboxFsOp::ListDir { path: path.clone() })
                     .await?;
                 if res.ok {
                     Ok(ToolExecutionOutput::text(res.entries.join("\n")))
@@ -2254,8 +2406,12 @@ impl NativeAgentLoop {
                         "Desktop graphical tools are unavailable or disabled by workspace task settings",
                     ));
                 }
-                let png = self.sandbox.screen_screenshot(handle).await?;
-                format_inspected_image_output("Captured cloud computer desktop screenshot", &png)
+                let gui_guard = self.acquire_gui_resource_guard(cfg, cancel).await?;
+                let png = self.sandbox.screen_screenshot(handle).await;
+                if let Some(g) = gui_guard {
+                    g.release().await;
+                }
+                format_inspected_image_output("Captured cloud computer desktop screenshot", &png?)
             }
             "Computer" => {
                 if self.catalog.namespace_meta("desktop").is_none() {
@@ -2264,31 +2420,39 @@ impl NativeAgentLoop {
                         "Desktop graphical tools are unavailable or disabled by workspace task settings",
                     ));
                 }
-                let is_pure_screenshot = args
-                    .get("action")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|a| a == "screenshot")
-                    && args.get("actions").is_none();
-                if !is_pure_screenshot {
-                    let _ = self.sandbox.screen_actions(handle, args).await?;
-                    // Brief settle delay (500ms) so UI animations/menus paint
-                    // before capturing the updated desktop screenshot.
-                    let final_action = args
-                        .get("actions")
-                        .and_then(|v| v.as_array())
-                        .and_then(|arr| arr.last())
-                        .and_then(|item| item.get("action"))
+                let gui_guard = self.acquire_gui_resource_guard(cfg, cancel).await?;
+                let res: Result<ToolExecutionOutput, CoreError> = async {
+                    let is_pure_screenshot = args
+                        .get("action")
                         .and_then(|v| v.as_str())
-                        .or_else(|| args.get("action").and_then(|v| v.as_str()));
-                    if !matches!(final_action, Some("wait" | "screenshot")) {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        .is_some_and(|a| a == "screenshot")
+                        && args.get("actions").is_none();
+                    if !is_pure_screenshot {
+                        let _ = self.sandbox.screen_actions(handle, args).await?;
+                        // Brief settle delay (500ms) so UI animations/menus paint
+                        // before capturing the updated desktop screenshot.
+                        let final_action = args
+                            .get("actions")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| arr.last())
+                            .and_then(|item| item.get("action"))
+                            .and_then(|v| v.as_str())
+                            .or_else(|| args.get("action").and_then(|v| v.as_str()));
+                        if !matches!(final_action, Some("wait" | "screenshot")) {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
                     }
+                    let png = self.sandbox.screen_screenshot(handle).await?;
+                    format_inspected_image_output(
+                        "Executed desktop action(s) and captured updated desktop screenshot",
+                        &png,
+                    )
                 }
-                let png = self.sandbox.screen_screenshot(handle).await?;
-                format_inspected_image_output(
-                    "Executed desktop action(s) and captured updated desktop screenshot",
-                    &png,
-                )
+                .await;
+                if let Some(g) = gui_guard {
+                    g.release().await;
+                }
+                res
             }
             name if name.starts_with("browser_") => {
                 if self.catalog.namespace_meta("browser").is_none() {
@@ -2297,7 +2461,12 @@ impl NativeAgentLoop {
                         "Browser tools are unavailable or disabled by workspace task settings",
                     ));
                 }
-                let out = self.sandbox.browser_call(handle, name, args).await?;
+                let gui_guard = self.acquire_gui_resource_guard(cfg, cancel).await?;
+                let out = self.sandbox.browser_call(handle, name, args).await;
+                if let Some(g) = gui_guard {
+                    g.release().await;
+                }
+                let out = out?;
                 if name == "browser_take_screenshot" {
                     let b64_opt = out
                         .get("data")
@@ -2631,6 +2800,34 @@ impl NativeAgentLoop {
         Some(item_id)
     }
 
+    /// Acquire exclusive cross-worker access to a graphical desktop/browser resource via
+    /// PostgreSQL session advisory lock (NEVER inserting a second row into `bot_run_leases`).
+    async fn acquire_gui_resource_guard(
+        &self,
+        cfg: &AgentTurnConfig,
+        cancel: &CancellationToken,
+    ) -> Result<Option<PgAdvisoryResourceGuard>, CoreError> {
+        let Some(ref pool) = self.pool else {
+            return Ok(None);
+        };
+        let resource_id = cfg
+            .computer_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&cfg.bot_id);
+        let guard = PgAdvisoryResourceGuard::acquire_with_wait(
+            pool,
+            GUI_RESOURCE_LOCK_NS,
+            resource_id,
+            Duration::from_secs(30),
+            cancel,
+            "gui_worker_busy",
+            "The graphical desktop/browser resource is currently busy with another task",
+        )
+        .await?;
+        Ok(Some(guard))
+    }
+
     async fn finish_with_checkpoint(
         &self,
         cfg: &AgentTurnConfig,
@@ -2639,13 +2836,34 @@ impl NativeAgentLoop {
         mut outcome: AgentTurnOutcome,
     ) -> Result<AgentTurnOutcome, CoreError> {
         if let Some((store, workspace_dir)) = home_store {
-            let cp = if let Some(handle) = sandbox_handle {
+            // Serialize cross-worker workspace archive export per `bot_id` (`Spec 023` §2.3.3).
+            let cancel = CancellationToken::new();
+            let archive_guard = if let Some(ref pool) = self.pool {
+                PgAdvisoryResourceGuard::acquire_with_wait(
+                    pool,
+                    WORKSPACE_ARCHIVE_LOCK_NS,
+                    &cfg.bot_id,
+                    Duration::from_secs(30),
+                    &cancel,
+                    "workspace_archive_busy",
+                    "Workspace archive export is currently locked by another worker",
+                )
+                .await
+                .ok()
+            } else {
+                None
+            };
+            let export_res = if let Some(handle) = sandbox_handle {
                 self.sandbox
                     .export_workspace(handle, workspace_dir, store)
-                    .await?
+                    .await
             } else {
-                store.save_checkpoint(&cfg.bot_id, workspace_dir)?
+                store.save_checkpoint(&cfg.bot_id, workspace_dir)
             };
+            if let Some(g) = archive_guard {
+                g.release().await;
+            }
+            let cp = export_res?;
             outcome.workspace_revision = Some(cp.revision);
         }
         Ok(outcome)

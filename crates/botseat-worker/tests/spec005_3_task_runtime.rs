@@ -410,6 +410,9 @@ async fn pg17_disabled_tools_epoch_prefix_stability_and_subagent_profile_routing
         executor_profile: Some("fast_exec".to_owned()),
         inference_provider: Some("mock-secondary".to_owned()),
         inference_reasoning: Some("low".to_owned()),
+        task_id: None,
+        task_generation: None,
+        workspace_subdir: None,
     };
     executor.execute_subagent_turn(sub_req).await.unwrap();
 

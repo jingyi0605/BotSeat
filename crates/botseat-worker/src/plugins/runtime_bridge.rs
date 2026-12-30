@@ -69,7 +69,7 @@ use botseat_plugins::{
 };
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -2864,6 +2864,71 @@ impl DbPluginToolBridge {
                         }
                     }
 
+                    // Spec 023 §2.3.2: Resolve the originating channel (preserving `bot_side_chat`)
+                    // and any linked `bot_tasks` / `subagents` context from `cfg.run_id` BEFORE
+                    // falling back to `bot_dm`, so temporary-session & background-task approvals
+                    // stay bound to their true origin channel and task generation.
+                    let mut origin_channel_id: Option<Uuid> = None;
+                    let mut linked_subagent_id: Option<Uuid> = None;
+                    let mut linked_task_id: Option<Uuid> = None;
+                    let mut linked_generation: Option<i64> = None;
+                    if let Ok(Some(run_ch)) = sqlx::query_scalar::<_, Option<Uuid>>(
+                        "SELECT channel_id FROM runs WHERE id = $1",
+                    )
+                    .bind(cfg.run_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    {
+                        origin_channel_id = run_ch;
+                    }
+                    if let Ok(Some(sub_row)) = sqlx::query(
+                        "SELECT id, parent_channel_id, task_id, task_generation FROM subagents WHERE current_run_id = $1 LIMIT 1",
+                    )
+                    .bind(cfg.run_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    {
+                        linked_subagent_id = sub_row.try_get("id").ok();
+                        if origin_channel_id.is_none() {
+                            origin_channel_id = sub_row
+                                .try_get::<Option<Uuid>, _>("parent_channel_id")
+                                .ok()
+                                .flatten();
+                        }
+                        linked_task_id =
+                            sub_row.try_get::<Option<Uuid>, _>("task_id").ok().flatten();
+                        linked_generation = sub_row
+                            .try_get::<Option<i64>, _>("task_generation")
+                            .ok()
+                            .flatten();
+                    }
+
+                    let mut req_payload = json!({
+                        "approvalType": "plugin_tool_write",
+                        "connectionId": conn.id.to_string(),
+                        "pluginKey": conn.plugin_key,
+                        "toolId": gated_tool_id,
+                        "toolName": tool_name,
+                        "argsHash": args_hash,
+                        "isDestructive": is_destructive,
+                        "arguments": forwarded_args,
+                    });
+                    if let Some(obj) = req_payload.as_object_mut() {
+                        if let Some(cid) = origin_channel_id {
+                            obj.insert("originChannelId".to_owned(), json!(cid));
+                        }
+                        obj.insert("runId".to_owned(), json!(cfg.run_id));
+                        if let Some(sid) = linked_subagent_id {
+                            obj.insert("subagentId".to_owned(), json!(sid));
+                        }
+                        if let Some(tid) = linked_task_id {
+                            obj.insert("taskId".to_owned(), json!(tid));
+                        }
+                        if let Some(task_gen) = linked_generation {
+                            obj.insert("generation".to_owned(), json!(task_gen));
+                        }
+                    }
+
                     let now = Utc::now();
                     let approval = ApprovalRequest {
                         id: new_uuid_v7(),
@@ -2877,16 +2942,7 @@ impl DbPluginToolBridge {
                         status: ApprovalStatus::ApprovalPending,
                         policy_version: Some(1),
                         read_lease_digest: None,
-                        request_payload: json!({
-                            "approvalType": "plugin_tool_write",
-                            "connectionId": conn.id.to_string(),
-                            "pluginKey": conn.plugin_key,
-                            "toolId": gated_tool_id,
-                            "toolName": tool_name,
-                            "argsHash": args_hash,
-                            "isDestructive": is_destructive,
-                            "arguments": forwarded_args,
-                        }),
+                        request_payload: req_payload,
                         decision_payload: None,
                         expires_at: Some(now + Duration::minutes(15)),
                         decided_at: None,
@@ -2902,7 +2958,10 @@ impl DbPluginToolBridge {
                     if saved.channel_id.is_none()
                         && let Some(bid) = bot_uuid
                     {
-                        let channel_id = resolve_or_create_owner_bot_dm(&self.pool, bid).await?;
+                        let channel_id = match origin_channel_id {
+                            Some(cid) => cid,
+                            None => resolve_or_create_owner_bot_dm(&self.pool, bid).await?,
+                        };
                         let msg_id = new_uuid_v7();
                         let card_meta = json!({
                             "cardType": "plugin-tool-write",
@@ -2913,6 +2972,10 @@ impl DbPluginToolBridge {
                             "toolId": gated_tool_id,
                             "toolName": tool_name,
                             "isDestructive": is_destructive,
+                            "originChannelId": channel_id,
+                            "taskId": linked_task_id,
+                            "subagentId": linked_subagent_id,
+                            "generation": linked_generation,
                         });
                         sqlx::query(
                             r#"

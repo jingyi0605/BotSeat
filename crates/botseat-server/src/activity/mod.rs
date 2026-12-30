@@ -281,8 +281,67 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
             // and enrich with `kind = "approval_decided"`, `channelId`, and `<system_reminder>` prompt
             // when a channel is linked so the worker actually runs a continuation turn.
             let effective_bot_id = bot_id.or(row_bot_id);
-            if let Some(bid) = effective_bot_id {
-                let effective_channel_id = match row_channel_id {
+            let linked_task_id = request_payload
+                .get("taskId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let linked_generation = request_payload.get("generation").and_then(Value::as_i64);
+            let origin_channel_from_payload = request_payload
+                .get("originChannelId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok());
+            if let (Some(tid), Some(task_gen)) = (linked_task_id, linked_generation) {
+                let parsed_kind = kind
+                    .parse::<ApprovalKind>()
+                    .unwrap_or(ApprovalKind::HostAction);
+                let decision_str = match action {
+                    PanelApprovalAction::Approve => "approved",
+                    PanelApprovalAction::Reject => "denied",
+                };
+                let prompt = crate::plugins::drafts_and_bitwarden::build_approval_decision_prompt(
+                    &crate::plugins::drafts_and_bitwarden::ApprovalPromptInput {
+                        approval_id,
+                        kind: parsed_kind,
+                        request_payload: &request_payload,
+                        source_call_id: source_call_id.as_deref(),
+                        decision: decision_str,
+                        note: None,
+                        always_allow: false,
+                        storage_exec_outcome: None,
+                    },
+                );
+                let spec023 = botseat_db::Spec023Repo::new(pool.clone());
+                if action == PanelApprovalAction::Approve {
+                    let _ = spec023
+                        .resume_task_after_approval(tid, task_gen, approval_id, Some(&prompt))
+                        .await;
+                } else {
+                    let epoch: i32 = if let Some(bid) = effective_bot_id {
+                        sqlx::query_scalar("SELECT ownership_epoch FROM bots WHERE id = $1")
+                            .bind(bid)
+                            .fetch_optional(pool)
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or(1)
+                    } else {
+                        1
+                    };
+                    let _ = spec023
+                        .transition_task_fenced(
+                            tid,
+                            task_gen,
+                            epoch,
+                            botseat_core::enums::BotTaskStatus::Failed,
+                            None,
+                            None,
+                            None,
+                            Some("approval_denied"),
+                        )
+                        .await;
+                }
+            } else if let Some(bid) = effective_bot_id {
+                let effective_channel_id = match row_channel_id.or(origin_channel_from_payload) {
                     Some(cid) => Some(cid),
                     None => sqlx::query_scalar::<_, Uuid>(
                         r#"

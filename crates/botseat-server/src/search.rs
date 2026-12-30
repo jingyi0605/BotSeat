@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use axum::Json;
 use axum::extract::{Extension, Query, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,7 @@ const MAX_RETURNED_RESULTS: usize = 24;
 pub struct SearchQuery {
     pub q: Option<String>,
     pub category: Option<String>,
+    pub capabilities: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -118,9 +119,12 @@ fn allowed_entity_types(category: &str) -> ApiResult<Option<Vec<&'static str>>> 
 pub async fn search_handler(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
     Query(query): Query<SearchQuery>,
 ) -> ApiResult<Response> {
     let started = Instant::now();
+    let supports_parallel_tasks =
+        crate::spec023::client_supports_parallel_tasks(&headers, query.capabilities.as_deref());
     let category = query.category.as_deref().unwrap_or("all").trim();
     let entity_types = allowed_entity_types(category)?;
     let normalized = normalize_search_query(query.q.as_deref().unwrap_or_default());
@@ -148,6 +152,8 @@ pub async fn search_handler(
                 FROM search_documents sd
                 LEFT JOIN bots b ON b.id = sd.bot_id
                 LEFT JOIN channels c ON sd.entity_type = 'channel' AND c.id::text = sd.entity_id
+                LEFT JOIN channel_messages cm ON sd.entity_type = 'message' AND cm.id::text = sd.entity_id
+                LEFT JOIN channels mc ON mc.id = cm.channel_id
                 WHERE ($1::text[] IS NULL OR sd.entity_type = ANY($1))
                   AND sd.tsv @@ to_tsquery('simple', $2)
                   AND (
@@ -160,7 +166,8 @@ pub async fn search_handler(
                       )
                   )
                   AND (NOT $3 OR sd.owner_id = $4)
-                  AND (sd.entity_type <> 'channel' OR (c.id IS NOT NULL AND c.archived_at IS NULL AND c.kind <> 'agent_dm'))
+                  AND (sd.entity_type <> 'channel' OR (c.id IS NOT NULL AND c.archived_at IS NULL AND c.kind <> 'agent_dm' AND ($6::bool OR c.kind <> 'bot_side_chat')))
+                  AND (sd.entity_type <> 'message' OR (mc.id IS NOT NULL AND mc.archived_at IS NULL AND mc.kind <> 'agent_dm' AND ($6::bool OR mc.kind <> 'bot_side_chat')))
                 ORDER BY sd.updated_at DESC
                 LIMIT $5
             )
@@ -174,6 +181,7 @@ pub async fn search_handler(
         .bind(is_enterprise)
         .bind(&auth.user_id)
         .bind(MAX_CANDIDATES)
+        .bind(supports_parallel_tasks)
         .fetch_all(&state.pool)
         .await?;
 
@@ -199,6 +207,8 @@ pub async fn search_handler(
             FROM search_documents sd
             LEFT JOIN bots b ON b.id = sd.bot_id
             LEFT JOIN channels c ON sd.entity_type = 'channel' AND c.id::text = sd.entity_id
+            LEFT JOIN channel_messages cm ON sd.entity_type = 'message' AND cm.id::text = sd.entity_id
+            LEFT JOIN channels mc ON mc.id = cm.channel_id
             WHERE ($1::text[] IS NULL OR sd.entity_type = ANY($1))
               AND lower(sd.title) LIKE $2 ESCAPE '\'
               AND (
@@ -211,7 +221,8 @@ pub async fn search_handler(
                   )
               )
               AND (NOT $3 OR sd.owner_id = $4)
-              AND (sd.entity_type <> 'channel' OR (c.id IS NOT NULL AND c.archived_at IS NULL AND c.kind <> 'agent_dm'))
+              AND (sd.entity_type <> 'channel' OR (c.id IS NOT NULL AND c.archived_at IS NULL AND c.kind <> 'agent_dm' AND ($6::bool OR c.kind <> 'bot_side_chat')))
+              AND (sd.entity_type <> 'message' OR (mc.id IS NOT NULL AND mc.archived_at IS NULL AND mc.kind <> 'agent_dm' AND ($6::bool OR mc.kind <> 'bot_side_chat')))
             ORDER BY (lower(sd.title) = $5) DESC, sd.updated_at DESC
             LIMIT 24
             "#,
@@ -221,6 +232,7 @@ pub async fn search_handler(
         .bind(is_enterprise)
         .bind(&auth.user_id)
         .bind(&norm_lower)
+        .bind(supports_parallel_tasks)
         .fetch_all(&state.pool)
         .await?;
 
@@ -256,6 +268,8 @@ pub async fn search_handler(
             FROM search_documents sd
             LEFT JOIN bots b ON b.id = sd.bot_id
             LEFT JOIN channels c ON sd.entity_type = 'channel' AND c.id::text = sd.entity_id
+            LEFT JOIN channel_messages cm ON sd.entity_type = 'message' AND cm.id::text = sd.entity_id
+            LEFT JOIN channels mc ON mc.id = cm.channel_id
             WHERE ($1::text[] IS NULL OR sd.entity_type = ANY($1))
               AND (
                   sd.bot_id IS NULL
@@ -267,7 +281,8 @@ pub async fn search_handler(
                   )
               )
               AND (NOT $2 OR sd.owner_id = $3)
-              AND (sd.entity_type <> 'channel' OR (c.id IS NOT NULL AND c.archived_at IS NULL AND c.kind <> 'agent_dm'))
+              AND (sd.entity_type <> 'channel' OR (c.id IS NOT NULL AND c.archived_at IS NULL AND c.kind <> 'agent_dm' AND ($4::bool OR c.kind <> 'bot_side_chat')))
+              AND (sd.entity_type <> 'message' OR (mc.id IS NOT NULL AND mc.archived_at IS NULL AND mc.kind <> 'agent_dm' AND ($4::bool OR mc.kind <> 'bot_side_chat')))
             ORDER BY sd.updated_at DESC
             LIMIT 24
             "#,
@@ -275,6 +290,7 @@ pub async fn search_handler(
         .bind(&type_filter)
         .bind(is_enterprise)
         .bind(&auth.user_id)
+        .bind(supports_parallel_tasks)
         .fetch_all(&state.pool)
         .await?;
 

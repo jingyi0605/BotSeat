@@ -709,18 +709,88 @@ fn extract_drafting_policy(policy: Option<&Value>) -> (bool, Vec<String>) {
     (skip_review, whitelist)
 }
 
+/// Resolve `(origin_channel_id, subagent_id, task_id, task_generation)` for an approval created
+/// during `run_id`, ensuring `bot_side_chat` and background `bot_tasks` approvals route back to
+/// their true originating conversation and can resume in place on approval.
+pub(crate) async fn resolve_run_approval_context(
+    pool: &sqlx::PgPool,
+    run_id: Option<Uuid>,
+) -> (Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<i64>) {
+    let Some(rid) = run_id else {
+        return (None, None, None, None);
+    };
+    if let Ok(Some(row)) = sqlx::query(
+        r#"
+        SELECT s.id AS subagent_id,
+               s.parent_channel_id,
+               s.task_id,
+               COALESCE(t.generation, s.task_generation) AS task_generation,
+               COALESCE(t.origin_channel_id, s.parent_channel_id) AS origin_channel_id
+        FROM subagents s
+        LEFT JOIN bot_tasks t ON t.id = s.task_id
+        WHERE s.current_run_id = $1
+        ORDER BY s.updated_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(rid)
+    .fetch_optional(pool)
+    .await
+    {
+        let origin_cid: Option<Uuid> = row.try_get("origin_channel_id").ok().flatten();
+        let sub_id: Option<Uuid> = row.try_get("subagent_id").ok();
+        let task_id: Option<Uuid> = row.try_get("task_id").ok().flatten();
+        let task_gen: Option<i64> = row.try_get("task_generation").ok().flatten();
+        return (origin_cid, sub_id, task_id, task_gen);
+    }
+
+    let run_cid: Option<Uuid> = sqlx::query_scalar("SELECT channel_id FROM runs WHERE id = $1")
+        .bind(rid)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    (run_cid, None, None, None)
+}
+
 pub(crate) async fn resolve_owner_bot_dm_channel(
     state: &AppState,
     bot_id: Uuid,
     requested_channel: Option<Uuid>,
 ) -> ApiResult<Uuid> {
-    if let Some(cid) = requested_channel {
-        let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM channels WHERE id = $1")
-            .bind(cid)
-            .fetch_optional(&state.pool)
-            .await?;
-        if kind.as_deref() == Some(ChannelKind::BotDm.as_str()) {
+    if let Some(cid) = requested_channel
+        && let Some(row) = sqlx::query(
+            r#"
+            SELECT kind, metadata, archived_at
+            FROM channels
+            WHERE id = $1
+            "#,
+        )
+        .bind(cid)
+        .fetch_optional(&state.pool)
+        .await?
+    {
+        let kind: String = row.try_get("kind")?;
+        let archived_at: Option<chrono::DateTime<chrono::Utc>> = row.try_get("archived_at")?;
+        let metadata: Value = row.try_get("metadata")?;
+        if kind == ChannelKind::BotDm.as_str() && archived_at.is_none() {
             return Ok(cid);
+        }
+        if kind == ChannelKind::BotSideChat.as_str() && archived_at.is_none() {
+            let deleting = metadata
+                .get("sideChat")
+                .and_then(|sc| sc.get("deletingAt"))
+                .and_then(Value::as_str)
+                .is_some();
+            let owner_bot_matches = metadata
+                .get("sideChat")
+                .and_then(|sc| sc.get("botId"))
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .is_none_or(|b| b == bot_id);
+            if !deleting && owner_bot_matches {
+                return Ok(cid);
+            }
         }
     }
 
@@ -1522,13 +1592,14 @@ pub async fn request_credential_approval_core(
         }
     }
 
-    // Optionally publish an interactive approval card into the owner's DM channel
-    let mut card_channel_id = req.channel_id;
+    // Resolve originating channel & background task context so approvals never leak from
+    // `bot_side_chat` into `bot_dm` and can resume linked `bot_tasks` in place.
+    let (run_origin_cid, run_subagent_id, run_task_id, run_task_gen) =
+        resolve_run_approval_context(&state.pool, req.run_id).await;
+    let mut card_channel_id = req.channel_id.or(run_origin_cid);
     let mut card_message_id: Option<Uuid> = None;
     if let Some(bot_id) = req.bot_id {
-        if card_channel_id.is_none()
-            && let Ok(ch_id) = resolve_owner_bot_dm_channel(state, bot_id, None).await
-        {
+        if let Ok(ch_id) = resolve_owner_bot_dm_channel(state, bot_id, card_channel_id).await {
             card_channel_id = Some(ch_id);
         }
         if let Some(ch_id) = card_channel_id {
@@ -1605,6 +1676,10 @@ pub async fn request_credential_approval_core(
             "targetHostname": target_hostname,
             "fields": req.fields,
             "taskScopeId": task_scope_id,
+            "originChannelId": card_channel_id.map(|id| id.to_string()),
+            "subagentId": run_subagent_id.map(|id| id.to_string()),
+            "taskId": run_task_id.map(|id| id.to_string()),
+            "generation": run_task_gen,
         }),
         decision_payload: None,
         expires_at: Some(now + Duration::seconds(ttl)),
@@ -3034,7 +3109,71 @@ pub(crate) async fn enqueue_approval_decision_wake(
     ctx: ApprovalWakeContext<'_>,
 ) -> Option<Uuid> {
     let mut bot_id = ctx.approval.bot_id;
-    let mut channel_id = ctx.approval.channel_id;
+    let mut channel_id = ctx.approval.channel_id.or_else(|| {
+        ctx.approval
+            .request_payload
+            .get("originChannelId")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+    });
+
+    // Spec 023 §2.3.2: If this approval belongs to a background `bot_tasks` execution,
+    // resume or fail the task directly under its existing `task_id` and `subagent_id`!
+    let linked_task_id = ctx
+        .approval
+        .request_payload
+        .get("taskId")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let linked_generation = ctx
+        .approval
+        .request_payload
+        .get("generation")
+        .and_then(Value::as_i64);
+    if let (Some(tid), Some(task_gen)) = (linked_task_id, linked_generation) {
+        let prompt = build_approval_decision_prompt(&ApprovalPromptInput {
+            approval_id: ctx.approval.id,
+            kind: ctx.approval.kind,
+            request_payload: &ctx.approval.request_payload,
+            source_call_id: ctx.approval.source_call_id.as_deref(),
+            decision: ctx.decision,
+            note: ctx.note,
+            always_allow: ctx.always_allow,
+            storage_exec_outcome: ctx.storage_exec_outcome,
+        });
+        let spec023 = botseat_db::Spec023Repo::new(pool.clone());
+        if ctx.decision == "approved" {
+            let _ = spec023
+                .resume_task_after_approval(tid, task_gen, ctx.approval.id, Some(&prompt))
+                .await;
+            return Some(ctx.approval.id);
+        } else {
+            let epoch: i32 = if let Some(bid) = bot_id {
+                sqlx::query_scalar("SELECT ownership_epoch FROM bots WHERE id = $1")
+                    .bind(bid)
+                    .fetch_optional(pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+            let _ = spec023
+                .transition_task_fenced(
+                    tid,
+                    task_gen,
+                    epoch,
+                    botseat_core::enums::BotTaskStatus::Failed,
+                    None,
+                    None,
+                    None,
+                    Some(ctx.decision),
+                )
+                .await;
+            return Some(ctx.approval.id);
+        }
+    }
 
     if (bot_id.is_none() || channel_id.is_none())
         && let Some(msg_id) = ctx.approval.message_id

@@ -57,7 +57,7 @@ use botseat_messaging::{inspect_image_for_vision, process_avatar_image};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
@@ -189,6 +189,8 @@ pub struct InternalToolCallRequest {
     pub subagent_type: Option<String>,
     #[serde(default)]
     pub is_coordinated_assigned_turn: bool,
+    #[serde(default)]
+    pub user_message_id: Option<Uuid>,
     #[serde(default)]
     pub arguments: Value,
 }
@@ -4389,6 +4391,122 @@ pub async fn post_internal_tool_call(
             if prompt.trim().is_empty() {
                 return Err(ApiError::bad_request("invalid_request", "prompt required"));
             }
+
+            let group_repo = Spec005GroupRepo::new(state.pool.clone());
+            let spec023 = botseat_db::Spec023Repo::new(state.pool.clone());
+
+            // Spec 023 §2.3.2 & §3.3.1: `Task(resume)` continues an existing subagent & task in place.
+            if let Some(resume_raw) = req
+                .arguments
+                .get("resume")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let resume_sid = Uuid::parse_str(resume_raw).map_err(|_| {
+                    ApiError::bad_request("invalid_request", "resume must be a valid subagent UUID")
+                })?;
+                let existing_sub = group_repo
+                    .get_subagent(resume_sid)
+                    .await?
+                    .filter(|s| s.parent_bot_id == bot.id)
+                    .ok_or_else(|| {
+                        ApiError::not_found("subagent_not_found", "Subagent to resume not found")
+                    })?;
+                if let (Some(eff_ch), Some(sub_ch)) =
+                    (effective_channel_id, existing_sub.parent_channel_id)
+                    && eff_ch != sub_ch
+                {
+                    return Err(ApiError::not_found(
+                        "subagent_not_found",
+                        "Subagent does not belong to this channel",
+                    ));
+                }
+
+                let steer_cid = req
+                    .arguments
+                    .get("launchCallId")
+                    .and_then(Value::as_str)
+                    .map(|c| format!("task-resume:{c}"))
+                    .unwrap_or_else(|| format!("task-resume:{}", Uuid::now_v7().simple()));
+
+                if let Some(tid) = existing_sub.task_id {
+                    let outcome = spec023
+                        .steer_or_resume_task(
+                            bot.id,
+                            tid,
+                            &bot.owner_user_id,
+                            bot.ownership_epoch,
+                            None,
+                            &steer_cid,
+                            prompt,
+                        )
+                        .await?;
+                    state.wakeup.notify();
+                    return Ok(Json(json!({
+                        "ok": true,
+                        "resumed": outcome.delivery == "resumed",
+                        "delivery": outcome.delivery,
+                        "taskId": outcome.task.id,
+                        "task": outcome.task,
+                        "subagent": existing_sub,
+                        "agentId": existing_sub.id,
+                    })));
+                }
+
+                // Internal non-task subagent resume
+                if matches!(existing_sub.status.as_str(), "stopped" | "cancelled") {
+                    return Err(ApiError::conflict(
+                        "task_version_conflict",
+                        "Cancelled subagent cannot be resumed",
+                    ));
+                }
+                let (msg, _) = spec023
+                    .enqueue_subagent_message(
+                        existing_sub.id,
+                        None,
+                        botseat_core::enums::SubagentMessageSenderKind::ParentAgent,
+                        &steer_cid,
+                        prompt,
+                    )
+                    .await?;
+                if matches!(existing_sub.status.as_str(), "completed" | "failed") {
+                    let next_gen = existing_sub.task_generation.unwrap_or(1) + 1;
+                    sqlx::query(
+                        "UPDATE subagents SET status = 'queued', task_generation = $2, current_run_id = NULL, error = NULL, updated_at = now() WHERE id = $1",
+                    )
+                    .bind(existing_sub.id)
+                    .bind(next_gen)
+                    .execute(&state.pool)
+                    .await?;
+                    let mut wake_job = botseat_core::models::EnqueueJob::new(
+                        botseat_core::enums::JobQueueName::BotWake,
+                        json!({
+                            "kind": "subagent_run",
+                            "subagentId": existing_sub.id,
+                            "parentBotId": bot.id,
+                            "taskGeneration": next_gen,
+                            "resumed": true,
+                        }),
+                    );
+                    wake_job.dedupe_key = Some(format!(
+                        "subagent-run:{}:g{next_gen}:resume",
+                        existing_sub.id
+                    ));
+                    let _ = botseat_db::JobQueueRepo::new(state.pool.clone())
+                        .enqueue_deduped(&wake_job)
+                        .await?;
+                }
+                state.wakeup.notify();
+                return Ok(Json(json!({
+                    "ok": true,
+                    "resumed": true,
+                    "subagent": existing_sub,
+                    "agentId": existing_sub.id,
+                    "messageId": msg.id,
+                })));
+            }
+
             let raw_type = req
                 .arguments
                 .get("subagent_type")
@@ -4429,7 +4547,114 @@ pub async fn post_internal_tool_call(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("call-{}", Uuid::now_v7().simple()));
-            let group_repo = Spec005GroupRepo::new(state.pool.clone());
+            let description = req.arguments.get("description").and_then(Value::as_str);
+
+            // Determine whether this Task represents a user-facing assignment (persisted in `bot_tasks`)
+            // vs an internal auxiliary / routine / group execution (stays hidden in `subagents` only).
+            let internal_auxiliary = req
+                .arguments
+                .get("internalAuxiliary")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || canonical_type.is_zero_tool();
+            let channel_kind_opt: Option<String> = if let Some(cid) = effective_channel_id {
+                sqlx::query_scalar("SELECT kind FROM channels WHERE id = $1")
+                    .bind(cid)
+                    .fetch_optional(&state.pool)
+                    .await?
+            } else {
+                None
+            };
+            let run_meta: Option<(String, Option<Uuid>)> = if let Some(rid) = req.run_id {
+                sqlx::query("SELECT origin, user_message_id FROM runs WHERE id = $1")
+                    .bind(rid)
+                    .fetch_optional(&state.pool)
+                    .await?
+                    .map(|r| {
+                        (
+                            r.try_get::<String, _>("origin").unwrap_or_default(),
+                            r.try_get::<Option<Uuid>, _>("user_message_id")
+                                .ok()
+                                .flatten(),
+                        )
+                    })
+            } else {
+                None
+            };
+            let is_routine_or_group = matches!(
+                run_meta.as_ref().map(|(o, _)| o.as_str()),
+                Some("routine" | "curation" | "group" | "voice_digest_silent" | "automation")
+            ) || matches!(
+                req.run_origin.as_deref(),
+                Some("routine" | "curation" | "group" | "voice_digest_silent" | "automation")
+            );
+            let is_user_facing = !internal_auxiliary
+                && !is_routine_or_group
+                && matches!(
+                    channel_kind_opt.as_deref(),
+                    Some("bot_dm" | "bot_side_chat")
+                );
+
+            if is_user_facing && let Some(origin_cid) = effective_channel_id {
+                let origin_msg_id = req
+                    .user_message_id
+                    .or_else(|| run_meta.and_then(|(_, umid)| umid));
+                let delivery_mode = if let Some(umid) = origin_msg_id {
+                    sqlx::query_scalar::<_, Option<String>>(
+                        "SELECT metadata->>'deliveryMode' FROM channel_messages WHERE id = $1",
+                    )
+                    .bind(umid)
+                    .fetch_optional(&state.pool)
+                    .await?
+                    .flatten()
+                    .and_then(|s| s.parse::<botseat_core::enums::BotTaskDeliveryMode>().ok())
+                    .unwrap_or(botseat_core::enums::BotTaskDeliveryMode::Panel)
+                } else {
+                    botseat_core::enums::BotTaskDeliveryMode::Panel
+                };
+                let next_assignment_no: i32 = if let Some(umid) = origin_msg_id {
+                    sqlx::query_scalar(
+                        "SELECT COALESCE(MAX(assignment_no), 0) + 1 FROM bot_tasks WHERE origin_channel_id = $1 AND origin_message_id = $2",
+                    )
+                    .bind(origin_cid)
+                    .bind(umid)
+                    .fetch_one(&state.pool)
+                    .await?
+                } else {
+                    1
+                };
+                let (task, sub, _dup) = spec023
+                    .create_task_with_subagent(&botseat_db::CreateTaskWithSubagentInput {
+                        bot_id: bot.id,
+                        owner_user_id: bot.owner_user_id.clone(),
+                        ownership_epoch: bot.ownership_epoch,
+                        origin_channel_id: origin_cid,
+                        origin_message_id: origin_msg_id,
+                        assignment_no: next_assignment_no,
+                        delivery_mode,
+                        parent_run_id,
+                        launch_call_id: call_id,
+                        raw_subagent_type: raw_type.map(str::to_owned),
+                        title: description.map(str::to_owned),
+                        prompt: prompt.to_owned(),
+                        model: resolved_model,
+                        executor_profile: resolved_profile,
+                        inference_provider: resolved_provider,
+                        inference_reasoning: resolved_reasoning,
+                    })
+                    .await?;
+                state.wakeup.notify();
+                return Ok(Json(json!({
+                    "ok": true,
+                    "taskId": task.id,
+                    "task": task,
+                    "subagent": sub,
+                    "subagentId": sub.id,
+                    "agentId": sub.id,
+                    "systemReminder": reminder,
+                })));
+            }
+
             let sub = group_repo
                 .create_subagent_with_profile(
                     bot.id,
@@ -4437,7 +4662,7 @@ pub async fn post_internal_tool_call(
                     effective_channel_id,
                     &call_id,
                     raw_type,
-                    req.arguments.get("description").and_then(Value::as_str),
+                    description,
                     prompt,
                     resolved_model.as_deref(),
                     resolved_profile.as_deref(),
@@ -4449,78 +4674,221 @@ pub async fn post_internal_tool_call(
             Ok(Json(json!({
                 "ok": true,
                 "subagent": sub,
+                "agentId": sub.id,
                 "systemReminder": reminder,
             })))
         }
 
         "CheckSubagent" => {
-            let sid = req
+            let group_repo = Spec005GroupRepo::new(state.pool.clone());
+            let raw_sid = req
+                .arguments
+                .get("subagent_id")
+                .or_else(|| req.arguments.get("subagentId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if let Some(sid_str) = raw_sid {
+                let sid = Uuid::parse_str(sid_str).map_err(|_| {
+                    ApiError::bad_request("invalid_request", "subagent_id must be a valid UUID")
+                })?;
+                let sub = group_repo
+                    .get_subagent(sid)
+                    .await?
+                    .filter(|s| s.parent_bot_id == bot.id)
+                    .ok_or_else(|| {
+                        ApiError::not_found("subagent_not_found", "Subagent not found")
+                    })?;
+                return Ok(Json(json!({
+                    "ok": true,
+                    "subagent": sub,
+                    "taskId": sub.task_id,
+                })));
+            }
+
+            // Omit `subagent_id` to enumerate all active subagents for this bot (scoped to channel when present)
+            let rows = sqlx::query(
+                r#"
+                SELECT id, subagent_type, description, status, task_id, task_generation,
+                       parent_channel_id, current_run_id, created_at, updated_at
+                FROM subagents
+                WHERE parent_bot_id = $1
+                  AND ($2::uuid IS NULL OR parent_channel_id = $2)
+                  AND status IN ('queued', 'running', 'waiting')
+                ORDER BY created_at ASC
+                LIMIT 50
+                "#,
+            )
+            .bind(bot.id)
+            .bind(effective_channel_id)
+            .fetch_all(&state.pool)
+            .await?;
+
+            let list: Vec<Value> = rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "id": r.try_get::<Uuid, _>("id").ok(),
+                        "subagentId": r.try_get::<Uuid, _>("id").ok(),
+                        "subagentType": r.try_get::<String, _>("subagent_type").ok(),
+                        "description": r.try_get::<Option<String>, _>("description").ok().flatten(),
+                        "status": r.try_get::<String, _>("status").ok(),
+                        "taskId": r.try_get::<Option<Uuid>, _>("task_id").ok().flatten(),
+                        "taskGeneration": r.try_get::<Option<i64>, _>("task_generation").ok().flatten(),
+                        "parentChannelId": r.try_get::<Option<Uuid>, _>("parent_channel_id").ok().flatten(),
+                        "currentRunId": r.try_get::<Option<Uuid>, _>("current_run_id").ok().flatten(),
+                        "createdAt": r.try_get::<chrono::DateTime<chrono::Utc>, _>("created_at").ok(),
+                        "updatedAt": r.try_get::<chrono::DateTime<chrono::Utc>, _>("updated_at").ok(),
+                    })
+                })
+                .collect();
+            Ok(Json(json!({ "ok": true, "subagents": list })))
+        }
+
+        "StopSubagent" => {
+            let stop_all = req
+                .arguments
+                .get("all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let raw_sid = req
                 .arguments
                 .get("subagentId")
+                .or_else(|| req.arguments.get("subagent_id"))
                 .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .ok_or_else(|| ApiError::bad_request("invalid_request", "subagentId required"))?;
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if stop_all && raw_sid.is_some() {
+                return Err(ApiError::bad_request(
+                    "invalid_request",
+                    "Provide either subagentId or all: true, not both",
+                ));
+            }
+            if !stop_all && raw_sid.is_none() {
+                return Err(ApiError::bad_request(
+                    "invalid_request",
+                    "subagentId or all: true is required",
+                ));
+            }
+
+            if stop_all {
+                let active_ids: Vec<Uuid> = sqlx::query_scalar(
+                    r#"
+                    SELECT id
+                    FROM subagents
+                    WHERE parent_bot_id = $1
+                      AND ($2::uuid IS NULL OR parent_channel_id = $2)
+                      AND status IN ('queued', 'running', 'waiting')
+                    "#,
+                )
+                .bind(bot.id)
+                .bind(effective_channel_id)
+                .fetch_all(&state.pool)
+                .await?;
+                let stopped = crate::stop::stop_specific_subagents(
+                    &state,
+                    &active_ids,
+                    "stopped_all_by_parent",
+                )
+                .await
+                .map_err(|e| ApiError::unavailable("cancel_transport_pending", e))?;
+                return Ok(Json(json!({
+                    "ok": true,
+                    "all": true,
+                    "stoppedSubagentIds": stopped,
+                })));
+            }
+
+            let sid = Uuid::parse_str(raw_sid.unwrap()).map_err(|_| {
+                ApiError::bad_request("invalid_request", "subagentId must be a valid UUID")
+            })?;
             let group_repo = Spec005GroupRepo::new(state.pool.clone());
             let sub = group_repo
                 .get_subagent(sid)
                 .await?
+                .filter(|s| s.parent_bot_id == bot.id)
                 .ok_or_else(|| ApiError::not_found("subagent_not_found", "Subagent not found"))?;
-            Ok(Json(json!({ "ok": true, "subagent": sub })))
-        }
 
-        "StopSubagent" => {
-            let sid = req
-                .arguments
-                .get("subagentId")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .ok_or_else(|| ApiError::bad_request("invalid_request", "subagentId required"))?;
-            let group_repo = Spec005GroupRepo::new(state.pool.clone());
-            let sub = group_repo
-                .update_subagent_status(sid, "stopped", None, Some("stopped by parent"))
-                .await?
-                .ok_or_else(|| ApiError::not_found("subagent_not_found", "Subagent not found"))?;
-            if let Some(child_run_id) = sub.current_run_id {
-                let _ = sqlx::query(
-                    r#"
-                    UPDATE runs
-                    SET status = 'cancelled',
-                        completed_at = COALESCE(completed_at, now()),
-                        updated_at = now()
-                    WHERE id = $1
-                      AND status IN ('queued', 'running')
-                    "#,
-                )
-                .bind(child_run_id)
-                .execute(&state.pool)
-                .await;
-                state
-                    .plugins
-                    .purge_run_leases(sub.parent_bot_id, Some(child_run_id));
-                let _ = Spec010PluginRepo::new(state.pool.clone())
-                    .revoke_credential_approvals_for_runs(&[child_run_id], "subagent_stopped")
-                    .await;
-            }
-            state.wakeup.notify();
-            Ok(Json(json!({ "ok": true, "subagent": sub })))
+            let stopped =
+                crate::stop::stop_specific_subagents(&state, &[sub.id], "stopped_by_parent")
+                    .await
+                    .map_err(|e| ApiError::unavailable("cancel_transport_pending", e))?;
+            let updated = group_repo.get_subagent(sub.id).await?.unwrap_or(sub);
+            Ok(Json(json!({
+                "ok": true,
+                "subagent": updated,
+                "stoppedSubagentIds": stopped,
+            })))
         }
 
         "MessageSubagent" => {
             let sid = req
                 .arguments
-                .get("subagentId")
+                .get("subagent_id")
+                .or_else(|| req.arguments.get("subagentId"))
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .and_then(|s| Uuid::parse_str(s).ok())
-                .ok_or_else(|| ApiError::bad_request("invalid_request", "subagentId required"))?;
+                .ok_or_else(|| {
+                    ApiError::bad_request("invalid_request", "subagent_id (or subagentId) required")
+                })?;
+            let message_text = req
+                .arguments
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "message required"))?;
             let group_repo = Spec005GroupRepo::new(state.pool.clone());
             let sub = group_repo
                 .get_subagent(sid)
                 .await?
+                .filter(|s| s.parent_bot_id == bot.id)
                 .ok_or_else(|| ApiError::not_found("subagent_not_found", "Subagent not found"))?;
+
+            if matches!(
+                sub.status.as_str(),
+                "completed" | "failed" | "stopped" | "cancelled"
+            ) {
+                return Err(ApiError::conflict(
+                    "subagent_already_finished",
+                    format!(
+                        "Subagent {} has already finished (status: {}). Use Task with resume to continue it.",
+                        sub.id, sub.status
+                    ),
+                ));
+            }
+
+            let client_id = req
+                .arguments
+                .get("clientId")
+                .or_else(|| req.arguments.get("callId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("msg-sub:{}", Uuid::now_v7().simple()));
+            let spec023 = botseat_db::Spec023Repo::new(state.pool.clone());
+            let (saved_msg, was_dup) = spec023
+                .enqueue_subagent_message(
+                    sub.id,
+                    sub.task_id,
+                    botseat_core::enums::SubagentMessageSenderKind::ParentAgent,
+                    &client_id,
+                    message_text,
+                )
+                .await?;
+            state.wakeup.notify();
             Ok(Json(json!({
                 "ok": true,
                 "accepted": true,
+                "duplicate": was_dup,
                 "subagentId": sub.id,
+                "taskId": sub.task_id,
+                "messageId": saved_msg.id,
+                "sequence": saved_msg.sequence,
             })))
         }
 
