@@ -1411,6 +1411,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   setupCodeInvalid: "The code is invalid or expired. Generate a new one on the destination server.",
   setupSecureTransport: "Connect using HTTPS or a localhost tunnel to initialize this server.",
   setupWorkspaceReadOnly: "The destination workspace is read-only. Make it writable or turn off workspace copying, then get a new code.",
+  migrateReplaceWorkspaceReadOnly: "The destination workspace is read-only. Make /workspace writable on the target server and retry, or turn off workspace copying.",
   setupStorageConflict: "Check destination permissions and existing files before retrying.",
   setupMigrationHint: "Import from OutcomeGo and sign in with your original account.",
   entryMigrateExistingData: "Migrate existing data",
