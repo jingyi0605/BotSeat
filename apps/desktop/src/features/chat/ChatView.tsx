@@ -3376,12 +3376,14 @@ export function ChatView({
 
       {exchange && exchangeMessages.length > 0 && (
         <A2AExchangeSheet
+          key={exchange.peerId}
           phase={exchange.phase}
           label={tv("a2aExchangeLabel", { name: `${exchangeSelfName} ↔ ${exchangePeerName}` })}
           self={{ bot: exchangeSelf, name: exchangeSelfName }}
           peer={{ bot: exchangePeer, name: exchangePeerName }}
           viewOnlyLabel={t("a2aViewOnly")}
           closeLabel={t("a2aCloseChat")}
+          scrollContentKey={`${exchangeMessages.length}:${exchangeMessages[exchangeMessages.length - 1]?.id ?? ""}:${exchangeMessages[exchangeMessages.length - 1]?.content.length ?? 0}`}
           onClose={() => setExchange((cur) => (cur ? { ...cur, phase: "exiting" } : cur))}
           onAnimationEnd={() =>
             setExchange((cur) =>

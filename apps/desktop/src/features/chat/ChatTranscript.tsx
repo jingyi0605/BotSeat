@@ -23,6 +23,7 @@ import {
   type GroupActivity,
   type MessageGroupPosition,
 } from "./transcript";
+import { useStickToBottom } from "./useStickToBottom";
 
 const READER_AVATAR_PX = 18;
 const READER_STRIDE_PX = 22;
@@ -792,6 +793,7 @@ export function A2AExchangeSheet({
   closeLabel,
   onClose,
   onAnimationEnd,
+  scrollContentKey,
   children,
 }: {
   phase: A2AExchangePhase;
@@ -802,8 +804,30 @@ export function A2AExchangeSheet({
   closeLabel: string;
   onClose: () => void;
   onAnimationEnd: () => void;
+  scrollContentKey?: string | number;
   children: ReactNode;
 }) {
+  const stickToBottom = useStickToBottom();
+  const { scrollToBottom, follow } = stickToBottom;
+
+  // Jump immediately to the latest messages when the exchange sheet opens.
+  useLayoutEffect(() => {
+    scrollToBottom(true);
+  }, [scrollToBottom]);
+
+  // Also jump to the bottom if the same peer exchange is reopened mid-exit.
+  useLayoutEffect(() => {
+    if (phase === "entering") {
+      scrollToBottom(true);
+    }
+  }, [phase, scrollToBottom]);
+
+  // Follow newly arriving exchange messages only while the reader stays at the bottom.
+  useLayoutEffect(() => {
+    if (scrollContentKey === undefined) return;
+    follow();
+  }, [follow, scrollContentKey]);
+
   useEffect(() => {
     if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
     const frame = window.requestAnimationFrame(onAnimationEnd);
@@ -849,7 +873,14 @@ export function A2AExchangeSheet({
             </span>
           </div>
         </header>
-        <div className="bs-a2a-exchange-scroll">{children}</div>
+        <div
+          ref={stickToBottom.scrollRef}
+          className="bs-a2a-exchange-scroll"
+          data-testid="a2a-exchange-scroll"
+          onScroll={stickToBottom.onScroll}
+        >
+          <div ref={stickToBottom.contentRef}>{children}</div>
+        </div>
         <div className="bs-a2a-exchange-footer">
           <div className="flex items-center justify-center gap-2 text-xs text-[var(--text-tertiary)]">
             <LockKeyhole className="size-3.5" />
