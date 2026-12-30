@@ -124,6 +124,7 @@ string_enum! {
         ToolCatalog => "tool_catalog",
         OnlineDirectoryStats => "online_directory_stats",
         PersonalComputerSeed => "personal_computer_seed",
+        PushRoute => "push_route",
     }
 }
 
@@ -345,6 +346,52 @@ string_enum! {
     pub enum PushPlatform {
         Ios => "ios",
         Android => "android",
+    }
+}
+
+string_enum! {
+    /// Push delivery channel (`push_devices.provider`).
+    pub enum PushProvider {
+        Apns => "apns",
+        Fcm => "fcm",
+        UnifiedPush => "unifiedpush",
+        LocalStream => "local_stream",
+    }
+}
+
+impl PushProvider {
+    /// Platform a provider is valid for.
+    pub const fn platform(&self) -> PushPlatform {
+        match self {
+            Self::Apns => PushPlatform::Ios,
+            Self::Fcm | Self::UnifiedPush | Self::LocalStream => PushPlatform::Android,
+        }
+    }
+
+    /// Whether this provider reaches devices through Apple/Google credentials and therefore
+    /// depends on the server push route (`relay` / `direct`).
+    pub const fn needs_vendor_route(&self) -> bool {
+        matches!(self, Self::Apns | Self::Fcm)
+    }
+}
+
+string_enum! {
+    /// Server-wide push route (`system_settings` namespace `push_route`, field `mode`).
+    pub enum PushRouteMode {
+        LocalOnly => "local_only",
+        Relay => "relay",
+        Direct => "direct",
+    }
+}
+
+string_enum! {
+    /// Most recent delivery outcome recorded on `push_devices.last_delivery_result`.
+    pub enum PushDeliveryResult {
+        Delivered => "delivered",
+        InvalidToken => "invalid_token",
+        Retry => "retry",
+        Rejected => "rejected",
+        Skipped => "skipped",
     }
 }
 
