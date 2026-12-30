@@ -19,6 +19,7 @@ on:
           - native
           - desktop
           - android
+          - prune
   schedule:
     # Weekly Sunday 19:00 UTC (Monday 03:00 CST) to prevent GitHub's 7-day unused cache TTL eviction.
     - cron: "0 19 * * 0"
@@ -34,9 +35,28 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prune-before:
+    name: Prune Stale Caches (Pre-Warm)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Prune non-main, blocked, and superseded caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/prune-actions-caches.mjs
+
   warm-native:
     name: Warm Native Cache (${{ matrix.platform }})
-    if: github.ref == 'refs/heads/main' && (inputs.scope == null || inputs.scope == '' || inputs.scope == 'all' || inputs.scope == 'native')
+    needs: [prune-before]
+    if: always() && !cancelled() && github.ref == 'refs/heads/main' && (inputs.scope == null || inputs.scope == '' || inputs.scope == 'all' || inputs.scope == 'native')
     strategy:
       fail-fast: false
       matrix:
@@ -125,7 +145,7 @@ jobs:
   # and native warming jobs do not compete for macOS runner slots simultaneously.
   warm-desktop:
     name: Warm Desktop Cache (${{ matrix.platform }})
-    needs: [warm-native]
+    needs: [prune-before, warm-native]
     if: always() && !cancelled() && github.ref == 'refs/heads/main' && (inputs.scope == null || inputs.scope == '' || inputs.scope == 'all' || inputs.scope == 'desktop')
     strategy:
       fail-fast: false
@@ -201,7 +221,8 @@ jobs:
 
   warm-android:
     name: Warm Android Cache
-    if: github.ref == 'refs/heads/main' && (inputs.scope == null || inputs.scope == '' || inputs.scope == 'all' || inputs.scope == 'android')
+    needs: [prune-before]
+    if: always() && !cancelled() && github.ref == 'refs/heads/main' && (inputs.scope == null || inputs.scope == '' || inputs.scope == 'all' || inputs.scope == 'android')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -257,3 +278,22 @@ jobs:
           set -euo pipefail
           flutter pub get
           flutter build apk --release
+
+  prune-after:
+    name: Prune Superseded Caches (Post-Warm)
+    needs: [warm-native, warm-desktop, warm-android]
+    if: always() && !cancelled() && github.ref == 'refs/heads/main' && inputs.scope != 'prune'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Prune superseded lockfile caches after warming
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/prune-actions-caches.mjs
