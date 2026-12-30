@@ -487,6 +487,7 @@ fn install_windows_shutdown_hook(app: &AppHandle) {
     ) -> LRESULT {
         if msg == WM_QUERYENDSESSION || msg == WM_ENDSESSION {
             if let Some(app) = APP_HANDLE.get() {
+                crate::window_state::flush_now(app);
                 if let Some(ctrl) = app.try_state::<TrayController>() {
                     ctrl.mark_quitting();
                 }
@@ -809,6 +810,7 @@ pub fn handle_tray_menu_action(app: &AppHandle, id: &str) -> bool {
             });
         }
         "tray:quit" => {
+            crate::window_state::capture_and_flush_now(app);
             if let Some(ctrl) = app.try_state::<TrayController>() {
                 ctrl.mark_quitting();
             }

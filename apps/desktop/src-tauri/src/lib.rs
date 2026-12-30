@@ -30,6 +30,7 @@ pub mod tray;
 pub mod updater;
 pub mod webview_frame_rate;
 pub mod window;
+pub mod window_state;
 
 use std::time::{Duration, Instant};
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -71,7 +72,13 @@ pub fn run() {
         .on_window_event(|win, event| {
             if win.label() == window::MAIN_WINDOW_LABEL {
                 match event {
+                    WindowEvent::Moved(_)
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::ScaleFactorChanged { .. } => {
+                        window_state::record_main_window_change(win.app_handle());
+                    }
                     WindowEvent::CloseRequested { api, .. } => {
+                        window_state::capture_and_flush_now(win.app_handle());
                         if tray::handle_main_close_requested(win.app_handle()) {
                             api.prevent_close();
                         } else {
@@ -80,6 +87,7 @@ pub fn run() {
                         }
                     }
                     WindowEvent::Destroyed => {
+                        window_state::flush_now(win.app_handle());
                         screenbot::reset_screenbot_on_main_lifecycle(win.app_handle());
                         botdock::reset_botdock_on_main_lifecycle(win.app_handle());
                     }
@@ -103,6 +111,7 @@ pub fn run() {
             let migration_marker = migration::run_startup_migration(app.handle());
             let auth_store = auth_store::AuthStore::from_app(app.handle());
             let prefs_store = prefs::PrefsStore::from_app(app.handle());
+            let window_state_store = window_state::WindowStateStore::from_app(app.handle());
             let shortcuts_store = shortcuts::ShortcutsStore::from_app(app.handle());
             let notification_controller = notifications::NotificationController::default();
             let durable_send_store = durable_send::DurableSendStore::from_app(app.handle());
@@ -118,6 +127,12 @@ pub fn run() {
                 host_bridge::DesktopHostBridgeManager::from_app(app.handle(), &prefs_store);
 
             if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
+                let start_minimized = std::env::args().any(|a| a == "--minimized");
+                let restored_maximized = window_state::restore_main_window_geometry(
+                    app.handle(),
+                    &main_win,
+                    &window_state_store,
+                );
                 if let Err(err) = glass::apply_window_glass(&main_win, &prefs_store) {
                     tracing::warn!("Initial native glass setup fell back cleanly: {err}");
                 }
@@ -137,14 +152,18 @@ pub fn run() {
                         traffic_lights::MACOS_TITLEBAR_CENTER_Y,
                     );
                 }
-                // Honor `--minimized` autostart launch flag cleanly
-                if std::env::args().any(|a| a == "--minimized") {
-                    let _ = main_win.hide();
-                }
+                // Reveal after geometry & native glass are applied, honoring `--minimized` cleanly.
+                window_state::reveal_main_window(
+                    &main_win,
+                    &window_state_store,
+                    restored_maximized,
+                    start_minimized,
+                );
             }
             app.manage(migration::MigrationState::new(migration_marker));
             app.manage(auth_store);
             app.manage(prefs_store);
+            app.manage(window_state_store);
             app.manage(shortcuts_store);
             app.manage(notification_controller);
             notifications::install(app.handle());
@@ -382,6 +401,7 @@ pub fn run() {
             window::focus_main_window(app_handle);
         }
         if let RunEvent::ExitRequested { .. } = event {
+            window_state::capture_and_flush_now(app_handle);
             if let Some(ctrl) = app_handle.try_state::<tray::TrayController>() {
                 ctrl.mark_quitting();
             }
