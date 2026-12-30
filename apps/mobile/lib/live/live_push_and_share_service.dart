@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../bridge/api.dart' as ffi;
 import '../bridge/types.dart' as ffi_types;
 import '../state/app_state.dart';
+import 'push_route.dart';
 
 @immutable
 class SharedFileItem {
@@ -77,6 +78,16 @@ typedef ShareMessageSender = Future<void> Function({
   required String text,
   required List<ffi_types.LocalAttachmentRef> attachmentRefs,
 });
+typedef ApiRequestFn = Future<String> Function({
+  required String method,
+  required String apiPath,
+  String? bodyJson,
+});
+
+/// Session credentials handed to Android native background code (keep-connection service).
+/// Native code has no Flutter engine, so it needs its own copy of the server URL and bearer token.
+/// Returns null when the credentials cannot be read (see `PushSyncState.needsCredentials`).
+typedef NativeSessionCredentialsProvider = Future<({String serverUrl, String token})?> Function();
 typedef PendingShareClearer = Future<void> Function();
 typedef PresenceSeqProvider = Future<int> Function();
 
@@ -91,6 +102,10 @@ class LivePushAndShareGateway {
     this.sendMessageOverride,
     this.clearPendingOverride,
     this.nextPresenceSeqOverride,
+    this.apiRequestOverride,
+    this.nativeCredentialsProvider,
+    this.pushChannelOverride,
+    this.platformOverride,
   });
 
   static const MethodChannel _nativeChannel = MethodChannel('com.botseat.mobile/push_and_share');
@@ -100,6 +115,30 @@ class LivePushAndShareGateway {
   final ShareMessageSender? sendMessageOverride;
   PendingShareClearer? clearPendingOverride;
   final PresenceSeqProvider? nextPresenceSeqOverride;
+  final ApiRequestFn? apiRequestOverride;
+  final NativeSessionCredentialsProvider? nativeCredentialsProvider;
+
+  /// Test hook replacing the Android `push_channel` MethodChannel.
+  final Future<Object?> Function(String method, [Map<String, Object?>? args])? pushChannelOverride;
+
+  /// Test hook: `'ios'` or `'android'` instead of `Platform`.
+  final String? platformOverride;
+
+  static const MethodChannel _androidPushChannel = MethodChannel('com.botseat.mobile/push_channel');
+
+  /// Latest registration/route state, observed by the settings section.
+  final ValueNotifier<PushSyncState?> syncState = ValueNotifier<PushSyncState?>(null);
+
+  Future<String> _api(String method, String path, [String? body]) => apiRequestOverride != null
+      ? apiRequestOverride!(method: method, apiPath: path, bodyJson: body)
+      : ffi.apiRequest(method: method, apiPath: path, bodyJson: body);
+
+  bool get _isIos => (platformOverride ?? (Platform.isIOS ? 'ios' : 'android')) == 'ios';
+
+  Future<Object?> _androidCall(String method, [Map<String, Object?>? args]) {
+    if (pushChannelOverride != null) return pushChannelOverride!(method, args);
+    return _androidPushChannel.invokeMethod<Object?>(method, args);
+  }
 
   PushRegistrationSnapshot? _lastRegistration;
   void Function(String rawUrl)? _onDeepLink;
@@ -185,6 +224,8 @@ class LivePushAndShareGateway {
     String? apnsTopic,
     String? timeZone,
     String? locale,
+    String? payloadKey,
+    int? payloadKeyVersion,
   }) async {
     final body = <String, Object?>{
       'installationId': installationId.trim(),
@@ -196,12 +237,10 @@ class LivePushAndShareGateway {
       if (apnsTopic != null) 'apnsTopic': apnsTopic,
       if (timeZone != null && timeZone.isNotEmpty) 'timeZone': timeZone,
       if (locale != null && locale.isNotEmpty) 'locale': locale,
+      if (payloadKey != null) 'payloadKey': payloadKey,
+      if (payloadKey != null) 'payloadKeyVersion': payloadKeyVersion ?? 1,
     };
-    final raw = await ffi.apiRequest(
-      method: 'POST',
-      apiPath: '/api/v0/notification-devices',
-      bodyJson: jsonEncode(body),
-    );
+    final raw = await _api('POST', '/api/v0/notification-devices', jsonEncode(body));
     final map = jsonDecode(raw) as Map<String, dynamic>;
     final snap = PushRegistrationSnapshot(
       installationId: (map['installationId'] ?? installationId).toString(),
@@ -238,34 +277,183 @@ class LivePushAndShareGateway {
     }
   }
 
-  /// Queries the native OS channel for a live APNs/FCM token and registers it
-  /// if available. Returns null if the platform has no push token yet.
+  /// Registers this device on its delivery channel (APNs on iOS; FCM / UnifiedPush / keep-connection
+  /// on Android) and refreshes the server route. iOS always registers its APNs token with a payload
+  /// key regardless of the route; the server decides whether anything is sent.
   Future<PushRegistrationSnapshot?> syncNativePushToken({
     required String installationId,
     required String notificationScope,
   }) async {
     if (!controller.isLive || kIsWeb) return null;
-    if (!Platform.isIOS && !Platform.isAndroid) return null;
+    if (platformOverride == null && !Platform.isIOS && !Platform.isAndroid) return null;
     try {
-      final token = await _nativeChannel.invokeMethod<String>('getPushToken');
-      if (token == null || token.trim().length < 20) return null;
-      final isIos = Platform.isIOS;
-      return await registerPushDevice(
-        installationId: installationId,
-        platform: isIos ? 'ios' : 'android',
-        provider: isIos ? 'apns' : 'fcm',
-        pushToken: token.trim(),
-        notificationScope: notificationScope,
-        apnsEnvironment: isIos ? (kReleaseMode ? 'production' : 'development') : null,
-        apnsTopic: isIos ? 'dev.botseat.mobile' : null,
-        timeZone: controller.settings.timeZoneId,
-        locale: controller.locale.name,
-      );
+      final state = _isIos
+          ? await _syncIos(installationId, notificationScope)
+          : await _syncAndroid(installationId, notificationScope);
+      syncState.value = state;
+      return _lastRegistration;
     } catch (err) {
       debugPrint('[LivePushAndShareGateway] syncNativePushToken skipped: $err');
       return null;
     }
   }
+
+  Future<PushSyncState> _syncIos(String installationId, String scope) async {
+    final token = await _nativeChannel.invokeMethod<String>('getPushToken');
+    PushRouteInfo? route;
+    if (token != null && token.trim().length >= 20) {
+      final key = await _nativeChannel.invokeMethod<Map<Object?, Object?>>(
+        'getPayloadKey',
+        <String, Object?>{'scope': scope},
+      );
+      await registerPushDevice(
+        installationId: installationId,
+        platform: 'ios',
+        provider: 'apns',
+        pushToken: token.trim(),
+        notificationScope: scope,
+        apnsEnvironment: kReleaseMode ? 'production' : 'development',
+        apnsTopic: 'dev.botseat.mobile',
+        timeZone: controller.settings.timeZoneId,
+        locale: controller.locale.name,
+        payloadKey: key?['key']?.toString(),
+        payloadKeyVersion: (key?['version'] as num?)?.toInt(),
+      );
+    }
+    route = await fetchRoute(installationId);
+    return PushSyncState(channel: PushChannel.apns, route: route);
+  }
+
+  Future<PushSyncState> _syncAndroid(String installationId, String scope) async {
+    final capsRaw = await _androidCall('capabilities') as Map<Object?, Object?>?;
+    var caps = AndroidPushCapabilities.fromMap(capsRaw ?? const <Object?, Object?>{});
+    final route = await fetchRoute(installationId);
+    final previous = caps.channel;
+    final chosen = chooseAndroidChannel(route: route, caps: caps);
+
+    var needsCredentials = false;
+    final creds = await nativeCredentialsProvider?.call();
+    if (creds != null) {
+      await _androidCall('configureCredentials', <String, Object?>{
+        'serverUrl': creds.serverUrl,
+        'token': creds.token,
+        'installationId': installationId,
+        'scope': scope,
+      });
+    } else if (chosen == PushChannel.keepConnection) {
+      needsCredentials = true;
+    }
+    final manual = caps.channelManual && previous == chosen;
+    await _androidCall('selectChannel', <String, Object?>{'channel': chosen.nativeName, 'manual': manual});
+
+    final key = await _androidCall('getPayloadKey', <String, Object?>{'scope': scope}) as Map<Object?, Object?>?;
+    String? pushToken;
+    switch (chosen) {
+      case PushChannel.fcm:
+        pushToken = await _androidCall('getFcmToken') as String?;
+      case PushChannel.unifiedPush:
+        pushToken = (await _androidCall('getUnifiedPushEndpoint')) as String?;
+      case PushChannel.keepConnection:
+        pushToken = 'local-stream';
+      case PushChannel.apns:
+        break;
+    }
+    String? error;
+    if (pushToken != null && pushToken.isNotEmpty) {
+      await registerPushDevice(
+        installationId: installationId,
+        platform: 'android',
+        provider: chosen.provider,
+        pushToken: pushToken,
+        notificationScope: scope,
+        timeZone: controller.settings.timeZoneId,
+        locale: controller.locale.name,
+        payloadKey: key?['key']?.toString(),
+        payloadKeyVersion: (key?['version'] as num?)?.toInt(),
+      );
+    } else {
+      error = chosen == PushChannel.unifiedPush ? 'unifiedpush_endpoint_pending' : 'push_token_unavailable';
+    }
+    caps = AndroidPushCapabilities.fromMap(
+      (await _androidCall('capabilities') as Map<Object?, Object?>?) ?? const <Object?, Object?>{},
+    );
+    final refreshed = await fetchRoute(installationId) ?? route;
+    return PushSyncState(
+      channel: chosen,
+      route: refreshed,
+      previousChannel: (previous != null && previous != chosen) ? previous : null,
+      error: error,
+      capabilities: caps,
+      needsCredentials: needsCredentials,
+    );
+  }
+
+  // ---- Server route (Spec 014.1 §2.3.1) ----
+
+  Future<PushRouteInfo?> fetchRoute(String installationId) async {
+    try {
+      final raw = await _api(
+        'GET',
+        '/api/v0/notification-route?installationId=${Uri.encodeQueryComponent(installationId)}',
+      );
+      return PushRouteInfo.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+    } catch (err) {
+      debugPrint('[LivePushAndShareGateway] fetchRoute failed: $err');
+      return null;
+    }
+  }
+
+  Future<OfficialTerms> fetchOfficialTerms() async {
+    final raw = await _api('GET', '/api/v0/notification-route/official-terms');
+    return OfficialTerms.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+  }
+
+  /// `PUT /api/notification-route`. Throws on `terms_acceptance_required` etc.
+  Future<void> putRoute({required PushRouteMode mode, String? relayUrl, String? acceptedTermsVersion}) async {
+    await _api(
+      'PUT',
+      '/api/v0/notification-route',
+      jsonEncode(<String, Object?>{
+        'mode': mode.wire,
+        if (relayUrl != null) 'relayUrl': relayUrl,
+        if (acceptedTermsVersion != null) 'acceptedTermsVersion': acceptedTermsVersion,
+      }),
+    );
+  }
+
+  /// `POST /api/notification-devices/{id}/test` (202 → poll the route for `device.lastResult`).
+  Future<void> sendTestPush(String installationId) async {
+    await _api('POST', '/api/v0/notification-devices/${Uri.encodeComponent(installationId)}/test', '{}');
+  }
+
+  // ---- Android channel management ----
+
+  Future<AndroidPushCapabilities?> androidCapabilities() async {
+    if (_isIos) return null;
+    final raw = await _androidCall('capabilities') as Map<Object?, Object?>?;
+    return raw == null ? null : AndroidPushCapabilities.fromMap(raw);
+  }
+
+  /// Manual channel switch (Android). Returns false when the channel cannot be activated.
+  Future<bool> switchAndroidChannel({
+    required PushChannel channel,
+    required String installationId,
+    required String scope,
+  }) async {
+    await _androidCall('selectChannel', <String, Object?>{'channel': channel.nativeName, 'manual': true});
+    if (channel == PushChannel.unifiedPush) {
+      final ok = await _androidCall('registerUnifiedPush') as bool? ?? false;
+      if (!ok) return false;
+    }
+    final state = await _syncAndroid(installationId, scope);
+    syncState.value = state;
+    return true;
+  }
+
+  Future<void> requestAndroidNotificationPermission() => _androidCall('requestNotificationPermission');
+  Future<void> requestAndroidBatteryExemption() => _androidCall('requestBatteryExemption');
+  Future<void> openAndroidAutoStartSettings() => _androidCall('openAutoStartSettings');
+  Future<void> openUnifiedPushGuide() => _androidCall('openDistributorGuide');
 
   /// Deactivates the registered push device (`DELETE /api/v0/notification-devices/{id}`).
   Future<void> unregisterPushDevice(String installationId) async {
