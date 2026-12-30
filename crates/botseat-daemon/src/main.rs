@@ -638,6 +638,13 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                     internal_server_url.clone(),
                     config.control_token.clone(),
                 ));
+            let external_outbound_transport = Arc::new(
+                botseat_worker::plugins::LiveConnectorOutboundTransport::new(
+                    pool.clone(),
+                    config.auth_secret.clone(),
+                )
+                .with_allow_stdio(!config.is_enterprise()),
+            );
             let spec005_wake = Arc::new(
                 botseat_worker::spec005::relay::BotWakeQueueHandler::new(
                     pool.clone(),
@@ -649,7 +656,8 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 .with_voice_callback_target(
                     internal_server_url.clone(),
                     config.control_token.clone(),
-                ),
+                )
+                .with_external_outbound_transport(external_outbound_transport),
             );
             let spec007_turn = Arc::new(
                 AgentTurnJobHandler::new(

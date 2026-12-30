@@ -3328,3 +3328,304 @@ async fn spec010_1_plugin_management_status_notifications_and_accounts() {
         json!(["-y", "example-mcp"])
     );
 }
+
+#[tokio::test]
+async fn wechat_live_device_link_lifecycle_pg() {
+    use botseat_core::models::ExternalMessagingBinding;
+
+    let app = TestApp::new_personal().await;
+    let (owner_id, cookie, bot_id) = setup_owner_session_and_bot(&app).await;
+    let repo = Spec010PluginRepo::new(app.pool.clone());
+    let now = Utc::now();
+
+    // Mock Tencent iLink QR endpoints
+    let qr_counter = Arc::new(AtomicUsize::new(0));
+    let qc = Arc::clone(&qr_counter);
+    let status_step = Arc::new(AtomicUsize::new(0));
+    let ss = Arc::clone(&status_step);
+
+    let mock_ilink_base = spawn_mock(
+        Router::new()
+            .route(
+                "/ilink/bot/get_bot_qrcode",
+                get(move || {
+                    let qc = Arc::clone(&qc);
+                    async move {
+                        let n = qc.fetch_add(1, Ordering::SeqCst) + 1;
+                        Json(json!({
+                            "ret": 0,
+                            "qrcode": format!("wx-live-qr-{n}"),
+                            "qrcode_img_content": format!("https://weixin.qq.com/x/live-{n}")
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/ilink/bot/get_qrcode_status",
+                get(move || {
+                    let ss = Arc::clone(&ss);
+                    async move {
+                        let step = ss.fetch_add(1, Ordering::SeqCst);
+                        match step {
+                            0 => Json(json!({ "ret": 0, "status": "wait" })),
+                            1 => Json(json!({
+                                "ret": 0,
+                                "status": "scaned_but_redirect",
+                                "redirect_host": "evil.example.com"
+                            })),
+                            2 => Json(json!({
+                                "ret": 0,
+                                "status": "confirmed",
+                                "bot_token": "wx-confirmed-bot-token",
+                                "ilink_bot_id": "wx-bot-88",
+                                "ilink_user_id": "wx-user-99"
+                            })),
+                            _ => Json(json!({ "ret": 0, "status": "expired" })),
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    // Install built-in `wechat` catalog manifest so `load_connector_def_for_device_link` resolves it
+    let (st_inst, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/install",
+        &cookie,
+        Some(json!({ "pluginKey": "wechat" })),
+    )
+    .await;
+    assert_eq!(st_inst, StatusCode::CREATED);
+
+    let wx_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: wx_conn_id,
+        plugin_key: "wechat".to_owned(),
+        account_label: "WeChat QR E2E".to_owned(),
+        status: PluginConnectionStatus::NeedsAuth,
+        config: json!({
+            "ownerUserId": owner_id,
+            "command": "bun",
+            "_wechatContextTokens": { "old-peer": { "token": "stale-tok", "updatedAt": 1 } },
+            "values": {
+                "WECHAT_ILINK_BASE_URL": mock_ilink_base,
+                "_wechatContextTokens": { "old-peer": "stale-tok" }
+            }
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: Some("previous expired".to_owned()),
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    // Seed an existing binding with an old cursor to verify confirmed re-link resets it
+    let binding_id = new_uuid_v7();
+    repo.upsert_messaging_binding(&ExternalMessagingBinding {
+        id: binding_id,
+        platform: "wechat".to_owned(),
+        connection_id: wx_conn_id,
+        bot_id,
+        enabled: true,
+        inbound_cursor: Some("old-cursor-buf".to_owned()),
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        reply_window_hours: Some(24),
+        config: json!({}),
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    // Config save rejects SSRF lookalike WECHAT_ILINK_BASE_URL
+    let (st_bad_cfg, bad_cfg) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v0/plugin-connections/{wx_conn_id}/configuration"),
+        &cookie,
+        Some(json!({
+            "values": { "WECHAT_ILINK_BASE_URL": "http://localhost.evil.com" },
+            "secrets": {}
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_cfg, StatusCode::FORBIDDEN);
+    assert_eq!(bad_cfg["error"]["code"], "wechat_domain_not_allowed");
+
+    // 1. Start live QR link (even though legacy `command: "bun"` is present!)
+    let (st_start, start_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{wx_conn_id}/device-link/poll"),
+        &cookie,
+        Some(json!({ "action": "start" })),
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::OK);
+    assert_eq!(start_body["deviceLink"]["sessionId"], "wx-live-qr-1");
+    assert!(
+        start_body["deviceLink"]["qrCodeDataUrl"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("data:image/png;base64,")
+    );
+
+    // 2. Poll -> wait
+    let (st_p1, p1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{wx_conn_id}/device-link/poll"),
+        &cookie,
+        Some(json!({ "action": "poll", "sessionId": "wx-live-qr-1" })),
+    )
+    .await;
+    assert_eq!(st_p1, StatusCode::OK);
+    assert_eq!(p1["deviceLink"]["status"], "pending");
+
+    // 3. Poll -> scaned_but_redirect with invalid host must ignore redirect_host & keep mock baseUrl
+    let (st_p2, p2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{wx_conn_id}/device-link/poll"),
+        &cookie,
+        Some(json!({ "action": "poll", "sessionId": "wx-live-qr-1" })),
+    )
+    .await;
+    assert_eq!(st_p2, StatusCode::OK);
+    assert_eq!(p2["deviceLink"]["status"], "scanned");
+    assert_eq!(p2["deviceLink"]["baseUrl"], mock_ilink_base);
+
+    // 4. Poll -> confirmed: ready, device_link_state cleared, legacy/stale fields stripped, cursor reset
+    let (st_p3, p3) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{wx_conn_id}/device-link/poll"),
+        &cookie,
+        Some(json!({ "action": "poll", "sessionId": "wx-live-qr-1" })),
+    )
+    .await;
+    assert_eq!(st_p3, StatusCode::OK);
+    assert_eq!(p3["status"], "ready");
+
+    let conn_ready = repo.get_connection(wx_conn_id).await.unwrap().unwrap();
+    assert_eq!(conn_ready.status, PluginConnectionStatus::Ready);
+    assert!(
+        conn_ready.device_link_state.is_none(),
+        "device_link_state must be cleared after confirmed link"
+    );
+    assert!(conn_ready.config.get("command").is_none());
+    assert!(conn_ready.config.get("_wechatContextTokens").is_none());
+    assert!(
+        conn_ready.config["values"]
+            .get("_wechatContextTokens")
+            .is_none()
+    );
+    assert_eq!(
+        conn_ready.config["values"]["WECHAT_ILINK_BOT_ID"],
+        "wx-bot-88"
+    );
+    assert_eq!(
+        conn_ready.config["values"]["WECHAT_ILINK_USER_ID"],
+        "wx-user-99"
+    );
+    let decrypted = repo
+        .decrypt_connection_secrets(&conn_ready, &app.state.config.auth_secret)
+        .await
+        .unwrap();
+    assert_eq!(decrypted["WECHAT_BOT_TOKEN"], "wx-confirmed-bot-token");
+
+    let binding_after = repo
+        .get_messaging_binding_by_connection(wx_conn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        binding_after.inbound_cursor.is_none(),
+        "inbound_cursor must be reset upon confirmed WeChat re-link"
+    );
+
+    // 5. Second QR start -> poll returns expired: status=needs_auth and device_link_state cleared
+    let (st_start2, start2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{wx_conn_id}/device-link/poll"),
+        &cookie,
+        Some(json!({ "action": "start" })),
+    )
+    .await;
+    assert_eq!(st_start2, StatusCode::OK);
+    let sid2 = start2["deviceLink"]["sessionId"].as_str().unwrap();
+
+    let (st_exp, exp_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{wx_conn_id}/device-link/poll"),
+        &cookie,
+        Some(json!({ "action": "poll", "sessionId": sid2 })),
+    )
+    .await;
+    assert_eq!(st_exp, StatusCode::OK);
+    assert_eq!(exp_body["status"], "expired");
+
+    let conn_exp = repo.get_connection(wx_conn_id).await.unwrap().unwrap();
+    assert_eq!(conn_exp.status, PluginConnectionStatus::NeedsAuth);
+    assert!(
+        conn_exp.device_link_state.is_none(),
+        "device_link_state must be cleared after QR expiry"
+    );
+
+    // 6. External Messaging Binding API: GET returns supported/replyWindowHours/diagnostics;
+    //    PUT saves bot binding + 24h keep-alive reminder; DELETE unbinds cleanly.
+    let (st_msg_get, msg_get) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v0/plugin-connections/{wx_conn_id}/messaging"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_msg_get, StatusCode::OK);
+    assert_eq!(msg_get["supported"], true);
+    assert_eq!(msg_get["platform"], "wechat");
+    assert_eq!(msg_get["replyWindowHours"], 24);
+    assert_eq!(msg_get["binding"]["bot_id"], bot_id.to_string());
+
+    let (st_msg_put, msg_put) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v0/plugin-connections/{wx_conn_id}/messaging"),
+        &cookie,
+        Some(json!({
+            "botId": bot_id,
+            "enabled": true,
+            "reminderEnabled": true,
+            "reminderTime": "20:30",
+            "timeZone": "Asia/Shanghai"
+        })),
+    )
+    .await;
+    assert_eq!(st_msg_put, StatusCode::OK);
+    assert_eq!(msg_put["binding"]["enabled"], true);
+    assert_eq!(msg_put["binding"]["reply_window_hours"], 24);
+    assert_eq!(msg_put["binding"]["config"]["reminderEnabled"], true);
+    assert_eq!(msg_put["binding"]["config"]["reminderTime"], "20:30");
+    assert_eq!(msg_put["binding"]["config"]["timeZone"], "Asia/Shanghai");
+
+    let (st_msg_del, msg_del) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v0/plugin-connections/{wx_conn_id}/messaging"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_msg_del, StatusCode::OK);
+    assert_eq!(msg_del["deleted"], true);
+}

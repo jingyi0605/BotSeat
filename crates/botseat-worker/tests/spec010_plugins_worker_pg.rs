@@ -2844,3 +2844,689 @@ async fn http_mcp_auto_discovers_missing_tool_snapshot_and_degrades_on_auth_or_r
     assert_eq!(empty_after.status, PluginConnectionStatus::Ready);
     assert!(empty_after.config.get("toolSnapshotSyncedAt").is_some());
 }
+
+#[tokio::test]
+async fn wechat_ilink_cursor_advancement_and_context_token_roundtrip_pg() {
+    use botseat_worker::plugins::Spec010BackgroundCoordinator;
+    use std::sync::Mutex;
+
+    let pool = isolated_pg_pool().await;
+    let repo = Spec010PluginRepo::new(pool.clone());
+    let (owner_id, bot_id) = seed_owner_and_bot(&pool).await;
+    let now = Utc::now();
+
+    let poll_step = Arc::new(AtomicUsize::new(0));
+    let ps = Arc::clone(&poll_step);
+    let observed_cursors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let oc = Arc::clone(&observed_cursors);
+    let sent_context_tokens: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let sct = Arc::clone(&sent_context_tokens);
+
+    let app = Router::new()
+        .route(
+            "/ilink/bot/getupdates",
+            post(move |Json(body): Json<Value>| {
+                let ps = Arc::clone(&ps);
+                let oc = Arc::clone(&oc);
+                async move {
+                    let cur = body
+                        .get("get_updates_buf")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    oc.lock().unwrap().push(cur);
+                    let n = ps.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Empty batch still advances opaque get_updates_buf cursor
+                        Json(json!({
+                            "ret": 0,
+                            "get_updates_buf": "buf-empty-1",
+                            "msgs": []
+                        }))
+                    } else if n == 1 {
+                        Json(json!({
+                            "ret": 0,
+                            "get_updates_buf": "buf-msg-2",
+                            "msgs": [{
+                                "message_id": 5001,
+                                "from_user_id": "wx-owner-1",
+                                "message_type": 1,
+                                "create_time_ms": 1798600000000_i64,
+                                "context_token": "ctx-live-42",
+                                "item_list": [{ "type": 1, "text_item": { "text": "查一下状态" } }]
+                            }]
+                        }))
+                    } else {
+                        Json(json!({
+                            "ret": 0,
+                            "get_updates_buf": "buf-msg-2",
+                            "msgs": []
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/ilink/bot/sendmessage",
+            post(move |Json(body): Json<Value>| {
+                let sct = Arc::clone(&sct);
+                async move {
+                    let tok = body["msg"]
+                        .get("context_token")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    sct.lock().unwrap().push(tok);
+                    Json(json!({ "ret": 0, "message_id": "wx-out-1" }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let wx_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: wx_conn_id,
+        plugin_key: "wechat".to_owned(),
+        account_label: "WeChat Live Test".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": owner_id,
+            "values": {
+                "WECHAT_ILINK_BASE_URL": format!("http://{addr}"),
+                "WECHAT_ILINK_USER_ID": "wx-owner-1"
+            }
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    repo.set_connection_secrets(
+        wx_conn_id,
+        AUTH_SECRET,
+        &json!({ "WECHAT_BOT_TOKEN": "wx-tok-live" }),
+    )
+    .await
+    .unwrap();
+
+    let binding_id = new_uuid_v7();
+    repo.upsert_messaging_binding(&ExternalMessagingBinding {
+        id: binding_id,
+        platform: "wechat".to_owned(),
+        connection_id: wx_conn_id,
+        bot_id,
+        enabled: true,
+        inbound_cursor: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        reply_window_hours: Some(24),
+        config: json!({}),
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    let coord =
+        Spec010BackgroundCoordinator::new(pool.clone(), "worker-wechat-test", AUTH_SECRET.to_vec())
+            .with_event_poll_interval_enforced(false);
+
+    // Pass 1: empty batch advances inbound_cursor to "buf-empty-1"
+    coord.run_periodic_pass().await.unwrap();
+    let b1 = repo
+        .get_messaging_binding_by_connection(wx_conn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b1.inbound_cursor.as_deref(), Some("buf-empty-1"));
+
+    // Pass 2: receives owner message -> advances cursor to "buf-msg-2", stores internal context token
+    coord.run_periodic_pass().await.unwrap();
+    let b2 = repo
+        .get_messaging_binding_by_connection(wx_conn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b2.inbound_cursor.as_deref(), Some("buf-msg-2"));
+    assert_eq!(
+        observed_cursors.lock().unwrap().as_slice(),
+        &["".to_owned(), "buf-empty-1".to_owned()]
+    );
+
+    let conn_after = repo.get_connection(wx_conn_id).await.unwrap().unwrap();
+    assert_eq!(
+        conn_after.config["_wechatContextTokens"]["wx-owner-1"]["token"],
+        "ctx-live-42"
+    );
+    assert!(
+        conn_after.config["values"]
+            .get("_wechatContextTokens")
+            .is_none(),
+        "internal context tokens must not be stored under config.values"
+    );
+
+    // Deliver outbound reply for wx-owner-1 -> LiveConnectorOutboundTransport injects persisted context_token
+    let mapping = repo
+        .get_channel_mapping(wx_conn_id, "wx-owner-1")
+        .await
+        .unwrap()
+        .expect("channel mapping created by inbound message");
+    let del_svc = ExternalDeliveryService::new(pool.clone(), "worker-wechat-out");
+    let live_tr = botseat_worker::plugins::LiveConnectorOutboundTransport::new(
+        pool.clone(),
+        AUTH_SECRET.to_vec(),
+    );
+    let del_after = del_svc
+        .send_once(
+            wx_conn_id,
+            mapping.id,
+            "wx-owner-1",
+            "wx-reply-ctx-1",
+            None,
+            json!({ "text": "一切正常" }),
+            &live_tr,
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_after.status, ExternalOutboundStatus::Delivered);
+    assert_eq!(
+        sent_context_tokens.lock().unwrap().as_slice(),
+        &[Some("ctx-live-42".to_owned())]
+    );
+
+    // Direct unit check:
+    // (a) Different worker cannot acquire active lease or advance cursor
+    let other_poller = ExternalInboundPoller::new(pool.clone(), "worker-wechat-other");
+    let other_rep = other_poller
+        .process_polled_batch_with_cursor(wx_conn_id, vec![], Some("buf-hijack"), now)
+        .await
+        .unwrap();
+    assert_eq!(other_rep.accepted, 0);
+    assert_eq!(
+        repo.get_messaging_binding_by_connection(wx_conn_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .inbound_cursor
+            .as_deref(),
+        Some("buf-msg-2")
+    );
+
+    // (b) Lease holder processing >20 truncated batch must NOT jump cursor to batch_next_cursor
+    let poller = ExternalInboundPoller::new(pool.clone(), "worker-wechat-test");
+    let mut big_batch = Vec::new();
+    for i in 0..22 {
+        big_batch.push(ExternalMessageEnvelope {
+            ack_cursor: format!("msg-ack-{i}"),
+            provider_message_id: format!("wx-trunc-{i}"),
+            peer: ExternalPeer {
+                id: "wx-owner-1".to_owned(),
+                peer_type: "direct".to_owned(),
+                display_name: None,
+            },
+            sender: ExternalSender {
+                id: "wx-owner-1".to_owned(),
+                display_name: None,
+                is_account_owner: true,
+            },
+            text: format!("msg {i}"),
+            occurred_at: now,
+            media: vec![],
+            media_failures: vec![],
+        });
+    }
+    let rep = poller
+        .process_polled_batch_with_cursor(wx_conn_id, big_batch, Some("buf-should-not-jump"), now)
+        .await
+        .unwrap();
+    assert_eq!(rep.accepted, 20);
+    let b3 = repo
+        .get_messaging_binding_by_connection(wx_conn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b3.inbound_cursor.as_deref(), Some("buf-msg-2"));
+}
+
+type WokenOriginRecord = (Uuid, Uuid, String, String);
+type SentReplyRecord = (String, Option<String>, String);
+
+struct MockExternalWakeBotExecutor {
+    pool: PgPool,
+    woken_origins: Arc<std::sync::Mutex<Vec<WokenOriginRecord>>>,
+}
+
+#[async_trait]
+impl botseat_worker::spec005::executor::BotRunExecutor for MockExternalWakeBotExecutor {
+    async fn execute_bot_turn(
+        &self,
+        req: botseat_worker::spec005::executor::BotTurnRequest,
+    ) -> Result<botseat_worker::spec005::executor::BotTurnOutcome, botseat_db::DbError> {
+        let prompt_hint = req
+            .payload
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        self.woken_origins.lock().unwrap().push((
+            req.bot_id,
+            req.channel_id,
+            req.origin.clone(),
+            prompt_hint,
+        ));
+        let reply_msg_id = new_uuid_v7();
+        sqlx::query(
+            r#"
+            INSERT INTO channel_messages (
+                id, channel_id, sender_kind, sender_bot_id, conversation_source,
+                content, message_status, source_run_id, metadata, created_at, updated_at
+            )
+            VALUES ($1, $2, 'agent', $3, 'channel', $4, 'completed', $5, '{}'::jsonb, now(), now())
+            "#,
+        )
+        .bind(reply_msg_id)
+        .bind(req.channel_id)
+        .bind(req.bot_id)
+        .bind("收到啦，一切正常！")
+        .bind(req.run_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(botseat_worker::spec005::executor::BotTurnOutcome {
+            result_summary: Some(json!({ "lastAgentMessage": "收到啦，一切正常！" })),
+            partial: false,
+        })
+    }
+
+    async fn execute_subagent_turn(
+        &self,
+        _req: botseat_worker::spec005::executor::SubagentTurnRequest,
+    ) -> Result<botseat_worker::spec005::executor::BotTurnOutcome, botseat_db::DbError> {
+        Ok(Default::default())
+    }
+
+    async fn execute_routine_turn(
+        &self,
+        _req: botseat_worker::spec005::executor::RoutineTurnRequest,
+    ) -> Result<botseat_worker::spec005::executor::BotTurnOutcome, botseat_db::DbError> {
+        Ok(Default::default())
+    }
+
+    async fn execute_curation_turn(
+        &self,
+        _req: botseat_worker::spec005::executor::CurationTurnRequest,
+    ) -> Result<botseat_worker::spec005::executor::BotTurnOutcome, botseat_db::DbError> {
+        Ok(Default::default())
+    }
+}
+
+#[tokio::test]
+async fn wechat_inbound_wakes_bot_and_auto_delivers_reply_pg() {
+    use botseat_core::enums::JobQueueName;
+    use botseat_db::JobQueueRepo;
+    use botseat_worker::plugins::{LiveConnectorOutboundTransport, Spec010BackgroundCoordinator};
+    use botseat_worker::runtime::JobHandler;
+    use botseat_worker::spec005::relay::BotWakeQueueHandler;
+    use botseat_worker::{AgentTurnJobHandler, BotWakeMultiplexHandler, SandboxBillingWatchdog};
+    use std::sync::Mutex;
+
+    let pool = isolated_pg_pool().await;
+    let repo = Spec010PluginRepo::new(pool.clone());
+    let (owner_id, bot_id) = seed_owner_and_bot(&pool).await;
+    let now = Utc::now();
+
+    // Seed the Bot's home `bot_dm` channel so inbound WeChat messages join the main chat thread
+    let bot_dm_channel_id = new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO channels (id, kind, name, direct_key, metadata, created_at, updated_at)
+        VALUES ($1, 'bot_dm', 'WorkerBot', $2, $3, now(), now())
+        "#,
+    )
+    .bind(bot_dm_channel_id)
+    .bind(format!("bot:{bot_id}"))
+    .bind(json!({ "ownerUserId": owner_id }))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_members (channel_id, bot_id, ordinal, created_at) VALUES ($1, $2, 0, now())",
+    )
+    .bind(bot_dm_channel_id)
+    .bind(bot_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let poll_step = Arc::new(AtomicUsize::new(0));
+    let ps = Arc::clone(&poll_step);
+    let sent_replies: Arc<Mutex<Vec<SentReplyRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let sr = Arc::clone(&sent_replies);
+
+    let app = Router::new()
+        .route(
+            "/ilink/bot/getupdates",
+            post(move || {
+                let ps = Arc::clone(&ps);
+                async move {
+                    if ps.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Json(json!({
+                            "ret": 0,
+                            "get_updates_buf": "buf-wake-1",
+                            "msgs": [{
+                                "message_id": 8801,
+                                "from_user_id": "wx-owner-wake",
+                                "message_type": 1,
+                                "create_time_ms": 1798600000000_i64,
+                                "context_token": "ctx-wake-77",
+                                "item_list": [{ "type": 1, "text_item": { "text": "在吗？帮我看下状态" } }]
+                            }]
+                        }))
+                    } else {
+                        Json(json!({ "ret": 0, "get_updates_buf": "buf-wake-1", "msgs": [] }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/ilink/bot/sendmessage",
+            post(move |Json(body): Json<Value>| {
+                let sr = Arc::clone(&sr);
+                async move {
+                    let to = body["msg"]["to_user_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let ctx = body["msg"]
+                        .get("context_token")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let text = body["msg"]["item_list"][0]["text_item"]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    sr.lock().unwrap().push((to, ctx, text));
+                    Json(json!({ "ret": 0, "message_id": "wx-reply-8801" }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let wx_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: wx_conn_id,
+        plugin_key: "wechat".to_owned(),
+        account_label: "WeChat Auto Wake".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": owner_id,
+            "values": {
+                "WECHAT_ILINK_BASE_URL": format!("http://{addr}"),
+                "WECHAT_ILINK_USER_ID": "wx-owner-wake"
+            }
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    repo.set_connection_secrets(
+        wx_conn_id,
+        AUTH_SECRET,
+        &json!({ "WECHAT_BOT_TOKEN": "wx-tok-wake" }),
+    )
+    .await
+    .unwrap();
+    repo.upsert_messaging_binding(&ExternalMessagingBinding {
+        id: new_uuid_v7(),
+        platform: "wechat".to_owned(),
+        connection_id: wx_conn_id,
+        bot_id,
+        enabled: true,
+        inbound_cursor: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        reply_window_hours: Some(24),
+        config: json!({
+            "reminderEnabled": false,
+            "reminderTime": "20:00",
+            "timeZone": "Asia/Shanghai"
+        }),
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    // 1. Worker polls WeChat -> message lands in Bot's home `bot_dm` channel & enqueues `external_inbound_wake`
+    let wakeup_hits = Arc::new(AtomicUsize::new(0));
+    let wh = Arc::clone(&wakeup_hits);
+    let coord =
+        Spec010BackgroundCoordinator::new(pool.clone(), "worker-wake-e2e", AUTH_SECRET.to_vec())
+            .with_event_poll_interval_enforced(false)
+            .with_wakeup(Some(Arc::new(move || {
+                wh.fetch_add(1, Ordering::SeqCst);
+            })));
+    coord.run_periodic_pass().await.unwrap();
+    assert!(wakeup_hits.load(Ordering::SeqCst) >= 1);
+
+    let mapping = repo
+        .get_channel_mapping(wx_conn_id, "wx-owner-wake")
+        .await
+        .unwrap()
+        .expect("external channel mapping created");
+    assert_eq!(
+        mapping.channel_id, bot_dm_channel_id,
+        "inbound WeChat message must land in the bound Bot's home bot_dm channel"
+    );
+
+    // 2. Claim the BotWake job and dispatch via BotWakeMultiplexHandler -> BotWakeQueueHandler
+    let jobs = JobQueueRepo::new(pool.clone())
+        .claim_batch(&[JobQueueName::BotWake], "worker-wake-e2e", 10, 60)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].payload["kind"], "external_inbound_wake");
+
+    let woken_origins = Arc::new(Mutex::new(Vec::new()));
+    let mock_exec = Arc::new(MockExternalWakeBotExecutor {
+        pool: pool.clone(),
+        woken_origins: Arc::clone(&woken_origins),
+    });
+    let live_out = Arc::new(LiveConnectorOutboundTransport::new(
+        pool.clone(),
+        AUTH_SECRET.to_vec(),
+    ));
+    let spec005_wake = Arc::new(
+        BotWakeQueueHandler::new(pool.clone(), "worker-wake-e2e".to_owned(), Some(mock_exec))
+            .with_external_outbound_transport(live_out),
+    );
+    let spec007_turn = Arc::new(AgentTurnJobHandler::new(
+        pool.clone(),
+        AUTH_SECRET.to_vec(),
+        botseat_core::SandboxProviderKind::None,
+        Arc::new(botseat_worker::SandboxDriverRegistry::default()),
+        Arc::new(botseat_worker::AgentHomeStore::local(std::env::temp_dir()).unwrap()),
+        std::env::temp_dir(),
+        Arc::new(SandboxBillingWatchdog::new()),
+    ));
+    let mux = BotWakeMultiplexHandler::new(spec005_wake, spec007_turn);
+    mux.handle(&jobs[0]).await.unwrap();
+
+    // 3. Assert Bot was woken on `bot_dm` AND its reply was automatically delivered back to WeChat!
+    let woken = woken_origins.lock().unwrap().clone();
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].0, bot_id);
+    assert_eq!(woken[0].1, bot_dm_channel_id);
+    assert_eq!(woken[0].2, "external_inbound_wake");
+    assert!(woken[0].3.contains("[Sent from WeChat]"));
+
+    let sent = sent_replies.lock().unwrap().clone();
+    assert_eq!(
+        sent,
+        vec![(
+            "wx-owner-wake".to_owned(),
+            Some("ctx-wake-77".to_owned()),
+            "收到啦，一切正常！".to_owned(),
+        )]
+    );
+
+    let delivery_status: String = sqlx::query_scalar(
+        "SELECT metadata->'externalDelivery'->>'status' FROM channel_messages WHERE channel_id = $1 AND sender_kind = 'agent' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(bot_dm_channel_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(delivery_status, "delivered");
+
+    // 4. Rebinding to a second Bot WITHOUT a `bot_dm` channel must isolate into a fresh ExternalDm
+    //    channel instead of leaking into Bot A's `bot_dm` channel!
+    let (_owner2, bot_b_id) = seed_owner_and_bot_for(&pool, "worker-owner-rebind-b").await;
+    let rebind_outcome = repo
+        .ingest_inbound_message_atomic(
+            "wechat",
+            wx_conn_id,
+            bot_b_id,
+            &owner_id,
+            "wx-owner-wake",
+            "wx-rebind-msg-2",
+            "hash-rebind-2",
+            "rebound message",
+            &json!({}),
+            now + Duration::seconds(10),
+            false,
+        )
+        .await
+        .unwrap();
+    let botseat_db::InboundReceiptOutcome::Accepted {
+        channel_id: bot_b_channel_id,
+        ..
+    } = rebind_outcome
+    else {
+        panic!("expected Accepted on rebind");
+    };
+    assert_ne!(
+        bot_b_channel_id, bot_dm_channel_id,
+        "rebinding to a Bot without bot_dm must never reuse the previous Bot's bot_dm channel"
+    );
+
+    // 5. Failed daily reminder records `lastReminderOn` once and does NOT overwrite `lastReminderAt` on subsequent ticks
+    struct FailingOutbound;
+    #[async_trait]
+    impl OutboundTransport for FailingOutbound {
+        async fn deliver(
+            &self,
+            _connection_id: Uuid,
+            _chat_id: &str,
+            _delivery_key: &str,
+            _payload: &Value,
+        ) -> ExternalDeliveryOutcome {
+            ExternalDeliveryOutcome::Failed {
+                error: "upstream_down".to_owned(),
+            }
+        }
+    }
+    let rem_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: rem_conn_id,
+        plugin_key: "wechat".to_owned(),
+        account_label: "WeChat Failed Reminder".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({ "ownerUserId": owner_id }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    let t_rem = Utc.with_ymd_and_hms(2026, 12, 23, 20, 15, 0).unwrap();
+    repo.upsert_messaging_binding(&ExternalMessagingBinding {
+        id: new_uuid_v7(),
+        platform: "wechat".to_owned(),
+        connection_id: rem_conn_id,
+        bot_id,
+        enabled: true,
+        inbound_cursor: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        reply_window_hours: Some(24),
+        config: json!({
+            "reminderEnabled": true,
+            "reminderTime": "20:00",
+            "timeZone": "UTC"
+        }),
+        created_at: t_rem,
+        updated_at: t_rem,
+    })
+    .await
+    .unwrap();
+    let _ = repo
+        .ingest_inbound_message_atomic(
+            "wechat",
+            rem_conn_id,
+            bot_id,
+            &owner_id,
+            "wx-rem-peer",
+            "wx-rem-prev-1",
+            "hash-rem-prev-1",
+            "yesterday",
+            &json!({}),
+            t_rem - Duration::hours(25),
+            false,
+        )
+        .await
+        .unwrap();
+    let rem_svc = ExternalReminderService::new(pool.clone(), "worker-rem-fail");
+    assert_eq!(rem_svc.run_tick(t_rem, &FailingOutbound).await.unwrap(), 0);
+    let b_after_1 = repo
+        .get_messaging_binding_by_connection(rem_conn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b_after_1.config["lastReminderOn"], "2026-12-23");
+    assert_eq!(b_after_1.config["lastReminderOutcome"], "failed");
+    let first_rem_at = b_after_1.config["lastReminderAt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        rem_svc
+            .run_tick(t_rem + Duration::minutes(10), &FailingOutbound)
+            .await
+            .unwrap(),
+        0
+    );
+    let b_after_2 = repo
+        .get_messaging_binding_by_connection(rem_conn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        b_after_2.config["lastReminderAt"].as_str().unwrap(),
+        first_rem_at,
+        "subsequent ticks on the same day must not overwrite lastReminderAt"
+    );
+}

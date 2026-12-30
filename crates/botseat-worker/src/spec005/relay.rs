@@ -82,6 +82,7 @@ pub struct BotWakeQueueHandler {
     voice_reply_notifier: Option<Arc<dyn VoiceReplyReadyNotifier>>,
     voice_callback_url: Option<String>,
     voice_callback_token: Option<String>,
+    external_outbound_transport: Option<Arc<dyn crate::plugins::OutboundTransport>>,
 }
 
 impl BotWakeQueueHandler {
@@ -94,7 +95,16 @@ impl BotWakeQueueHandler {
             voice_reply_notifier: None,
             voice_callback_url: None,
             voice_callback_token: None,
+            external_outbound_transport: None,
         }
+    }
+
+    pub fn with_external_outbound_transport(
+        mut self,
+        transport: Arc<dyn crate::plugins::OutboundTransport>,
+    ) -> Self {
+        self.external_outbound_transport = Some(transport);
+        self
     }
 
     pub fn with_voice_settlement_notifier(
@@ -481,6 +491,33 @@ impl BotWakeQueueHandler {
             .get("requestSource")
             .and_then(Value::as_str)
             .is_some_and(|s| s == VOICE_DIGEST_SILENT_SOURCE);
+        let external_reply_target = if origin == "external_inbound_wake" {
+            let conn_id = payload
+                .get("connectionId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let map_id = payload
+                .get("mappingId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let peer_id = payload
+                .get("peerId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let platform = payload
+                .get("platform")
+                .and_then(Value::as_str)
+                .unwrap_or("external")
+                .to_owned();
+            match (conn_id, map_id, peer_id) {
+                (Some(cid), Some(mid), Some(pid)) => Some((cid, mid, pid, platform)),
+                _ => None,
+            }
+        } else {
+            None
+        };
 
         let exec_res = execute_until_cancelled(
             &self.pool,
@@ -561,6 +598,104 @@ impl BotWakeQueueHandler {
                                 &reply_text,
                             )
                             .await;
+                    }
+                }
+
+                // External messaging auto-reply delivery (e.g. WeChat / Feishu / DingTalk):
+                // automatically deliver the Bot's final reply back to the originating external peer.
+                if let Some((ext_conn_id, ext_mapping_id, ext_peer_id, ext_platform)) =
+                    external_reply_target
+                    && let Some(transport) = self.external_outbound_transport.as_ref()
+                {
+                    let pub_row = sqlx::query(
+                        "SELECT id, content FROM channel_messages WHERE source_run_id = $1 AND sender_kind = 'agent' ORDER BY created_at DESC LIMIT 1",
+                    )
+                    .bind(run_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+                    let (msg_uuid_opt, text_opt) = match pub_row {
+                        Some(r) => (
+                            Some(r.try_get::<Uuid, _>("id")?),
+                            Some(r.try_get::<String, _>("content")?),
+                        ),
+                        None => (
+                            None,
+                            extract_agent_reply_text(result_summary.as_ref()).map(str::to_owned),
+                        ),
+                    };
+                    if let Some(reply_text) = text_opt.filter(|t| !t.trim().is_empty()) {
+                        let del_svc = crate::plugins::ExternalDeliveryService::new(
+                            self.pool.clone(),
+                            self.worker_id.clone(),
+                        );
+                        let delivery_key = format!("ext-reply:{run_id}");
+                        match del_svc
+                            .send_once(
+                                ext_conn_id,
+                                ext_mapping_id,
+                                &ext_peer_id,
+                                &delivery_key,
+                                msg_uuid_opt,
+                                json!({ "text": reply_text }),
+                                transport.as_ref(),
+                            )
+                            .await
+                        {
+                            Ok(delivery) => {
+                                if let Some(mid) = msg_uuid_opt {
+                                    let status_str = delivery.status.as_str();
+                                    let del_meta = json!({
+                                        "id": delivery.id,
+                                        "platform": ext_platform,
+                                        "status": status_str,
+                                        "error": delivery.last_error,
+                                    });
+                                    let _ = sqlx::query(
+                                        r#"
+                                        UPDATE channel_messages
+                                        SET metadata = jsonb_set(
+                                                COALESCE(metadata, '{}'::jsonb),
+                                                '{externalDelivery}',
+                                                $2::jsonb,
+                                                true
+                                            ),
+                                            updated_at = now()
+                                        WHERE id = $1
+                                        "#,
+                                    )
+                                    .bind(mid)
+                                    .bind(&del_meta)
+                                    .execute(&self.pool)
+                                    .await;
+                                    if let Ok(mut tx) = self.pool.begin().await {
+                                        let _ = EventLogRepo::append_in_tx(
+                                            &mut tx,
+                                            &NewEvent {
+                                                topic: event_topics::CHANNEL_MESSAGE_UPDATED
+                                                    .to_owned(),
+                                                entity_id: Some(mid.to_string()),
+                                                payload: json!({
+                                                    "channelId": channel_id,
+                                                    "messageId": mid,
+                                                    "externalDelivery": del_meta,
+                                                }),
+                                            },
+                                        )
+                                        .await;
+                                        let _ = tx.commit().await;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    run_id = %run_id,
+                                    connection_id = %ext_conn_id,
+                                    platform = %ext_platform,
+                                    error = %err,
+                                    "Failed delivering Bot reply back to external messaging peer"
+                                );
+                            }
+                        }
                     }
                 }
                 Ok(run_id)
@@ -1348,6 +1483,58 @@ impl JobHandler for BotWakeQueueHandler {
                 if let (Some(bid), Some(cid)) = (bot_id, channel_id) {
                     let _ = self
                         .process_direct_bot_turn(bid, cid, user_msg_id, job.payload.clone())
+                        .await?;
+                }
+            }
+            "external_inbound_wake" => {
+                let bot_id = job
+                    .payload
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let channel_id = job
+                    .payload
+                    .get("channelId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let user_msg_id = job
+                    .payload
+                    .get("channelMessageId")
+                    .or_else(|| job.payload.get("messageId"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                if let (Some(bid), Some(cid)) = (bot_id, channel_id) {
+                    let platform = job
+                        .payload
+                        .get("platform")
+                        .and_then(Value::as_str)
+                        .unwrap_or("external");
+                    let platform_label = match platform {
+                        "wechat" => "WeChat",
+                        "feishu" | "feishu-bot" => "Feishu",
+                        "dingtalk" | "dingtalk-bot" => "DingTalk",
+                        "whatsapp" => "WhatsApp",
+                        other => other,
+                    };
+                    let mut wake_payload = job.payload.clone();
+                    if let Some(obj) = wake_payload.as_object_mut() {
+                        obj.insert(
+                            "prompt".to_owned(),
+                            json!(format!(
+                                "[Sent from {platform_label}]\nReply concisely in plain text; your response will automatically be delivered back to the user on {platform_label}."
+                            )),
+                        );
+                        obj.insert("forcePrompt".to_owned(), json!(true));
+                    }
+                    let _ = self
+                        .process_scoped_bot_turn(
+                            bid,
+                            cid,
+                            user_msg_id,
+                            BotLeaseScope::Foreground.as_scope_key(),
+                            "external_inbound_wake",
+                            wake_payload,
+                        )
                         .await?;
                 }
             }

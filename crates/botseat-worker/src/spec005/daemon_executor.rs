@@ -3948,7 +3948,10 @@ impl BotRunExecutor for DaemonBotRunExecutor {
 
         let should_extract_memory = !is_silent_digest
             && a2a_reply_to.is_none()
-            && matches!(req.origin.as_str(), "user" | "group")
+            && matches!(
+                req.origin.as_str(),
+                "user" | "group" | "external_inbound_wake"
+            )
             && botseat_core::memory::is_memorable_exchange(&user_prompt);
         let pre_turn_memory_revision = if should_extract_memory {
             Some(

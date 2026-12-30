@@ -69,6 +69,7 @@ pub struct ExternalInboundPoller {
     pool: PgPool,
     worker_id: String,
     failures: Mutex<BTreeMap<(Uuid, String), FailureTracker>>,
+    wakeup: Option<crate::runtime::WakeupCallback>,
 }
 
 impl ExternalInboundPoller {
@@ -77,7 +78,13 @@ impl ExternalInboundPoller {
             pool,
             worker_id: worker_id.into(),
             failures: Mutex::new(BTreeMap::new()),
+            wakeup: None,
         }
+    }
+
+    pub fn with_wakeup(mut self, wakeup: Option<crate::runtime::WakeupCallback>) -> Self {
+        self.wakeup = wakeup;
+        self
     }
 
     /// Process a batch of inbound envelopes polled for `connection_id` under DB-clock 60s lease.
@@ -85,6 +92,22 @@ impl ExternalInboundPoller {
         &self,
         connection_id: Uuid,
         envelopes: Vec<ExternalMessageEnvelope>,
+        now: DateTime<Utc>,
+    ) -> Result<ExternalInboundTickReport, CoreError> {
+        self.process_polled_batch_with_cursor(connection_id, envelopes, None, now)
+            .await
+    }
+
+    /// Process a batch of inbound envelopes under DB-clock 60s lease.
+    ///
+    /// When `batch_next_cursor` is `Some(cursor)` (e.g. WeChat iLink's batch-level `get_updates_buf`),
+    /// cursor advancement is deferred until **every** envelope in the batch succeeds without transient
+    /// failure or batch truncation, preventing premature cursor commit and message loss.
+    pub async fn process_polled_batch_with_cursor(
+        &self,
+        connection_id: Uuid,
+        envelopes: Vec<ExternalMessageEnvelope>,
+        batch_next_cursor: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<ExternalInboundTickReport, CoreError> {
         let mut report = ExternalInboundTickReport::default();
@@ -135,6 +158,10 @@ impl ExternalInboundPoller {
             return Ok(report);
         }
 
+        let defer_batch_cursor = batch_next_cursor.map(str::trim).filter(|s| !s.is_empty());
+        let batch_truncated = envelopes.len() > MAX_EXTERNAL_INBOUND_BATCH;
+        let mut had_transient_break = false;
+
         for env in envelopes.into_iter().take(MAX_EXTERNAL_INBOUND_BATCH) {
             let ack_cursor = env.ack_cursor.clone();
 
@@ -143,10 +170,11 @@ impl ExternalInboundPoller {
                 Ok(ts) => ts,
                 Err(_) => {
                     report.rejected_permanent += 1;
-                    if repo
-                        .advance_messaging_cursor(connection_id, &self.worker_id, &ack_cursor)
-                        .await
-                        .map_err(|e| e.to_core_error())?
+                    if defer_batch_cursor.is_none()
+                        && repo
+                            .advance_messaging_cursor(connection_id, &self.worker_id, &ack_cursor)
+                            .await
+                            .map_err(|e| e.to_core_error())?
                     {
                         report.cursor_advanced_to = Some(ack_cursor);
                     }
@@ -196,6 +224,7 @@ impl ExternalInboundPoller {
                 .await
             {
                 Ok(InboundReceiptOutcome::Accepted {
+                    mapping_id,
                     channel_id,
                     channel_message_id,
                     ..
@@ -226,6 +255,10 @@ impl ExternalInboundPoller {
                                     "botId": binding.bot_id,
                                     "channelId": channel_id,
                                     "channelMessageId": channel_message_id,
+                                    "connectionId": connection_id,
+                                    "mappingId": mapping_id,
+                                    "peerId": env.peer.id,
+                                    "providerMessageId": env.provider_message_id,
                                     "platform": binding.platform,
                                 }),
                                 run_at: Some(now),
@@ -237,32 +270,38 @@ impl ExternalInboundPoller {
                         tx.commit()
                             .await
                             .map_err(|e| CoreError::unavailable("db_error", e.to_string()))?;
+                        if let Some(cb) = self.wakeup.as_ref() {
+                            cb();
+                        }
                         report.accepted += 1;
                     }
-                    if repo
-                        .advance_messaging_cursor(connection_id, &self.worker_id, &ack_cursor)
-                        .await
-                        .map_err(|e| e.to_core_error())?
+                    if defer_batch_cursor.is_none()
+                        && repo
+                            .advance_messaging_cursor(connection_id, &self.worker_id, &ack_cursor)
+                            .await
+                            .map_err(|e| e.to_core_error())?
                     {
                         report.cursor_advanced_to = Some(ack_cursor);
                     }
                 }
                 Ok(InboundReceiptOutcome::Duplicate { .. }) => {
                     report.duplicates += 1;
-                    if repo
-                        .advance_messaging_cursor(connection_id, &self.worker_id, &ack_cursor)
-                        .await
-                        .map_err(|e| e.to_core_error())?
+                    if defer_batch_cursor.is_none()
+                        && repo
+                            .advance_messaging_cursor(connection_id, &self.worker_id, &ack_cursor)
+                            .await
+                            .map_err(|e| e.to_core_error())?
                     {
                         report.cursor_advanced_to = Some(ack_cursor);
                     }
                 }
                 Ok(InboundReceiptOutcome::Conflict { .. }) => {
                     report.conflicts += 1;
-                    if repo
-                        .advance_messaging_cursor(connection_id, &self.worker_id, &ack_cursor)
-                        .await
-                        .map_err(|e| e.to_core_error())?
+                    if defer_batch_cursor.is_none()
+                        && repo
+                            .advance_messaging_cursor(connection_id, &self.worker_id, &ack_cursor)
+                            .await
+                            .map_err(|e| e.to_core_error())?
                     {
                         report.cursor_advanced_to = Some(ack_cursor);
                     }
@@ -273,18 +312,36 @@ impl ExternalInboundPoller {
                         self.record_transient_failure(connection_id, &env.provider_message_id, now);
                     if is_dead {
                         report.dead_lettered += 1;
-                        if repo
-                            .advance_messaging_cursor(connection_id, &self.worker_id, &ack_cursor)
-                            .await
-                            .map_err(|e| e.to_core_error())?
+                        if defer_batch_cursor.is_none()
+                            && repo
+                                .advance_messaging_cursor(
+                                    connection_id,
+                                    &self.worker_id,
+                                    &ack_cursor,
+                                )
+                                .await
+                                .map_err(|e| e.to_core_error())?
                         {
                             report.cursor_advanced_to = Some(ack_cursor);
                         }
                     } else {
+                        had_transient_break = true;
                         break;
                     }
                 }
             }
+        }
+
+        if let Some(nc) = defer_batch_cursor
+            && !had_transient_break
+            && !batch_truncated
+            && binding.inbound_cursor.as_deref() != Some(nc)
+            && repo
+                .advance_messaging_cursor(connection_id, &self.worker_id, nc)
+                .await
+                .map_err(|e| e.to_core_error())?
+        {
+            report.cursor_advanced_to = Some(nc.to_owned());
         }
 
         Ok(report)
@@ -493,10 +550,18 @@ impl ExternalReminderService {
             .map_err(|e| e.to_core_error())?;
 
         let mut sent_count = 0usize;
-        let today = now.date_naive();
+        let cal_repo = botseat_db::Spec005CalendarRepo::new(self.pool.clone());
 
         for binding in bindings {
             if binding.reply_window_hours.is_none() {
+                continue;
+            }
+            if binding
+                .config
+                .get("reminderEnabled")
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
                 continue;
             }
             let Some(hh_mm) = binding
@@ -511,8 +576,30 @@ impl ExternalReminderService {
                 continue;
             };
 
-            // Check if current UTC time is within [target_time, target_time + 6h grace]
-            let now_mins = (now.hour() * 60 + now.minute()) as i64;
+            let tz = binding
+                .config
+                .get("timeZone")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("UTC");
+            let local_now = cal_repo
+                .utc_to_local_naive(now, tz)
+                .await
+                .unwrap_or_else(|_| now.naive_utc());
+            let today = local_now.date();
+            let today_str = today.format("%Y-%m-%d").to_string();
+
+            // At most one reminder attempt per binding per local calendar day (prevents failed or
+            // uncertain deliveries from overwriting `lastReminderAt` on every worker tick).
+            if binding.config.get("lastReminderOn").and_then(Value::as_str)
+                == Some(today_str.as_str())
+            {
+                continue;
+            }
+
+            // Check if local wall-clock time is within [target_time, target_time + 6h grace]
+            let now_mins = (local_now.hour() * 60 + local_now.minute()) as i64;
             let target_mins = (target_h * 60 + target_m) as i64;
             let diff_mins = now_mins - target_mins;
             if !(0..=REMINDER_GRACE_WINDOW_HOURS * 60).contains(&diff_mins) {
@@ -524,27 +611,32 @@ impl ExternalReminderService {
                 .await
                 .map_err(|e| e.to_core_error())?;
 
+            let mut binding_outcome: Option<&'static str> = None;
+
             for mapping in mappings {
                 // Skip if user already sent an inbound message today or reminder already sent today
-                if mapping
-                    .last_inbound_at
-                    .is_some_and(|t| t.date_naive() == today)
-                {
-                    continue;
+                if let Some(last_in) = mapping.last_inbound_at {
+                    let local_in_date = cal_repo
+                        .utc_to_local_naive(last_in, tz)
+                        .await
+                        .unwrap_or_else(|_| last_in.naive_utc())
+                        .date();
+                    if local_in_date == today {
+                        continue;
+                    }
                 }
-                if mapping
-                    .window_reminder_sent_at
-                    .is_some_and(|t| t.date_naive() == today)
-                {
-                    continue;
+                if let Some(last_rem) = mapping.window_reminder_sent_at {
+                    let local_rem_date = cal_repo
+                        .utc_to_local_naive(last_rem, tz)
+                        .await
+                        .unwrap_or_else(|_| last_rem.naive_utc())
+                        .date();
+                    if local_rem_date == today {
+                        continue;
+                    }
                 }
 
-                let delivery_key = format!(
-                    "reminder:{}:{}:{}",
-                    binding.id,
-                    today.format("%Y-%m-%d"),
-                    mapping.id
-                );
+                let delivery_key = format!("reminder:{}:{}:{}", binding.id, today_str, mapping.id);
                 let result = delivery_svc
                     .send_once(
                         binding.connection_id,
@@ -554,18 +646,63 @@ impl ExternalReminderService {
                         None,
                         json!({
                             "kind": "window_reminder",
-                            "text": "请回复 1 以续期今日 BotSeat 24 小时对话窗口。",
+                            "text": "【续期提醒】今天还没有收到你的消息。随便回复一条（比如 1）就能保持通道畅通，机器人不会处理这条回复。",
                         }),
                         transport,
                     )
                     .await?;
 
-                if result.status == ExternalOutboundStatus::Delivered {
-                    repo.mark_mapping_window_reminder_sent(mapping.id, now)
-                        .await
-                        .map_err(|e| e.to_core_error())?;
-                    sent_count += 1;
+                match result.status {
+                    ExternalOutboundStatus::Delivered => {
+                        repo.mark_mapping_window_reminder_sent(mapping.id, now)
+                            .await
+                            .map_err(|e| e.to_core_error())?;
+                        sent_count += 1;
+                        binding_outcome = Some("sent");
+                    }
+                    ExternalOutboundStatus::Uncertain => {
+                        if binding_outcome != Some("sent") {
+                            binding_outcome = Some("uncertain");
+                        }
+                    }
+                    _ => {
+                        if binding_outcome.is_none() {
+                            binding_outcome = Some("failed");
+                        }
+                    }
                 }
+            }
+
+            if let Some(outcome) = binding_outcome {
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE external_messaging_bindings
+                    SET config = jsonb_set(
+                            jsonb_set(
+                                jsonb_set(
+                                    COALESCE(config, '{}'::jsonb),
+                                    '{lastReminderOn}',
+                                    to_jsonb($2::text),
+                                    true
+                                ),
+                                '{lastReminderAt}',
+                                to_jsonb($3::text),
+                                true
+                            ),
+                            '{lastReminderOutcome}',
+                            to_jsonb($4::text),
+                            true
+                        ),
+                        updated_at = now()
+                    WHERE id = $1
+                    "#,
+                )
+                .bind(binding.id)
+                .bind(&today_str)
+                .bind(now.to_rfc3339())
+                .bind(outcome)
+                .execute(&self.pool)
+                .await;
             }
         }
 
