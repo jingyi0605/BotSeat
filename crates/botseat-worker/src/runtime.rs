@@ -168,7 +168,12 @@ impl Default for WorkerConfig {
             .filter(|s| !s.trim().is_empty());
         let enterprise_owner_user_id = std::env::var("BOTSEAT_ENTERPRISE_OWNER_USER_ID")
             .ok()
-            .filter(|s| !s.trim().is_empty());
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("BOTSEAT_MEMBER_ID")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
         let auth_secret = std::env::var("BOTSEAT_AUTH_SECRET")
             .unwrap_or_else(|_| "dev-insecure-botseat-auth-secret-32b!".to_owned())
             .into_bytes();
