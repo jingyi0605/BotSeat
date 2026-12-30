@@ -13,6 +13,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { renderReleaseCompose } from "./render-release-compose.mjs";
+import { RELEASE_TAG_PLACEHOLDER, stampInstaller } from "./stamp-installers.mjs";
 import { checkVersions, readRootVersion, setVersion } from "./version.mjs";
 import { copySources, extractStageRecipe, imageInputs } from "./image-inputs.mjs";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -214,6 +215,163 @@ test("install.sh downloads, verifies SHA256SUMS, installs CLI, updates PATH idem
     assert.match(runBad.stderr, /checksum did not match/i);
   } finally {
     server.close();
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+function hostAssetName() {
+  const os = process.platform === "darwin" ? "darwin" : "linux";
+  const arch =
+    process.platform === "darwin"
+      ? process.arch === "arm64"
+        ? "arm64"
+        : "x86_64"
+      : process.arch === "arm64"
+        ? "aarch64"
+        : "x86_64";
+  return `botseat-${os}-${arch}`;
+}
+
+// Mock github.com + api.github.com serving one repository with the given published tags.
+async function startMockGithub({ stableTag = null, tags = [], cliScript }) {
+  const assetName = hostAssetName();
+  const hash = createHash("sha256").update(cliScript).digest("hex");
+  const repoPath = "/jingyi0605/BotSeat";
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url);
+    if (req.url === `${repoPath}/releases/latest`) {
+      res.writeHead(302, { Location: stableTag ? `${repoPath}/releases/tag/${stableTag}` : `${repoPath}/releases` });
+      res.end();
+      return;
+    }
+    if (req.url === `${repoPath}/releases` || req.url.startsWith(`${repoPath}/releases/tag/`)) {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end("<html></html>");
+      return;
+    }
+    if (req.url === `${repoPath}/releases.atom`) {
+      res.writeHead(200, { "Content-Type": "application/atom+xml" });
+      res.end(tags.map((t) => `<link href="https://github.com${repoPath}/releases/tag/${t}"/>`).join("\n"));
+      return;
+    }
+    const m = req.url.match(new RegExp(`^${repoPath}/releases/download/([^/]+)/(.+)$`));
+    if (m && (tags.includes(m[1]) || m[1] === stableTag)) {
+      if (m[2] === assetName) {
+        res.writeHead(200);
+        res.end(cliScript);
+        return;
+      }
+      if (m[2] === "SHA256SUMS") {
+        res.writeHead(200);
+        res.end(`${hash}  ${assetName}\n`);
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  return { server, base, requests };
+}
+
+test("stampInstaller replaces the release tag placeholder exactly once and validates tags", () => {
+  for (const file of ["install.sh", "install.ps1"]) {
+    const source = readFileSync(join(REPO_ROOT, "scripts/release", file), "utf8");
+    assert.equal(source.split(RELEASE_TAG_PLACEHOLDER).length - 1, 1, `${file} placeholder count`);
+    const stamped = stampInstaller(source, "v0.1.0-beta.8", file);
+    assert.ok(stamped.includes('"v0.1.0-beta.8"'));
+    assert.ok(!stamped.includes(RELEASE_TAG_PLACEHOLDER));
+  }
+  assert.throws(() => stampInstaller(`x ${RELEASE_TAG_PLACEHOLDER}`, "0.1.0"), /Invalid release tag/);
+  assert.throws(() => stampInstaller("no placeholder", "v1.0.0"), /exactly once/);
+});
+
+test("install.sh prefers its stamped release tag, honors BOTSEAT_VERSION, hands its transcript to the CLI", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX install.sh test skipped on Windows");
+    return;
+  }
+  const cliScript = '#!/bin/sh\necho "FAKE_CLI:$*"\necho "TRANSCRIPT_BEGIN"\ncat "$BOTSEAT_INSTALLER_LOG"\n';
+  const gh = await startMockGithub({ stableTag: "v1.0.0", tags: ["v9.9.9-beta.1", "v1.0.0"], cliScript });
+  const work = mkdtempSync(join(tmpdir(), "botseat-install-sh-stamped-"));
+  try {
+    const stamped = join(work, "install.sh");
+    writeFileSync(
+      stamped,
+      stampInstaller(readFileSync(join(REPO_ROOT, "scripts/release/install.sh"), "utf8"), "v9.9.9-beta.1")
+    );
+    const env = {
+      ...process.env,
+      HOME: join(work, "home"),
+      SHELL: "/bin/sh",
+      BOTSEAT_BIN_DIR: join(work, "bin"),
+      BOTSEAT_GITHUB_BASE_URL: gh.base,
+      BOTSEAT_GITHUB_API_BASE_URL: gh.base,
+      BOTSEAT_UPDATE_CHANNEL: "",
+      BOTSEAT_VERSION: "",
+    };
+
+    const run = await runAsync("sh", [stamped, "--no-setup"], { env });
+    assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+    assert.match(run.stdout, /Version v9\.9\.9-beta\.1 \(the release this installer was downloaded from\)/);
+    assert.match(run.stdout, /FAKE_CLI:install --no-setup/);
+    assert.match(run.stdout, /handing off to: .*botseat install --no-setup/);
+    assert.match(run.stdout, /sha256 botseat-/);
+    assert.match(run.stdout, /export PATH=/);
+    assert.ok(!gh.requests.some((u) => u.endsWith("/releases/latest")), "stamped installer must not look up latest");
+
+    const pinned = await runAsync("sh", [stamped, "--no-setup"], { env: { ...env, BOTSEAT_VERSION: "1.0.0" } });
+    assert.equal(pinned.status, 0, `${pinned.stdout}\n${pinned.stderr}`);
+    assert.match(pinned.stdout, /Version v1\.0\.0 \(set by BOTSEAT_VERSION\)/);
+
+    // Explicit channel bypasses the stamped tag and resolves online.
+    const stable = await runAsync("sh", [stamped, "--no-setup"], { env: { ...env, BOTSEAT_UPDATE_CHANNEL: "stable" } });
+    assert.equal(stable.status, 0, `${stable.stdout}\n${stable.stderr}`);
+    assert.match(stable.stdout, /Version v1\.0\.0 \(latest stable\)/);
+  } finally {
+    gh.server.close();
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("install.sh falls back to the latest beta when no stable release exists, and propagates CLI failures", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX install.sh test skipped on Windows");
+    return;
+  }
+  const cliScript = '#!/bin/sh\necho "FAKE_CLI:$*"\n[ "$1" = "install" ] && [ "$2" = "--fail" ] && exit 7\nexit 0\n';
+  const gh = await startMockGithub({ stableTag: null, tags: ["v0.2.0-beta.3", "v0.2.0-beta.2"], cliScript });
+  const work = mkdtempSync(join(tmpdir(), "botseat-install-sh-fallback-"));
+  try {
+    const installSh = join(REPO_ROOT, "scripts/release/install.sh");
+    const env = {
+      ...process.env,
+      HOME: join(work, "home"),
+      SHELL: "/bin/sh",
+      BOTSEAT_BIN_DIR: join(work, "bin"),
+      BOTSEAT_GITHUB_BASE_URL: gh.base,
+      BOTSEAT_GITHUB_API_BASE_URL: gh.base,
+      BOTSEAT_UPDATE_CHANNEL: "",
+      BOTSEAT_VERSION: "",
+    };
+    const run = await runAsync("sh", [installSh, "--no-setup"], { env });
+    assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+    assert.match(run.stdout, /No stable release found; falling back to the latest beta\./);
+    assert.match(run.stdout, /Version v0\.2\.0-beta\.3 \(latest beta \(no stable release yet\)\)/);
+    assert.ok(gh.requests.includes("/jingyi0605/BotSeat/releases/download/v0.2.0-beta.3/SHA256SUMS"));
+
+    const zh = await runAsync("sh", [installSh, "--no-setup"], { env: { ...env, BOTSEAT_LANGUAGE: "zh-CN" } });
+    assert.equal(zh.status, 0);
+    assert.match(zh.stdout, /未找到正式版（stable），自动改用最新 beta 版。/);
+    assert.match(zh.stdout, /如需在当前终端立即使用 botseat/);
+
+    const failed = await runAsync("sh", [installSh, "--fail"], { env });
+    assert.equal(failed.status, 7);
+    assert.match(failed.stderr, /Server setup did not finish \(exit code 7\)/);
+  } finally {
+    gh.server.close();
     rmSync(work, { recursive: true, force: true });
   }
 });

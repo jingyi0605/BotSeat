@@ -1165,6 +1165,7 @@ jobs:
 
       - name: Render digest-pinned compose.yaml and copy installers
         env:
+          VERSION: ${{ needs.meta.outputs.version }}
           PUBLISH: ${{ needs.meta.outputs.publish }}
           INCLUDE_ENGINES: ${{ vars.RELEASE_WINDOWS_ENGINE == 'true' || vars.RELEASE_MACOS_ENGINE == 'true' }}
         run: |
@@ -1174,8 +1175,9 @@ jobs:
           else
             node scripts/release/render-release-compose.mjs deploy/compose.yaml release-bundle/compose.yaml --allow-unpinned
           fi
-          cp scripts/release/install.sh release-bundle/install.sh
-          cp scripts/release/install.ps1 release-bundle/install.ps1
+          # Stamp each installer with its own release tag so a versioned download URL
+          # installs exactly that release unless BOTSEAT_VERSION / BOTSEAT_UPDATE_CHANNEL override it.
+          node scripts/release/stamp-installers.mjs "v${VERSION}" scripts/release release-bundle
           chmod 0755 release-bundle/install.sh
           if [ "$INCLUDE_ENGINES" = "true" ]; then
             cp THIRD-PARTY-NOTICES release-bundle/THIRD-PARTY-NOTICES

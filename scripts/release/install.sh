@@ -1,11 +1,28 @@
 #!/bin/sh
 set -eu
 
+# Scratch directory for the download and the installer transcript; removed on exit.
+staging_dir=$(mktemp -d 2>/dev/null || mktemp -d -t botseat)
+installer_log="$staging_dir/installer.log"
+: >"$installer_log"
+remove_staging() {
+  rm -rf "$staging_dir"
+}
+trap remove_staging EXIT HUP INT TERM
+
+# Append a timestamped line to the installer transcript (handed to `botseat install`,
+# which copies it into <install dir>/logs/install-*.log).
+tlog() {
+  printf '[%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf unknown)" "$*" >>"$installer_log" 2>/dev/null || true
+}
+
 log() {
   printf '%s\n' "$*"
+  tlog "$*"
 }
 
 die() {
+  tlog "ERROR: $*"
   printf 'BotSeat installer error: %s\n' "$*" >&2
   exit 1
 }
@@ -27,6 +44,7 @@ env_or() {
 
 c_accent=""
 c_ok=""
+c_warn=""
 c_bold=""
 c_reset=""
 init_colors() {
@@ -35,6 +53,7 @@ init_colors() {
   [ "${NO_COLOR+set}" != "set" ] || return 0
   c_accent=$(printf '\033[36m')
   c_ok=$(printf '\033[32m')
+  c_warn=$(printf '\033[33m')
   c_bold=$(printf '\033[1m')
   c_reset=$(printf '\033[0m')
 }
@@ -42,12 +61,14 @@ init_colors
 
 status_line() {
   printf '  %b%s%b %s\n' "$3" "$1" "$c_reset" "$2"
+  tlog "$1 $2"
 }
 
 sym_pending=$(printf '\342\227\207')
 sym_done=$(printf '\342\234\223')
 sym_dots=$(printf '\342\200\246')
 sym_sep=$(printf '\302\267')
+sym_warn="!"
 
 host_kernel=$(uname -s 2>/dev/null || printf unknown)
 host_arch=$(uname -m 2>/dev/null || printf unknown)
@@ -117,8 +138,22 @@ fi
 
 repo_slug=$(env_or BOTSEAT_REPOSITORY "jingyi0605/BotSeat")
 requested_version=$(env_or BOTSEAT_VERSION "latest")
+channel_explicit=${BOTSEAT_UPDATE_CHANNEL:+1}
 release_channel=$(env_or BOTSEAT_UPDATE_CHANNEL "stable")
 custom_base_url=${BOTSEAT_RELEASE_BASE_URL:-}
+github_base=$(env_or BOTSEAT_GITHUB_BASE_URL "https://github.com")
+github_base=${github_base%/}
+github_api_base=$(env_or BOTSEAT_GITHUB_API_BASE_URL "https://api.github.com")
+github_api_base=${github_api_base%/}
+# Stamped with the release tag (e.g. v1.2.3) by the release workflow. An unstamped copy
+# (straight from the repository) keeps the placeholder and resolves the version online.
+bundled_release_tag="@BOTSEAT_RELEASE_TAG@"
+case "$bundled_release_tag" in
+  v[0-9]*) ;;
+  *) bundled_release_tag="" ;;
+esac
+
+tlog "installer: os=$os_slug arch=$arch_slug repo=$repo_slug requested_version=$requested_version channel=$release_channel channel_explicit=${channel_explicit:-0} bundled_tag=${bundled_release_tag:-none} custom_base=${custom_base_url:-none}"
 
 normalize_tag() {
   case "$1" in
@@ -127,26 +162,23 @@ normalize_tag() {
   esac
 }
 
-if [ -n "$custom_base_url" ]; then
-  download_root="${custom_base_url%/}"
-  if [ "$requested_version" = "latest" ]; then
-    target_tag="custom"
-  else
-    target_tag=$(normalize_tag "$requested_version")
+# Print the newest published vX.Y.Z* tag (including prereleases); print nothing if none is found.
+lookup_beta_tag() {
+  # Prefer releases.atom on github.com to avoid anonymous api.github.com 60 req/hr 403 rate limits.
+  _atom=$(curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 20 \
+    "$github_base/$repo_slug/releases.atom" 2>/dev/null || true)
+  _tag=$(printf '%s' "$_atom" | grep -oE '/releases/tag/v[0-9]+\.[0-9]+\.[0-9]+[^"<]*' | head -n 1 | sed 's#^/releases/tag/##' || true)
+  if [ -n "$_tag" ]; then
+    tlog "beta lookup: releases.atom -> $_tag"
+    printf '%s' "$_tag"
+    return 0
   fi
-else
-  if [ "$requested_version" = "latest" ]; then
-    if [ "$release_channel" = "beta" ]; then
-      # Prefer releases.atom on github.com to avoid anonymous api.github.com 60 req/hr 403 rate limits.
-      atom_payload=$(curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 20 \
-        "https://github.com/$repo_slug/releases.atom" 2>/dev/null || true)
-      target_tag=$(printf '%s' "$atom_payload" | grep -oE '/releases/tag/v[0-9]+\.[0-9]+\.[0-9]+[^"<]*' | head -n 1 | sed 's#^/releases/tag/##')
-      if [ -z "$target_tag" ]; then
-        releases_payload=$(curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 20 \
-          "https://api.github.com/repos/$repo_slug/releases?per_page=20") ||
-          die "$(msg "failed to query GitHub for beta BotSeat releases. Verify connectivity or pass BOTSEAT_VERSION." "无法从 GitHub 查询 BotSeat beta 版本，请检查网络或显式传入 BOTSEAT_VERSION。")"
-        if has_cmd python3; then
-          target_tag=$(printf '%s' "$releases_payload" | python3 -c '
+  tlog "beta lookup: releases.atom returned no tag, trying api.github.com"
+  _payload=$(curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 20 \
+    "$github_api_base/repos/$repo_slug/releases?per_page=20" 2>/dev/null || true)
+  [ -n "$_payload" ] || { tlog "beta lookup: api.github.com request failed"; return 0; }
+  if has_cmd python3; then
+    _tag=$(printf '%s' "$_payload" | python3 -c '
 import json, re, sys
 for entry in json.load(sys.stdin):
     name = entry.get("tag_name") or ""
@@ -154,63 +186,90 @@ for entry in json.load(sys.stdin):
         print(name)
         break
 ' 2>/dev/null || true)
-        elif has_cmd jq; then
-          target_tag=$(printf '%s' "$releases_payload" | jq -r '[.[] | select(.draft != true and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+")))][0].tag_name // empty' 2>/dev/null || true)
-        elif has_cmd node; then
-          target_tag=$(printf '%s' "$releases_payload" | node -e '
+  elif has_cmd jq; then
+    _tag=$(printf '%s' "$_payload" | jq -r '[.[] | select(.draft != true and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+")))][0].tag_name // empty' 2>/dev/null || true)
+  elif has_cmd node; then
+    _tag=$(printf '%s' "$_payload" | node -e '
 const fs = require("node:fs");
 const items = JSON.parse(fs.readFileSync(0, "utf8"));
 const match = items.find((item) => !item.draft && /^v\d+\.\d+\.\d+/.test(item.tag_name || ""));
 if (match) console.log(match.tag_name);
 ' 2>/dev/null || true)
-        else
-          target_tag=$(printf '%s' "$releases_payload" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+[^"]*"' | head -n 1 | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-        fi
-      fi
-      [ -n "$target_tag" ] || die "$(msg "no published beta release tag (vX.Y.Z*) was returned by GitHub." "GitHub 未返回已发布的 beta 版本标签（vX.Y.Z*）。")"
-    else
-      # Prefer github.com/releases/latest redirect to avoid anonymous api.github.com 403 rate limits.
-      latest_url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout 15 \
-        "https://github.com/$repo_slug/releases/latest" 2>/dev/null || true)
-      case "$latest_url" in
-        */releases/tag/v[0-9]*)
-          target_tag=${latest_url##*/releases/tag/}
-          ;;
-        */releases|*/releases/)
-          die "$(msg "no stable BotSeat release is published yet. Use BOTSEAT_UPDATE_CHANNEL=beta or set BOTSEAT_VERSION explicitly for prereleases." "当前尚无已发布的正式版（stable）。预发布版请使用 BOTSEAT_UPDATE_CHANNEL=beta 或显式设置 BOTSEAT_VERSION。")"
-          ;;
-        *)
-          latest_payload=$(curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 20 \
-            "https://api.github.com/repos/$repo_slug/releases/latest") ||
-            die "$(msg "failed to fetch the latest stable BotSeat release from GitHub. Use BOTSEAT_UPDATE_CHANNEL=beta or set BOTSEAT_VERSION explicitly for prereleases." "无法从 GitHub 获取最新正式版。预发布版请使用 BOTSEAT_UPDATE_CHANNEL=beta 或显式设置 BOTSEAT_VERSION。")"
-          target_tag=$(printf '%s' "$latest_payload" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+[^"]*"' | head -n 1 | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-          ;;
-      esac
-      [ -n "$target_tag" ] || die "$(msg "GitHub latest release metadata lacked a valid vX.Y.Z tag." "GitHub 最新版本元数据缺少有效的 vX.Y.Z 标签。")"
-    fi
   else
-    target_tag=$(normalize_tag "$requested_version")
+    _tag=$(printf '%s' "$_payload" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+[^"]*"' | head -n 1 | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)
   fi
-  download_root="https://github.com/${repo_slug}/releases/download/${target_tag}"
+  tlog "beta lookup: api.github.com -> ${_tag:-none}"
+  printf '%s' "$_tag"
+}
+
+# Print the latest stable tag; print nothing when no stable release exists or the lookup fails.
+lookup_stable_tag() {
+  # Prefer github.com/releases/latest redirect to avoid anonymous api.github.com 403 rate limits.
+  _latest_url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout 15 \
+    "$github_base/$repo_slug/releases/latest" 2>/dev/null || true)
+  tlog "stable lookup: releases/latest -> ${_latest_url:-request failed}"
+  case "$_latest_url" in
+    */releases/tag/v[0-9]*)
+      printf '%s' "${_latest_url##*/releases/tag/}"
+      return 0
+      ;;
+    */releases|*/releases/)
+      # GitHub redirects /releases/latest to /releases when there is no stable release.
+      return 0
+      ;;
+  esac
+  _payload=$(curl -fsSL --connect-timeout 15 --speed-limit 1 --speed-time 20 \
+    "$github_api_base/repos/$repo_slug/releases/latest" 2>/dev/null || true)
+  _tag=$(printf '%s' "$_payload" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+[^"]*"' | head -n 1 | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)
+  tlog "stable lookup: api.github.com -> ${_tag:-none}"
+  printf '%s' "$_tag"
+}
+
+version_source=""
+if [ "$requested_version" != "latest" ]; then
+  target_tag=$(normalize_tag "$requested_version")
+  version_source=$(msg "set by BOTSEAT_VERSION" "由 BOTSEAT_VERSION 指定")
+elif [ -n "$bundled_release_tag" ] && [ -z "$channel_explicit" ] && [ -z "$custom_base_url" ]; then
+  target_tag=$bundled_release_tag
+  version_source=$(msg "the release this installer was downloaded from" "与本安装脚本所属发布一致")
+elif [ -n "$custom_base_url" ]; then
+  target_tag="custom"
+  version_source=$(msg "custom release URL" "自定义发布地址")
+elif [ "$release_channel" = "beta" ]; then
+  target_tag=$(lookup_beta_tag)
+  [ -n "$target_tag" ] || die "$(msg "could not find a published BotSeat release on GitHub. Check connectivity to github.com or set BOTSEAT_VERSION=vX.Y.Z." "未能在 GitHub 上找到已发布的 BotSeat 版本，请检查与 github.com 的网络连接，或显式设置 BOTSEAT_VERSION=vX.Y.Z。")"
+  version_source=$(msg "latest beta" "最新 beta 版")
+else
+  target_tag=$(lookup_stable_tag)
+  if [ -n "$target_tag" ]; then
+    version_source=$(msg "latest stable" "最新正式版")
+  else
+    status_line "$sym_warn" "$(msg "No stable release found; falling back to the latest beta." "未找到正式版（stable），自动改用最新 beta 版。")" "$c_warn"
+    target_tag=$(lookup_beta_tag)
+    [ -n "$target_tag" ] || die "$(msg "could not find a published BotSeat release on GitHub. Check connectivity to github.com or set BOTSEAT_VERSION=vX.Y.Z." "未能在 GitHub 上找到已发布的 BotSeat 版本，请检查与 github.com 的网络连接，或显式设置 BOTSEAT_VERSION=vX.Y.Z。")"
+    version_source=$(msg "latest beta (no stable release yet)" "最新 beta 版（暂无正式版）")
+  fi
 fi
 
+if [ -n "$custom_base_url" ]; then
+  download_root="${custom_base_url%/}"
+else
+  download_root="${github_base}/${repo_slug}/releases/download/${target_tag}"
+fi
+status_line "$sym_done" "$(msg "Version $target_tag ($version_source)" "安装版本 ${target_tag}（${version_source}）")" "$c_ok"
+tlog "download root: $download_root"
+
 binary_asset="botseat-${os_slug}-${arch_slug}"
-staging_dir=$(mktemp -d 2>/dev/null || mktemp -d -t botseat)
 staged_bin="$staging_dir/$binary_asset"
 staged_sums="$staging_dir/SHA256SUMS"
-
-remove_staging() {
-  rm -rf "$staging_dir"
-}
-trap remove_staging EXIT HUP INT TERM
 
 status_line "$sym_pending" "$(msg "Downloading CLI $target_tag$sym_dots" "正在下载 CLI $target_tag$sym_dots")" "$c_accent"
 curl -fsSL --retry 3 --connect-timeout 15 --speed-limit 1 --speed-time 20 \
   "$download_root/$binary_asset" -o "$staged_bin" ||
-  die "failed downloading $binary_asset from $download_root."
+  die "$(msg "failed downloading $binary_asset from $download_root. Check that this release has a build for $os_label $arch_slug and that github.com is reachable." "从 $download_root 下载 $binary_asset 失败。请确认该版本提供 $os_label $arch_slug 构建，且可以访问 github.com。")"
 curl -fsSL --retry 3 --connect-timeout 15 --speed-limit 1 --speed-time 20 \
   "$download_root/SHA256SUMS" -o "$staged_sums" ||
-  die "failed downloading SHA256SUMS from $download_root."
+  die "$(msg "failed downloading SHA256SUMS from $download_root." "从 $download_root 下载 SHA256SUMS 失败。")"
 
 manifest_hash=$(awk -v target="$binary_asset" '
   {
@@ -224,7 +283,7 @@ manifest_hash=$(awk -v target="$binary_asset" '
   }
 ' "$staged_sums")
 if [ -z "$manifest_hash" ]; then
-  die "missing digest entry for $binary_asset in SHA256SUMS."
+  die "$(msg "missing digest entry for $binary_asset in SHA256SUMS." "SHA256SUMS 中缺少 $binary_asset 的摘要。")"
 fi
 
 if has_cmd sha256sum; then
@@ -232,13 +291,14 @@ if has_cmd sha256sum; then
 elif has_cmd shasum; then
   computed_hash=$(shasum -a 256 "$staged_bin" | awk '{print tolower($1)}')
 else
-  die "cannot verify download integrity: neither sha256sum nor shasum is installed."
+  die "$(msg "cannot verify download integrity: neither sha256sum nor shasum is installed." "无法校验下载完整性：系统中没有 sha256sum 或 shasum。")"
 fi
 
 if [ "$computed_hash" != "$manifest_hash" ]; then
-  die "SHA-256 verification failed: checksum did not match expected digest for $binary_asset."
+  die "$(msg "SHA-256 verification failed: checksum did not match expected digest for $binary_asset." "SHA-256 校验失败：$binary_asset 与预期摘要不一致，文件可能已损坏或被篡改。")"
 fi
 status_line "$sym_done" "$(msg "Download verified" "下载校验通过")" "$c_ok"
+tlog "sha256 $binary_asset = $computed_hash"
 chmod +x "$staged_bin"
 
 home_dir=${HOME:-}
@@ -352,20 +412,45 @@ path_contains_dir() {
   esac
 }
 
+path_was_ready=1
 if ! path_contains_dir "$install_dir"; then
+  path_was_ready=0
   if [ "${BOTSEAT_NO_MODIFY_PATH:-}" = "1" ] || ! configure_shell_path; then
     log "  $(msg "Add $install_dir to PATH to invoke botseat from future shell sessions." "请将 $install_dir 添加到 PATH 以便后续直接运行 botseat。")"
   fi
 fi
 
+# Remind the user how to run `botseat` in the current shell, which cannot inherit rc-file edits.
+print_path_hint() {
+  [ "$path_was_ready" = "0" ] || return 0
+  log ""
+  log "  $(msg "To use botseat in this terminal right away, run:" "如需在当前终端立即使用 botseat，请执行：")"
+  log "    export PATH=\"$install_dir:\$PATH\""
+  log "  $(msg "New terminals pick it up automatically. You can also call $target_bin directly." "新打开的终端会自动生效；也可直接使用完整路径 ${target_bin}。")"
+}
+
 if [ "${BOTSEAT_SKIP_INSTALL:-}" = "1" ]; then
+  tlog "BOTSEAT_SKIP_INSTALL=1: CLI installed, server setup skipped"
+  print_path_hint
   exit 0
 fi
 
 printf '\n  %b%s%b\n\n' "$c_bold$c_accent" "$(msg "SERVER SETUP" "服务配置")" "$c_reset"
+tlog "handing off to: $target_bin install $*"
+BOTSEAT_INSTALLER_LOG="$installer_log"
+export BOTSEAT_INSTALLER_LOG
+set +e
 if ( : </dev/tty ) 2>/dev/null; then
   "$target_bin" install "$@" </dev/tty
-  exit $?
+else
+  "$target_bin" install "$@" </dev/null
 fi
+cli_status=$?
+set -e
 
-"$target_bin" install "$@" </dev/null
+if [ "$cli_status" -ne 0 ]; then
+  printf '\n  %s\n' "$(msg "Server setup did not finish (exit code $cli_status). The CLI is installed; after fixing the issue above, rerun this installer or run: botseat install" "服务配置未完成（退出码 ${cli_status}）。CLI 已安装，处理上述问题后可重新运行本安装脚本，或执行：botseat install")" >&2
+  print_path_hint
+  exit "$cli_status"
+fi
+print_path_hint
