@@ -158,8 +158,8 @@
 
 ## 阶段 3：服务端路由与投递通道
 
-- [ ] 3.1 数据库迁移与设备注册扩展
-  - 状态：TODO
+- [x] 3.1 数据库迁移与设备注册扩展
+  - 状态：DONE（迁移 `0017_push_relay_channels.sql` 回填 `provider` 并以触发器兼容旧客户端；`push_route_integration` 覆盖四种通道登记、密钥长度错误与非 HTTPS 端点 `400`，`stage2`/`auth_integration` 旧注册路径回归通过）
   - 这一步到底做什么：新增迁移 `0017_push_relay_channels.sql`（`provider`、载荷密钥、WebPush 公钥、最近投递结果列，存量回填），扩展 `POST /api/notification-devices` 支持 `unifiedpush`、`local_stream` 与 `payloadKey`，并把请求中已有的 `provider` 字段持久化。
   - 做完你能看到什么：手机能以四种通道之一登记设备，密钥加密保存。
   - 先依赖什么：1.2
@@ -179,9 +179,9 @@
   - 对应需求：`requirements.md` 需求 3.1、5.1、7.1、8.1
   - 对应设计：`design.md` §2.3.1、§3.2.1、§3.3.5
 
-- [ ] 3.2 推送路由、协议同意、状态与测试推送接口
-  - 状态：TODO
-  - 这一步到底做什么：实现 `push_route` 设置读写：`GET /api/notification-route`（含 `canManage`、协议状态）、`GET /api/notification-route/official-terms`（代理中继 `GET /v1/terms`）、`PUT /api/notification-route`（仅服务器所有者；官方地址需 `acceptedTermsVersion`，否则 `409 terms_acceptance_required`；记录同意版本、时间、账号；关闭时删除实例凭证）、Hub 用 `GET|PUT|DELETE /api/internal/enterprise/notification-route`（控制令牌，官方地址同样需协议版本）、`POST /api/notification-devices/{installationId}/test`；默认 `local_only`；企业空间判定用 `state.config.is_enterprise()`；官方地址常量 `OFFICIAL_PUSH_RELAY_URL` 可被 `BOTSEAT_PUSH_RELAY_URL` 覆盖。
+- [x] 3.2 推送路由、协议同意、状态与测试推送接口
+  - 状态：DONE（`push_route.rs`；`push_route_integration` 7/7 覆盖默认 `local_only`、缺失/错误协议版本 `409`、自定义中继免同意、关闭删除凭证、企业实例个人侧 `403 route_managed_by_enterprise`、Hub 内部接口与个人实例 `403 enterprise_only`；个人空间会话均为服务器所有者，`owner_required` 分支保留但无独立用例）
+  - 这一步到底做什么：实现 `push_route` 设置读写：`GET /api/notification-route`（含 `canManage`、协议状态）、`GET /api/notification-route/official-terms`（代理中继 `GET /v1/terms`）、`PUT /api/notification-route`（仅服务器所有者；官方地址需 `acceptedTermsVersion`，否则 `409 terms_acceptance_required`；记录同意版本、时间、账号；关闭时删除实例凭证）、Hub 用 `GET|PUT|DELETE /api/internal/enterprise/notification-route`（控制令牌，官方地址同样需协议版本）、`POST /api/notification-devices/{installationId}/test`；默认 `local_only`；企业空间判定用 `state.config.is_enterprise()`；官方地址常量 `OFFICIAL_PUSH_RELAY_URL` 可被 `BOTSEAT_PUSH_RELAY_URL` 覆盖（覆盖后仍按官方推送服务要求同意协议，见 `design.md` §3.2.2）。
   - 做完你能看到什么：服务器所有者同意协议后路由变为 `relay`；关闭后回到 `local_only` 且凭证被删除；企业托管后个人侧修改被拒绝；客户端能读到路由与最近投递结果。
   - 先依赖什么：3.1
   - 开始前先看：
@@ -201,9 +201,9 @@
   - 对应需求：`requirements.md` 需求 4.1、4.4、需求 9.3、9.4、需求 10.1～10.3、需求 11.1～11.3、11.5、11.6
   - 对应设计：`design.md` §2.3.2、§2.3.6、§3.2.2、§3.3.6～§3.3.10
 
-- [ ] 3.3 投递器通道化与中继自动注册
-  - 状态：TODO
-  - 这一步到底做什么：补充 Bot 消息推送生产者（原代码缺失，见 `design.md` §2.1）；在 `botseat-worker::push` 引入 `PushChannel` 抽象和 `RelayChannel`、`DirectApnsChannel`、`DirectFcmChannel`、`UnifiedPushChannel`、`LocalStreamChannel`，新增 `UnifiedPushClient`；按 provider × 路由 × 协议状态选择通道；对已登记密钥的设备投递前加密信封（`relay`、`direct`、UnifiedPush 一致）；同意协议后首次投递或凭证缺失时注册实例；处理 `terms_outdated`（置 `termsOutdated`，之后 `apns`/`fcm` 按 `local_only` 跳过）；扩展 `mark_failed_retry` 支持 `retryAfterSeconds`；回写设备最近投递结果；`local_only` 路由下 `apns`/`fcm` 记录标记 `skipped`。
+- [x] 3.3 投递器通道化与中继自动注册
+  - 状态：DONE（枚举分派实现于 `dispatcher.rs`；`push_relay_integration` 4/4 覆盖 `local_only` 跳过厂商通道并投递本地通道、中继注册与密文投递及 401 重新注册、`terms_outdated` 暂停、UnifiedPush `410` 停用设备、Bot 消息生产者；`unifiedpush.rs` 状态映射单测）
+  - 这一步到底做什么：补充 Bot 消息推送生产者（原代码缺失，见 `design.md` §2.1）；在 `botseat-worker::push` 的 `PushNotificationDispatcher::deliver_to_device` 中按 provider 枚举分派到中继、直连 APNs/FCM、UnifiedPush 与本地事件流（采用枚举分派而非 trait，见 `design.md` §3.1），新增 `RelayClient` 与 `UnifiedPushClient`；按 provider × 路由 × 协议状态选择通道；对已登记密钥的设备投递前加密信封（`relay`、`direct`、UnifiedPush 一致）；同意协议后首次投递或凭证缺失时注册实例；处理 `terms_outdated`（置 `termsOutdated`，之后 `apns`/`fcm` 按 `local_only` 跳过）；扩展 `mark_failed_retry` 支持 `retryAfterSeconds`；回写设备最近投递结果；`local_only` 路由下 `apns`/`fcm` 记录标记 `skipped`。
   - 做完你能看到什么：同一条提醒按设备通道走不同路径，偏好与防重推逻辑完全不变；默认部署没有任何对外推送请求。
   - 先依赖什么：2.1、3.2
   - 开始前先看：
@@ -211,8 +211,9 @@
     - `design.md` §2.3.3～§2.3.5、§2.3.7、§3.1、§6.1、§6.3、§6.5
   - 主要改哪里：
     - `crates/botseat-worker/src/push/dispatcher.rs`
-    - `crates/botseat-worker/src/push/channel.rs`（新）、`unifiedpush.rs`（新）
-    - `crates/botseat-daemon/src/main.rs`（装配）
+    - `crates/botseat-worker/src/push/relay.rs`（新）、`unifiedpush.rs`（新）
+    - `crates/botseat-worker/src/runtime.rs`（装配）
+    - `crates/botseat-db/src/repos/spec005_chat.rs`（Bot 消息推送生产者）
   - 这一步先不做什么：不新增华为等厂商通道；`ApnsClient`、`FcmClient` 保持原位不迁移。
   - 怎么算完成：
     1. 通道 × 路由 × 协议状态矩阵测试覆盖全部组合
@@ -224,8 +225,8 @@
   - 对应需求：`requirements.md` 需求 2.1、需求 3.2、需求 4、需求 7.2、7.3、需求 8.2、需求 11.4、非功能需求 4.1
   - 对应设计：`design.md` §2.3.3～§2.3.5、§2.3.7、§6.1、§6.3、§6.5
 
-- [ ] 3.4 通知事件流接口
-  - 状态：TODO
+- [x] 3.4 通知事件流接口
+  - 状态：DONE（`/api/notification-stream` 复用 `sse_response`；`push_route_integration` 覆盖按设备过滤、游标补齐与 `/api/events/poll` 私有可见性，`stream.rs` 过滤单测）
   - 这一步到底做什么：实现 `GET /api/notification-stream`，复用现有事件流的游标与鉴权，只下发发给指定设备的 `notification.deliver` 事件并带心跳；把 `notification.deliver` 加入 `visible_to` 受限主题，使 `/api/events` 与 `/api/events/poll` 只对所属用户可见。
   - 做完你能看到什么：保持连接模式的前台服务能只订阅自己的提醒并按游标补齐。
   - 先依赖什么：3.3
@@ -247,8 +248,8 @@
 
 ### 阶段检查
 
-- [ ] 3.5 阶段 3 检查
-  - 状态：TODO
+- [x] 3.5 阶段 3 检查
+  - 状态：DONE（PG17 集成测试通过；`local_only` 下模拟中继零请求、`relay` 下模拟中继与 UnifiedPush 端点仅收到可解密密文（测试内断言）；`cargo clippy --workspace --all-targets -D warnings` 通过。`push_integration::startup_recovery_interrupts_orphaned_running_runs_without_live_lease` 在 origin/main 上同样失败，与本 Spec 无关）
   - 这一步到底做什么：确认服务端在 `local_only` 与 `relay` 两种路由下，经本地模拟中继、模拟 UnifiedPush、事件流三条路径都能端到端走通。
   - 做完你能看到什么：移动端可以开始真机联调。
   - 先依赖什么：3.1～3.4
@@ -338,7 +339,7 @@
   - 对应设计：`design.md` §2.3.4
 
 - [ ] 5.3 Android 保持连接前台服务
-  - 状态：IN_REVIEW（`MessageSyncForegroundService`（specialUse）、原生 SSE、1s→30s 退避、游标持久化、`BootReceiver`、首次开启引导已实现，退避/SSE 解析有 Kotlin 单测；阻塞项：原生后台需要会话 bearer 令牌，当前 FFI 未向 Dart 暴露，需新增 FFI 接口后才能真正启动；待真机验证）
+  - 状态：IN_REVIEW（`MessageSyncForegroundService`（specialUse）、原生 SSE、1s→30s 退避、游标持久化、`BootReceiver`、首次开启引导已实现，退避/SSE 解析有 Kotlin 单测；原生后台所需会话令牌与空间请求头已通过 FFI `native_push_credentials` 提供；待真机验证）
   - 这一步到底做什么：新增 `specialUse` 类型的 `MessageSyncForegroundService`（声明 `FOREGROUND_SERVICE_SPECIAL_USE` 与子类型属性），用原生 Kotlin 订阅 `/api/notification-stream` 并展示本地通知；断线退避重连与游标持久化；`BOOT_COMPLETED` 自动恢复；首次开启时引导通知权限、忽略电池优化与机型自启动设置。
   - 做完你能看到什么：默认 `local_only` 的自托管服务器下，国内无 Google 服务的手机锁屏 30 分钟后仍能收到提醒，重启后自动恢复。
   - 先依赖什么：3.4
@@ -406,7 +407,7 @@
   - 对应设计：`design.md` §2.3.2、§3.3.6～§3.3.8、§4.2
 
 - [ ] 6.2 企业路由接口说明与中继协议文档
-  - 状态：TODO
+  - 状态：IN_REVIEW（文档已完成，覆盖鉴权、字段、错误码、协议版本策略与自部署步骤，并注明自建中继只能推送企业自行构建的客户端；部署步骤待任务 2.3 实际部署后核对）
   - 这一步到底做什么：编写供 Hub 仓库使用的 `/api/internal/enterprise/notification-route` 接口说明（含控制令牌鉴权方式、管理员协议同意版本字段）与版本化中继协议文档，并说明企业如何把同一个中继 Worker 部署到自己的 Cloudflare 账号，使 Hub 不依赖本仓库代码即可对接。
   - 做完你能看到什么：Hub 侧开发者只看文档就能对接。
   - 先依赖什么：3.2、2.3
@@ -415,7 +416,7 @@
     - `design.md` §2.3.6、§3.3.1～§3.3.4、§3.3.9
     - `docs/development/20261215-BotSeat与Hub双仓协作规范.md`
   - 主要改哪里：
-    - `specs/014.1-移动端推送中继与多通道送达/docs/中继协议.md`（新）
+    - `specs/014.1-移动端推送中继与多通道送达/docs/20261230-中继协议与企业推送路由接口说明.md`（新）
   - 这一步先不做什么：不在本仓库编写或引用任何 Hub 私有代码。
   - 怎么算完成：
     1. 文档覆盖鉴权、字段、错误码、协议版本策略、自部署步骤
