@@ -73,10 +73,17 @@
 
 #### 2.3.2 开启官方推送服务（协议同意）
 
-1. 服务器所有者在移动端设置点击“开启 BotSeat 官方推送服务”。客户端调用 `GET /api/notification-route/official-terms`，服务端转发中继 `GET /v1/terms` 取得当前协议版本、摘要与完整文本链接。
-2. 客户端展示协议摘要（中继会接触：实例 ID、来源 IP、设备令牌、密文、投递时间与大小；不会接触：消息明文、账号信息；第三方：Cloudflare、Apple、Google；免费、无可用性承诺、滥用可被封禁、可随时关闭）与完整协议、隐私说明链接，勾选同意后提交 `PUT /api/notification-route`（`mode = relay`、官方地址、`acceptedTermsVersion`）。
+1. 服务器所有者在移动端“推送方式”中选择“BotSeat 官方推送”（或在已选官方推送的设置中点“改用 BotSeat 官方中继”/“重新同意”）。服务器已开启后台推送（`relay` 且协议未过期，或 `direct`）时只切换本机通道，不弹协议。客户端调用 `GET /api/notification-route/official-terms`，服务端转发中继 `GET /v1/terms` 取得当前协议版本、摘要与完整文本链接。
+2. 客户端展示协议摘要（中继会接触：实例 ID、来源 IP、设备令牌、密文、投递时间与大小；不会接触：消息明文、账号信息；第三方：Cloudflare、Apple、Google；免费、无可用性承诺、滥用可被封禁、可随时关闭）与完整协议、隐私说明链接（底部弹出面板，取消则不改动），勾选同意后提交 `PUT /api/notification-route`（`mode = relay`、官方地址、`acceptedTermsVersion`）。
 3. 服务端校验操作者是服务器所有者、`acceptedTermsVersion` 等于中继当前版本，记录 `termsAcceptedVersion`、`termsAcceptedAt`、`termsAcceptedBy`，随即调用中继 `POST /v1/instances` 注册（§2.3.7）。
-4. 关闭时 `PUT /api/notification-route`（`mode = local_only`），服务端删除实例凭证，之后不再请求中继。
+4. 关闭时（官方推送设置中的“停用官方推送”，二次确认）`PUT /api/notification-route`（`mode = local_only`），服务端删除实例凭证，之后不再请求中继。
+
+#### 2.3.2a 移动端“推送与通知”设置结构
+
+- 第一组“推送方式”单选：本地推送（Android 为保持连接，iOS 为仅前台提醒）、BotSeat 官方推送（Android 为 FCM、iOS 为 APNs，经路由送达）、UnifiedPush（仅 Android）。Android 选中项由本机通道决定，iOS 由服务端路由是否开启后台推送决定。首次同步完成前不勾选任何项、不展示设置组。
+- 不可选的原因写在选项副标题：设备或安装包无 Google 服务、企业管理员尚未开启、仅服务器所有者可开启、未安装分发器。
+- 第二组只展示所选方式的设置：本地推送（通知权限、忽略电池优化、自启动设置、最近送达结果、发送测试推送）；官方推送（服务状态与协议版本、协议过期时“重新同意”、`direct` 时“改用 BotSeat 官方中继”、最近送达结果、发送测试推送、所有者可“停用官方推送”）；UnifiedPush（分发器、推送地址登记状态、最近送达结果、发送测试推送）。
+- 协议在底部弹出面板中展示，不与设置项平铺。
 
 #### 2.3.3 经中继投递（`apns` / `fcm` 设备，路由 `relay`）
 
