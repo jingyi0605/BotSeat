@@ -90,9 +90,22 @@ impl LlmGateway for WorkerLlmGateway {
         let member_id = headers
             .get("x-botseat-member-id")
             .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("local-owner")
-            .to_owned();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                if self.config.is_enterprise() {
+                    self.config
+                        .enterprise_owner_user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "local-owner".to_owned());
         let capability = headers
             .get("x-botseat-capability-slot")
             .and_then(|v| v.to_str().ok())

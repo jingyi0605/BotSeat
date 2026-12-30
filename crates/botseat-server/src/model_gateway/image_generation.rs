@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Extension, Query, State};
+use axum::http::HeaderMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use botseat_core::enums::{AccountingStatus, SpaceType};
@@ -31,6 +32,7 @@ use crate::assets::store::AssetMetadataView;
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::model_gateway::inference_routes::extract_provider_auth;
+use crate::model_gateway::resolve_internal_enterprise_member_id;
 use crate::state::AppState;
 
 /// Minimal valid 1x1 PNG used for `mode = "edit"` connectivity tests.
@@ -529,13 +531,17 @@ pub async fn execute_enterprise_image_generation(
 /// Worker/internal endpoint executing enterprise Hub `images/generations` or `images/edits`.
 pub async fn post_internal_image_generation_execute(
     State(state): State<AppState>,
+    headers: HeaderMap,
     auth: Option<Extension<AuthContext>>,
     Json(req): Json<ExecuteImageGenerationRequest>,
 ) -> ApiResult<Json<Value>> {
-    let member_id = auth
-        .map(|Extension(a)| a.user_id)
-        .or(req.member_id)
-        .unwrap_or_else(|| "enterprise-member".to_owned());
+    let member_id = resolve_internal_enterprise_member_id(
+        &state,
+        &headers,
+        auth.as_ref().map(|Extension(a)| a),
+        req.member_id.as_deref(),
+    )
+    .await?;
     let res = execute_enterprise_image_generation(
         &state,
         &member_id,

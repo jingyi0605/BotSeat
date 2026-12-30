@@ -142,7 +142,8 @@ impl ServerConfig {
         let hub_public_key_pem =
             env_non_empty("BOTSEAT_HUB_PUBLIC_KEY_PEM").map(|s| s.replace("\\n", "\n"));
         let instance_id = env_non_empty("BOTSEAT_INSTANCE_ID");
-        let enterprise_owner_user_id = env_non_empty("BOTSEAT_ENTERPRISE_OWNER_USER_ID");
+        let enterprise_owner_user_id = env_non_empty("BOTSEAT_ENTERPRISE_OWNER_USER_ID")
+            .or_else(|| env_non_empty("BOTSEAT_MEMBER_ID"));
         let public_url = env_non_empty("BOTSEAT_PUBLIC_URL");
         let enterprise_plugin_policy_ttl_ms = clamp_plugin_policy_ttl_ms(
             env_non_empty("BOTSEAT_ENTERPRISE_PLUGIN_POLICY_TTL_MS")
