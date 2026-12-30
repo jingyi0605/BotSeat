@@ -58,6 +58,11 @@ impl MobileHttpClient {
         }
     }
 
+    /// Space intent / capability / client headers (without authorization) as plain pairs.
+    pub fn space_header_pairs(&self, space_kind: MobileSpaceKind) -> Vec<(String, String)> {
+        build_space_headers(space_kind, &self.platform, &self.client_version)
+    }
+
     pub fn headers_for(
         &self,
         space_kind: MobileSpaceKind,

@@ -32,6 +32,11 @@ class PushConfigStore(context: Context) {
         get() = prefs.getString("sessionToken", null)?.takeIf { it.isNotBlank() }
         set(v) = prefs.edit().putString("sessionToken", v).apply()
 
+    /** JSON object of extra request headers required by the server (space intent, capabilities). */
+    var extraHeadersJson: String?
+        get() = prefs.getString("extraHeaders", null)?.takeIf { it.isNotBlank() }
+        set(v) = prefs.edit().putString("extraHeaders", v).apply()
+
     var installationId: String?
         get() = prefs.getString("installationId", null)?.takeIf { it.isNotBlank() }
         set(v) = prefs.edit().putString("installationId", v).apply()
@@ -62,7 +67,7 @@ class PushConfigStore(context: Context) {
     val keepConnectionEnabled: Boolean get() = channel == CHANNEL_KEEP_CONNECTION
 
     fun clearCredentials() {
-        prefs.edit().remove("serverUrl").remove("sessionToken").remove("streamCursor").apply()
+        prefs.edit().remove("serverUrl").remove("sessionToken").remove("extraHeaders").remove("streamCursor").apply()
     }
 
     companion object {

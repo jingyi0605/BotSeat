@@ -74,6 +74,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MobileInitConfig dco_decode_box_autoadd_mobile_init_config(dynamic raw);
 
   @protected
+  NativePushCredentials dco_decode_box_autoadd_native_push_credentials(dynamic raw);
+
+  @protected
   OutboxStatus dco_decode_box_autoadd_outbox_status(dynamic raw);
 
   @protected
@@ -152,6 +155,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<MobileSpaceSession> dco_decode_list_mobile_space_session(dynamic raw);
 
   @protected
+  List<NativeHeader> dco_decode_list_native_header(dynamic raw);
+
+  @protected
   List<OutboxMessageEntry> dco_decode_list_outbox_message_entry(dynamic raw);
 
   @protected
@@ -191,6 +197,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MobileSpaceSession dco_decode_mobile_space_session(dynamic raw);
 
   @protected
+  NativeHeader dco_decode_native_header(dynamic raw);
+
+  @protected
+  NativePushCredentials dco_decode_native_push_credentials(dynamic raw);
+
+  @protected
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
@@ -198,6 +210,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
+
+  @protected
+  NativePushCredentials? dco_decode_opt_box_autoadd_native_push_credentials(dynamic raw);
 
   @protected
   OutboxStatus? dco_decode_opt_box_autoadd_outbox_status(dynamic raw);
@@ -316,6 +331,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MobileInitConfig sse_decode_box_autoadd_mobile_init_config(SseDeserializer deserializer);
 
   @protected
+  NativePushCredentials sse_decode_box_autoadd_native_push_credentials(
+      SseDeserializer deserializer);
+
+  @protected
   OutboxStatus sse_decode_box_autoadd_outbox_status(SseDeserializer deserializer);
 
   @protected
@@ -399,6 +418,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<MobileSpaceSession> sse_decode_list_mobile_space_session(SseDeserializer deserializer);
 
   @protected
+  List<NativeHeader> sse_decode_list_native_header(SseDeserializer deserializer);
+
+  @protected
   List<OutboxMessageEntry> sse_decode_list_outbox_message_entry(SseDeserializer deserializer);
 
   @protected
@@ -438,6 +460,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MobileSpaceSession sse_decode_mobile_space_session(SseDeserializer deserializer);
 
   @protected
+  NativeHeader sse_decode_native_header(SseDeserializer deserializer);
+
+  @protected
+  NativePushCredentials sse_decode_native_push_credentials(SseDeserializer deserializer);
+
+  @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
@@ -445,6 +473,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
+  NativePushCredentials? sse_decode_opt_box_autoadd_native_push_credentials(
+      SseDeserializer deserializer);
 
   @protected
   OutboxStatus? sse_decode_opt_box_autoadd_outbox_status(SseDeserializer deserializer);
@@ -563,6 +595,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_mobile_init_config(MobileInitConfig self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_native_push_credentials(
+      NativePushCredentials self, SseSerializer serializer);
+
+  @protected
   void sse_encode_box_autoadd_outbox_status(OutboxStatus self, SseSerializer serializer);
 
   @protected
@@ -652,6 +688,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       List<MobileSpaceSession> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_native_header(List<NativeHeader> self, SseSerializer serializer);
+
+  @protected
   void sse_encode_list_outbox_message_entry(
       List<OutboxMessageEntry> self, SseSerializer serializer);
 
@@ -692,6 +731,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_mobile_space_session(MobileSpaceSession self, SseSerializer serializer);
 
   @protected
+  void sse_encode_native_header(NativeHeader self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_native_push_credentials(NativePushCredentials self, SseSerializer serializer);
+
+  @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
 
   @protected
@@ -699,6 +744,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_box_autoadd_i_64(PlatformInt64? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_native_push_credentials(
+      NativePushCredentials? self, SseSerializer serializer);
 
   @protected
   void sse_encode_opt_box_autoadd_outbox_status(OutboxStatus? self, SseSerializer serializer);

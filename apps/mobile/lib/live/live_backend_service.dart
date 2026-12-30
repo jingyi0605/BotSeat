@@ -48,7 +48,10 @@ class LiveBackendService extends ChangeNotifier {
   final AppController controller;
   late final LiveOutcomeGateway outcomes = LiveOutcomeGateway(controller: controller);
   late final LivePluginsGateway plugins = LivePluginsGateway(controller: controller);
-  late final LivePushAndShareGateway pushAndShare = LivePushAndShareGateway(controller: controller);
+  late final LivePushAndShareGateway pushAndShare = LivePushAndShareGateway(
+    controller: controller,
+    nativeCredentialsProvider: rustCoreNativeCredentials,
+  );
   late final LiveComputerGateway computer = LiveComputerGateway(controller: controller);
   String _installationId = 'mobile-device-default';
 

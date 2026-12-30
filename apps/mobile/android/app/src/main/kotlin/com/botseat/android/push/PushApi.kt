@@ -61,6 +61,12 @@ class PushApi(private val config: PushConfigStore) {
         conn.requestMethod = method
         conn.setRequestProperty("Authorization", "Bearer " + requireNotNull(config.sessionToken) { "not signed in" })
         conn.setRequestProperty("Accept", "application/json")
+        config.extraHeadersJson?.let { raw ->
+            runCatching {
+                val headers = JSONObject(raw)
+                headers.keys().forEach { name -> conn.setRequestProperty(name, headers.getString(name)) }
+            }
+        }
         return conn
     }
 

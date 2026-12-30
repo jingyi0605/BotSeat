@@ -12,8 +12,8 @@ use crate::migration::{LegacyAndroidMigrationPayload, LegacyIosMigrationPayload,
 use crate::runtime::{MobileCoreRuntime, current_runtime, init_global_runtime};
 use crate::types::{
     BootstrapSnapshot, ChannelFeedDelta, DraftPayload, HeartbeatEvent, LocalAttachmentRef,
-    MobileHandshake, MobileInitConfig, MobileSpaceKind, MobileSpaceSession, OutboxMessageEntry,
-    ProjectionDelta, SendMessageRequest, SignInRequest, SpacePolicySnapshot,
+    MobileHandshake, MobileInitConfig, MobileSpaceKind, MobileSpaceSession, NativePushCredentials,
+    OutboxMessageEntry, ProjectionDelta, SendMessageRequest, SignInRequest, SpacePolicySnapshot,
 };
 use crate::voice::{LiveVoiceEvent, StartLiveVoiceRequest, VoiceSessionHandleDto};
 
@@ -196,6 +196,12 @@ pub async fn probe_server(
     current_runtime()?
         .probe_server(&server_url, space_kind)
         .await
+}
+
+/// Credentials of the active space for native background push code (Spec 014.1): the Android
+/// keep-connection service and FCM / UnifiedPush re-registration run without Flutter.
+pub async fn native_push_credentials() -> Result<Option<NativePushCredentials>, MobileError> {
+    current_runtime()?.native_push_credentials()
 }
 
 /// Execute an authenticated JSON request against the active space via Rust Core,
