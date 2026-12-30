@@ -36,7 +36,6 @@ import { SectionLabel, SettingsGroup, SettingsRow } from "./SettingsUi";
 import { ACCEPTED_AVATAR_TYPES, MAX_DISPLAY_NAME_CHARS, useUserProfile } from "./useUserProfile";
 import { UserAvatar } from "../../components/brand/UserAvatar";
 import { useOptionalAuth } from "../../stores/auth";
-import { PushRouteRows } from "./PushRouteRows";
 import { LocationSharingRow } from "./LocationSharingRow";
 import { DesktopAutostartRows } from "./DesktopAutostartRows";
 import { useOptionalWorkspace } from "../../stores/workspace";
@@ -116,7 +115,6 @@ export function GeneralSection({
   accountDetail,
   enterpriseName,
   policyState,
-  settings,
   onChangeLocale,
   onChangeAppearance,
   onChangeAccent,
@@ -820,38 +818,9 @@ export function GeneralSection({
           }
         />
 
-        {settings?.notifications ? (
-          <>
-            <SettingsRow
-              title={t("settingsNotificationsEnableTitle")}
-              description={t("settingsNotificationsEnableDesc")}
-              control={
-                <Switch
-                  checked={notifPrefs?.desktopEnabled ?? settings.notifications.enabled}
-                  disabled={notifSaving || !notifPrefs}
-                  ariaLabel={t("settingsNotificationsEnableTitle")}
-                  onCheckedChange={(checked) => void handleNotifPrefUpdate({ desktopEnabled: checked })}
-                />
-              }
-            />
-            <SettingsRow
-              title={t("settingsNotificationsUnfocusedOnly")}
-              control={
-                <Switch
-                  checked={notifPrefs?.onlyWhenUnfocused ?? settings.notifications.onlyWhenUnfocused}
-                  disabled={notifSaving || !notifPrefs}
-                  ariaLabel={t("settingsNotificationsUnfocusedOnly")}
-                  onCheckedChange={(checked) => void handleNotifPrefUpdate({ onlyWhenUnfocused: checked })}
-                />
-              }
-            />
-          </>
-        ) : null}
-
-        <PushRouteRows api={api ?? undefined} locale={locale} />
 
         <SettingsRow
-          title={t("settingsNotificationsTestBtn")}
+          title={t("settingsNotificationsTestTitle")}
           description={notifyFeedback ?? undefined}
           control={
             <Button

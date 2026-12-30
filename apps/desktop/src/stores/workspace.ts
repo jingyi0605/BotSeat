@@ -600,6 +600,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const selectedBotRef = useRef<string | null>(null);
   const selectedChannelRef = useRef<string | null>(null);
   const activeSectionRef = useRef<WorkspaceNavSection>("chat");
+  // Desktop notifications are always on and only fire while the window is unfocused; the
+  // settings toggles were removed, so stored preferences no longer override this.
   const notifyConfigRef = useRef<{ enabled: boolean; onlyWhenUnfocused: boolean }>({
     enabled: true,
     onlyWhenUnfocused: true,
@@ -631,10 +633,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           setLoading(true);
         }
         try {
-          const [snap, panel, settingsSnap] = await Promise.all([
+          const [snap, panel] = await Promise.all([
             api.getClientBootstrap(),
             api.getActivityPanel().catch(() => null),
-            api.getSettingsWorkspace().catch(() => null),
           ]);
           if (sessionKeyRef.current !== expectedSessionKey) {
             return "0";
@@ -657,12 +658,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           setLoadError(null);
           if (panel) {
             setActivity(panel);
-          }
-          if (settingsSnap?.notifications) {
-            notifyConfigRef.current = {
-              enabled: settingsSnap.notifications.enabled,
-              onlyWhenUnfocused: settingsSnap.notifications.onlyWhenUnfocused,
-            };
           }
           setCursor(mergedCursor);
           if (session.spaceKind === "enterprise") {
@@ -949,14 +944,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
               ev.topic === "snapshot.required"
             ) {
               routineChanged = true;
-            }
-            if (ev.topic === "notification.presence.changed") {
-              if (typeof ev.payload.desktopEnabled === "boolean") {
-                notifyConfigRef.current.enabled = ev.payload.desktopEnabled;
-              }
-              if (typeof ev.payload.onlyWhenUnfocused === "boolean") {
-                notifyConfigRef.current.onlyWhenUnfocused = ev.payload.onlyWhenUnfocused;
-              }
             }
             if (ev.topic === "settings.time_zone.updated") {
               timeZoneChanged = true;

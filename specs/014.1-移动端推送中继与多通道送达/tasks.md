@@ -385,9 +385,9 @@
 ## 阶段 6：官方推送开启、企业空间、验收与收尾
 
 - [ ] 6.1 官方推送服务开启与协议同意界面
-  - 状态：IN_PROGRESS（桌面端部分已实现：`PushRouteRows.tsx`；移动端部分已实现：`push_settings_section.dart`，Flutter 单测通过，待真机检查）
-  - 这一步到底做什么：在桌面端“设置 → 通用 → 通知”与移动端“推送与通知”中，为服务器所有者（`canManage = true`）提供“开启 BotSeat 官方推送服务”入口：读取 `GET /api/notification-route/official-terms`，展示协议摘要与完整协议、隐私说明链接，勾选同意后提交 `PUT /api/notification-route`；已开启时显示同意版本与时间并可关闭；`termsOutdated` 时提示重新同意；普通成员与企业员工只读展示。
-  - 做完你能看到什么：服务器所有者能从桌面端或手机一步开启或关闭官方推送服务，开启前必须看到并同意协议。
+  - 状态：IN_PROGRESS（按 2026-12-30 用户决定仅在移动端提供入口：`push_settings_section.dart` 已实现，Flutter 单测通过，待真机检查；桌面端移除推送路由行，原生桌面通知固定开启且仅窗口失焦时提醒，测试按钮改为“测试”）
+  - 这一步到底做什么：在移动端“推送与通知”中，为服务器所有者（`canManage = true`）提供“开启 BotSeat 官方推送服务”入口：读取 `GET /api/notification-route/official-terms`，展示协议摘要与完整协议、隐私说明链接，勾选同意后提交 `PUT /api/notification-route`；已开启时显示同意版本与时间并可关闭；`termsOutdated` 时提示重新同意；普通成员与企业员工只读展示。
+  - 做完你能看到什么：服务器所有者能从手机一步开启或关闭官方推送服务，开启前必须看到并同意协议。
   - 先依赖什么：2.2、3.2、5.4
   - 开始前先看：
     - `requirements.md` 需求 5.4、需求 10.2、需求 11
