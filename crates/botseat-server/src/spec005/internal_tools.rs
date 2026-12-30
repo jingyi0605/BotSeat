@@ -23,7 +23,7 @@ use botseat_core::chat::{
 };
 use botseat_core::enums::{
     BotStatus, BotTodoStatus, ChannelKind, EnterpriseLifecycle, GroupMode, GroupTaskStatus,
-    MemoryScope, MemoryTier, MemoryVisibility, OutcomeKind, PluginConnectionStatus,
+    JobQueueName, MemoryScope, MemoryTier, MemoryVisibility, OutcomeKind, PluginConnectionStatus,
     PluginInstallationStatus, RoutineExecutionKind, RoutineScheduleKind, SpaceType,
 };
 use botseat_core::group::{
@@ -37,7 +37,7 @@ use botseat_core::memory::{
     validate_retire_reason,
 };
 use botseat_core::model_governance::{UsagePeriod, validate_tz_offset_minutes};
-use botseat_core::models::{Bot, Outcome, PluginConnection, PluginInstallation};
+use botseat_core::models::{Bot, EnqueueJob, Outcome, PluginConnection, PluginInstallation};
 use botseat_core::outcome::{
     CreateOutcomeValidation, initial_status_for_kind, validate_create_outcome,
 };
@@ -48,10 +48,10 @@ use botseat_core::subagent::{
 };
 use botseat_core::tool_contracts::ToolContractRegistry;
 use botseat_db::{
-    AddMemoryInput, BotRepo, CreateRoutineInput, ModelUsageRepo, OutcomeEventMeta, OutcomeRepo,
-    RuntimeRepo, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo, Spec005GroupRepo,
-    Spec005MemoryRepo, Spec005RoutineRepo, Spec005SkillRepo, Spec010PluginRepo, TaskSettingsRepo,
-    UpdateBotParams, UpdateRoutineInput,
+    AddMemoryInput, BotRepo, CreateRoutineInput, JobQueueRepo, ModelUsageRepo, OutcomeEventMeta,
+    OutcomeRepo, RuntimeRepo, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo,
+    Spec005GroupRepo, Spec005MemoryRepo, Spec005RoutineRepo, Spec005SkillRepo, Spec010PluginRepo,
+    TaskSettingsRepo, UpdateBotParams, UpdateRoutineInput,
 };
 use botseat_messaging::{inspect_image_for_vision, process_avatar_image};
 use chrono::{DateTime, Utc};
@@ -3911,6 +3911,71 @@ pub async fn post_internal_tool_call(
                     &workspace_refs,
                 )
                 .await?;
+            if target_id != bot.id {
+                let is_a2a_reply_hop = effective_origin.as_deref() == Some("a2a")
+                    && (effective_channel_id.is_none() || effective_channel_id == Some(ch_id));
+                let mut wake_job = if is_a2a_reply_hop {
+                    let origin_channel_id: Option<Uuid> = sqlx::query_scalar(
+                        r#"
+                        SELECT payload->>'originChannelId'
+                        FROM job_queue
+                        WHERE queue_name = 'bot-wake'
+                          AND payload->>'kind' = 'agent_dm_message'
+                          AND payload->>'channelId' = $1
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                        "#,
+                    )
+                    .bind(ch_id.to_string())
+                    .fetch_optional(&state.pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s: String| Uuid::parse_str(&s).ok());
+                    EnqueueJob::new(
+                        JobQueueName::BotWake,
+                        json!({
+                            "kind": "agent_dm_reply",
+                            "botId": target_id,
+                            "channelId": origin_channel_id,
+                            "originChannelId": origin_channel_id,
+                            "agentChannelId": ch_id,
+                            "messageId": msg_id,
+                            "fromBotId": bot.id,
+                            "fromBotName": bot.name,
+                            "content": content,
+                            "workspaceRefs": workspace_refs,
+                        }),
+                    )
+                } else {
+                    EnqueueJob::new(
+                        JobQueueName::BotWake,
+                        json!({
+                            "kind": "agent_dm_message",
+                            "botId": target_id,
+                            "channelId": ch_id,
+                            "messageId": msg_id,
+                            "fromBotId": bot.id,
+                            "fromBotName": bot.name,
+                            "originChannelId": effective_channel_id,
+                            "content": content,
+                            "workspaceRefs": workspace_refs,
+                            "priority": priority,
+                        }),
+                    )
+                };
+                wake_job.dedupe_key = Some(format!(
+                    "{}:{msg_id}",
+                    if is_a2a_reply_hop {
+                        "agent-dm-reply"
+                    } else {
+                        "agent-dm"
+                    }
+                ));
+                let _ = JobQueueRepo::new(state.pool.clone())
+                    .enqueue_deduped(&wake_job)
+                    .await?;
+            }
             state.wakeup.notify();
             Ok(Json(json!({
                 "ok": true,

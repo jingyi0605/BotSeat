@@ -175,6 +175,7 @@ async fn stage3_relay_group_scoped_parallel_leases_and_a2a_agent_dm() {
         app.send(internal_tool_req(json!({
             "toolName": "SendToAgent",
             "botId": bots[1],
+            "runOrigin": "a2a",
             "arguments": {
                 "toBotId": bots[0],
                 "content": "Received dataset!"
@@ -184,6 +185,28 @@ async fn stage3_relay_group_scoped_parallel_leases_and_a2a_agent_dm() {
     )
     .await;
     assert_eq!(a2a_1["channelId"], a2a_2["channelId"]);
+
+    // Verify SendToAgent DM enqueued an `agent_dm_message` wake for bots[1] and a terminal
+    // `agent_dm_reply` wake for bots[0] when replying from an `a2a` run.
+    let a2a_msg1_id = a2a_1["messageId"].as_str().unwrap();
+    let a2a_msg2_id = a2a_2["messageId"].as_str().unwrap();
+    let dm_wake_kind: String = sqlx::query_scalar(
+        "SELECT payload->>'kind' FROM job_queue WHERE queue_name = 'bot-wake' AND dedupe_key = $1",
+    )
+    .bind(format!("agent-dm:{a2a_msg1_id}"))
+    .fetch_one(&app.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(dm_wake_kind, "agent_dm_message");
+
+    let dm_reply_kind: String = sqlx::query_scalar(
+        "SELECT payload->>'kind' FROM job_queue WHERE queue_name = 'bot-wake' AND dedupe_key = $1",
+    )
+    .bind(format!("agent-dm-reply:{a2a_msg2_id}"))
+    .fetch_one(&app.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(dm_reply_kind, "agent_dm_reply");
 }
 
 #[tokio::test]

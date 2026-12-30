@@ -76,7 +76,9 @@ impl BotRunExecutor for MockBotRunExecutor {
     ) -> Result<BotTurnOutcome, DbError> {
         self.subagent_turns.fetch_add(1, Ordering::SeqCst);
         Ok(BotTurnOutcome {
-            result_summary: Some(json!({ "subagentRunId": req.run_id, "ok": true })),
+            result_summary: Some(
+                json!({ "subagentRunId": req.run_id, "ok": true, "text": "subagent result ok" }),
+            ),
             partial: false,
         })
     }
@@ -947,4 +949,211 @@ async fn worker_dreaming_material_cursor_review_and_skip_reasons() {
         )
         .await;
     assert!(again.is_err(), "a reviewed dream cannot be reviewed twice");
+}
+
+#[tokio::test]
+async fn subagent_completion_and_agent_dm_wake_end_to_end() {
+    let pool = create_isolated_pool().await;
+    let group_repo = Spec005GroupRepo::new(pool.clone());
+    let queue_repo = JobQueueRepo::new(pool.clone());
+
+    let (parent_bot_id, parent_dm) = seed_bot(&pool, "ParentBot").await;
+    let (peer_bot_id, _peer_dm) = seed_bot(&pool, "PeerBot").await;
+
+    // 1. Subagent completion enqueues `subagent_completion` wake and revives parent bot
+    let parent_run_id = new_uuid_v7();
+    sqlx::query(
+        "INSERT INTO runs (id, bot_id, channel_id, origin, status) VALUES ($1, $2, $3, 'user', 'completed')",
+    )
+    .bind(parent_run_id)
+    .bind(parent_bot_id)
+    .bind(parent_dm)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let sub = group_repo
+        .create_subagent(
+            parent_bot_id,
+            parent_run_id,
+            Some(parent_dm),
+            "call-wake-1",
+            Some("executor"),
+            Some("Collect morning report"),
+            "Gather data",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mock_exec = Arc::new(MockBotRunExecutor::new());
+    let wake_handler = BotWakeQueueHandler::new(
+        pool.clone(),
+        "w-wake-test".to_owned(),
+        Some(Arc::clone(&mock_exec) as Arc<dyn BotRunExecutor>),
+    );
+
+    let sub_run_job = queue_repo
+        .enqueue(&EnqueueJob::new(
+            JobQueueName::BotWake,
+            json!({ "kind": "subagent_run", "subagentId": sub.id, "parentBotId": parent_bot_id }),
+        ))
+        .await
+        .unwrap();
+    wake_handler.handle(&sub_run_job).await.unwrap();
+    assert_eq!(mock_exec.subagent_turns.load(Ordering::SeqCst), 1);
+
+    let completion_row = sqlx::query(
+        "SELECT id, payload FROM job_queue WHERE queue_name = 'bot-wake' AND dedupe_key = $1",
+    )
+    .bind(format!("subagent-completion:{}", sub.id))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let completion_payload: serde_json::Value = completion_row.try_get("payload").unwrap();
+    assert_eq!(completion_payload["kind"], "subagent_completion");
+    assert_eq!(completion_payload["replacePrompt"], true);
+    assert!(
+        completion_payload["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("subagent result ok")
+    );
+
+    let completion_job = queue_repo
+        .claim_batch(&[JobQueueName::BotWake], "w-wake-test", 10, 60)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|j| j.dedupe_key.as_deref() == Some(&format!("subagent-completion:{}", sub.id)))
+        .expect("subagent_completion job must be claimable");
+    wake_handler.handle(&completion_job).await.unwrap();
+    assert_eq!(mock_exec.bot_turns.load(Ordering::SeqCst), 1);
+
+    // Cancelled source run must suppress `subagent_completion` revival
+    let cancelled_run_id = new_uuid_v7();
+    sqlx::query(
+        "INSERT INTO runs (id, bot_id, channel_id, origin, status) VALUES ($1, $2, $3, 'user', 'cancelled')",
+    )
+    .bind(cancelled_run_id)
+    .bind(parent_bot_id)
+    .bind(parent_dm)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let suppressed_job = queue_repo
+        .enqueue(&EnqueueJob::new(
+            JobQueueName::BotWake,
+            json!({
+                "kind": "subagent_completion",
+                "botId": parent_bot_id,
+                "channelId": parent_dm,
+                "sourceRunId": cancelled_run_id,
+                "subagentId": sub.id,
+                "prompt": "should be skipped",
+                "replacePrompt": true,
+            }),
+        ))
+        .await
+        .unwrap();
+    wake_handler.handle(&suppressed_job).await.unwrap();
+    assert_eq!(
+        mock_exec.bot_turns.load(Ordering::SeqCst),
+        1,
+        "Cancelled source run must suppress subagent_completion revival"
+    );
+
+    // 2. `agent_dm_message` wakes peer bot in agent_dm, and `agent_dm_reply` wakes parent in bot_dm
+    let (agent_dm_ch, a2a_msg_id) = group_repo
+        .send_agent_dm_message(
+            "local-owner",
+            parent_bot_id,
+            peer_bot_id,
+            Some(parent_run_id),
+            "Please share latest status",
+            &[],
+        )
+        .await
+        .unwrap();
+    let dm_incoming_job = queue_repo
+        .enqueue(&EnqueueJob::new(
+            JobQueueName::BotWake,
+            json!({
+                "kind": "agent_dm_message",
+                "botId": peer_bot_id,
+                "channelId": agent_dm_ch,
+                "messageId": a2a_msg_id,
+                "fromBotId": parent_bot_id,
+                "fromBotName": "ParentBot",
+                "originChannelId": parent_dm,
+                "content": "Please share latest status",
+                "workspaceRefs": [],
+            }),
+        ))
+        .await
+        .unwrap();
+    wake_handler.handle(&dm_incoming_job).await.unwrap();
+    assert_eq!(mock_exec.bot_turns.load(Ordering::SeqCst), 2);
+
+    let dm_reply_job = queue_repo
+        .enqueue(&EnqueueJob::new(
+            JobQueueName::BotWake,
+            json!({
+                "kind": "agent_dm_reply",
+                "botId": parent_bot_id,
+                "originChannelId": parent_dm,
+                "fromBotId": peer_bot_id,
+                "fromBotName": "PeerBot",
+                "content": "All green, no changes.",
+                "workspaceRefs": [],
+            }),
+        ))
+        .await
+        .unwrap();
+    wake_handler.handle(&dm_reply_job).await.unwrap();
+    assert_eq!(mock_exec.bot_turns.load(Ordering::SeqCst), 3);
+
+    let origins: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT bot_id, origin FROM runs WHERE status = 'completed' AND origin IN ('a2a', 'background_revival') ORDER BY created_at ASC",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        origins,
+        vec![
+            (parent_bot_id, "background_revival".to_owned()),
+            (peer_bot_id, "a2a".to_owned()),
+            (parent_bot_id, "background_revival".to_owned()),
+        ]
+    );
+
+    // 3. Frozen enterprise bot must NOT be woken by `agent_dm_message` / `agent_dm_reply` / `subagent_completion`
+    sqlx::query("UPDATE bots SET enterprise_lifecycle = 'frozen' WHERE id = $1")
+        .bind(peer_bot_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let frozen_job = queue_repo
+        .enqueue(&EnqueueJob::new(
+            JobQueueName::BotWake,
+            json!({
+                "kind": "agent_dm_message",
+                "botId": peer_bot_id,
+                "channelId": agent_dm_ch,
+                "fromBotId": parent_bot_id,
+                "fromBotName": "ParentBot",
+                "originChannelId": parent_dm,
+                "content": "Should not wake frozen bot",
+                "workspaceRefs": [],
+            }),
+        ))
+        .await
+        .unwrap();
+    wake_handler.handle(&frozen_job).await.unwrap();
+    assert_eq!(
+        mock_exec.bot_turns.load(Ordering::SeqCst),
+        3,
+        "Frozen enterprise bot must not execute on agent_dm_message wake"
+    );
 }
