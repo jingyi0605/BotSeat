@@ -415,15 +415,19 @@ class _SignInScreenState extends State<SignInScreen> {
     final controller = AppScope.read(context);
     final host = displayHost(url);
     final enterpriseName = _probe?.enterpriseName ?? host;
-    controller.addSpace(
-      SavedSpace(
-        id: _enterprise ? 'space-ent-$host' : 'space-personal-$host',
-        kind: _enterprise ? SpaceKind.enterprise : SpaceKind.personal,
-        name: _enterprise ? LocalizedText.same(enterpriseName) : const LocalizedText('个人空间', 'Personal'),
-        serverUrl: url,
-        enterpriseName: _enterprise ? enterpriseName : null,
-      ),
-    );
+    // Live sign-in already synced the real saved spaces (partition keys) and
+    // activated the signed-in one; only the offline preview needs a placeholder.
+    if (widget.delegate.connectionMode != ConnectionMode.liveBackend) {
+      controller.addSpace(
+        SavedSpace(
+          id: _enterprise ? 'space-ent-$host' : 'space-personal-$host',
+          kind: _enterprise ? SpaceKind.enterprise : SpaceKind.personal,
+          name: _enterprise ? LocalizedText.same(enterpriseName) : const LocalizedText('个人空间', 'Personal'),
+          serverUrl: url,
+          enterpriseName: _enterprise ? enterpriseName : null,
+        ),
+      );
+    }
     controller.signIn(user: result.user!, serverUrl: url, mode: widget.delegate.connectionMode);
     setState(() => _busy = false);
     if (result.needsAiSetup && !_enterprise) {
