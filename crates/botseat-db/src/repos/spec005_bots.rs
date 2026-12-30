@@ -353,11 +353,53 @@ impl Spec005BotRepo {
             return Ok(None);
         };
 
-        // Cancel active runs and leases
+        // Cancel active runs, tasks, subagents, queued jobs, and leases
         sqlx::query(
             "UPDATE runs SET status = 'cancelled', completed_at = now(), updated_at = now() WHERE bot_id = $1 AND status IN ('queued', 'running')",
         )
         .bind(bot_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE bot_tasks
+            SET status = 'cancelled',
+                generation = generation + 1,
+                last_error = COALESCE(last_error, 'bot_archived'),
+                completed_at = COALESCE(completed_at, now()),
+                updated_at = now()
+            WHERE bot_id = $1 AND status IN ('queued', 'running', 'waiting_approval')
+            "#,
+        )
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE subagents
+            SET status = 'stopped',
+                error = COALESCE(error, 'bot_archived'),
+                updated_at = now()
+            WHERE (parent_bot_id = $1 OR child_bot_id = $1)
+              AND status IN ('queued', 'running', 'waiting')
+            "#,
+        )
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE job_queue
+            SET status = 'cancelled',
+                lease_token = NULL,
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                updated_at = now()
+            WHERE status IN ('queued', 'running')
+              AND (payload->>'botId' = $1 OR payload->>'parentBotId' = $1)
+            "#,
+        )
+        .bind(bot_id.to_string())
         .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM bot_run_leases WHERE bot_id = $1")
@@ -391,6 +433,14 @@ impl Spec005BotRepo {
             WHERE archived_at IS NULL
               AND (
                   (kind = 'bot_dm' AND (direct_key = $1 OR metadata->>'botId' = $2))
+                  OR (
+                      kind = 'bot_side_chat'
+                      AND (
+                          metadata->>'botId' = $2
+                          OR metadata->'sideChat'->>'botId' = $2
+                          OR id IN (SELECT channel_id FROM channel_members WHERE bot_id = $3)
+                      )
+                  )
                   OR (
                       kind = 'agent_dm'
                       AND (
@@ -645,14 +695,23 @@ impl Spec005BotRepo {
         )
         .await?;
 
-        // Collect orphaned `agent_dm` channels involving this bot so they are removed alongside its `bot_dm` channel(s)
-        let agent_dm_channel_ids: Vec<Uuid> = sqlx::query_scalar(
+        // Collect orphaned `agent_dm` and all `bot_side_chat` channels (including previously archived ones)
+        let extra_channel_ids: Vec<Uuid> = sqlx::query_scalar(
             r#"
             SELECT DISTINCT c.id
             FROM channels c
             LEFT JOIN channel_members cm ON cm.channel_id = c.id
-            WHERE c.kind = 'agent_dm'
-              AND (cm.bot_id = $1 OR c.direct_key LIKE '%' || $2 || '%')
+            WHERE (
+                c.kind = 'agent_dm'
+                AND (cm.bot_id = $1 OR c.direct_key LIKE '%' || $2 || '%')
+            ) OR (
+                c.kind = 'bot_side_chat'
+                AND (
+                    cm.bot_id = $1
+                    OR c.metadata->>'botId' = $2
+                    OR c.metadata->'sideChat'->>'botId' = $2
+                )
+            )
             "#,
         )
         .bind(bot_id)
@@ -661,18 +720,63 @@ impl Spec005BotRepo {
         .await?;
 
         let mut channels_to_delete = dm_channel_ids.clone();
-        for cid in agent_dm_channel_ids {
+        for cid in extra_channel_ids {
             if !channels_to_delete.contains(&cid) {
                 channels_to_delete.push(cid);
             }
         }
 
-        // Clean dependent FK rows referencing bots & dedicated DM / A2A channels without ON DELETE CASCADE
+        // Cancel queued/running jobs and expire pending approvals for this bot
+        sqlx::query(
+            r#"
+            UPDATE job_queue
+            SET status = 'cancelled',
+                lease_token = NULL,
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                updated_at = $2
+            WHERE status IN ('queued', 'running')
+              AND (payload->>'botId' = $1 OR payload->>'parentBotId' = $1)
+            "#,
+        )
+        .bind(bot_id.to_string())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET status = 'expired', updated_at = $2
+            WHERE bot_id = $1
+              AND status IN ('verification_pending', 'approval_pending', 'pending', 'approved')
+              AND consumed_at IS NULL
+            "#,
+        )
+        .bind(bot_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        // Clean dependent FK rows referencing bots & dedicated DM / side chat / A2A channels without ON DELETE CASCADE
         sqlx::query("DELETE FROM channel_deliveries WHERE bot_id = $1")
             .bind(bot_id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            r#"
+            DELETE FROM subagent_messages
+            WHERE subagent_id IN (SELECT id FROM subagents WHERE parent_bot_id = $1)
+               OR task_id IN (SELECT id FROM bot_tasks WHERE bot_id = $1)
+            "#,
+        )
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM subagents WHERE parent_bot_id = $1")
+            .bind(bot_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM bot_tasks WHERE bot_id = $1")
             .bind(bot_id)
             .execute(&mut *tx)
             .await?;
@@ -711,6 +815,10 @@ impl Spec005BotRepo {
 
         if !channels_to_delete.is_empty() {
             sqlx::query("DELETE FROM voice_sessions WHERE channel_id = ANY($1)")
+                .bind(&channels_to_delete)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM channel_rounds WHERE channel_id = ANY($1)")
                 .bind(&channels_to_delete)
                 .execute(&mut *tx)
                 .await?;

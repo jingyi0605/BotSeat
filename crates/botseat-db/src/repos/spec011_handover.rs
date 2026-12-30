@@ -260,7 +260,7 @@ impl Spec011HandoverRepo {
         .await?
         .rows_affected();
 
-        // 2. Cancel active subagents
+        // 2. Cancel active subagents, parallel tasks, and queued jobs
         let cancelled_subagents = sqlx::query(
             r#"
             UPDATE subagents
@@ -275,6 +275,38 @@ impl Spec011HandoverRepo {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+
+        sqlx::query(
+            r#"
+            UPDATE bot_tasks
+            SET status = 'cancelled',
+                generation = generation + 1,
+                last_error = COALESCE(last_error, 'bot_frozen'),
+                completed_at = COALESCE(completed_at, now()),
+                updated_at = now()
+            WHERE bot_id = $1
+              AND status IN ('queued', 'running', 'waiting_approval')
+            "#,
+        )
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE job_queue
+            SET status = 'cancelled',
+                lease_token = NULL,
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                updated_at = now()
+            WHERE status IN ('queued', 'running')
+              AND (payload->>'botId' = $1 OR payload->>'parentBotId' = $1)
+            "#,
+        )
+        .bind(bot_id.to_string())
+        .execute(&mut *tx)
+        .await?;
 
         // 3. Release bot_run_leases
         let released_leases = sqlx::query("DELETE FROM bot_run_leases WHERE bot_id = $1")
@@ -846,16 +878,50 @@ impl Spec011HandoverRepo {
                     ),
                 )));
             }
-            // Isolate predecessor bot_dm channels and remove prior group memberships
+            // Isolate predecessor bot_dm and bot_side_chat channels, stop predecessor tasks/subagents,
+            // and remove prior group memberships
             sqlx::query(
                 r#"
                 UPDATE channels c
                 SET archived_at = COALESCE(c.archived_at, now()),
                     updated_at = now()
-                FROM channel_members cm
-                WHERE cm.channel_id = c.id
-                  AND cm.bot_id = $1
-                  AND c.kind = 'bot_dm'
+                WHERE c.kind IN ('bot_dm', 'bot_side_chat')
+                  AND (
+                      c.id IN (SELECT channel_id FROM channel_members WHERE bot_id = $1)
+                      OR c.metadata->>'botId' = $2
+                      OR c.metadata->'sideChat'->>'botId' = $2
+                  )
+                "#,
+            )
+            .bind(bundle.bot_id)
+            .bind(bundle.bot_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                r#"
+                UPDATE bot_tasks
+                SET status = 'cancelled',
+                    generation = generation + 1,
+                    last_error = COALESCE(last_error, 'enterprise_handover_transferred'),
+                    completed_at = COALESCE(completed_at, now()),
+                    updated_at = now()
+                WHERE bot_id = $1
+                  AND ownership_epoch < $2
+                  AND status IN ('queued', 'running', 'waiting_approval')
+                "#,
+            )
+            .bind(bundle.bot_id)
+            .bind(bundle.target_epoch)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                r#"
+                UPDATE subagents
+                SET status = 'stopped',
+                    error = COALESCE(error, 'enterprise_handover_transferred'),
+                    updated_at = now()
+                WHERE (parent_bot_id = $1 OR child_bot_id = $1)
+                  AND status IN ('queued', 'running', 'waiting')
                 "#,
             )
             .bind(bundle.bot_id)
@@ -1465,7 +1531,70 @@ impl Spec011HandoverRepo {
         .execute(&mut *tx)
         .await?;
 
-        // 2. Release unclosed group tasks (Spec 005 helper) and remove from original group channel_members
+        // 2. Archive predecessor bot_dm & bot_side_chat channels and stop predecessor tasks/subagents
+        //    BEFORE detaching channel memberships so predecessor sessions remain permanently isolated.
+        sqlx::query(
+            r#"
+            UPDATE channels c
+            SET archived_at = COALESCE(c.archived_at, now()),
+                updated_at = now()
+            WHERE c.kind IN ('bot_dm', 'bot_side_chat')
+              AND (
+                  c.id IN (SELECT channel_id FROM channel_members WHERE bot_id = $1)
+                  OR c.metadata->>'botId' = $2
+                  OR c.metadata->'sideChat'->>'botId' = $2
+              )
+            "#,
+        )
+        .bind(bot_id)
+        .bind(bot_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE bot_tasks
+            SET status = 'cancelled',
+                generation = generation + 1,
+                last_error = COALESCE(last_error, 'enterprise_handover_transferred'),
+                completed_at = COALESCE(completed_at, now()),
+                updated_at = now()
+            WHERE bot_id = $1
+              AND status IN ('queued', 'running', 'waiting_approval')
+            "#,
+        )
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE subagents
+            SET status = 'stopped',
+                error = COALESCE(error, 'enterprise_handover_transferred'),
+                updated_at = now()
+            WHERE (parent_bot_id = $1 OR child_bot_id = $1)
+              AND status IN ('queued', 'running', 'waiting')
+            "#,
+        )
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE job_queue
+            SET status = 'cancelled',
+                lease_token = NULL,
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                updated_at = now()
+            WHERE status IN ('queued', 'running')
+              AND (payload->>'botId' = $1 OR payload->>'parentBotId' = $1)
+            "#,
+        )
+        .bind(bot_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+        // 2b. Release unclosed group tasks (Spec 005 helper) and remove from original group channel_members
         let released_task_channels = release_bot_group_tasks_in_tx(&mut tx, bot_id).await?;
         let detached_group_channels: Vec<Uuid> = sqlx::query_scalar(
             r#"
@@ -1473,7 +1602,7 @@ impl Spec011HandoverRepo {
             USING channels c
             WHERE cm.channel_id = c.id
               AND cm.bot_id = $1
-              AND c.kind != 'bot_dm'
+              AND c.kind NOT IN ('bot_dm', 'bot_side_chat')
             RETURNING cm.channel_id
             "#,
         )

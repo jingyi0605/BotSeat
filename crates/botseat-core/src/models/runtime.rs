@@ -7,8 +7,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::enums::{
-    ContextContinuity, JobQueueName, JobStatus, OutboxStatus, PushPlatform, RunItemKind, RunStatus,
-    SideEffectState,
+    BotTaskDeliveryMode, BotTaskStatus, ContextContinuity, JobQueueName, JobStatus, OutboxStatus,
+    PushPlatform, RunItemKind, RunStatus, SideEffectState, SubagentMessageSenderKind,
 };
 use crate::ids::{SessionId, UserId};
 
@@ -156,11 +156,55 @@ pub struct Subagent {
     pub description: Option<String>,
     pub prompt: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_generation: Option<i64>,
     pub attempts_json: Value,
     pub result: Option<Value>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Durable user-facing parallel task (`bot_tasks` table, Spec 023).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotTask {
+    pub id: Uuid,
+    pub bot_id: Uuid,
+    pub owner_user_id: UserId,
+    pub ownership_epoch: i32,
+    pub origin_channel_id: Uuid,
+    pub origin_message_id: Option<Uuid>,
+    pub assignment_no: i32,
+    pub generation: i64,
+    pub delivery_mode: BotTaskDeliveryMode,
+    pub viewed_generation: i64,
+    pub result_ref: Option<Value>,
+    pub active_subagent_id: Option<Uuid>,
+    pub latest_run_id: Option<Uuid>,
+    pub title: String,
+    pub status: BotTaskStatus,
+    pub workspace_subdir: String,
+    pub result_summary: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Persisted step-boundary steering message (`subagent_messages` table, Spec 023).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SubagentMessage {
+    pub id: Uuid,
+    pub subagent_id: Uuid,
+    pub task_id: Option<Uuid>,
+    pub sender_kind: SubagentMessageSenderKind,
+    pub client_id: String,
+    pub sequence: i64,
+    pub content: String,
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Strictly commit-ordered product event envelope (`events` table).

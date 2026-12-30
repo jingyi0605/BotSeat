@@ -409,6 +409,52 @@ impl JobQueueRepo {
         }
     }
 
+    /// Defer a running job back to `queued` WITHOUT consuming an attempt (refunding the +1
+    /// increment performed by `claim_batch`), strictly fenced by `lease_token` (`Spec 023` §2.3.1).
+    /// Returns `Ok(false)` if the caller already lost its lease token.
+    pub async fn defer_without_attempt(
+        &self,
+        job_id: Uuid,
+        lease_token: Uuid,
+        delay_secs: i64,
+        reason: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let delay = delay_secs.max(0) as f64;
+        let res = sqlx::query(
+            r#"
+            UPDATE job_queue
+            SET status = 'queued',
+                attempts = GREATEST(attempts - 1, 0),
+                run_at = now() + make_interval(secs => $3),
+                lease_token = NULL,
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                last_error = COALESCE($4, last_error),
+                updated_at = now()
+            WHERE id = $1
+              AND lease_token = $2
+              AND status = 'running'
+            "#,
+        )
+        .bind(job_id)
+        .bind(lease_token)
+        .bind(delay)
+        .bind(reason)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Send an asynchronous `NOTIFY botseat_jobs` signal to wake idle consumers promptly.
+    pub async fn notify_queue(&self, queue_name: JobQueueName) -> Result<(), DbError> {
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(JOBS_NOTIFY_CHANNEL)
+            .bind(queue_name.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Fetch a job record by ID.
     pub async fn get(&self, job_id: Uuid) -> Result<Option<JobRecord>, DbError> {
         let row = sqlx::query(

@@ -39,6 +39,7 @@ pub const ALLOWED_EVIDENCE_REF_KEYS: &[&str] = &[
 /// Forbidden evidence source types that must NEVER cross employee boundaries.
 pub const FORBIDDEN_EVIDENCE_SOURCE_TYPES: &[&str] = &[
     "bot_dm",
+    "bot_side_chat",
     "private_chat",
     "personal_private",
     "memory_fact",
@@ -57,6 +58,7 @@ pub const FORBIDDEN_KEY_FRAGMENTS: &[&str] = &[
     "privatechat",
     "dmhistory",
     "botdm",
+    "botsidechat",
     "memoryfact",
     "privatememory",
     "personalprivate",
