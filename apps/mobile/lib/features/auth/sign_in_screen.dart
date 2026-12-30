@@ -30,6 +30,100 @@ class EnterpriseInvite {
   }
 }
 
+/// Parsed components of a server URL for the 3-part address input.
+@immutable
+class ServerAddressParts {
+  const ServerAddressParts({required this.scheme, required this.host, required this.port});
+
+  final String scheme;
+  final String host;
+  final String port;
+
+  static String defaultPortFor(String scheme) => scheme == 'http' ? '80' : '443';
+
+  /// Parses an existing URL (e.g. from an invite link or pasted text) into
+  /// `(scheme, host, port)`, falling back to `https` + `443`.
+  static ServerAddressParts parse(String raw, {String fallbackScheme = 'https'}) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return ServerAddressParts(scheme: fallbackScheme, host: '', port: defaultPortFor(fallbackScheme));
+    }
+    final hasScheme = trimmed.contains('://');
+    final candidate = hasScheme ? trimmed : '$fallbackScheme://$trimmed';
+    final uri = Uri.tryParse(candidate);
+    if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https') && uri.host.isNotEmpty) {
+      final scheme = uri.scheme;
+      final port = uri.hasPort ? '${uri.port}' : defaultPortFor(scheme);
+      return ServerAddressParts(scheme: scheme, host: uri.host, port: port);
+    }
+    return ServerAddressParts(scheme: fallbackScheme, host: trimmed, port: defaultPortFor(fallbackScheme));
+  }
+
+  /// Composes a canonical server URL (`scheme://host` for default 80/443,
+  /// otherwise `scheme://host:port`), or returns a validation error code.
+  static ({String? url, String? error}) compose({
+    required String scheme,
+    required String rawHost,
+    required String rawPort,
+  }) {
+    var effectiveScheme = scheme == 'http' ? 'http' : 'https';
+    var host = rawHost.trim();
+    var portText = rawPort.trim();
+
+    if (host.isEmpty || RegExp(r'\s').hasMatch(host)) {
+      return (url: null, error: 'invalid_url');
+    }
+
+    if (host.contains('://')) {
+      final uri = Uri.tryParse(host);
+      if (uri == null || !(uri.scheme == 'http' || uri.scheme == 'https') || uri.host.isEmpty) {
+        return (url: null, error: 'invalid_url');
+      }
+      effectiveScheme = uri.scheme;
+      host = uri.host;
+      if (uri.hasPort && (portText.isEmpty || portText == '80' || portText == '443')) {
+        portText = '${uri.port}';
+      } else if (!uri.hasPort && (portText == '80' || portText == '443')) {
+        portText = defaultPortFor(effectiveScheme);
+      }
+    } else {
+      host = host.replaceFirst(RegExp(r'/+$'), '');
+      final hostPort = RegExp(r'^([^:/\s]+):(\d+)$').firstMatch(host);
+      if (hostPort != null) {
+        host = hostPort.group(1)!;
+        if (portText.isEmpty || portText == '80' || portText == '443') {
+          portText = hostPort.group(2)!;
+        }
+      }
+    }
+
+    if (host.isEmpty || host.contains('/')) {
+      return (url: null, error: 'invalid_url');
+    }
+
+    final defaultPort = int.parse(defaultPortFor(effectiveScheme));
+    final int port;
+    if (portText.isEmpty) {
+      port = defaultPort;
+    } else {
+      final parsedPort = int.tryParse(portText);
+      if (parsedPort == null || parsedPort < 1 || parsedPort > 65535) {
+        return (url: null, error: 'invalid_port');
+      }
+      port = parsedPort;
+    }
+
+    final formattedHost = host.contains(':') && !host.startsWith('[') ? '[$host]' : host;
+    final composed =
+        port == defaultPort ? '$effectiveScheme://$formattedHost' : '$effectiveScheme://$formattedHost:$port';
+    final validated = Uri.tryParse(composed);
+    if (validated == null || validated.host.isEmpty) {
+      return (url: null, error: 'invalid_url');
+    }
+    return (url: composed, error: null);
+  }
+}
+
 /// Result of probing a server address.
 @immutable
 class ServerProbeResult {
@@ -160,15 +254,17 @@ enum _AiTest { idle, testing, ok, failed }
 class _SignInScreenState extends State<SignInScreen> {
   late final EnterpriseInvite? _invite = _resolveInitialInvite();
   late SignInStep _step = widget.initialStep ?? (_invite != null ? SignInStep.server : SignInStep.welcome);
-  late final TextEditingController _server = TextEditingController(
-    text: (_invite?.hubUrl.isNotEmpty ?? false) ? _invite!.hubUrl : 'https://',
-  );
+  late final ServerAddressParts _initialAddress = ServerAddressParts.parse(_invite?.hubUrl ?? '');
+  late String _scheme = _initialAddress.scheme;
+  late final TextEditingController _host = TextEditingController(text: _initialAddress.host);
+  late final TextEditingController _port = TextEditingController(text: _initialAddress.port);
   final TextEditingController _username = TextEditingController();
   final TextEditingController _password = TextEditingController();
   final TextEditingController _apiKey = TextEditingController();
+  final FocusNode _portFocus = FocusNode();
   final FocusNode _passwordFocus = FocusNode();
   final ScrollController _scroll = ScrollController();
-  late bool _enterprise = _invite != null;
+  late final bool _enterprise = _invite != null;
 
   EnterpriseInvite? _resolveInitialInvite() {
     final fromLink = EnterpriseInvite.tryParse(widget.inviteLink);
@@ -178,6 +274,7 @@ class _SignInScreenState extends State<SignInScreen> {
     if (hub.isEmpty && code.isEmpty) return null;
     return EnterpriseInvite(hubUrl: hub, inviteCode: code);
   }
+
   bool _busy = false;
   String? _error;
   ServerProbeResult? _probe;
@@ -190,17 +287,69 @@ class _SignInScreenState extends State<SignInScreen> {
 
   @override
   void dispose() {
-    _server.dispose();
+    _host.dispose();
+    _port.dispose();
     _username.dispose();
     _password.dispose();
     _apiKey.dispose();
+    _portFocus.dispose();
     _passwordFocus.dispose();
     _scroll.dispose();
     super.dispose();
   }
 
+  void _selectScheme(String nextScheme) {
+    final normalized = nextScheme == 'http' ? 'http' : 'https';
+    if (_scheme == normalized) return;
+    setState(() {
+      _scheme = normalized;
+      final currentPort = _port.text.trim();
+      if (currentPort.isEmpty || currentPort == '80' || currentPort == '443') {
+        final nextPort = ServerAddressParts.defaultPortFor(normalized);
+        _port.value = TextEditingValue(
+          text: nextPort,
+          selection: TextSelection.collapsed(offset: nextPort.length),
+        );
+      }
+      _error = null;
+    });
+  }
+
+  void _onHostChanged(String raw) {
+    final trimmed = raw.trim();
+    if (!trimmed.contains('://')) return;
+    final parsed = ServerAddressParts.parse(trimmed, fallbackScheme: _scheme);
+    if (parsed.host.isEmpty || parsed.host == trimmed) return;
+    setState(() {
+      _scheme = parsed.scheme;
+      _host.value = TextEditingValue(
+        text: parsed.host,
+        selection: TextSelection.collapsed(offset: parsed.host.length),
+      );
+      _port.value = TextEditingValue(
+        text: parsed.port,
+        selection: TextSelection.collapsed(offset: parsed.port.length),
+      );
+    });
+  }
+
+  void _onPortChanged(String raw) {
+    final digits = raw.replaceAll(RegExp(r'[^0-9]'), '');
+    final clamped = digits.length > 5 ? digits.substring(0, 5) : digits;
+    if (clamped != raw) {
+      _port.value = TextEditingValue(
+        text: clamped,
+        selection: TextSelection.collapsed(offset: clamped.length),
+      );
+    }
+  }
+
+  ({String? url, String? error}) _composeServerUrl() =>
+      ServerAddressParts.compose(scheme: _scheme, rawHost: _host.text, rawPort: _port.text);
+
   String _errorText(S s, String code) => switch (code) {
-        'invalid_url' => s.tr('请输入以 https:// 开头的有效地址', 'Enter a valid address starting with https://'),
+        'invalid_url' => s.tr('请输入有效的 IP 地址或域名', 'Enter a valid IP address or domain'),
+        'invalid_port' => s.tr('请输入 1–65535 之间的有效端口号', 'Enter a valid port between 1 and 65535'),
         'unreachable' => s.tr('无法连接到服务器，请检查地址或网络', 'Cannot reach the server; check the address or network'),
         'missing_credentials' => s.tr('请输入用户名和密码', 'Enter your username and password'),
         'invalid_credentials' => s.tr('用户名或密码不正确', 'Incorrect username or password'),
@@ -216,11 +365,19 @@ class _SignInScreenState extends State<SignInScreen> {
 
   Future<void> _probeServer() async {
     final s = S.of(context);
+    final composed = _composeServerUrl();
+    if (composed.url == null) {
+      setState(() {
+        _busy = false;
+        _error = _errorText(s, composed.error ?? 'invalid_url');
+      });
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
     });
-    final result = await widget.delegate.probe(_server.text.trim(), enterprise: _enterprise);
+    final result = await widget.delegate.probe(composed.url!, enterprise: _enterprise);
     if (!mounted) return;
     setState(() {
       _busy = false;
@@ -239,7 +396,7 @@ class _SignInScreenState extends State<SignInScreen> {
       _busy = true;
       _error = null;
     });
-    final url = _server.text.trim();
+    final url = _composeServerUrl().url ?? '';
     final result = await widget.delegate.signIn(
       url: url,
       username: _username.text,
@@ -258,13 +415,15 @@ class _SignInScreenState extends State<SignInScreen> {
     final controller = AppScope.read(context);
     final host = displayHost(url);
     final enterpriseName = _probe?.enterpriseName ?? host;
-    controller.addSpace(SavedSpace(
-      id: _enterprise ? 'space-ent-$host' : 'space-personal-$host',
-      kind: _enterprise ? SpaceKind.enterprise : SpaceKind.personal,
-      name: _enterprise ? LocalizedText.same(enterpriseName) : const LocalizedText('个人空间', 'Personal'),
-      serverUrl: url,
-      enterpriseName: _enterprise ? enterpriseName : null,
-    ));
+    controller.addSpace(
+      SavedSpace(
+        id: _enterprise ? 'space-ent-$host' : 'space-personal-$host',
+        kind: _enterprise ? SpaceKind.enterprise : SpaceKind.personal,
+        name: _enterprise ? LocalizedText.same(enterpriseName) : const LocalizedText('个人空间', 'Personal'),
+        serverUrl: url,
+        enterpriseName: _enterprise ? enterpriseName : null,
+      ),
+    );
     controller.signIn(user: result.user!, serverUrl: url, mode: widget.delegate.connectionMode);
     setState(() => _busy = false);
     if (result.needsAiSetup && !_enterprise) {
@@ -363,7 +522,6 @@ class _SignInScreenState extends State<SignInScreen> {
   List<String> _stepLabels(S s) => <String>[
         _enterprise ? s.tr('企业 Hub', 'Hub') : s.tr('服务器', 'Server'),
         s.tr('账号', 'Account'),
-        if (!_enterprise) s.tr('AI 模型', 'AI model'),
       ];
 
   // ---------------------------------------------------------------------------
@@ -385,8 +543,12 @@ class _SignInScreenState extends State<SignInScreen> {
           child: Text(
             'BotSeat',
             textAlign: TextAlign.center,
-            style: t.largeTitle
-                .copyWith(fontSize: 40, height: 1.1, letterSpacing: -1.3, fontWeight: uiWeight(FontWeight.w700)),
+            style: t.largeTitle.copyWith(
+              fontSize: 40,
+              height: 1.1,
+              letterSpacing: -1.3,
+              fontWeight: uiWeight(FontWeight.w700),
+            ),
           ),
         ),
         const SizedBox(height: 8),
@@ -397,15 +559,21 @@ class _SignInScreenState extends State<SignInScreen> {
               Text(
                 s.tr('专业的智能机器人矩阵', 'A professional AI bot matrix'),
                 textAlign: TextAlign.center,
-                style: t.body
-                    .copyWith(fontSize: 17, fontWeight: uiWeight(FontWeight.w600), letterSpacing: -0.2, color: p.text),
+                style: t.body.copyWith(
+                  fontSize: 17,
+                  fontWeight: uiWeight(FontWeight.w600),
+                  letterSpacing: -0.2,
+                  color: p.text,
+                ),
               ),
               const SizedBox(height: 6),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 18),
                 child: Text(
-                  s.tr('你的机器人同事：会调研、写代码、管日程，随时在手机上协作。',
-                      'Your bot coworkers research, code and plan — collaborate from your phone.'),
+                  s.tr(
+                    '你的机器人同事：会调研、写代码、管日程，随时在手机上协作。',
+                    'Your bot coworkers research, code and plan — collaborate from your phone.',
+                  ),
                   textAlign: TextAlign.center,
                   style: t.body.copyWith(fontSize: 14.5, height: 1.5, color: p.text2),
                 ),
@@ -439,14 +607,6 @@ class _SignInScreenState extends State<SignInScreen> {
             onPressed: () => setState(() => _go(SignInStep.server)),
           ),
         ),
-        const SizedBox(height: 14),
-        _Rise(
-          delay: const Duration(milliseconds: 300),
-          child: _Footnote(
-            s.tr('个人空间连接 BotSeat Server · 企业空间连接 BotSeat Hub',
-                'Personal spaces use BotSeat Server · enterprise spaces use BotSeat Hub'),
-          ),
-        ),
       ],
     );
   }
@@ -464,8 +624,7 @@ class _SignInScreenState extends State<SignInScreen> {
         const SizedBox(height: 22),
         _EntryHeading(
           title: s.tr('连接服务器', 'Connect a server'),
-          subtitle: s.tr('输入你的 BotSeat 服务器地址；企业员工勾选“连接到企业”。',
-              'Enter your BotSeat server address; employees tick "Connect to enterprise".'),
+          subtitle: s.tr('输入你的 BotSeat 服务器地址。', 'Enter your BotSeat server address.'),
         ),
         const SizedBox(height: 20),
         if (invite != null) ...<Widget>[
@@ -473,8 +632,10 @@ class _SignInScreenState extends State<SignInScreen> {
             key: const ValueKey<String>('sign-in-invite-banner'),
             title: s.tr('你收到了企业邀请', 'You have an enterprise invite'),
             message: invite.hubUrl.isNotEmpty
-                ? s.tr('将连接到 ${displayHost(invite.hubUrl)}，登录后自动加入企业。',
-                    'Connecting to ${displayHost(invite.hubUrl)}; you join automatically after sign-in.')
+                ? s.tr(
+                    '将连接到 ${displayHost(invite.hubUrl)}，登录后自动加入企业。',
+                    'Connecting to ${displayHost(invite.hubUrl)}; you join automatically after sign-in.',
+                  )
                 : s.tr('请输入企业 Hub 地址，登录后加入企业。', 'Enter your enterprise Hub address to sign in and join.'),
             code: invite.inviteCode.isNotEmpty
                 ? s.tr('邀请码 ${invite.inviteCode}', 'Code ${invite.inviteCode}')
@@ -484,34 +645,46 @@ class _SignInScreenState extends State<SignInScreen> {
         ],
         _EntryPanel(
           children: <Widget>[
-            _EntryField(
-              controller: _server,
-              label: _enterprise ? s.tr('BotSeat Hub 地址', 'BotSeat Hub address') : s.tr('服务器地址', 'Server address'),
-              placeholder: 'https://botseat.example.com',
-              icon: _enterprise ? _EntryIcons.domain : BotSeatIcons.globe,
-              keyboardType: TextInputType.url,
-              textInputAction: TextInputAction.go,
-              invalid: _error != null,
-              fieldKey: const ValueKey<String>('sign-in-server-field'),
-              onSubmitted: (_) {
-                if (!_busy) _probeServer();
-              },
-            ),
+            _FieldLabel(s.tr('协议', 'Protocol')),
+            _ProtocolSelector(scheme: _scheme, onChanged: _selectScheme),
             const SizedBox(height: 14),
-            _EnterpriseOption(
-              key: const ValueKey<String>('sign-in-enterprise-check'),
-              value: _enterprise,
-              label: s.tr('连接到企业', 'Connect to enterprise'),
-              hint: s.tr('勾选后连接 BotSeat Hub，只能使用企业统一提供的模型',
-                  'Connects to BotSeat Hub; only enterprise-provided models are used'),
-              onChanged: (v) => setState(() => _enterprise = v),
-            ),
-            const SizedBox(height: 12),
-            _RouteHint(
-              enterprise: _enterprise,
-              text: _enterprise
-                  ? s.tr('企业空间 · 连接 BotSeat Hub，模型由企业统一提供', 'Enterprise space · BotSeat Hub with company models')
-                  : s.tr('个人空间 · 连接独立的 BotSeat Server', 'Personal space · your own BotSeat Server'),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Expanded(
+                  child: _EntryField(
+                    controller: _host,
+                    label: s.tr('IP 地址或域名', 'IP or domain'),
+                    placeholder: 'botseat.example.com',
+                    icon: _enterprise ? _EntryIcons.domain : BotSeatIcons.globe,
+                    keyboardType: TextInputType.url,
+                    textInputAction: TextInputAction.next,
+                    invalid: _error != null,
+                    fieldKey: const ValueKey<String>('sign-in-server-field'),
+                    onChanged: _onHostChanged,
+                    onSubmitted: (_) => _portFocus.requestFocus(),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                SizedBox(
+                  width: 96,
+                  child: _EntryField(
+                    controller: _port,
+                    focusNode: _portFocus,
+                    label: s.tr('端口', 'Port'),
+                    placeholder: ServerAddressParts.defaultPortFor(_scheme),
+                    keyboardType: TextInputType.number,
+                    textInputAction: TextInputAction.go,
+                    mono: true,
+                    invalid: _error != null,
+                    fieldKey: const ValueKey<String>('sign-in-port-field'),
+                    onChanged: _onPortChanged,
+                    onSubmitted: (_) {
+                      if (!_busy) _probeServer();
+                    },
+                  ),
+                ),
+              ],
             ),
             if (_error != null)
               ShellNotice(
@@ -533,11 +706,6 @@ class _SignInScreenState extends State<SignInScreen> {
           trailingIcon: _EntryIcons.arrowForward,
           onPressed: _busy ? null : _probeServer,
         ),
-        const SizedBox(height: 12),
-        _Footnote(
-          s.tr('个人空间连接独立的 BotSeat Server；企业空间连接 BotSeat Hub。',
-              'Personal spaces connect to your own BotSeat Server; enterprise spaces connect to BotSeat Hub.'),
-        ),
       ],
     );
   }
@@ -548,7 +716,8 @@ class _SignInScreenState extends State<SignInScreen> {
 
   Widget _credentialsStep(BuildContext context) {
     final s = S.of(context);
-    final host = displayHost(_server.text.trim());
+    final composedUrl = _composeServerUrl().url ?? _host.text.trim();
+    final host = displayHost(composedUrl);
     final version = _probe?.serverVersion;
     final invite = _invite;
     return _StepLayout(
@@ -557,8 +726,10 @@ class _SignInScreenState extends State<SignInScreen> {
         const SizedBox(height: 22),
         _EntryHeading(
           title: s.tr('登录账号', 'Sign in'),
-          subtitle: s.tr('使用该${_enterprise ? '企业' : '服务器'}的账号登录。',
-              'Sign in with your account on this ${_enterprise ? 'enterprise' : 'server'}.'),
+          subtitle: s.tr(
+            '使用该${_enterprise ? '企业' : '服务器'}的账号登录。',
+            'Sign in with your account on this ${_enterprise ? 'enterprise' : 'server'}.',
+          ),
         ),
         const SizedBox(height: 20),
         _EntryPanel(
@@ -606,8 +777,10 @@ class _SignInScreenState extends State<SignInScreen> {
               const SizedBox(height: 12),
               _RouteHint(
                 enterprise: true,
-                text: s.tr('登录后自动加入企业（邀请码 ${invite.inviteCode}）',
-                    'You join automatically after sign-in (code ${invite.inviteCode})'),
+                text: s.tr(
+                  '登录后自动加入企业（邀请码 ${invite.inviteCode}）',
+                  'You join automatically after sign-in (code ${invite.inviteCode})',
+                ),
               ),
             ],
             if (_error != null)
@@ -683,12 +856,12 @@ class _SignInScreenState extends State<SignInScreen> {
         );
     return _StepLayout(
       top: <Widget>[
-        _EntryStepper(labels: _stepLabels(s), index: 2),
-        const SizedBox(height: 22),
         _EntryHeading(
           title: s.tr('配置第一个 AI 模型', 'Set up your first AI model'),
-          subtitle: s.tr('机器人需要至少一个可用模型才能工作。你也可以稍后在“设置 › AI 模型”中配置。',
-              'Bots need at least one model. You can also do this later in Settings › AI models.'),
+          subtitle: s.tr(
+            '机器人需要至少一个可用模型才能工作。你也可以稍后在“设置 › AI 模型”中配置。',
+            'Bots need at least one model. You can also do this later in Settings › AI models.',
+          ),
         ),
         const SizedBox(height: 20),
         _EntryPanel(
@@ -778,7 +951,8 @@ class _SignInScreenState extends State<SignInScreen> {
         ),
         const SizedBox(height: 12),
         _Footnote(
-            s.tr('仅个人空间需要配置；企业空间由 Hub 统一提供模型。', 'Only personal spaces need this; enterprise spaces use Hub models.')),
+          s.tr('仅个人空间需要配置；企业空间由 Hub 统一提供模型。', 'Only personal spaces need this; enterprise spaces use Hub models.'),
+        ),
       ],
     );
   }
@@ -979,7 +1153,11 @@ class _AmbientBackdrop extends StatelessWidget {
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   gradient: RadialGradient(
-                    colors: <Color>[color, color.withValues(alpha: color.a * 0.4), color.withValues(alpha: 0)],
+                    colors: <Color>[
+                      color,
+                      color.withValues(alpha: color.a * 0.4),
+                      color.withValues(alpha: 0),
+                    ],
                     stops: const <double>[0, 0.45, 1],
                   ),
                 ),
@@ -1303,9 +1481,8 @@ class _SeatFloorPainter extends CustomPainter {
         Paint()
           ..strokeWidth = 2
           ..strokeCap = StrokeCap.round
-          ..shader = LinearGradient(
-            colors: <Color>[color.withValues(alpha: 0), color, color.withValues(alpha: 0)],
-          ).createShader(Rect.fromPoints(a, b).inflate(1)),
+          ..shader = LinearGradient(colors: <Color>[color.withValues(alpha: 0), color, color.withValues(alpha: 0)])
+              .createShader(Rect.fromPoints(a, b).inflate(1)),
       );
     }
     canvas.restore();
@@ -1367,10 +1544,7 @@ class _SeatFloorPainter extends CustomPainter {
         rect,
         Paint()
           ..shader = RadialGradient(
-            colors: <Color>[
-              dark ? const Color(0x99000000) : const Color(0x33000000),
-              const Color(0x00000000),
-            ],
+            colors: <Color>[dark ? const Color(0x99000000) : const Color(0x33000000), const Color(0x00000000)],
           ).createShader(rect),
       );
     }
@@ -1405,8 +1579,10 @@ class _HeroChip extends StatelessWidget {
         children: <Widget>[
           Icon(icon, size: 14, color: p.muted),
           const SizedBox(width: 6),
-          Text(label,
-              style: theme.typography.secondary.copyWith(fontSize: 12, fontWeight: FontWeight.w500, color: p.text2)),
+          Text(
+            label,
+            style: theme.typography.secondary.copyWith(fontSize: 12, fontWeight: FontWeight.w500, color: p.text2),
+          ),
         ],
       ),
     );
@@ -1468,9 +1644,10 @@ class _EntryStepper extends StatelessWidget {
                 boxShadow: current
                     ? <BoxShadow>[
                         BoxShadow(
-                            color: _kIndigo.withValues(alpha: p.isDark ? 0.45 : 0.32),
-                            blurRadius: 12,
-                            offset: const Offset(0, 3))
+                          color: _kIndigo.withValues(alpha: p.isDark ? 0.45 : 0.32),
+                          blurRadius: 12,
+                          offset: const Offset(0, 3),
+                        ),
                       ]
                     : const <BoxShadow>[],
               ),
@@ -1478,10 +1655,7 @@ class _EntryStepper extends StatelessWidget {
                   ? Icon(BotSeatIcons.check, size: 14, color: p.onPrimary)
                   : Text(
                       '${i + 1}',
-                      style: theme.typography.tag.copyWith(
-                        fontSize: 11.5,
-                        color: current ? p.onPrimary : p.muted,
-                      ),
+                      style: theme.typography.tag.copyWith(fontSize: 11.5, color: current ? p.onPrimary : p.muted),
                     ),
             ),
             const SizedBox(width: 7),
@@ -1498,10 +1672,15 @@ class _EntryStepper extends StatelessWidget {
       );
     }
     return Semantics(
-      label: s.tr('第 ${index + 1} 步，共 ${labels.length} 步：${labels[index]}',
-          'Step ${index + 1} of ${labels.length}: ${labels[index]}'),
+      label: s.tr(
+        '第 ${index + 1} 步，共 ${labels.length} 步：${labels[index]}',
+        'Step ${index + 1} of ${labels.length}: ${labels[index]}',
+      ),
       excludeSemantics: true,
-      child: Padding(padding: const EdgeInsets.symmetric(horizontal: 4), child: Row(children: children)),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: Row(children: children),
+      ),
     );
   }
 }
@@ -1583,12 +1762,13 @@ class _EntryField extends StatefulWidget {
     required this.controller,
     required this.label,
     required this.placeholder,
-    required this.icon,
+    this.icon,
     this.fieldKey,
     this.focusNode,
     this.obscureText = false,
     this.keyboardType,
     this.textInputAction,
+    this.onChanged,
     this.onSubmitted,
     this.trailing,
     this.invalid = false,
@@ -1598,7 +1778,7 @@ class _EntryField extends StatefulWidget {
   final TextEditingController controller;
   final String label;
   final String placeholder;
-  final IconData icon;
+  final IconData? icon;
 
   /// Key applied to the inner [EditableText] (tests: `enterText`).
   final Key? fieldKey;
@@ -1606,6 +1786,7 @@ class _EntryField extends StatefulWidget {
   final bool obscureText;
   final TextInputType? keyboardType;
   final TextInputAction? textInputAction;
+  final ValueChanged<String>? onChanged;
   final ValueChanged<String>? onSubmitted;
   final Widget? trailing;
   final bool invalid;
@@ -1676,14 +1857,19 @@ class _EntryFieldState extends State<_EntryField> {
               border: Border.all(color: rimColor),
               boxShadow: focused
                   ? <BoxShadow>[
-                      BoxShadow(color: widget.invalid ? p.danger.withValues(alpha: 0.12) : c.fieldRing, spreadRadius: 4)
+                      BoxShadow(
+                        color: widget.invalid ? p.danger.withValues(alpha: 0.12) : c.fieldRing,
+                        spreadRadius: 4,
+                      ),
                     ]
                   : const <BoxShadow>[],
             ),
             child: Row(
               children: <Widget>[
-                Icon(widget.icon, size: 18, color: focused ? p.text : p.muted),
-                const SizedBox(width: 10),
+                if (widget.icon != null) ...<Widget>[
+                  Icon(widget.icon, size: 18, color: focused ? p.text : p.muted),
+                  const SizedBox(width: 10),
+                ],
                 Expanded(
                   child: Stack(
                     alignment: AlignmentDirectional.centerStart,
@@ -1708,6 +1894,7 @@ class _EntryFieldState extends State<_EntryField> {
                           obscureText: widget.obscureText,
                           keyboardType: widget.keyboardType,
                           textInputAction: widget.textInputAction,
+                          onChanged: widget.onChanged,
                           onSubmitted: widget.onSubmitted,
                         ),
                       ),
@@ -1754,65 +1941,68 @@ class _FieldIconButton extends StatelessWidget {
 
 /// Glossy colour orb icon (desktop `.bs-entry-choice-icon`).
 class _Orb extends StatelessWidget {
-  const _Orb({required this.color, this.icon, this.glyph, this.size = 38, this.muted = false});
+  const _Orb({required this.color, this.icon, this.glyph, this.size = 38});
 
   final Color color;
   final IconData? icon;
   final String? glyph;
   final double size;
-  final bool muted;
 
   @override
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
-    final p = theme.palette;
     final radius = BorderRadius.circular(size * 0.32);
-    final fg = muted ? p.muted : const Color(0xFFFFFFFF);
+    const fg = Color(0xFFFFFFFF);
     return Container(
       width: size,
       height: size,
       decoration: BoxDecoration(
         borderRadius: radius,
-        color: muted ? p.text.withValues(alpha: p.isDark ? 0.08 : 0.06) : null,
-        gradient: muted
-            ? null
-            : LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: <Color>[Color.lerp(color, const Color(0xFFFFFFFF), 0.22)!, color],
-              ),
-        boxShadow: muted
-            ? null
-            : <BoxShadow>[
-                BoxShadow(
-                    color: color.withValues(alpha: 0.35), blurRadius: 12, offset: const Offset(0, 5), spreadRadius: -4)
-              ],
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: <Color>[Color.lerp(color, const Color(0xFFFFFFFF), 0.22)!, color],
+        ),
+        boxShadow: <BoxShadow>[
+          BoxShadow(
+            color: color.withValues(alpha: 0.35),
+            blurRadius: 12,
+            offset: const Offset(0, 5),
+            spreadRadius: -4,
+          ),
+        ],
       ),
       child: Stack(
         children: <Widget>[
-          if (!muted)
-            Positioned(
-              left: 1,
-              right: 1,
-              top: 1,
-              height: size / 2,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  borderRadius:
-                      BorderRadius.vertical(top: Radius.circular(size * 0.3), bottom: Radius.circular(size * 0.2)),
-                  gradient: const LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: <Color>[Color(0x40FFFFFF), Color(0x00FFFFFF)],
-                  ),
+          Positioned(
+            left: 1,
+            right: 1,
+            top: 1,
+            height: size / 2,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.vertical(
+                  top: Radius.circular(size * 0.3),
+                  bottom: Radius.circular(size * 0.2),
+                ),
+                gradient: const LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: <Color>[Color(0x40FFFFFF), Color(0x00FFFFFF)],
                 ),
               ),
             ),
+          ),
           Center(
             child: glyph != null
-                ? Text(glyph!,
-                    style: theme.typography.rowTitle
-                        .copyWith(fontSize: size * 0.44, color: fg, fontWeight: uiWeight(FontWeight.w700)))
+                ? Text(
+                    glyph!,
+                    style: theme.typography.rowTitle.copyWith(
+                      fontSize: size * 0.44,
+                      color: fg,
+                      fontWeight: uiWeight(FontWeight.w700),
+                    ),
+                  )
                 : Icon(icon, size: size * 0.5, color: fg),
           ),
         ],
@@ -1821,89 +2011,84 @@ class _Orb extends StatelessWidget {
   }
 }
 
-/// "连接到企业" option row: orb + label + hint + capsule switch
-/// (desktop `.bs-entry-option-row`). The whole row is the hit target.
-class _EnterpriseOption extends StatelessWidget {
-  const _EnterpriseOption(
-      {super.key, required this.value, required this.label, required this.hint, required this.onChanged});
+/// Segmented `http://` / `https://` protocol selector styled to match `_EntryField`.
+class _ProtocolSelector extends StatelessWidget {
+  const _ProtocolSelector({required this.scheme, required this.onChanged});
 
-  final bool value;
-  final String label;
-  final String hint;
-  final ValueChanged<bool> onChanged;
+  final String scheme;
+  final ValueChanged<String> onChanged;
 
   @override
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
     final c = _EntryColors.of(p);
-    final tone = p.status(StatusTone.pendingAcceptance);
     final reduce = GlassQualityScope.reduceMotionOf(context);
-    final duration = reduce ? Duration.zero : const Duration(milliseconds: 220);
-    final onColor = theme.accentColor == AccentColor.black ? p.okBright : theme.accent.color;
-    return Semantics(
-      toggled: value,
-      button: true,
-      label: label,
-      hint: hint,
-      excludeSemantics: true,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () {
-          playHaptic(HapticEffect.selection);
-          onChanged(!value);
-        },
-        child: AnimatedContainer(
-          duration: duration,
-          curve: Curves.easeOutCubic,
-          padding: const EdgeInsets.fromLTRB(12, 12, 10, 12),
-          decoration: BoxDecoration(
-            color: value ? tone.background : c.tileBg,
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: value ? tone.foreground.withValues(alpha: 0.35) : c.tileRim),
-          ),
-          child: Row(
-            children: <Widget>[
-              _Orb(color: tone.foreground, icon: _EntryIcons.domain, size: 36, muted: !value),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Text(label, style: theme.typography.rowTitle),
-                    const SizedBox(height: 2),
-                    Text(hint, style: theme.typography.caption.copyWith(color: p.muted)),
-                  ],
-                ),
+    final duration = reduce ? Duration.zero : const Duration(milliseconds: 180);
+
+    Widget option(String value, String label, IconData icon) {
+      final selected = scheme == value;
+      return Expanded(
+        child: Semantics(
+          button: true,
+          selected: selected,
+          label: label,
+          excludeSemantics: true,
+          child: GestureDetector(
+            key: ValueKey<String>('sign-in-scheme-$value'),
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              if (!selected) {
+                playHaptic(HapticEffect.selection);
+                onChanged(value);
+              }
+            },
+            child: AnimatedContainer(
+              duration: duration,
+              curve: Curves.easeOutCubic,
+              height: 40,
+              decoration: BoxDecoration(
+                color: selected ? c.tileBgActive : const Color(0x00000000),
+                borderRadius: BorderRadius.circular(11),
+                border: selected ? Border.all(color: c.fieldRim) : null,
+                boxShadow: selected
+                    ? const <BoxShadow>[BoxShadow(color: Color(0x14000000), blurRadius: 6, offset: Offset(0, 2))]
+                    : const <BoxShadow>[],
               ),
-              const SizedBox(width: 8),
-              AnimatedContainer(
-                duration: duration,
-                curve: Curves.easeOutCubic,
-                width: 46,
-                height: 28,
-                padding: const EdgeInsets.all(2),
-                decoration:
-                    BoxDecoration(color: value ? onColor : p.toggleOff, borderRadius: BorderRadius.circular(14)),
-                child: AnimatedAlign(
-                  duration: duration,
-                  curve: Curves.easeOutBack,
-                  alignment: value ? Alignment.centerRight : Alignment.centerLeft,
-                  child: Container(
-                    width: 24,
-                    height: 24,
-                    decoration: const BoxDecoration(
-                      color: Color(0xFFFFFFFF),
-                      shape: BoxShape.circle,
-                      boxShadow: <BoxShadow>[BoxShadow(color: Color(0x24000000), blurRadius: 5, offset: Offset(0, 2))],
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  Icon(icon, size: 15, color: selected ? p.text : p.muted),
+                  const SizedBox(width: 6),
+                  Text(
+                    label,
+                    style: theme.typography.mono.copyWith(
+                      fontSize: 13.5,
+                      fontWeight: selected ? uiWeight(FontWeight.w600) : FontWeight.w500,
+                      color: selected ? p.text : p.muted,
                     ),
                   ),
-                ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: c.fieldBg,
+        borderRadius: BorderRadius.circular(15),
+        border: Border.all(color: c.fieldRim),
+      ),
+      child: Row(
+        children: <Widget>[
+          option('http', 'http://', BotSeatIcons.globe),
+          const SizedBox(width: 4),
+          option('https', 'https://', BotSeatIcons.lock),
+        ],
       ),
     );
   }
@@ -1932,10 +2117,16 @@ class _RouteHint extends StatelessWidget {
           children: <Widget>[
             Padding(
               padding: const EdgeInsets.only(top: 5),
-              child: Container(width: 6, height: 6, decoration: BoxDecoration(color: dot, shape: BoxShape.circle)),
+              child: Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(color: dot, shape: BoxShape.circle),
+              ),
             ),
             const SizedBox(width: 8),
-            Expanded(child: Text(text, style: theme.typography.secondary.copyWith(color: p.text2, height: 1.4))),
+            Expanded(
+              child: Text(text, style: theme.typography.secondary.copyWith(color: p.text2, height: 1.4)),
+            ),
           ],
         ),
       ),
@@ -2053,8 +2244,10 @@ class _ServerContext extends StatelessWidget {
                       Container(
                         width: 6,
                         height: 6,
-                        decoration:
-                            BoxDecoration(color: enterprise ? tone.foreground : p.okBright, shape: BoxShape.circle),
+                        decoration: BoxDecoration(
+                          color: enterprise ? tone.foreground : p.okBright,
+                          shape: BoxShape.circle,
+                        ),
                       ),
                       const SizedBox(width: 5),
                       Flexible(
@@ -2097,8 +2290,10 @@ class _ServerContext extends StatelessWidget {
                       widthFactor: 1,
                       child: Text(
                         changeLabel,
-                        style:
-                            theme.typography.secondary.copyWith(color: p.link, fontWeight: uiWeight(FontWeight.w600)),
+                        style: theme.typography.secondary.copyWith(
+                          color: p.link,
+                          fontWeight: uiWeight(FontWeight.w600),
+                        ),
                       ),
                     ),
                   ),
@@ -2168,7 +2363,7 @@ class _ProviderTile extends StatelessWidget {
               ),
               boxShadow: selected && !p.isDark
                   ? const <BoxShadow>[
-                      BoxShadow(color: Color(0x14000000), blurRadius: 14, offset: Offset(0, 6), spreadRadius: -4)
+                      BoxShadow(color: Color(0x14000000), blurRadius: 14, offset: Offset(0, 6), spreadRadius: -4),
                     ]
                   : const <BoxShadow>[],
             ),
@@ -2248,7 +2443,9 @@ class _StatusLine extends StatelessWidget {
           children: <Widget>[
             if (busy) _Spinner(color: fg) else Icon(icon ?? BotSeatIcons.info, size: 16, color: fg),
             const SizedBox(width: 9),
-            Expanded(child: Text(message, style: theme.typography.secondary.copyWith(color: p.text2))),
+            Expanded(
+              child: Text(message, style: theme.typography.secondary.copyWith(color: p.text2)),
+            ),
           ],
         ),
       ),
@@ -2408,8 +2605,10 @@ class _Spinner extends StatefulWidget {
 }
 
 class _SpinnerState extends State<_Spinner> with SingleTickerProviderStateMixin {
-  late final AnimationController _controller =
-      AnimationController(vsync: this, duration: const Duration(milliseconds: 850))..repeat();
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 850),
+  )..repeat();
 
   @override
   void dispose() {
