@@ -154,17 +154,16 @@ kotlin {
     }
 }
 
-// security-crypto ships the full `tink`; Firebase/Play services pull `tink-android` with the same classes.
-configurations.configureEach {
-    exclude(group = "com.google.crypto.tink", module = "tink-android")
-}
-
 dependencies {
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation(platform("com.google.firebase:firebase-bom:35.3.0"))
     implementation("com.google.firebase:firebase-messaging")
     implementation("com.google.android.gms:play-services-base:18.5.0")
-    implementation("org.unifiedpush.android:connector:3.3.6")
+    // UnifiedPush pulls JVM `tink`, which duplicates core classes shipped by `tink-android`
+    // (required by `androidx.security:security-crypto` for AndroidKeysetManager).
+    implementation("org.unifiedpush.android:connector:3.3.6") {
+        exclude(group = "com.google.crypto.tink", module = "tink")
+    }
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
