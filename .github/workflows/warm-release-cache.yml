@@ -121,8 +121,8 @@ jobs:
         shell: bash
         run: cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.daemon_target }}
 
-  # Stagger desktop warming behind native warming on `all`/scheduled runs so macos-15 and
-  # macos-26/macos-15-intel do not compete for macOS runner slots simultaneously.
+  # Stagger desktop warming behind native warming on `all`/scheduled runs so macOS desktop
+  # and native warming jobs do not compete for macOS runner slots simultaneously.
   warm-desktop:
     name: Warm Desktop Cache (${{ matrix.platform }})
     needs: [warm-native]
@@ -132,7 +132,7 @@ jobs:
       matrix:
         include:
           - platform: macos
-            os: macos-15
+            os: macos-26
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             targets: "aarch64-apple-darwin x86_64-apple-darwin"
           - platform: windows-x86_64
