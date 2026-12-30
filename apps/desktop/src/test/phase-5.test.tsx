@@ -70,13 +70,6 @@ function createMockBridge(overrides: Partial<HostBridge> = {}): HostBridge {
       managedEngine: null,
     }),
     localDeployEnsureCli: vi.fn().mockResolvedValue("/Users/test/.local/bin/botseat"),
-    localDeployCliReconcileStatus: vi.fn().mockResolvedValue({
-      cliAvailable: true,
-      installedVersion: "0.1.0",
-      expectedVersion: "0.1.0",
-      needsReconcile: false,
-    }),
-    localDeployReconcileCli: vi.fn().mockResolvedValue("/Users/test/.local/bin/botseat"),
     localDeployStart: vi.fn().mockResolvedValue({
       ok: true,
       exitCode: 0,
@@ -1409,7 +1402,7 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
     expect(screen.queryByText("中文更新要点")).toBeNull();
   });
 
-  it("progresses through real CLI NDJSON stages, displays host RAM/disk/container engine preflight, and reconciles CLI version", async () => {
+  it("progresses through real CLI NDJSON stages, displays host RAM/disk/container engine preflight, and keeps UpdatesSection free of CLI checks", async () => {
     // 1. Verify all real CLI NDJSON stages + legacy aliases map monotonically
     const cliStages = ["detect", "engine", "release", "configure", "database", "pull", "start", "health", "owner"];
     cliStages.forEach((st, idx) => {
@@ -1464,37 +1457,22 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
       expect(stagesEl.querySelector('[data-stage-id="pull"]')?.getAttribute("data-stage-state")).toBe("current");
     });
 
-    // 3. Post-update CLI version reconciliation offer in UpdatesSection
-    const reconcileBridge = createMockBridge({
-      localDeployCliReconcileStatus: vi
-        .fn()
-        .mockResolvedValueOnce({
-          cliAvailable: true,
-          installedVersion: "0.1.0",
-          expectedVersion: "0.2.0",
-          needsReconcile: true,
-        })
-        .mockResolvedValueOnce({
-          cliAvailable: true,
-          installedVersion: "0.2.0",
-          expectedVersion: "0.2.0",
-          needsReconcile: false,
-        }),
-    });
+    // 3. UpdatesSection does not check or prompt for local botseat CLI
+    const updatesBridge = createMockBridge();
     render(
       <UpdatesSection
         locale="en-US"
         isHostedWeb={false}
         isEnterprise={false}
+        serverUrl="http://10.255.0.46:8787"
         serverInstanceVersion="v0.2.0"
-        bridge={reconcileBridge}
+        bridge={updatesBridge}
       />,
     );
-    const syncBtn = await screen.findByRole("button", { name: /Verify & Sync CLI/i });
-    fireEvent.click(syncBtn);
-    await waitFor(() => {
-      expect(reconcileBridge.localDeployReconcileCli).toHaveBeenCalledTimes(1);
-    });
+    const updatesPanel = screen.getByTestId("settings-updates-panel");
+    expect(within(updatesPanel).queryByText(/botseat CLI/i)).not.toBeInTheDocument();
+    expect(updatesBridge.localDeployStatus).not.toHaveBeenCalled();
+    expect(updatesBridge.localDeployEnsureCli).not.toHaveBeenCalled();
   });
 
   it("contains zero hardcoded CJK characters or hex colors in all Phase 5 UI files", () => {
