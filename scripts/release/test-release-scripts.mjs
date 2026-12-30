@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -17,6 +17,7 @@ import { RELEASE_TAG_PLACEHOLDER, stampInstaller } from "./stamp-installers.mjs"
 import { checkVersions, readRootVersion, setVersion } from "./version.mjs";
 import { copySources, extractStageRecipe, imageInputs } from "./image-inputs.mjs";
 import { cacheGroupKey, selectCachesToPrune } from "./prune-actions-caches.mjs";
+import { buildDesktopUpdaterManifest } from "./generate-desktop-updater-manifest.mjs";
 import { mkdirSync, writeFileSync } from "node:fs";
 import {
   componentIds,
@@ -590,5 +591,64 @@ test("prune-actions-caches keeps newest main caches per group and prunes non-mai
       [7, "blocked-prefix"],
       [8, "blocked-prefix"],
     ]
+  );
+});
+
+test("generate-desktop-updater-manifest writes latest.json for all 4 platforms and skips when unsigned", () => {
+  const unsignedDir = mkdtempSync(join(tmpdir(), "botseat-updater-unsigned-"));
+  const skipped = buildDesktopUpdaterManifest({
+    version: "0.1.0-beta.10",
+    bundleDir: unsignedDir,
+    downloadBaseUrl: "https://github.com/jingyi0605/BotSeat/releases/download/v0.1.0-beta.10",
+  });
+  assert.equal(skipped.generated, false);
+  assert.equal(existsSync(join(unsignedDir, "latest.json")), false);
+
+  const signedDir = mkdtempSync(join(tmpdir(), "botseat-updater-signed-"));
+  const files = {
+    "BotSeat-0.1.0-beta.10-mac-arm64.app.tar.gz": "mac-arm64-bytes",
+    "BotSeat-0.1.0-beta.10-mac-arm64.app.tar.gz.sig": "SIG_ARM64\n",
+    "BotSeat-0.1.0-beta.10-mac-x86_64.app.tar.gz": "mac-x64-bytes",
+    "BotSeat-0.1.0-beta.10-mac-x86_64.app.tar.gz.sig": "SIG_X64\n",
+    "BotSeat-0.1.0-beta.10-win-x86_64-setup.exe": "win-bytes",
+    "BotSeat-0.1.0-beta.10-win-x86_64-setup.exe.sig": "SIG_WIN\n",
+    "BotSeat-0.1.0-beta.10-linux-x86_64.AppImage": "linux-bytes",
+    "BotSeat-0.1.0-beta.10-linux-x86_64.AppImage.sig": "SIG_LINUX\n",
+  };
+  for (const [name, content] of Object.entries(files)) {
+    writeFileSync(join(signedDir, name), content, "utf8");
+  }
+
+  const built = buildDesktopUpdaterManifest({
+    version: "0.1.0-beta.10",
+    bundleDir: signedDir,
+    downloadBaseUrl: "https://github.com/jingyi0605/BotSeat/releases/download/v0.1.0-beta.10/",
+    releaseUrl: "https://github.com/jingyi0605/BotSeat/releases/tag/v0.1.0-beta.10",
+    pubDate: "2026-12-30T12:00:00Z",
+  });
+  assert.equal(built.generated, true);
+  const parsed = JSON.parse(readFileSync(join(signedDir, "latest.json"), "utf8"));
+  assert.equal(parsed.version, "0.1.0-beta.10");
+  assert.equal(parsed.pub_date, "2026-12-30T12:00:00Z");
+  assert.equal(parsed.platforms["darwin-aarch64"].signature, "SIG_ARM64");
+  assert.equal(
+    parsed.platforms["darwin-aarch64"].url,
+    "https://github.com/jingyi0605/BotSeat/releases/download/v0.1.0-beta.10/BotSeat-0.1.0-beta.10-mac-arm64.app.tar.gz"
+  );
+  assert.equal(parsed.platforms["windows-x86_64"].signature, "SIG_WIN");
+  assert.equal(parsed.platforms["linux-x86_64"].signature, "SIG_LINUX");
+
+  // Partial signatures must fail loudly rather than publishing an incomplete manifest.
+  const partialDir = mkdtempSync(join(tmpdir(), "botseat-updater-partial-"));
+  writeFileSync(join(partialDir, "BotSeat-0.1.0-beta.10-mac-arm64.app.tar.gz"), "bytes");
+  writeFileSync(join(partialDir, "BotSeat-0.1.0-beta.10-mac-arm64.app.tar.gz.sig"), "SIG");
+  assert.throws(
+    () =>
+      buildDesktopUpdaterManifest({
+        version: "0.1.0-beta.10",
+        bundleDir: partialDir,
+        downloadBaseUrl: "https://github.com/jingyi0605/BotSeat/releases/download/v0.1.0-beta.10",
+      }),
+    /Incomplete desktop updater artifacts/
   );
 });
