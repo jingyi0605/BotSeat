@@ -5,7 +5,23 @@ if ($PSVersionTable.PSEdition -ne "Core") {
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 }
 
+# Scratch directory for the download and the installer transcript; removed in the final block.
+$temporaryDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ("botseat-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $temporaryDirectory | Out-Null
+$installerLog = Join-Path $temporaryDirectory "installer.log"
+
+# Append a timestamped line to the installer transcript (handed to `botseat install`,
+# which copies it into <install dir>\logs\install-*.log).
+function TLog([string]$Line) {
+  try {
+    $ts = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+    Add-Content -LiteralPath $installerLog -Value "[$ts] $Line" -Encoding UTF8
+  } catch { }
+}
+
 function Fail([string]$Message) {
+  TLog "ERROR: $Message"
+  Remove-Item -Recurse -Force $temporaryDirectory -ErrorAction SilentlyContinue
   Write-Error "BotSeat installer: $Message"
   exit 1
 }
@@ -14,6 +30,7 @@ $installerColor = -not [Console]::IsOutputRedirected -and -not (Test-Path Env:NO
 function Write-Step([string]$Mark, [string]$Message, [string]$Color = "Cyan") {
   if ($installerColor) { Write-Host "  $Mark $Message" -ForegroundColor $Color }
   else { Write-Host "  $Mark $Message" }
+  TLog "$Mark $Message"
 }
 
 Write-Host ""
@@ -49,66 +66,79 @@ switch ($architecture) {
 
 $repository = if ($env:BOTSEAT_REPOSITORY) { $env:BOTSEAT_REPOSITORY } else { "jingyi0605/BotSeat" }
 $requestedVersion = if ($env:BOTSEAT_VERSION) { $env:BOTSEAT_VERSION } else { "latest" }
+$channelExplicit = [bool]$env:BOTSEAT_UPDATE_CHANNEL
 $updateChannel = if ($env:BOTSEAT_UPDATE_CHANNEL) { $env:BOTSEAT_UPDATE_CHANNEL.ToLowerInvariant() } else { "stable" }
 $releaseBaseOverride = $env:BOTSEAT_RELEASE_BASE_URL
+# Stamped with the release tag (e.g. v1.2.3) by the release workflow. An unstamped copy
+# (straight from the repository) keeps the placeholder and resolves the version online.
+$bundledReleaseTag = "@BOTSEAT_RELEASE_TAG@"
+if ($bundledReleaseTag -notmatch '^v[0-9]') { $bundledReleaseTag = $null }
 
-if ($releaseBaseOverride) {
-  $releaseBase = $releaseBaseOverride.TrimEnd("/")
-  $releaseTag = if ($requestedVersion -eq "latest") { "custom" } elseif ($requestedVersion.StartsWith("v")) { $requestedVersion } else { "v$requestedVersion" }
-} else {
-  if ($requestedVersion -eq "latest") {
-    if ($updateChannel -eq "beta") {
-      $releaseTag = $null
-      try {
-        $atom = (Invoke-WebRequest "https://github.com/$repository/releases.atom" -UseBasicParsing).Content
-        $m = [regex]::Match($atom, '/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+[^"<]*)')
-        if ($m.Success) { $releaseTag = $m.Groups[1].Value }
-      } catch {
-        $releaseTag = $null
-      }
-      if (-not $releaseTag) {
-        try {
-          $releases = Invoke-RestMethod "https://api.github.com/repos/$repository/releases?per_page=20"
-          $candidate = $releases | Where-Object { -not $_.draft -and $_.tag_name -match '^v[0-9]+\.[0-9]+\.[0-9]+' } | Select-Object -First 1
-          if (-not $candidate -or -not $candidate.tag_name) { Fail (Msg "no beta BotSeat release (vX.Y.Z*) was found on GitHub." "GitHub 上未找到已发布的 beta 版本（vX.Y.Z*）。") }
-          $releaseTag = $candidate.tag_name
-        } catch {
-          Fail (Msg "could not look up beta BotSeat releases on GitHub. Check your connection or set BOTSEAT_VERSION." "无法从 GitHub 查询 beta 版本，请检查网络或显式设置 BOTSEAT_VERSION。")
-        }
-      }
-    } else {
-      $releaseTag = $null
-      try {
-        $resp = Invoke-WebRequest "https://github.com/$repository/releases/latest" -UseBasicParsing -MaximumRedirection 0 -ErrorAction SilentlyContinue
-        $loc = $resp.Headers["Location"]
-        if ($loc -match '/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+[^/?#]*)') {
-          $releaseTag = $Matches[1]
-        } elseif ($loc -match '/releases/?$') {
-          Fail (Msg "no public stable BotSeat release is available yet. Set BOTSEAT_UPDATE_CHANNEL=beta or BOTSEAT_VERSION to install a prerelease." "当前尚无已发布的正式版（stable）。预发布版请设置 BOTSEAT_UPDATE_CHANNEL=beta 或显式指定 BOTSEAT_VERSION。")
-        }
-      } catch {
-        $releaseTag = $null
-      }
-      if (-not $releaseTag) {
-        try {
-          $latestTag = (Invoke-RestMethod "https://api.github.com/repos/$repository/releases/latest").tag_name
-          if (-not $latestTag -or $latestTag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+') {
-            Fail "latest GitHub release tag '$latestTag' is not a vX.Y.Z server release."
-          }
-          $releaseTag = $latestTag
-        } catch {
-          Fail (Msg "no public stable BotSeat release is available yet. Set BOTSEAT_UPDATE_CHANNEL=beta or BOTSEAT_VERSION to install a prerelease." "当前尚无已发布的正式版（stable）。预发布版请设置 BOTSEAT_UPDATE_CHANNEL=beta 或显式指定 BOTSEAT_VERSION。")
-        }
-      }
-    }
-  } else {
-    $releaseTag = if ($requestedVersion.StartsWith("v")) { $requestedVersion } else { "v$requestedVersion" }
-  }
-  $releaseBase = "https://github.com/$repository/releases/download/$releaseTag"
+TLog "installer: os=windows arch=$architecture repo=$repository requested_version=$requestedVersion channel=$updateChannel channel_explicit=$channelExplicit bundled_tag=$bundledReleaseTag custom_base=$releaseBaseOverride"
+
+# Newest published vX.Y.Z* tag (including prereleases), or $null.
+function Find-BetaTag {
+  try {
+    $atom = (Invoke-WebRequest "https://github.com/$repository/releases.atom" -UseBasicParsing).Content
+    $m = [regex]::Match($atom, '/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+[^"<]*)')
+    if ($m.Success) { TLog "beta lookup: releases.atom -> $($m.Groups[1].Value)"; return $m.Groups[1].Value }
+  } catch { TLog "beta lookup: releases.atom failed: $($_.Exception.Message)" }
+  try {
+    $releases = Invoke-RestMethod "https://api.github.com/repos/$repository/releases?per_page=20"
+    $candidate = $releases | Where-Object { -not $_.draft -and $_.tag_name -match '^v[0-9]+\.[0-9]+\.[0-9]+' } | Select-Object -First 1
+    TLog "beta lookup: api.github.com -> $($candidate.tag_name)"
+    if ($candidate -and $candidate.tag_name) { return $candidate.tag_name }
+  } catch { TLog "beta lookup: api.github.com failed: $($_.Exception.Message)" }
+  return $null
 }
 
-$temporaryDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ("botseat-" + [guid]::NewGuid())
-New-Item -ItemType Directory -Path $temporaryDirectory | Out-Null
+# Latest stable tag, or $null when there is no stable release or the lookup fails.
+function Find-StableTag {
+  try {
+    $resp = Invoke-WebRequest "https://github.com/$repository/releases/latest" -UseBasicParsing -MaximumRedirection 0 -ErrorAction SilentlyContinue
+    $loc = $resp.Headers["Location"]
+    TLog "stable lookup: releases/latest -> $loc"
+    if ($loc -match '/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+[^/?#]*)') { return $Matches[1] }
+    if ($loc -match '/releases/?$') { return $null }
+  } catch { TLog "stable lookup: releases/latest failed: $($_.Exception.Message)" }
+  try {
+    $latestTag = (Invoke-RestMethod "https://api.github.com/repos/$repository/releases/latest").tag_name
+    TLog "stable lookup: api.github.com -> $latestTag"
+    if ($latestTag -match '^v[0-9]+\.[0-9]+\.[0-9]+') { return $latestTag }
+  } catch { TLog "stable lookup: api.github.com failed: $($_.Exception.Message)" }
+  return $null
+}
+
+$noReleaseMessage = Msg "could not find a published BotSeat release on GitHub. Check connectivity to github.com or set BOTSEAT_VERSION=vX.Y.Z." "未能在 GitHub 上找到已发布的 BotSeat 版本，请检查与 github.com 的网络连接，或显式设置 BOTSEAT_VERSION=vX.Y.Z。"
+if ($requestedVersion -ne "latest") {
+  $releaseTag = if ($requestedVersion.StartsWith("v")) { $requestedVersion } else { "v$requestedVersion" }
+  $versionSource = Msg "set by BOTSEAT_VERSION" "由 BOTSEAT_VERSION 指定"
+} elseif ($bundledReleaseTag -and -not $channelExplicit -and -not $releaseBaseOverride) {
+  $releaseTag = $bundledReleaseTag
+  $versionSource = Msg "the release this installer was downloaded from" "与本安装脚本所属发布一致"
+} elseif ($releaseBaseOverride) {
+  $releaseTag = "custom"
+  $versionSource = Msg "custom release URL" "自定义发布地址"
+} elseif ($updateChannel -eq "beta") {
+  $releaseTag = Find-BetaTag
+  if (-not $releaseTag) { Fail $noReleaseMessage }
+  $versionSource = Msg "latest beta" "最新 beta 版"
+} else {
+  $releaseTag = Find-StableTag
+  if ($releaseTag) {
+    $versionSource = Msg "latest stable" "最新正式版"
+  } else {
+    Write-Step "!" (Msg "No stable release found; falling back to the latest beta." "未找到正式版（stable），自动改用最新 beta 版。") "Yellow"
+    $releaseTag = Find-BetaTag
+    if (-not $releaseTag) { Fail $noReleaseMessage }
+    $versionSource = Msg "latest beta (no stable release yet)" "最新 beta 版（暂无正式版）"
+  }
+}
+
+$releaseBase = if ($releaseBaseOverride) { $releaseBaseOverride.TrimEnd("/") } else { "https://github.com/$repository/releases/download/$releaseTag" }
+Write-Step ([char]0x2713) (Msg "Version $releaseTag ($versionSource)" "安装版本 $releaseTag（$versionSource）") "Green"
+TLog "download root: $releaseBase"
+
 $binaryPath = Join-Path $temporaryDirectory $assetName
 $checksumsPath = Join-Path $temporaryDirectory "SHA256SUMS"
 $binDirectory = if ($env:BOTSEAT_BIN_DIR) { $env:BOTSEAT_BIN_DIR } else { Join-Path $env:LOCALAPPDATA "BotSeat\bin" }
@@ -149,15 +179,21 @@ try {
   }
 
   if ($env:BOTSEAT_SKIP_INSTALL -eq "1") {
+    TLog "BOTSEAT_SKIP_INSTALL=1: CLI installed, server setup skipped"
     return
   }
 
   Write-Host ""
   Write-Step (Msg "SERVER" "服务") (Msg "SETUP" "配置")
   Write-Host ""
+  TLog "handing off to: $installedBinary install $args"
+  $env:BOTSEAT_INSTALLER_LOG = $installerLog
   & $installedBinary install @args
-  if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
+  $cliStatus = $LASTEXITCODE
+  if ($cliStatus -ne 0) {
+    Write-Host ""
+    Write-Host "  $(Msg "Server setup did not finish (exit code $cliStatus). The CLI is installed; after fixing the issue above, rerun this installer or run: botseat install" "服务配置未完成（退出码 $cliStatus）。CLI 已安装，处理上述问题后可重新运行本安装脚本，或执行：botseat install")"
+    exit $cliStatus
   }
 } finally {
   $ProgressPreference = $installerProgressPreference
