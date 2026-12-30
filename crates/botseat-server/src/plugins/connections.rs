@@ -2847,15 +2847,25 @@ pub async fn test_notification_subscription(
 }
 
 fn resolve_bearer_token(secrets: &Value) -> Option<&str> {
-    secrets
-        .get("token")
-        .or_else(|| secrets.get("API_TOKEN"))
-        .or_else(|| secrets.get("GITHUB_TOKEN"))
-        .or_else(|| secrets.get("access_token"))
-        .or_else(|| secrets.get("oauth").and_then(|o| o.get("access_token")))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let oauth = secrets.get("oauth");
+    let oauth_tokens = oauth.and_then(|o| o.get("tokens"));
+    [
+        secrets.get("token"),
+        secrets.get("API_TOKEN"),
+        secrets.get("GITHUB_TOKEN"),
+        secrets.get("access_token"),
+        secrets.get("bearerToken"),
+        oauth.and_then(|o| o.get("access_token")),
+        oauth.and_then(|o| o.get("accessToken")),
+        oauth_tokens.and_then(|t| t.get("access_token")),
+        oauth_tokens.and_then(|t| t.get("accessToken")),
+        secrets.get("values").and_then(|v| v.get("token")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|s| !s.is_empty())
 }
 
 fn build_http_mcp_headers(secrets: &Value) -> BTreeMap<String, String> {

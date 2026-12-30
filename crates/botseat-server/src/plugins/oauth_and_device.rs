@@ -1281,25 +1281,39 @@ async fn complete_oauth_exchange_with_pending(
 }
 
 fn extract_access_token(secrets: &Value) -> Option<String> {
-    secrets
-        .get("oauth")
-        .and_then(|o| o.get("accessToken").or_else(|| o.get("access_token")))
-        .or_else(|| secrets.get("access_token"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    let oauth = secrets.get("oauth");
+    let oauth_tokens = oauth.and_then(|o| o.get("tokens"));
+    [
+        oauth.and_then(|o| o.get("accessToken")),
+        oauth.and_then(|o| o.get("access_token")),
+        oauth_tokens.and_then(|t| t.get("access_token")),
+        oauth_tokens.and_then(|t| t.get("accessToken")),
+        secrets.get("access_token"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .map(str::to_owned)
 }
 
 fn extract_refresh_token(secrets: &Value) -> Option<String> {
-    secrets
-        .get("oauth")
-        .and_then(|o| o.get("refreshToken").or_else(|| o.get("refresh_token")))
-        .or_else(|| secrets.get("refresh_token"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    let oauth = secrets.get("oauth");
+    let oauth_tokens = oauth.and_then(|o| o.get("tokens"));
+    [
+        oauth.and_then(|o| o.get("refreshToken")),
+        oauth.and_then(|o| o.get("refresh_token")),
+        oauth_tokens.and_then(|t| t.get("refresh_token")),
+        oauth_tokens.and_then(|t| t.get("refreshToken")),
+        secrets.get("refresh_token"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .map(str::to_owned)
 }
 
 fn extract_expires_at(secrets: &Value) -> Option<DateTime<Utc>> {

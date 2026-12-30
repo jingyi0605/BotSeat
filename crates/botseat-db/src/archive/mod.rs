@@ -17,10 +17,10 @@ use botseat_core::models::{
 };
 use chrono::Utc;
 use ring::digest::{Context as Sha256Context, SHA256};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sqlx::{PgPool, Row};
 
-use crate::crypto::{decrypt_secret, encryption_key_fingerprint, reencrypt_secret};
+use crate::crypto::{decrypt_secret, encrypt_secret, encryption_key_fingerprint, reencrypt_secret};
 use crate::error::DbError;
 
 /// Current supported Portable Archive format schema version.
@@ -809,16 +809,92 @@ impl PortableArchive {
                     }
 
                     if table == "plugin_connections" {
-                        let plugin_key_str = row_obj.get("plugin_key").and_then(Value::as_str);
-                        let is_slack = plugin_key_str == Some("slack-stealth");
+                        let plugin_key_str = row_obj
+                            .get("plugin_key")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let conn_id_str = row_obj
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+
+                        // Normalize legacy OutcomeGo plugin connection configs/credentials even when
+                        // importing a previously-exported `BotseatV1` archive.
+                        if manifest.source_kind == ArchiveSourceKind::BotseatV1
+                            && plugin_key_str != "slack-stealth"
+                        {
+                            let mut cfg_val =
+                                row_obj.get("config").cloned().unwrap_or_else(|| json!({}));
+                            let mut sec_val = if let Some(enc_hex) =
+                                row_obj.get("secrets_enc").and_then(Value::as_str)
+                            {
+                                let raw_bytes = decode_pg_bytea_hex(enc_hex)?;
+                                let plain = decrypt_secret(&opts.target_auth_secret, &raw_bytes)?;
+                                serde_json::from_slice::<Value>(&plain)
+                                    .unwrap_or_else(|_| json!({}))
+                            } else {
+                                json!({})
+                            };
+                            let mut status_str = row_obj
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("disconnected")
+                                .to_owned();
+                            let mut last_err = row_obj
+                                .get("last_error")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                            let changed = legacy_v1::normalize_legacy_plugin_connection(
+                                &plugin_key_str,
+                                &conn_id_str,
+                                &mut status_str,
+                                &mut last_err,
+                                &mut cfg_val,
+                                &mut sec_val,
+                                None,
+                            );
+                            if changed {
+                                row_obj.insert("config".to_owned(), cfg_val);
+                                row_obj.insert("status".to_owned(), Value::String(status_str));
+                                if let Some(err) = last_err {
+                                    row_obj.insert("last_error".to_owned(), Value::String(err));
+                                }
+                                if !sec_val.is_null() && sec_val != json!({}) {
+                                    let bytes = serde_json::to_vec(&sec_val)?;
+                                    let enc = encrypt_secret(&opts.target_auth_secret, &bytes)?;
+                                    row_obj.insert(
+                                        "secrets_enc".to_owned(),
+                                        Value::String(encode_pg_bytea_hex(&enc)),
+                                    );
+                                } else {
+                                    row_obj.insert("secrets_enc".to_owned(), Value::Null);
+                                }
+                            }
+                        }
+
+                        let is_slack = plugin_key_str == "slack-stealth";
+                        let is_native_wechat_ready = plugin_key_str == "wechat"
+                            && row_obj.get("status").and_then(Value::as_str) == Some("ready")
+                            && row_obj
+                                .get("config")
+                                .and_then(|c| c.get("command"))
+                                .and_then(Value::as_str)
+                                .is_none_or(|c| c.trim().is_empty())
+                            && row_obj
+                                .get("secrets_enc")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty());
                         let is_persistent_device_link = matches!(
-                            plugin_key_str,
-                            Some("whatsapp" | "signal" | "slack-stealth")
-                        ) || row_obj
-                            .get("config")
-                            .and_then(|c| c.get("persistentState"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
+                            plugin_key_str.as_str(),
+                            "whatsapp" | "signal" | "slack-stealth"
+                        ) || (!is_native_wechat_ready
+                            && row_obj
+                                .get("config")
+                                .and_then(|c| c.get("persistentState"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false));
                         if is_persistent_device_link {
                             row_obj.insert(
                                 "status".to_owned(),

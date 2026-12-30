@@ -47,8 +47,8 @@ use botseat_plugins::managed_catalog::{
     PipedreamConnector,
 };
 use botseat_plugins::manifest::{
-    ConnectorStorageDef, ConnectorTransport, PluginConnectorDef, PluginEventSourceKind,
-    PluginManifest, ToolRisk, sha256_hex_bytes,
+    ConnectorAuth, ConnectorStorageDef, ConnectorTransport, PluginConnectorDef,
+    PluginEventSourceKind, PluginManifest, ToolRisk, sha256_hex_bytes,
 };
 use botseat_plugins::mcp_client::{
     DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpCallResult, McpClientError, McpInitializeResult,
@@ -188,6 +188,28 @@ async fn build_worker_stdio_client(
     ))
 }
 
+fn resolve_worker_bearer_token(secrets: &Value) -> Option<&str> {
+    let oauth = secrets.get("oauth");
+    let oauth_tokens = oauth.and_then(|o| o.get("tokens"));
+    [
+        secrets.get("token"),
+        secrets.get("API_TOKEN"),
+        secrets.get("GITHUB_TOKEN"),
+        secrets.get("access_token"),
+        secrets.get("bearerToken"),
+        oauth.and_then(|o| o.get("access_token")),
+        oauth.and_then(|o| o.get("accessToken")),
+        oauth_tokens.and_then(|t| t.get("access_token")),
+        oauth_tokens.and_then(|t| t.get("accessToken")),
+        secrets.get("values").and_then(|v| v.get("token")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+}
+
 fn build_http_mcp_client_for_connection(
     conn: &PluginConnection,
     conn_def: Option<&PluginConnectorDef>,
@@ -241,15 +263,7 @@ fn build_http_mcp_client_for_connection(
     if !headers
         .keys()
         .any(|k| k.eq_ignore_ascii_case("authorization"))
-        && let Some(tok) = secrets
-            .get("token")
-            .or_else(|| secrets.get("API_TOKEN"))
-            .or_else(|| secrets.get("GITHUB_TOKEN"))
-            .or_else(|| secrets.get("access_token"))
-            .or_else(|| secrets.get("oauth").and_then(|o| o.get("access_token")))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        && let Some(tok) = resolve_worker_bearer_token(secrets)
     {
         headers.insert("Authorization".to_owned(), format!("Bearer {tok}"));
     }
@@ -479,6 +493,266 @@ async fn mark_worker_slack_connection_expired(
                     "status": "needs_auth",
                     "reason": "session_expired",
                     "errorCode": safe_reason,
+                }),
+            },
+        )
+        .await;
+        if tx.commit().await.is_ok()
+            && let Some(cb) = wakeup
+        {
+            cb();
+        }
+    }
+}
+
+/// Number of consecutive background polling/discovery transport errors required before a `ready`
+/// connection is automatically degraded to `error` (prevents flapping on single transient blips).
+const CONSECUTIVE_RUNTIME_FAILURES_FOR_ERROR: u32 = 3;
+/// Cooldown between automatic `tool_snapshot` discovery retries for a `ready` HTTP MCP connection.
+const TOOL_SNAPSHOT_REFRESH_COOLDOWN_SECS: i64 = 60;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RuntimeFailureDisposition {
+    /// Definitive auth/credential failure: transition to `needs_auth` immediately.
+    ImmediateNeedsAuth(String),
+    /// Persistent transport/process/protocol failure in background loops: transition to `error`
+    /// once consecutive failures reach `CONSECUTIVE_RUNTIME_FAILURES_FOR_ERROR`.
+    ConsecutiveError(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolSnapshotRefreshOutcome {
+    Skipped,
+    Refreshed,
+    Failed,
+    Degraded,
+}
+
+fn collect_secret_strings<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
+    match val {
+        Value::String(s) if !s.trim().is_empty() => out.push(s.as_str()),
+        Value::Array(arr) => {
+            for item in arr {
+                collect_secret_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                // Skip non-secret OAuth/metadata fields so common words like "bearer", "none",
+                // "read", or issuer URLs are not masked as `[REDACTED]` inside error messages.
+                if matches!(
+                    k.as_str(),
+                    "token_type"
+                        | "scope"
+                        | "issuer"
+                        | "redirectUrl"
+                        | "redirect_url"
+                        | "tokenEndpoint"
+                        | "token_endpoint"
+                        | "expiresAt"
+                        | "expires_at"
+                        | "token_endpoint_auth_method"
+                        | "client_id"
+                        | "clientId"
+                        | "client_name"
+                        | "grant_types"
+                        | "redirect_uris"
+                        | "response_types"
+                ) {
+                    continue;
+                }
+                collect_secret_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_with_connection_secrets(raw: &str, secrets: &Value) -> String {
+    let mut secret_vals = Vec::new();
+    collect_secret_strings(secrets, &mut secret_vals);
+    botseat_plugins::redactor::redact_text(raw, &secret_vals)
+}
+
+fn extract_mcp_error_text(
+    res: &botseat_plugins::mcp_client::McpCallResult,
+    fallback: &str,
+) -> String {
+    res.content
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|i| i.get("text"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn is_known_auth_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "slack_session_expired"
+            | "wechat_session_expired"
+            | "missing_email_password"
+            | "email_auth_failed"
+            | "imap_auth_failed"
+            | "smtp_auth_failed"
+            | "oauth_expired"
+            | "storage_auth_expired"
+            | "bitwarden_vault_unconfigured"
+            | "bitwarden_auth_failed"
+            | "onepassword_vault_unconfigured"
+            | "onepassword_auth_failed"
+            | "ha_unauthorized"
+            | "codexhost_unauthorized"
+            | "plugin_token_required"
+            | "plugin_oauth_required"
+    )
+}
+
+fn classify_runtime_connection_failure(
+    plugin_key: &str,
+    code: &str,
+    message: &str,
+    is_unauthorized_kind: bool,
+) -> Option<RuntimeFailureDisposition> {
+    let trimmed = message.trim();
+    let msg = if trimmed.is_empty() { code } else { trimmed };
+    let lower = msg.to_ascii_lowercase();
+
+    // `BuiltinConnectorTransport` wraps inner CoreError as `mcp_transport_error` with message
+    // `"<inner_code>: <inner_msg>"`; recover the inner code when present.
+    let inner_code = if code == "mcp_transport_error" {
+        msg.split_once(": ")
+            .map(|(prefix, _)| prefix.trim())
+            .filter(|p| {
+                !p.is_empty()
+                    && p.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+    } else {
+        None
+    };
+    let is_auth_code =
+        is_known_auth_error_code(code) || inner_code.is_some_and(is_known_auth_error_code);
+
+    // Avoid broad English phrase matching on generic `plugin_tool_error` payloads (where a coding
+    // or browser tool might legitimately echo a downstream site's "HTTP 401" text). Only match
+    // explicit connector auth phrases on transport/connector-level errors or email/wechat/slack.
+    let is_tool_output_error = code == "plugin_tool_error";
+    let is_auth_msg = if is_tool_output_error {
+        (plugin_key == "email"
+            && (lower.contains("enter the mailbox password")
+                || lower.contains("authenticationfailed")
+                || lower.contains("authentication failed")))
+            || (plugin_key == "wechat"
+                && (lower.contains("session expired") || lower.contains("errcode\":-14")))
+            || (plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+                && botseat_plugins::connectors::slack::is_slack_session_expired_message(msg))
+    } else {
+        lower.contains("enter the mailbox password")
+            || lower.contains("authenticationfailed")
+            || lower.contains("authentication failed")
+            || lower.contains("invalid credentials")
+            || lower.contains("invalid_token")
+            || lower.contains("invalid_grant")
+            || lower.contains("token expired")
+            || lower.contains("session expired")
+            || lower.contains("http 401")
+            || lower.contains("status 401")
+            || lower.contains("401 unauthorized")
+            || lower.contains("missing required credential")
+            || (code == "missing_connector_config"
+                && (lower.contains("token")
+                    || lower.contains("password")
+                    || lower.contains("api_key")))
+    };
+
+    if is_unauthorized_kind || is_auth_code || is_auth_msg {
+        return Some(RuntimeFailureDisposition::ImmediateNeedsAuth(
+            msg.to_owned(),
+        ));
+    }
+
+    let is_persistent_runtime_err = matches!(
+        code,
+        "mcp_transport_error"
+            | "plugin_event_batch_invalid"
+            | "connector_transport_unavailable"
+            | "missing_connector_config"
+    ) || lower.contains("persistent connector process exited")
+        || lower.contains("persistent connector stopped")
+        || lower.contains("exited before answering 'initialize'");
+
+    if is_persistent_runtime_err {
+        return Some(RuntimeFailureDisposition::ConsecutiveError(msg.to_owned()));
+    }
+
+    None
+}
+
+async fn mark_connection_runtime_degraded(
+    pool: &PgPool,
+    supervisor: &PersistentConnectorSupervisor,
+    wakeup: Option<&crate::runtime::WakeupCallback>,
+    conn: &PluginConnection,
+    secrets: &Value,
+    next_status: PluginConnectionStatus,
+    raw_reason: &str,
+) {
+    let safe_reason = redact_with_connection_secrets(raw_reason, secrets);
+    let truncated: String = safe_reason.chars().take(400).collect();
+
+    let repo = Spec010PluginRepo::new(pool.clone());
+    let Ok(Some(current)) = repo.get_connection(conn.id).await else {
+        return;
+    };
+    if current.status != PluginConnectionStatus::Ready {
+        return;
+    }
+
+    let _ = supervisor
+        .stop(&conn.id.to_string(), &conn.plugin_key)
+        .await;
+    if let Err(err) = repo
+        .update_connection_state(
+            conn.id,
+            next_status,
+            &current.config,
+            None,
+            Some(&truncated),
+        )
+        .await
+    {
+        warn!(
+            connection_id = %conn.id,
+            plugin_key = %conn.plugin_key,
+            error = %err,
+            "Failed persisting degraded runtime connection status"
+        );
+        return;
+    }
+
+    warn!(
+        connection_id = %conn.id,
+        plugin_key = %conn.plugin_key,
+        next_status = %next_status.as_str(),
+        reason = %truncated,
+        "Plugin connection degraded from ready after runtime failure"
+    );
+
+    if let Ok(mut tx) = pool.begin().await {
+        let _ = botseat_db::EventLogRepo::append_in_tx(
+            &mut tx,
+            &botseat_core::models::NewEvent {
+                topic: botseat_core::event_topics::PLUGIN_CONNECTION_DISCONNECTED.to_owned(),
+                entity_id: Some(conn.id.to_string()),
+                payload: json!({
+                    "connectionId": conn.id,
+                    "pluginKey": conn.plugin_key,
+                    "status": next_status.as_str(),
+                    "reason": truncated,
                 }),
             },
         )
@@ -822,6 +1096,8 @@ pub struct Spec010BackgroundCoordinator {
     notification_dispatcher: PluginNotificationDispatcher,
     outbound_transport: LiveConnectorOutboundTransport,
     last_event_poll_at: std::sync::Mutex<BTreeMap<Uuid, chrono::DateTime<Utc>>>,
+    last_tool_refresh_at: std::sync::Mutex<BTreeMap<Uuid, chrono::DateTime<Utc>>>,
+    consecutive_failures: std::sync::Mutex<BTreeMap<Uuid, u32>>,
     enforce_event_poll_interval: bool,
     enterprise_id: Option<String>,
     policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
@@ -848,6 +1124,8 @@ impl Spec010BackgroundCoordinator {
                 auth_secret.clone(),
             ),
             last_event_poll_at: std::sync::Mutex::new(BTreeMap::new()),
+            last_tool_refresh_at: std::sync::Mutex::new(BTreeMap::new()),
+            consecutive_failures: std::sync::Mutex::new(BTreeMap::new()),
             enforce_event_poll_interval: true,
             enterprise_id: None,
             policy_hook: Arc::new(DefaultEnterprisePluginPolicyHook::new()),
@@ -895,6 +1173,274 @@ impl Spec010BackgroundCoordinator {
     pub fn with_event_poll_interval_enforced(mut self, enforce: bool) -> Self {
         self.enforce_event_poll_interval = enforce;
         self
+    }
+
+    fn clear_connection_runtime_failure(&self, conn_id: Uuid) {
+        self.consecutive_failures
+            .lock()
+            .expect("consecutive_failures")
+            .remove(&conn_id);
+    }
+
+    fn clear_connection_runtime_caches(&self, conn_id: Uuid) {
+        self.clear_connection_runtime_failure(conn_id);
+        self.last_tool_refresh_at
+            .lock()
+            .expect("last_tool_refresh_at")
+            .remove(&conn_id);
+        self.last_event_poll_at
+            .lock()
+            .expect("last_event_poll_at")
+            .remove(&conn_id);
+    }
+
+    /// Record a runtime failure on a `ready` connection and transition it to `needs_auth` or
+    /// `error` when appropriate. Returns `true` if the connection was transitioned out of `ready`.
+    async fn record_connection_runtime_failure(
+        &self,
+        conn: &PluginConnection,
+        secrets: &Value,
+        code: &str,
+        message: &str,
+        is_unauthorized_kind: bool,
+    ) -> bool {
+        let Some(disposition) = classify_runtime_connection_failure(
+            &conn.plugin_key,
+            code,
+            message,
+            is_unauthorized_kind,
+        ) else {
+            return false;
+        };
+        match disposition {
+            RuntimeFailureDisposition::ImmediateNeedsAuth(reason) => {
+                self.clear_connection_runtime_caches(conn.id);
+                mark_connection_runtime_degraded(
+                    &self.pool,
+                    &self.connector_supervisor,
+                    self.wakeup.as_ref(),
+                    conn,
+                    secrets,
+                    PluginConnectionStatus::NeedsAuth,
+                    &reason,
+                )
+                .await;
+                true
+            }
+            RuntimeFailureDisposition::ConsecutiveError(reason) => {
+                let count = {
+                    let mut map = self
+                        .consecutive_failures
+                        .lock()
+                        .expect("consecutive_failures");
+                    let entry = map.entry(conn.id).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                if count >= CONSECUTIVE_RUNTIME_FAILURES_FOR_ERROR {
+                    self.clear_connection_runtime_caches(conn.id);
+                    mark_connection_runtime_degraded(
+                        &self.pool,
+                        &self.connector_supervisor,
+                        self.wakeup.as_ref(),
+                        conn,
+                        secrets,
+                        PluginConnectionStatus::Error,
+                        &reason,
+                    )
+                    .await;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Automatically discover and persist `tool_snapshot` for `ready` remote HTTP MCP connections
+    /// whose snapshot is missing/empty (for example after an OutcomeGo archive import).
+    /// Also transitions the connection to `needs_auth` / `error` if probing fails.
+    async fn maybe_refresh_missing_http_tool_snapshot(
+        &self,
+        repo: &Spec010PluginRepo,
+        conn: &PluginConnection,
+        conn_def: Option<&PluginConnectorDef>,
+        secrets: &Value,
+        now: chrono::DateTime<Utc>,
+    ) -> ToolSnapshotRefreshOutcome {
+        if native_connection_tools(&conn.plugin_key, &conn.config).is_some() {
+            return ToolSnapshotRefreshOutcome::Skipped;
+        }
+        let has_tools = conn
+            .config
+            .get("tool_snapshot")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let already_synced_empty = conn
+            .config
+            .get("toolSnapshotSyncedAt")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            && conn
+                .config
+                .get("tool_snapshot")
+                .is_some_and(Value::is_array);
+        if has_tools || already_synced_empty {
+            return ToolSnapshotRefreshOutcome::Skipped;
+        }
+        let is_http_mcp = conn_def.is_some_and(|d| d.transport == ConnectorTransport::Http)
+            || conn
+                .config
+                .get("url")
+                .or_else(|| conn.config.get("values").and_then(|v| v.get("MCP_URL")))
+                .or_else(|| conn.config.get("values").and_then(|v| v.get("mcpUrl")))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+        if !is_http_mcp {
+            return ToolSnapshotRefreshOutcome::Skipped;
+        }
+        if self.enforce_event_poll_interval {
+            let last = self
+                .last_tool_refresh_at
+                .lock()
+                .expect("last_tool_refresh_at")
+                .get(&conn.id)
+                .copied();
+            if last.is_some_and(|prev| {
+                now.signed_duration_since(prev).num_seconds() < TOOL_SNAPSHOT_REFRESH_COOLDOWN_SECS
+            }) {
+                return ToolSnapshotRefreshOutcome::Skipped;
+            }
+        }
+        self.last_tool_refresh_at
+            .lock()
+            .expect("last_tool_refresh_at")
+            .insert(conn.id, now);
+
+        let requires_auth = conn_def.is_some_and(|d| d.auth != ConnectorAuth::None);
+        let endpoint_uses_template = conn_def
+            .and_then(|d| d.endpoint.as_deref())
+            .is_some_and(|ep| ep.contains("${"));
+        let has_headers = secrets
+            .get("headers")
+            .and_then(Value::as_object)
+            .is_some_and(|h| !h.is_empty());
+        if requires_auth
+            && !endpoint_uses_template
+            && resolve_worker_bearer_token(secrets).is_none()
+            && !has_headers
+        {
+            self.clear_connection_runtime_caches(conn.id);
+            mark_connection_runtime_degraded(
+                &self.pool,
+                &self.connector_supervisor,
+                self.wakeup.as_ref(),
+                conn,
+                secrets,
+                PluginConnectionStatus::NeedsAuth,
+                "Authentication credentials are missing; reconnect this plugin to refresh its tools.",
+            )
+            .await;
+            return ToolSnapshotRefreshOutcome::Degraded;
+        }
+
+        let manifest = load_plugin_manifest(repo, &conn.plugin_key).await;
+        let client = match build_http_mcp_client_for_connection(
+            conn,
+            conn_def,
+            manifest.as_ref(),
+            secrets,
+        ) {
+            Ok(Some(c)) => c,
+            Ok(None) => return ToolSnapshotRefreshOutcome::Skipped,
+            Err(err) => {
+                let degraded = self
+                    .record_connection_runtime_failure(
+                        conn,
+                        secrets,
+                        err.code(),
+                        err.message(),
+                        matches!(err, CoreError::Unauthorized { .. }),
+                    )
+                    .await;
+                return if degraded {
+                    ToolSnapshotRefreshOutcome::Degraded
+                } else {
+                    ToolSnapshotRefreshOutcome::Failed
+                };
+            }
+        };
+
+        let probe_res: Result<Vec<DiscoveredMcpTool>, CoreError> = async {
+            client.initialize().await.map_err(|e| e.to_core_error())?;
+            client.list_tools().await.map_err(|e| e.to_core_error())
+        }
+        .await;
+
+        match probe_res {
+            Ok(discovered) => {
+                let visible = filter_bot_visible_tools(conn_def, &discovered);
+                // Re-fetch current DB row before persisting so we never resurrect a connection
+                // that was disconnected/reconfigured while `initialize`/`list_tools` was in flight.
+                let Ok(Some(current)) = repo.get_connection(conn.id).await else {
+                    return ToolSnapshotRefreshOutcome::Skipped;
+                };
+                if current.status != PluginConnectionStatus::Ready {
+                    return ToolSnapshotRefreshOutcome::Degraded;
+                }
+                let mut cfg = current.config;
+                if !cfg.is_object() {
+                    cfg = json!({});
+                }
+                cfg["tool_snapshot"] = serde_json::to_value(&visible).unwrap_or_else(|_| json!([]));
+                cfg["toolSnapshotSyncedAt"] = json!(now.to_rfc3339());
+                self.clear_connection_runtime_failure(conn.id);
+                if let Err(err) = repo
+                    .update_connection_state(
+                        conn.id,
+                        PluginConnectionStatus::Ready,
+                        &cfg,
+                        None,
+                        None,
+                    )
+                    .await
+                {
+                    warn!(
+                        connection_id = %conn.id,
+                        plugin_key = %conn.plugin_key,
+                        error = %err,
+                        "Failed persisting auto-discovered HTTP MCP tool_snapshot"
+                    );
+                } else if let Some(cb) = self.wakeup.as_ref() {
+                    cb();
+                }
+                ToolSnapshotRefreshOutcome::Refreshed
+            }
+            Err(err) => {
+                let safe_err = redact_with_connection_secrets(err.message(), secrets);
+                warn!(
+                    connection_id = %conn.id,
+                    plugin_key = %conn.plugin_key,
+                    code = %err.code(),
+                    error = %safe_err,
+                    "Auto-discovery of missing HTTP MCP tool_snapshot failed"
+                );
+                let degraded = self
+                    .record_connection_runtime_failure(
+                        conn,
+                        secrets,
+                        err.code(),
+                        err.message(),
+                        matches!(err, CoreError::Unauthorized { .. }),
+                    )
+                    .await;
+                if degraded {
+                    ToolSnapshotRefreshOutcome::Degraded
+                } else {
+                    ToolSnapshotRefreshOutcome::Failed
+                }
+            }
+        }
     }
 
     /// Execute one long-poll cycle for a single `events.longPoll == true` connection (used by
@@ -1101,6 +1647,7 @@ impl Spec010BackgroundCoordinator {
                                     };
                                     match outcome {
                                         Ok(crate::plugins::PollEventsOutcome::Dispatched { .. }) => {
+                                            coord.clear_connection_runtime_failure(conn.id);
                                             backoff_secs = 2;
                                         }
                                         Ok(crate::plugins::PollEventsOutcome::LeaseHeldByOther) => {
@@ -1110,6 +1657,7 @@ impl Spec010BackgroundCoordinator {
                                             }
                                         }
                                         Ok(crate::plugins::PollEventsOutcome::QuietBackoffUntil(_)) => {
+                                            coord.clear_connection_runtime_failure(conn.id);
                                             tokio::select! {
                                                 _ = conn_tok.cancelled() => break,
                                                 _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
@@ -1135,13 +1683,33 @@ impl Spec010BackgroundCoordinator {
                                             break;
                                         }
                                         Err(err) => {
+                                            let repo = Spec010PluginRepo::new(coord.pool.clone());
+                                            let secs = repo
+                                                .decrypt_connection_secrets(&conn, &coord.auth_secret)
+                                                .await
+                                                .unwrap_or_else(|_| json!({}));
+                                            let safe_err =
+                                                redact_with_connection_secrets(err.message(), &secs);
                                             warn!(
                                                 connection_id = %conn.id,
                                                 plugin_key = %conn.plugin_key,
-                                                error = %err,
+                                                code = %err.code(),
+                                                error = %safe_err,
                                                 backoff_secs,
                                                 "Long-poll event cycle failed; backing off"
                                             );
+                                            if coord
+                                                .record_connection_runtime_failure(
+                                                    &conn,
+                                                    &secs,
+                                                    err.code(),
+                                                    err.message(),
+                                                    matches!(err, CoreError::Unauthorized { .. }),
+                                                )
+                                                .await
+                                            {
+                                                break;
+                                            }
                                             tokio::select! {
                                                 _ = conn_tok.cancelled() => break,
                                                 _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {}
@@ -1206,6 +1774,29 @@ impl Spec010BackgroundCoordinator {
             .await
             .map_err(|e| e.to_core_error())?;
 
+        // Prune stale in-memory throttle/failure entries for deleted or non-ready connections so
+        // reconnected connections start with a clean slate and immediate tool discovery.
+        let ready_ids: std::collections::HashSet<Uuid> = connections
+            .iter()
+            .filter(|c| c.status == PluginConnectionStatus::Ready)
+            .map(|c| c.id)
+            .collect();
+        self.consecutive_failures
+            .lock()
+            .expect("consecutive_failures")
+            .retain(|id, _| ready_ids.contains(id));
+        self.last_tool_refresh_at
+            .lock()
+            .expect("last_tool_refresh_at")
+            .retain(|id, _| ready_ids.contains(id));
+        self.last_event_poll_at
+            .lock()
+            .expect("last_event_poll_at")
+            .retain(|id, _| ready_ids.contains(id));
+
+        let mut degraded_in_pass: std::collections::HashSet<Uuid> =
+            std::collections::HashSet::new();
+
         for conn in &connections {
             if conn.status != PluginConnectionStatus::Ready {
                 continue;
@@ -1214,7 +1805,28 @@ impl Spec010BackgroundCoordinator {
                 .decrypt_connection_secrets(conn, &self.auth_secret)
                 .await
                 .unwrap_or_else(|_| json!({}));
-            let Some(conn_def) = load_connector_def(&repo, &conn.plugin_key).await else {
+            let conn_def_opt = load_connector_def(&repo, &conn.plugin_key).await;
+            match self
+                .maybe_refresh_missing_http_tool_snapshot(
+                    &repo,
+                    conn,
+                    conn_def_opt.as_ref(),
+                    &secrets,
+                    now,
+                )
+                .await
+            {
+                ToolSnapshotRefreshOutcome::Degraded => {
+                    degraded_in_pass.insert(conn.id);
+                    continue;
+                }
+                ToolSnapshotRefreshOutcome::Failed => {
+                    // Avoid double-counting consecutive failures in the same periodic pass.
+                    continue;
+                }
+                ToolSnapshotRefreshOutcome::Skipped | ToolSnapshotRefreshOutcome::Refreshed => {}
+            }
+            let Some(conn_def) = conn_def_opt else {
                 continue;
             };
             let Some(transport) = build_transport_for_connection_with_supervisor(
@@ -1274,6 +1886,7 @@ impl Spec010BackgroundCoordinator {
                         .await
                     {
                         Ok(outcome) => {
+                            self.clear_connection_runtime_failure(conn.id);
                             self.last_event_poll_at
                                 .lock()
                                 .expect("last_event_poll_at")
@@ -1292,7 +1905,20 @@ impl Spec010BackgroundCoordinator {
                                 .lock()
                                 .expect("last_event_poll_at")
                                 .insert(conn.id, now);
-                            warn!(connection_id = %conn.id, plugin_key = %conn.plugin_key, error = %err, "Plugin event poll failed");
+                            let safe_err = redact_with_connection_secrets(err.message(), &secrets);
+                            warn!(connection_id = %conn.id, plugin_key = %conn.plugin_key, code = %err.code(), error = %safe_err, "Plugin event poll failed");
+                            if self
+                                .record_connection_runtime_failure(
+                                    conn,
+                                    &secrets,
+                                    err.code(),
+                                    err.message(),
+                                    matches!(err, CoreError::Unauthorized { .. }),
+                                )
+                                .await
+                            {
+                                degraded_in_pass.insert(conn.id);
+                            }
                         }
                     }
                 }
@@ -1340,7 +1966,7 @@ impl Spec010BackgroundCoordinator {
             let Some(conn) = connections.iter().find(|c| c.id == binding.connection_id) else {
                 continue;
             };
-            if conn.status != PluginConnectionStatus::Ready {
+            if conn.status != PluginConnectionStatus::Ready || degraded_in_pass.contains(&conn.id) {
                 continue;
             }
             let secrets = repo
@@ -1371,6 +1997,7 @@ impl Spec010BackgroundCoordinator {
                 .await
             {
                 Ok(res) if !res.is_error => {
+                    self.clear_connection_runtime_failure(conn.id);
                     let parsed = parse_mcp_call_json_content(&res);
                     let raw_val = parsed
                         .get("messages")
@@ -1391,9 +2018,40 @@ impl Spec010BackgroundCoordinator {
                         }
                     }
                 }
-                Ok(_) => {}
+                Ok(res) => {
+                    let err_text =
+                        extract_mcp_error_text(&res, "External inbound poll returned an error");
+                    let safe_err = redact_with_connection_secrets(&err_text, &secrets);
+                    warn!(connection_id = %binding.connection_id, error = %safe_err, "External inbound poll_tool returned error result");
+                    if self
+                        .record_connection_runtime_failure(
+                            conn,
+                            &secrets,
+                            "plugin_tool_error",
+                            &err_text,
+                            false,
+                        )
+                        .await
+                    {
+                        degraded_in_pass.insert(conn.id);
+                    }
+                }
                 Err(err) => {
-                    warn!(connection_id = %binding.connection_id, error = ?err, "External inbound poll_tool call failed");
+                    let core_err = err.to_core_error();
+                    let safe_err = redact_with_connection_secrets(core_err.message(), &secrets);
+                    warn!(connection_id = %binding.connection_id, code = %core_err.code(), error = %safe_err, "External inbound poll_tool call failed");
+                    if self
+                        .record_connection_runtime_failure(
+                            conn,
+                            &secrets,
+                            core_err.code(),
+                            core_err.message(),
+                            matches!(core_err, CoreError::Unauthorized { .. }),
+                        )
+                        .await
+                    {
+                        degraded_in_pass.insert(conn.id);
+                    }
                 }
             }
         }
@@ -2290,215 +2948,235 @@ impl DbPluginToolBridge {
             .await
             .unwrap_or_else(|_| json!({}));
 
-        let exec_res: Result<String, CoreError> = if let Some(spec) = conn
-            .config
-            .get("openapiSpec")
-            .and_then(|v| serde_json::from_value::<OpenApiParsedSpec>(v.clone()).ok())
-        {
-            let auth_cfg: OpenApiAuthConfig =
-                serde_json::from_value(secrets).unwrap_or(OpenApiAuthConfig::None);
-            let allow_priv = conn
+        let exec_res: Result<String, CoreError> = async {
+            if let Some(spec) = conn
                 .config
-                .get("allowPrivateEndpoint")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let exec = OpenApiExecutor::new(spec, None, auth_cfg, allow_priv)?;
-            let res = exec.execute(tool_name, &forwarded_args).await?;
-            Ok(json!({ "status": res.status, "body": res.body }).to_string())
-        } else if conn.config.get("managedProvider").and_then(Value::as_str) == Some("pipedream") {
-            let client_id = conn
-                .config
-                .get("clientId")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let project_id = conn
-                .config
-                .get("projectId")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let app_slug = conn
-                .config
-                .get("appSlug")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let client_secret = secrets
-                .get("clientSecret")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let cfg = PipedreamConfig {
-                client_id,
-                client_secret,
-                project_id,
-                environment: conn
-                    .config
-                    .get("environment")
-                    .and_then(Value::as_str)
-                    .unwrap_or("production")
-                    .to_owned(),
-                api_base_url: conn
-                    .config
-                    .get("apiBaseUrl")
-                    .and_then(Value::as_str)
-                    .unwrap_or(PIPEDREAM_DEFAULT_API_BASE)
-                    .to_owned(),
-                remote_mcp_url: conn
-                    .config
-                    .get("remoteMcpUrl")
-                    .and_then(Value::as_str)
-                    .unwrap_or(PIPEDREAM_DEFAULT_MCP_URL)
-                    .to_owned(),
-            };
-            let pd = PipedreamConnector::new(cfg)?;
-            let safe_args =
-                botseat_core::chat::degrade_recognized_mcp_tool_args(tool_name, &forwarded_args);
-            let res = pd
-                .call_app_tool(&self.owner_user_id, &app_slug, tool_name, safe_args)
-                .await?;
-            Ok(res.content.to_string())
-        } else if conn.config.get("managedProvider").and_then(Value::as_str) == Some("composio") {
-            let mode = match conn.config.get("mode").and_then(Value::as_str) {
-                Some("managed_catalog") => ComposioMode::ManagedCatalog,
-                _ => ComposioMode::PersonalMcp,
-            };
-            let api_key = secrets
-                .get("apiKey")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let cfg = ComposioConfig {
-                mode,
-                api_key,
-                mcp_url: conn
-                    .config
-                    .get("mcpUrl")
-                    .and_then(Value::as_str)
-                    .unwrap_or(COMPOSIO_PERSONAL_MCP_URL)
-                    .to_owned(),
-                api_base_url: conn
-                    .config
-                    .get("apiBaseUrl")
-                    .and_then(Value::as_str)
-                    .unwrap_or(COMPOSIO_DEFAULT_API_BASE)
-                    .to_owned(),
-            };
-            let comp = ComposioConnector::new(cfg)?;
-            let safe_args =
-                botseat_core::chat::degrade_recognized_mcp_tool_args(tool_name, &forwarded_args);
-            let res = comp
-                .execute_action(&self.owner_user_id, tool_name, safe_args)
-                .await?;
-            Ok(res.content.to_string())
-        } else if let Some(transport) = resolve_supervised_connector_transport(
-            &self.connector_supervisor,
-            &repo,
-            &conn,
-            conn_def.as_ref(),
-            manifest.as_ref(),
-            &secrets,
-            self.space_type != SpaceType::Enterprise,
-            if matches!(tool_name, "send_file" | "backfill_history") {
-                std::time::Duration::from_secs(130)
-            } else {
-                std::time::Duration::from_secs(50)
-            },
-        )
-        .await?
-        {
-            match transport
-                .call_tool(tool_name, forwarded_args.clone())
-                .await
-                .map_err(|e| e.to_core_error())
+                .get("openapiSpec")
+                .and_then(|v| serde_json::from_value::<OpenApiParsedSpec>(v.clone()).ok())
             {
-                Ok(res) if res.is_error => {
-                    let parsed = parse_mcp_call_json_content(&res);
-                    let err_text = res
-                        .content
-                        .as_array()
-                        .and_then(|a| a.first())
-                        .and_then(|i| i.get("text"))
+                let auth_cfg: OpenApiAuthConfig =
+                    serde_json::from_value(secrets.clone()).unwrap_or(OpenApiAuthConfig::None);
+                let allow_priv = conn
+                    .config
+                    .get("allowPrivateEndpoint")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let exec = OpenApiExecutor::new(spec, None, auth_cfg, allow_priv)?;
+                let res = exec.execute(tool_name, &forwarded_args).await?;
+                Ok(json!({ "status": res.status, "body": res.body }).to_string())
+            } else if conn.config.get("managedProvider").and_then(Value::as_str) == Some("pipedream")
+            {
+                let client_id = conn
+                    .config
+                    .get("clientId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let project_id = conn
+                    .config
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let app_slug = conn
+                    .config
+                    .get("appSlug")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let client_secret = secrets
+                    .get("clientSecret")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let cfg = PipedreamConfig {
+                    client_id,
+                    client_secret,
+                    project_id,
+                    environment: conn
+                        .config
+                        .get("environment")
                         .and_then(Value::as_str)
-                        .unwrap_or("Persistent connector tool returned an error");
-                    if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
-                        && (parsed.get("sessionExpired").and_then(Value::as_bool) == Some(true)
-                            || botseat_plugins::connectors::slack::is_slack_session_expired_message(
-                                err_text,
-                            ))
-                    {
-                        let reason = parsed
-                            .get("reason")
-                            .or_else(|| parsed.get("errorCode"))
-                            .and_then(Value::as_str)
-                            .unwrap_or(err_text);
-                        mark_worker_slack_connection_expired(
-                            &self.pool,
-                            &self.connector_supervisor,
-                            self.wakeup.as_ref(),
-                            conn.id,
-                            reason,
-                        )
-                        .await;
-                        return Err(CoreError::unauthorized("slack_session_expired", err_text));
-                    }
-                    Err(CoreError::unavailable("plugin_tool_error", err_text))
-                }
-                Ok(res) => Ok(res.content.to_string()),
-                Err(err) => Err(err),
-            }
-        } else if let Some(client) = build_http_mcp_client_for_connection(
-            &conn,
-            conn_def.as_ref(),
-            manifest.as_ref(),
-            &secrets,
-        )? {
-            let safe_args =
-                botseat_core::chat::degrade_recognized_mcp_tool_args(tool_name, &forwarded_args);
-            let res = client
-                .call_tool(tool_name, safe_args)
-                .await
-                .map_err(|e| e.to_core_error())?;
-            Ok(res.content.to_string())
-        } else if let Some(client) = build_worker_stdio_client(
-            &self.connector_supervisor,
-            &repo,
-            &conn,
-            conn_def.as_ref(),
-            &secrets,
-            DEFAULT_HTTP_MCP_TIMEOUT,
-        )
-        .await?
-        {
-            let safe_args =
-                botseat_core::chat::degrade_recognized_mcp_tool_args(tool_name, &forwarded_args);
-            let res = client
-                .call_tool(tool_name, safe_args)
-                .await
-                .map_err(|e| e.to_core_error())?;
-            Ok(res.content.to_string())
-        } else {
-            let empty = json!({});
-            let raw_values = conn.config.get("values").unwrap_or(&empty);
-            let enriched_values = inject_db_peers_into_values(
-                &self.pool,
-                conn.id,
-                &conn.plugin_key,
-                tool_name,
-                raw_values,
-            )
-            .await?;
-            let out = dispatch_builtin_connector_tool(
-                &conn.plugin_key,
-                tool_name,
-                &forwarded_args,
-                &enriched_values,
+                        .unwrap_or("production")
+                        .to_owned(),
+                    api_base_url: conn
+                        .config
+                        .get("apiBaseUrl")
+                        .and_then(Value::as_str)
+                        .unwrap_or(PIPEDREAM_DEFAULT_API_BASE)
+                        .to_owned(),
+                    remote_mcp_url: conn
+                        .config
+                        .get("remoteMcpUrl")
+                        .and_then(Value::as_str)
+                        .unwrap_or(PIPEDREAM_DEFAULT_MCP_URL)
+                        .to_owned(),
+                };
+                let pd = PipedreamConnector::new(cfg)?;
+                let safe_args = botseat_core::chat::degrade_recognized_mcp_tool_args(
+                    tool_name,
+                    &forwarded_args,
+                );
+                let res = pd
+                    .call_app_tool(&self.owner_user_id, &app_slug, tool_name, safe_args)
+                    .await?;
+                Ok(res.content.to_string())
+            } else if conn.config.get("managedProvider").and_then(Value::as_str) == Some("composio")
+            {
+                let mode = match conn.config.get("mode").and_then(Value::as_str) {
+                    Some("managed_catalog") => ComposioMode::ManagedCatalog,
+                    _ => ComposioMode::PersonalMcp,
+                };
+                let api_key = secrets
+                    .get("apiKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let cfg = ComposioConfig {
+                    mode,
+                    api_key,
+                    mcp_url: conn
+                        .config
+                        .get("mcpUrl")
+                        .and_then(Value::as_str)
+                        .unwrap_or(COMPOSIO_PERSONAL_MCP_URL)
+                        .to_owned(),
+                    api_base_url: conn
+                        .config
+                        .get("apiBaseUrl")
+                        .and_then(Value::as_str)
+                        .unwrap_or(COMPOSIO_DEFAULT_API_BASE)
+                        .to_owned(),
+                };
+                let comp = ComposioConnector::new(cfg)?;
+                let safe_args = botseat_core::chat::degrade_recognized_mcp_tool_args(
+                    tool_name,
+                    &forwarded_args,
+                );
+                let res = comp
+                    .execute_action(&self.owner_user_id, tool_name, safe_args)
+                    .await?;
+                Ok(res.content.to_string())
+            } else if let Some(transport) = resolve_supervised_connector_transport(
+                &self.connector_supervisor,
+                &repo,
+                &conn,
+                conn_def.as_ref(),
+                manifest.as_ref(),
                 &secrets,
+                self.space_type != SpaceType::Enterprise,
+                if matches!(tool_name, "send_file" | "backfill_history") {
+                    std::time::Duration::from_secs(130)
+                } else {
+                    std::time::Duration::from_secs(50)
+                },
             )
-            .await?;
-            Ok(out.to_string())
-        };
+            .await?
+            {
+                match transport
+                    .call_tool(tool_name, forwarded_args.clone())
+                    .await
+                    .map_err(|e| e.to_core_error())
+                {
+                    Ok(res) if res.is_error => {
+                        let parsed = parse_mcp_call_json_content(&res);
+                        let err_text = extract_mcp_error_text(
+                            &res,
+                            "Persistent connector tool returned an error",
+                        );
+                        if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+                            && (parsed.get("sessionExpired").and_then(Value::as_bool) == Some(true)
+                                || botseat_plugins::connectors::slack::is_slack_session_expired_message(
+                                    &err_text,
+                                ))
+                        {
+                            let reason = parsed
+                                .get("reason")
+                                .or_else(|| parsed.get("errorCode"))
+                                .and_then(Value::as_str)
+                                .unwrap_or(&err_text);
+                            mark_worker_slack_connection_expired(
+                                &self.pool,
+                                &self.connector_supervisor,
+                                self.wakeup.as_ref(),
+                                conn.id,
+                                reason,
+                            )
+                            .await;
+                            return Err(CoreError::unauthorized("slack_session_expired", err_text));
+                        }
+                        Err(CoreError::unavailable("plugin_tool_error", err_text))
+                    }
+                    Ok(res) => Ok(res.content.to_string()),
+                    Err(err) => Err(err),
+                }
+            } else if let Some(client) = build_http_mcp_client_for_connection(
+                &conn,
+                conn_def.as_ref(),
+                manifest.as_ref(),
+                &secrets,
+            )? {
+                let safe_args = botseat_core::chat::degrade_recognized_mcp_tool_args(
+                    tool_name,
+                    &forwarded_args,
+                );
+                let res = client
+                    .call_tool(tool_name, safe_args)
+                    .await
+                    .map_err(|e| e.to_core_error())?;
+                if res.is_error {
+                    let err_text = extract_mcp_error_text(&res, "HTTP MCP tool returned an error");
+                    Err(CoreError::unavailable("plugin_tool_error", err_text))
+                } else {
+                    Ok(res.content.to_string())
+                }
+            } else if let Some(client) = build_worker_stdio_client(
+                &self.connector_supervisor,
+                &repo,
+                &conn,
+                conn_def.as_ref(),
+                &secrets,
+                DEFAULT_HTTP_MCP_TIMEOUT,
+            )
+            .await?
+            {
+                let safe_args = botseat_core::chat::degrade_recognized_mcp_tool_args(
+                    tool_name,
+                    &forwarded_args,
+                );
+                let res = client
+                    .call_tool(tool_name, safe_args)
+                    .await
+                    .map_err(|e| e.to_core_error())?;
+                if res.is_error {
+                    let err_text = extract_mcp_error_text(&res, "Stdio MCP tool returned an error");
+                    Err(CoreError::unavailable("plugin_tool_error", err_text))
+                } else {
+                    Ok(res.content.to_string())
+                }
+            } else {
+                let empty = json!({});
+                let raw_values = conn.config.get("values").unwrap_or(&empty);
+                let enriched_values = inject_db_peers_into_values(
+                    &self.pool,
+                    conn.id,
+                    &conn.plugin_key,
+                    tool_name,
+                    raw_values,
+                )
+                .await?;
+                let out = dispatch_builtin_connector_tool(
+                    &conn.plugin_key,
+                    tool_name,
+                    &forwarded_args,
+                    &enriched_values,
+                    &secrets,
+                )
+                .await?;
+                Ok(out.to_string())
+            }
+        }
+        .await;
 
         let elapsed_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
         match exec_res {
@@ -2522,6 +3200,25 @@ impl DbPluginToolBridge {
                     .await
                 {
                     warn!(call_id, error = %fin_err, "Failed finalizing failed Bot plugin invocation");
+                }
+                if let Some(RuntimeFailureDisposition::ImmediateNeedsAuth(reason)) =
+                    classify_runtime_connection_failure(
+                        &conn.plugin_key,
+                        err.code(),
+                        err.message(),
+                        matches!(err, CoreError::Unauthorized { .. }),
+                    )
+                {
+                    mark_connection_runtime_degraded(
+                        &self.pool,
+                        &self.connector_supervisor,
+                        self.wakeup.as_ref(),
+                        &conn,
+                        &secrets,
+                        PluginConnectionStatus::NeedsAuth,
+                        &reason,
+                    )
+                    .await;
                 }
                 Err(err)
             }
@@ -3449,4 +4146,126 @@ fn resolve_connection_raw_tools(conn: &PluginConnection) -> Vec<DiscoveredMcpToo
         .get("tool_snapshot")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod runtime_status_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_auth_and_persistent_transport_failures() {
+        assert!(matches!(
+            classify_runtime_connection_failure(
+                "email",
+                "missing_email_password",
+                "Enter the mailbox password or app password",
+                false
+            ),
+            Some(RuntimeFailureDisposition::ImmediateNeedsAuth(_))
+        ));
+        assert!(matches!(
+            classify_runtime_connection_failure(
+                "wechat",
+                "wechat_session_expired",
+                "WeChat iLink session expired (-14); re-link required",
+                true
+            ),
+            Some(RuntimeFailureDisposition::ImmediateNeedsAuth(_))
+        ));
+        assert!(matches!(
+            classify_runtime_connection_failure(
+                "notion",
+                "mcp_transport_error",
+                "HTTP 401 Unauthorized from https://mcp.notion.com/mcp",
+                false
+            ),
+            Some(RuntimeFailureDisposition::ImmediateNeedsAuth(_))
+        ));
+        assert!(matches!(
+            classify_runtime_connection_failure(
+                "wechat",
+                "mcp_transport_error",
+                "Persistent connector process exited",
+                false
+            ),
+            Some(RuntimeFailureDisposition::ConsecutiveError(_))
+        ));
+        assert!(matches!(
+            classify_runtime_connection_failure(
+                "email",
+                "plugin_event_batch_invalid",
+                "Plugin event poll returned an invalid batch: invalid type: map, expected a sequence",
+                false
+            ),
+            Some(RuntimeFailureDisposition::ConsecutiveError(_))
+        ));
+        // Ordinary business/validation errors AND downstream 401 inside generic `plugin_tool_error`
+        // (e.g. a coding host running a curl command that got 401) must NOT degrade connection status.
+        assert_eq!(
+            classify_runtime_connection_failure(
+                "notion",
+                "plugin_tool_error",
+                "Page not found: invalid page_id",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            classify_runtime_connection_failure(
+                "dsh-web",
+                "plugin_tool_error",
+                "curl failed with HTTP 401 Unauthorized on downstream endpoint",
+                false
+            ),
+            None
+        );
+        // Wrapped BuiltinConnectorTransport inner error codes are recovered cleanly.
+        assert!(matches!(
+            classify_runtime_connection_failure(
+                "home-assistant",
+                "mcp_transport_error",
+                "ha_unauthorized: Home Assistant token rejected",
+                false
+            ),
+            Some(RuntimeFailureDisposition::ImmediateNeedsAuth(_))
+        ));
+    }
+
+    #[test]
+    fn resolves_worker_bearer_token_across_native_and_legacy_shapes() {
+        assert_eq!(
+            resolve_worker_bearer_token(&json!({"token": "tok-1"})),
+            Some("tok-1")
+        );
+        assert_eq!(
+            resolve_worker_bearer_token(&json!({"token": "", "bearerToken": "tok-2"})),
+            Some("tok-2")
+        );
+        assert_eq!(
+            resolve_worker_bearer_token(&json!({"token": null, "values": {"token": "tok-3"}})),
+            Some("tok-3")
+        );
+        assert_eq!(
+            resolve_worker_bearer_token(
+                &json!({"oauth": {"accessToken": "", "tokens": {"access_token": "tok-4"}}})
+            ),
+            Some("tok-4")
+        );
+        // Redaction must mask real tokens while leaving benign OAuth metadata intact.
+        let sec = json!({
+            "access_token": "secret-access-token-xyz",
+            "oauth": {
+                "token_type": "bearer",
+                "scope": "read",
+                "issuer": "https://mcp.notion.com"
+            }
+        });
+        let redacted = redact_with_connection_secrets(
+            "HTTP 401 bearer token secret-access-token-xyz rejected by https://mcp.notion.com",
+            &sec,
+        );
+        assert!(!redacted.contains("secret-access-token-xyz"));
+        assert!(redacted.contains("bearer"));
+        assert!(redacted.contains("https://mcp.notion.com"));
+    }
 }

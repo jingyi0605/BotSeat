@@ -2517,3 +2517,330 @@ async fn spec010_2_home_assistant_bridge_event_wakes_owner_routine_only() {
     assert!(text.contains("binary_sensor.front_door"), "got: {text}");
     assert!(text.contains("ha.state_changed"), "got: {text}");
 }
+
+#[tokio::test]
+async fn http_mcp_auto_discovers_missing_tool_snapshot_and_degrades_on_auth_or_repeated_errors() {
+    use botseat_core::enums::PluginInstallationStatus;
+    use botseat_core::models::PluginInstallation;
+    use botseat_worker::plugins::Spec010BackgroundCoordinator;
+
+    let pool = isolated_pg_pool().await;
+    let repo = Spec010PluginRepo::new(pool.clone());
+    let auth_secret = b"test-worker-runtime-status-secret-32";
+
+    // Spin up a local mock HTTP MCP server:
+    // - `/ok` responds to initialize + tools/list
+    // - `/unauth` responds with HTTP 401
+    // - `/bad-poll` returns an invalid event batch map (triggers plugin_event_batch_invalid)
+    let app = axum::Router::new()
+        .route(
+            "/ok",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                let id = body.get("id").cloned().unwrap_or(json!(1));
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "mock-notion", "version": "1.0.0" }
+                    }),
+                    "tools/list" => json!({
+                        "tools": [{
+                            "name": "notion_search",
+                            "description": "Search Notion pages",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        }]
+                    }),
+                    _ => json!({}),
+                };
+                axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            }),
+        )
+        .route(
+            "/unauth",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({ "error": "invalid_token: ghp_expired_secret_99" })),
+                )
+            }),
+        )
+        .route(
+            "/empty-tools",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                let id = body.get("id").cloned().unwrap_or(json!(1));
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "mock-empty", "version": "1.0.0" }
+                    }),
+                    "tools/list" => json!({ "tools": [] }),
+                    _ => json!({}),
+                };
+                axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            }),
+        )
+        .route(
+            "/bad-poll",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                let id = body.get("id").cloned().unwrap_or(json!(1));
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "mock-bad-poll", "version": "1.0.0" }
+                    }),
+                    "tools/call" => json!({
+                        "content": [{ "type": "text", "text": "{\"events\":{\"not\":\"a_sequence\"}}" }]
+                    }),
+                    _ => json!({}),
+                };
+                axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // 1. Ready HTTP MCP connection without `tool_snapshot` -> auto-discovers tools!
+    let ok_conn_id = new_uuid_v7();
+    let ok_conn = PluginConnection {
+        id: ok_conn_id,
+        plugin_key: "notion".to_owned(),
+        account_label: "Notion Auto Discover".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({ "url": format!("http://{addr}/ok"), "values": {} }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    repo.insert_connection(&ok_conn).await.unwrap();
+    repo.set_connection_secrets(
+        ok_conn_id,
+        auth_secret,
+        &json!({ "access_token": "ntn_live" }),
+    )
+    .await
+    .unwrap();
+
+    // 2. Ready HTTP MCP connection whose token returns 401 -> immediately degraded to `needs_auth`!
+    let unauth_conn_id = new_uuid_v7();
+    let unauth_conn = PluginConnection {
+        id: unauth_conn_id,
+        plugin_key: "github".to_owned(),
+        account_label: "GitHub Expired".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({ "url": format!("http://{addr}/unauth"), "values": {} }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    repo.insert_connection(&unauth_conn).await.unwrap();
+    repo.set_connection_secrets(
+        unauth_conn_id,
+        auth_secret,
+        &json!({ "token": "ghp_expired_secret_99" }),
+    )
+    .await
+    .unwrap();
+
+    // 3. Ready event-polling plugin returning malformed batch -> degrades to `error` on 3rd failure!
+    let bad_plugin_key = format!("bad-poll-{}", new_uuid_v7().simple());
+    repo.upsert_installation(&PluginInstallation {
+        id: new_uuid_v7(),
+        plugin_key: bad_plugin_key.clone(),
+        version: "1.0.0".to_owned(),
+        source_id: None,
+        status: PluginInstallationStatus::Installed,
+        manifest: json!({
+            "schemaVersion": 1,
+            "key": bad_plugin_key,
+            "version": "1.0.0",
+            "name": { "en": "Bad Poller" },
+            "description": { "en": "Test" },
+            "components": ["mcp"],
+            "connections": [{
+                "id": "default",
+                "transport": "http",
+                "auth": "none",
+                "endpoint": format!("http://{addr}/bad-poll"),
+                "events": {
+                    "source": "plugin",
+                    "pollTool": "poll_events",
+                    "intervalSeconds": 1
+                },
+                "tools": []
+            }]
+        }),
+        install_path: "/tmp/bad-poll".to_owned(),
+        sha256: "abc".to_owned(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+    let bad_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: bad_conn_id,
+        plugin_key: bad_plugin_key.clone(),
+        account_label: "Bad Poll Account".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "url": format!("http://{addr}/bad-poll"),
+            "tool_snapshot": [{ "name": "dummy", "inputSchema": { "type": "object" } }]
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+
+    let coord = Spec010BackgroundCoordinator::new(
+        pool.clone(),
+        "worker-runtime-status-test",
+        auth_secret.to_vec(),
+    )
+    .with_event_poll_interval_enforced(false);
+
+    // Pass 1: ok_conn gets tool_snapshot, unauth_conn becomes needs_auth, bad_conn failure #1 stays ready
+    coord.run_periodic_pass().await.unwrap();
+
+    let ok_after = repo.get_connection(ok_conn_id).await.unwrap().unwrap();
+    assert_eq!(ok_after.status, PluginConnectionStatus::Ready);
+    let snap = ok_after.config["tool_snapshot"].as_array().unwrap();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0]["name"], "notion_search");
+
+    let unauth_after = repo.get_connection(unauth_conn_id).await.unwrap().unwrap();
+    assert_eq!(unauth_after.status, PluginConnectionStatus::NeedsAuth);
+    let unauth_err = unauth_after.last_error.unwrap_or_default();
+    assert!(
+        !unauth_err.contains("ghp_expired_secret_99"),
+        "secret token must be redacted from last_error: {unauth_err}"
+    );
+
+    let bad_after_1 = repo.get_connection(bad_conn_id).await.unwrap().unwrap();
+    assert_eq!(bad_after_1.status, PluginConnectionStatus::Ready);
+
+    // Pass 2 & Pass 3: bad_conn reaches 3 consecutive failures -> transitions to `error`
+    coord.run_periodic_pass().await.unwrap();
+    assert_eq!(
+        repo.get_connection(bad_conn_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        PluginConnectionStatus::Ready
+    );
+    coord.run_periodic_pass().await.unwrap();
+    let bad_after_3 = repo.get_connection(bad_conn_id).await.unwrap().unwrap();
+    assert_eq!(bad_after_3.status, PluginConnectionStatus::Error);
+    assert!(bad_after_3.last_error.is_some());
+
+    // 4. Interactive DbPluginToolBridge::call_tool error paths (`?` inside `async {}`) must BOTH
+    //    finalize `plugin_invocations` as Failed AND degrade the connection on auth/credential errors.
+    let (owner_id, bot_id) = seed_owner_and_bot(&pool).await;
+    let email_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: email_conn_id,
+        plugin_key: "email".to_owned(),
+        account_label: "Broken Email".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": owner_id,
+            "values": {
+                "EMAIL_ADDRESS": "broken@example.com",
+                "IMAP_SERVER": "imap.example.com",
+                "SMTP_SERVER": "smtp.example.com"
+            }
+        }),
+        secrets_enc: None, // Missing EMAIL_PASSWORD
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+    let bridge = DbPluginToolBridge::new(
+        pool.clone(),
+        auth_secret.to_vec(),
+        owner_id.clone(),
+        SpaceType::Personal,
+        None,
+    )
+    .with_bot_id(Some(bot_id));
+    let turn_cfg = AgentTurnConfig {
+        bot_id: bot_id.to_string(),
+        run_id: new_uuid_v7(),
+        ..AgentTurnConfig::default()
+    };
+    let call_id = format!("call-email-missing-pw-{}", new_uuid_v7().simple());
+    let err = bridge
+        .execute_plugin_tool(&call_id, "email:ListEmailInboxes", &json!({}), &turn_cfg)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "missing_email_password");
+
+    // Connection must be degraded to `needs_auth` and invocation must be finalized as `failed`.
+    let email_after = repo.get_connection(email_conn_id).await.unwrap().unwrap();
+    assert_eq!(email_after.status, PluginConnectionStatus::NeedsAuth);
+    let inv_status: String =
+        sqlx::query_scalar("SELECT status FROM plugin_invocations WHERE call_id = $1")
+            .bind(&call_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(inv_status, "failed");
+
+    // 5. 0-tool HTTP MCP server writes `toolSnapshotSyncedAt` and does NOT endlessly re-sync.
+    let empty_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: empty_conn_id,
+        plugin_key: "notion".to_owned(),
+        account_label: "Zero Tools Notion".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({ "url": format!("http://{addr}/empty-tools"), "values": {} }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+    repo.set_connection_secrets(
+        empty_conn_id,
+        auth_secret,
+        &json!({ "access_token": "ntn_empty" }),
+    )
+    .await
+    .unwrap();
+    coord.run_periodic_pass().await.unwrap();
+    let empty_after = repo.get_connection(empty_conn_id).await.unwrap().unwrap();
+    assert_eq!(empty_after.status, PluginConnectionStatus::Ready);
+    assert!(empty_after.config.get("toolSnapshotSyncedAt").is_some());
+}
