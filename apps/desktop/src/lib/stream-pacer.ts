@@ -51,6 +51,15 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+function commonPrefixLength(a: string, b: string, maxLen: number): number {
+  let common = 0;
+  const limit = Math.min(maxLen, a.length, b.length);
+  while (common < limit && a.charCodeAt(common) === b.charCodeAt(common)) {
+    common += 1;
+  }
+  return common;
+}
+
 export class StreamPacer {
   private target: string;
   private shown: number;
@@ -102,12 +111,16 @@ export class StreamPacer {
   /** Replaces the received text (snapshots carry the full text, not a delta). */
   update(text: string, now: number): void {
     if (text === this.target) return;
-    // A rewritten source (truncation, re-render) rewinds to the longest common visible prefix.
+    // A rewritten source (truncation, re-render, or leading-whitespace trim on final persistence)
+    // rewinds only to the longest common visible prefix instead of restarting from 0.
     if (!text.startsWith(this.target.slice(0, this.shown))) {
-      let common = 0;
-      const limit = Math.min(this.shown, text.length);
-      while (common < limit && text.charCodeAt(common) === this.target.charCodeAt(common)) {
-        common += 1;
+      let common = commonPrefixLength(text, this.target, this.shown);
+      if (common === 0) {
+        const trimmedTarget = this.target.trimStart();
+        const leadTrimmed = this.target.length - trimmedTarget.length;
+        if (leadTrimmed > 0 && this.shown > leadTrimmed) {
+          common = commonPrefixLength(text, trimmedTarget, this.shown - leadTrimmed);
+        }
       }
       this.shown = graphemeBoundaryAtOrBefore(text, common);
       this.position = this.shown;
