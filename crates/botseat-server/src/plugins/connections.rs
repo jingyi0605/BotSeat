@@ -803,7 +803,7 @@ pub async fn connect_connection(
             return Err(err);
         }
     }
-    let secrets = repo
+    let mut secrets = repo
         .decrypt_connection_secrets(&conn, &state.config.auth_secret)
         .await
         .unwrap_or_else(|_| json!({}));
@@ -963,7 +963,8 @@ pub async fn connect_connection(
     }
 
     // If HTTP MCP endpoint is configured (explicitly or via built-in manifest endpoint with credentials),
-    // run real initialize + tools/list probe and persist Error/NeedsAuth status on failure.
+    // refresh expired OAuth tokens first, then run real initialize + tools/list probe.
+    refresh_http_oauth_secrets_if_needed(&state, &conn, conn_def.as_ref(), &mut secrets).await;
     if let Some(endpoint) =
         resolve_http_mcp_endpoint(&cfg, conn_def.as_ref(), manifest.as_ref(), &secrets)
     {
@@ -1473,7 +1474,7 @@ pub async fn test_connection(
         .as_ref()
         .and_then(|m| m.connections.first())
         .cloned();
-    let secrets = repo
+    let mut secrets = repo
         .decrypt_connection_secrets(&conn, &state.config.auth_secret)
         .await
         .unwrap_or_else(|_| json!({}));
@@ -1557,7 +1558,10 @@ pub async fn test_connection(
                 .await;
             return Err(ApiError::from(core_err));
         }
-    } else if let Some(endpoint) =
+    } else if {
+        refresh_http_oauth_secrets_if_needed(&state, &conn, conn_def.as_ref(), &mut secrets).await;
+        true
+    } && let Some(endpoint) =
         resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), manifest.as_ref(), &secrets)
     {
         let headers = build_http_mcp_headers(&secrets);
@@ -2188,7 +2192,7 @@ pub async fn invoke_plugin_tool(
     }
 
     let started = Instant::now();
-    let secrets = repo
+    let mut secrets = repo
         .decrypt_connection_secrets(&conn, &state.config.auth_secret)
         .await
         .unwrap_or_else(|err| {
@@ -2301,7 +2305,10 @@ pub async fn invoke_plugin_tool(
             .execute_action(&auth.user_id, &req.tool_name, safe_args)
             .await?;
         Ok(json!({ "content": res.content, "isError": res.is_error }))
-    } else if let Some(endpoint) =
+    } else if {
+        refresh_http_oauth_secrets_if_needed(&state, &conn, conn_def.as_ref(), &mut secrets).await;
+        true
+    } && let Some(endpoint) =
         resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), manifest.as_ref(), &secrets)
     {
         let headers = build_http_mcp_headers(&secrets);
@@ -2722,7 +2729,7 @@ pub async fn test_notification_subscription(
         .as_ref()
         .and_then(|m| m.connections.first())
         .cloned();
-    let secrets = repo
+    let mut secrets = repo
         .decrypt_connection_secrets(&conn, &state.config.auth_secret)
         .await
         .unwrap_or_else(|_| json!({}));
@@ -2759,7 +2766,11 @@ pub async fn test_notification_subscription(
                 .call_tool(&notif_def.deliver_tool, payload)
                 .await
                 .map_err(|e| ApiError::from(e.to_core_error()))?
-        } else if let Some(endpoint) =
+        } else if {
+            refresh_http_oauth_secrets_if_needed(&state, &conn, conn_def.as_ref(), &mut secrets)
+                .await;
+            true
+        } && let Some(endpoint) =
             resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), manifest.as_ref(), &secrets)
         {
             let headers = build_http_mcp_headers(&secrets);
@@ -2868,7 +2879,37 @@ fn resolve_bearer_token(secrets: &Value) -> Option<&str> {
     .find(|s| !s.is_empty())
 }
 
-fn build_http_mcp_headers(secrets: &Value) -> BTreeMap<String, String> {
+/// Best-effort refresh of expiring OAuth 2.1 access tokens for HTTP MCP connections
+/// (e.g. Notion) before building outbound `Authorization: Bearer ...` headers.
+async fn refresh_http_oauth_secrets_if_needed(
+    state: &AppState,
+    conn: &PluginConnection,
+    conn_def: Option<&PluginConnectorDef>,
+    secrets: &mut Value,
+) {
+    let is_http_oauth = conn_def
+        .is_some_and(|d| d.transport == ConnectorTransport::Http && d.auth == ConnectorAuth::Oauth);
+    let has_token_endpoint = conn
+        .config
+        .get("oauthMeta")
+        .and_then(|m| m.get("tokenEndpoint"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !is_http_oauth || !has_token_endpoint {
+        return;
+    }
+    if let Ok(fresh_token) =
+        crate::plugins::oauth_and_device::ensure_fresh_oauth_access_token(state, conn.id).await
+    {
+        secrets["access_token"] = json!(&fresh_token);
+        if let Some(oauth_obj) = secrets.get_mut("oauth").and_then(Value::as_object_mut) {
+            oauth_obj.insert("accessToken".to_owned(), json!(&fresh_token));
+            oauth_obj.insert("access_token".to_owned(), json!(&fresh_token));
+        }
+    }
+}
+
+pub(crate) fn build_http_mcp_headers(secrets: &Value) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::new();
     if let Some(hdrs) = secrets.get("headers").and_then(Value::as_object) {
         for (k, v) in hdrs {
@@ -2929,7 +2970,7 @@ fn redact_json_value(val: Value, secrets: &[&str]) -> Value {
     }
 }
 
-fn resolve_http_mcp_endpoint(
+pub(crate) fn resolve_http_mcp_endpoint(
     cfg: &Value,
     conn_def: Option<&PluginConnectorDef>,
     manifest: Option<&PluginManifest>,
@@ -2977,7 +3018,7 @@ fn resolve_http_mcp_endpoint(
     None
 }
 
-async fn load_plugin_manifest(
+pub(crate) async fn load_plugin_manifest(
     repo: &Spec010PluginRepo,
     plugin_key: &str,
 ) -> Option<PluginManifest> {
