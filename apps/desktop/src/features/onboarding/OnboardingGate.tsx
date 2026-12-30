@@ -6,8 +6,11 @@ import { useAuth } from "../../stores/auth";
 import { useWorkspace } from "../../stores/workspace";
 import { OnboardingFlow } from "./OnboardingFlow";
 
-export function onboardingStorageKey(authScope: string): string {
-  return `botseat:onboarding-done:${authScope}`;
+export function onboardingStorageKey(authScope: string, instanceId?: string | null): string {
+  const normalizedInstance = instanceId?.trim();
+  return normalizedInstance
+    ? `botseat:onboarding-done:${authScope}:instance:${normalizedInstance}`
+    : `botseat:onboarding-done:${authScope}`;
 }
 
 function readDone(key: string): boolean {
@@ -43,23 +46,28 @@ export interface OnboardingGateProps {
 /**
  * First-run setup gate. A live session whose space has no bots yet, or (personal space only)
  * no inference model, gets a short guided setup before the workspace opens. Completion is
- * remembered per account scope so it never reappears for that space.
+ * remembered per account scope (and per enterprise employee instanceId when present) so a
+ * freshly provisioned enterprise employee instance always enters first-run onboarding.
  */
 export function OnboardingGate({ children, ...chrome }: OnboardingGateProps) {
   const { session, api, signOut } = useAuth();
   const { snapshot, loadError, refreshSnapshot, selectBot } = useWorkspace();
-  const storageKey = session ? onboardingStorageKey(session.authScope) : "";
   const eligible = Boolean(session && session.mode === "live" && api);
-  const [decision, setDecision] = useState<Decision>(() =>
-    !eligible || readDone(storageKey) ? { kind: "skip" } : { kind: "checking" },
-  );
+  const enterprise = session?.spaceKind === "enterprise";
+  const instanceId = enterprise ? snapshot?.spaceContext?.instanceId?.trim() || null : null;
+  const storageKey = session ? onboardingStorageKey(session.authScope, instanceId) : "";
+  const [decision, setDecision] = useState<Decision>(() => {
+    if (!eligible) return { kind: "skip" };
+    if (enterprise) return { kind: "checking" };
+    return readDone(storageKey) ? { kind: "skip" } : { kind: "checking" };
+  });
 
   useEffect(() => {
     if (!eligible || !api || !session) {
       setDecision({ kind: "skip" });
       return;
     }
-    if (readDone(storageKey)) {
+    if (!enterprise && readDone(storageKey)) {
       setDecision({ kind: "skip" });
       return;
     }
@@ -71,12 +79,13 @@ export function OnboardingGate({ children, ...chrome }: OnboardingGateProps) {
     }
 
     let cancelled = false;
-    const enterprise = session.spaceKind === "enterprise";
     const needsBot = snapshot.bots.length === 0;
 
     if (enterprise) {
       if (!needsBot) {
         writeDone(storageKey);
+        setDecision({ kind: "skip" });
+      } else if (readDone(storageKey)) {
         setDecision({ kind: "skip" });
       } else {
         setDecision({ kind: "show", existingBotCount: snapshot.bots.length });
@@ -115,7 +124,7 @@ export function OnboardingGate({ children, ...chrome }: OnboardingGateProps) {
     return () => {
       cancelled = true;
     };
-  }, [api, eligible, loadError, session, snapshot, storageKey]);
+  }, [api, eligible, enterprise, loadError, session, snapshot, storageKey]);
 
   if (decision.kind === "checking") {
     return (

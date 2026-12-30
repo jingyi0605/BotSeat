@@ -3147,4 +3147,109 @@ describe("Enterprise unassigned employee instance gate", () => {
       expect(stopHostBridge).toHaveBeenCalledTimes(1);
     }
   });
+
+  it("re-enters onboarding when an enterprise user is assigned a brand-new employee instanceId", async () => {
+    stubWorkspaceStorageAndStream();
+    const serverUrl = "http://10.255.0.83:5179";
+    const enterpriseId = "ent-reprovision";
+    const userId = "mem-jackson";
+    const sessionScope = buildAuthScope({
+      spaceKind: "enterprise",
+      serverUrl,
+      enterpriseId,
+      userId: "session",
+    });
+    const userAuthScope = buildAuthScope({
+      spaceKind: "enterprise",
+      serverUrl,
+      enterpriseId,
+      userId,
+    });
+    // Simulate a user who already completed onboarding on an old employee instance (and legacy key).
+    localStorage.setItem(`botseat:onboarding-done:${userAuthScope}`, "1");
+    localStorage.setItem(`botseat:onboarding-done:${userAuthScope}:instance:inst-old-1`, "1");
+
+    const keyring = new Map<string, string>([[sessionScope, "ent-live-token"]]);
+    const bridge = createFakeBridge({
+      readLastProfile: () => ({
+        serverUrl,
+        connectToEnterprise: true,
+        spaceKind: "enterprise",
+        enterpriseId,
+        enterpriseName: "测试组织",
+        mode: "live",
+        authMode: "required",
+        user: { id: userId, username: "jackson" },
+      }),
+      async readAuthToken(scope) {
+        return keyring.get(scope) ?? null;
+      },
+      async writeAuthToken(scope, token) {
+        keyring.set(scope, token);
+      },
+      async clearAuthToken(scope) {
+        keyring.delete(scope);
+      },
+    });
+
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => ({
+        mode: "required" as const,
+        serverKind: "enterprise_hub" as const,
+        space: {
+          spaceKind: "enterprise" as const,
+          enterpriseId,
+          enterpriseName: "测试组织",
+        },
+      })),
+      getClientBootstrap: vi.fn(async () => ({
+        cursor: "1",
+        workspace: { userId, username: "jackson", locationEnabled: false },
+        bots: [],
+        channels: [],
+        latestMessages: [],
+        activeRuns: [],
+        channelRounds: [],
+        subagents: [],
+        runtime: {},
+        capabilities: { instance: [], modelSettingsHidden: true },
+        spaceContext: {
+          spaceType: "enterprise" as const,
+          serverKind: "enterprise" as const,
+          enterpriseId,
+          enterpriseName: "测试组织",
+          instanceId: "inst-new-2",
+          policyState: "active" as const,
+        },
+      })),
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      listOutcomes: vi.fn(async () => []),
+      getSettingsWorkspace: vi.fn(async () => null),
+      signOut: vi.fn(async () => {}),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="css-fallback"
+              desktopHost
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    await screen.findByTestId("onboarding-flow", {}, { timeout: 5000 });
+    expect(screen.getByText("创建第一个机器人")).toBeInTheDocument();
+  });
 });

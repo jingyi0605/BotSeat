@@ -4,7 +4,7 @@ import { BotAvatar } from "../components/brand";
 import { decodeRobot, robotLook } from "../components/brand/robotLooks";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import { TooltipProvider } from "../components/ui";
-import { OnboardingFlow } from "../features/onboarding";
+import { OnboardingFlow, onboardingStorageKey } from "../features/onboarding";
 import type { WorkspaceApi } from "../lib/api-client";
 import { hostBridge, type PluginOAuthCallbackEvent } from "../lib/host-bridge";
 
@@ -690,5 +690,17 @@ describe("First-run onboarding", () => {
     expect(screen.queryByText("配置 AI 服务")).not.toBeInTheDocument();
     expect(api.getInferenceSettings).not.toHaveBeenCalled();
     expect(api.listInferencePresets).not.toHaveBeenCalled();
+  });
+
+  it("scopes onboardingStorageKey by enterprise instanceId when provided", () => {
+    expect(onboardingStorageKey("enterprise:http://hub:8990:ent-1:u-1")).toBe(
+      "botseat:onboarding-done:enterprise:http://hub:8990:ent-1:u-1",
+    );
+    expect(onboardingStorageKey("enterprise:http://hub:8990:ent-1:u-1", "   ")).toBe(
+      "botseat:onboarding-done:enterprise:http://hub:8990:ent-1:u-1",
+    );
+    expect(onboardingStorageKey("enterprise:http://hub:8990:ent-1:u-1", "inst-new-1")).toBe(
+      "botseat:onboarding-done:enterprise:http://hub:8990:ent-1:u-1:instance:inst-new-1",
+    );
   });
 });
