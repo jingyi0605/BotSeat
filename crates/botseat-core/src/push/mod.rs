@@ -2,6 +2,7 @@
 
 pub mod envelope;
 pub mod relay;
+pub mod route;
 
 pub use envelope::{
     PUSH_ENVELOPE_VERSION, PUSH_MAX_BODY_BYTES, PUSH_MAX_TITLE_BYTES, PUSH_NONCE_LEN,
@@ -13,4 +14,8 @@ pub use relay::{
     PUSH_RELAY_URL_ENV, RELAY_REASON_TERMS_OUTDATED, RelayHealth, RelayPushProvider,
     RelayPushRequest, RelayPushResponse, RelayPushResult, RelayRegisterRequest,
     RelayRegisterResponse, RelayTermsInfo, apns_envelope_payload, fcm_envelope_data,
+};
+pub use route::{
+    PUSH_ROUTE_ENTERPRISE_ADMIN, PUSH_ROUTE_MANAGED_BY_ENTERPRISE, PushRouteSettings,
+    is_official_relay_url, resolve_relay_url,
 };

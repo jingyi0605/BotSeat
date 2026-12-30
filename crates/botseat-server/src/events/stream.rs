@@ -150,7 +150,10 @@ fn visible_to(event: &ProductEvent, user_id: &str) -> bool {
     use botseat_core::event_topics::*;
     !matches!(
         event.topic.as_str(),
-        SETTINGS_TIME_ZONE_UPDATED | SETTINGS_PREFERENCES_UPDATED | NOTIFICATION_PRESENCE_CHANGED
+        SETTINGS_TIME_ZONE_UPDATED
+            | SETTINGS_PREFERENCES_UPDATED
+            | NOTIFICATION_PRESENCE_CHANGED
+            | NOTIFICATION_DELIVER
     ) || event.entity_id.as_deref() == Some(user_id)
 }
 
@@ -224,6 +227,8 @@ struct SseLoopState {
     cursor: i64,
     sent_connected: bool,
     shutdown: CancellationToken,
+    /// `Some(installationId)` restricts the stream to `notification.deliver` events for one device.
+    device_filter: Option<String>,
     _session_guard: Option<LiveSessionStreamGuard>,
 }
 
@@ -238,6 +243,64 @@ pub async fn stream_events(
     Query(query): Query<EventStreamQuery>,
 ) -> ApiResult<Response> {
     let cursor = parse_cursor(query.after.as_deref(), &headers)?;
+    Ok(sse_response(state, auth, cursor, None))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationStreamQuery {
+    pub installation_id: String,
+    pub cursor: Option<String>,
+}
+
+/// `GET /api/notification-stream?installationId=&cursor=` — SSE of `notification.deliver`
+/// events for one `local_stream` device (Spec 014.1). Without a cursor the stream starts at
+/// the current head so old notifications are not replayed.
+pub async fn stream_notifications(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
+    Query(query): Query<NotificationStreamQuery>,
+) -> ApiResult<Response> {
+    let installation_id = query.installation_id.trim().to_owned();
+    if installation_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "installationId is required",
+        ));
+    }
+    let has_cursor = query
+        .cursor
+        .as_deref()
+        .is_some_and(|c| !c.trim().is_empty())
+        || headers.contains_key("last-event-id");
+    let cursor = if has_cursor {
+        parse_cursor(query.cursor.as_deref(), &headers)?
+    } else {
+        sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(sequence), 0) FROM events")
+            .fetch_one(&state.pool)
+            .await?
+    };
+    Ok(sse_response(state, auth, cursor, Some(installation_id)))
+}
+
+fn matches_device_filter(ev: &ProductEvent, user_id: &str, filter: Option<&str>) -> bool {
+    match filter {
+        None => visible_to(ev, user_id),
+        Some(installation_id) => {
+            ev.topic == botseat_core::event_topics::NOTIFICATION_DELIVER
+                && ev.entity_id.as_deref() == Some(user_id)
+                && ev.payload.get("installationId").and_then(Value::as_str) == Some(installation_id)
+        }
+    }
+}
+
+fn sse_response(
+    state: AppState,
+    auth: AuthContext,
+    cursor: i64,
+    device_filter: Option<String>,
+) -> Response {
     let repo = EventLogRepo::new(state.pool.clone());
     let shutdown = state.shutdown.child_token();
     let session_guard = auth
@@ -252,6 +315,7 @@ pub async fn stream_events(
         cursor,
         sent_connected: false,
         shutdown,
+        device_filter,
         _session_guard: session_guard,
     };
 
@@ -305,7 +369,9 @@ pub async fn stream_events(
                     scanned_through,
                 }) => {
                     let full_batch = events.len() == EVENT_BATCH_LIMIT as usize;
-                    events.retain(|ev| visible_to(ev, &ctx.user_id));
+                    events.retain(|ev| {
+                        matches_device_filter(ev, &ctx.user_id, ctx.device_filter.as_deref())
+                    });
                     if !events.is_empty() {
                         let mut buf = String::with_capacity(events.len() * 256);
                         for ev in events {
@@ -365,7 +431,7 @@ pub async fn stream_events(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     // Ensure Content-Length is not set for chunked streaming
     resp.headers_mut().remove(header::CONTENT_LENGTH);
-    Ok(resp)
+    resp
 }
 
 fn format_sse_product_frame(ev: &WireProductEvent) -> String {
@@ -376,6 +442,41 @@ fn format_sse_product_frame(ev: &WireProductEvent) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_stream_filter_only_matches_own_device() {
+        let ev = |topic: &str, entity: &str, install: &str| ProductEvent {
+            sequence: 1,
+            topic: topic.to_owned(),
+            entity_id: Some(entity.to_owned()),
+            payload: json!({ "installationId": install }),
+            created_at: Utc::now(),
+        };
+        let deliver = botseat_core::event_topics::NOTIFICATION_DELIVER;
+        assert!(matches_device_filter(
+            &ev(deliver, "u1", "d1"),
+            "u1",
+            Some("d1")
+        ));
+        assert!(!matches_device_filter(
+            &ev(deliver, "u1", "d2"),
+            "u1",
+            Some("d1")
+        ));
+        assert!(!matches_device_filter(
+            &ev(deliver, "u2", "d1"),
+            "u1",
+            Some("d1")
+        ));
+        assert!(!matches_device_filter(
+            &ev("channel.message.created", "u1", "d1"),
+            "u1",
+            Some("d1")
+        ));
+        // Generic stream: notification.deliver only visible to its user.
+        assert!(matches_device_filter(&ev(deliver, "u1", "d1"), "u1", None));
+        assert!(!matches_device_filter(&ev(deliver, "u2", "d1"), "u1", None));
+    }
 
     #[test]
     fn parses_valid_and_rejects_invalid_cursor_and_wait_ms() {

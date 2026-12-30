@@ -231,6 +231,10 @@ pub fn process_system_setting_secrets(
                 reencrypted += process_jsonb_secret_slot(root, key, source_secret, target_secret)?;
             }
         }
+        "push_route" => {
+            reencrypted +=
+                process_jsonb_secret_slot(root, "instanceTokenEnc", source_secret, target_secret)?;
+        }
         "web_tool_providers" => {
             for (_k, v) in root.iter_mut() {
                 if let Some(entry) = v.as_object_mut() {

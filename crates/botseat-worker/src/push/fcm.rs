@@ -59,6 +59,8 @@ pub struct FcmNotification {
     pub badge: i64,
     pub silent_badge_sync: bool,
     pub data: Value,
+    /// Encrypted envelope data map; when set the message is data-only and high priority.
+    pub encrypted_data: Option<std::collections::BTreeMap<String, String>>,
 }
 
 struct CachedAccessToken {
@@ -235,6 +237,15 @@ impl FcmClient {
 
 /// Build an FCM HTTP v1 `messages:send` JSON payload (converting all `data` entries to strings).
 pub fn build_fcm_v1_payload(notif: &FcmNotification) -> Value {
+    if let Some(data) = &notif.encrypted_data {
+        return json!({
+            "message": {
+                "token": notif.device_token,
+                "data": data,
+                "android": { "priority": "HIGH", "ttl": "86400s" },
+            }
+        });
+    }
     let mut data_map = serde_json::Map::new();
     data_map.insert(
         "badge".to_owned(),
@@ -306,6 +317,7 @@ mod tests {
             badge: 4,
             silent_badge_sync: false,
             data: json!({"channelId": "ch-1", "count": 2}),
+            encrypted_data: None,
         });
         assert_eq!(payload["message"]["token"], "CaseSensitiveFcmToken_AbC123");
         assert_eq!(payload["message"]["notification"]["title"], "Hello");
@@ -320,6 +332,7 @@ mod tests {
             badge: 0,
             silent_badge_sync: true,
             data: json!({}),
+            encrypted_data: None,
         });
         assert!(silent["message"].get("notification").is_none());
         assert_eq!(silent["message"]["android"]["priority"], "NORMAL");

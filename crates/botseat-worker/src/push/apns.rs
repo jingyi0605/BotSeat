@@ -81,6 +81,8 @@ pub struct ApnsNotification {
     pub badge: i64,
     pub silent_badge_sync: bool,
     pub extra: Value,
+    /// Complete pre-built payload (encrypted envelope); overrides title/body/extra when set.
+    pub encrypted_payload: Option<Value>,
 }
 
 struct CachedJwt {
@@ -239,6 +241,9 @@ pub fn is_permanent_apns_error(status: u16, reason: &str) -> bool {
 /// Build APNs JSON payload strictly guaranteed to fit within `APNS_MAX_PAYLOAD_BYTES` (4096 bytes),
 /// truncating alert body or falling back to a minimal safe summary if oversized.
 pub fn build_apns_payload_bytes(notif: &ApnsNotification) -> Vec<u8> {
+    if let Some(payload) = &notif.encrypted_payload {
+        return serde_json::to_vec(payload).unwrap_or_default();
+    }
     let mut root = match &notif.extra {
         Value::Object(map) => Value::Object(map.clone()),
         _ => json!({}),
@@ -374,6 +379,7 @@ mod tests {
             badge: 3,
             silent_badge_sync: false,
             extra: json!({"channelId": "c1"}),
+            encrypted_payload: None,
         });
         assert!(bytes.len() <= APNS_MAX_PAYLOAD_BYTES);
         let parsed: Value = serde_json::from_slice(&bytes).unwrap();

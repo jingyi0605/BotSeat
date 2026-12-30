@@ -3,6 +3,8 @@
 pub mod apns;
 pub mod dispatcher;
 pub mod fcm;
+pub mod relay;
+pub mod unifiedpush;
 
 use base64::Engine as _;
 use botseat_core::enums::PushPlatform;
@@ -13,6 +15,8 @@ use thiserror::Error;
 pub use apns::{ApnsClient, ApnsConfig, ApnsEnvironment};
 pub use dispatcher::{DrainReport, PushNotificationDispatcher};
 pub use fcm::{FcmClient, FcmConfig};
+pub use relay::{RelayClient, RelayError};
+pub use unifiedpush::UnifiedPushClient;
 
 /// Maximum APNs JSON payload size in bytes enforced by Apple Push Notification service.
 pub const APNS_MAX_PAYLOAD_BYTES: usize = 4096;
@@ -34,6 +38,9 @@ pub enum PushError {
 
     #[error("transient push transport error: {0}")]
     Transient(String),
+
+    #[error("push permanently rejected: {0}")]
+    Rejected(String),
 }
 
 impl PushError {
