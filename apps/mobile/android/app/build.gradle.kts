@@ -154,8 +154,27 @@ kotlin {
     }
 }
 
+// security-crypto ships the full `tink`; Firebase/Play services pull `tink-android` with the same classes.
+configurations.configureEach {
+    exclude(group = "com.google.crypto.tink", module = "tink-android")
+}
+
 dependencies {
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation(platform("com.google.firebase:firebase-bom:35.3.0"))
+    implementation("com.google.firebase:firebase-messaging")
+    implementation("com.google.android.gms:play-services-base:18.5.0")
+    implementation("org.unifiedpush.android:connector:3.3.6")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20250517")
+}
+
+// FCM is optional: the Google services plugin is applied only when the publisher supplies
+// `google-services.json` (copied in by scripts/mobile/build-android-apk.sh from
+// BOTSEAT_GOOGLE_SERVICES_JSON, never committed). Without it the build succeeds and FCM is unavailable.
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
 }
 
 flutter {

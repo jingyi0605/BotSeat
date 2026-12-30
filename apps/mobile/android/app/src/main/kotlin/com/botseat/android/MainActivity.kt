@@ -316,6 +316,11 @@ class MainActivity : FlutterActivity() {
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
+            com.botseat.android.push.PushChannelBridge.CHANNEL,
+        ).setMethodCallHandler(com.botseat.android.push.PushChannelBridge(this))
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
             VideoThumbnailBridge.CHANNEL,
         ).setMethodCallHandler(VideoThumbnailBridge(applicationContext))
 

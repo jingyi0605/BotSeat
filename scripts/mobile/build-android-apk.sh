@@ -54,6 +54,17 @@ cd "$MOBILE_DIR"
 if [[ "$CLEAN" -eq 1 ]]; then
   rm -rf build
 fi
+
+# Optional FCM: copy google-services.json from $BOTSEAT_GOOGLE_SERVICES_JSON for this build only and
+# remove it afterwards (never committed). Without it the APK still builds, FCM is simply unavailable.
+GOOGLE_SERVICES_DST="$MOBILE_DIR/android/app/google-services.json"
+if [[ -n "${BOTSEAT_GOOGLE_SERVICES_JSON:-}" ]]; then
+  [[ -f "$BOTSEAT_GOOGLE_SERVICES_JSON" ]] || { echo "BOTSEAT_GOOGLE_SERVICES_JSON not found: $BOTSEAT_GOOGLE_SERVICES_JSON" >&2; exit 1; }
+  cp "$BOTSEAT_GOOGLE_SERVICES_JSON" "$GOOGLE_SERVICES_DST"
+  trap 'rm -f "$GOOGLE_SERVICES_DST"' EXIT
+else
+  echo "[build-android-apk] BOTSEAT_GOOGLE_SERVICES_JSON not set: building without FCM"
+fi
 PLATFORM_CSV="$(IFS=,; echo "${PLATFORMS[*]}")"
 flutter build apk --debug --target-platform "$PLATFORM_CSV" --no-track-widget-creation
 
