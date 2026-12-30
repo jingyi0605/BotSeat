@@ -54,6 +54,28 @@ export function formatIdleGapTimestamp(
   return `${datePart} ${timePart}`;
 }
 
+export function formatMessageTime(createdAt: string, locale: string): string {
+  const date = new Date(createdAt);
+  if (!Number.isFinite(date.getTime())) return "";
+  return new Intl.DateTimeFormat(locale, {
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+}
+
+export function formatMessageFullDateTime(createdAt: string, locale: string): string {
+  const date = new Date(createdAt);
+  if (!Number.isFinite(date.getTime())) return "";
+  return new Intl.DateTimeFormat(locale, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).format(date);
+}
+
 // ---------------------------------------------------------------------------
 // Agent-to-agent projection
 // ---------------------------------------------------------------------------

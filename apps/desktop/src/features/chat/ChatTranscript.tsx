@@ -487,8 +487,10 @@ export interface MessageBubbleRowProps extends Omit<HTMLAttributes<HTMLDivElemen
   attachments?: ReactNode;
   /** Combines image attachments into the bubble while keeping non-image file cards above it. */
   renderAttachmentsWithBubble?: (renderBubble: (media?: ReactNode) => ReactNode) => ReactNode;
-  /** Hover actions placed beside the bubble. */
+  /** Hover actions placed beside user/system bubbles, or bottom action bar for assistant messages. */
   actions?: ReactNode;
+  /** Subtle timestamp rendered in the assistant bottom action bar. */
+  timestamp?: { createdAt: string; label: string; title?: string } | null;
   /** Persistent status indicator placed beside the bubble (e.g. in-flight spinner). */
   status?: ReactNode;
   /** Content rendered above the bubble (reply preview). */
@@ -509,6 +511,7 @@ export function MessageBubbleRow({
   attachments,
   renderAttachmentsWithBubble,
   actions,
+  timestamp,
   status,
   header,
   footer,
@@ -530,16 +533,33 @@ export function MessageBubbleRow({
     (!attachments && !renderAttachmentsWithBubble && !footer);
   const hasBodyContent = Boolean(renderAttachmentsWithBubble || attachments || hasBubbleContent);
   const isAttachmentOnly = !hasBubbleContent && Boolean(attachments);
+  const isAssistant = from === "assistant";
   const statusEl = status ? (
     <div className="bs-message-status" data-role={from}>
       {status}
     </div>
   ) : null;
-  const actionsEl = actions ? (
+  const sideActionsEl = !isAssistant && actions ? (
     <div className="bs-message-actions" data-role={from}>
       {actions}
     </div>
   ) : null;
+  const hasTimestamp = Boolean(timestamp?.label);
+  const assistantActionsEl =
+    isAssistant && (actions || hasTimestamp) ? (
+      <div className="bs-message-actions" data-role="assistant" data-testid="assistant-message-actions">
+        {actions}
+        {hasTimestamp && timestamp ? (
+          <time
+            className="bs-message-action-time"
+            dateTime={timestamp.createdAt}
+            title={timestamp.title}
+          >
+            {timestamp.label}
+          </time>
+        ) : null}
+      </div>
+    ) : null;
   const renderBubbleEl = (media?: ReactNode) => {
     const bubbleEl = (
       <div
@@ -567,7 +587,7 @@ export function MessageBubbleRow({
       <div className="bs-message-bubble-anchor">
         {bubbleEl}
         {statusEl}
-        {actionsEl}
+        {sideActionsEl}
       </div>
     );
   };
@@ -615,7 +635,7 @@ export function MessageBubbleRow({
                     )}
                     {hasBubbleContent ? renderBubbleEl() : null}
                     {statusEl}
-                    {actionsEl}
+                    {sideActionsEl}
                   </>
                 )}
               </div>
@@ -623,6 +643,7 @@ export function MessageBubbleRow({
           </div>
         )}
         {footer && <div className="bs-message-footer">{footer}</div>}
+        {assistantActionsEl}
       </div>
     </div>
   );

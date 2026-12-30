@@ -655,6 +655,7 @@ describe("ChatView & ChatCardRenderer conversation element rendering", () => {
     );
 
     expect(await screen.findByText("正常回复内容")).toBeInTheDocument();
-    expect(container.querySelectorAll("time")).toHaveLength(1);
+    expect(container.querySelectorAll("time.bs-idle-gap-time")).toHaveLength(1);
+    expect(container.querySelectorAll("time.bs-message-action-time")).toHaveLength(1);
   });
 });

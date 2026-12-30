@@ -157,6 +157,8 @@ import {
   collapseVoiceTimeline,
   continuesMessageGroup,
   formatIdleGapTimestamp,
+  formatMessageFullDateTime,
+  formatMessageTime,
   groupChatActivity,
   isActiveRun,
   isVisibleSystemTimelineEvent,
@@ -2385,6 +2387,45 @@ export function ChatView({
     if (!hasBubble && !hasAttachments && !hasFooter && !quoted) {
       return null;
     }
+    const assistantTimeLabel =
+      from === "assistant" && options.interactive && msg.createdAt
+        ? formatMessageTime(msg.createdAt, locale)
+        : "";
+    const assistantTimestamp = assistantTimeLabel
+      ? {
+          createdAt: msg.createdAt,
+          label: assistantTimeLabel,
+          title: formatMessageFullDateTime(msg.createdAt, locale) || undefined,
+        }
+      : null;
+    const copyActionBtn = (
+      <button
+        type="button"
+        className="bs-message-action"
+        aria-label={t("copy")}
+        title={t("copy")}
+        onClick={() => void handleCopyMessage(msg)}
+      >
+        <Copy strokeWidth={1.75} />
+      </button>
+    );
+    const replyActionBtn = !enterprisePaused ? (
+      <button
+        type="button"
+        className="bs-message-action"
+        aria-label={t("chatQuoteBtn")}
+        title={t("chatReplyAction")}
+        onClick={() => handleReplyMessage(msg)}
+      >
+        <Reply strokeWidth={1.75} />
+      </button>
+    ) : null;
+    const reactActionBtn = canReact ? (
+      <ReactionPickerTrigger
+        locale={locale}
+        onSelect={(emoji) => void handleToggleReaction(msg, emoji)}
+      />
+    ) : null;
     return (
       <MessageBubbleRow
         key={options.rowKey ?? msg.id}
@@ -2433,34 +2474,22 @@ export function ChatView({
           </>
           ) : null
         }
+        timestamp={assistantTimestamp}
         actions={
           options.interactive ? (
-            <>
-              {canReact ? (
-                <ReactionPickerTrigger
-                  locale={locale}
-                  onSelect={(emoji) => void handleToggleReaction(msg, emoji)}
-                />
-              ) : null}
-              <button
-                type="button"
-                className="bs-message-action"
-                aria-label={t("chatQuoteBtn")}
-                title={t("chatReplyAction")}
-                onClick={() => handleReplyMessage(msg)}
-              >
-                <Reply strokeWidth={1.75} />
-              </button>
-              <button
-                type="button"
-                className="bs-message-action"
-                aria-label={t("copy")}
-                title={t("copy")}
-                onClick={() => void handleCopyMessage(msg)}
-              >
-                <Copy strokeWidth={1.75} />
-              </button>
-            </>
+            from === "assistant" ? (
+              <>
+                {copyActionBtn}
+                {replyActionBtn}
+                {reactActionBtn}
+              </>
+            ) : (
+              <>
+                {reactActionBtn}
+                {replyActionBtn}
+                {copyActionBtn}
+              </>
+            )
           ) : null
         }
         footer={

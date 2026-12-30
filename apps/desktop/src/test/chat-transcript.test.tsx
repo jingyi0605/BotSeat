@@ -1,6 +1,13 @@
+// @ts-expect-error -- Node built-ins are provided by the Vitest runtime without @types/node
+import { readFileSync } from "node:fs";
+// @ts-expect-error -- Node built-ins are provided by the Vitest runtime without @types/node
+import { resolve } from "node:path";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { A2AExchangeSheet, MessageBubbleRow } from "../features/chat/ChatTranscript";
+import { formatMessageTime } from "../features/chat/transcript";
+
+declare const __dirname: string;
 
 it("keeps one avatar beside the bot name as a group reply grows into several messages", () => {
   const sender = { kind: "group", name: "Atlas" } as const;
@@ -37,6 +44,56 @@ it("keeps the avatar in the bubble gutter for bot-to-bot exchanges", () => {
     />,
   );
   expect(container.querySelector("[data-message-agent-gutter] .bs-chat-avatar")).toBeInTheDocument();
+});
+
+it("renders a persistent bottom action + timestamp bar under each consecutive assistant message", () => {
+  const createdAt = "2026-12-30T16:34:00.000Z";
+  const timeLabel = formatMessageTime(createdAt, "zh-CN");
+  expect(timeLabel).toMatch(/^\d{2}:\d{2}$/);
+
+  const { container } = render(
+    <>
+      <MessageBubbleRow
+        from="assistant"
+        groupPosition="first"
+        bubble="第一条回复：未安装 Thunderbird"
+        actions={<button type="button">Copy</button>}
+        timestamp={{ createdAt, label: timeLabel, title: "full-time" }}
+      />
+      <MessageBubbleRow
+        from="assistant"
+        groupPosition="last"
+        bubble="第二条回复：Notion 需要重新授权"
+        actions={<button type="button">Copy</button>}
+        timestamp={{ createdAt, label: timeLabel, title: "full-time" }}
+      />
+      <MessageBubbleRow
+        from="assistant"
+        groupPosition="single"
+        bubble="正在流式输出中..."
+      />
+    </>,
+  );
+
+  const actionBars = container.querySelectorAll('.bs-message-actions[data-role="assistant"]');
+  expect(actionBars).toHaveLength(2);
+  for (const bar of actionBars) {
+    // Placed directly in .bs-message-row-content beneath the bubble, not inside .bs-message-with-actions
+    expect(bar.parentElement).toHaveClass("bs-message-row-content");
+    const timeEl = bar.querySelector("time.bs-message-action-time");
+    expect(timeEl).not.toBeNull();
+    expect(timeEl?.textContent).toBe(timeLabel);
+    expect(timeEl?.getAttribute("datetime")).toBe(createdAt);
+  }
+
+  // Streaming assistant row without actions/timestamp does not render a bottom bar
+  const rows = container.querySelectorAll('.bs-message-row[data-role="assistant"]');
+  expect(rows[2]?.querySelector(".bs-message-actions")).toBeNull();
+
+  // CSS rules keep assistant action bars visible by default and widen consecutive assistant spacing
+  const css = readFileSync(resolve(__dirname, "../styles/chat-transcript.css"), "utf8");
+  expect(css).toContain('.bs-message-row[data-role="assistant"] + .bs-message-row[data-role="assistant"]:not([data-group-start="true"])');
+  expect(css).toContain('.bs-message-actions[data-role="assistant"]');
 });
 
 it("opens A2AExchangeSheet scrolled to the latest message and respects manual scroll-up", () => {
