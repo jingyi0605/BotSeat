@@ -251,6 +251,56 @@ async fn update_routine_full_lifecycle_chinese_slug_and_scheduled_once_rejection
         "Resuming a paused routine must skip missed past slots and compute a future next_run_at"
     );
 
+    // 6b. Run / trigger immediately enqueues an automation job without altering next_run_at
+    let run_now = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "UpdateRoutine",
+            json!({ "action": "run", "id": routine_id }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(run_now["ok"], true);
+    assert_eq!(run_now["execution"]["kind"], "test");
+    assert_eq!(run_now["execution"]["status"], "queued");
+    let exec_id = Uuid::parse_str(run_now["execution"]["id"].as_str().unwrap()).unwrap();
+    let queued_auto_jobs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM job_queue WHERE queue_name = 'automation' AND status = 'queued' AND payload->>'executionId' = $1",
+    )
+    .bind(exec_id.to_string())
+    .fetch_one(&app.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(queued_auto_jobs, 1);
+    let next_after_run: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT next_run_at FROM routines WHERE id = $1")
+            .bind(rid_uuid)
+            .fetch_one(&app.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        next_after_run.timestamp(),
+        recomputed_next.timestamp(),
+        "Immediate UpdateRoutine(run) must not alter recurring next_run_at"
+    );
+
+    let trigger_alias = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            "UpdateRoutine",
+            json!({ "action": "trigger", "id": slug }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(trigger_alias["ok"], true);
+    assert_eq!(trigger_alias["execution"]["status"], "queued");
+
     // 7. Delete
     let deleted = response_json(
         app.send(internal_tool_req(

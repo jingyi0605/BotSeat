@@ -1796,7 +1796,7 @@ mod tests {
             );
         }
 
-        // UpdateRoutine schema has full 7 actions from embedded single source of truth
+        // UpdateRoutine schema has full 8 actions from embedded single source of truth
         let ur = plan
             .direct_tools
             .iter()
@@ -1806,7 +1806,7 @@ mod tests {
             .as_array()
             .unwrap();
         for act in [
-            "create", "get", "list", "update", "pause", "resume", "delete",
+            "create", "get", "list", "update", "pause", "resume", "run", "delete",
         ] {
             assert!(actions.iter().any(|v| v.as_str() == Some(act)));
         }

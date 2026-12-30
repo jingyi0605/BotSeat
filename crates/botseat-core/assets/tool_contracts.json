@@ -3530,7 +3530,7 @@
       "name": "UpdateProfile"
     },
     "UpdateRoutine": {
-      "description": "Inspect, list, create, edit, pause, resume, or delete routines—stored prompts triggered automatically by a recurring schedule or external event, including when the user is offline. Your existing routines and their IDs appear in the latest `<automation_status>` summary (without full prompts); call `action: \"list\"` for the authoritative roster, and `action: \"get\"` with `id` to inspect a routine's prompt and trigger prior to modifying it.\nReserve routines for repeating schedules and event listeners; for a one-off future reminder or single scheduled task, call `CreateOutcome` with `kind: \"scheduled_once\"` instead of creating a routine.\nFor advanced trigger definitions (webhook, group, or external event listeners), load the managed `routines` skill with `ReadSkill({\"slug\":\"routines\"})`.\n- `create` mandates `name`, `prompt`, and either `schedule` or `trigger` (mutually exclusive).\n- `schedule` accepts 5-field local-time cron expressions or `@hourly`/`@daily`/`@weekly`/`@every 2h` shorthands with at least a 5-minute interval. Preserve any explicit clock time the user specifies (e.g. \"8am\" becomes `0 8 * * *`); only choose a staggered minute derived from `<timestamp>` when no specific time was stated.\n- `update` patches only provided fields; toggle active state via `pause` or `resume`, and remove permanently via `delete`.\n- Webhook triggers generate a dedicated HTTPS POST endpoint and bearer token when a public HTTPS URL is set; never echo bearer secrets in chat.",
+      "description": "Inspect, list, create, edit, pause, resume, run, or delete routines—stored prompts triggered automatically by a recurring schedule or external event, including when the user is offline. Your existing routines and their IDs appear in the latest `<automation_status>` summary (without full prompts); call `action: \"list\"` for the authoritative roster, and `action: \"get\"` with `id` to inspect a routine's prompt and trigger prior to modifying it.\nReserve routines for repeating schedules and event listeners; for a one-off future reminder or single scheduled task, call `CreateOutcome` with `kind: \"scheduled_once\"` instead of creating a routine.\nFor advanced trigger definitions (webhook, group, or external event listeners), load the managed `routines` skill with `ReadSkill({\"slug\":\"routines\"})`.\n- `create` mandates `name`, `prompt`, and either `schedule` or `trigger` (mutually exclusive).\n- `schedule` accepts 5-field local-time cron expressions or `@hourly`/`@daily`/`@weekly`/`@every 2h` shorthands with at least a 5-minute interval. Preserve any explicit clock time the user specifies (e.g. \"8am\" becomes `0 8 * * *`); only choose a staggered minute derived from `<timestamp>` when no specific time was stated.\n- `update` patches only provided fields; toggle active state via `pause` or `resume`, trigger an immediate one-off run without altering the recurring schedule via `run`, and remove permanently via `delete`.\n- Webhook triggers generate a dedicated HTTPS POST endpoint and bearer token when a public HTTPS URL is set; never echo bearer secrets in chat.",
       "inputSchema": {
         "properties": {
           "action": {
@@ -3542,6 +3542,7 @@
               "update",
               "pause",
               "resume",
+              "run",
               "delete"
             ],
             "type": "string"
@@ -3551,7 +3552,7 @@
             "type": "boolean"
           },
           "id": {
-            "description": "Routine slug or UUID—mandatory for single get, update, pause, resume, and delete.",
+            "description": "Routine slug or UUID—mandatory for single get, update, pause, resume, run, and delete.",
             "minLength": 1,
             "type": "string"
           },
