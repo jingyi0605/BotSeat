@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Check,
   CheckCircle2,
@@ -166,11 +166,32 @@ export function UpdatesSection({
   const [cliReconcile, setCliReconcile] = useState<CliVersionReconcileStatusView | null>(null);
   const [reconcilingCli, setReconcilingCli] = useState(false);
   const [cliSyncedNotice, setCliSyncedNotice] = useState(false);
+  const syncedServerChannelRef = useRef<"stable" | "beta" | null>(null);
 
   const clientVersion = clientUpdate?.currentVersion ?? null;
   const effectiveChannel: "stable" | "beta" =
     serverChannel ?? (clientUpdate?.track === "beta" ? "beta" : "stable");
   const serverHost = serverUrl ? serverAddress(serverUrl) : isHostedWeb ? window.location.host : "";
+
+  // Keep the local desktop update track aligned with the connected server channel
+  // so background and manual checks use the same track shown in Settings.
+  useEffect(() => {
+    if (isHostedWeb || !serverChannel || !clientUpdate || channelSaving) return;
+    if (clientUpdate.track === serverChannel) {
+      syncedServerChannelRef.current = serverChannel;
+      return;
+    }
+    if (syncedServerChannelRef.current === serverChannel) return;
+    syncedServerChannelRef.current = serverChannel;
+    void bridge
+      .desktopUpdateSetTrack?.(serverChannel)
+      .then((track) => {
+        setClientUpdate((current) => (current ? { ...current, track } : current));
+      })
+      .catch(() => {
+        syncedServerChannelRef.current = null;
+      });
+  }, [bridge, channelSaving, clientUpdate, isHostedWeb, serverChannel, setClientUpdate]);
 
   const refreshServer = useCallback(async () => {
     if (!api) return;
@@ -301,7 +322,15 @@ export function UpdatesSection({
       current ? { ...current, status: "checking", message: null } : current,
     );
     try {
-      const next = await checkDesktopUpdate(bridge);
+      const targetTrack = serverChannel ?? undefined;
+      if (targetTrack && clientUpdate && clientUpdate.track !== targetTrack) {
+        const track = await bridge.desktopUpdateSetTrack?.(targetTrack);
+        if (track) {
+          syncedServerChannelRef.current = track;
+          setClientUpdate((current) => (current ? { ...current, track } : current));
+        }
+      }
+      const next = await checkDesktopUpdate(bridge, targetTrack);
       if (next) setClientUpdate(next);
       await refreshServer();
     } catch (error) {
@@ -318,13 +347,21 @@ export function UpdatesSection({
         return;
       }
       if (clientUpdating) return;
+      const targetTrack = serverChannel ?? undefined;
       let next = clientUpdate;
-      if (next?.status !== "available") {
-        next = (await checkDesktopUpdate(bridge)) ?? next;
+      if (next?.status !== "available" || (targetTrack && next.track !== targetTrack)) {
+        if (targetTrack && next && next.track !== targetTrack) {
+          const track = await bridge.desktopUpdateSetTrack?.(targetTrack);
+          if (track) {
+            syncedServerChannelRef.current = track;
+            setClientUpdate((current) => (current ? { ...current, track } : current));
+          }
+        }
+        next = (await checkDesktopUpdate(bridge, targetTrack)) ?? next;
         if (next) setClientUpdate(next);
       }
       if (next?.status === "available" && bridge.desktopUpdateDownload) {
-        await bridge.desktopUpdateDownload();
+        await bridge.desktopUpdateDownload(targetTrack);
       } else {
         throw new Error(t("updatesNoNewerRelease"));
       }
@@ -335,15 +372,20 @@ export function UpdatesSection({
   };
 
   const handleChannelChange = async (channel: "stable" | "beta") => {
-    if (channelSaving || channel === effectiveChannel) return;
+    const desktopMatches = isHostedWeb || !clientUpdate || clientUpdate.track === channel;
+    if (channelSaving || (channel === effectiveChannel && desktopMatches)) return;
     setChannelSaving(true);
     setActionError(null);
     try {
-      await Promise.all([
+      const [, desktopTrack] = await Promise.all([
         !isEnterprise ? api?.putUpdateChannel?.(channel) : Promise.resolve(),
-        !isHostedWeb ? bridge.desktopUpdateSetTrack?.(channel) : Promise.resolve(),
+        !isHostedWeb ? bridge.desktopUpdateSetTrack?.(channel) : Promise.resolve(undefined),
       ]);
+      syncedServerChannelRef.current = channel;
       setServerChannel(channel);
+      if (desktopTrack) {
+        setClientUpdate((current) => (current ? { ...current, track: desktopTrack } : current));
+      }
       await refreshServer();
     } catch {
       setActionError(t("updatesChannelFailed"));
