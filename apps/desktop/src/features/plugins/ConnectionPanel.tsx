@@ -28,6 +28,7 @@ import type {
 } from "../../lib/types";
 import { AuthBlock } from "./AuthBlock";
 import { DeviceLinkBlock } from "./DeviceLinkBlock";
+import { MessagingBlock } from "./MessagingBlock";
 import { NotificationBlock } from "./NotificationBlock";
 import { PluginToastContext, usePluginToast } from "./PluginToast";
 import { SetupForm, areRequiredFieldsConfigured } from "./SetupForm";
@@ -35,6 +36,15 @@ import { SlackConnectBlock } from "./SlackConnectBlock";
 import { StorageAccessBlock } from "./StorageAccessBlock";
 import { localizeAccountLabel, localizeSetupInstructions } from "./setupLocale";
 import { useConnections } from "./useConnections";
+
+const BUILTIN_MESSAGING_PLUGIN_KEYS = new Set([
+  "wechat",
+  "feishu",
+  "feishu-bot",
+  "dingtalk",
+  "dingtalk-bot",
+  "whatsapp",
+]);
 
 const FALLBACK_STORAGE_CAPABILITIES: StorageCapabilities = {
   list: true,
@@ -734,6 +744,21 @@ export function ConnectionPanel({
               onChanged={onChanged}
             />
           )}
+
+          {!readonly &&
+            (primaryConnector?.hasMessaging ||
+              BUILTIN_MESSAGING_PLUGIN_KEYS.has(conn.pluginKey)) && (
+              <MessagingBlock
+                api={api}
+                connection={conn}
+                bots={bots}
+                locale={locale}
+                disabled={readonly}
+                busy={isBusy}
+                run={run}
+                onChanged={onChanged}
+              />
+            )}
 
           {!readonly && primaryConnector?.hasNotifications && (
             <NotificationBlock

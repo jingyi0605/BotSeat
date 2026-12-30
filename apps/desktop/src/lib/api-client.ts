@@ -149,8 +149,11 @@ import type {
   PluginManifestSummary,
   PluginNotificationCategory,
   PluginNotificationMessageLevel,
+  PluginMessagingBinding,
+  PluginMessagingBindingView,
   PluginNotificationSubscription,
   PluginNotificationTestOutcome,
+  UpsertPluginMessagingBindingRequest,
   PluginOAuthExchangeResult,
   PluginSetupField,
   PluginSetupFieldText,
@@ -1226,6 +1229,12 @@ export interface WorkspaceApi {
     subscription: PluginNotificationSubscription,
   ): Promise<PluginNotificationSubscription>;
   testPluginNotification?(connectionId: string): Promise<PluginNotificationTestOutcome>;
+  getPluginMessagingBinding?(connectionId: string): Promise<PluginMessagingBindingView>;
+  savePluginMessagingBinding?(
+    connectionId: string,
+    req: UpsertPluginMessagingBindingRequest,
+  ): Promise<PluginMessagingBindingView>;
+  deletePluginMessagingBinding?(connectionId: string): Promise<{ deleted: boolean }>;
   getDingTalkWorkspaceRuntime?(force?: boolean): Promise<DingTalkStatus>;
   postDingTalkWorkspaceRuntime?(input: DingTalkActionInput): Promise<DingTalkStatus>;
 
@@ -4127,6 +4136,36 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     };
   }
 
+  async getPluginMessagingBinding(connectionId: string): Promise<PluginMessagingBindingView> {
+    const raw = await this.request<unknown>(
+      this.pluginConnEndpoint(connectionId, "messaging"),
+      { method: "GET" },
+    );
+    return normalizePluginMessagingBindingView(raw);
+  }
+
+  async savePluginMessagingBinding(
+    connectionId: string,
+    req: UpsertPluginMessagingBindingRequest,
+  ): Promise<PluginMessagingBindingView> {
+    const raw = await this.request<unknown>(
+      this.pluginConnEndpoint(connectionId, "messaging"),
+      {
+        method: "PUT",
+        body: JSON.stringify(req),
+      },
+    );
+    return normalizePluginMessagingBindingView(raw);
+  }
+
+  async deletePluginMessagingBinding(connectionId: string): Promise<{ deleted: boolean }> {
+    const raw = await this.request<{ deleted?: boolean }>(
+      this.pluginConnEndpoint(connectionId, "messaging"),
+      { method: "DELETE" },
+    );
+    return { deleted: Boolean(raw?.deleted) };
+  }
+
   async getDingTalkWorkspaceRuntime(force = false): Promise<DingTalkStatus> {
     const suffix = force ? "?force=1" : "";
     return this.request<DingTalkStatus>(
@@ -6875,6 +6914,103 @@ const VALID_NOTIFICATION_CATEGORIES: readonly PluginNotificationCategory[] = [
   "todo",
   "message",
 ];
+
+export function normalizePluginMessagingBindingView(raw: unknown): PluginMessagingBindingView {
+  const root = asRecord(raw);
+  const rawBinding = isPlainRecord(root.binding) ? root.binding : null;
+  const diagRaw = asRecord(root.diagnostics);
+
+  let binding: PluginMessagingBinding | null = null;
+  if (rawBinding) {
+    const cfg = asRecord(rawBinding.config);
+    const reminderTime =
+      typeof cfg.reminderTime === "string" && cfg.reminderTime.trim()
+        ? cfg.reminderTime.trim()
+        : typeof cfg.reminder_time === "string" && cfg.reminder_time.trim()
+          ? cfg.reminder_time.trim()
+          : "20:00";
+    const reminderEnabled =
+      typeof cfg.reminderEnabled === "boolean"
+        ? cfg.reminderEnabled
+        : typeof cfg.reminder_enabled === "boolean"
+          ? cfg.reminder_enabled
+          : Boolean(
+              (typeof cfg.reminderTime === "string" && cfg.reminderTime.trim()) ||
+                (typeof cfg.reminder_time === "string" && cfg.reminder_time.trim()),
+            );
+    const timeZone =
+      typeof cfg.timeZone === "string" && cfg.timeZone.trim()
+        ? cfg.timeZone.trim()
+        : typeof cfg.time_zone === "string" && cfg.time_zone.trim()
+          ? cfg.time_zone.trim()
+          : "UTC";
+    const rwh =
+      typeof rawBinding.replyWindowHours === "number"
+        ? rawBinding.replyWindowHours
+        : typeof rawBinding.reply_window_hours === "number"
+          ? rawBinding.reply_window_hours
+          : null;
+    binding = {
+      id: typeof rawBinding.id === "string" ? rawBinding.id : "",
+      platform: typeof rawBinding.platform === "string" ? rawBinding.platform : "",
+      connectionId:
+        typeof rawBinding.connectionId === "string"
+          ? rawBinding.connectionId
+          : typeof rawBinding.connection_id === "string"
+            ? rawBinding.connection_id
+            : "",
+      botId:
+        typeof rawBinding.botId === "string"
+          ? rawBinding.botId
+          : typeof rawBinding.bot_id === "string"
+            ? rawBinding.bot_id
+            : "",
+      enabled: rawBinding.enabled !== false,
+      replyWindowHours: rwh,
+      reminderEnabled,
+      reminderTime,
+      timeZone,
+      updatedAt:
+        typeof rawBinding.updatedAt === "string"
+          ? rawBinding.updatedAt
+          : typeof rawBinding.updated_at === "string"
+            ? rawBinding.updated_at
+            : null,
+    };
+  }
+
+  const replyWindowHours =
+    typeof root.replyWindowHours === "number"
+      ? root.replyWindowHours
+      : typeof root.reply_window_hours === "number"
+        ? root.reply_window_hours
+        : binding?.replyWindowHours ?? null;
+
+  return {
+    supported: root.supported !== false,
+    platform:
+      typeof root.platform === "string" && root.platform
+        ? root.platform
+        : binding?.platform || null,
+    replyWindowHours,
+    binding,
+    diagnostics: {
+      lastInboundAt:
+        typeof diagRaw.lastInboundAt === "string" && diagRaw.lastInboundAt
+          ? diagRaw.lastInboundAt
+          : null,
+      lastReminderAt:
+        typeof diagRaw.lastReminderAt === "string" && diagRaw.lastReminderAt
+          ? diagRaw.lastReminderAt
+          : null,
+      lastReminderOutcome:
+        typeof diagRaw.lastReminderOutcome === "string" && diagRaw.lastReminderOutcome
+          ? diagRaw.lastReminderOutcome
+          : null,
+      knownPeers: typeof diagRaw.knownPeers === "number" ? diagRaw.knownPeers : 0,
+    },
+  };
+}
 
 export function normalizePluginNotificationSubscription(
   raw: unknown,

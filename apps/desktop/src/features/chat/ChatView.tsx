@@ -72,6 +72,12 @@ import {
 } from "./MessageReactions";
 import { useOptionalWorkspace } from "../../stores/workspace";
 import { DesktopJobCard } from "./DesktopJobCard";
+import {
+  ExternalDeliveryStatus,
+  ExternalSourceBadge,
+  externalDeliveryOf,
+  externalSourceOf,
+} from "./ExternalMessageMeta";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { formatByteSize, validateAttachmentBatch } from "../../lib/attachments";
 import { fileDragContainsFiles, filesFromClipboard, pastedFileName } from "../../lib/file-drop";
@@ -2365,10 +2371,17 @@ export function ChatView({
     );
     const hasDesktopJobFooter = Boolean(showDesktopJob && api && msg.metadata?.desktopJob != null);
     const hasCardFooter = Boolean(msg.card);
+    const externalSource = msg.senderKind === "user" ? externalSourceOf(msg.metadata) : null;
+    const externalDelivery = msg.senderKind === "bot" ? externalDeliveryOf(msg.metadata) : null;
     const hasReadReceiptFooter = Boolean(msg.senderKind === "user" && msg.readReceipt);
     const hasReactionsFooter = reactions.length > 0;
     const hasFooter =
-      hasDesktopJobFooter || hasCardFooter || hasReadReceiptFooter || hasReactionsFooter;
+      hasDesktopJobFooter ||
+      hasCardFooter ||
+      Boolean(externalSource) ||
+      Boolean(externalDelivery) ||
+      hasReadReceiptFooter ||
+      hasReactionsFooter;
     if (!hasBubble && !hasAttachments && !hasFooter && !quoted) {
       return null;
     }
@@ -2501,6 +2514,12 @@ export function ChatView({
                     />
                   </Suspense>
                 </div>
+              )}
+              {externalDelivery && (
+                <ExternalDeliveryStatus state={externalDelivery} locale={locale} />
+              )}
+              {externalSource && (
+                <ExternalSourceBadge platform={externalSource} locale={locale} />
               )}
               {hasReactionsFooter && (
                 <MessageReactions
