@@ -93,6 +93,7 @@ pub fn focus_main_window(app: &AppHandle) {
         let _ = app.show();
         let _ = window.unminimize();
         let _ = window.show();
+        crate::window_state::apply_pending_maximize_if_needed(app, &window);
         let _ = window.set_focus();
     }
 }
