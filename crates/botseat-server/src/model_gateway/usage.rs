@@ -4,7 +4,7 @@
 
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use botseat_core::OwnershipGuard;
 use botseat_core::enums::EnterpriseLifecycle;
@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
+use crate::model_gateway::resolve_internal_enterprise_member_id;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -61,10 +62,21 @@ pub async fn get_workspace_token_usage(
 /// `GET /api/internal/workspace/token-usage?window=<label>&memberId=<id>` (CLI internal token)
 pub async fn get_internal_workspace_token_usage(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<InternalTokenUsageQuery>,
 ) -> ApiResult<Response> {
-    let member = q.member_id.as_deref().unwrap_or("local-owner");
-    build_token_usage_summary_response(&state, member, q.window.as_deref()).await
+    let member = if state.config.is_enterprise() {
+        resolve_internal_enterprise_member_id(&state, &headers, None, q.member_id.as_deref())
+            .await?
+    } else {
+        q.member_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local-owner")
+            .to_owned()
+    };
+    build_token_usage_summary_response(&state, &member, q.window.as_deref()).await
 }
 
 #[derive(Debug, Deserialize)]

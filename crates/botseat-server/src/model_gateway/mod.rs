@@ -252,3 +252,110 @@ pub fn mount_model_gateway_routes(router: Router<AppState>) -> Router<AppState> 
             post(usage::post_run_verification),
         )
 }
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_enterprise_member_id_sync(
+    headers: &axum::http::HeaderMap,
+    auth: Option<&crate::auth::AuthContext>,
+    explicit_member_id: Option<&str>,
+    configured_owner_user_id: Option<&str>,
+) -> Option<String> {
+    non_empty_trimmed(auth.map(|a| a.user_id.as_str()))
+        .or_else(|| {
+            non_empty_trimmed(
+                headers
+                    .get("x-botseat-member-id")
+                    .and_then(|v| v.to_str().ok()),
+            )
+        })
+        .or_else(|| non_empty_trimmed(explicit_member_id))
+        .or_else(|| non_empty_trimmed(configured_owner_user_id))
+}
+
+/// Resolve the enterprise member ID for internal Hub proxy invocations.
+///
+/// Priority:
+/// 1. Authenticated user session (`AuthContext.user_id`)
+/// 2. `x-botseat-member-id` request header
+/// 3. Explicit request `memberId`
+/// 4. Configured instance owner (`BOTSEAT_ENTERPRISE_OWNER_USER_ID` / `BOTSEAT_MEMBER_ID`)
+/// 5. Active enterprise bot `owner_user_id` persisted in local PG17 `bots` table
+pub(crate) async fn resolve_internal_enterprise_member_id(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    auth: Option<&crate::auth::AuthContext>,
+    explicit_member_id: Option<&str>,
+) -> crate::error::ApiResult<String> {
+    if let Some(uid) = resolve_enterprise_member_id_sync(
+        headers,
+        auth,
+        explicit_member_id,
+        state.config.enterprise_owner_user_id.as_deref(),
+    ) {
+        return Ok(uid);
+    }
+
+    if let Ok(Some(uid)) = sqlx::query_scalar::<_, String>(
+        "SELECT owner_user_id FROM bots WHERE space_type = 'enterprise' AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 1",
+    )
+    .fetch_optional(&state.pool)
+    .await
+        && let Some(uid) = non_empty_trimmed(Some(uid.as_str()))
+    {
+        return Ok(uid);
+    }
+
+    Err(crate::error::ApiError::bad_request(
+        "invalid_member_id",
+        "Could not resolve enterprise memberId for Hub gateway invocation",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_enterprise_member_id_sync;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn resolves_enterprise_member_id_in_priority_order() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-botseat-member-id",
+            HeaderValue::from_static("header-member-uuid"),
+        );
+
+        let from_header = resolve_enterprise_member_id_sync(
+            &headers,
+            None,
+            Some("body-member-uuid"),
+            Some("env-member-uuid"),
+        );
+        assert_eq!(from_header.as_deref(), Some("header-member-uuid"));
+
+        let empty_headers = HeaderMap::new();
+        let from_body = resolve_enterprise_member_id_sync(
+            &empty_headers,
+            None,
+            Some("body-member-uuid"),
+            Some("env-member-uuid"),
+        );
+        assert_eq!(from_body.as_deref(), Some("body-member-uuid"));
+
+        let from_env = resolve_enterprise_member_id_sync(
+            &empty_headers,
+            None,
+            Some("   "),
+            Some("env-member-uuid"),
+        );
+        assert_eq!(from_env.as_deref(), Some("env-member-uuid"));
+
+        let none = resolve_enterprise_member_id_sync(&empty_headers, None, None, None);
+        assert_eq!(none, None);
+    }
+}

@@ -3,6 +3,7 @@
 
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
+use axum::http::HeaderMap;
 use botseat_core::model_governance::WorkspaceModelGuard;
 use botseat_core::web_tools::{WebScheduleStrategy, WebToolKind, WebToolSchedule};
 use botseat_db::{ModelSettingsRepo, WebProviderCheckRecord, WebProviderSecretMutation};
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
+use crate::model_gateway::resolve_internal_enterprise_member_id;
 use crate::state::AppState;
 
 /// `GET /api/v0/server-settings/web-providers`
@@ -240,6 +242,7 @@ pub async fn get_internal_web_runtime(
 pub async fn post_internal_web_hub_proxy(
     State(state): State<AppState>,
     Path(tool): Path<String>,
+    headers: HeaderMap,
     auth: Option<Extension<AuthContext>>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
@@ -259,14 +262,13 @@ pub async fn post_internal_web_hub_proxy(
             ));
         }
     };
-    let member_id = auth
-        .map(|Extension(a)| a.user_id)
-        .or_else(|| {
-            body.get("memberId")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "enterprise-member".to_owned());
+    let member_id = resolve_internal_enterprise_member_id(
+        &state,
+        &headers,
+        auth.as_ref().map(|Extension(a)| a),
+        body.get("memberId").and_then(Value::as_str),
+    )
+    .await?;
     let inv_id = format!("web-{}", botseat_core::new_uuid_v7());
     let lease = state
         .model_gateway
