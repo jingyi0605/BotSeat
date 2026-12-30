@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-core"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "botseat-hub-protocol",
  "chrono",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-desktop"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-host-bridge"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-hub-protocol"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "chrono",
  "schemars 0.8.22",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-os-sandbox"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "botseat-core",
  "libc",
@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "botseat-sigstore"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "base64 0.22.1",
  "chrono",
