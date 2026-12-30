@@ -6524,10 +6524,37 @@ function normalizeConnectorSummary(raw: unknown): PluginConnectorSummary {
         ? normalizeStorageCapabilities(r.storageCapabilities)
         : null;
   const hasStorage = Boolean(storageRaw || r.hasStorage === true);
+  const oauthRaw =
+    r.oauth && typeof r.oauth === "object" ? (r.oauth as Record<string, unknown>) : null;
+  const oauth = oauthRaw
+    ? {
+        registration:
+          oauthRaw.registration === "dynamic" || oauthRaw.registration === "manual"
+            ? (oauthRaw.registration as "dynamic" | "manual")
+            : undefined,
+        clientType: typeof oauthRaw.clientType === "string" ? oauthRaw.clientType : undefined,
+        tokenEndpointAuthMethod:
+          typeof oauthRaw.tokenEndpointAuthMethod === "string"
+            ? oauthRaw.tokenEndpointAuthMethod
+            : undefined,
+        supportsLoopbackRedirect:
+          typeof oauthRaw.supportsLoopbackRedirect === "boolean"
+            ? oauthRaw.supportsLoopbackRedirect
+            : undefined,
+        authorizationEndpoint:
+          typeof oauthRaw.authorizationEndpoint === "string"
+            ? oauthRaw.authorizationEndpoint
+            : undefined,
+        tokenEndpoint:
+          typeof oauthRaw.tokenEndpoint === "string" ? oauthRaw.tokenEndpoint : undefined,
+        scope: typeof oauthRaw.scope === "string" ? oauthRaw.scope : undefined,
+      }
+    : null;
   return {
     id: typeof r.id === "string" ? r.id : "",
     transport,
     auth,
+    oauth,
     endpoint: typeof r.endpoint === "string" && r.endpoint ? r.endpoint : null,
     setupFields,
     setupInstructions: typeof setup.instructions === "string" ? setup.instructions : null,

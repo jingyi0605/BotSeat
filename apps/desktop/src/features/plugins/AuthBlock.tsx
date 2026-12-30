@@ -46,18 +46,34 @@ function isGooglePlugin(pluginKey: string): boolean {
   return pluginKey === "google-calendar" || pluginKey === "google-drive";
 }
 
+/** Returns true when the connector supports MCP OAuth 2.1 discovery & dynamic client registration. */
+export function isDynamicOAuthConnector(connector: PluginConnectorSummary | null): boolean {
+  if (!connector || connector.auth !== "oauth") return false;
+  if (connector.oauth?.registration === "dynamic") return true;
+  if (connector.oauth?.registration === "manual") return false;
+  return connector.transport === "http" && (connector.setupFields?.length ?? 0) === 0;
+}
+
 function defaultOAuthEndpoint(pluginKey: string, connector: PluginConnectorSummary | null): string {
-  if (pluginKey === "notion") return "https://api.notion.com/v1/oauth/authorize";
+  if (connector?.oauth?.authorizationEndpoint) return connector.oauth.authorizationEndpoint;
   if (isGooglePlugin(pluginKey)) return GOOGLE_AUTHORIZATION_ENDPOINT;
-  if (connector?.endpoint) {
+  if (connector?.endpoint && !isDynamicOAuthConnector(connector)) {
     return `${connector.endpoint.replace(/\/+$/, "")}/authorize`;
   }
   return "";
 }
 
-function defaultTokenEndpoint(pluginKey: string): string {
-  if (pluginKey === "notion") return "https://api.notion.com/v1/oauth/token";
+function defaultTokenEndpoint(pluginKey: string, connector: PluginConnectorSummary | null): string {
+  if (connector?.oauth?.tokenEndpoint) return connector.oauth.tokenEndpoint;
   if (isGooglePlugin(pluginKey)) return GOOGLE_TOKEN_ENDPOINT;
+  return "";
+}
+
+function extractStoredClientId(values: Record<string, unknown>): string {
+  for (const key of ["OAUTH_CLIENT_ID", "GOOGLE_CLIENT_ID", "ONEDRIVE_CLIENT_ID", "clientId"]) {
+    const raw = values[key];
+    if (typeof raw === "string" && raw.trim()) return raw.trim();
+  }
   return "";
 }
 
@@ -88,6 +104,7 @@ export function AuthBlock({
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
   const { showToast, dismissToast, toastPortal } = usePluginToast(locale);
 
+  const isDynamicOAuth = isDynamicOAuthConnector(connector);
   const [waiting, setWaiting] = useState(connection.status === "needs_auth");
   const [desktopFlowId, setDesktopFlowId] = useState<string | null>(null);
   const [pendingState, setPendingState] = useState<string | null>(null);
@@ -99,6 +116,7 @@ export function AuthBlock({
   const [showManual, setShowManual] = useState(false);
   const [manualInput, setManualInput] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [copiedCallbackUrl, setCopiedCallbackUrl] = useState(false);
   const [callbackMode, setCallbackMode] = useState<OAuthCallbackMode>(
     () => connection.oauthCallbackMode ?? "auto",
   );
@@ -115,20 +133,21 @@ export function AuthBlock({
     typeof connection.values.OAUTH_TOKEN_ENDPOINT === "string" &&
     connection.values.OAUTH_TOKEN_ENDPOINT
       ? connection.values.OAUTH_TOKEN_ENDPOINT
-      : defaultTokenEndpoint(connection.pluginKey),
+      : defaultTokenEndpoint(connection.pluginKey, connector),
   );
-  const [clientId, setClientId] = useState(() =>
-    typeof connection.values.OAUTH_CLIENT_ID === "string" && connection.values.OAUTH_CLIENT_ID
-      ? connection.values.OAUTH_CLIENT_ID
-      : typeof connection.values.GOOGLE_CLIENT_ID === "string"
-        ? connection.values.GOOGLE_CLIENT_ID
-        : "",
-  );
+  const [clientId, setClientId] = useState(() => extractStoredClientId(connection.values));
   const [scope, setScope] = useState(() =>
     typeof connection.values.OAUTH_SCOPE === "string" && connection.values.OAUTH_SCOPE
       ? connection.values.OAUTH_SCOPE
-      : defaultOAuthScope(connection.pluginKey),
+      : connector?.oauth?.scope || defaultOAuthScope(connection.pluginKey),
   );
+
+  useEffect(() => {
+    const storedCid = extractStoredClientId(connection.values);
+    if (storedCid) {
+      setClientId((prev) => (prev.trim() ? prev : storedCid));
+    }
+  }, [connection.values]);
 
   const mountedRef = useRef(true);
   const consumedStatesRef = useRef<Set<string>>(new Set());
@@ -192,15 +211,15 @@ export function AuthBlock({
   );
 
   useEffect(() => {
-    if (connection.status === "ready") {
+    if (connection.status === "needs_auth") {
+      setWaiting(true);
+    } else {
       setWaiting(false);
       setDesktopFlowId(null);
       setPendingState(null);
       setActiveRedirectUri(null);
       setActiveCallbackMode(null);
       setLastAuthUrl(null);
-    } else if (connection.status === "needs_auth") {
-      setWaiting(true);
     }
   }, [connection.status]);
 
@@ -391,15 +410,17 @@ export function AuthBlock({
       const state = typeof data.state === "string" ? data.state : "";
       const code = typeof data.code === "string" ? data.code : "";
       const error = typeof data.error === "string" ? data.error : "";
+      const iss = typeof data.iss === "string" && data.iss ? data.iss : undefined;
       if (!state || state !== pendingState) return;
       if (code) {
-        void exchangeCallbackCode({ state, code });
+        void exchangeCallbackCode({ state, code, ...(iss ? { iss } : {}) });
       } else if (error) {
         void exchangeCallbackCode({
           state,
           error,
           errorDescription:
             typeof data.errorDescription === "string" ? data.errorDescription : undefined,
+          ...(iss ? { iss } : {}),
         });
       }
     };
@@ -411,21 +432,35 @@ export function AuthBlock({
     return null;
   }
 
+  const isLoopbackWebOrigin =
+    typeof window !== "undefined" &&
+    (window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1" ||
+      window.location.hostname === "[::1]");
+  const webOriginSupportsServerCallback =
+    typeof window !== "undefined" &&
+    (window.location.protocol === "https:" || isLoopbackWebOrigin);
   const effectiveCallbackMode: ResolvedOAuthCallbackMode =
     callbackMode === "auto"
       ? bridge?.isDesktop && bridge.pluginOAuthStart
         ? "desktop"
-        : connection.resolvedOAuthCallbackMode === "manual"
-          ? "manual"
-          : "server"
+        : webOriginSupportsServerCallback
+          ? "server"
+          : "manual"
       : callbackMode;
+
+  const manualRedirectUri = connection.manualCallbackUrl || "http://127.0.0.1:42813/callback";
+  const serverRedirectUri = defaultRedirectUri();
+  const displayCallbackUrl =
+    effectiveCallbackMode === "manual" ? manualRedirectUri : serverRedirectUri;
+  const hasLocalAuthFlow = Boolean(lastAuthUrl || desktopFlowId || pendingState);
 
   const handleStartOAuth = async () => {
     if (!api?.startPluginOAuth || disabled || busy) return;
 
     const cleanClientId = clientId.trim();
     const cleanAuthEp = authEndpoint.trim();
-    if (!cleanClientId || !cleanAuthEp) {
+    if (!isDynamicOAuth && (!cleanClientId || !cleanAuthEp)) {
       setShowAdvanced(true);
       showToast("info", t("pcConnOauthClientIdRequired"));
       return;
@@ -458,8 +493,8 @@ export function AuthBlock({
           effectiveCallbackMode === "desktop"
             ? undefined
             : effectiveCallbackMode === "manual"
-              ? connection.manualCallbackUrl || "http://127.0.0.1:42813/callback"
-              : defaultRedirectUri();
+              ? manualRedirectUri
+              : serverRedirectUri;
         let clientState: string | undefined;
 
         // Desktop: start Tauri loopback listener first and pass its state + redirectUri to the
@@ -479,16 +514,26 @@ export function AuthBlock({
           clientState = localFlow.state;
         }
 
-        const started = await api.startPluginOAuth!(connection.id, {
-          authorizationEndpoint: cleanAuthEp,
-          tokenEndpoint: tokenEndpoint.trim() || undefined,
-          clientId: cleanClientId,
-          redirectUri,
-          scope: scope.trim() || undefined,
-          state: clientState,
-          oauthCallbackMode: effectiveCallbackMode,
-          force: true,
-        });
+        const shouldForce = connection.status === "ready" || connection.status === "revoked";
+        const startPayload = isDynamicOAuth
+          ? {
+              redirectUri,
+              state: clientState,
+              oauthCallbackMode: effectiveCallbackMode,
+              force: shouldForce,
+            }
+          : {
+              authorizationEndpoint: cleanAuthEp,
+              tokenEndpoint: tokenEndpoint.trim() || undefined,
+              clientId: cleanClientId,
+              redirectUri,
+              scope: scope.trim() || undefined,
+              state: clientState,
+              oauthCallbackMode: effectiveCallbackMode,
+              force: shouldForce,
+            };
+
+        const started = await api.startPluginOAuth!(connection.id, startPayload);
 
         if (!mountedRef.current) {
           if (startedFlowId && bridge?.pluginOAuthCancel) {
@@ -510,7 +555,9 @@ export function AuthBlock({
         onConnectionUpdated({ ...connection, status: "needs_auth", lastError: null });
         onChanged?.();
 
-        if (started.authorizationUrl) {
+        // Manual callback mode stays in BotSeat until the user reads the copy/paste steps
+        // and clicks to open the browser in a fresh user gesture (matching OutcomeGo).
+        if (started.authorizationUrl && resolvedMode !== "manual") {
           if (bridge?.isDesktop && bridge.openExternalUrl) {
             await bridge.openExternalUrl(started.authorizationUrl);
           } else if (typeof window !== "undefined") {
@@ -619,21 +666,27 @@ export function AuthBlock({
           <KeyRound className="w-3.5 h-3.5" strokeWidth={1.75} />
           {t("pcConnOauthTitle")}
         </span>
-        {!waiting && (
+        {(!waiting || !hasLocalAuthFlow) && (
           <Button
             size="xs"
-            variant="primary"
+            variant={connection.status === "ready" ? "secondary" : "primary"}
             leftIcon={<ExternalLink strokeWidth={1.75} />}
             loading={busy}
             disabled={disabled}
             onClick={() => void handleStartOAuth()}
           >
-            {connection.status === "revoked" ? t("pcConnReauth") : t("pcConnOauthStart")}
+            {connection.status === "revoked" || connection.status === "ready"
+              ? t("pcConnReauth")
+              : t("pcConnOauthStart")}
           </Button>
         )}
       </div>
 
-      {waiting && (
+      {isDynamicOAuth && connection.status !== "ready" && (!waiting || !hasLocalAuthFlow) && (
+        <p className="text-micro text-[var(--text-secondary)]">{t("pcConnOauthDynamicHint")}</p>
+      )}
+
+      {waiting && hasLocalAuthFlow && (
         <Banner
           tone="info"
           action={
@@ -641,7 +694,7 @@ export function AuthBlock({
               {lastAuthUrl && (
                 <Button
                   size="xs"
-                  variant="ghost"
+                  variant={activeCallbackMode === "manual" ? "primary" : "ghost"}
                   leftIcon={<ExternalLink strokeWidth={1.75} />}
                   disabled={disabled || busy}
                   onClick={() => {
@@ -652,7 +705,7 @@ export function AuthBlock({
                     }
                   }}
                 >
-                  {t("pcConnOauthReopen")}
+                  {activeCallbackMode === "manual" ? t("pcConnOauthStart") : t("pcConnOauthReopen")}
                 </Button>
               )}
               <Button
@@ -684,77 +737,81 @@ export function AuthBlock({
           className="text-micro text-[var(--text-tertiary)] hover:text-[var(--text-primary)] underline-offset-2 hover:underline"
           onClick={() => setShowAdvanced((v) => !v)}
         >
-          {t("pcConnOauthAdvancedToggle")}
+          {isDynamicOAuth ? t("pcConnOauthCallbackToggle") : t("pcConnOauthAdvancedToggle")}
         </button>
       </div>
 
       {showAdvanced && (
         <div className="space-y-2">
-          <div className="bs-plugin-conn-field">
-            <label
-              htmlFor={`oauth-cid-${connection.id}`}
-              className="text-micro text-[var(--text-secondary)]"
-            >
-              {t("pcConnOauthClientIdLabel")}
-            </label>
-            <input
-              id={`oauth-cid-${connection.id}`}
-              type="text"
-              className="bs-plugin-conn-input"
-              placeholder={t("pcConnOauthClientIdPlaceholder")}
-              disabled={disabled || busy}
-              value={clientId}
-              onChange={(e) => setClientId(e.target.value)}
-            />
-          </div>
-          <div className="bs-plugin-conn-field">
-            <label
-              htmlFor={`oauth-ep-${connection.id}`}
-              className="text-micro text-[var(--text-secondary)]"
-            >
-              {t("pcConnOauthEndpointLabel")}
-            </label>
-            <input
-              id={`oauth-ep-${connection.id}`}
-              type="url"
-              className="bs-plugin-conn-input"
-              disabled={disabled || busy}
-              value={authEndpoint}
-              onChange={(e) => setAuthEndpoint(e.target.value)}
-            />
-          </div>
-          <div className="bs-plugin-conn-field">
-            <label
-              htmlFor={`oauth-tep-${connection.id}`}
-              className="text-micro text-[var(--text-secondary)]"
-            >
-              {t("pcConnOauthTokenEndpointLabel")}
-            </label>
-            <input
-              id={`oauth-tep-${connection.id}`}
-              type="url"
-              className="bs-plugin-conn-input"
-              disabled={disabled || busy}
-              value={tokenEndpoint}
-              onChange={(e) => setTokenEndpoint(e.target.value)}
-            />
-          </div>
-          <div className="bs-plugin-conn-field">
-            <label
-              htmlFor={`oauth-scope-${connection.id}`}
-              className="text-micro text-[var(--text-secondary)]"
-            >
-              {t("pcConnOauthScopeLabel")}
-            </label>
-            <input
-              id={`oauth-scope-${connection.id}`}
-              type="text"
-              className="bs-plugin-conn-input"
-              disabled={disabled || busy}
-              value={scope}
-              onChange={(e) => setScope(e.target.value)}
-            />
-          </div>
+          {!isDynamicOAuth && (
+            <>
+              <div className="bs-plugin-conn-field">
+                <label
+                  htmlFor={`oauth-cid-${connection.id}`}
+                  className="text-micro text-[var(--text-secondary)]"
+                >
+                  {t("pcConnOauthClientIdLabel")}
+                </label>
+                <input
+                  id={`oauth-cid-${connection.id}`}
+                  type="text"
+                  className="bs-plugin-conn-input"
+                  placeholder={t("pcConnOauthClientIdPlaceholder")}
+                  disabled={disabled || busy}
+                  value={clientId}
+                  onChange={(e) => setClientId(e.target.value)}
+                />
+              </div>
+              <div className="bs-plugin-conn-field">
+                <label
+                  htmlFor={`oauth-ep-${connection.id}`}
+                  className="text-micro text-[var(--text-secondary)]"
+                >
+                  {t("pcConnOauthEndpointLabel")}
+                </label>
+                <input
+                  id={`oauth-ep-${connection.id}`}
+                  type="url"
+                  className="bs-plugin-conn-input"
+                  disabled={disabled || busy}
+                  value={authEndpoint}
+                  onChange={(e) => setAuthEndpoint(e.target.value)}
+                />
+              </div>
+              <div className="bs-plugin-conn-field">
+                <label
+                  htmlFor={`oauth-tep-${connection.id}`}
+                  className="text-micro text-[var(--text-secondary)]"
+                >
+                  {t("pcConnOauthTokenEndpointLabel")}
+                </label>
+                <input
+                  id={`oauth-tep-${connection.id}`}
+                  type="url"
+                  className="bs-plugin-conn-input"
+                  disabled={disabled || busy}
+                  value={tokenEndpoint}
+                  onChange={(e) => setTokenEndpoint(e.target.value)}
+                />
+              </div>
+              <div className="bs-plugin-conn-field">
+                <label
+                  htmlFor={`oauth-scope-${connection.id}`}
+                  className="text-micro text-[var(--text-secondary)]"
+                >
+                  {t("pcConnOauthScopeLabel")}
+                </label>
+                <input
+                  id={`oauth-scope-${connection.id}`}
+                  type="text"
+                  className="bs-plugin-conn-input"
+                  disabled={disabled || busy}
+                  value={scope}
+                  onChange={(e) => setScope(e.target.value)}
+                />
+              </div>
+            </>
+          )}
           <div className="bs-plugin-conn-field">
             <label
               htmlFor={`oauth-cb-mode-${connection.id}`}
@@ -837,11 +894,48 @@ export function AuthBlock({
               />
             </div>
           )}
+          {effectiveCallbackMode !== "desktop" && (
+            <div className="bs-plugin-conn-field">
+              <label
+                htmlFor={`oauth-cb-url-${connection.id}`}
+                className="text-micro text-[var(--text-secondary)]"
+              >
+                {t("pcConnOauthCallbackUrlLabel")}
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  id={`oauth-cb-url-${connection.id}`}
+                  type="text"
+                  readOnly
+                  className="bs-plugin-conn-input min-w-0 flex-1"
+                  value={displayCallbackUrl}
+                />
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(displayCallbackUrl).then(() => {
+                      setCopiedCallbackUrl(true);
+                      window.setTimeout(() => setCopiedCallbackUrl(false), 1800);
+                    });
+                  }}
+                >
+                  {copiedCallbackUrl ? t("pcConnOauthCopied") : t("pcConnOauthCopy")}
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
       {showManual && (
         <form className="space-y-2" onSubmit={(e) => void handleManualSubmit(e)} noValidate>
+          {(activeCallbackMode === "manual" || effectiveCallbackMode === "manual") && (
+            <p className="text-micro text-[var(--text-secondary)]">
+              {t("pcConnOauthManualStepsHint")}
+            </p>
+          )}
           <div className="bs-plugin-conn-field">
             <label
               htmlFor={`oauth-manual-${connection.id}`}
