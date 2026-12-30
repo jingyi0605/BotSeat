@@ -794,6 +794,27 @@ export const DESKTOP_CLIENT_CAPABILITIES = [
 
 export const CLIENT_CAPABILITIES_HEADER = "x-botseat-client-capabilities";
 
+export interface NotificationRouteView {
+  mode: "local_only" | "relay" | "direct";
+  relayUrl: string | null;
+  official: boolean;
+  relayRegistered: boolean;
+  termsAcceptedVersion: string | null;
+  termsAcceptedAt: string | null;
+  termsOutdated: boolean;
+  canManage: boolean;
+  managedByEnterprise: boolean;
+  enterpriseRouteConfigured: boolean;
+}
+
+export interface OfficialPushTermsView {
+  version: string;
+  minVersion: string;
+  summary: Record<string, string>;
+  termsUrl: string;
+  privacyUrl: string;
+}
+
 export class BotSeatApiError extends Error {
   readonly code: string;
   readonly status: number;
@@ -1359,6 +1380,11 @@ export interface WorkspaceApi {
     overrideTimeZone?: string | null;
   }): Promise<UserTimeZoneView>;
   getNotificationPreferences?(): Promise<NotificationPreferencesView>;
+  getNotificationRoute?(): Promise<NotificationRouteView>;
+  getOfficialPushTerms?(): Promise<OfficialPushTermsView>;
+  putNotificationRoute?(
+    body: { mode: "relay"; acceptedTermsVersion: string } | { mode: "local_only" },
+  ): Promise<NotificationRouteView>;
   patchNotificationPreferences?(patch: {
     desktopEnabled?: boolean;
     onlyWhenUnfocused?: boolean;
@@ -4482,6 +4508,25 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<UserTimeZoneView>("/api/v0/time-zone", {
       method: "PATCH",
       body: JSON.stringify(patch),
+    });
+  }
+
+  async getNotificationRoute(): Promise<NotificationRouteView> {
+    return this.request<NotificationRouteView>("/api/notification-route", { method: "GET" });
+  }
+
+  async getOfficialPushTerms(): Promise<OfficialPushTermsView> {
+    return this.request<OfficialPushTermsView>("/api/notification-route/official-terms", {
+      method: "GET",
+    });
+  }
+
+  async putNotificationRoute(
+    body: { mode: "relay"; acceptedTermsVersion: string } | { mode: "local_only" },
+  ): Promise<NotificationRouteView> {
+    return this.request<NotificationRouteView>("/api/notification-route", {
+      method: "PUT",
+      body: JSON.stringify(body),
     });
   }
 

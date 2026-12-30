@@ -203,7 +203,7 @@
 
 - [ ] 3.3 投递器通道化与中继自动注册
   - 状态：TODO
-  - 这一步到底做什么：在 `botseat-worker::push` 引入 `PushChannel` 抽象和 `RelayChannel`、`DirectApnsChannel`、`DirectFcmChannel`、`UnifiedPushChannel`、`LocalStreamChannel`，新增 `UnifiedPushClient`；按 provider × 路由 × 协议状态选择通道；对已登记密钥的设备投递前加密信封（`relay`、`direct`、UnifiedPush 一致）；同意协议后首次投递或凭证缺失时注册实例；处理 `terms_outdated`（置 `termsOutdated`，之后 `apns`/`fcm` 按 `local_only` 跳过）；扩展 `mark_failed_retry` 支持 `retryAfterSeconds`；回写设备最近投递结果；`local_only` 路由下 `apns`/`fcm` 记录标记 `skipped`。
+  - 这一步到底做什么：补充 Bot 消息推送生产者（原代码缺失，见 `design.md` §2.1）；在 `botseat-worker::push` 引入 `PushChannel` 抽象和 `RelayChannel`、`DirectApnsChannel`、`DirectFcmChannel`、`UnifiedPushChannel`、`LocalStreamChannel`，新增 `UnifiedPushClient`；按 provider × 路由 × 协议状态选择通道；对已登记密钥的设备投递前加密信封（`relay`、`direct`、UnifiedPush 一致）；同意协议后首次投递或凭证缺失时注册实例；处理 `terms_outdated`（置 `termsOutdated`，之后 `apns`/`fcm` 按 `local_only` 跳过）；扩展 `mark_failed_retry` 支持 `retryAfterSeconds`；回写设备最近投递结果；`local_only` 路由下 `apns`/`fcm` 记录标记 `skipped`。
   - 做完你能看到什么：同一条提醒按设备通道走不同路径，偏好与防重推逻辑完全不变；默认部署没有任何对外推送请求。
   - 先依赖什么：2.1、3.2
   - 开始前先看：
@@ -384,7 +384,7 @@
 ## 阶段 6：官方推送开启、企业空间、验收与收尾
 
 - [ ] 6.1 官方推送服务开启与协议同意界面
-  - 状态：TODO
+  - 状态：IN_PROGRESS（桌面端部分已实现：`PushRouteRows.tsx`；移动端部分由其他 Agent 负责）
   - 这一步到底做什么：在桌面端“设置 → 通用 → 通知”与移动端“推送与通知”中，为服务器所有者（`canManage = true`）提供“开启 BotSeat 官方推送服务”入口：读取 `GET /api/notification-route/official-terms`，展示协议摘要与完整协议、隐私说明链接，勾选同意后提交 `PUT /api/notification-route`；已开启时显示同意版本与时间并可关闭；`termsOutdated` 时提示重新同意；普通成员与企业员工只读展示。
   - 做完你能看到什么：服务器所有者能从桌面端或手机一步开启或关闭官方推送服务，开启前必须看到并同意协议。
   - 先依赖什么：2.2、3.2、5.4
