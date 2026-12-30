@@ -1046,6 +1046,74 @@
     width: 30px;
     height: 30px;
   }
+  .bs-chat-empty--side-chat {
+    min-height: min(50vh, 460px);
+  }
+  .bs-chat-empty-side-emblem {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 76px;
+    height: 76px;
+    margin-bottom: 14px;
+  }
+  .bs-chat-empty-side-emblem::before {
+    content: "";
+    position: absolute;
+    inset: 2px;
+    border-radius: 999px;
+    background: radial-gradient(
+      circle,
+      color-mix(in srgb, var(--bs-empty-tone) 34%, transparent) 0%,
+      color-mix(in srgb, var(--accent) 16%, transparent) 52%,
+      transparent 74%
+    );
+  }
+  .bs-chat-empty-side-emblem > :first-child {
+    position: relative;
+  }
+  .bs-chat-empty-side-fallback {
+    display: grid;
+    place-items: center;
+    width: 52px;
+    height: 52px;
+    border-radius: 18px;
+    background: color-mix(in srgb, var(--accent) 14%, var(--bg-surface-subtle));
+    border: 1px solid var(--border-hairline);
+    color: var(--accent);
+  }
+  .bs-chat-empty-side-chip {
+    position: absolute;
+    right: 6px;
+    bottom: 6px;
+    z-index: 2;
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    color: var(--accent);
+    background: var(--bg-surface-card);
+    border: 1px solid var(--glass-rim-border);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.24);
+  }
+  .bs-chat-empty-side-tag {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 10px;
+    margin-bottom: 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    color: var(--accent-text);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+  }
+  .bs-chat-empty-title--side {
+    font-size: 17px;
+  }
   .bs-chat-empty-title {
     margin: 0;
     font-size: 20px;

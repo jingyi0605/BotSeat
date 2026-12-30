@@ -179,6 +179,7 @@ export interface ClientBootstrapSnapshot {
   runtime: WorkspaceRuntimeSummary;
   capabilities: {
     instance: string[];
+    parallelTasksV1?: boolean;
     modelSettingsHidden: boolean;
   };
   spaceContext: SpaceContext;
@@ -585,6 +586,7 @@ export interface MachineMessagesSettingsView {
 export interface ReplyQuoteSnapshot {
   senderName: string;
   excerpt: string;
+  fullContent?: string;
 }
 
 export interface ChatMessage {
@@ -3482,4 +3484,147 @@ export interface DesktopStorageCleanupReport {
   deletedFiles: number;
   truncatedFiles: number;
   freedBytes: number;
+}
+
+// ============================================================================
+// Spec 023 — Parallel Tasks & Temporary Sessions (`bot_tasks`, `bot_side_chat`)
+// ============================================================================
+
+export type BotTaskStatus =
+  | "queued"
+  | "running"
+  | "waiting_approval"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type BotTaskDeliveryMode = "panel" | "legacy";
+
+export interface BotTaskView {
+  id: string;
+  botId: string;
+  ownerUserId: string;
+  ownershipEpoch: number;
+  originChannelId: string;
+  originChannelName?: string | null;
+  originChannelKind?: string | null;
+  originMessageId?: string | null;
+  assignmentNo: number;
+  generation: number;
+  deliveryMode: BotTaskDeliveryMode;
+  viewedGeneration: number;
+  hasUnreadResult: boolean;
+  resultRef?: Record<string, unknown> | null;
+  activeSubagentId?: string | null;
+  latestRunId?: string | null;
+  title: string;
+  status: BotTaskStatus;
+  workspaceSubdir: string;
+  resultSummary?: string | null;
+  lastError?: string | null;
+  pendingApprovalId?: string | null;
+  pendingApprovalMessageId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string | null;
+}
+
+export interface BotTaskMessage {
+  id: string;
+  subagentId: string;
+  taskId?: string | null;
+  senderKind: "parent_agent" | "user_steer" | string;
+  clientId: string;
+  sequence: number;
+  content: string;
+  consumedAt?: string | null;
+  createdAt: string;
+}
+
+export interface BotTaskRunStep {
+  id: string;
+  sequence: number;
+  kind: string;
+  status: string;
+  title: string;
+  detail?: string | null;
+  toolName?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BotTaskDetailView extends BotTaskView {
+  subagentType?: string | null;
+  subagentStatus?: string | null;
+  prompt?: string | null;
+  resultText?: string | null;
+  messages: BotTaskMessage[];
+  steps?: BotTaskRunStep[];
+}
+
+export interface CreateQuickTaskInput {
+  prompt: string;
+  clientId: string;
+  originChannelId?: string | null;
+  title?: string | null;
+  subagentType?: string | null;
+}
+
+export interface CreateQuickTaskResult {
+  task: BotTaskView;
+  taskId: string;
+  subagentId: string;
+  duplicate: boolean;
+}
+
+export interface PostBotTaskMessageResult {
+  task: BotTaskDetailView;
+  message: BotTaskMessage;
+  delivery: "queued" | "waiting_approval" | "resumed" | string;
+  duplicate: boolean;
+}
+
+export interface StopBotTaskResult {
+  task: BotTaskDetailView;
+  cancelledSubagentIds: string[];
+  cancelledRunIds: string[];
+  cancelledApprovalIds: string[];
+  cancelTransportPending: boolean;
+}
+
+export interface ShareBotTaskResult {
+  message: ChatMessage;
+  duplicate: boolean;
+}
+
+export interface SideChatView {
+  channelId: string;
+  botId: string;
+  name: string;
+  isOpen: boolean;
+  unreadCount: number;
+  lastMessagePreview?: string | null;
+  activeTaskCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateSideChatInput {
+  clientId: string;
+  name?: string | null;
+  initialMessage?: string | null;
+}
+
+export interface CreateSideChatResult {
+  sideChat: SideChatView;
+  initialMessage?: ChatMessage | null;
+  duplicate: boolean;
+}
+
+export interface DeleteSideChatResult {
+  ok: boolean;
+  deleted: boolean;
+  deleting?: boolean;
+  channelId: string;
+  cancelTransportPending: boolean;
 }

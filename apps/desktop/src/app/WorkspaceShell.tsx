@@ -43,11 +43,14 @@ import {
   Target,
   Trash2,
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
+  MessageSquare,
   UserRound,
   Users,
   Wifi,
   WifiOff,
+  X,
 } from "lucide-react";
 import {
   Badge,
@@ -116,6 +119,9 @@ const LazyEnterpriseCenterModal = lazyWithRetry(() =>
 );
 import { nextActivityFocusSeq } from "../features/activity/BotActivityLog";
 import { BotInspector } from "../features/workspace/BotInspector";
+import { toChatDraftReply } from "../lib/chat-drafts";
+import { ComposerSessionBar } from "../features/workspace/ComposerSessionBar";
+import { TaskConversationPane } from "../features/workspace/TaskConversationPane";
 import { SettingsModal, type SettingsTabId } from "../features/settings/SettingsView";
 import { VersionMismatchBanner } from "./VersionMismatchBanner";
 import {
@@ -964,6 +970,21 @@ export function WorkspaceShell({
     routineEventSeq,
     goalEventSeq,
     enterpriseEventSeq,
+    botTasksByBot,
+    sideChatsByBot,
+    activeSideChatByBot,
+    parallelTasksUnsupported,
+    sideChatsUnsupported,
+    taskEventSeq,
+    refreshBotTasks,
+    openSideChat,
+    returnToPrimaryDm,
+    createSideChat,
+    renameSideChat,
+    closeSideChat,
+    deleteSideChat,
+    deleteBotTask,
+    clearFinishedBotTasks,
     setActiveSection,
     selectBot,
     selectChannel,
@@ -982,6 +1003,37 @@ export function WorkspaceShell({
     }
     return false;
   });
+  const [isWideViewport, setIsWideViewport] = useState<boolean>(() => {
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      return window.matchMedia("(min-width: 1280px)").matches;
+    }
+    return false;
+  });
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 1280px)");
+    const onChange = (e: MediaQueryListEvent) => setIsWideViewport(e.matches);
+    setIsWideViewport(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
+  const [sideChatRenameTarget, setSideChatRenameTarget] = useState<{
+    botId: string;
+    channelId: string;
+    name: string;
+  } | null>(null);
+  const [sideChatRenameValue, setSideChatRenameValue] = useState("");
+  const [sideChatDeleteTarget, setSideChatDeleteTarget] = useState<{
+    botId: string;
+    channelId: string;
+  } | null>(null);
+  const [sideChatDeleting, setSideChatDeleting] = useState(false);
+  useEffect(() => {
+    setFocusedTaskId(null);
+    setSideChatRenameTarget(null);
+    setSideChatDeleteTarget(null);
+  }, [selectedBotId]);
   const [captureOpen, setCaptureOpen] = useState(false);
   const [captureSeq, setCaptureSeq] = useState(0);
   const goalRefresh = goalEventSeq + reconnectSeq;
@@ -2411,45 +2463,13 @@ export function WorkspaceShell({
         className="flex-1 min-w-0 bs-workspace-main flex flex-col relative"
       >
         {activeSection === "chat" ? (
-          <>
-            {desktopHost && (
-              <div
-                data-tauri-drag-region=""
-                aria-hidden="true"
-                className="absolute inset-x-0 top-0 h-10 z-[var(--z-sticky)]"
-              />
-            )}
-            {/* Floating conversation capsule opens the right-hand inspector */}
-            {chat && !inspectorOpen && (
-              <button
-                type="button"
-                data-testid="chat-bot-pill"
-                aria-label={chat.name}
-                aria-expanded={inspectorOpen}
-                onClick={() => setInspectorOpen(true)}
-                className="bs-chat-bot-pill bs-glass-capsule"
-              >
-                <span className="w-[30px] h-[30px] rounded-full overflow-hidden shrink-0 inline-flex">
-                  {chat.kind === "group" ? (
-                    <GroupAvatar
-                      index={rosterItems.find((item) => item.channelId === chat.id)?.avatarIndex ?? 0}
-                    />
-                  ) : (
-                    <BotAvatar
-                      icon={chat.icon}
-                      color={chat.color}
-                      avatarUrl={chat.avatarUrl}
-                      fallbackName={chat.name}
-                      size={30}
-                    />
-                  )}
-                </span>
-                <span className="min-w-0 text-body-sm font-medium text-[var(--text-primary)] truncate">
-                  {chat.name}
-                </span>
-              </button>
-            )}
-          </>
+          desktopHost ? (
+            <div
+              data-tauri-drag-region=""
+              aria-hidden="true"
+              className="absolute inset-x-0 top-0 h-10 z-[var(--z-sticky)]"
+            />
+          ) : null
         ) : activeSection === "outcomes" ? null : (
           /* Goal navigation serves as its own draggable header. */
           <header
@@ -2554,74 +2574,433 @@ export function WorkspaceShell({
         )}
 
         {/* Section Body */}
-        {activeSection === "chat" || activeSection === "settings" || activeSection === "plugins" ? (
-          <ChatView
-            api={api}
-            bridge={bridge}
-            authScope={session?.authScope ?? "default"}
-            channelId={selectedChannelId ?? selectedChannel?.id ?? null}
-            unread={
-              activeSection === "chat" && !settingsOpen && !pluginsOpen && !searchOpen && !previewDoc
-                ? serverUnread?.[selectedChannelId ?? selectedChannel?.id ?? ""]
-                : undefined
-            }
-            onChannelRead={refreshUnread}
-            channelTitle={selectedBot?.name || selectedChannel?.name || t("navChat")}
-            channelKind={
-              snapshot?.channels.find(
-                (c) => c.id === (selectedChannelId ?? selectedChannel?.id),
-              )?.kind ?? (selectedBot ? "bot_dm" : null)
-            }
-            defaultBotId={selectedBot?.id ?? null}
-            bots={snapshot?.bots ?? []}
-            locale={locale}
-            enterprisePaused={enterprisePaused}
-            isEnterprise={isEnterprise}
-            workspaceLoading={!snapshot && (loading || (Boolean(api) && !loadError))}
-            refreshSeq={
-              ((selectedChannelId ?? selectedChannel?.id)
-                ? (channelEventSeq[(selectedChannelId ?? selectedChannel?.id)!] ?? 0)
-                : 0) +
-              reconnectSeq +
-              featureSettingsSeq
-            }
-            stopBranchSignal={stopBranchSignal}
-            dictationSignal={dictationSignal}
-            fnDictation={fnDictation}
-            queuedPrompt={queuedPrompt}
-            onPromptConsumed={consumePrompt}
-            onOpenActivity={openBotActivity}
-            onOpenRoutine={selectedBot ? openBotRoutine : undefined}
-            onOpenOutcome={openOutcomeById}
-            onActivityRunsChange={reconcileChannelActiveRuns}
-            onOpenStoragePlugins={() => {
-              setPluginsInitialView("category:storage");
-              setPluginsOpen(true);
-            }}
-            storageRefreshSeq={storageComposerRefreshSeq}
-            onPreviewAttachment={setPreviewDoc}
-            renderRichContent={(content, compact, options) => (
-              <RichMarkdown
-                content={content}
+        {activeSection === "chat" || activeSection === "settings" || activeSection === "plugins" ? (() => {
+          const botSideChats = selectedBot ? (sideChatsByBot[selectedBot.id] ?? []) : [];
+          const botTasks = selectedBot ? (botTasksByBot[selectedBot.id] ?? []) : [];
+          const activeSideChatId = selectedBot ? (activeSideChatByBot[selectedBot.id] ?? null) : null;
+          const activeSideChat = activeSideChatId
+            ? botSideChats.find((sc) => sc.channelId === activeSideChatId) ?? null
+            : null;
+          const dmChannelId = selectedBot
+            ? resolveBotDirectChannelId(selectedBot, snapshot)
+            : null;
+          const primaryChannelId = selectedBot
+            ? dmChannelId
+            : (selectedChannelId ?? selectedChannel?.id ?? null);
+          const resolvedPrimaryKind =
+            snapshot?.channels.find((c) => c.id === primaryChannelId)?.kind ??
+            (selectedBot && primaryChannelId === dmChannelId ? "bot_dm" : null);
+
+          const runningSideChatIds = new Set<string>(
+            (snapshot?.activeRuns ?? [])
+              .filter(isVisibleActiveRun)
+              .map((run) => run.channelId)
+              .filter((cid): cid is string => Boolean(cid)),
+          );
+
+          const buildSessionBar = (currentCid: string | null) =>
+            selectedBot && resolvedPrimaryKind !== "group" ? (
+              <ComposerSessionBar
+                botId={selectedBot.id}
+                activeChannelId={currentCid}
+                primaryDmChannelId={dmChannelId}
+                sideChats={botSideChats}
+                tasks={botTasks}
+                runningSideChatIds={runningSideChatIds}
+                sideChatsUnsupported={sideChatsUnsupported}
+                parallelTasksUnsupported={parallelTasksUnsupported}
                 locale={locale}
-                appearance={appearance}
-                compact={compact}
-                api={api}
-                bridge={bridge}
-                onPreviewAttachment={setPreviewDoc}
-                richBlocks={options?.richBlocks ?? false}
-                streaming={options?.streaming ?? false}
+                onSelectPrimaryDm={() => {
+                  setFocusedTaskId(null);
+                  returnToPrimaryDm(selectedBot.id);
+                }}
+                onSelectSideChat={(cid) => {
+                  setFocusedTaskId(null);
+                  openSideChat(selectedBot.id, cid);
+                }}
+                onSelectTask={(tid) => {
+                  setFocusedTaskId(tid);
+                }}
+                onDeleteTask={async (tid) => {
+                  if (focusedTaskId === tid) setFocusedTaskId(null);
+                  await deleteBotTask(selectedBot.id, tid);
+                }}
+                onClearFinishedTasks={async () => {
+                  if (
+                    focusedTaskId &&
+                    botTasks.some(
+                      (t) =>
+                        t.id === focusedTaskId &&
+                        (t.status === "completed" ||
+                          t.status === "failed" ||
+                          t.status === "cancelled"),
+                    )
+                  ) {
+                    setFocusedTaskId(null);
+                  }
+                  await clearFinishedBotTasks(selectedBot.id);
+                }}
+                onRenameSideChat={async (cid, name) => {
+                  await renameSideChat(selectedBot.id, cid, name);
+                }}
+                onCloseSideChat={async (cid) => {
+                  await closeSideChat(selectedBot.id, cid);
+                }}
+                onDeleteSideChat={async (cid) => {
+                  await deleteSideChat(selectedBot.id, cid);
+                }}
               />
-            )}
-            renderPresentation={(presentation) => (
-              <ChunkErrorBoundary locale={locale} compact>
-                <Suspense fallback={null}>
-                  <LazyPresentationView presentation={presentation} locale={locale} />
-                </Suspense>
-              </ChunkErrorBoundary>
-            )}
-          />
-        ) : activeSection === "outcomes" ? (
+            ) : undefined;
+
+          const handleStartSideChatFromMessage =
+            selectedBot && !sideChatsUnsupported && resolvedPrimaryKind !== "group"
+              ? async (msg: import("../lib/types").ChatMessage) => {
+                  const cleanSnippet = msg.content
+                    .replace(/```[\s\S]*?```/g, " ")
+                    .replace(/[#>*`_~\[\]()]/g, " ")
+                    .replace(/\s+/g, " ")
+                    .trim();
+                  const derivedTitle = cleanSnippet
+                    ? cleanSnippet.length > 18
+                      ? `${cleanSnippet.slice(0, 18)}…`
+                      : cleanSnippet
+                    : undefined;
+                  const quotedReply = toChatDraftReply({
+                    ...msg,
+                    senderName:
+                      msg.senderName?.trim() ||
+                      (msg.senderKind === "bot" ? selectedBot.name : ""),
+                  });
+                  await createSideChat(selectedBot.id, {
+                    ...(derivedTitle ? { name: derivedTitle } : {}),
+                    quotedReply,
+                  });
+                }
+              : undefined;
+
+          const renderChatPane = (opts: {
+            cid: string | null;
+            title: string;
+            kind: string | null;
+            showSessionBar: boolean;
+          }) => (
+            <ChatView
+              api={api}
+              bridge={bridge}
+              authScope={session?.authScope ?? "default"}
+              channelId={opts.cid}
+              unread={
+                activeSection === "chat" && !settingsOpen && !pluginsOpen && !searchOpen && !previewDoc
+                  ? serverUnread?.[opts.cid ?? ""]
+                  : undefined
+              }
+              onChannelRead={refreshUnread}
+              channelTitle={opts.title}
+              channelKind={opts.kind}
+              defaultBotId={selectedBot?.id ?? null}
+              bots={snapshot?.bots ?? []}
+              locale={locale}
+              enterprisePaused={enterprisePaused}
+              isEnterprise={isEnterprise}
+              workspaceLoading={!snapshot && (loading || (Boolean(api) && !loadError))}
+              refreshSeq={
+                (opts.cid ? (channelEventSeq[opts.cid] ?? 0) : 0) +
+                reconnectSeq +
+                featureSettingsSeq
+              }
+              stopBranchSignal={stopBranchSignal}
+              dictationSignal={dictationSignal}
+              fnDictation={fnDictation}
+              queuedPrompt={opts.kind === "bot_side_chat" ? null : queuedPrompt}
+              onPromptConsumed={consumePrompt}
+              onOpenActivity={openBotActivity}
+              onOpenRoutine={selectedBot ? openBotRoutine : undefined}
+              onOpenOutcome={openOutcomeById}
+              onActivityRunsChange={reconcileChannelActiveRuns}
+              onOpenStoragePlugins={() => {
+                setPluginsInitialView("category:storage");
+                setPluginsOpen(true);
+              }}
+              storageRefreshSeq={storageComposerRefreshSeq}
+              onPreviewAttachment={setPreviewDoc}
+              aboveComposerBar={opts.showSessionBar ? buildSessionBar(opts.cid) : undefined}
+              onStartSideChatFromMessage={handleStartSideChatFromMessage}
+              renderRichContent={(content, compact, options) => (
+                <RichMarkdown
+                  content={content}
+                  locale={locale}
+                  appearance={appearance}
+                  compact={compact}
+                  api={api}
+                  bridge={bridge}
+                  onPreviewAttachment={setPreviewDoc}
+                  richBlocks={options?.richBlocks ?? false}
+                  streaming={options?.streaming ?? false}
+                />
+              )}
+              renderPresentation={(presentation) => (
+                <ChunkErrorBoundary locale={locale} compact>
+                  <Suspense fallback={null}>
+                    <LazyPresentationView presentation={presentation} locale={locale} />
+                  </Suspense>
+                </ChunkErrorBoundary>
+              )}
+            />
+          );
+
+          const renderFloatingBotPill = () =>
+            activeSection === "chat" && chat && !inspectorOpen ? (
+              <button
+                type="button"
+                data-testid="chat-bot-pill"
+                aria-label={chat.name}
+                aria-expanded={inspectorOpen}
+                onClick={() => setInspectorOpen(true)}
+                onContextMenu={(e) => {
+                  const matched =
+                    chat.kind === "group"
+                      ? rosterItems.find((item) => item.channelId === chat.id)
+                      : rosterItems.find(
+                          (item) => item.kind === "bot" && item.bot?.id === chat.id,
+                        );
+                  if (matched) {
+                    handleRowContextMenu(e, matched.id);
+                  }
+                }}
+                className="bs-chat-bot-pill bs-glass-capsule"
+              >
+                <span className="w-[30px] h-[30px] rounded-full overflow-hidden shrink-0 inline-flex">
+                  {chat.kind === "group" ? (
+                    <GroupAvatar
+                      index={rosterItems.find((item) => item.channelId === chat.id)?.avatarIndex ?? 0}
+                    />
+                  ) : (
+                    <BotAvatar
+                      icon={chat.icon}
+                      color={chat.color}
+                      avatarUrl={chat.avatarUrl}
+                      fallbackName={chat.name}
+                      size={30}
+                    />
+                  )}
+                </span>
+                <span className="min-w-0 text-body-sm font-medium text-[var(--text-primary)] truncate">
+                  {chat.name}
+                </span>
+              </button>
+            ) : null;
+
+          const renderSideChatHeader = (sc: NonNullable<typeof activeSideChat>) => (
+            <div
+              data-testid="side-chat-pane-header"
+              data-desktop-host={desktopHost ? "true" : undefined}
+              data-sidebar-collapsed={!sidebarPresence.shown ? "true" : "false"}
+              className="bs-side-chat-header"
+            >
+              {!isWideViewport && selectedBot && (
+                <button
+                  type="button"
+                  onClick={() => returnToPrimaryDm(selectedBot.id)}
+                  data-testid="side-chat-return-primary-btn"
+                  className="bs-side-chat-back-pill bs-glass-capsule"
+                >
+                  <ArrowLeft size={14} strokeWidth={1.9} />
+                  <span>{t("sideChatReturnPrimary")}</span>
+                </button>
+              )}
+
+              <div
+                className="bs-side-chat-title-pill bs-glass-capsule"
+                title={t("sideChatHeaderHint")}
+              >
+                <span className="bs-side-chat-title-badge" aria-hidden="true">
+                  <MessageSquare size={13} strokeWidth={1.9} />
+                </span>
+                <span className="min-w-0 truncate text-body-sm font-medium text-[var(--text-primary)]">
+                  {sc.name}
+                </span>
+              </div>
+
+              {selectedBot && (
+                <div className="bs-side-chat-actions-pill bs-glass-capsule">
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label={sc.name}
+                        title={sc.name}
+                        data-testid="side-chat-pane-menu-btn"
+                        className="bs-side-chat-action-btn"
+                      >
+                        <MoreHorizontal size={15} strokeWidth={1.85} />
+                      </button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" sideOffset={8}>
+                      <DropdownMenuItem
+                        icon={<Pencil size={14} />}
+                        onSelect={() => {
+                          setSideChatRenameTarget({
+                            botId: selectedBot.id,
+                            channelId: sc.channelId,
+                            name: sc.name,
+                          });
+                          setSideChatRenameValue(sc.name);
+                        }}
+                      >
+                        {t("sideChatRename")}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        icon={<X size={14} />}
+                        onSelect={() => void closeSideChat(selectedBot.id, sc.channelId)}
+                      >
+                        {t("sideChatClose")}
+                      </DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        danger
+                        icon={<Trash2 size={14} />}
+                        onSelect={() =>
+                          setSideChatDeleteTarget({
+                            botId: selectedBot.id,
+                            channelId: sc.channelId,
+                          })
+                        }
+                      >
+                        {t("sideChatDelete")}
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+
+                  <span className="h-3.5 w-px bg-[var(--border-hairline)]" aria-hidden="true" />
+
+                  <button
+                    type="button"
+                    aria-label={t("sideChatClose")}
+                    title={t("sideChatClose")}
+                    onClick={() => void closeSideChat(selectedBot.id, sc.channelId)}
+                    data-testid="side-chat-pane-close-btn"
+                    className="bs-side-chat-action-btn"
+                  >
+                    <X size={15} strokeWidth={1.85} />
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+
+          const focusedTaskSummary =
+            selectedBot && focusedTaskId
+              ? botTasks.find((item) => item.id === focusedTaskId) ?? null
+              : null;
+
+          const renderTaskPane = (showBar: boolean) =>
+            selectedBot && focusedTaskId ? (
+              <TaskConversationPane
+                api={api}
+                authScope={session?.authScope ?? "default"}
+                bot={selectedBot}
+                taskId={focusedTaskId}
+                taskSummary={focusedTaskSummary}
+                locale={locale}
+                isWideViewport={isWideViewport}
+                desktopHost={Boolean(desktopHost)}
+                sidebarCollapsed={!sidebarPresence.shown}
+                refreshSeq={taskEventSeq + reconnectSeq}
+                aboveComposerBar={showBar ? buildSessionBar(primaryChannelId) : undefined}
+                onClose={() => setFocusedTaskId(null)}
+                onReturnPrimary={() => {
+                  setFocusedTaskId(null);
+                  returnToPrimaryDm(selectedBot.id);
+                }}
+                onDelete={async () => {
+                  const tid = focusedTaskId;
+                  setFocusedTaskId(null);
+                  if (tid) await deleteBotTask(selectedBot.id, tid);
+                }}
+                onTaskMutated={() => void refreshBotTasks(selectedBot.id)}
+                onJumpToOrigin={(cid, kind) => {
+                  setFocusedTaskId(null);
+                  if (kind === "bot_side_chat") {
+                    openSideChat(selectedBot.id, cid);
+                  } else {
+                    returnToPrimaryDm(selectedBot.id);
+                  }
+                }}
+                renderRichContent={(content, compact, options) => (
+                  <RichMarkdown
+                    content={content}
+                    locale={locale}
+                    appearance={appearance}
+                    compact={compact}
+                    api={api}
+                    bridge={bridge}
+                    onPreviewAttachment={setPreviewDoc}
+                    richBlocks={options?.richBlocks ?? false}
+                    streaming={options?.streaming ?? false}
+                  />
+                )}
+              />
+            ) : null;
+
+          const hasTaskPane = Boolean(selectedBot && focusedTaskId);
+          const hasSideChatPane = Boolean(!hasTaskPane && selectedBot && activeSideChat);
+          const hasAnyRightPane = hasTaskPane || hasSideChatPane;
+          const hidePrimaryOnNarrow = hasAnyRightPane && !isWideViewport;
+
+          // Keep one stable flex skeleton mounted regardless of whether a right pane is open,
+          // so the primary ChatView NEVER unmounts/remounts or flashes layout on open/close.
+          return (
+            <div
+              className="flex flex-1 min-h-0 min-w-0 divide-x divide-[var(--border-hairline)]"
+              data-testid={
+                hasTaskPane && isWideViewport
+                  ? "chat-split-task-layout"
+                  : hasSideChatPane && isWideViewport
+                    ? "chat-split-side-chat-layout"
+                    : undefined
+              }
+            >
+              <div
+                className={
+                  hidePrimaryOnNarrow
+                    ? "hidden"
+                    : "relative flex flex-1 min-w-0 min-h-0 flex-col"
+                }
+              >
+                {renderFloatingBotPill()}
+                {renderChatPane({
+                  cid: primaryChannelId,
+                  title: selectedBot?.name || selectedChannel?.name || t("navChat"),
+                  kind: resolvedPrimaryKind,
+                  showSessionBar: true,
+                })}
+              </div>
+
+              {hasTaskPane && (
+                <div className="flex flex-1 min-w-0 min-h-0 flex-col">
+                  {renderTaskPane(!isWideViewport)}
+                </div>
+              )}
+
+              {hasSideChatPane && activeSideChat && (
+                <div
+                  className="bs-side-chat-pane flex flex-1 min-w-0 min-h-0 flex-col"
+                  data-testid="side-chat-pane"
+                >
+                  {renderSideChatHeader(activeSideChat)}
+                  <div className="flex flex-1 min-h-0 flex-col">
+                    {renderChatPane({
+                      cid: activeSideChat.channelId,
+                      title: activeSideChat.name,
+                      kind: "bot_side_chat",
+                      showSessionBar: !isWideViewport,
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })() : activeSection === "outcomes" ? (
           <ChunkErrorBoundary locale={locale}>
             <Suspense fallback={null}>
               <LazyOutcomesView
@@ -2914,6 +3293,34 @@ export function WorkspaceShell({
           }}
           onPointerDown={(e) => e.stopPropagation()}
         >
+          {(() => {
+            const targetItem = rosterItems.find((it) => it.id === contextMenu.itemId);
+            if (!targetItem || targetItem.kind !== "bot" || !targetItem.bot || sideChatsUnsupported) {
+              return null;
+            }
+            const botTarget = targetItem.bot;
+            return (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="bot-context-new-side-chat"
+                  disabled={enterprisePaused}
+                  className="bs-menu-item w-full cursor-pointer hover:bg-[var(--menu-item-highlight)] disabled:opacity-50 disabled:cursor-not-allowed"
+                  onClick={() => {
+                    setContextMenu(null);
+                    void createSideChat(botTarget.id);
+                  }}
+                >
+                  <span className="bs-menu-item-icon">
+                    <MessageSquare strokeWidth={1.75} />
+                  </span>
+                  <span>{t("inspectorNewSideChat")}</span>
+                </button>
+                <div role="separator" className="bs-menu-separator" />
+              </>
+            );
+          })()}
           <button
             type="button"
             role="menuitem"
@@ -3344,6 +3751,96 @@ export function WorkspaceShell({
             )}
           </div>
         </form>
+      </Modal>
+      <Modal
+        open={Boolean(sideChatRenameTarget)}
+        onOpenChange={(o) => {
+          if (!o) setSideChatRenameTarget(null);
+        }}
+        size="sm"
+        title={t("sideChatRename")}
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              type="button"
+              onClick={() => setSideChatRenameTarget(null)}
+            >
+              {t("cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              type="submit"
+              form="side-chat-pane-rename-form"
+              disabled={!sideChatRenameValue.trim()}
+            >
+              {t("save")}
+            </Button>
+          </div>
+        }
+      >
+        <form
+          id="side-chat-pane-rename-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!sideChatRenameTarget || !sideChatRenameValue.trim()) return;
+            const target = sideChatRenameTarget;
+            const nextName = sideChatRenameValue.trim();
+            setSideChatRenameTarget(null);
+            void renameSideChat(target.botId, target.channelId, nextName);
+          }}
+        >
+          <Input
+            value={sideChatRenameValue}
+            onChange={(e) => setSideChatRenameValue(e.target.value)}
+            placeholder={t("sideChatRenamePrompt")}
+            autoFocus
+          />
+        </form>
+      </Modal>
+      <Modal
+        open={Boolean(sideChatDeleteTarget)}
+        onOpenChange={(o) => {
+          if (!o && !sideChatDeleting) setSideChatDeleteTarget(null);
+        }}
+        size="sm"
+        title={t("sideChatDeleteConfirmTitle")}
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              type="button"
+              disabled={sideChatDeleting}
+              onClick={() => setSideChatDeleteTarget(null)}
+            >
+              {t("cancel")}
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              loading={sideChatDeleting}
+              onClick={async () => {
+                if (!sideChatDeleteTarget || sideChatDeleting) return;
+                setSideChatDeleting(true);
+                try {
+                  await deleteSideChat(sideChatDeleteTarget.botId, sideChatDeleteTarget.channelId);
+                  setSideChatDeleteTarget(null);
+                } finally {
+                  setSideChatDeleting(false);
+                }
+              }}
+            >
+              {t("sideChatDelete")}
+            </Button>
+          </div>
+        }
+      >
+        <p className="text-body-sm text-[var(--text-secondary)] leading-relaxed">
+          {t("sideChatDeleteConfirmBody")}
+        </p>
       </Modal>
     </div>
     </DurableSendProvider>

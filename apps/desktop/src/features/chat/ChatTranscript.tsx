@@ -9,7 +9,7 @@ import {
   useLayoutEffect,
   useState,
 } from "react";
-import { ArrowLeftRight, ChevronDown, ChevronRight, LockKeyhole, Mic, Users } from "lucide-react";
+import { ArrowLeftRight, ChevronDown, ChevronRight, LockKeyhole, MessageSquare, Mic, Users } from "lucide-react";
 import { BotAvatar, PrimaryBotCrownBadge, botToneVar } from "../../components/brand/BotAvatar";
 import { robotPalette } from "../../components/brand/robotLooks";
 import { Spinner } from "../../components/ui";
@@ -971,6 +971,8 @@ export function ChatEmptyState({
   hint,
   starters = [],
   onStarter,
+  variant = "default",
+  badgeLabel,
 }: {
   bot?: BotSummary | null;
   title: string;
@@ -978,7 +980,50 @@ export function ChatEmptyState({
   hint: string;
   starters?: string[];
   onStarter?: (text: string) => void;
+  variant?: "default" | "side_chat";
+  badgeLabel?: string;
 }) {
+  if (variant === "side_chat") {
+    return (
+      <section className="bs-chat-empty bs-chat-empty--side-chat" data-testid="chat-empty-state">
+        <div
+          className="bs-chat-empty-side-emblem"
+          style={{ "--bs-empty-tone": robotPalette(bot?.color)[0] } as CSSProperties}
+        >
+          {bot ? (
+            <ChatBotAvatar bot={bot} name={bot.name || title} size={52} />
+          ) : (
+            <span className="bs-chat-empty-side-fallback">
+              <MessageSquare strokeWidth={1.75} />
+            </span>
+          )}
+          <span className="bs-chat-empty-side-chip" aria-hidden="true">
+            <MessageSquare size={12} strokeWidth={2} />
+          </span>
+        </div>
+        {badgeLabel && (
+          <span className="bs-chat-empty-side-tag">{badgeLabel}</span>
+        )}
+        <h2 className="bs-chat-empty-title bs-chat-empty-title--side">{title}</h2>
+        <p className="bs-chat-empty-hint">{hint}</p>
+        {starters.length > 0 && onStarter && (
+          <div className="bs-chat-empty-starters">
+            {starters.map((text) => (
+              <button
+                key={text}
+                type="button"
+                className="bs-chat-empty-starter"
+                onClick={() => onStarter(text)}
+              >
+                {text}
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+    );
+  }
+
   return (
     <section className="bs-chat-empty" data-testid="chat-empty-state">
       <div

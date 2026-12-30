@@ -65,7 +65,11 @@ export function useConversationStop({
   const onEarlyStopResolvedRef = useRef(onEarlyStopResolved);
   onEarlyStopResolvedRef.current = onEarlyStopResolved;
 
-  const supported = Boolean(channelId && api && (channelKind === "bot_dm" || channelKind === "group"));
+  const supported = Boolean(
+    channelId &&
+      api &&
+      (channelKind === "bot_dm" || channelKind === "bot_side_chat" || channelKind === "group"),
+  );
   const { current, running, expected } = supported && channelId
     ? conversationTargets(runs, channelId)
     : { current: undefined, running: [] as string[], expected: [] as string[] };

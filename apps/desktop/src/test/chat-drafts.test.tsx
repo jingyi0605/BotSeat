@@ -5,6 +5,7 @@ import { ChatView, type ChatViewProps } from "../features/chat/ChatView";
 import {
   resetChatDraftMemoryForTests,
   resolveChatDraftKey,
+  resolveTaskDraftKey,
 } from "../lib/chat-drafts";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import { hostBridge, type HostBridge } from "../lib/host-bridge";
@@ -111,7 +112,7 @@ describe("Chat draft isolation and persistence (PC & Web)", () => {
     resetChatDraftMemoryForTests({ clearStorage: true });
   });
 
-  it("derives bot-isolated keys for direct chats and channel-isolated keys for group chats", () => {
+  it("derives bot-isolated keys for primary DMs, channel keys for temporary sessions & groups, and task keys for targeted steering", () => {
     expect(
       resolveChatDraftKey({ channelId: "chan-atlas", channelKind: "bot_dm", defaultBotId: "bot-atlas" }),
     ).toBe("bot:bot-atlas");
@@ -119,9 +120,51 @@ describe("Chat draft isolation and persistence (PC & Web)", () => {
       resolveChatDraftKey({ channelId: "bot-atlas", channelKind: "bot_dm", defaultBotId: "bot-atlas" }),
     ).toBe("bot:bot-atlas");
     expect(
+      resolveChatDraftKey({ channelId: "side-pricing", channelKind: "bot_side_chat", defaultBotId: "bot-atlas" }),
+    ).toBe("channel:side-pricing");
+    expect(
       resolveChatDraftKey({ channelId: "chan-warroom", channelKind: "group", defaultBotId: "bot-atlas" }),
     ).toBe("channel:chan-warroom");
     expect(resolveChatDraftKey({ channelId: null, channelKind: null, defaultBotId: null })).toBeNull();
+    expect(resolveTaskDraftKey("task-123")).toBe("task:task-123");
+    expect(resolveTaskDraftKey("  ")).toBeNull();
+  });
+
+  it("isolates primary DM and temporary session drafts for the same bot without overwriting either", () => {
+    const { rerenderWith } = renderChat();
+
+    const input = () => screen.getByRole("textbox");
+    fireEvent.change(input(), { target: { value: "Primary DM supplier email draft" } });
+    expect(input()).toHaveValue("Primary DM supplier email draft");
+
+    // Switch into a temporary session belonging to the SAME bot (bot-atlas).
+    rerenderWith({
+      channelId: "side-pricing-1",
+      channelTitle: "供应商报价",
+      channelKind: "bot_side_chat",
+      defaultBotId: "bot-atlas",
+    });
+    expect(input()).toHaveValue("");
+    fireEvent.change(input(), { target: { value: "Temporary session draft" } });
+    expect(input()).toHaveValue("Temporary session draft");
+
+    // Return to primary DM: original draft is 100% intact.
+    rerenderWith({
+      channelId: "chan-atlas",
+      channelTitle: "Atlas",
+      channelKind: "bot_dm",
+      defaultBotId: "bot-atlas",
+    });
+    expect(input()).toHaveValue("Primary DM supplier email draft");
+
+    // Return to temporary session: its draft is also preserved.
+    rerenderWith({
+      channelId: "side-pricing-1",
+      channelTitle: "供应商报价",
+      channelKind: "bot_side_chat",
+      defaultBotId: "bot-atlas",
+    });
+    expect(input()).toHaveValue("Temporary session draft");
   });
 
   it("isolates drafts per bot and group when switching conversations without leaking or overwriting", () => {

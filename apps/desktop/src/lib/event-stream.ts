@@ -316,6 +316,7 @@ export class EventStreamClient {
     const headers: Record<string, string> = {
       Accept: accept,
       "Last-Event-ID": this.cursor,
+      "x-botseat-capabilities": "parallelTasksV1",
     };
     const token = this.getToken();
     if (token) {
@@ -325,7 +326,7 @@ export class EventStreamClient {
   }
 
   private async consumeSseOnce(signal: AbortSignal): Promise<void> {
-    const url = `${this.baseUrl}/api/v0/events?after=${encodeURIComponent(this.cursor)}`;
+    const url = `${this.baseUrl}/api/v0/events?after=${encodeURIComponent(this.cursor)}&capabilities=parallelTasksV1`;
     const { controller: attempt, cleanup } = createLinkedAbortController(signal);
     this.attemptController = attempt;
 
@@ -479,7 +480,7 @@ export class EventStreamClient {
     // Use an immediate probe (`waitMs=0`) while disconnected so recovery clears the
     // offline banner right away instead of waiting up to 25s for the next event.
     const waitMs = this.connected ? this.pollWaitMs : 0;
-    const url = `${this.baseUrl}/api/v0/events/poll?after=${encodeURIComponent(this.cursor)}&waitMs=${waitMs}`;
+    const url = `${this.baseUrl}/api/v0/events/poll?after=${encodeURIComponent(this.cursor)}&waitMs=${waitMs}&capabilities=parallelTasksV1`;
     const { controller: attempt, cleanup } = createLinkedAbortController(signal);
     this.attemptController = attempt;
 
