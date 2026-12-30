@@ -5,6 +5,7 @@ pub mod autostart;
 pub mod bootstrap;
 pub mod doctor;
 pub mod engine;
+pub mod install_report;
 pub mod install_setup;
 pub mod lifecycle;
 pub mod migrate;

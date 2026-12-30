@@ -414,6 +414,33 @@ async fn install_setup_wizard_and_doctor_personal_vs_enterprise() {
     .await
     .unwrap();
     assert!(inst_out.contains("Installed BotSeat"));
+    assert!(inst_out.contains("Next steps:"));
+    assert!(inst_out.contains("Install log"));
+    let install_logs: Vec<_> = std::fs::read_dir(install_dir.join("logs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("install-") && n.ends_with(".log"))
+        })
+        .collect();
+    assert_eq!(install_logs.len(), 1);
+    let install_log = std::fs::read_to_string(&install_logs[0]).unwrap();
+    for needle in [
+        "install started",
+        "Container engine ready",
+        "Pulling container images",
+        "[compose pull] exit status 0",
+        "Service is healthy",
+        "install finished",
+    ] {
+        assert!(
+            install_log.contains(needle),
+            "install log missing `{needle}`:\n{install_log}"
+        );
+    }
     let env_after_install = read_env_file(&install_dir.join(".env")).unwrap();
     assert_eq!(env_after_install["BOTSEAT_ACCESS_MODE"], "https");
     assert_eq!(
@@ -1899,4 +1926,58 @@ async fn update_without_version_resolves_latest_by_channel_and_short_circuits_wh
         runner.recorded().len() > recs_before_noop,
         "--force must execute docker pull/up"
     );
+}
+
+#[tokio::test]
+async fn install_failure_reports_localized_log_path_and_embeds_installer_transcript() {
+    let tmp = tempfile::tempdir().unwrap();
+    let install_dir = tmp.path().join("inst-fail");
+    let transcript = tmp.path().join("installer.log");
+    std::fs::write(&transcript, "[t] handing off to: botseat install\n").unwrap();
+    let runner = make_ready_docker_runner();
+    let mut env = BTreeMap::new();
+    env.insert("BOTSEAT_LANGUAGE".to_owned(), "zh-CN".to_owned());
+    env.insert(
+        "BOTSEAT_INSTALLER_LOG".to_owned(),
+        transcript.display().to_string(),
+    );
+
+    let err = run_cli_async(
+        &argv(&[
+            "botseat",
+            "--dir",
+            &install_dir.display().to_string(),
+            "install",
+            "--no-setup",
+            "--compose-url",
+            &format!("file://{}", tmp.path().join("missing.yaml").display()),
+            "--allow-unsigned",
+        ]),
+        env,
+        runner,
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(err.message.contains("安装日志："), "{}", err.message);
+    assert!(err.message.contains("botseat doctor"), "{}", err.message);
+    let log_path = std::fs::read_dir(install_dir.join("logs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("install-"))
+        })
+        .expect("install log must exist after a failed install");
+    assert!(err.message.contains(&log_path.display().to_string()));
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("installer script transcript"), "{log}");
+    assert!(log.contains("handing off to: botseat install"), "{log}");
+    assert!(log.contains("正在下载 v"), "{log}");
+    assert!(log.contains("install failed:"), "{log}");
 }
