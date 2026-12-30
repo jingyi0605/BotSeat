@@ -1,7 +1,10 @@
 import UserNotifications
 
 /// Lightweight Notification Service Extension (`dev.botseat.mobile.notifications`, `design.md` §3.3.3).
-/// Never launches a Flutter Engine; enriches rich BotSeat push payloads within the OS time budget.
+/// Never launches a Flutter Engine. Decrypts the `bs` envelope with the per-scope payload key from
+/// the shared keychain group and rewrites title/body/thread/userInfo. On any failure (missing key,
+/// auth failure, timeout) the original payload is delivered, which carries the localized generic
+/// `PUSH_GENERIC_BODY` alert text.
 final class NotificationService: UNNotificationServiceExtension {
   private var contentHandler: ((UNNotificationContent) -> Void)?
   private var bestAttemptContent: UNMutableNotificationContent?
@@ -17,19 +20,15 @@ final class NotificationService: UNNotificationServiceExtension {
     }
     bestAttemptContent = mutable
 
-    let userInfo = request.content.userInfo
-    if let botName = userInfo["botName"] as? String, !botName.isEmpty, mutable.title.isEmpty {
-      mutable.title = botName
+    if let payload = Self.decrypt(userInfo: request.content.userInfo) {
+      mutable.title = payload.title
+      mutable.body = payload.body
+      if let thread = payload.threadIdentifier { mutable.threadIdentifier = thread }
+      var info = request.content.userInfo
+      for (k, v) in payload.userInfoFields { info[k] = v }
+      if let link = payload.deepLink { info["deepLink"] = link }
+      mutable.userInfo = info
     }
-    if let spaceName = userInfo["spaceName"] as? String, !spaceName.isEmpty, mutable.subtitle.isEmpty {
-      mutable.subtitle = spaceName
-    }
-    if let channelId = userInfo["channelId"] as? String, !channelId.isEmpty {
-      mutable.threadIdentifier = "botseat-channel-\(channelId)"
-    } else if let outcomeId = userInfo["outcomeId"] as? String, !outcomeId.isEmpty {
-      mutable.threadIdentifier = "botseat-outcome-\(outcomeId)"
-    }
-
     contentHandler(mutable)
   }
 
@@ -37,5 +36,14 @@ final class NotificationService: UNNotificationServiceExtension {
     if let contentHandler, let bestAttemptContent {
       contentHandler(bestAttemptContent)
     }
+  }
+
+  static func decrypt(userInfo: [AnyHashable: Any], keychain: PushPayloadKeychain = PushPayloadKeychain()) -> PushNotificationPayload? {
+    guard let bs = userInfo["bs"] as? [String: Any],
+          let scope = bs["sc"] as? String,
+          let enc = bs["enc"] as? String else { return nil }
+    let kv = (bs["kv"] as? Int) ?? (bs["kv"] as? NSNumber)?.intValue ?? 0
+    guard kv >= 1, let key = keychain.key(scope: scope, version: kv) else { return nil }
+    return try? PushEnvelopeCrypto.decrypt(key: key, scope: scope, keyVersion: kv, enc: enc)
   }
 }

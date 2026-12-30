@@ -25,6 +25,9 @@
 		B8D6065C83DEFD85F67B534C /* BotSeatMobileCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 24D40FB7C697BC79C5C8BFBD /* BotSeatMobileCore.xcframework */; };
 		D90FDB43BB4C1F609AE138FD /* LegacyStoreMigrationBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCAFCBC4D7E935C46F5CE047 /* LegacyStoreMigrationBridge.swift */; };
 		FA013CB1E7083B8357294478 /* ShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A67D837D8BC03584A76C13C4 /* ShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		A1B2C3D4E5F6071829AA0002 /* PushEnvelope.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6071829AA0001 /* PushEnvelope.swift */; };
+		A1B2C3D4E5F6071829AA0003 /* PushEnvelope.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6071829AA0001 /* PushEnvelope.swift */; };
+		A1B2C3D4E5F6071829AA0009 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6071829AA0006 /* Localizable.strings */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -104,6 +107,10 @@
 		A67D837D8BC03584A76C13C4 /* ShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		CCAFCBC4D7E935C46F5CE047 /* LegacyStoreMigrationBridge.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LegacyStoreMigrationBridge.swift; sourceTree = "<group>"; };
 		F3FBC704E4B47DF7276044D6 /* NotificationService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6071829AA0001 /* PushEnvelope.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushEnvelope.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6071829AA0005 /* RunnerRelease.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = RunnerRelease.entitlements; sourceTree = "<group>"; };
+		A1B2C3D4E5F6071829AA0007 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		A1B2C3D4E5F6071829AA0008 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -175,6 +182,7 @@
 				BB0A4A3F15E19B68CE64085F /* Frameworks */,
 				2F9355ADFE07A8C349532EBF /* ShareExtension */,
 				D0F008D8AFA54CE9B23831BD /* NotificationServiceExtension */,
+				A1B2C3D4E5F6071829AA0004 /* PushShared */,
 			);
 			sourceTree = "<group>";
 		};
@@ -203,6 +211,8 @@
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 				9AF9CEFA1B308372A74FB798 /* KeychainBridge.swift */,
 				CCAFCBC4D7E935C46F5CE047 /* LegacyStoreMigrationBridge.swift */,
+				A1B2C3D4E5F6071829AA0005 /* RunnerRelease.entitlements */,
+				A1B2C3D4E5F6071829AA0006 /* Localizable.strings */,
 			);
 			path = Runner;
 			sourceTree = "<group>";
@@ -232,6 +242,14 @@
 			);
 			name = NotificationServiceExtension;
 			path = NotificationServiceExtension;
+			sourceTree = "<group>";
+		};
+		A1B2C3D4E5F6071829AA0004 /* PushShared */ = {
+			isa = PBXGroup;
+			children = (
+				A1B2C3D4E5F6071829AA0001 /* PushEnvelope.swift */,
+			);
+			path = PushShared;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -341,6 +359,7 @@
 			knownRegions = (
 				en,
 				Base,
+				"zh-Hans",
 			);
 			mainGroup = 97C146E51CF9000F007C117D;
 			packageReferences = (
@@ -388,6 +407,7 @@
 				3B3967161E833CAA004F5970 /* AppFrameworkInfo.plist in Resources */,
 				97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */,
 				97C146FC1CF9000F007C117D /* Main.storyboard in Resources */,
+				A1B2C3D4E5F6071829AA0009 /* Localizable.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -441,6 +461,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				B25B2B7676703985DD77AFA6 /* NotificationService.swift in Sources */,
+				A1B2C3D4E5F6071829AA0003 /* PushEnvelope.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -453,6 +474,7 @@
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				202215DB8B78DFDFCA70C51A /* KeychainBridge.swift in Sources */,
 				D90FDB43BB4C1F609AE138FD /* LegacyStoreMigrationBridge.swift in Sources */,
+				A1B2C3D4E5F6071829AA0002 /* PushEnvelope.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -501,6 +523,15 @@
 				97C147001CF9000F007C117D /* Base */,
 			);
 			name = LaunchScreen.storyboard;
+			sourceTree = "<group>";
+		};
+		A1B2C3D4E5F6071829AA0006 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				A1B2C3D4E5F6071829AA0007 /* en */,
+				A1B2C3D4E5F6071829AA0008 /* zh-Hans */,
+			);
+			name = Localizable.strings;
 			sourceTree = "<group>";
 		};
 /* End PBXVariantGroup section */
@@ -598,7 +629,7 @@
 					"$(PROJECT_DIR)/Frameworks",
 				);
 				INFOPLIST_FILE = Runner/Info.plist;
-				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
+				CODE_SIGN_ENTITLEMENTS = Runner/RunnerRelease.entitlements;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -905,7 +936,7 @@
 					"$(PROJECT_DIR)/Frameworks",
 				);
 				INFOPLIST_FILE = Runner/Info.plist;
-				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
+				CODE_SIGN_ENTITLEMENTS = Runner/RunnerRelease.entitlements;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",

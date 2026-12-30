@@ -74,6 +74,19 @@ import WebKit
     }
   }
 
+  /// Notification tap: open the decrypted deep link (`deepLink` userInfo written by the NSE).
+  override func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    let info = response.notification.request.content.userInfo
+    if let raw = info["deepLink"] as? String, let url = URL(string: raw) {
+      Self.handleIncomingDeepLink(url)
+    }
+    super.userNotificationCenter(center, didReceive: response, withCompletionHandler: completionHandler)
+  }
+
   func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
     let window = UIApplication.shared.connectedScenes
       .compactMap { $0 as? UIWindowScene }
@@ -162,6 +175,20 @@ import WebKit
       switch call.method {
       case "getPushToken":
         result(self.apnsDeviceTokenHex ?? UserDefaults.standard.string(forKey: Self.apnsTokenDefaultsKey))
+      case "getPayloadKey":
+        // Per-scope payload key shared with the Notification Service Extension (Spec 014.1).
+        let args = call.arguments as? [String: Any]
+        let scope = (args?["scope"] as? String) ?? ""
+        guard !scope.isEmpty else {
+          result(FlutterError(code: "invalid_scope", message: "scope required", details: nil))
+          return
+        }
+        do {
+          let entry = try PushPayloadKeychain().getOrCreateCurrent(scope: scope)
+          result(["version": entry.version, "key": entry.key.base64EncodedString()])
+        } catch {
+          result(FlutterError(code: "keychain_error", message: error.localizedDescription, details: nil))
+        }
       case "requestPushPermission":
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) { granted, _ in
           if granted {
