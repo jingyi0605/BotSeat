@@ -6,6 +6,26 @@ import 'package:flutter/widgets.dart';
 import '../../l10n/app_strings.dart';
 import '../../state/models.dart';
 
+/// Resolves the canonical Spec 023 draft persistence key:
+/// - Targeted task input: `task:<taskId>`
+/// - Primary 1:1 bot DM: `bot:<botId>`
+/// - Temporary session (`bot_side_chat`) or group chat: `channel:<channelId>`
+String resolveChatDraftKey({
+  String? botId,
+  String? channelId,
+  String? taskId,
+  bool isSideChat = false,
+  bool isGroup = false,
+}) {
+  if (taskId != null && taskId.isNotEmpty) return 'task:$taskId';
+  if (!isSideChat && !isGroup && botId != null && botId.isNotEmpty) {
+    return 'bot:$botId';
+  }
+  if (channelId != null && channelId.isNotEmpty) return 'channel:$channelId';
+  if (botId != null && botId.isNotEmpty) return 'bot:$botId';
+  return '';
+}
+
 /// Per-channel composer draft (text + quoted reply + pending attachments).
 /// Secret values from the `process-secrets` card are NEVER written here.
 @immutable
@@ -98,6 +118,7 @@ class ChatDraftStore extends ChangeNotifier {
   String _activeScope = '';
 
   final Map<String, Map<String, ChatDraft>> _draftsByScope = <String, Map<String, ChatDraft>>{};
+  final Map<String, String> _keyAliases = <String, String>{};
   final Map<String, int> _revisions = <String, int>{};
   final Set<String> _hydratedKeys = <String>{};
   final Map<String, Timer> _saveTimers = <String, Timer>{};
@@ -143,8 +164,24 @@ class ChatDraftStore extends ChangeNotifier {
     }
   }
 
-  ChatDraft read(String channelId) =>
-      _draftsByScope[_activeScope]?[channelId] ?? const ChatDraft();
+  /// Maps a legacy raw channel ID (e.g. primary DM `channelId`) to its canonical
+  /// Spec 023 key (`bot:<botId>`) so legacy readers remain consistent.
+  void registerAlias(String legacyKey, String canonicalKey) {
+    if (legacyKey.isEmpty || canonicalKey.isEmpty || legacyKey == canonicalKey) return;
+    _keyAliases[legacyKey] = canonicalKey;
+  }
+
+  ChatDraft read(String channelId) {
+    final map = _draftsByScope[_activeScope];
+    if (map == null) return const ChatDraft();
+    final direct = map[channelId];
+    if (direct != null && !direct.isEmpty) return direct;
+    final aliased = _keyAliases[channelId];
+    if (aliased != null) {
+      return map[aliased] ?? const ChatDraft();
+    }
+    return const ChatDraft();
+  }
 
   List<ComposerAttachment> readAttachments(String channelId) =>
       List<ComposerAttachment>.of(read(channelId).attachments);
@@ -313,6 +350,7 @@ class ChatDraftStore extends ChangeNotifier {
     _pendingWrites.clear();
     _inFlightWrites.clear();
     _draftsByScope.clear();
+    _keyAliases.clear();
     _revisions.clear();
     _hydratedKeys.clear();
     _activeScope = '';

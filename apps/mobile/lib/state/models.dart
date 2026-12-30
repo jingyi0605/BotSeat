@@ -1614,3 +1614,397 @@ class AppSettingsValues {
     );
   }
 }
+
+// -----------------------------------------------------------------------------
+// Parallel Tasks & Temporary Sessions (`Spec 023`)
+// -----------------------------------------------------------------------------
+
+/// User-facing persistent parallel task (`GET /api/v0/bots/{botId}/tasks`).
+@immutable
+class BotTaskSummary {
+  const BotTaskSummary({
+    required this.id,
+    required this.botId,
+    this.ownerUserId = '',
+    this.ownershipEpoch = 0,
+    required this.originChannelId,
+    this.originChannelName,
+    this.originChannelKind,
+    this.originMessageId,
+    this.assignmentNo = 1,
+    this.generation = 1,
+    this.deliveryMode = 'panel',
+    this.viewedGeneration = 0,
+    this.hasUnreadResult = false,
+    this.resultRef,
+    this.activeSubagentId,
+    this.latestRunId,
+    required this.title,
+    required this.status,
+    this.workspaceSubdir = '',
+    this.resultSummary,
+    this.lastError,
+    this.pendingApprovalId,
+    this.pendingApprovalMessageId,
+    required this.createdAt,
+    required this.updatedAt,
+    this.completedAt,
+  });
+
+  final String id;
+  final String botId;
+  final String ownerUserId;
+  final int ownershipEpoch;
+  final String originChannelId;
+  final String? originChannelName;
+  final String? originChannelKind;
+  final String? originMessageId;
+  final int assignmentNo;
+  final int generation;
+
+  /// `"panel"` or `"legacy"`.
+  final String deliveryMode;
+  final int viewedGeneration;
+  final bool hasUnreadResult;
+  final Map<String, dynamic>? resultRef;
+  final String? activeSubagentId;
+  final String? latestRunId;
+  final String title;
+
+  /// `"queued" | "running" | "waiting_approval" | "completed" | "failed" | "cancelled"`.
+  final String status;
+  final String workspaceSubdir;
+  final String? resultSummary;
+  final String? lastError;
+  final String? pendingApprovalId;
+  final String? pendingApprovalMessageId;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+  final DateTime? completedAt;
+
+  bool get isQueued => status == 'queued';
+  bool get isRunning => status == 'running';
+  bool get isWaitingApproval => status == 'waiting_approval';
+  bool get isCompleted => status == 'completed';
+  bool get isFailed => status == 'failed';
+  bool get isCancelled => status == 'cancelled';
+  bool get isActive => isQueued || isRunning || isWaitingApproval;
+  bool get isVisibleAboveComposer => isActive || hasUnreadResult;
+
+  BotTaskSummary copyWith({
+    String? originChannelName,
+    String? originChannelKind,
+    int? generation,
+    String? deliveryMode,
+    int? viewedGeneration,
+    bool? hasUnreadResult,
+    Map<String, dynamic>? resultRef,
+    String? activeSubagentId,
+    String? latestRunId,
+    String? title,
+    String? status,
+    String? resultSummary,
+    String? lastError,
+    bool clearLastError = false,
+    String? pendingApprovalId,
+    bool clearPendingApproval = false,
+    String? pendingApprovalMessageId,
+    DateTime? updatedAt,
+    DateTime? completedAt,
+  }) {
+    return BotTaskSummary(
+      id: id,
+      botId: botId,
+      ownerUserId: ownerUserId,
+      ownershipEpoch: ownershipEpoch,
+      originChannelId: originChannelId,
+      originChannelName: originChannelName ?? this.originChannelName,
+      originChannelKind: originChannelKind ?? this.originChannelKind,
+      originMessageId: originMessageId,
+      assignmentNo: assignmentNo,
+      generation: generation ?? this.generation,
+      deliveryMode: deliveryMode ?? this.deliveryMode,
+      viewedGeneration: viewedGeneration ?? this.viewedGeneration,
+      hasUnreadResult: hasUnreadResult ?? this.hasUnreadResult,
+      resultRef: resultRef ?? this.resultRef,
+      activeSubagentId: activeSubagentId ?? this.activeSubagentId,
+      latestRunId: latestRunId ?? this.latestRunId,
+      title: title ?? this.title,
+      status: status ?? this.status,
+      workspaceSubdir: workspaceSubdir,
+      resultSummary: resultSummary ?? this.resultSummary,
+      lastError: clearLastError ? null : (lastError ?? this.lastError),
+      pendingApprovalId: clearPendingApproval ? null : (pendingApprovalId ?? this.pendingApprovalId),
+      pendingApprovalMessageId:
+          clearPendingApproval ? null : (pendingApprovalMessageId ?? this.pendingApprovalMessageId),
+      createdAt: createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+      completedAt: completedAt ?? this.completedAt,
+    );
+  }
+
+  factory BotTaskSummary.fromJson(Map<dynamic, dynamic> json) {
+    final now = DateTime.now().toUtc();
+    DateTime parseDt(Object? raw, DateTime fallback) {
+      if (raw is String && raw.isNotEmpty) {
+        return DateTime.tryParse(raw) ?? fallback;
+      }
+      return fallback;
+    }
+
+    DateTime? parseOptDt(Object? raw) => (raw is String && raw.isNotEmpty) ? DateTime.tryParse(raw) : null;
+    String? optStr(Object? raw) {
+      final s = raw?.toString().trim() ?? '';
+      return s.isEmpty ? null : s;
+    }
+
+    final rawRef = json['resultRef'];
+    return BotTaskSummary(
+      id: (json['id'] ?? '').toString(),
+      botId: (json['botId'] ?? '').toString(),
+      ownerUserId: (json['ownerUserId'] ?? '').toString(),
+      ownershipEpoch: _optInt(json['ownershipEpoch']) ?? 0,
+      originChannelId: (json['originChannelId'] ?? '').toString(),
+      originChannelName: optStr(json['originChannelName']),
+      originChannelKind: optStr(json['originChannelKind']),
+      originMessageId: optStr(json['originMessageId']),
+      assignmentNo: _optInt(json['assignmentNo']) ?? 1,
+      generation: _optInt(json['generation']) ?? 1,
+      deliveryMode: optStr(json['deliveryMode']) ?? 'panel',
+      viewedGeneration: _optInt(json['viewedGeneration']) ?? 0,
+      hasUnreadResult: json['hasUnreadResult'] == true,
+      resultRef: rawRef is Map ? Map<String, dynamic>.from(rawRef) : null,
+      activeSubagentId: optStr(json['activeSubagentId']),
+      latestRunId: optStr(json['latestRunId']),
+      title: (json['title'] ?? '').toString(),
+      status: optStr(json['status']) ?? 'queued',
+      workspaceSubdir: (json['workspaceSubdir'] ?? '').toString(),
+      resultSummary: optStr(json['resultSummary']),
+      lastError: optStr(json['lastError']),
+      pendingApprovalId: optStr(json['pendingApprovalId']),
+      pendingApprovalMessageId: optStr(json['pendingApprovalMessageId']),
+      createdAt: parseDt(json['createdAt'], now),
+      updatedAt: parseDt(json['updatedAt'], now),
+      completedAt: parseOptDt(json['completedAt']),
+    );
+  }
+}
+
+/// Directed instruction / milestone message on a parallel task (`subagent_messages`).
+@immutable
+class BotTaskMessage {
+  const BotTaskMessage({
+    required this.id,
+    required this.subagentId,
+    this.taskId,
+    required this.senderKind,
+    required this.clientId,
+    required this.sequence,
+    required this.content,
+    this.consumedAt,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String subagentId;
+  final String? taskId;
+  final String senderKind;
+  final String clientId;
+  final int sequence;
+  final String content;
+  final DateTime? consumedAt;
+  final DateTime createdAt;
+
+  bool get isConsumed => consumedAt != null;
+
+  factory BotTaskMessage.fromJson(Map<dynamic, dynamic> json) {
+    final now = DateTime.now().toUtc();
+    DateTime? parseOptDt(Object? raw) => (raw is String && raw.isNotEmpty) ? DateTime.tryParse(raw) : null;
+    final rawTaskId = json['taskId']?.toString().trim() ?? '';
+    return BotTaskMessage(
+      id: (json['id'] ?? '').toString(),
+      subagentId: (json['subagentId'] ?? '').toString(),
+      taskId: rawTaskId.isEmpty ? null : rawTaskId,
+      senderKind: (json['senderKind'] ?? 'user_steer').toString(),
+      clientId: (json['clientId'] ?? '').toString(),
+      sequence: _optInt(json['sequence']) ?? 0,
+      content: (json['content'] ?? '').toString(),
+      consumedAt: parseOptDt(json['consumedAt']),
+      createdAt: parseOptDt(json['createdAt']) ?? now,
+    );
+  }
+}
+
+/// Full parallel task detail (`GET /api/v0/bots/{botId}/tasks/{taskId}`).
+@immutable
+class BotTaskDetail {
+  const BotTaskDetail({
+    required this.summary,
+    this.subagentType,
+    this.subagentStatus,
+    this.messages = const <BotTaskMessage>[],
+  });
+
+  final BotTaskSummary summary;
+  final String? subagentType;
+  final String? subagentStatus;
+  final List<BotTaskMessage> messages;
+
+  String get id => summary.id;
+  String get botId => summary.botId;
+  String get title => summary.title;
+  String get status => summary.status;
+  int get generation => summary.generation;
+
+  BotTaskDetail copyWith({
+    BotTaskSummary? summary,
+    String? subagentType,
+    String? subagentStatus,
+    List<BotTaskMessage>? messages,
+  }) =>
+      BotTaskDetail(
+        summary: summary ?? this.summary,
+        subagentType: subagentType ?? this.subagentType,
+        subagentStatus: subagentStatus ?? this.subagentStatus,
+        messages: messages ?? this.messages,
+      );
+
+  factory BotTaskDetail.fromJson(Map<dynamic, dynamic> json) {
+    final summary = BotTaskSummary.fromJson(json);
+    String? optStr(Object? raw) {
+      final s = raw?.toString().trim() ?? '';
+      return s.isEmpty ? null : s;
+    }
+
+    final messages = <BotTaskMessage>[
+      for (final item in (json['messages'] as List? ?? const <dynamic>[]).whereType<Map>())
+        BotTaskMessage.fromJson(item),
+    ];
+    return BotTaskDetail(
+      summary: summary,
+      subagentType: optStr(json['subagentType']),
+      subagentStatus: optStr(json['subagentStatus']),
+      messages: messages,
+    );
+  }
+}
+
+@immutable
+class BotTaskMessageDeliveryResult {
+  const BotTaskMessageDeliveryResult({
+    required this.task,
+    this.message,
+    required this.delivery,
+    this.duplicate = false,
+  });
+
+  final BotTaskSummary task;
+  final BotTaskMessage? message;
+
+  /// `"queued" | "waiting_approval" | "resumed"`.
+  final String delivery;
+  final bool duplicate;
+}
+
+@immutable
+class BotTaskStopResult {
+  const BotTaskStopResult({
+    required this.task,
+    this.cancelTransportPending = false,
+  });
+
+  final BotTaskSummary task;
+  final bool cancelTransportPending;
+}
+
+@immutable
+class BotTaskShareResult {
+  const BotTaskShareResult({
+    this.message,
+    this.duplicate = false,
+  });
+
+  final Map<String, dynamic>? message;
+  final bool duplicate;
+}
+
+/// Temporary session summary (`GET /api/v0/bots/{botId}/side-chats`).
+@immutable
+class SideChatSummary {
+  const SideChatSummary({
+    required this.channelId,
+    required this.botId,
+    required this.name,
+    this.isOpen = true,
+    this.unreadCount = 0,
+    this.lastMessagePreview,
+    this.activeTaskCount = 0,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  final String channelId;
+  final String botId;
+  final String name;
+  final bool isOpen;
+  final int unreadCount;
+  final String? lastMessagePreview;
+  final int activeTaskCount;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  SideChatSummary copyWith({
+    String? name,
+    bool? isOpen,
+    int? unreadCount,
+    String? lastMessagePreview,
+    bool clearLastMessagePreview = false,
+    int? activeTaskCount,
+    DateTime? updatedAt,
+  }) =>
+      SideChatSummary(
+        channelId: channelId,
+        botId: botId,
+        name: name ?? this.name,
+        isOpen: isOpen ?? this.isOpen,
+        unreadCount: unreadCount ?? this.unreadCount,
+        lastMessagePreview: clearLastMessagePreview ? null : (lastMessagePreview ?? this.lastMessagePreview),
+        activeTaskCount: activeTaskCount ?? this.activeTaskCount,
+        createdAt: createdAt,
+        updatedAt: updatedAt ?? this.updatedAt,
+      );
+
+  factory SideChatSummary.fromJson(Map<dynamic, dynamic> json) {
+    final now = DateTime.now().toUtc();
+    DateTime parseDt(Object? raw) => (raw is String && raw.isNotEmpty) ? (DateTime.tryParse(raw) ?? now) : now;
+    final preview = json['lastMessagePreview']?.toString().trim() ?? '';
+    return SideChatSummary(
+      channelId: (json['channelId'] ?? json['id'] ?? '').toString(),
+      botId: (json['botId'] ?? '').toString(),
+      name: (json['name'] ?? '').toString(),
+      isOpen: json['isOpen'] != false,
+      unreadCount: _optInt(json['unreadCount']) ?? 0,
+      lastMessagePreview: preview.isEmpty ? null : preview,
+      activeTaskCount: _optInt(json['activeTaskCount']) ?? 0,
+      createdAt: parseDt(json['createdAt']),
+      updatedAt: parseDt(json['updatedAt']),
+    );
+  }
+}
+
+@immutable
+class SideChatDeleteResult {
+  const SideChatDeleteResult({
+    this.ok = true,
+    this.deleted = true,
+    this.deleting = false,
+    required this.channelId,
+    this.cancelTransportPending = false,
+  });
+
+  final bool ok;
+  final bool deleted;
+  final bool deleting;
+  final String channelId;
+  final bool cancelTransportPending;
+}

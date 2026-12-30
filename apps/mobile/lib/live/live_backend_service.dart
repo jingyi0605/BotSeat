@@ -87,6 +87,36 @@ class LiveBackendService extends ChangeNotifier {
     return hs;
   }
 
+  /// Capability header advertised on HTTP requests (`Spec 023`).
+  static const String kCapabilitiesHeaderName = 'x-botseat-capabilities';
+
+  /// Capability token enabling panel-mode parallel task delivery and side chat events.
+  static const String kParallelTasksCapability = 'parallelTasksV1';
+
+  /// Default capability headers for Spec 023 requests.
+  static const Map<String, String> kDefaultCapabilityHeaders = <String, String>{
+    kCapabilitiesHeaderName: kParallelTasksCapability,
+  };
+
+  /// Appends `?capabilities=parallelTasksV1` (or merges into existing query) for
+  /// `/api/v0/events` and `/api/v0/events/poll`.
+  static String eventsPathWithCapabilities(String path) {
+    final uri = Uri.parse(path);
+    final existing = uri.queryParameters['capabilities']?.trim() ?? '';
+    final caps = existing.isEmpty
+        ? kParallelTasksCapability
+        : existing.split(',').map((s) => s.trim()).contains(kParallelTasksCapability)
+            ? existing
+            : '$existing,$kParallelTasksCapability';
+    return uri.replace(queryParameters: <String, String>{
+      ...uri.queryParameters,
+      'capabilities': caps,
+    }).toString();
+  }
+
+  /// Capability headers declared by this client.
+  Map<String, String> get capabilityHeaders => kDefaultCapabilityHeaders;
+
   /// Authenticated API request wrapper (overridable in unit tests).
   @visibleForTesting
   Future<String> apiRequest({
@@ -95,6 +125,35 @@ class LiveBackendService extends ChangeNotifier {
     String? bodyJson,
   }) =>
       ffi.apiRequest(method: method, apiPath: apiPath, bodyJson: bodyJson);
+
+  int _clientIdSeq = 0;
+
+  String _nextClientId(String prefix) =>
+      '$prefix-${DateTime.now().microsecondsSinceEpoch}-${_clientIdSeq++}';
+
+  static const Set<String> _domain404Codes = <String>{
+    'bot_not_found',
+    'task_not_found',
+    'side_chat_not_found',
+    'channel_not_found',
+  };
+
+  bool _isHttp404(Object err) {
+    if (err is ffi_err.MobileError) {
+      return err.httpStatus == 404;
+    }
+    final msg = err.toString();
+    return msg.contains('404');
+  }
+
+  bool _isCollectionRouteUnsupported404(Object err) {
+    if (!_isHttp404(err)) return false;
+    if (err is ffi_err.MobileError) {
+      return !_domain404Codes.contains(err.code);
+    }
+    final msg = err.toString();
+    return !_domain404Codes.any((code) => msg.contains(code));
+  }
 
   late final DeviceAppearance appearance = DeviceAppearance(controller);
   int _preferencesWriteGeneration = 0;
@@ -111,6 +170,7 @@ class LiveBackendService extends ChangeNotifier {
     _routinesGeneration++;
     _confirmedPreferences = <String, dynamic>{};
     controller.resetAccountPreferences();
+    controller.resetParallelTasksAndSideChats();
     controller.applyRoutines(const <RoutineItem>[]);
     appearance.reset();
   }
@@ -399,46 +459,7 @@ class LiveBackendService extends ChangeNotifier {
     await stopLiveStreams();
     try {
       _projSub = ffi.subscribeProjections().listen(
-        (delta) {
-          _syncState = delta.syncState;
-          notifyListeners();
-          if (delta.syncState == ffi_types.SyncState.authRequired) {
-            _lastError = 'Session expired (401)';
-            notifyListeners();
-            return;
-          }
-          final activity = delta.topic.startsWith('run.') ||
-              delta.topic == 'request.stopped' ||
-              delta.topic == 'runtime.recovered' ||
-              delta.topic == 'channel.cleared' ||
-              delta.topic.startsWith('routine.execution.');
-          if (delta.topic == 'settings.preferences.updated') {
-            unawaited(_syncPreferences());
-          } else if (delta.topic == 'notification.presence.changed') {
-            unawaited(_syncNotificationPreferences());
-          } else if (delta.topic == 'settings.time_zone.updated') {
-            unawaited(_syncTimeZone());
-          } else if (delta.topic.startsWith('routine.')) {
-            unawaited(_syncRoutines());
-            if (activity) {
-              _scheduleRefresh(activity: true, full: false);
-            }
-          } else if (delta.topic == 'snapshot.required') {
-            _scheduleRefresh(full: true);
-          } else if (delta.topic.startsWith('message.') ||
-              delta.topic.startsWith('channel.') ||
-              activity ||
-              delta.topic.startsWith('bot.') ||
-              delta.topic.startsWith('sidebar.') ||
-              delta.topic.startsWith('outcome.')) {
-            _scheduleRefresh(
-              activity: activity,
-              full: delta.topic.startsWith('outcome.') ||
-                  delta.topic.startsWith('bot.') ||
-                  delta.topic.startsWith('sidebar.'),
-            );
-          }
-        },
+        handleProjectionDelta,
         onError: (Object err) {
           debugPrint('[LiveBackendService] projection stream error: $err');
         },
@@ -520,9 +541,610 @@ class LiveBackendService extends ChangeNotifier {
     };
   }
 
+  /// Handles one real-time projection delta from SSE / long-poll.
+  /// Exposed for deterministic cross-device sync tests.
+  @visibleForTesting
+  void handleProjectionDelta(ffi_types.ProjectionDelta delta) {
+    _syncState = delta.syncState;
+    notifyListeners();
+    if (delta.syncState == ffi_types.SyncState.authRequired) {
+      _lastError = 'Session expired (401)';
+      notifyListeners();
+      return;
+    }
+    if (delta.topic == 'bot_task.updated') {
+      final payload = _decodePayloadMap(delta.payloadJson);
+      final botId = _nonEmptyString(payload['botId']);
+      final taskId = _nonEmptyString(payload['taskId']);
+      if (botId != null) {
+        unawaited(fetchBotParallelTasks(botId));
+        if (taskId != null && controller.parallelTaskDetailFor(taskId) != null) {
+          unawaited(fetchBotParallelTaskDetail(botId, taskId));
+        }
+      }
+      return;
+    }
+    if (delta.topic == 'side_chat.created' ||
+        delta.topic == 'side_chat.updated' ||
+        delta.topic == 'side_chat.deleted') {
+      final payload = _decodePayloadMap(delta.payloadJson);
+      final botId = _nonEmptyString(payload['botId']);
+      final channelId = _nonEmptyString(payload['channelId']) ?? delta.entityId;
+      if (delta.topic == 'side_chat.deleted' && channelId != null) {
+        controller.removeBotSideChat(botId ?? '', channelId);
+        ChatDraftStore.instance.clear('channel:$channelId');
+      }
+      if (botId != null) {
+        unawaited(fetchBotSideChats(botId));
+      }
+      if (delta.topic == 'side_chat.updated' && channelId != null && channelId == _activeChannelId) {
+        unawaited(loadChannelHistory(channelId));
+      }
+      return;
+    }
+    final activity = delta.topic.startsWith('run.') ||
+        delta.topic == 'request.stopped' ||
+        delta.topic == 'runtime.recovered' ||
+        delta.topic == 'channel.cleared' ||
+        delta.topic.startsWith('routine.execution.');
+    if (delta.topic == 'settings.preferences.updated') {
+      unawaited(_syncPreferences());
+    } else if (delta.topic == 'notification.presence.changed') {
+      unawaited(_syncNotificationPreferences());
+    } else if (delta.topic == 'settings.time_zone.updated') {
+      unawaited(_syncTimeZone());
+    } else if (delta.topic.startsWith('routine.')) {
+      unawaited(_syncRoutines());
+      if (activity) {
+        _scheduleRefresh(activity: true, full: false);
+      }
+    } else if (delta.topic == 'snapshot.required') {
+      _scheduleRefresh(full: true);
+    } else if (delta.topic.startsWith('message.') ||
+        delta.topic.startsWith('channel.') ||
+        activity ||
+        delta.topic.startsWith('bot.') ||
+        delta.topic.startsWith('sidebar.') ||
+        delta.topic.startsWith('outcome.')) {
+      _scheduleRefresh(
+        activity: activity,
+        full: delta.topic.startsWith('outcome.') ||
+            delta.topic.startsWith('bot.') ||
+            delta.topic.startsWith('sidebar.'),
+      );
+    }
+  }
+
+  Map<String, dynamic> _decodePayloadMap(String raw) {
+    if (raw.trim().isEmpty) return const <String, dynamic>{};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+    } catch (_) {}
+    return const <String, dynamic>{};
+  }
+
   void _refreshWatchedActivity() {
     for (final id in _activityWatchers.keys) {
       unawaited(refreshBotActivity(id));
+      if (!controller.tasksUnsupported) unawaited(fetchBotParallelTasks(id));
+      if (!controller.sideChatsUnsupported) unawaited(fetchBotSideChats(id));
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Parallel Tasks & Temporary Sessions (`Spec 023`, 11 REST endpoints)
+  // ---------------------------------------------------------------------------
+
+  /// 1. `GET /api/v0/bots/{botId}/tasks?includeCompleted=true&limit=20`
+  Future<List<BotTaskSummary>> fetchBotParallelTasks(
+    String botId, {
+    bool includeCompleted = true,
+    int limit = 20,
+  }) async {
+    if (!controller.isLive) return controller.parallelTasksFor(botId);
+    final scope = controller.activeSpace?.id;
+    try {
+      final raw = await apiRequest(
+        method: 'GET',
+        apiPath:
+            '/api/v0/bots/${Uri.encodeComponent(botId)}/tasks?includeCompleted=$includeCompleted&limit=$limit',
+      );
+      if (scope != controller.activeSpace?.id) return controller.parallelTasksFor(botId);
+      final decoded = jsonDecode(raw);
+      final items = decoded is Map && decoded['tasks'] is List
+          ? decoded['tasks'] as List
+          : (decoded is List ? decoded : const <dynamic>[]);
+      final tasks = <BotTaskSummary>[
+        for (final item in items.whereType<Map>()) BotTaskSummary.fromJson(item),
+      ];
+      controller.setTasksUnsupported(false);
+      controller.applyBotParallelTasks(botId, tasks);
+      return tasks;
+    } catch (err) {
+      if (_isCollectionRouteUnsupported404(err)) {
+        controller.setTasksUnsupported(true);
+        return const <BotTaskSummary>[];
+      }
+      debugPrint('[LiveBackendService] fetchBotParallelTasks($botId) failed: $err');
+      return controller.parallelTasksFor(botId);
+    }
+  }
+
+  /// 2. `POST /api/v0/bots/{botId}/tasks`
+  Future<BotTaskSummary> createBotParallelTask(
+    String botId, {
+    required String prompt,
+    String? clientId,
+    String? originChannelId,
+    String? title,
+    String deliveryMode = 'panel',
+  }) async {
+    final trimmedPrompt = prompt.trim();
+    final trimmedTitle = title?.trim();
+    final cid = (clientId != null && clientId.isNotEmpty) ? clientId : _nextClientId('task');
+    if (!controller.isLive) {
+      final now = DateTime.now().toUtc();
+      final fallbackTitle = (trimmedTitle != null && trimmedTitle.isNotEmpty)
+          ? trimmedTitle
+          : (trimmedPrompt.length > 36 ? '${trimmedPrompt.substring(0, 36)}…' : trimmedPrompt);
+      final created = BotTaskSummary(
+        id: 'local-task-${now.microsecondsSinceEpoch}',
+        botId: botId,
+        originChannelId: originChannelId ?? controller.conversationForBot(botId)?.id ?? '',
+        originChannelKind: controller.sideChatByChannelId(originChannelId ?? '') != null ? 'bot_side_chat' : 'bot_dm',
+        originChannelName: controller.sideChatByChannelId(originChannelId ?? '')?.name,
+        title: fallbackTitle,
+        status: 'running',
+        deliveryMode: deliveryMode,
+        createdAt: now,
+        updatedAt: now,
+      );
+      controller.upsertBotParallelTask(created);
+      return created;
+    }
+    final raw = await apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/tasks',
+      bodyJson: jsonEncode(<String, Object?>{
+        'prompt': trimmedPrompt,
+        'clientId': cid,
+        if (originChannelId != null && originChannelId.isNotEmpty) 'originChannelId': originChannelId,
+        if (trimmedTitle != null && trimmedTitle.isNotEmpty) 'title': trimmedTitle,
+        'deliveryMode': deliveryMode,
+      }),
+    );
+    final decoded = jsonDecode(raw);
+    final map = decoded is Map && decoded['task'] is Map
+        ? decoded['task'] as Map
+        : (decoded is Map ? decoded : const <String, dynamic>{});
+    final task = BotTaskSummary.fromJson(map);
+    controller.setTasksUnsupported(false);
+    controller.upsertBotParallelTask(task);
+    return task;
+  }
+
+  /// 3. `GET /api/v0/bots/{botId}/tasks/{taskId}`
+  /// A 404 on a single task only refreshes the list; it NEVER hides parallel tasks UI.
+  Future<BotTaskDetail?> fetchBotParallelTaskDetail(String botId, String taskId) async {
+    if (!controller.isLive) {
+      final cached = controller.parallelTaskDetailFor(taskId);
+      if (cached != null) return cached;
+      final summary = controller.parallelTasksFor(botId).where((t) => t.id == taskId).firstOrNull;
+      if (summary == null) return null;
+      final detail = BotTaskDetail(summary: summary);
+      controller.applyBotParallelTaskDetail(detail);
+      return detail;
+    }
+    try {
+      final raw = await apiRequest(
+        method: 'GET',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/tasks/${Uri.encodeComponent(taskId)}',
+      );
+      final decoded = jsonDecode(raw);
+      final map = decoded is Map && decoded['task'] is Map
+          ? decoded['task'] as Map
+          : (decoded is Map ? decoded : null);
+      if (map == null) return null;
+      final detail = BotTaskDetail.fromJson(map);
+      controller.applyBotParallelTaskDetail(detail);
+      return detail;
+    } catch (err) {
+      if (_isHttp404(err)) {
+        controller.removeBotParallelTask(botId, taskId);
+        unawaited(fetchBotParallelTasks(botId));
+        return null;
+      }
+      debugPrint('[LiveBackendService] fetchBotParallelTaskDetail($botId, $taskId) failed: $err');
+      rethrow;
+    }
+  }
+
+  /// 4. `POST /api/v0/bots/{botId}/tasks/{taskId}/messages`
+  Future<BotTaskMessageDeliveryResult> sendBotParallelTaskMessage(
+    String botId,
+    String taskId, {
+    required String content,
+    String? clientId,
+    int? generation,
+  }) async {
+    final trimmed = content.trim();
+    final cid = (clientId != null && clientId.isNotEmpty) ? clientId : _nextClientId('tmsg');
+    if (!controller.isLive) {
+      final now = DateTime.now().toUtc();
+      final existing = controller.parallelTasksFor(botId).where((t) => t.id == taskId).firstOrNull ??
+          BotTaskSummary(
+            id: taskId,
+            botId: botId,
+            originChannelId: controller.conversationForBot(botId)?.id ?? '',
+            title: taskId,
+            status: 'running',
+            createdAt: now,
+            updatedAt: now,
+          );
+      final wasFinished = existing.isCompleted || existing.isFailed;
+      final delivery = existing.isWaitingApproval
+          ? 'waiting_approval'
+          : (wasFinished ? 'resumed' : 'queued');
+      final nextTask = wasFinished
+          ? existing.copyWith(
+              status: 'queued',
+              generation: existing.generation + 1,
+              clearLastError: true,
+              updatedAt: now,
+            )
+          : existing.copyWith(updatedAt: now);
+      final prevDetail = controller.parallelTaskDetailFor(taskId) ?? BotTaskDetail(summary: existing);
+      final msg = BotTaskMessage(
+        id: 'local-tmsg-${now.microsecondsSinceEpoch}',
+        subagentId: existing.activeSubagentId ?? 'sub-$taskId',
+        taskId: taskId,
+        senderKind: 'user_steer',
+        clientId: cid,
+        sequence: prevDetail.messages.length + 1,
+        content: trimmed,
+        createdAt: now,
+      );
+      controller.applyBotParallelTaskDetail(
+        prevDetail.copyWith(
+          summary: nextTask,
+          messages: <BotTaskMessage>[...prevDetail.messages, msg],
+        ),
+      );
+      return BotTaskMessageDeliveryResult(task: nextTask, message: msg, delivery: delivery);
+    }
+    try {
+      final raw = await apiRequest(
+        method: 'POST',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/tasks/${Uri.encodeComponent(taskId)}/messages',
+        bodyJson: jsonEncode(<String, Object?>{
+          'content': trimmed,
+          'clientId': cid,
+          if (generation != null) 'generation': generation,
+        }),
+      );
+      final decoded = jsonDecode(raw) as Map<dynamic, dynamic>;
+      final task = BotTaskSummary.fromJson(decoded['task'] as Map<dynamic, dynamic>);
+      final message = decoded['message'] is Map ? BotTaskMessage.fromJson(decoded['message'] as Map) : null;
+      final delivery = (decoded['delivery'] ?? 'queued').toString();
+      final duplicate = decoded['duplicate'] == true;
+      final prevDetail = controller.parallelTaskDetailFor(taskId);
+      if (prevDetail != null) {
+        final nextMessages = message == null || prevDetail.messages.any((m) => m.id == message.id)
+            ? prevDetail.messages
+            : <BotTaskMessage>[...prevDetail.messages, message];
+        controller.applyBotParallelTaskDetail(prevDetail.copyWith(summary: task, messages: nextMessages));
+      } else {
+        controller.upsertBotParallelTask(task);
+      }
+      return BotTaskMessageDeliveryResult(
+        task: task,
+        message: message,
+        delivery: delivery,
+        duplicate: duplicate,
+      );
+    } catch (err) {
+      if (_isHttp404(err)) {
+        unawaited(fetchBotParallelTasks(botId));
+      }
+      rethrow;
+    }
+  }
+
+  /// 5. `POST /api/v0/bots/{botId}/tasks/{taskId}/stop`
+  Future<BotTaskStopResult> stopBotParallelTask(
+    String botId,
+    String taskId, {
+    int? generation,
+  }) async {
+    if (!controller.isLive) {
+      final now = DateTime.now().toUtc();
+      final existing = controller.parallelTasksFor(botId).where((t) => t.id == taskId).firstOrNull;
+      final updated = (existing ??
+              BotTaskSummary(
+                id: taskId,
+                botId: botId,
+                originChannelId: '',
+                title: taskId,
+                status: 'cancelled',
+                createdAt: now,
+                updatedAt: now,
+              ))
+          .copyWith(status: 'cancelled', updatedAt: now, completedAt: now);
+      controller.upsertBotParallelTask(updated);
+      return BotTaskStopResult(task: updated);
+    }
+    try {
+      final raw = await apiRequest(
+        method: 'POST',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/tasks/${Uri.encodeComponent(taskId)}/stop',
+        bodyJson: jsonEncode(<String, Object?>{
+          if (generation != null) 'generation': generation,
+        }),
+      );
+      final decoded = jsonDecode(raw) as Map<dynamic, dynamic>;
+      final task = BotTaskSummary.fromJson(decoded['task'] as Map<dynamic, dynamic>);
+      controller.upsertBotParallelTask(task);
+      return BotTaskStopResult(
+        task: task,
+        cancelTransportPending: decoded['cancelTransportPending'] == true,
+      );
+    } catch (err) {
+      if (_isHttp404(err)) {
+        unawaited(fetchBotParallelTasks(botId));
+      }
+      rethrow;
+    }
+  }
+
+  /// 6. `POST /api/v0/bots/{botId}/tasks/{taskId}/view`
+  Future<BotTaskSummary?> markBotParallelTaskViewed(
+    String botId,
+    String taskId, {
+    int? generation,
+  }) async {
+    if (!controller.isLive) {
+      final existing = controller.parallelTasksFor(botId).where((t) => t.id == taskId).firstOrNull;
+      if (existing == null) return null;
+      final updated = existing.copyWith(
+        hasUnreadResult: false,
+        viewedGeneration: generation ?? existing.generation,
+      );
+      controller.upsertBotParallelTask(updated);
+      return updated;
+    }
+    try {
+      final raw = await apiRequest(
+        method: 'POST',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/tasks/${Uri.encodeComponent(taskId)}/view',
+        bodyJson: jsonEncode(<String, Object?>{
+          if (generation != null) 'generation': generation,
+        }),
+      );
+      final decoded = jsonDecode(raw);
+      final map = decoded is Map && decoded['task'] is Map
+          ? decoded['task'] as Map
+          : (decoded is Map ? decoded : null);
+      if (map == null) return null;
+      final task = BotTaskSummary.fromJson(map);
+      controller.upsertBotParallelTask(task);
+      return task;
+    } catch (err) {
+      if (_isHttp404(err)) {
+        unawaited(fetchBotParallelTasks(botId));
+        return null;
+      }
+      debugPrint('[LiveBackendService] markBotParallelTaskViewed($botId, $taskId) failed: $err');
+      return null;
+    }
+  }
+
+  /// 7. `POST /api/v0/bots/{botId}/tasks/{taskId}/share`
+  Future<BotTaskShareResult> shareBotParallelTaskResult(
+    String botId,
+    String taskId, {
+    int? generation,
+  }) async {
+    if (!controller.isLive) {
+      final existing = controller.parallelTasksFor(botId).where((t) => t.id == taskId).firstOrNull;
+      if (existing != null && existing.originChannelId.isNotEmpty) {
+        final summary = existing.resultSummary ?? existing.title;
+        controller.applyMessages(existing.originChannelId, <ChatMessage>[
+          ...controller.messagesFor(existing.originChannelId),
+          ChatMessage(
+            id: 'shared-task-${existing.id}-${DateTime.now().microsecondsSinceEpoch}',
+            conversationId: existing.originChannelId,
+            role: ChatRole.assistant,
+            kind: ChatBlockKind.text,
+            text: LocalizedText.same('**${existing.title}**\n\n$summary'),
+          ),
+        ]);
+      }
+      return const BotTaskShareResult();
+    }
+    try {
+      final raw = await apiRequest(
+        method: 'POST',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/tasks/${Uri.encodeComponent(taskId)}/share',
+        bodyJson: jsonEncode(<String, Object?>{
+          if (generation != null) 'generation': generation,
+        }),
+      );
+      final decoded = jsonDecode(raw) as Map<dynamic, dynamic>;
+      final msg = decoded['message'] is Map ? Map<String, dynamic>.from(decoded['message'] as Map) : null;
+      final task = controller.parallelTasksFor(botId).where((t) => t.id == taskId).firstOrNull;
+      if (task != null && task.originChannelId.isNotEmpty && _activeChannelId == task.originChannelId) {
+        unawaited(loadChannelHistory(task.originChannelId));
+      }
+      return BotTaskShareResult(message: msg, duplicate: decoded['duplicate'] == true);
+    } catch (err) {
+      if (_isHttp404(err)) {
+        unawaited(fetchBotParallelTasks(botId));
+      }
+      rethrow;
+    }
+  }
+
+  /// 8. `GET /api/v0/bots/{botId}/side-chats`
+  Future<List<SideChatSummary>> fetchBotSideChats(String botId) async {
+    if (!controller.isLive) return controller.sideChatsFor(botId);
+    final scope = controller.activeSpace?.id;
+    try {
+      final raw = await apiRequest(
+        method: 'GET',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/side-chats',
+      );
+      if (scope != controller.activeSpace?.id) return controller.sideChatsFor(botId);
+      final decoded = jsonDecode(raw);
+      final items = decoded is Map && decoded['sideChats'] is List
+          ? decoded['sideChats'] as List
+          : (decoded is List ? decoded : const <dynamic>[]);
+      final sideChats = <SideChatSummary>[
+        for (final item in items.whereType<Map>()) SideChatSummary.fromJson(item),
+      ];
+      controller.setSideChatsUnsupported(false);
+      controller.applyBotSideChats(botId, sideChats);
+      return sideChats;
+    } catch (err) {
+      if (_isCollectionRouteUnsupported404(err)) {
+        controller.setSideChatsUnsupported(true);
+        return const <SideChatSummary>[];
+      }
+      debugPrint('[LiveBackendService] fetchBotSideChats($botId) failed: $err');
+      return controller.sideChatsFor(botId);
+    }
+  }
+
+  /// 9. `POST /api/v0/bots/{botId}/side-chats`
+  Future<SideChatSummary> createBotSideChat(
+    String botId, {
+    String? clientId,
+    String? name,
+    String? initialMessage,
+    String deliveryMode = 'panel',
+  }) async {
+    final trimmedName = name?.trim();
+    final trimmedInitial = initialMessage?.trim();
+    final cid = (clientId != null && clientId.isNotEmpty) ? clientId : _nextClientId('sidechat');
+    if (!controller.isLive) {
+      final now = DateTime.now().toUtc();
+      final existingCount = controller.sideChatsFor(botId).length;
+      final defaultName = controller.locale == AppLocale.zh
+          ? '临时会话 ${existingCount + 1}'
+          : 'Temporary session ${existingCount + 1}';
+      final created = SideChatSummary(
+        channelId: 'side-$botId-${now.microsecondsSinceEpoch}-${_clientIdSeq++}',
+        botId: botId,
+        name: (trimmedName != null && trimmedName.isNotEmpty) ? trimmedName : defaultName,
+        isOpen: true,
+        unreadCount: 0,
+        lastMessagePreview: trimmedInitial,
+        activeTaskCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      );
+      controller.upsertBotSideChat(created);
+      if (trimmedInitial != null && trimmedInitial.isNotEmpty) {
+        controller.sendMessage(created.channelId, trimmedInitial);
+      }
+      return created;
+    }
+    final raw = await apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/side-chats',
+      bodyJson: jsonEncode(<String, Object?>{
+        'clientId': cid,
+        if (trimmedName != null && trimmedName.isNotEmpty) 'name': trimmedName,
+        if (trimmedInitial != null && trimmedInitial.isNotEmpty) 'initialMessage': trimmedInitial,
+        'deliveryMode': deliveryMode,
+      }),
+    );
+    final decoded = jsonDecode(raw);
+    final map = decoded is Map && decoded['sideChat'] is Map
+        ? decoded['sideChat'] as Map
+        : (decoded is Map ? decoded : const <String, dynamic>{});
+    final sideChat = SideChatSummary.fromJson(map);
+    controller.setSideChatsUnsupported(false);
+    controller.upsertBotSideChat(sideChat);
+    return sideChat;
+  }
+
+  /// 10. `PATCH /api/v0/bots/{botId}/side-chats/{channelId}`
+  /// Single-item 404 refreshes the list without setting `sideChatsUnsupported`.
+  Future<SideChatSummary?> updateBotSideChat(
+    String botId,
+    String channelId, {
+    String? name,
+    bool? isOpen,
+  }) async {
+    if (!controller.isLive) {
+      final existing = controller.sideChatByChannelId(channelId);
+      if (existing == null) return null;
+      final updated = existing.copyWith(
+        name: name?.trim().isNotEmpty == true ? name!.trim() : existing.name,
+        isOpen: isOpen ?? existing.isOpen,
+        updatedAt: DateTime.now().toUtc(),
+      );
+      controller.upsertBotSideChat(updated);
+      return updated;
+    }
+    try {
+      final raw = await apiRequest(
+        method: 'PATCH',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/side-chats/${Uri.encodeComponent(channelId)}',
+        bodyJson: jsonEncode(<String, Object?>{
+          if (name != null) 'name': name,
+          if (isOpen != null) 'isOpen': isOpen,
+        }),
+      );
+      final decoded = jsonDecode(raw);
+      final map = decoded is Map && decoded['sideChat'] is Map
+          ? decoded['sideChat'] as Map
+          : (decoded is Map ? decoded : null);
+      if (map == null) return null;
+      final updated = SideChatSummary.fromJson(map);
+      controller.upsertBotSideChat(updated);
+      return updated;
+    } catch (err) {
+      if (_isHttp404(err)) {
+        unawaited(fetchBotSideChats(botId));
+        return null;
+      }
+      rethrow;
+    }
+  }
+
+  /// 11. `DELETE /api/v0/bots/{botId}/side-chats/{channelId}`
+  /// Single-item 404 refreshes the list without setting `sideChatsUnsupported`.
+  Future<SideChatDeleteResult> deleteBotSideChat(String botId, String channelId) async {
+    if (!controller.isLive) {
+      controller.removeBotSideChat(botId, channelId);
+      ChatDraftStore.instance.clear('channel:$channelId');
+      return SideChatDeleteResult(channelId: channelId);
+    }
+    try {
+      final raw = await apiRequest(
+        method: 'DELETE',
+        apiPath: '/api/v0/bots/${Uri.encodeComponent(botId)}/side-chats/${Uri.encodeComponent(channelId)}',
+      );
+      final decoded = jsonDecode(raw) as Map<dynamic, dynamic>;
+      controller.removeBotSideChat(botId, channelId);
+      ChatDraftStore.instance.clear('channel:$channelId');
+      return SideChatDeleteResult(
+        ok: decoded['ok'] != false,
+        deleted: decoded['deleted'] == true,
+        deleting: decoded['deleting'] == true,
+        channelId: (decoded['channelId'] ?? channelId).toString(),
+        cancelTransportPending: decoded['cancelTransportPending'] == true,
+      );
+    } catch (err) {
+      if (_isHttp404(err)) {
+        controller.removeBotSideChat(botId, channelId);
+        ChatDraftStore.instance.clear('channel:$channelId');
+        unawaited(fetchBotSideChats(botId));
+        return SideChatDeleteResult(ok: true, deleted: true, channelId: channelId);
+      }
+      rethrow;
     }
   }
 
