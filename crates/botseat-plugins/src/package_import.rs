@@ -12,10 +12,11 @@ use serde_json::{Map, Value};
 use zip::ZipArchive;
 
 use crate::manifest::{
-    ComponentKind, ConnectorAuth, ConnectorSetupDef, ConnectorTransport, MAX_PACKAGE_BYTES,
-    MAX_PACKAGE_FILES, MAX_SKILL_BYTES, PluginConnectorDef, PluginFieldDef, PluginLocalizedText,
-    PluginManifest, PluginSkillDef, apply_locale_overlay, export_sanitized_zip, safe_package_path,
-    sha256_hex_bytes, validate_manifest, validate_package_files,
+    ComponentKind, ConnectorAuth, ConnectorOAuthDef, ConnectorSetupDef, ConnectorTransport,
+    MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES, MAX_SKILL_BYTES, OAuthRegistrationKind,
+    PluginConnectorDef, PluginFieldDef, PluginLocalizedText, PluginManifest, PluginSkillDef,
+    apply_locale_overlay, export_sanitized_zip, safe_package_path, sha256_hex_bytes,
+    validate_manifest, validate_package_files,
 };
 use crate::redactor::looks_like_secret_key;
 
@@ -502,7 +503,9 @@ fn convert_foreign_plugin_package(
                             .is_some_and(|s| !s.is_empty())
                     })
                 });
-            let has_oauth = srv.get("oauth").is_some()
+            let has_oauth = srv
+                .get("oauth")
+                .is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
                 || has_fixed_oauth_client
                 || srv
                     .get("auth")
@@ -587,6 +590,21 @@ fn convert_foreign_plugin_package(
                 None
             };
 
+            let oauth_def = if has_oauth {
+                if has_fixed_oauth_client {
+                    Some(ConnectorOAuthDef {
+                        registration: Some(OAuthRegistrationKind::Manual),
+                        ..Default::default()
+                    })
+                } else if url.is_some() {
+                    Some(ConnectorOAuthDef::dynamic_public())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             connections.push(PluginConnectorDef {
                 id: sanitize_plugin_key(&srv_key),
                 transport: if url.is_some() {
@@ -601,6 +619,7 @@ fn convert_foreign_plugin_package(
                 } else {
                     ConnectorAuth::None
                 },
+                oauth: oauth_def,
                 endpoint: url,
                 command: cmd,
                 args,

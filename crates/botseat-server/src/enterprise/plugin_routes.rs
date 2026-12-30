@@ -1376,6 +1376,9 @@ fn parse_lightweight_connector_def(obj: &Value) -> Option<PluginConnectorDef> {
         id,
         transport,
         auth,
+        oauth: obj
+            .get("oauth")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
         endpoint,
         command,
         args,

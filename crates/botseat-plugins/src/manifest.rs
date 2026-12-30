@@ -71,6 +71,56 @@ pub enum ConnectorAuth {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+pub enum OAuthRegistrationKind {
+    Dynamic,
+    Manual,
+}
+
+/// Optional OAuth metadata for an HTTP or stdio OAuth connector (aligned with OutcomeGo).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorOAuthDef {
+    /// `dynamic` (MCP OAuth 2.1 discovery + RFC 7591 DCR) or `manual` (user supplies client ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<OAuthRegistrationKind>,
+    /// `public` or `confidential`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<String>,
+    /// `none` | `client_secret_post` | `client_secret_basic`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<String>,
+    /// Whether the provider accepts `127.0.0.1` loopback redirects (defaults to true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_loopback_redirect: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+impl ConnectorOAuthDef {
+    /// Standard MCP OAuth 2.1 public dynamic-registration client (e.g. Notion, Linear, Granola).
+    pub fn dynamic_public() -> Self {
+        Self {
+            registration: Some(OAuthRegistrationKind::Dynamic),
+            client_type: Some("public".to_owned()),
+            token_endpoint_auth_method: Some("none".to_owned()),
+            supports_loopback_redirect: Some(true),
+            authorization_endpoint: None,
+            token_endpoint: None,
+            scope: None,
+        }
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        self.registration == Some(OAuthRegistrationKind::Dynamic)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolRisk {
     Read,
     Write,
@@ -303,6 +353,8 @@ pub struct PluginConnectorDef {
     pub id: String,
     pub transport: ConnectorTransport,
     pub auth: ConnectorAuth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<ConnectorOAuthDef>,
     #[serde(default)]
     pub endpoint: Option<String>,
     #[serde(default)]

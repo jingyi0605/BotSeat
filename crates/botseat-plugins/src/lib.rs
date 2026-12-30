@@ -16,6 +16,7 @@ pub mod lazy_catalog;
 pub mod managed_catalog;
 pub mod manifest;
 pub mod mcp_client;
+pub mod mcp_oauth;
 pub mod notifications;
 pub mod openapi;
 pub mod package_cache;
