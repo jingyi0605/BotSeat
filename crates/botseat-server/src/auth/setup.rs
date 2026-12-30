@@ -851,11 +851,12 @@ async fn finish_import(
     // moves the previous server files back.
     let (stash, files, workspace_count, agent_count) = tokio::task::spawn_blocking(move || {
         let mut stash = StashedFiles::default();
+        let archive_has_workspace = root.join("workspace").try_exists()?;
         if replace {
             // Only content-addressed shards in the asset root: it also keeps the auth secret,
             // update state and caches that must survive the replace.
             stash.take(&assets, true)?;
-            stash.take(&ws, false)?;
+            stash_workspace_for_replace(&mut stash, &ws, archive_has_workspace)?;
             stash.take(&agent, false)?;
         }
         let mut files = RestoredFiles::default();
@@ -960,6 +961,31 @@ impl Drop for StashedFiles {
     }
 }
 
+fn stash_workspace_for_replace(
+    stash: &mut StashedFiles,
+    ws: &Path,
+    archive_has_workspace: bool,
+) -> std::io::Result<()> {
+    match stash.take(ws, false) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if !archive_has_workspace
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ReadOnlyFilesystem | std::io::ErrorKind::PermissionDenied
+                ) =>
+        {
+            tracing::warn!(
+                path = %ws.display(),
+                error = %err,
+                "Skipping workspace cleanup during replace import because destination workspace is read-only and archive contains no workspace files"
+            );
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[test]
 fn stash_restores_previous_files_unless_discarded() {
     let tmp = tempfile::tempdir().unwrap();
@@ -995,4 +1021,34 @@ fn stash_restores_previous_files_unless_discarded() {
     stash.take(&ws, false).unwrap();
     stash.discard();
     assert!(names(&ws).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn stash_workspace_for_replace_skips_read_only_when_archive_omits_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("keep.txt"), "keep").unwrap();
+    std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if tempfile::tempfile_in(&ws).is_ok() {
+        // Running as root bypasses 0555 directory permissions.
+        std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let mut stash = StashedFiles::default();
+    // Without workspace files in the archive, a read-only workspace must not abort replacement.
+    stash_workspace_for_replace(&mut stash, &ws, false).unwrap();
+    // When the archive DOES carry workspace files, a read-only workspace must still fail.
+    let err = stash_workspace_for_replace(&mut stash, &ws, true).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(ws.join("keep.txt")).unwrap(),
+        "keep"
+    );
 }
