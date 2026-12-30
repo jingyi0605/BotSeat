@@ -268,7 +268,7 @@
 ## 阶段 4：iOS
 
 - [ ] 4.1 iOS 载荷密钥、注册、扩展解密与仅本地模式
-  - 状态：TODO
+  - 状态：IN_REVIEW（移动端代码已实现并本地验证：Swift 信封解密对共享测试向量 2/2 通过、NSE target 模拟器构建通过、`flutter analyze`/`flutter test` 全绿；`flutter build ios` 与 RunnerTests 因本机 Flutter native-assets 钩子在 Xcode 27 下失败未能整包构建；待真机 + APNs 凭据验证锁屏解密、点击直达、Release `production` 环境）
   - 这一步到底做什么：`PushBridge` 生成并保存载荷密钥到共享钥匙串（`kSecAttrAccessibleAfterFirstUnlock`），注册时上报密钥（无论路由为何都登记 APNs 令牌）；Notification Service Extension 增加钥匙串共享权限，用 CryptoKit 解密并改写标题、正文、线程与跳转信息，超时或失败展示通用文案；Release 构建使用 `production` APNs 环境；`local_only` 路由下 App 在前台时以应用内方式提醒。
   - 做完你能看到什么：开启官方推送后，iPhone 锁屏显示 Bot 名称和消息摘要，点击直达会话；未开启时前台仍有提醒。
   - 先依赖什么：1.1、3.3
@@ -294,7 +294,7 @@
 ## 阶段 5：Android
 
 - [ ] 5.1 Android FCM 客户端
-  - 状态：TODO
+  - 状态：IN_REVIEW（`PushMessagingService`、密钥存储与解密展示已实现；Kotlin 单测对共享测试向量通过，无 `google-services.json` 时 `build-android-apk.sh` 构建成功；待发布方提供 Firebase 项目与 `BOTSEAT_GOOGLE_SERVICES_JSON` 后用真机验证 FCM 令牌与消息）
   - 这一步到底做什么：接入 Firebase Messaging，新增 `PushMessagingService` 处理令牌刷新与高优先级数据消息解密展示；`google-services.json` 只在构建时由 `scripts/mobile/build-android-apk.sh` 注入（文件不存在时构建照常成功、FCM 通道不可用）；载荷密钥经 `KeystoreBridge` 加密保存。
   - 做完你能看到什么：服务端开启官方推送后，带 Google 服务的手机在 App 被划掉后仍能收到解密后的提醒。
   - 先依赖什么：1.1、3.3
@@ -318,7 +318,7 @@
   - 对应设计：`design.md` §2.2、§3.3.3、§6.4
 
 - [ ] 5.2 Android UnifiedPush 客户端
-  - 状态：TODO
+  - 状态：IN_REVIEW（接入 UnifiedPush connector 3.3.6，端点登记/变更/取消、解密展示、无分发器引导已实现；服务端当前发送明文 JSON 信封，连接库会自动解密 RFC 8291 密文，故不上报 webpush 公钥；待真机 + ntfy 验证）
   - 这一步到底做什么：接入 UnifiedPush 原生连接库，实现端点登记、端点变更、取消注册与消息解密展示；根据连接库要求决定是否上报 RFC 8291 公钥（见 `design.md` §8.2）；未安装分发器时提示安装方式并可改用保持连接。
   - 做完你能看到什么：用户手动选择 UnifiedPush 后，装了 ntfy 的无 Google 服务手机能收到提醒（不依赖服务端是否开启官方推送）。
   - 先依赖什么：5.1
@@ -338,7 +338,7 @@
   - 对应设计：`design.md` §2.3.4
 
 - [ ] 5.3 Android 保持连接前台服务
-  - 状态：TODO
+  - 状态：IN_REVIEW（`MessageSyncForegroundService`（specialUse）、原生 SSE、1s→30s 退避、游标持久化、`BootReceiver`、首次开启引导已实现，退避/SSE 解析有 Kotlin 单测；阻塞项：原生后台需要会话 bearer 令牌，当前 FFI 未向 Dart 暴露，需新增 FFI 接口后才能真正启动；待真机验证）
   - 这一步到底做什么：新增 `specialUse` 类型的 `MessageSyncForegroundService`（声明 `FOREGROUND_SERVICE_SPECIAL_USE` 与子类型属性），用原生 Kotlin 订阅 `/api/notification-stream` 并展示本地通知；断线退避重连与游标持久化；`BOOT_COMPLETED` 自动恢复；首次开启时引导通知权限、忽略电池优化与机型自启动设置。
   - 做完你能看到什么：默认 `local_only` 的自托管服务器下，国内无 Google 服务的手机锁屏 30 分钟后仍能收到提醒，重启后自动恢复。
   - 先依赖什么：3.4
@@ -358,7 +358,7 @@
   - 对应设计：`design.md` §2.3.5、§3.3.11
 
 - [ ] 5.4 通道自动选择与移动端推送设置
-  - 状态：TODO
+  - 状态：IN_REVIEW（通道自动选择、回到前台重选并提示、“推送与通知”设置区、手动切换、测试推送、企业只读提示已实现，状态映射与设置区有 Flutter 单测；待真机与服务端联调）
   - 这一步到底做什么：实现 Android 通道探测与自动选择（路由为 `relay`/`direct` 且有 GMS → FCM；否则保持连接；UnifiedPush 仅手动），路由变化后在启动或回到前台时重新选择并提示；iOS/Android 共用的“推送与通知”设置区：当前通道、服务端路由、最近投递结果、手动切换通道、发送测试推送；企业托管时路由只读。
   - 做完你能看到什么：用户能看懂自己用的是哪条通道、是否正常，并能一键测试。
   - 先依赖什么：4.1、5.1、5.2、5.3
@@ -384,7 +384,7 @@
 ## 阶段 6：官方推送开启、企业空间、验收与收尾
 
 - [ ] 6.1 官方推送服务开启与协议同意界面
-  - 状态：IN_PROGRESS（桌面端部分已实现：`PushRouteRows.tsx`；移动端部分由其他 Agent 负责）
+  - 状态：IN_PROGRESS（桌面端部分已实现：`PushRouteRows.tsx`；移动端部分已实现：`push_settings_section.dart`，Flutter 单测通过，待真机检查）
   - 这一步到底做什么：在桌面端“设置 → 通用 → 通知”与移动端“推送与通知”中，为服务器所有者（`canManage = true`）提供“开启 BotSeat 官方推送服务”入口：读取 `GET /api/notification-route/official-terms`，展示协议摘要与完整协议、隐私说明链接，勾选同意后提交 `PUT /api/notification-route`；已开启时显示同意版本与时间并可关闭；`termsOutdated` 时提示重新同意；普通成员与企业员工只读展示。
   - 做完你能看到什么：服务器所有者能从桌面端或手机一步开启或关闭官方推送服务，开启前必须看到并同意协议。
   - 先依赖什么：2.2、3.2、5.4

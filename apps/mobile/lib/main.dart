@@ -209,6 +209,8 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
       final clientId = live.installationId;
       if (clientId.isNotEmpty) {
         unawaited(live.pushAndShare.updatePresence(clientId: clientId, active: true));
+        // Re-evaluate the push route/channel; the settings section tells the user about changes.
+        _handleNativePushToken('');
       }
       // Check for any Share Extension handoff or deep link staged while backgrounded.
       unawaited(_checkResumedDeepLinkOrShare(live));

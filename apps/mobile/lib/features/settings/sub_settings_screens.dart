@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:botseat_mobile/bridge/api.dart' as ffi;
 import 'package:botseat_mobile/bridge/egress.dart' as ffi_egress;
 import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/features/settings/push_settings_section.dart';
 import 'package:botseat_mobile/features/settings/settings_screen.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
@@ -167,6 +168,13 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
               ),
             ],
           ),
+          if (live.installationId.isNotEmpty && (controller.activeSpace?.id.length ?? 0) == 64)
+            PushSettingsSection(
+              gateway: live.pushAndShare,
+              installationId: live.installationId,
+              scope: controller.activeSpace!.id,
+              isAndroid: Platform.isAndroid,
+            ),
           GroupedSection(
             header: s.tr('当前活跃设备', 'Active presence'),
             children: <Widget>[
