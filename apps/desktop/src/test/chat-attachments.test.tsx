@@ -497,13 +497,17 @@ describe("sent message attachments", () => {
     expect(fileOnlyRow).toHaveAttribute("data-attachment-only", "true");
     expect(fileOnlyRow.querySelector(".bs-message-footer")).toBeNull();
 
-    // Combined file + text row anchors hover actions inside .bs-message-bubble-anchor beside the bubble
+    // Combined file + text assistant row keeps file card above the bubble and places
+    // its persistent action + timestamp bar beneath the message content.
     expect(combinedRow.querySelector(".bs-message-footer")).toBeNull();
     const anchor = combinedRow.querySelector(".bs-message-bubble-anchor");
     expect(anchor).not.toBeNull();
     expect(anchor?.querySelector(".bs-message-bubble")).not.toBeNull();
-    expect(anchor?.querySelector(".bs-message-actions")).not.toBeNull();
+    expect(anchor?.querySelector(".bs-message-actions")).toBeNull();
     expect(anchor?.querySelector(".bs-message-file-card")).toBeNull();
+    const assistantActions = combinedRow.querySelector('.bs-message-actions[data-role="assistant"]');
+    expect(assistantActions).not.toBeNull();
+    expect(assistantActions?.querySelector("time.bs-message-action-time")).not.toBeNull();
   });
 
   it("keeps assistant text bubbles transparent by default and highlights them only when context menu is open", () => {
