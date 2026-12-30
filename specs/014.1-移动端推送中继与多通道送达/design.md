@@ -42,7 +42,7 @@
                           └──────────────────────────────────────────────────────────────┘
 ```
 
-- 用户入口：桌面端、移动端“设置 → 推送与通知”（官方推送服务开启、通道选择、状态、测试推送）；企业空间由 Hub 经内部接口下发。
+- 用户入口：移动端“设置 → 推送与通知”（官方推送服务开启、通道选择、状态、测试推送）；桌面端不提供推送路由入口，原生桌面通知固定开启且仅窗口失焦时提醒；企业空间由 Hub 经内部接口下发。
 - 数据流：业务事件 → `outbox_deliveries`（`topic = 'push.notification'`）→ 投递器按设备通道与路由选择实现 → 回写设备最近投递结果。
 - 实现时发现：原有代码只为角标同步写入推送发件箱，Bot 消息从未产生推送记录。本期在 `Spec005ChatRepo::append_agent_message_in_tx` 中补充生产者：Bot 发出消息（`agent_dm` 频道除外）且其所有者有有效推送设备时，在同一事务内写入 `kind = message` 的发件箱记录（标题为 Bot 名称，群聊为“Bot · 频道名”；运行中产生的消息 `isFinal = false`）。投递器在 `final_only` 下暂存运行中的消息，运行结束后只投递该运行的最后一条 Bot 消息；频道静音时跳过。
 
@@ -60,7 +60,6 @@
 | Android `UnifiedPushReceiver` | UnifiedPush 端点登记与消息解密展示 | 分发器回调 | 本地通知 |
 | Android `MessageSyncForegroundService` | 保持连接模式：订阅通知事件流并展示 | SSE 事件 | 本地通知 |
 | Android `PushChannelSelector` + Flutter 设置页 | 通道探测、自动选择、状态展示、测试推送、官方推送开启入口 | 设备能力、服务端状态 | 用户可见状态 |
-| 桌面端设置页（`GeneralSection`） | 官方推送服务开启/关闭、协议展示与同意、路由状态 | 服务端路由状态、中继协议信息 | 路由设置请求 |
 
 ### 2.3 关键流程
 
@@ -74,7 +73,7 @@
 
 #### 2.3.2 开启官方推送服务（协议同意）
 
-1. 服务器所有者在桌面端或移动端设置点击“开启 BotSeat 官方推送服务”。客户端调用 `GET /api/notification-route/official-terms`，服务端转发中继 `GET /v1/terms` 取得当前协议版本、摘要与完整文本链接。
+1. 服务器所有者在移动端设置点击“开启 BotSeat 官方推送服务”。客户端调用 `GET /api/notification-route/official-terms`，服务端转发中继 `GET /v1/terms` 取得当前协议版本、摘要与完整文本链接。
 2. 客户端展示协议摘要（中继会接触：实例 ID、来源 IP、设备令牌、密文、投递时间与大小；不会接触：消息明文、账号信息；第三方：Cloudflare、Apple、Google；免费、无可用性承诺、滥用可被封禁、可随时关闭）与完整协议、隐私说明链接，勾选同意后提交 `PUT /api/notification-route`（`mode = relay`、官方地址、`acceptedTermsVersion`）。
 3. 服务端校验操作者是服务器所有者、`acceptedTermsVersion` 等于中继当前版本，记录 `termsAcceptedVersion`、`termsAcceptedAt`、`termsAcceptedBy`，随即调用中继 `POST /v1/instances` 注册（§2.3.7）。
 4. 关闭时 `PUT /api/notification-route`（`mode = local_only`），服务端删除实例凭证，之后不再请求中继。
@@ -414,7 +413,7 @@
 | 需求 8 | §2.3.5、§3.3.11 | 国内 Android 真机长时间锁屏、重启测试 |
 | 需求 9 | §3.3.6、§3.3.10、§4.2 | Flutter 组件测试 + 真机 |
 | 需求 10 | §2.3.6、§3.3.9 | PG17 集成测试 + 员工端只读界面检查 |
-| 需求 11 | §2.3.2、§3.2.2、§3.3.1、§3.3.7、§3.3.8、§4.2 | PG17 集成测试 + 桌面端/移动端开启流程实机检查 |
+| 需求 11 | §2.3.2、§3.2.2、§3.3.1、§3.3.7、§3.3.8、§4.2 | PG17 集成测试 + 移动端开启流程实机检查 |
 
 ## 8. 风险与待确认项
 
