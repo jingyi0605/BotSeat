@@ -3897,6 +3897,11 @@ fn transform_direct_table_row(
                 .or_insert_with(|| Value::String("draft".to_owned()));
         }
         "PluginConnection" => {
+            let conn_id = m
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             let iid = m
                 .get("installation_id")
                 .and_then(Value::as_str)
@@ -3911,21 +3916,43 @@ fn transform_direct_table_row(
                         .map(ToOwned::to_owned)
                 })
                 .unwrap_or_else(|| "unknown".to_owned());
-            m.insert("plugin_key".to_owned(), Value::String(pkey));
+            m.insert("plugin_key".to_owned(), Value::String(pkey.clone()));
             let label = m
                 .remove("name")
                 .or_else(|| m.remove("alias"))
                 .unwrap_or_else(|| Value::String("default".to_owned()));
             m.insert("account_label".to_owned(), label);
-            let cfg = take_non_null(&mut m, "configuration").unwrap_or_else(|| json!({}));
-            m.insert("config".to_owned(), cfg);
+            let mut cfg = take_non_null(&mut m, "configuration").unwrap_or_else(|| json!({}));
             if let Some(err) = m.remove("status_message") {
                 m.insert("last_error".to_owned(), err);
             }
-            if let Some(creds) = m.remove("credentials")
-                && !creds.is_null()
-                && creds != json!({})
-            {
+            let mut creds = m.remove("credentials").unwrap_or_else(|| json!({}));
+            let mut status_str = m
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("disconnected")
+                .to_owned();
+            let mut last_error = m
+                .get("last_error")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+
+            normalize_legacy_plugin_connection(
+                &pkey,
+                &conn_id,
+                &mut status_str,
+                &mut last_error,
+                &mut cfg,
+                &mut creds,
+                ctx.agent_data_root,
+            );
+
+            m.insert("status".to_owned(), Value::String(status_str));
+            if let Some(err) = last_error {
+                m.insert("last_error".to_owned(), Value::String(err));
+            }
+            m.insert("config".to_owned(), cfg);
+            if !creds.is_null() && creds != json!({}) {
                 let bytes = serde_json::to_vec(&creds)?;
                 let enc = encrypt_secret(ctx.auth_secret, &bytes)?;
                 m.insert(
@@ -5307,6 +5334,404 @@ fn sniff_avatar_mime(bytes: &[u8], path: &Path) -> &'static str {
     }
 }
 
+/// Built-in plugins that execute via BotSeat's native Rust runtime/connector rather than
+/// OutcomeGo's legacy `bun ${PLUGIN_ROOT}/connector/server.mjs` wrapper.
+pub(crate) fn is_builtin_plugin_with_native_runtime(plugin_key: &str) -> bool {
+    matches!(
+        plugin_key,
+        "email"
+            | "amap"
+            | "openstreetmap"
+            | "wechat"
+            | "whatsapp"
+            | "signal"
+            | "slack-stealth"
+            | "feishu-bot"
+            | "dingtalk-bot"
+            | "dingtalk-workspace"
+            | "bitwarden"
+            | "1password"
+            | "notion"
+            | "github"
+            | "dsh-web"
+            | "codex-host"
+            | "home-assistant"
+            | "siyuan"
+            | "t3-code"
+            | "webdav-nas"
+            | "google-drive"
+            | "google-calendar"
+            | "onedrive"
+            | "baidu-netdisk"
+            | "aliyun-drive"
+            | "dropbox"
+            | "box-drive"
+            | "alist-drive"
+            | "nextcloud-nas"
+            | "s3-storage"
+            | "synology-nas"
+            | "fnos-nas"
+            | "smb-nas"
+            | "nfs-nas"
+            | "bark-notify"
+            | "gotify-notify"
+            | "ntfy-notify"
+            | "pushplus-notify"
+            | "serverchan-notify"
+            | "smtp-notify"
+            | "telegram-notify"
+            | "discord-notify"
+            | "wecom-notify"
+            | "feishu-notify"
+            | "dingtalk-notify"
+    )
+}
+
+fn non_empty_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn has_non_empty_field(cfg: &Map<String, Value>, secrets: &Map<String, Value>, key: &str) -> bool {
+    non_empty_str(secrets.get(key)).is_some()
+        || non_empty_str(cfg.get("values").and_then(|v| v.get(key))).is_some()
+}
+
+/// Normalize an OutcomeGo `PluginConnection` row's `config`, `credentials` (`secrets_enc`),
+/// and `status` into BotSeat's canonical runtime layout. Returns `true` when any field changed.
+pub(crate) fn normalize_legacy_plugin_connection(
+    plugin_key: &str,
+    conn_id: &str,
+    status: &mut String,
+    last_error: &mut Option<String>,
+    config: &mut Value,
+    secrets: &mut Value,
+    agent_data_root: Option<&Path>,
+) -> bool {
+    let orig_cfg = config.clone();
+    let orig_sec = secrets.clone();
+    let orig_status = status.clone();
+
+    if !config.is_object() {
+        *config = json!({});
+    }
+    if !secrets.is_object() {
+        *secrets = json!({});
+    }
+    let cfg = config.as_object_mut().expect("config object");
+    let sec = secrets.as_object_mut().expect("secrets object");
+
+    // 1. Strip legacy OutcomeGo `bun`/`node` `${PLUGIN_ROOT}/connector/server.mjs` launch fields
+    //    on built-in plugins so BotSeat routes them through its native Rust connectors.
+    if is_builtin_plugin_with_native_runtime(plugin_key) {
+        let cmd_raw = cfg
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let cmd_stem = cmd_raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(".exe")
+            .to_ascii_lowercase();
+        let has_legacy_mjs_arg = cfg
+            .get("args")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().filter_map(Value::as_str).any(|a| {
+                    let norm = a.replace('\\', "/");
+                    norm.contains("/connector/server.mjs")
+                        || norm.contains("${PLUGIN_ROOT}/connector/")
+                })
+            });
+        if has_legacy_mjs_arg
+            || (matches!(cmd_stem.as_str(), "bun" | "node") && cfg.get("args").is_none())
+        {
+            cfg.remove("command");
+            cfg.remove("args");
+            cfg.remove("cwd");
+            cfg.remove("env");
+            if plugin_key == "wechat" {
+                cfg.remove("persistentState");
+            }
+        }
+    }
+
+    // 2. Unwrap OutcomeGo `credentials.values` into BotSeat's flat top-level `secrets_enc`.
+    if sec.get("values").is_some_and(Value::is_object)
+        && let Some(Value::Object(vals)) = sec.remove("values")
+    {
+        for (k, v) in vals {
+            if v.is_null() {
+                continue;
+            }
+            if v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                continue;
+            }
+            let should_replace = match sec.get(&k) {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) if s.trim().is_empty() => true,
+                _ => false,
+            };
+            if should_replace {
+                sec.insert(k, v);
+            }
+        }
+    }
+
+    // 3. Map legacy bearer token aliases (`bearerToken`, `apiToken`) -> `token`.
+    if non_empty_str(sec.get("token")).is_none() {
+        let alias =
+            non_empty_str(sec.get("bearerToken")).or_else(|| non_empty_str(sec.get("apiToken")));
+        if let Some(tok) = alias {
+            sec.insert("token".to_owned(), Value::String(tok));
+        }
+    }
+
+    // 4. Flatten nested OutcomeGo `oauth.tokens` + `tokensExpireAt` and populate `config.oauthMeta`.
+    if sec.get("oauth").is_some_and(Value::is_object)
+        && let Some(Value::Object(mut oauth)) = sec.remove("oauth")
+    {
+        let tokens_obj = oauth.get("tokens").and_then(Value::as_object).cloned();
+        let access_tok = tokens_obj
+            .as_ref()
+            .and_then(|t| {
+                non_empty_str(t.get("access_token")).or_else(|| non_empty_str(t.get("accessToken")))
+            })
+            .or_else(|| non_empty_str(oauth.get("access_token")))
+            .or_else(|| non_empty_str(oauth.get("accessToken")))
+            .or_else(|| non_empty_str(sec.get("access_token")));
+        let refresh_tok = tokens_obj
+            .as_ref()
+            .and_then(|t| {
+                non_empty_str(t.get("refresh_token"))
+                    .or_else(|| non_empty_str(t.get("refreshToken")))
+            })
+            .or_else(|| non_empty_str(oauth.get("refresh_token")))
+            .or_else(|| non_empty_str(oauth.get("refreshToken")))
+            .or_else(|| non_empty_str(sec.get("refresh_token")));
+
+        if let Some(ref toks) = tokens_obj {
+            for copy_key in ["token_type", "scope", "expires_in"] {
+                if !oauth.contains_key(copy_key)
+                    && let Some(v) = toks.get(copy_key)
+                {
+                    oauth.insert(copy_key.to_owned(), v.clone());
+                }
+            }
+        }
+        if !oauth.contains_key("expiresAt")
+            && !oauth.contains_key("expires_at")
+            && let Some(raw_val) = oauth.get("tokensExpireAt")
+        {
+            let exp_rfc3339 =
+                if let Some(s) = raw_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    chrono::DateTime::parse_from_rfc3339(s)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+                } else {
+                    raw_val
+                        .as_i64()
+                        .or_else(|| raw_val.as_f64().map(|f| f as i64))
+                        .and_then(|raw_exp| {
+                            if raw_exp >= 1_000_000_000_000 {
+                                chrono::DateTime::<Utc>::from_timestamp_millis(raw_exp)
+                            } else {
+                                chrono::DateTime::<Utc>::from_timestamp(raw_exp, 0)
+                            }
+                        })
+                        .map(|dt| dt.to_rfc3339())
+                };
+            if let Some(rfc3339) = exp_rfc3339 {
+                oauth.insert("expiresAt".to_owned(), Value::String(rfc3339));
+            }
+        }
+
+        if let Some(ref at) = access_tok {
+            oauth.insert("access_token".to_owned(), Value::String(at.clone()));
+            oauth.insert("accessToken".to_owned(), Value::String(at.clone()));
+            sec.insert("access_token".to_owned(), Value::String(at.clone()));
+        }
+        if let Some(ref rt) = refresh_tok {
+            oauth.insert("refresh_token".to_owned(), Value::String(rt.clone()));
+            oauth.insert("refreshToken".to_owned(), Value::String(rt.clone()));
+            sec.insert("refresh_token".to_owned(), Value::String(rt.clone()));
+        }
+        if non_empty_str(sec.get("OAUTH_CLIENT_SECRET")).is_none()
+            && let Some(csec) = oauth.get("clientInformation").and_then(|ci| {
+                non_empty_str(ci.get("client_secret"))
+                    .or_else(|| non_empty_str(ci.get("clientSecret")))
+            })
+        {
+            sec.insert("OAUTH_CLIENT_SECRET".to_owned(), Value::String(csec));
+        }
+
+        let client_id = oauth
+            .get("clientInformation")
+            .and_then(|ci| {
+                non_empty_str(ci.get("client_id")).or_else(|| non_empty_str(ci.get("clientId")))
+            })
+            .or_else(|| non_empty_str(oauth.get("clientId")))
+            .or_else(|| non_empty_str(oauth.get("client_id")));
+        let token_endpoint = non_empty_str(oauth.get("tokenEndpoint"))
+            .or_else(|| non_empty_str(oauth.get("token_endpoint")))
+            .or_else(|| {
+                oauth
+                    .get("authorizationServerMetadata")
+                    .and_then(|m| non_empty_str(m.get("token_endpoint")))
+            });
+        let issuer = non_empty_str(oauth.get("issuer"));
+        let redirect_url = non_empty_str(oauth.get("redirectUrl"))
+            .or_else(|| non_empty_str(oauth.get("redirect_url")));
+
+        if client_id.is_some()
+            || token_endpoint.is_some()
+            || issuer.is_some()
+            || redirect_url.is_some()
+        {
+            let meta_val = cfg
+                .entry("oauthMeta".to_owned())
+                .or_insert_with(|| json!({}));
+            if !meta_val.is_object() {
+                *meta_val = json!({});
+            }
+            if let Some(meta) = meta_val.as_object_mut() {
+                if let Some(cid) = client_id {
+                    meta.entry("clientId".to_owned())
+                        .or_insert_with(|| Value::String(cid));
+                }
+                if let Some(te) = token_endpoint {
+                    meta.entry("tokenEndpoint".to_owned())
+                        .or_insert_with(|| Value::String(te));
+                }
+                if let Some(iss) = issuer {
+                    meta.entry("issuer".to_owned())
+                        .or_insert_with(|| Value::String(iss));
+                }
+                if let Some(ru) = redirect_url {
+                    meta.entry("redirectUrl".to_owned())
+                        .or_insert_with(|| Value::String(ru));
+                }
+            }
+        }
+
+        sec.insert("oauth".to_owned(), Value::Object(oauth));
+    }
+
+    // 5. Migrate WeChat iLink disk account state (`plugin-runtimes/accounts/<sha256(id)[..32]>/account.json`)
+    //    into BotSeat's `WECHAT_BOT_TOKEN` + `WECHAT_ILINK_BASE_URL`; downgrade to `needs_auth` if absent.
+    if plugin_key == "wechat" {
+        if non_empty_str(sec.get("WECHAT_BOT_TOKEN")).is_none()
+            && let Some(root) = agent_data_root
+            && !conn_id.is_empty()
+        {
+            let hash = sha256_hex(conn_id.as_bytes());
+            let acct_path = root
+                .join("plugin-runtimes")
+                .join("accounts")
+                .join(&hash[..32])
+                .join("account.json");
+            if let Ok(raw) = std::fs::read_to_string(&acct_path)
+                && let Ok(Value::Object(acct)) = serde_json::from_str::<Value>(&raw)
+                && let Some(bot_token) = non_empty_str(acct.get("botToken"))
+            {
+                sec.insert("WECHAT_BOT_TOKEN".to_owned(), Value::String(bot_token));
+                let vals = cfg.entry("values".to_owned()).or_insert_with(|| json!({}));
+                if !vals.is_object() {
+                    *vals = json!({});
+                }
+                if let Some(vals_obj) = vals.as_object_mut() {
+                    let base_url = non_empty_str(acct.get("baseUrl"))
+                        .or_else(|| non_empty_str(vals_obj.get("WECHAT_ILINK_BASE_URL")))
+                        .unwrap_or_else(|| "https://ilinkai.weixin.qq.com".to_owned());
+                    vals_obj.insert("WECHAT_ILINK_BASE_URL".to_owned(), Value::String(base_url));
+                    if let Some(bot_id) = non_empty_str(acct.get("ilinkBotId")) {
+                        vals_obj.insert("WECHAT_ILINK_BOT_ID".to_owned(), Value::String(bot_id));
+                    }
+                    if let Some(user_id) = non_empty_str(acct.get("ilinkUserId")) {
+                        vals_obj.insert("WECHAT_ILINK_USER_ID".to_owned(), Value::String(user_id));
+                    }
+                }
+            }
+        }
+        if status == "ready" && non_empty_str(sec.get("WECHAT_BOT_TOKEN")).is_none() {
+            *status = "needs_auth".to_owned();
+            *last_error = Some(
+                "WeChat session state was not migrated; scan the QR code to reconnect.".to_owned(),
+            );
+        }
+    }
+
+    // 6. Guard against falsely claiming `ready` when required credentials are missing after normalization.
+    if status == "ready" {
+        let has_oauth_tokens = non_empty_str(sec.get("access_token")).is_some()
+            || non_empty_str(sec.get("refresh_token")).is_some()
+            || sec
+                .get("oauth")
+                .and_then(Value::as_object)
+                .is_some_and(|o| {
+                    non_empty_str(o.get("access_token")).is_some()
+                        || non_empty_str(o.get("accessToken")).is_some()
+                        || non_empty_str(o.get("refresh_token")).is_some()
+                        || non_empty_str(o.get("refreshToken")).is_some()
+                });
+        let has_bearer_or_headers = non_empty_str(sec.get("token")).is_some()
+            || non_empty_str(sec.get("API_TOKEN")).is_some()
+            || non_empty_str(sec.get("GITHUB_TOKEN")).is_some()
+            || non_empty_str(sec.get("access_token")).is_some()
+            || sec
+                .get("headers")
+                .and_then(Value::as_object)
+                .is_some_and(|h| !h.is_empty());
+        match plugin_key {
+            "email" if !has_non_empty_field(cfg, sec, "EMAIL_PASSWORD") => {
+                *status = "needs_auth".to_owned();
+                *last_error = Some(
+                    "Mailbox password is missing; re-enter credentials to reconnect.".to_owned(),
+                );
+            }
+            "bitwarden"
+                if !has_non_empty_field(cfg, sec, "BW_CLIENT_ID")
+                    || !has_non_empty_field(cfg, sec, "BW_CLIENT_SECRET")
+                    || !has_non_empty_field(cfg, sec, "BW_MASTER_PASSWORD") =>
+            {
+                *status = "needs_auth".to_owned();
+                *last_error = Some(
+                    "Bitwarden vault credentials are incomplete; re-enter credentials to reconnect."
+                        .to_owned(),
+                );
+            }
+            "amap" if !has_non_empty_field(cfg, sec, "AMAP_API_KEY") => {
+                *status = "needs_auth".to_owned();
+                *last_error =
+                    Some("Amap API key is missing; re-enter credentials to reconnect.".to_owned());
+            }
+            "github" | "dsh-web" if !has_bearer_or_headers => {
+                *status = "needs_auth".to_owned();
+                *last_error = Some(
+                    "Authentication token is missing; reconnect this plugin to continue."
+                        .to_owned(),
+                );
+            }
+            "notion" | "google-drive" | "google-calendar" | "onedrive" | "dropbox"
+            | "box-drive" | "baidu-netdisk" | "aliyun-drive"
+                if !has_oauth_tokens && !has_bearer_or_headers =>
+            {
+                *status = "needs_auth".to_owned();
+                *last_error = Some(
+                    "OAuth authorization is missing; reconnect this plugin to continue.".to_owned(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    *config != orig_cfg || *secrets != orig_sec || *status != orig_status
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5499,5 +5924,163 @@ mod tests {
         );
         assert_eq!(bucketed["channels"][0]["hidden_from_sidebar"], json!(false));
         assert_eq!(bucketed["channels"][1]["hidden_from_sidebar"], json!(true));
+    }
+
+    #[test]
+    fn normalizes_legacy_plugin_connections_credentials_config_and_wechat_state() {
+        // 1. Email: unwrap credentials.values + strip legacy bun command
+        let mut email_cfg = json!({
+            "command": "bun",
+            "args": ["${PLUGIN_ROOT}/connector/server.mjs"],
+            "cwd": "",
+            "env": {"EMAIL_PASSWORD": "${EMAIL_PASSWORD}"},
+            "values": {"EMAIL_ADDRESS": "a@example.com", "IMAP_SERVER": "auto"}
+        });
+        let mut email_creds = json!({"values": {"EMAIL_PASSWORD": "app-pw-123"}});
+        let mut email_status = "ready".to_owned();
+        let mut email_err = None;
+        normalize_legacy_plugin_connection(
+            "email",
+            "0039d4ad-3e53-45c7-aa86-245ab67bd02f",
+            &mut email_status,
+            &mut email_err,
+            &mut email_cfg,
+            &mut email_creds,
+            None,
+        );
+        assert_eq!(email_status, "ready");
+        assert!(email_cfg.get("command").is_none());
+        assert!(email_cfg.get("args").is_none());
+        assert_eq!(email_cfg["values"]["EMAIL_ADDRESS"], "a@example.com");
+        assert_eq!(email_creds["EMAIL_PASSWORD"], "app-pw-123");
+        assert!(email_creds.get("values").is_none());
+
+        // 2. Bitwarden: unwrap credentials.values -> top-level keys
+        let mut bw_cfg = json!({"values": {"BW_EMAIL": "u@example.com", "BW_SERVER_URL": "https://vw.example.com"}});
+        let mut bw_creds = json!({"values": {"BW_CLIENT_ID": "cid", "BW_CLIENT_SECRET": "csec", "BW_MASTER_PASSWORD": "mpw"}});
+        let mut bw_status = "ready".to_owned();
+        let mut bw_err = None;
+        normalize_legacy_plugin_connection(
+            "bitwarden",
+            "60631928-6914-4ad2-84c3-40c615b6d5ed",
+            &mut bw_status,
+            &mut bw_err,
+            &mut bw_cfg,
+            &mut bw_creds,
+            None,
+        );
+        assert_eq!(bw_status, "ready");
+        assert_eq!(bw_creds["BW_CLIENT_ID"], "cid");
+        assert_eq!(bw_creds["BW_CLIENT_SECRET"], "csec");
+        assert_eq!(bw_creds["BW_MASTER_PASSWORD"], "mpw");
+
+        // 3. GitHub: map bearerToken & values.token -> top-level token
+        let mut gh_cfg = json!({"values": {}});
+        let mut gh_creds = json!({"bearerToken": "ghp_secret", "values": {"token": "ghp_secret"}});
+        let mut gh_status = "ready".to_owned();
+        let mut gh_err = None;
+        normalize_legacy_plugin_connection(
+            "github",
+            "ebfd3cd8-5fac-47ef-83ce-30c606b58b26",
+            &mut gh_status,
+            &mut gh_err,
+            &mut gh_cfg,
+            &mut gh_creds,
+            None,
+        );
+        assert_eq!(gh_status, "ready");
+        assert_eq!(gh_creds["token"], "ghp_secret");
+
+        // 4. Notion: flatten oauth.tokens + tokensExpireAt + populate oauthMeta
+        let mut notion_cfg = json!({"values": {}, "tokenEndpointAuthMethod": "none"});
+        let mut notion_creds = json!({
+            "oauth": {
+                "clientInformation": {"client_id": "cid-notion"},
+                "issuer": "https://mcp.notion.com",
+                "redirectUrl": "http://localhost/cb",
+                "tokens": {
+                    "access_token": "ntn_access",
+                    "refresh_token": "ntn_refresh",
+                    "expires_in": 3600,
+                    "token_type": "bearer"
+                },
+                "tokensExpireAt": 1798600000000_i64
+            },
+            "values": {}
+        });
+        let mut notion_status = "ready".to_owned();
+        let mut notion_err = None;
+        normalize_legacy_plugin_connection(
+            "notion",
+            "8347c9ac-ba1a-4a44-a0cd-e34835ee6b67",
+            &mut notion_status,
+            &mut notion_err,
+            &mut notion_cfg,
+            &mut notion_creds,
+            None,
+        );
+        assert_eq!(notion_status, "ready");
+        assert_eq!(notion_creds["access_token"], "ntn_access");
+        assert_eq!(notion_creds["refresh_token"], "ntn_refresh");
+        assert_eq!(notion_creds["oauth"]["access_token"], "ntn_access");
+        assert_eq!(notion_creds["oauth"]["accessToken"], "ntn_access");
+        assert_eq!(notion_creds["oauth"]["refresh_token"], "ntn_refresh");
+        assert!(
+            notion_creds["oauth"]["expiresAt"]
+                .as_str()
+                .unwrap()
+                .contains('T')
+        );
+        assert_eq!(notion_cfg["oauthMeta"]["clientId"], "cid-notion");
+        assert_eq!(notion_cfg["oauthMeta"]["issuer"], "https://mcp.notion.com");
+
+        // 5. WeChat with account.json on disk migrates seamlessly
+        let tmp = tempfile::tempdir().unwrap();
+        let wx_id = "4f8c67b9-acb3-42d2-8384-8ec10c5900b7";
+        let acct_hash = &sha256_hex(wx_id.as_bytes())[..32];
+        let acct_dir = tmp.path().join("plugin-runtimes/accounts").join(acct_hash);
+        std::fs::create_dir_all(&acct_dir).unwrap();
+        std::fs::write(
+            acct_dir.join("account.json"),
+            r#"{"version":1,"botToken":"wx-tok-99","baseUrl":"https://ilinkai.weixin.qq.com","ilinkBotId":"bot-1","ilinkUserId":"user-1"}"#,
+        )
+        .unwrap();
+        let mut wx_cfg = json!({"command": "bun", "args": ["${PLUGIN_ROOT}/connector/server.mjs"], "values": {}});
+        let mut wx_creds = json!({"values": {}});
+        let mut wx_status = "ready".to_owned();
+        let mut wx_err = None;
+        normalize_legacy_plugin_connection(
+            "wechat",
+            wx_id,
+            &mut wx_status,
+            &mut wx_err,
+            &mut wx_cfg,
+            &mut wx_creds,
+            Some(tmp.path()),
+        );
+        assert_eq!(wx_status, "ready");
+        assert!(wx_cfg.get("command").is_none());
+        assert_eq!(
+            wx_cfg["values"]["WECHAT_ILINK_BASE_URL"],
+            "https://ilinkai.weixin.qq.com"
+        );
+        assert_eq!(wx_creds["WECHAT_BOT_TOKEN"], "wx-tok-99");
+
+        // 6. WeChat without account.json downgrades ready -> needs_auth
+        let mut wx2_cfg = json!({"command": "bun", "args": ["${PLUGIN_ROOT}/connector/server.mjs"], "values": {}});
+        let mut wx2_creds = json!({"values": {}});
+        let mut wx2_status = "ready".to_owned();
+        let mut wx2_err = None;
+        normalize_legacy_plugin_connection(
+            "wechat",
+            "00000000-0000-0000-0000-000000000000",
+            &mut wx2_status,
+            &mut wx2_err,
+            &mut wx2_cfg,
+            &mut wx2_creds,
+            Some(tmp.path()),
+        );
+        assert_eq!(wx2_status, "needs_auth");
+        assert!(wx2_err.is_some());
     }
 }
