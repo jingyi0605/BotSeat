@@ -886,6 +886,7 @@ impl JobHandler for BotWakeMultiplexHandler {
                 | "approval_decided"
                 | "credential_approval_decided"
                 | "external_draft_decided"
+                | "external_inbound_wake"
                 | "imessage_send_settled"
                 | "shell_completion"
                 | "voice_digest_silent"

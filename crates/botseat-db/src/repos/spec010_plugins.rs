@@ -1331,10 +1331,28 @@ impl Spec010PluginRepo {
             return Ok(InboundReceiptOutcome::Conflict { existing_hash });
         }
 
-        // 2. Get or create pure session mapping in external_channel_mappings
+        // 2. Resolve target Bot's home `bot_dm` channel when available so external chat joins the
+        //    same conversation thread & context as the desktop app (falling back to ExternalDm if
+        //    no home `bot_dm` channel exists yet).
+        let home_bot_dm_id: Option<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT c.id
+            FROM channels c
+            INNER JOIN channel_members cm ON cm.channel_id = c.id
+            WHERE c.kind = 'bot_dm'
+              AND cm.bot_id = $1
+              AND c.archived_at IS NULL
+            ORDER BY c.created_at ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(bot_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
         let (mapping_id, channel_id) = match sqlx::query(
             r#"
-            SELECT id, channel_id
+            SELECT id, bot_id, channel_id
             FROM external_channel_mappings
             WHERE connection_id = $1 AND external_chat_id = $2
             "#,
@@ -1346,49 +1364,117 @@ impl Spec010PluginRepo {
         {
             Some(row) => {
                 let mid: Uuid = row.try_get("id")?;
-                let cid: Uuid = row.try_get("channel_id")?;
-                sqlx::query(
-                    "UPDATE external_channel_mappings SET last_inbound_at = $2, updated_at = now() WHERE id = $1",
-                )
-                .bind(mid)
-                .bind(occurred_at)
-                .execute(&mut *tx)
-                .await?;
-                (mid, cid)
+                let existing_bot_id: Uuid = row.try_get("bot_id")?;
+                let existing_cid: Uuid = row.try_get("channel_id")?;
+                let target_cid = if let Some(home_cid) = home_bot_dm_id {
+                    home_cid
+                } else if existing_bot_id == bot_id {
+                    existing_cid
+                } else {
+                    // Rebound to a different Bot that has no `bot_dm` channel yet: allocate an
+                    // isolated ExternalDm channel owned by the new Bot rather than leaking into
+                    // the previous Bot's channel.
+                    let new_cid = new_uuid_v7();
+                    let direct_key =
+                        format!("external:{connection_id}:{external_chat_id}:{bot_id}");
+                    sqlx::query(
+                        r#"
+                        INSERT INTO channels (id, kind, name, direct_key, metadata, created_at, updated_at)
+                        VALUES ($1, $2, $3, $4, $5, now(), now())
+                        "#,
+                    )
+                    .bind(new_cid)
+                    .bind(ChannelKind::ExternalDm.as_str())
+                    .bind(format!("{platform}:{external_chat_id}"))
+                    .bind(&direct_key)
+                    .bind(json!({
+                        "ownerUserId": owner_user_id,
+                        "platform": platform,
+                        "connectionId": connection_id,
+                        "externalChatId": external_chat_id,
+                        "botId": bot_id,
+                    }))
+                    .execute(&mut *tx)
+                    .await?;
+
+                    sqlx::query(
+                        r#"
+                        INSERT INTO channel_members (channel_id, bot_id, ordinal, created_at)
+                        VALUES ($1, $2, 0, now())
+                        ON CONFLICT (channel_id, bot_id) DO NOTHING
+                        "#,
+                    )
+                    .bind(new_cid)
+                    .bind(bot_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    new_cid
+                };
+                if existing_bot_id != bot_id || existing_cid != target_cid {
+                    sqlx::query(
+                        r#"
+                        UPDATE external_channel_mappings
+                        SET bot_id = $2, channel_id = $3, last_inbound_at = $4, updated_at = now()
+                        WHERE id = $1
+                        "#,
+                    )
+                    .bind(mid)
+                    .bind(bot_id)
+                    .bind(target_cid)
+                    .bind(occurred_at)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE external_channel_mappings SET last_inbound_at = $2, updated_at = now() WHERE id = $1",
+                    )
+                    .bind(mid)
+                    .bind(occurred_at)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                (mid, target_cid)
             }
             None => {
-                let cid = new_uuid_v7();
-                let direct_key = format!("external:{connection_id}:{external_chat_id}");
-                sqlx::query(
-                    r#"
-                    INSERT INTO channels (id, kind, name, direct_key, metadata, created_at, updated_at)
-                    VALUES ($1, $2, $3, $4, $5, now(), now())
-                    "#,
-                )
-                .bind(cid)
-                .bind(ChannelKind::ExternalDm.as_str())
-                .bind(format!("{platform}:{external_chat_id}"))
-                .bind(&direct_key)
-                .bind(json!({
-                    "ownerUserId": owner_user_id,
-                    "platform": platform,
-                    "connectionId": connection_id,
-                    "externalChatId": external_chat_id,
-                }))
-                .execute(&mut *tx)
-                .await?;
+                let cid = if let Some(home_cid) = home_bot_dm_id {
+                    home_cid
+                } else {
+                    let new_cid = new_uuid_v7();
+                    let direct_key =
+                        format!("external:{connection_id}:{external_chat_id}:{bot_id}");
+                    sqlx::query(
+                        r#"
+                        INSERT INTO channels (id, kind, name, direct_key, metadata, created_at, updated_at)
+                        VALUES ($1, $2, $3, $4, $5, now(), now())
+                        "#,
+                    )
+                    .bind(new_cid)
+                    .bind(ChannelKind::ExternalDm.as_str())
+                    .bind(format!("{platform}:{external_chat_id}"))
+                    .bind(&direct_key)
+                    .bind(json!({
+                        "ownerUserId": owner_user_id,
+                        "platform": platform,
+                        "connectionId": connection_id,
+                        "externalChatId": external_chat_id,
+                        "botId": bot_id,
+                    }))
+                    .execute(&mut *tx)
+                    .await?;
 
-                sqlx::query(
-                    r#"
-                    INSERT INTO channel_members (channel_id, bot_id, ordinal, created_at)
-                    VALUES ($1, $2, 0, now())
-                    ON CONFLICT (channel_id, bot_id) DO NOTHING
-                    "#,
-                )
-                .bind(cid)
-                .bind(bot_id)
-                .execute(&mut *tx)
-                .await?;
+                    sqlx::query(
+                        r#"
+                        INSERT INTO channel_members (channel_id, bot_id, ordinal, created_at)
+                        VALUES ($1, $2, 0, now())
+                        ON CONFLICT (channel_id, bot_id) DO NOTHING
+                        "#,
+                    )
+                    .bind(new_cid)
+                    .bind(bot_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    new_cid
+                };
 
                 let mid = new_uuid_v7();
                 sqlx::query(
@@ -1435,6 +1521,27 @@ impl Spec010PluginRepo {
             .bind(metadata)
             .bind(occurred_at)
             .execute(&mut *tx)
+            .await?;
+
+            sqlx::query("UPDATE channels SET updated_at = now() WHERE id = $1")
+                .bind(channel_id)
+                .execute(&mut *tx)
+                .await?;
+
+            crate::EventLogRepo::append_in_tx(
+                &mut tx,
+                &botseat_core::models::NewEvent {
+                    topic: botseat_core::event_topics::CHANNEL_MESSAGE_CREATED.to_owned(),
+                    entity_id: Some(msg_id.to_string()),
+                    payload: json!({
+                        "channelId": channel_id,
+                        "messageId": msg_id,
+                        "botId": bot_id,
+                        "platform": platform,
+                        "conversationSource": "external",
+                    }),
+                },
+            )
             .await?;
             Some(msg_id)
         };

@@ -1018,7 +1018,22 @@ impl OutboundTransport for LiveConnectorOutboundTransport {
             .get("text")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let args = json!({
+        let wechat_ctx_tok = if conn.plugin_key == "wechat" {
+            conn.config
+                .get("_wechatContextTokens")
+                .and_then(|m| m.get(external_chat_id))
+                .and_then(|entry| {
+                    entry
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .or_else(|| entry.as_str())
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let mut args = json!({
             "chatId": external_chat_id,
             "receiveId": external_chat_id,
             "peerId": external_chat_id,
@@ -1026,6 +1041,11 @@ impl OutboundTransport for LiveConnectorOutboundTransport {
             "text": degraded_text,
             "payload": degraded_payload,
         });
+        if let Some(ct) = wechat_ctx_tok
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert("contextToken".to_owned(), json!(ct));
+        }
 
         let Some(transport) = build_transport_for_connection_with_supervisor(
             &self.connector_supervisor,
@@ -1057,15 +1077,15 @@ impl OutboundTransport for LiveConnectorOutboundTransport {
                 }
             }
             Ok(res) => ExternalDeliveryOutcome::Failed {
-                error: res.content.to_string(),
+                error: redact_with_connection_secrets(&res.content.to_string(), &secrets),
             },
             Err(err) if matches!(err, McpClientError::Timeout(_)) => {
                 ExternalDeliveryOutcome::TimeoutOrUnparseable {
-                    reason: format!("{err:?}"),
+                    reason: redact_with_connection_secrets(&format!("{err:?}"), &secrets),
                 }
             }
             Err(err) => ExternalDeliveryOutcome::Failed {
-                error: format!("{err:?}"),
+                error: redact_with_connection_secrets(&format!("{err:?}"), &secrets),
             },
         }
     }
@@ -1138,6 +1158,7 @@ impl Spec010BackgroundCoordinator {
     }
 
     pub fn with_wakeup(mut self, wakeup: Option<crate::runtime::WakeupCallback>) -> Self {
+        self.inbound_poller = self.inbound_poller.with_wakeup(wakeup.clone());
         self.wakeup = wakeup;
         self
     }
@@ -1924,7 +1945,9 @@ impl Spec010BackgroundCoordinator {
                 }
             }
 
-            if let Some(ref wt_def) = conn_def.work_tracking {
+            if !degraded_in_pass.contains(&conn.id)
+                && let Some(ref wt_def) = conn_def.work_tracking
+            {
                 match transport.call_tool(&wt_def.list_tool, json!({})).await {
                     Ok(res) if !res.is_error => {
                         let parsed = parse_mcp_call_json_content(&res);
@@ -1958,102 +1981,177 @@ impl Spec010BackgroundCoordinator {
         }
 
         // 5. External inbound messaging poll across enabled `external_messaging_bindings`
+        //    Poll concurrently so long-polling bindings (e.g. WeChat iLink) never serialize or
+        //    stall other connectors.
         let bindings = repo
             .list_enabled_messaging_bindings()
             .await
             .map_err(|e| e.to_core_error())?;
-        for binding in bindings {
-            let Some(conn) = connections.iter().find(|c| c.id == binding.connection_id) else {
-                continue;
-            };
+        let poll_futs = bindings.into_iter().filter_map(|binding| {
+            let conn = connections
+                .iter()
+                .find(|c| c.id == binding.connection_id)?
+                .clone();
             if conn.status != PluginConnectionStatus::Ready || degraded_in_pass.contains(&conn.id) {
-                continue;
+                return None;
             }
-            let secrets = repo
-                .decrypt_connection_secrets(conn, &self.auth_secret)
+            Some(async move {
+                let repo = Spec010PluginRepo::new(self.pool.clone());
+                let secrets = repo
+                    .decrypt_connection_secrets(&conn, &self.auth_secret)
+                    .await
+                    .unwrap_or_else(|_| json!({}));
+                let conn_def_in = load_connector_def(&repo, &conn.plugin_key).await;
+                let Some(transport) = build_transport_for_connection_with_supervisor(
+                    &self.connector_supervisor,
+                    &repo,
+                    &conn,
+                    conn_def_in.as_ref(),
+                    &secrets,
+                    DEFAULT_HTTP_MCP_TIMEOUT,
+                    self.enterprise_id.is_none(),
+                )
                 .await
-                .unwrap_or_else(|_| json!({}));
-            let conn_def_in = load_connector_def(&repo, &conn.plugin_key).await;
-            let Some(transport) = build_transport_for_connection_with_supervisor(
-                &self.connector_supervisor,
-                &repo,
-                conn,
-                conn_def_in.as_ref(),
-                &secrets,
-                DEFAULT_HTTP_MCP_TIMEOUT,
-                self.enterprise_id.is_none(),
-            )
-            .await
-            else {
-                continue;
-            };
-            let poll_tool = conn_def_in
-                .and_then(|d| d.messaging)
-                .map(|m| m.inbound.poll_tool)
-                .unwrap_or_else(|| "poll_messages".to_owned());
+                else {
+                    return 0usize;
+                };
+                let poll_tool = conn_def_in
+                    .and_then(|d| d.messaging)
+                    .map(|m| m.inbound.poll_tool)
+                    .unwrap_or_else(|| "poll_messages".to_owned());
 
-            match transport
-                .call_tool(&poll_tool, json!({ "cursor": binding.inbound_cursor }))
-                .await
-            {
-                Ok(res) if !res.is_error => {
-                    self.clear_connection_runtime_failure(conn.id);
-                    let parsed = parse_mcp_call_json_content(&res);
-                    let raw_val = parsed
-                        .get("messages")
-                        .or_else(|| parsed.get("envelopes"))
-                        .cloned()
-                        .unwrap_or(parsed);
-                    if let Ok(envelopes) =
-                        serde_json::from_value::<Vec<ExternalMessageEnvelope>>(raw_val)
-                    {
-                        if let Err(err) = self
-                            .inbound_poller
-                            .process_polled_batch(binding.connection_id, envelopes, now)
-                            .await
+                match transport
+                    .call_tool(&poll_tool, json!({ "cursor": binding.inbound_cursor }))
+                    .await
+                {
+                    Ok(res) if !res.is_error => {
+                        self.clear_connection_runtime_failure(conn.id);
+                        let parsed = parse_mcp_call_json_content(&res);
+
+                        // Persist WeChat iLink per-peer `context_token` entries under internal
+                        // `config["_wechatContextTokens"]` (hidden from `GET /configuration`,
+                        // oldest-first LRU capped to 200 peers, conditional atomic SQL update).
+                        if conn.plugin_key == "wechat"
+                            && let Some(new_tokens) =
+                                parsed.get("contextTokens").and_then(Value::as_object)
+                            && !new_tokens.is_empty()
+                            && let Ok(Some(current_conn)) = repo.get_connection(conn.id).await
+                            && current_conn.status == PluginConnectionStatus::Ready
                         {
-                            warn!(connection_id = %binding.connection_id, error = %err, "External inbound batch processing failed");
-                        } else {
-                            report.inbound_bindings_polled += 1;
+                            let mut ct_map = current_conn
+                                .config
+                                .get("_wechatContextTokens")
+                                .and_then(Value::as_object)
+                                .cloned()
+                                .unwrap_or_default();
+                            let now_iso = now.to_rfc3339();
+                            let mut changed = false;
+                            for (peer, tok) in new_tokens {
+                                if let Some(ts) = tok.as_str().filter(|s| !s.is_empty()) {
+                                    let existing_tok = ct_map
+                                        .get(peer)
+                                        .and_then(|e| e.get("token").and_then(Value::as_str).or_else(|| e.as_str()));
+                                    if existing_tok != Some(ts) {
+                                        ct_map.insert(
+                                            peer.clone(),
+                                            json!({ "token": ts, "updatedAt": now_iso }),
+                                        );
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            while ct_map.len() > 200 {
+                                let oldest_key = ct_map
+                                    .iter()
+                                    .min_by_key(|(_, v)| {
+                                        v.get("updatedAt")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_owned()
+                                    })
+                                    .map(|(k, _)| k.clone());
+                                if let Some(k) = oldest_key {
+                                    ct_map.remove(&k);
+                                } else {
+                                    break;
+                                }
+                            }
+                            if changed {
+                                let _ = sqlx::query(
+                                    "UPDATE plugin_connections SET config = jsonb_set(COALESCE(config, '{}'::jsonb), '{_wechatContextTokens}', $2::jsonb, true), updated_at = now() WHERE id = $1 AND status = 'ready'",
+                                )
+                                .bind(conn.id)
+                                .bind(Value::Object(ct_map))
+                                .execute(&self.pool)
+                                .await;
+                            }
                         }
+
+                        let batch_next_cursor = parsed
+                            .get("nextCursor")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let raw_val = parsed
+                            .get("messages")
+                            .or_else(|| parsed.get("envelopes"))
+                            .cloned()
+                            .unwrap_or(parsed);
+                        if let Ok(envelopes) =
+                            serde_json::from_value::<Vec<ExternalMessageEnvelope>>(raw_val)
+                        {
+                            if let Err(err) = self
+                                .inbound_poller
+                                .process_polled_batch_with_cursor(
+                                    binding.connection_id,
+                                    envelopes,
+                                    batch_next_cursor.as_deref(),
+                                    now,
+                                )
+                                .await
+                            {
+                                warn!(connection_id = %binding.connection_id, error = %err, "External inbound batch processing failed");
+                            } else {
+                                return 1usize;
+                            }
+                        }
+                        0usize
                     }
-                }
-                Ok(res) => {
-                    let err_text =
-                        extract_mcp_error_text(&res, "External inbound poll returned an error");
-                    let safe_err = redact_with_connection_secrets(&err_text, &secrets);
-                    warn!(connection_id = %binding.connection_id, error = %safe_err, "External inbound poll_tool returned error result");
-                    if self
-                        .record_connection_runtime_failure(
-                            conn,
+                    Ok(res) => {
+                        let err_text =
+                            extract_mcp_error_text(&res, "External inbound poll returned an error");
+                        let safe_err = redact_with_connection_secrets(&err_text, &secrets);
+                        warn!(connection_id = %binding.connection_id, error = %safe_err, "External inbound poll_tool returned error result");
+                        self.record_connection_runtime_failure(
+                            &conn,
                             &secrets,
                             "plugin_tool_error",
                             &err_text,
                             false,
                         )
-                        .await
-                    {
-                        degraded_in_pass.insert(conn.id);
+                        .await;
+                        0usize
                     }
-                }
-                Err(err) => {
-                    let core_err = err.to_core_error();
-                    let safe_err = redact_with_connection_secrets(core_err.message(), &secrets);
-                    warn!(connection_id = %binding.connection_id, code = %core_err.code(), error = %safe_err, "External inbound poll_tool call failed");
-                    if self
-                        .record_connection_runtime_failure(
-                            conn,
+                    Err(err) => {
+                        let core_err = err.to_core_error();
+                        let safe_err = redact_with_connection_secrets(core_err.message(), &secrets);
+                        warn!(connection_id = %binding.connection_id, code = %core_err.code(), error = %safe_err, "External inbound poll_tool call failed");
+                        self.record_connection_runtime_failure(
+                            &conn,
                             &secrets,
                             core_err.code(),
                             core_err.message(),
                             matches!(core_err, CoreError::Unauthorized { .. }),
                         )
-                        .await
-                    {
-                        degraded_in_pass.insert(conn.id);
+                        .await;
+                        0usize
                     }
                 }
-            }
+            })
+        });
+        for polled in futures_util::future::join_all(poll_futs).await {
+            report.inbound_bindings_polled += polled;
         }
 
         Ok(report)

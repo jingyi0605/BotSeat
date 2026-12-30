@@ -234,6 +234,16 @@ pub async fn put_connection_configuration(
     }
 
     // Enforce strict URL rules per connector family
+    if conn.plugin_key == "wechat"
+        && let Some(raw_url) = req
+            .values
+            .get("WECHAT_ILINK_BASE_URL")
+            .and_then(Value::as_str)
+        && !raw_url.trim().is_empty()
+        && !botseat_plugins::url_guard::is_loopback_http_url(raw_url)
+    {
+        botseat_plugins::url_guard::validate_wechat_ilink_url(raw_url)?;
+    }
     if conn.plugin_key == "bitwarden"
         && let Some(raw_url) = req.values.get("BW_SERVER_URL").and_then(Value::as_str)
     {
@@ -2522,6 +2532,67 @@ pub async fn post_dsh_pair(
 // External Messaging Bindings (`66 external_messaging_bindings`)
 // -----------------------------------------------------------------------------
 
+async fn build_messaging_binding_response(
+    repo: &Spec010PluginRepo,
+    conn: Option<&PluginConnection>,
+    connection_id: Uuid,
+) -> ApiResult<Value> {
+    let conn_def = if let Some(c) = conn {
+        load_connector_def(repo, &c.plugin_key).await
+    } else {
+        None
+    };
+    let messaging_def = conn_def.and_then(|d| d.messaging);
+    let supported = messaging_def.is_some();
+    let platform = messaging_def
+        .as_ref()
+        .map(|m| m.platform.clone())
+        .or_else(|| conn.map(|c| c.plugin_key.clone()));
+    let reply_window_hours = messaging_def.as_ref().and_then(|m| m.reply_window_hours);
+    let binding = repo
+        .get_messaging_binding_by_connection(connection_id)
+        .await?;
+    let mappings = repo
+        .list_channel_mappings_for_connection(connection_id)
+        .await
+        .unwrap_or_default();
+
+    let last_inbound_at = mappings
+        .iter()
+        .filter_map(|m| m.last_inbound_at)
+        .max()
+        .map(|ts| ts.to_rfc3339());
+    let last_reminder_from_mappings = mappings
+        .iter()
+        .filter_map(|m| m.window_reminder_sent_at)
+        .max()
+        .map(|ts| ts.to_rfc3339());
+    let last_reminder_at = binding
+        .as_ref()
+        .and_then(|b| b.config.get("lastReminderAt"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or(last_reminder_from_mappings);
+    let last_reminder_outcome = binding
+        .as_ref()
+        .and_then(|b| b.config.get("lastReminderOutcome"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    Ok(json!({
+        "supported": supported,
+        "platform": platform,
+        "replyWindowHours": reply_window_hours,
+        "binding": binding,
+        "diagnostics": {
+            "lastInboundAt": last_inbound_at,
+            "lastReminderAt": last_reminder_at,
+            "lastReminderOutcome": last_reminder_outcome,
+            "knownPeers": mappings.len(),
+        },
+    }))
+}
+
 /// `GET /api/plugin-connections/:id/messaging`
 pub async fn get_messaging_binding(
     State(state): State<AppState>,
@@ -2529,11 +2600,19 @@ pub async fn get_messaging_binding(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     let repo = Spec010PluginRepo::new(state.pool.clone());
-    if let Some(conn) = repo.get_connection(id).await? {
-        ensure_connection_owner(&conn, &auth)?;
+    let conn = repo.get_connection(id).await?;
+    if let Some(ref c) = conn {
+        ensure_connection_owner(c, &auth)?;
     }
-    let binding = repo.get_messaging_binding_by_connection(id).await?;
-    Ok(Json(json!({ "binding": binding })))
+    let body = build_messaging_binding_response(&repo, conn.as_ref(), id).await?;
+    Ok(Json(body))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessagingReminderInput {
+    pub enabled: bool,
+    pub time: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2544,7 +2623,9 @@ pub struct UpsertMessagingBindingRequest {
     pub enabled: bool,
     pub platform: Option<String>,
     pub reply_window_hours: Option<i32>,
+    pub reminder_enabled: Option<bool>,
     pub reminder_time: Option<String>,
+    pub reminder: Option<MessagingReminderInput>,
     pub time_zone: Option<String>,
 }
 
@@ -2593,12 +2674,73 @@ pub async fn put_messaging_binding(
         ));
     }
 
-    if let Some(ref rt) = req.reminder_time {
+    let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+    let messaging_def = conn_def.and_then(|d| d.messaging);
+
+    let effective_reminder_time = req
+        .reminder
+        .as_ref()
+        .map(|r| r.time.clone())
+        .or(req.reminder_time.clone())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let effective_reminder_enabled = req
+        .reminder
+        .as_ref()
+        .map(|r| r.enabled)
+        .or(req.reminder_enabled)
+        .unwrap_or(effective_reminder_time.is_some());
+
+    if let Some(ref rt) = effective_reminder_time {
         validate_reminder_time(rt)?;
+    } else if effective_reminder_enabled {
+        return Err(ApiError::bad_request(
+            "external_reminder_time_invalid",
+            "The reminder time must be HH:MM when daily reminder is enabled",
+        ));
+    }
+
+    let existing = repo.get_messaging_binding_by_connection(id).await?;
+    let mut cfg = existing
+        .as_ref()
+        .map(|b| b.config.clone())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.insert(
+            "reminderEnabled".to_owned(),
+            json!(effective_reminder_enabled),
+        );
+        if let Some(rt) = effective_reminder_time {
+            obj.insert("reminderTime".to_owned(), json!(rt));
+        } else if !effective_reminder_enabled {
+            obj.remove("reminderTime");
+        }
+        let tz = req
+            .time_zone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                obj.get("timeZone")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "UTC".to_owned());
+        obj.insert("timeZone".to_owned(), json!(tz));
     }
 
     let now = Utc::now();
-    let platform = req.platform.unwrap_or_else(|| conn.plugin_key.clone());
+    let platform = req
+        .platform
+        .or_else(|| messaging_def.as_ref().map(|m| m.platform.clone()))
+        .unwrap_or_else(|| conn.plugin_key.clone());
+    let reply_window_hours = req
+        .reply_window_hours
+        .or_else(|| messaging_def.as_ref().and_then(|m| m.reply_window_hours))
+        .or_else(|| existing.as_ref().and_then(|b| b.reply_window_hours));
+
     let binding = ExternalMessagingBinding {
         id: new_uuid_v7(),
         platform,
@@ -2608,16 +2750,15 @@ pub async fn put_messaging_binding(
         inbound_cursor: None,
         poll_lease_owner: None,
         poll_lease_expires_at: None,
-        reply_window_hours: req.reply_window_hours,
-        config: json!({
-            "reminderTime": req.reminder_time,
-            "timeZone": req.time_zone.unwrap_or_else(|| "UTC".to_owned()),
-        }),
+        reply_window_hours,
+        config: cfg,
         created_at: now,
         updated_at: now,
     };
-    let saved = repo.upsert_messaging_binding(&binding).await?;
-    Ok(Json(json!({ "binding": saved })))
+    let _saved = repo.upsert_messaging_binding(&binding).await?;
+    state.wakeup.notify();
+    let body = build_messaging_binding_response(&repo, Some(&conn), id).await?;
+    Ok(Json(body))
 }
 
 /// `DELETE /api/plugin-connections/:id/messaging`
@@ -2634,6 +2775,7 @@ pub async fn delete_messaging_binding(
         .plugins
         .check_policy(&auth, None, PluginPolicyAction::ConfigureMessaging)?;
     let deleted = repo.delete_messaging_binding(id).await?;
+    state.wakeup.notify();
     Ok(Json(json!({ "deleted": deleted })))
 }
 
