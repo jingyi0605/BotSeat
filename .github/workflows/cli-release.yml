@@ -223,10 +223,7 @@ jobs:
           push: true
           tags: ${{ steps.inputs.outputs.base_tag }}
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          cache-from: |
-            type=registry,ref=${{ needs.meta.outputs.image_prefix }}/botseat-computer-base:buildcache-${{ matrix.arch }}
-            type=gha,scope=computer-base-${{ matrix.arch }}
-            type=gha,scope=computer-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ needs.meta.outputs.image_prefix }}/botseat-computer-base:buildcache-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ needs.meta.outputs.image_prefix }}/botseat-computer-base:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true
 
       - name: Build & push architecture image by digest (release tag)
@@ -248,9 +245,7 @@ jobs:
             org.opencontainers.image.version=${{ needs.meta.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
           outputs: type=image,name=${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: |
-            type=registry,ref=${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }}:buildcache-${{ matrix.arch }}
-            type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }}:buildcache-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }}:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true
 
       - name: Build & smoke-test architecture image locally (dry run)
@@ -268,10 +263,9 @@ jobs:
           sbom: false
           tags: botseat-dryrun-${{ matrix.image }}:local
           load: true
-          cache-from: |
-            type=registry,ref=${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }}:buildcache-${{ matrix.arch }}
-            type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
-          cache-to: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }},mode=max
+          # Read-only GHCR buildcache: never export BuildKit blobs to GHA cache (mode=max writes
+          # 6-8 GiB per dry-run and evicts all main-branch Rust/Gradle caches under the 10 GiB cap).
+          cache-from: type=registry,ref=${{ needs.meta.outputs.image_prefix }}/botseat-${{ matrix.image }}:buildcache-${{ matrix.arch }}
 
       - name: Smoke-test dry-run image
         if: needs.meta.outputs.publish != 'true'
@@ -948,11 +942,13 @@ jobs:
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
+      # Skip caching the ~1.6 GiB Flutter SDK tarball in GitHub Actions Cache: downloading it
+      # directly only costs ~9s more while preserving ~16% of the 10 GiB repo cache quota for Rust/Gradle.
       - uses: subosito/flutter-action@v2
         with:
           flutter-version-file: apps/mobile/.flutter-version
           channel: stable
-          cache: true
+          cache: false
 
       - name: Build Rust mobile FFI (.so for arm64-v8a, armeabi-v7a, x86_64)
         run: |

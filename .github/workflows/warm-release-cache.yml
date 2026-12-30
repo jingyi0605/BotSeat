@@ -108,6 +108,10 @@ jobs:
         if: runner.os == 'Windows'
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
+          # Match cli-release.yml profile flags so Windows CLI release builds hit the warmed cache.
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "z"
+          CARGO_PROFILE_RELEASE_LTO: "fat"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
         run: cargo build --release -p botseat-cli --target ${{ matrix.cli_target }}
 
       - name: Warm botseat-daemon release cache (static libopus)
@@ -117,9 +121,12 @@ jobs:
         shell: bash
         run: cargo build --release -p botseat-daemon --bin botseat-daemon --target ${{ matrix.daemon_target }}
 
+  # Stagger desktop warming behind native warming on `all`/scheduled runs so macos-15 and
+  # macos-26/macos-15-intel do not compete for macOS runner slots simultaneously.
   warm-desktop:
     name: Warm Desktop Cache (${{ matrix.platform }})
-    if: github.ref == 'refs/heads/main' && (inputs.scope == null || inputs.scope == '' || inputs.scope == 'all' || inputs.scope == 'desktop')
+    needs: [warm-native]
+    if: always() && !cancelled() && github.ref == 'refs/heads/main' && (inputs.scope == null || inputs.scope == '' || inputs.scope == 'all' || inputs.scope == 'desktop')
     strategy:
       fail-fast: false
       matrix:
@@ -229,11 +236,13 @@ jobs:
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
+      # Skip caching the ~1.6 GiB Flutter SDK tarball in GitHub Actions Cache to keep total
+      # main-branch release caches comfortably below the 10 GiB repository cache cap.
       - uses: subosito/flutter-action@v2
         with:
           flutter-version-file: apps/mobile/.flutter-version
           channel: stable
-          cache: true
+          cache: false
 
       - name: Warm Rust mobile FFI release cache
         run: |

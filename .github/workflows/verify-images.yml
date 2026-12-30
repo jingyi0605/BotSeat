@@ -102,9 +102,7 @@ jobs:
           push: true
           tags: ${{ steps.base.outputs.base_tag }}
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          cache-from: |
-            type=registry,ref=${{ steps.base.outputs.prefix }}/botseat-computer-base:buildcache-${{ matrix.arch }}
-            type=gha,scope=computer-base-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ steps.base.outputs.prefix }}/botseat-computer-base:buildcache-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ steps.base.outputs.prefix }}/botseat-computer-base:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true
 
       - name: Verify native Docker daemon architecture
@@ -129,13 +127,13 @@ jobs:
           load: true
           provenance: false
           sbom: false
-          cache-from: |
-            type=registry,ref=${{ steps.base.outputs.prefix }}/botseat-${{ matrix.image }}:buildcache-${{ matrix.arch }}
-            type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          # Never fall back to BuildKit GHA cache export: those multi-GiB blobs blow past the
+          # 10 GiB repo cache cap and evict main-branch Rust/Gradle release caches.
+          cache-from: type=registry,ref=${{ steps.base.outputs.prefix }}/botseat-${{ matrix.image }}:buildcache-${{ matrix.arch }}
           cache-to: >-
             ${{ (inputs.warm_registry_cache == true && github.ref == 'refs/heads/main')
             && format('type=registry,ref={0}/botseat-{1}:buildcache-{2},mode=max,image-manifest=true,oci-mediatypes=true', steps.base.outputs.prefix, matrix.image, matrix.arch)
-            || format('type=gha,scope={0}-{1},mode=max', matrix.image, matrix.arch) }}
+            || '' }}
 
       - name: Run container smoke checks
         run: |

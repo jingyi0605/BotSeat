@@ -353,4 +353,17 @@ test("release workflows enforce unified SHA256SUMS.sigstore.json, image reuse, m
 
   assert.match(verifyYml, /scripts\/release\/image-inputs\.mjs computer-base/);
   assert.match(verifyYml, /buildcache-/);
+
+  // Guard the 10 GiB GitHub Actions cache quota: Docker builds must rely on GHCR registry
+  // buildcache rather than writing multi-GiB BuildKit blobs to GHA cache, and Flutter SDK
+  // tarballs (~1.6 GiB) must not be cached in GHA cache.
+  const stripComments = (src) => src.replace(/^\s*#.*$/gm, "");
+  const warmYml = readFileSync(join(REPO_ROOT, ".github/workflows/warm-release-cache.yml"), "utf8");
+  assert.doesNotMatch(stripComments(releaseYml), /type=gha/);
+  assert.doesNotMatch(stripComments(verifyYml), /type=gha/);
+  assert.doesNotMatch(stripComments(releaseYml), /flutter-action@v2[\s\S]*?cache:\s*true/);
+  assert.doesNotMatch(stripComments(warmYml), /flutter-action@v2[\s\S]*?cache:\s*true/);
+  assert.match(warmYml, /CARGO_PROFILE_RELEASE_OPT_LEVEL:\s*"z"/);
+  assert.match(warmYml, /CARGO_PROFILE_RELEASE_LTO:\s*"fat"/);
+  assert.match(warmYml, /CARGO_PROFILE_RELEASE_CODEGEN_UNITS:\s*"1"/);
 });
