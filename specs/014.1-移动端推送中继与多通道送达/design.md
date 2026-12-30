@@ -19,7 +19,7 @@
 ### 1.3 技术约束
 
 - 服务端：Rust（`botseat-server` / `botseat-worker`），遵守单向分层：中继协议 DTO 与加密信封放在 `botseat-core`（只新增 `aes-gcm` 依赖，不引入网络/数据库依赖）。
-- 官方中继：TypeScript Cloudflare Worker，目录 `services/push-relay/`，用 `wrangler` 部署到发布方在 Cloudflare 购买并托管的域名（如 `push.<发布方域名>`）。`wrangler.jsonc` 不写 `account_id` 与真实路由，密钥全部用 `wrangler secret` 注入。
+- 官方中继：TypeScript Cloudflare Worker，目录 `services/push-relay/`，用 `wrangler` 部署到发布方在 Cloudflare 购买并托管的域名，官方地址固定为 `https://push.botseat.cc`。`wrangler.jsonc` 只写该自定义域名路由，不写 `account_id`，密钥全部用 `wrangler secret` 注入。
 - 数据存储：PostgreSQL 17，表结构变更只走 `crates/botseat-db/migrations/` 原生 SQL 迁移；中继无数据库，仅用 Durable Object 缓存 APNs/FCM 访问令牌。
 - 移动端：Flutter + Rust Core（`botseat-mobile-ffi`）；后台推送处理一律在原生层完成（iOS Notification Service Extension、Android Kotlin 服务），不启动 Flutter Engine。
 - 加密：AES-256-GCM。Rust 用 workspace 已有的 `aes-gcm`；iOS 用 CryptoKit；Android 用 `javax.crypto`。
@@ -170,7 +170,7 @@
 | `termsOutdated` | `bool` | 否 | 中继返回 `terms_outdated` 后置真，重新同意后清除 | |
 | `managedBy` | `string` | 否 | `enterprise` 表示由 Hub 托管 | |
 
-官方中继地址作为编译期常量 `OFFICIAL_PUSH_RELAY_URL`（指向发布方域名），可被环境变量 `BOTSEAT_PUSH_RELAY_URL` 覆盖；覆盖后的地址视为自定义中继，不要求同意官方协议。
+官方中继地址作为编译期常量 `OFFICIAL_PUSH_RELAY_URL = "https://push.botseat.cc"`，可被环境变量 `BOTSEAT_PUSH_RELAY_URL` 覆盖；覆盖后的地址视为自定义中继，不要求同意官方协议。
 
 #### 3.2.3 加密信封 v1
 
@@ -206,7 +206,7 @@
 
 #### 3.3.1 中继：`GET /v1/terms`、`GET /terms`、`GET /privacy`
 
-- `GET /v1/terms` 输出：`{"version": 1, "minVersion": 1, "summary": {"zh-CN": "...", "en-US": "..."}, "termsUrl": "https://<中继域名>/terms", "privacyUrl": "https://<中继域名>/privacy"}`
+- `GET /v1/terms` 输出：`{"version": 1, "minVersion": 1, "summary": {"zh-CN": "...", "en-US": "..."}, "termsUrl": "https://push.botseat.cc/terms", "privacyUrl": "https://push.botseat.cc/privacy"}`
 - `/terms`、`/privacy`：中英文 HTML 页面，按 `Accept-Language` 选择语言。
 
 #### 3.3.2 中继：`POST /v1/instances`
@@ -425,7 +425,6 @@
 
 ### 8.2 待确认项
 
-- 官方中继使用发布方域名下的哪个子域名（如 `push.<域名>`）。
 - Workers Rate Limiting 绑定在免费方案是否可用；不可用时改用 Durable Object 计数。
 - Durable Objects 免费额度是否满足令牌缓存需要；不满足时改用 Workers KV（每小时少量写入）。
 - UnifiedPush Android 连接库当前版本是否强制 RFC 8291 加密（决定 §2.3.4 第 3 步是否实施）。

@@ -117,14 +117,14 @@
 
 - [ ] 2.3 部署到发布方域名并实测
   - 状态：TODO
-  - 这一步到底做什么：在发布方 Cloudflare 账号上创建 Durable Object、注入密钥、把 Worker 绑定到发布方域名的子域名（`design.md` §8.2 确认名称），用真实 iPhone 与带 GMS 的 Android 各发一条测试推送；确认 §8.2 中限流绑定、Durable Object 免费额度两项待确认项；编写部署与密钥轮换说明。部署是对外操作，执行前需发布方确认。
-  - 做完你能看到什么：`https://push.<发布方域名>/v1/health` 返回 `apns`、`fcm` 均为 `true`，真机收到中继转发的提醒。
+  - 这一步到底做什么：在发布方 Cloudflare 账号上创建 Durable Object、注入密钥、把 Worker 绑定到自定义域名 `push.botseat.cc`，用真实 iPhone 与带 GMS 的 Android 各发一条测试推送；确认 §8.2 中限流绑定、Durable Object 免费额度两项待确认项；编写部署与密钥轮换说明。部署是对外操作，执行前需发布方确认。
+  - 做完你能看到什么：`https://push.botseat.cc/v1/health` 返回 `apns`、`fcm` 均为 `true`，真机收到中继转发的提醒。
   - 先依赖什么：2.1、2.2
   - 开始前先看：
     - `requirements.md` 需求 1.5、1.6、非功能需求 3.3
     - `design.md` §3.2.4、§8.1、§8.2
   - 主要改哪里：
-    - `services/push-relay/wrangler.jsonc`（只加非敏感配置）
+    - `services/push-relay/wrangler.jsonc`（只加非敏感配置，路由为 `push.botseat.cc`）
     - `specs/014.1-移动端推送中继与多通道送达/docs/中继部署说明.md`（新）
   - 这一步先不做什么：不把账号 ID、真实密钥、`google-services.json` 写进仓库。
   - 怎么算完成：
