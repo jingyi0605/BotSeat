@@ -2070,6 +2070,335 @@ pub struct DeviceLinkPollRequest {
     pub linked: Option<bool>,
 }
 
+/// Live HTTP WeChat iLink QR device-link lifecycle (`start` / `rotate` / `poll` / `finish`).
+async fn drive_live_wechat_device_link(
+    state: &AppState,
+    repo: &Spec010PluginRepo,
+    conn: &botseat_core::models::PluginConnection,
+    req: &DeviceLinkPollRequest,
+    now: DateTime<Utc>,
+) -> ApiResult<Json<Value>> {
+    use botseat_plugins::connectors::comm::{WECHAT_ILINK_DEFAULT_BASE_URL, WechatIlinkClient};
+    use botseat_plugins::connectors::whatsapp::pairing_png_data_url;
+    use botseat_plugins::url_guard::{
+        is_loopback_http_url, validate_wechat_ilink_url, validate_wechat_redirect_host,
+    };
+
+    let build_client = |base_url: &str| -> ApiResult<WechatIlinkClient> {
+        let client = if is_loopback_http_url(base_url) {
+            WechatIlinkClient::for_simulator(base_url.to_owned(), None)
+        } else {
+            WechatIlinkClient::production(base_url, None)
+        };
+        client.map_err(ApiError::from)
+    };
+
+    let configured_base = conn
+        .config
+        .get("values")
+        .and_then(|v| v.get("WECHAT_ILINK_BASE_URL"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(WECHAT_ILINK_DEFAULT_BASE_URL)
+        .to_owned();
+
+    match req.action.as_str() {
+        "start" | "rotate" => {
+            let client = build_client(&configured_base)?;
+            let qr = client.start_qr_link().await.map_err(ApiError::from)?;
+            let qrcode = qr
+                .get("qrcode")
+                .or_else(|| qr.get("sessionId"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let raw_content = qr
+                .get("qrcodeContent")
+                .or_else(|| qr.get("qr"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let qr_data_url = if raw_content.starts_with("data:image/png;base64,") {
+                raw_content.to_owned()
+            } else {
+                pairing_png_data_url(raw_content).map_err(ApiError::from)?
+            };
+            let prev_gen = conn
+                .device_link_state
+                .as_ref()
+                .and_then(|s| s.get("challengeGeneration"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ttl = req.ttl_seconds.unwrap_or(180).clamp(15, 600);
+            let expires_at = now + Duration::seconds(ttl);
+            let dl_state = json!({
+                "status": "pending",
+                "sessionId": qrcode,
+                "challengeGeneration": if req.action == "rotate" { prev_gen + 1 } else { 1 },
+                "sessionExpiresAt": expires_at.to_rfc3339(),
+                "qrCodeDataUrl": qr_data_url,
+                "baseUrl": configured_base,
+            });
+            repo.update_device_link_state(
+                conn.id,
+                Some(&dl_state),
+                Some(PluginConnectionStatus::NeedsAuth),
+            )
+            .await?;
+            Ok(Json(json!({ "deviceLink": dl_state })))
+        }
+        "poll" | "finish" => {
+            let mut current = conn.device_link_state.clone().ok_or_else(|| {
+                ApiError::bad_request(
+                    "plugin_link_session_invalid",
+                    "No active device link session",
+                )
+            })?;
+            let stored_sid = current
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let fixed_expires_str = current
+                .get("sessionExpiresAt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let fixed_expires = DateTime::parse_from_rfc3339(&fixed_expires_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or(now);
+            if now >= fixed_expires {
+                repo.update_device_link_state(
+                    conn.id,
+                    None,
+                    Some(PluginConnectionStatus::NeedsAuth),
+                )
+                .await?;
+                return Ok(Json(json!({
+                    "status": "expired",
+                    "sessionExpiresAt": fixed_expires_str,
+                })));
+            }
+            if let Some(ref provided_sid) = req.session_id
+                && provided_sid != &stored_sid
+            {
+                return Ok(Json(json!({
+                    "status": "stale",
+                    "sessionId": provided_sid,
+                })));
+            }
+            let active_base = current
+                .get("baseUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&configured_base)
+                .to_owned();
+            let client = build_client(&active_base)?;
+            let polled = client
+                .qr_link_status_for(Some(&stored_sid))
+                .await
+                .map_err(ApiError::from)?;
+            // Re-fetch connection after long-poll to guard against concurrent rotate/start.
+            let Some(fresh_conn) = repo.get_connection(conn.id).await? else {
+                return Ok(Json(json!({
+                    "status": "stale",
+                    "sessionId": stored_sid,
+                })));
+            };
+            let fresh_sid = fresh_conn
+                .device_link_state
+                .as_ref()
+                .and_then(|s| s.get("sessionId"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if fresh_sid != stored_sid {
+                return Ok(Json(json!({
+                    "status": "stale",
+                    "sessionId": stored_sid,
+                })));
+            }
+            if let Some(fresh_dl) = fresh_conn.device_link_state.clone() {
+                current = fresh_dl;
+            }
+            let wx_status = polled
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("wait");
+            match wx_status {
+                "confirmed" => {
+                    let bot_token = polled
+                        .get("botToken")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ApiError::from(botseat_core::CoreError::unavailable(
+                                "wechat_qr_failed",
+                                "WeChat iLink confirmed without returning botToken",
+                            ))
+                        })?;
+                    let final_base = polled
+                        .get("baseUrl")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|u| {
+                            if is_loopback_http_url(u) {
+                                Some(u.trim_end_matches('/').to_owned())
+                            } else {
+                                validate_wechat_ilink_url(u)
+                                    .ok()
+                                    .map(|p| p.as_str().trim_end_matches('/').to_owned())
+                            }
+                        })
+                        .unwrap_or(active_base);
+
+                    let mut secrets = repo
+                        .decrypt_connection_secrets(&fresh_conn, &state.config.auth_secret)
+                        .await
+                        .unwrap_or_else(|_| json!({}));
+                    if !secrets.is_object() {
+                        secrets = json!({});
+                    }
+                    secrets["WECHAT_BOT_TOKEN"] = json!(bot_token);
+                    repo.set_connection_secrets(fresh_conn.id, &state.config.auth_secret, &secrets)
+                        .await?;
+
+                    let mut cfg = fresh_conn.config.clone();
+                    if !cfg.is_object() {
+                        cfg = json!({});
+                    }
+                    if let Some(cfg_obj) = cfg.as_object_mut() {
+                        // Strip any legacy OutcomeGo bun wrapper fields and stale reply tokens upon re-link.
+                        cfg_obj.remove("command");
+                        cfg_obj.remove("args");
+                        cfg_obj.remove("cwd");
+                        cfg_obj.remove("env");
+                        cfg_obj.remove("persistentState");
+                        cfg_obj.remove("_wechatContextTokens");
+                        let vals = cfg_obj
+                            .entry("values".to_owned())
+                            .or_insert_with(|| json!({}));
+                        if !vals.is_object() {
+                            *vals = json!({});
+                        }
+                        if let Some(vals_obj) = vals.as_object_mut() {
+                            vals_obj.remove("_wechatContextTokens");
+                            vals_obj.remove("wechatContextTokens");
+                            vals_obj.insert("WECHAT_ILINK_BASE_URL".to_owned(), json!(final_base));
+                            if let Some(bid) = polled
+                                .get("ilinkBotId")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                vals_obj.insert("WECHAT_ILINK_BOT_ID".to_owned(), json!(bid));
+                            }
+                            if let Some(uid) = polled
+                                .get("ilinkUserId")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                vals_obj.insert("WECHAT_ILINK_USER_ID".to_owned(), json!(uid));
+                            }
+                        }
+                    }
+                    repo.update_connection_state(
+                        fresh_conn.id,
+                        PluginConnectionStatus::Ready,
+                        &cfg,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    repo.update_device_link_state(
+                        fresh_conn.id,
+                        None,
+                        Some(PluginConnectionStatus::Ready),
+                    )
+                    .await?;
+                    sqlx::query(
+                        "UPDATE external_messaging_bindings SET inbound_cursor = NULL, updated_at = now() WHERE connection_id = $1",
+                    )
+                    .bind(fresh_conn.id)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(|e| {
+                        ApiError::from(botseat_core::CoreError::unavailable(
+                            "wechat_cursor_reset_failed",
+                            e.to_string(),
+                        ))
+                    })?;
+                    if let Ok(mut tx) = state.pool.begin().await {
+                        let _ = EventLogRepo::append_in_tx(
+                            &mut tx,
+                            &NewEvent {
+                                topic: event_topics::PLUGIN_CONNECTION_READY.to_owned(),
+                                entity_id: Some(fresh_conn.id.to_string()),
+                                payload: json!({"connectionId": fresh_conn.id, "pluginKey": fresh_conn.plugin_key}),
+                            },
+                        )
+                        .await;
+                        let _ = tx.commit().await;
+                    }
+                    state.wakeup.notify();
+                    Ok(Json(json!({
+                        "status": "ready",
+                        "sessionId": stored_sid,
+                        "challengeGeneration": current.get("challengeGeneration").cloned().unwrap_or(json!(1)),
+                    })))
+                }
+                "expired" => {
+                    repo.update_connection_state(
+                        fresh_conn.id,
+                        PluginConnectionStatus::NeedsAuth,
+                        &fresh_conn.config,
+                        None,
+                        Some("The code expired. Connect again for a new code."),
+                    )
+                    .await?;
+                    repo.update_device_link_state(
+                        fresh_conn.id,
+                        None,
+                        Some(PluginConnectionStatus::NeedsAuth),
+                    )
+                    .await?;
+                    Ok(Json(json!({
+                        "status": "expired",
+                        "sessionExpiresAt": fixed_expires_str,
+                    })))
+                }
+                "scaned" | "scaned_but_redirect" => {
+                    if let Some(obj) = current.as_object_mut() {
+                        obj.insert("status".to_owned(), json!("scanned"));
+                        if wx_status == "scaned_but_redirect"
+                            && let Some(host) = polled
+                                .get("redirectHost")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            && let Ok(valid) = validate_wechat_redirect_host(host)
+                        {
+                            obj.insert(
+                                "baseUrl".to_owned(),
+                                json!(valid.as_str().trim_end_matches('/')),
+                            );
+                        }
+                    }
+                    repo.update_device_link_state(fresh_conn.id, Some(&current), None)
+                        .await?;
+                    Ok(Json(json!({ "deviceLink": current })))
+                }
+                _ => Ok(Json(json!({ "deviceLink": current }))),
+            }
+        }
+        _ => Err(ApiError::bad_request(
+            "invalid_device_link_action",
+            "action must be start, poll, rotate, or finish",
+        )),
+    }
+}
+
 /// `POST /api/plugin-connections/:id/device-link/poll`
 pub async fn poll_device_link(
     State(state): State<AppState>,
@@ -2102,25 +2431,40 @@ pub async fn poll_device_link(
     if req.qr_code_data_url.is_none()
         && req.linked.is_none()
         && let Some(ref dl_def) = conn_def.as_ref().and_then(|d| d.device_link.clone())
-        && let Some(transport) = crate::plugins::resolve_persistent_connector_transport(
+    {
+        if conn.plugin_key == "wechat" {
+            let custom_cmd = conn
+                .config
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let use_native_wechat =
+                custom_cmd.is_none_or(|c| matches!(c, "bun" | "node" | "botseat-connector"));
+            if use_native_wechat {
+                return drive_live_wechat_device_link(&state, &repo, &conn, &req, now).await;
+            }
+        }
+        if let Some(transport) = crate::plugins::resolve_persistent_connector_transport(
             &state,
             &auth,
             &conn,
             conn_def.as_ref(),
         )
         .await?
-    {
-        return drive_live_persistent_device_link(
-            &state,
-            &repo,
-            &conn,
-            conn_def.as_ref(),
-            dl_def,
-            &transport,
-            &req,
-            now,
-        )
-        .await;
+        {
+            return drive_live_persistent_device_link(
+                &state,
+                &repo,
+                &conn,
+                conn_def.as_ref(),
+                dl_def,
+                &transport,
+                &req,
+                now,
+            )
+            .await;
+        }
     }
 
     match req.action.as_str() {
