@@ -50,3 +50,6 @@ app.*.map.json
 # Generated Rust FFI native binaries (rebuilt via scripts/mobile/build-ffi.sh)
 /android/app/src/main/jniLibs/
 /ios/Frameworks/BotSeatMobileCore.xcframework/
+
+# Firebase config is supplied per build and never committed
+android/app/google-services.json

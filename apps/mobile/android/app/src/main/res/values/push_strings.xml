@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="push_channel_messages">Messages</string>
+    <string name="push_channel_keepalive">Background connection</string>
+    <string name="push_generic_body">You have a new message</string>
+    <string name="push_generic_title">BotSeat</string>
+    <string name="push_keepalive_title">BotSeat is connected</string>
+    <string name="push_keepalive_text">Keeping a background connection to receive notifications</string>
+</resources>

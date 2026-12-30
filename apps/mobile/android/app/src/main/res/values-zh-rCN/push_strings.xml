@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="push_channel_messages">消息通知</string>
+    <string name="push_channel_keepalive">后台保持连接</string>
+    <string name="push_generic_body">你有一条新消息</string>
+    <string name="push_generic_title">BotSeat</string>
+    <string name="push_keepalive_title">BotSeat 已连接</string>
+    <string name="push_keepalive_text">正在后台保持连接以接收通知</string>
+</resources>
