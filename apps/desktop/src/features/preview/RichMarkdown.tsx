@@ -1,6 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
-import { Check, Copy, ExternalLink, Globe, ZoomIn, ZoomOut } from "lucide-react";
+import { Check, Copy, ZoomIn, ZoomOut } from "lucide-react";
 import { Button, lazyWithRetry, MarkdownText } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
@@ -32,85 +31,6 @@ export interface RichMarkdownProps {
   richBlocks?: boolean;
   /** True while rendering an active streaming preview bubble so unclosed rich fences show skeletons. */
   streaming?: boolean;
-}
-
-const HTTP_URL_REGEX = /https?:\/\/[^\s<>()\]"']+/g;
-
-function extractUniquePublicUrls(content: string): string[] {
-  const matches = content.match(HTTP_URL_REGEX) ?? [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of matches) {
-    const cleaned = raw.replace(/[.,;:!?]+$/, "");
-    try {
-      const parsed = new URL(cleaned);
-      const h = parsed.hostname.toLowerCase();
-      if (h === "localhost" || h === "127.0.0.1" || h.endsWith(".local")) continue;
-      if (!seen.has(parsed.href)) {
-        seen.add(parsed.href);
-        out.push(parsed.href);
-        if (out.length >= 3) break;
-      }
-    } catch {
-      // Ignore malformed URLs
-    }
-  }
-  return out;
-}
-
-function LinkFaviconChips({ urls, bridge }: { urls: string[]; bridge: HostBridge }) {
-  const [icons, setIcons] = useState<Record<string, string>>({});
-
-  useEffect(() => {
-    if (!bridge.isDesktop || !bridge.fetchLinkFavicon || urls.length === 0) return;
-    let cancelled = false;
-    for (const u of urls) {
-      void bridge
-        .fetchLinkFavicon(u)
-        .then((res) => {
-          if (cancelled || !res.cachePath) return;
-          const src = convertFileSrc(res.cachePath);
-          setIcons((prev) => ({ ...prev, [u]: src }));
-        })
-        .catch(() => {});
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [bridge, urls]);
-
-  if (!bridge.isDesktop || urls.length === 0) return null;
-
-  return (
-    <div className="flex flex-wrap items-center gap-1.5 pt-1" data-testid="link-favicon-chips">
-      {urls.map((u) => {
-        let host = u;
-        try {
-          host = new URL(u).hostname;
-        } catch {
-          // fallback
-        }
-        const iconSrc = icons[u];
-        return (
-          <a
-            key={u}
-            href={u}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-sm)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] hover:bg-[var(--bg-surface-hover)] text-micro text-[var(--text-secondary)] max-w-[240px]"
-          >
-            {iconSrc ? (
-              <img src={iconSrc} alt="" className="w-3.5 h-3.5 rounded-[2px] shrink-0" />
-            ) : (
-              <Globe className="w-3 h-3 shrink-0" strokeWidth={1.75} />
-            )}
-            <span className="truncate">{host}</span>
-            <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-60" strokeWidth={1.75} />
-          </a>
-        );
-      })}
-    </div>
-  );
 }
 
 export type RichSegment =
@@ -748,13 +668,6 @@ function LazyShikiCodeBlock({
   );
 }
 
-/** Drops the last whitespace-delimited token (linear scan; runs every streaming frame). */
-function withoutTrailingToken(source: string): string {
-  let end = source.length;
-  while (end > 0 && !/\s/.test(source[end - 1])) end -= 1;
-  return source.slice(0, end);
-}
-
 /**
  * Full rich-media streaming Markdown renderer (Spec 012 Task 3.1 + Spec 016 + Spec 016.1).
  * Renders ordinary Markdown through lightweight `MarkdownText` and dynamically imports KaTeX,
@@ -776,25 +689,6 @@ export function RichMarkdown({
   const t = (key: AppMessageKey) => translate(locale, key);
   const isDark = useResolvedDark(appearance);
   const segments = useMemo(() => splitRichSegments(content), [content]);
-  // Exclude URLs inside rich/code blocks from external favicon scanning (Spec 016 §3.1).
-  const markdownSource = useMemo(
-    () =>
-      segments
-        .filter((s): s is Extract<RichSegment, { kind: "markdown" }> => s.kind === "markdown")
-        .map((s) => s.text)
-        .join("\n"),
-    [segments],
-  );
-  // While streaming, the trailing token may be a URL that is still arriving: only complete URLs
-  // get chips, and the list keeps its identity until it really changes (no per-frame refetch).
-  const urlsKey = useMemo(
-    () =>
-      extractUniquePublicUrls(
-        streaming ? withoutTrailingToken(markdownSource) : markdownSource,
-      ).join("\n"),
-    [markdownSource, streaming],
-  );
-  const publicUrls = useMemo(() => (urlsKey ? urlsKey.split("\n") : []), [urlsKey]);
 
   const renderInlineMath = useCallback(
     (tex: string, key: string) => <LazyMath key={key} tex={tex} displayMode={false} />,
@@ -917,7 +811,6 @@ export function RichMarkdown({
           />
         );
       })}
-      <LinkFaviconChips urls={publicUrls} bridge={bridge} />
     </div>
   );
 }
