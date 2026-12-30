@@ -29,7 +29,7 @@ import {
   writeCachedWorkspaceSnapshot,
 } from "../lib/workspace-cache";
 import { useChannelUnread } from "./channel-unread";
-import { useAuth } from "./auth";
+import { isEmployeeInstanceUnassignedError, useAuth } from "./auth";
 
 const BOOTSTRAP_RETRY_INTERVAL_MS = 1_500;
 
@@ -531,7 +531,14 @@ export function applyEventsToSnapshot(
 }
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
-  const { session, api, bridge, handleUnauthorized, setEnterprisePaused } = useAuth();
+  const {
+    session,
+    api,
+    bridge,
+    handleUnauthorized,
+    setEnterprisePaused,
+    markEnterpriseInstanceUnassigned,
+  } = useAuth();
 
   const [snapshot, setSnapshot] = useState<ClientBootstrapSnapshot | null>(null);
   const [activity, setActivity] = useState<ActivityPanelOverview | null>(null);
@@ -698,6 +705,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           loadErrorRef.current = message;
           setLoadError(message);
           if (session.spaceKind === "enterprise") {
+            if (isEmployeeInstanceUnassignedError(err)) {
+              markEnterpriseInstanceUnassigned(err);
+              return cursorRef.current;
+            }
             // Enterprise Fail-Closed: pause workspace and never fall back to personal server
             setEnterprisePaused(true);
           }
@@ -720,7 +731,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       refreshInFlightRef.current = task;
       return task;
     },
-    [api, session, setEnterprisePaused, refreshUnread],
+    [api, session, setEnterprisePaused, markEnterpriseInstanceUnassigned, refreshUnread],
   );
 
   const scheduleRosterRefresh = useCallback(() => {
@@ -1140,6 +1151,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           needsReconnectSync = true;
           setLoadError(err.message);
           if (session.spaceKind === "enterprise") {
+            if (isEmployeeInstanceUnassignedError(err)) {
+              client.stop();
+              markEnterpriseInstanceUnassigned(err);
+              return;
+            }
             setEnterprisePaused(true);
           }
         },

@@ -118,6 +118,13 @@ export function SignInFlow(props: SignInFlowProps) {
     if (errorCode === "invalid_username") return t("ownerUsernameRange");
     if (errorCode === "invalid_password") return t("ownerPasswordRange");
     if (errorCode === "network_unreachable") return t("serverUnreachable");
+    if (
+      errorCode === "employee_instance_unassigned" ||
+      errorCode === "instance_unassigned" ||
+      errorCode === "employee_instance_unbound"
+    ) {
+      return t("enterpriseInstanceUnassignedDesc");
+    }
     return errorMessage ?? errorCode;
   })();
 

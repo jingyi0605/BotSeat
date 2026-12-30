@@ -417,6 +417,14 @@ export const ZH_CN = {
   enterprisePausedDesc: "当前企业 Hub 不可达，受影响任务已安全暂停。系统绝不会自动切换或回退至个人服务器或个人模型。",
   enterprisePausedBannerDesc: "任务已安全暂停",
   enterpriseRetryBtn: "重新连接企业 Hub",
+  enterpriseInstanceUnassignedTitle: "尚未分配企业员工实例",
+  enterpriseInstanceUnassignedDesc:
+    "当前账号尚未分配企业员工实例。请保持在企业空间，并联系企业管理员为您开通后重试。",
+  enterpriseInstanceUnassignedHint:
+    "您的企业账号已通过身份验证，待管理员在 Hub 管理后台为您分配工作实例后，点击下方“重新检查”即可进入工作区。",
+  enterpriseCheckAgainBtn: "重新检查",
+  enterpriseInstanceUnassignedOrg: "当前企业",
+  enterpriseInstanceUnassignedAccount: "已登录账号",
   enterpriseSimulateDisconnect: "模拟 Hub 断连",
   enterpriseRestoreConnect: "恢复 Hub 连接",
   enterpriseModelHiddenNotice: "企业空间由 Hub 统一治理模型与密钥：全部模型服务商与自定义模型入口已彻底隐藏，仅展示本人只读 Token 用量。",
