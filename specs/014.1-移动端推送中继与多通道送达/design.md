@@ -107,7 +107,7 @@
 1. Hub 按企业管理员的选择，调用员工实例 `PUT /api/internal/enterprise/notification-route`，写入 `managedBy = "enterprise"`。该路径沿用现有 Hub 回调约定（与 `/api/internal/enterprise/collab/{events,revocations}` 相同），由 `middleware/auth.rs` 的控制令牌校验保护，Hub 已持有该令牌，不新增鉴权方式。选择官方中继时，Hub 必须同时传入管理员在 Hub 中同意的 `acceptedTermsVersion`。
 2. 服务端保存路由并标记为企业托管；之后个人侧 `PUT /api/notification-route` 返回 `403 route_managed_by_enterprise`。
 3. 员工端设置页读取 `GET /api/notification-route`，`managedByEnterprise = true` 时只读展示，不提供官方推送开启入口。
-4. 企业空间判定使用现有 `state.config.is_enterprise()`。未收到下发时路由为 `local_only`，`GET /api/notification-route` 返回 `managedByEnterprise = true`、`enterpriseRouteConfigured = false`，客户端显示“企业管理员尚未开启后台推送”。Hub 如何存储与下发、是否运营企业自有中继由 Hub 仓库实现，本仓库只提供接口与 `docs/中继协议.md`。
+4. 企业空间判定使用现有 `state.config.is_enterprise()`。未收到下发时路由为 `local_only`，`GET /api/notification-route` 返回 `managedByEnterprise = true`、`enterpriseRouteConfigured = false`，客户端显示“企业管理员尚未开启后台推送”。Hub 如何存储与下发、是否运营企业自有中继由 Hub 仓库实现，本仓库只提供接口与 `docs/20261230-中继协议与企业推送路由接口说明.md`。
 
 #### 2.3.7 中继实例注册
 
@@ -132,7 +132,7 @@
 覆盖需求：1、2、3、4、11
 
 - `botseat_core::push::envelope`：`PushEnvelopePlain`、`seal(key, key_version, scope, nonce, plain) -> String`、`open(key, key_version, scope, enc)`，以及跨平台测试向量（供 Swift/Kotlin 单测复用）。`nonce` 由调用方生成并传入，`botseat-core` 保持纯函数。
-- `botseat_core::push::relay`：`RelayTermsInfo`、`RelayRegisterRequest/Response`、`RelayPushRequest`、`RelayPushResponse`、`RelayHealth`。中继 Worker 以 TypeScript 类型镜像同一协议，协议字段以 `docs/中继协议.md` 为准。
+- `botseat_core::push::relay`：`RelayTermsInfo`、`RelayRegisterRequest/Response`、`RelayPushRequest`、`RelayPushResponse`、`RelayHealth`。中继 Worker 以 TypeScript 类型镜像同一协议，协议字段以 `docs/20261230-中继协议与企业推送路由接口说明.md` 为准。
 - `botseat_core::enums`：新增 `PushProvider { Apns, Fcm, UnifiedPush, LocalStream }`、`PushRouteMode { LocalOnly, Relay, Direct }`、`PushDeliveryResult`、`SettingsNamespace::PushRoute`。
 - `botseat_core::push::route`：`PushRouteSettings`（`push_route` 设置的序列化结构、有效中继地址解析、`allows_provider` 判定），服务端与 worker 共用。
 - `botseat_worker::push`：现有 `ApnsClient`、`FcmClient` 保留在原位；新增 `RelayClient`（`relay.rs`）与 `UnifiedPushClient`（`unifiedpush.rs`）；`PushNotificationDispatcher::deliver_to_device` 按 `provider × 路由` 分派到本地事件流、UnifiedPush、直连或中继（实现采用枚举分派而非 trait，新增通道只需增加一个分支与 `PushProvider` 取值）。
@@ -174,7 +174,7 @@
 | `termsOutdated` | `bool` | 否 | 中继返回 `terms_outdated` 后置真，重新同意后清除 | |
 | `managedBy` | `string` | 否 | `enterprise` 表示由 Hub 托管 | |
 
-官方中继地址作为编译期常量 `OFFICIAL_PUSH_RELAY_URL = "https://push.botseat.cc"`，可被环境变量 `BOTSEAT_PUSH_RELAY_URL` 覆盖；覆盖后的地址视为自定义中继，不要求同意官方协议。
+官方中继地址作为编译期常量 `OFFICIAL_PUSH_RELAY_URL = "https://push.botseat.cc"`，可被环境变量 `BOTSEAT_PUSH_RELAY_URL` 覆盖（服务端读入 `ServerConfig.push_relay_url_override`，Worker 读入 `PushNotificationDispatcher` 构造参数，用于预发环境与集成测试）。`relayUrl` 为空或等于官方常量时视为“官方推送服务”（`PushRouteSettings::uses_official_relay`），请求中显式传入的官方常量会被规整为空，使覆盖地址生效；官方推送服务始终要求同意该中继 `GET /v1/terms` 发布的当前协议版本，覆盖地址也不例外。只有显式填写的其他地址才视为自定义中继，不要求同意协议。协议版本在接口中一律为整数（`version`、`minVersion`、`acceptedTermsVersion`、`termsAcceptedVersion`）。
 
 #### 3.2.3 加密信封 v1
 
