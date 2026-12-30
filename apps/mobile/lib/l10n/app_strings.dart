@@ -164,6 +164,53 @@ class S {
   String get pendingAcceptance => tr('待验收', 'Review');
   String get todo => tr('待办', 'To-do');
   String get overdue => tr('逾期', 'Overdue');
+
+  // ---- parallel tasks & temporary sessions (Spec 023) ----
+  String get parallelTasks => tr('并行任务', 'Parallel tasks');
+  String get temporarySessions => tr('临时会话', 'Temporary sessions');
+  String get temporarySession => tr('临时会话', 'Temporary session');
+  String get primaryChat => tr('主私聊', 'Primary chat');
+  String get backToPrimaryChat => tr('返回主私聊', 'Back to primary');
+  String get newParallelTask => tr('新建并行任务', 'New parallel task');
+  String get newTemporarySession => tr('新建临时会话', 'New temporary session');
+  String get bringToChat => tr('带回对话', 'Bring to chat');
+  String get broughtToChat => tr('已带回对话', 'Brought to chat');
+  String get stopThisTask => tr('停止此任务', 'Stop this task');
+  String get goToApproval => tr('前往审批', 'Go to approval');
+  String get renameSession => tr('重命名', 'Rename');
+  String get closeSession => tr('关闭会话', 'Close session');
+  String get reopenSession => tr('重开会话', 'Reopen session');
+  String get deleteSession => tr('删除临时会话', 'Delete temporary session');
+  String get sessionClosedBadge => tr('已收起', 'Closed');
+  String get viewResult => tr('查看', 'View');
+  String get queuedLabel => tr('排队中', 'Queued');
+  String get consumedLabel => tr('已消费', 'Consumed');
+  String get deleteSessionConfirmTitle => tr('删除临时会话？', 'Delete temporary session?');
+  String get deleteSessionConfirmMessage => tr(
+        '删除后将永久移除该临时会话的聊天记录与上下文，并停止其中仍在运行的任务；机器人的共享长期记忆不受影响。',
+        'This permanently deletes this temporary session’s messages and context and stops any tasks running in it. Shared long-term bot memory is preserved.',
+      );
+  String steerTargetLabel(String title) => tr('补充给 · $title', 'Send to · $title');
+  String unreadMessagesCount(int count) => tr('$count 条未读', '$count unread');
+
+  String taskStatusLabel(String status) {
+    switch (status) {
+      case 'queued':
+        return tr('排队中', 'Queued');
+      case 'running':
+        return tr('进行中', 'Running');
+      case 'waiting_approval':
+        return tr('待审批', 'Waiting approval');
+      case 'completed':
+        return tr('已完成', 'Completed');
+      case 'failed':
+        return tr('失败', 'Failed');
+      case 'cancelled':
+        return tr('已停止', 'Stopped');
+      default:
+        return status;
+    }
+  }
 }
 
 extension AppStringsContext on BuildContext {

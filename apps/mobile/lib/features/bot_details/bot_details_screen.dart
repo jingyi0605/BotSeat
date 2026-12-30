@@ -10,6 +10,7 @@ import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
 
+import '../chat/parallel_task_sheet.dart';
 import '../outcomes/library_tab.dart' show openLibraryEntry;
 import '../outcomes/widgets/workspace_kit.dart';
 import '../settings/shell_kit.dart';
@@ -65,13 +66,16 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
   void initState() {
     super.initState();
     _watchActivity();
-    if (_runLogOpen) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        final live = LiveBackendService.maybeOf(AppScope.read(context));
-        if (live != null) unawaited(live.refreshBotActivity(widget.botId));
-      });
-    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final controller = AppScope.read(context);
+      final live = LiveBackendService.maybeOf(controller);
+      if (live != null && controller.isLive) {
+        if (_runLogOpen) unawaited(live.refreshBotActivity(widget.botId));
+        if (!controller.tasksUnsupported) unawaited(live.fetchBotParallelTasks(widget.botId));
+        if (!controller.sideChatsUnsupported) unawaited(live.fetchBotSideChats(widget.botId));
+      }
+    });
   }
 
   @override
@@ -81,6 +85,15 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
       _runLogOpen = widget.initialRunLogOpen;
       _resetActivityTimers();
       _watchActivity();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final controller = AppScope.read(context);
+        final live = LiveBackendService.maybeOf(controller);
+        if (live != null && controller.isLive) {
+          if (!controller.tasksUnsupported) unawaited(live.fetchBotParallelTasks(widget.botId));
+          if (!controller.sideChatsUnsupported) unawaited(live.fetchBotSideChats(widget.botId));
+        }
+      });
     }
   }
 
@@ -328,6 +341,53 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
     ];
   }
 
+  Future<void> _createAndOpenSideChat(BotProfile bot) async {
+    playHaptic(HapticEffect.lightTap);
+    final controller = AppScope.read(context);
+    final live = LiveBackendService.maybeOf(controller);
+    try {
+      final SideChatSummary created;
+      if (live != null) {
+        created = await live.createBotSideChat(bot.id);
+      } else {
+        final now = DateTime.now().toUtc();
+        final idx = controller.sideChatsFor(bot.id).length + 1;
+        created = SideChatSummary(
+          channelId: 'side-${bot.id}-${now.microsecondsSinceEpoch}',
+          botId: bot.id,
+          name: S.of(context).tr('临时会话 $idx', 'Temporary session $idx'),
+          isOpen: true,
+          createdAt: now,
+          updatedAt: now,
+        );
+        controller.upsertBotSideChat(created);
+      }
+      if (!mounted) return;
+      controller.setActiveSideChat(bot.id, created.channelId);
+      _push(AppRoutes.chatPath(created.channelId));
+    } catch (_) {
+      // Keep current screen intact on transient failure.
+    }
+  }
+
+  Future<void> _openSideChat(BotProfile bot, SideChatSummary sideChat) async {
+    playHaptic(HapticEffect.lightTap);
+    final controller = AppScope.read(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (!sideChat.isOpen) {
+      try {
+        if (live != null) {
+          await live.updateBotSideChat(bot.id, sideChat.channelId, isOpen: true);
+        } else {
+          controller.upsertBotSideChat(sideChat.copyWith(isOpen: true, updatedAt: DateTime.now().toUtc()));
+        }
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    controller.setActiveSideChat(bot.id, sideChat.channelId);
+    _push(AppRoutes.chatPath(sideChat.channelId));
+  }
+
   List<Widget> _activitySections(
     BuildContext context,
     AppController controller,
@@ -337,15 +397,21 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
     final s = S.of(context);
     final theme = BotSeatTheme.of(context);
     final routines = controller.routinesFor(bot.id);
+    final parallelTasks = controller.parallelTasksFor(bot.id);
+    final sideChats = controller.sideChatsFor(bot.id);
+    final activeParallelCount = parallelTasks.where((t) => t.isActive).length;
     final runs = controller.runLogsFor(bot.id);
     final liveCount = runs.where((r) => r.isLive).length;
     final visibleRuns = runs.take(kMaxActivityLogTasks).toList(growable: false);
+    final primaryDmId = bot.dmChannelId ?? controller.conversationForBot(bot.id)?.id;
 
     return <Widget>[
-      // When the run log is collapsed (`06-bot-details`), show scheduled tasks up front.
-      // When expanded (`06c-bot-run-log`), scheduled tasks fold away so the log sits right under the segmented tabs.
+      // When the run log is collapsed (`06-bot-details`), show scheduled tasks,
+      // parallel tasks, and temporary sessions in strict Spec 023 order.
+      // When expanded (`06c-bot-run-log`), all three fold away so the log sits right under the segmented tabs.
       if (!_runLogOpen) ...<Widget>[
         Padding(
+          key: const ValueKey<String>('bot-details-routines-header'),
           padding: const EdgeInsets.fromLTRB(BotSeatMetrics.pagePaddingX, 13, 10, 6),
           child: Row(
             children: <Widget>[
@@ -390,6 +456,141 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
                 ),
             ],
           ),
+
+        // Parallel tasks section (`Spec 023`, hidden only when legacy server returns 404 on collection)
+        if (!controller.tasksUnsupported) ...<Widget>[
+          Padding(
+            key: const ValueKey<String>('bot-details-parallel-tasks-header'),
+            padding: const EdgeInsets.fromLTRB(BotSeatMetrics.pagePaddingX, 14, 10, 6),
+            child: Row(
+              children: <Widget>[
+                Text(s.parallelTasks, style: theme.typography.sectionHeader),
+                if (parallelTasks.isNotEmpty) ...<Widget>[
+                  const SizedBox(width: 6),
+                  Container(
+                    key: const ValueKey<String>('bot-details-parallel-tasks-count'),
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                    decoration: BoxDecoration(
+                      color: activeParallelCount > 0 ? p.okBright.withValues(alpha: 0.16) : p.surface,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      '${activeParallelCount > 0 ? activeParallelCount : parallelTasks.length}',
+                      style: theme.typography.caption.copyWith(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        color: activeParallelCount > 0 ? p.ok : p.muted,
+                        fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ],
+                const Spacer(),
+                Semantics(
+                  button: true,
+                  label: s.newParallelTask,
+                  child: GestureDetector(
+                    key: const ValueKey<String>('bot-details-new-parallel-task-btn'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      playHaptic(HapticEffect.lightTap);
+                      unawaited(showCreateParallelTaskSheet(
+                        context,
+                        botId: bot.id,
+                        originChannelId: primaryDmId,
+                      ));
+                    },
+                    child: SizedBox(
+                      width: 32,
+                      height: 32,
+                      child: Center(child: Icon(BotSeatIcons.plus, size: 17, color: p.text)),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (parallelTasks.isEmpty)
+            _EmptyRow(
+              key: const ValueKey<String>('bot-details-parallel-tasks-empty'),
+              icon: BotSeatIcons.bolt,
+              label: s.tr('暂无并行任务，点此新建', 'No parallel tasks yet — tap to create'),
+              onTap: () => unawaited(showCreateParallelTaskSheet(
+                context,
+                botId: bot.id,
+                originChannelId: primaryDmId,
+              )),
+            )
+          else
+            _Card(
+              key: const ValueKey<String>('bot-details-parallel-tasks-card'),
+              children: <Widget>[
+                for (final task in parallelTasks)
+                  _ParallelTaskRow(
+                    key: ValueKey<String>('bot-details-parallel-task-${task.id}'),
+                    task: task,
+                    onTap: () => unawaited(showParallelTaskBottomSheet(
+                      context,
+                      botId: bot.id,
+                      task: task,
+                      onOpenOriginChannel: (channelId) => _push(AppRoutes.chatPath(channelId)),
+                    )),
+                  ),
+              ],
+            ),
+        ],
+
+        // Temporary sessions section (`Spec 023`, hidden only when legacy server returns 404 on collection)
+        if (!controller.sideChatsUnsupported) ...<Widget>[
+          Padding(
+            key: const ValueKey<String>('bot-details-side-chats-header'),
+            padding: const EdgeInsets.fromLTRB(BotSeatMetrics.pagePaddingX, 14, 10, 6),
+            child: Row(
+              children: <Widget>[
+                Text(s.temporarySessions, style: theme.typography.sectionHeader),
+                const Spacer(),
+                Semantics(
+                  button: true,
+                  label: s.newTemporarySession,
+                  child: GestureDetector(
+                    key: const ValueKey<String>('bot-details-new-side-chat-btn'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => unawaited(_createAndOpenSideChat(bot)),
+                    child: SizedBox(
+                      width: 32,
+                      height: 32,
+                      child: Center(child: Icon(BotSeatIcons.plus, size: 17, color: p.text)),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (sideChats.isEmpty)
+            _EmptyRow(
+              key: const ValueKey<String>('bot-details-side-chats-empty'),
+              icon: BotSeatIcons.message,
+              label: s.tr('暂无临时会话，点此新建', 'No temporary sessions yet — tap to create'),
+              onTap: () => unawaited(_createAndOpenSideChat(bot)),
+            )
+          else
+            _Card(
+              key: const ValueKey<String>('bot-details-side-chats-card'),
+              children: <Widget>[
+                for (final sc in sideChats)
+                  _SideChatRow(
+                    key: ValueKey<String>('bot-details-side-chat-${sc.channelId}'),
+                    sideChat: sc,
+                    onTap: () => unawaited(_openSideChat(bot, sc)),
+                    onMenuTap: () => unawaited(showSideChatActionsSheet(
+                      context,
+                      botId: bot.id,
+                      sideChat: sc,
+                    )),
+                  ),
+              ],
+            ),
+        ],
       ],
 
       // Run log disclosure card (collapsed `06` or expanded `06c`)
@@ -913,6 +1114,219 @@ class _RoutineRow extends StatelessWidget {
                 Icon(BotSeatIcons.chevronRight, size: 14, color: p.faint),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Parallel task row inside Bot Details (`Spec 023`).
+class _ParallelTaskRow extends StatelessWidget {
+  const _ParallelTaskRow({
+    super.key,
+    required this.task,
+    required this.onTap,
+  });
+
+  final BotTaskSummary task;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = S.of(context);
+    final theme = BotSeatTheme.of(context);
+    final p = theme.palette;
+    final statusColor = parallelTaskStatusColor(task.status, p);
+    final statusText = s.taskStatusLabel(task.status);
+    final title = task.title.isEmpty ? s.parallelTasks : task.title;
+
+    return Semantics(
+      button: true,
+      label: '$title, $statusText',
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          playHaptic(HapticEffect.lightTap);
+          onTap();
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: <Widget>[
+              ParallelTaskStatusDot(status: task.status, size: 8),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.typography.body.copyWith(fontSize: 13.5, fontWeight: FontWeight.w500),
+                    ),
+                    const SizedBox(height: 1.5),
+                    Text(
+                      statusText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.typography.caption.copyWith(fontSize: 11, color: statusColor),
+                    ),
+                  ],
+                ),
+              ),
+              if (task.hasUnreadResult) ...<Widget>[
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: p.ok.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    s.viewResult,
+                    style: theme.typography.caption.copyWith(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: p.ok,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
+              Icon(BotSeatIcons.chevronRight, size: 14, color: p.faint),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Temporary session row inside Bot Details (`Spec 023`).
+class _SideChatRow extends StatelessWidget {
+  const _SideChatRow({
+    super.key,
+    required this.sideChat,
+    required this.onTap,
+    required this.onMenuTap,
+  });
+
+  final SideChatSummary sideChat;
+  final VoidCallback onTap;
+  final VoidCallback onMenuTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = S.of(context);
+    final theme = BotSeatTheme.of(context);
+    final p = theme.palette;
+    final name = sideChat.name.isEmpty ? s.temporarySession : sideChat.name;
+    final preview = sideChat.lastMessagePreview?.trim() ?? '';
+
+    return Semantics(
+      button: true,
+      label: name,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 9, 6, 9),
+          child: Row(
+            children: <Widget>[
+              Icon(
+                BotSeatIcons.message,
+                size: 16,
+                color: sideChat.isOpen ? p.text2 : p.muted,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Flexible(
+                          child: Text(
+                            name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.typography.body.copyWith(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w500,
+                              color: sideChat.isOpen ? p.text : p.muted,
+                            ),
+                          ),
+                        ),
+                        if (sideChat.activeTaskCount > 0) ...<Widget>[
+                          const SizedBox(width: 6),
+                          Container(
+                            key: ValueKey<String>('bot-details-side-chat-active-${sideChat.channelId}'),
+                            width: 6.5,
+                            height: 6.5,
+                            decoration: BoxDecoration(color: p.okBright, shape: BoxShape.circle),
+                          ),
+                        ],
+                        if (!sideChat.isOpen) ...<Widget>[
+                          const SizedBox(width: 6),
+                          Container(
+                            key: ValueKey<String>('bot-details-side-chat-closed-${sideChat.channelId}'),
+                            padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: p.surface,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              s.sessionClosedBadge,
+                              style: theme.typography.caption.copyWith(fontSize: 10, color: p.muted),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    if (preview.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 1.5),
+                      Text(
+                        preview,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.typography.caption.copyWith(fontSize: 11, color: p.muted),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (sideChat.unreadCount > 0) ...<Widget>[
+                const SizedBox(width: 6),
+                Container(
+                  key: ValueKey<String>('bot-details-side-chat-unread-${sideChat.channelId}'),
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                  decoration: BoxDecoration(
+                    color: p.notification,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    sideChat.unreadCount > 99 ? '99+' : '${sideChat.unreadCount}',
+                    style: theme.typography.badge.copyWith(fontSize: 10, fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ],
+              GestureDetector(
+                key: ValueKey<String>('bot-details-side-chat-menu-${sideChat.channelId}'),
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  playHaptic(HapticEffect.lightTap);
+                  onMenuTap();
+                },
+                child: SizedBox(
+                  width: 32,
+                  height: 32,
+                  child: Center(child: Icon(BotSeatIcons.dots, size: 16, color: p.muted)),
+                ),
+              ),
+            ],
           ),
         ),
       ),

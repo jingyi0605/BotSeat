@@ -242,6 +242,7 @@ class AppController extends ChangeNotifier {
 
   void signOut() {
     _user = null;
+    resetParallelTasksAndSideChats(notify: false);
     notifyListeners();
   }
 
@@ -271,6 +272,7 @@ class AppController extends ChangeNotifier {
     _activeSpaceId = target.id;
     _serverUrl = target.serverUrl;
     _enterpriseFailClosed = false;
+    resetParallelTasksAndSideChats(notify: false);
     notifyListeners();
   }
 
@@ -318,6 +320,12 @@ class AppController extends ChangeNotifier {
   late List<ActiveTask> _tasks;
   late Map<String, List<ActivityRunRecord>> _runLogs;
   late Map<String, ActivityRunDetail> _runDetails;
+  final Map<String, List<BotTaskSummary>> _parallelTasksByBot = <String, List<BotTaskSummary>>{};
+  final Map<String, BotTaskDetail> _parallelTaskDetails = <String, BotTaskDetail>{};
+  final Map<String, List<SideChatSummary>> _sideChatsByBot = <String, List<SideChatSummary>>{};
+  final Map<String, String> _activeSideChatByBot = <String, String>{};
+  bool _tasksUnsupported = false;
+  bool _sideChatsUnsupported = false;
   late List<CloudComputerInfo> _computers;
   late List<ModelProviderSummary> _providers;
   late TokenUsageSummary _tokenUsage;
@@ -416,6 +424,156 @@ class AppController extends ChangeNotifier {
   List<ActivityRunRecord> runLogsFor(String botId) =>
       List<ActivityRunRecord>.unmodifiable(_runLogs[botId] ?? const <ActivityRunRecord>[]);
   ActivityRunDetail? runDetailFor(String taskId) => _runDetails[taskId];
+
+  // ---- Parallel tasks & temporary sessions (Spec 023) ----
+
+  bool get tasksUnsupported => _tasksUnsupported;
+  bool get sideChatsUnsupported => _sideChatsUnsupported;
+
+  List<BotTaskSummary> parallelTasksFor(String botId) =>
+      List<BotTaskSummary>.unmodifiable(_parallelTasksByBot[botId] ?? const <BotTaskSummary>[]);
+
+  List<BotTaskSummary> parallelTasksForChannel(String botId, String channelId) =>
+      (_parallelTasksByBot[botId] ?? const <BotTaskSummary>[])
+          .where((t) => t.originChannelId == channelId)
+          .toList(growable: false);
+
+  BotTaskDetail? parallelTaskDetailFor(String taskId) => _parallelTaskDetails[taskId];
+
+  List<SideChatSummary> sideChatsFor(String botId) =>
+      List<SideChatSummary>.unmodifiable(_sideChatsByBot[botId] ?? const <SideChatSummary>[]);
+
+  SideChatSummary? sideChatByChannelId(String channelId) {
+    for (final list in _sideChatsByBot.values) {
+      for (final sc in list) {
+        if (sc.channelId == channelId) return sc;
+      }
+    }
+    return null;
+  }
+
+  String? activeSideChatIdFor(String botId) => _activeSideChatByBot[botId];
+
+  void setTasksUnsupported(bool value) => _set(() => _tasksUnsupported = value, _tasksUnsupported != value);
+
+  void setSideChatsUnsupported(bool value) => _set(() => _sideChatsUnsupported = value, _sideChatsUnsupported != value);
+
+  void setActiveSideChat(String botId, String? channelId) {
+    if (channelId == null || channelId.isEmpty) {
+      if (_activeSideChatByBot.remove(botId) != null) notifyListeners();
+    } else if (_activeSideChatByBot[botId] != channelId) {
+      _activeSideChatByBot[botId] = channelId;
+      notifyListeners();
+    }
+  }
+
+  void applyBotParallelTasks(String botId, List<BotTaskSummary> tasks) {
+    _parallelTasksByBot[botId] = List<BotTaskSummary>.of(tasks);
+    notifyListeners();
+  }
+
+  void upsertBotParallelTask(BotTaskSummary task) {
+    final list = List<BotTaskSummary>.of(_parallelTasksByBot[task.botId] ?? const <BotTaskSummary>[]);
+    final idx = list.indexWhere((t) => t.id == task.id);
+    if (idx >= 0) {
+      list[idx] = task;
+    } else {
+      list.insert(0, task);
+    }
+    _parallelTasksByBot[task.botId] = list;
+    final existingDetail = _parallelTaskDetails[task.id];
+    if (existingDetail != null) {
+      _parallelTaskDetails[task.id] = existingDetail.copyWith(summary: task);
+    }
+    notifyListeners();
+  }
+
+  void removeBotParallelTask(String botId, String taskId) {
+    final list = _parallelTasksByBot[botId];
+    if (list != null) {
+      _parallelTasksByBot[botId] = list.where((t) => t.id != taskId).toList();
+    }
+    _parallelTaskDetails.remove(taskId);
+    notifyListeners();
+  }
+
+  void applyBotParallelTaskDetail(BotTaskDetail detail) {
+    _parallelTaskDetails[detail.id] = detail;
+    final list = List<BotTaskSummary>.of(_parallelTasksByBot[detail.botId] ?? const <BotTaskSummary>[]);
+    final idx = list.indexWhere((t) => t.id == detail.id);
+    if (idx >= 0) {
+      list[idx] = detail.summary;
+    } else {
+      list.insert(0, detail.summary);
+    }
+    _parallelTasksByBot[detail.botId] = list;
+    notifyListeners();
+  }
+
+  void applyBotSideChats(String botId, List<SideChatSummary> sideChats) {
+    _sideChatsByBot[botId] = List<SideChatSummary>.of(sideChats);
+    final activeId = _activeSideChatByBot[botId];
+    if (activeId != null && !sideChats.any((sc) => sc.channelId == activeId)) {
+      _activeSideChatByBot.remove(botId);
+    }
+    notifyListeners();
+  }
+
+  void upsertBotSideChat(SideChatSummary sideChat) {
+    final list = List<SideChatSummary>.of(_sideChatsByBot[sideChat.botId] ?? const <SideChatSummary>[]);
+    final idx = list.indexWhere((sc) => sc.channelId == sideChat.channelId);
+    if (idx >= 0) {
+      list[idx] = sideChat;
+    } else {
+      list.insert(0, sideChat);
+    }
+    _sideChatsByBot[sideChat.botId] = list;
+    notifyListeners();
+  }
+
+  void removeBotSideChat(String botId, String channelId) {
+    final list = _sideChatsByBot[botId];
+    if (list != null) {
+      _sideChatsByBot[botId] = list.where((sc) => sc.channelId != channelId).toList();
+    } else {
+      for (final entry in _sideChatsByBot.entries.toList()) {
+        final next = entry.value.where((sc) => sc.channelId != channelId).toList();
+        if (next.length != entry.value.length) {
+          _sideChatsByBot[entry.key] = next;
+        }
+      }
+    }
+    if (_activeSideChatByBot[botId] == channelId) {
+      _activeSideChatByBot.remove(botId);
+    }
+    _activeSideChatByBot.removeWhere((_, cid) => cid == channelId);
+    _messages = _messages.where((m) => m.conversationId != channelId).toList();
+    notifyListeners();
+  }
+
+  void markSideChatRead(String channelId) {
+    var changed = false;
+    for (final entry in _sideChatsByBot.entries) {
+      final idx = entry.value.indexWhere((sc) => sc.channelId == channelId);
+      if (idx >= 0 && entry.value[idx].unreadCount != 0) {
+        final next = List<SideChatSummary>.of(entry.value);
+        next[idx] = next[idx].copyWith(unreadCount: 0);
+        _sideChatsByBot[entry.key] = next;
+        changed = true;
+      }
+    }
+    if (changed) notifyListeners();
+  }
+
+  void resetParallelTasksAndSideChats({bool notify = true}) {
+    _parallelTasksByBot.clear();
+    _parallelTaskDetails.clear();
+    _sideChatsByBot.clear();
+    _activeSideChatByBot.clear();
+    _tasksUnsupported = false;
+    _sideChatsUnsupported = false;
+    if (notify) notifyListeners();
+  }
   List<LibraryEntry> libraryFor(String botId) => _library.where((e) => e.botId == botId).toList(growable: false);
   List<CalendarEvent> eventsOn(DateTime day) => _events
       .where((e) => e.date.year == day.year && e.date.month == day.month && e.date.day == day.day)
@@ -453,6 +611,10 @@ class AppController extends ChangeNotifier {
     _bots = _bots.where((b) => b.id != botId).toList();
     _conversations = _conversations.where((c) => c.isGroup || !c.botIds.contains(botId)).toList();
     _runLogs.remove(botId);
+    _parallelTasksByBot.remove(botId);
+    _parallelTaskDetails.removeWhere((_, detail) => detail.botId == botId);
+    _sideChatsByBot.remove(botId);
+    _activeSideChatByBot.remove(botId);
     notifyListeners();
   }
 

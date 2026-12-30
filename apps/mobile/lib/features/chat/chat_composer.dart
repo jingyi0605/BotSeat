@@ -26,6 +26,8 @@ class ChatComposer extends StatefulWidget {
     required this.channelId,
     required this.placeholder,
     required this.onSend,
+    this.draftKey,
+    this.legacyDraftKey,
     this.streaming = false,
     this.disabled = false,
     this.onStopGeneration,
@@ -34,12 +36,21 @@ class ChatComposer extends StatefulWidget {
     this.draftStore,
     this.mediaHooks = ChatMediaHooks.simulated,
     this.onManageStoragePlugins,
+    this.aboveComposerPopup,
+    this.aboveComposerLeading,
     this.aboveComposerTrailing,
   });
 
   final String channelId;
   final String placeholder;
   final ValueChanged<ComposerSubmission> onSend;
+
+  /// Canonical Spec 023 draft key (`bot:<botId>`, `channel:<channelId>`, `task:<taskId>`).
+  /// Falls back to [channelId] when omitted.
+  final String? draftKey;
+
+  /// Optional pre-Spec-023 draft key (e.g. raw primary DM channelId) checked on read/clear.
+  final String? legacyDraftKey;
   final bool streaming;
   final bool disabled;
   final VoidCallback? onStopGeneration;
@@ -48,6 +59,13 @@ class ChatComposer extends StatefulWidget {
   final ChatDraftStore? draftStore;
   final ChatMediaHooks mediaHooks;
   final VoidCallback? onManageStoragePlugins;
+
+  /// Optional upward-expanding list rendered directly above the above-composer bar.
+  final Widget? aboveComposerPopup;
+
+  /// Optional left-aligned controls (temporary sessions toggle + parallel task chips)
+  /// sharing the row above the composer with [aboveComposerTrailing].
+  final Widget? aboveComposerLeading;
 
   /// Optional floating glass control (e.g. the chat jump-to-bottom capsule)
   /// shown right-aligned above the quote bar / attachments / input row. It
@@ -91,6 +109,37 @@ class _ChatComposerState extends State<ChatComposer> {
 
   ChatDraftStore get _drafts => widget.draftStore ?? ChatDraftStore.instance;
 
+  String get _effectiveDraftKey =>
+      (widget.draftKey != null && widget.draftKey!.isNotEmpty) ? widget.draftKey! : widget.channelId;
+
+  String? get _effectiveLegacyKey =>
+      (widget.legacyDraftKey != null && widget.legacyDraftKey!.isNotEmpty && widget.legacyDraftKey != _effectiveDraftKey)
+          ? widget.legacyDraftKey
+          : null;
+
+  ChatDraft _readMergedDraft(ChatDraftStore store, String key, String? legacyKey) {
+    final primary = store.read(key);
+    if (legacyKey == null || legacyKey == key) return primary;
+    final legacy = store.read(legacyKey);
+    if (legacy.isEmpty) return primary;
+    if (primary.isEmpty) return legacy;
+    if (primary.quote == null && legacy.quote != null) {
+      return ChatDraft(
+        text: primary.text.isNotEmpty ? primary.text : legacy.text,
+        quote: legacy.quote,
+        attachments: primary.attachments.isNotEmpty ? primary.attachments : legacy.attachments,
+      );
+    }
+    return primary;
+  }
+
+  void _hydrateDraftKeys(ChatDraftStore store, String key, String? legacyKey) {
+    unawaited(store.hydrate(key));
+    if (legacyKey != null && legacyKey != key) {
+      unawaited(store.hydrate(legacyKey));
+    }
+  }
+
   bool get _hasText => _textController.text.isNotEmpty;
   bool get _hasSendableContent => _textController.text.trim().isNotEmpty || _attachments.isNotEmpty;
   bool get _expanded => _focused || _hasSendableContent || widget.quote != null;
@@ -100,13 +149,16 @@ class _ChatComposerState extends State<ChatComposer> {
   void initState() {
     super.initState();
     _lastDraftScope = _drafts.activeScope;
-    final saved = _drafts.read(widget.channelId);
-    _attachments.addAll(_drafts.readAttachments(widget.channelId));
+    if (_effectiveLegacyKey != null) {
+      _drafts.registerAlias(_effectiveLegacyKey!, _effectiveDraftKey);
+    }
+    final saved = _readMergedDraft(_drafts, _effectiveDraftKey, _effectiveLegacyKey);
+    _attachments.addAll(saved.attachments);
     _textController = TextEditingController(text: saved.text);
     _textController.addListener(_handleTextChanged);
     _drafts.addListener(_handleDraftStoreChanged);
     _focusNode.addListener(_handleFocusChanged);
-    unawaited(_drafts.hydrate(widget.channelId));
+    _hydrateDraftKeys(_drafts, _effectiveDraftKey, _effectiveLegacyKey);
     unawaited(_refreshStorageConnections());
   }
 
@@ -116,23 +168,29 @@ class _ChatComposerState extends State<ChatComposer> {
     final oldStore = oldWidget.draftStore ?? ChatDraftStore.instance;
     final newStore = _drafts;
     final storeChanged = !identical(oldStore, newStore);
+    final oldKey = (oldWidget.draftKey != null && oldWidget.draftKey!.isNotEmpty)
+        ? oldWidget.draftKey!
+        : oldWidget.channelId;
     if (storeChanged) {
       oldStore.removeListener(_handleDraftStoreChanged);
       newStore.addListener(_handleDraftStoreChanged);
     }
-    if (oldWidget.channelId != widget.channelId || storeChanged) {
-      unawaited(oldStore.flushChannel(oldWidget.channelId));
+    if (oldKey != _effectiveDraftKey || oldWidget.channelId != widget.channelId || storeChanged) {
+      unawaited(oldStore.flushChannel(oldKey));
       _lastDraftScope = newStore.activeScope;
-      final saved = newStore.read(widget.channelId);
+      if (_effectiveLegacyKey != null) {
+        newStore.registerAlias(_effectiveLegacyKey!, _effectiveDraftKey);
+      }
+      final saved = _readMergedDraft(newStore, _effectiveDraftKey, _effectiveLegacyKey);
       _setControllerTextSilently(saved.text);
       _attachments
         ..clear()
-        ..addAll(newStore.readAttachments(widget.channelId));
+        ..addAll(saved.attachments);
       _composerError = null;
-      unawaited(newStore.hydrate(widget.channelId));
+      _hydrateDraftKeys(newStore, _effectiveDraftKey, _effectiveLegacyKey);
     } else if (oldWidget.quote != widget.quote) {
       newStore.save(
-        widget.channelId,
+        _effectiveDraftKey,
         ChatDraft(
           text: _textController.text,
           quote: widget.quote,
@@ -151,7 +209,7 @@ class _ChatComposerState extends State<ChatComposer> {
 
   @override
   void dispose() {
-    unawaited(_drafts.flushChannel(widget.channelId));
+    unawaited(_drafts.flushChannel(_effectiveDraftKey));
     _voiceSession++;
     _voiceTimer?.cancel();
     if (_voicePhase == _VoicePhase.recording || _voicePhase == _VoicePhase.starting) {
@@ -180,7 +238,7 @@ class _ChatComposerState extends State<ChatComposer> {
 
   void _handleDraftStoreChanged() {
     if (!mounted) return;
-    final saved = _drafts.read(widget.channelId);
+    final saved = _readMergedDraft(_drafts, _effectiveDraftKey, _effectiveLegacyKey);
     if (_drafts.activeScope != _lastDraftScope) {
       _lastDraftScope = _drafts.activeScope;
       _setControllerTextSilently(saved.text);
@@ -213,7 +271,7 @@ class _ChatComposerState extends State<ChatComposer> {
   void _handleTextChanged() {
     if (_suppressDraftWrite) return;
     _drafts.save(
-      widget.channelId,
+      _effectiveDraftKey,
       ChatDraft(
         text: _textController.text,
         quote: widget.quote,
@@ -258,7 +316,7 @@ class _ChatComposerState extends State<ChatComposer> {
           : null;
       _attachments.addAll(accepted);
     });
-    _drafts.saveAttachments(widget.channelId, _attachments);
+    _drafts.saveAttachments(_effectiveDraftKey, _attachments);
   }
 
   void _submit() {
@@ -278,7 +336,11 @@ class _ChatComposerState extends State<ChatComposer> {
     _composerError = null;
     _voiceError = null;
     _pendingVoiceAudio = null;
-    _drafts.clear(widget.channelId);
+    _drafts.clear(_effectiveDraftKey);
+    final legacyKey = _effectiveLegacyKey;
+    if (legacyKey != null) {
+      _drafts.clear(legacyKey);
+    }
     widget.onClearQuote?.call();
     setState(() {});
   }
@@ -682,12 +744,29 @@ class _ChatComposerState extends State<ChatComposer> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            if (widget.aboveComposerTrailing != null)
-              Align(
-                alignment: AlignmentDirectional.centerEnd,
-                child: Padding(
-                  padding: const EdgeInsetsDirectional.only(end: 2, bottom: 8),
-                  child: widget.aboveComposerTrailing,
+            if (widget.aboveComposerPopup != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: widget.aboveComposerPopup,
+              ),
+            if (widget.aboveComposerLeading != null || widget.aboveComposerTrailing != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: <Widget>[
+                    if (widget.aboveComposerLeading != null)
+                      Expanded(child: widget.aboveComposerLeading!)
+                    else
+                      const Spacer(),
+                    if (widget.aboveComposerTrailing != null) ...<Widget>[
+                      const SizedBox(width: 8),
+                      Padding(
+                        padding: const EdgeInsetsDirectional.only(end: 2),
+                        child: widget.aboveComposerTrailing,
+                      ),
+                    ],
+                  ],
                 ),
               ),
             if (_voiceError != null || _composerError != null) _buildErrorBanner(context, s, theme),
@@ -767,7 +846,7 @@ class _ChatComposerState extends State<ChatComposer> {
                           GestureDetector(
                             onTap: () {
                               setState(() => _attachments.removeAt(i));
-                              _drafts.saveAttachments(widget.channelId, _attachments);
+                              _drafts.saveAttachments(_effectiveDraftKey, _attachments);
                             },
                             child: Icon(BotSeatIcons.close, size: 13, color: p.muted),
                           ),
