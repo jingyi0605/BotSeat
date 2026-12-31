@@ -351,10 +351,22 @@ describe("ProjectChatView", () => {
       </TooltipProvider>,
     );
 
-    expect(await screen.findByTestId("project-msg-m-1")).toHaveTextContent(T("projectSenderSystem"));
-    expect(screen.getByTestId("project-msg-m-2")).toHaveTextContent(T("projectSenderHuman"));
-    expect(screen.getByTestId("project-msg-m-3")).toHaveTextContent(T("projectSenderPrimaryBot"));
-    expect(screen.getByTestId("project-msg-m-3")).toHaveTextContent("Alice");
+    // Regular group-chat layout: only the top capsule declares the project space.
+    const capsule = await screen.findByTestId("project-chat-capsule");
+    expect(capsule).toHaveClass("bs-glass-capsule");
+    expect(capsule).toHaveTextContent(T("projectTag"));
+    expect(screen.getAllByText(T("projectTag"))).toHaveLength(1);
+    expect(screen.queryByText(T("projectSenderHuman"))).toBeNull();
+    expect(screen.queryByText(T("projectSenderPrimaryBot"))).toBeNull();
+
+    // System notice is a centered caption; my own message sits on the right like a regular chat.
+    expect(await screen.findByTestId("project-msg-m-1")).toHaveTextContent("Jarvis-Alice joined collaboration");
+    expect(screen.getByTestId("project-msg-m-2")).toHaveAttribute("data-role", "user");
+    // Primary-bot messages use the group sender heading with the owner beside the bot name.
+    const botRow = screen.getByTestId("project-msg-m-3");
+    expect(botRow).toHaveAttribute("data-role", "assistant");
+    expect(botRow).toHaveAttribute("data-sender-kind", "PRIMARY_BOT");
+    expect(within(botRow).getByText("Jarvis · Alice")).toBeVisible();
     expect(screen.getByTestId("project-task-card-m-3")).toHaveTextContent("Release Notes");
 
     // Highlighted decision_request card with @-mentioned owners & expandable references

@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -9,8 +10,8 @@ import {
 } from "react";
 import {
   AlertTriangle,
+  ArrowUp,
   AtSign,
-  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -19,14 +20,25 @@ import {
   PackageCheck,
   RefreshCw,
   RotateCcw,
-  Send,
   Settings2,
   ShieldAlert,
-  UserRound,
-  X,
   XCircle,
 } from "lucide-react";
 import { Badge, Banner, Button, Card, IconButton, Spinner, Textarea } from "../../components/ui";
+import type { BotSummary } from "../../lib/types";
+import { translate } from "../../i18n";
+import {
+  ChatBotAvatar,
+  ChatEmptyState,
+  ChatLoadingState,
+  IdleGapTimestamp,
+  MessageBubbleRow,
+} from "../chat/ChatTranscript";
+import {
+  formatIdleGapTimestamp,
+  shouldShowIdleGapTimestamp,
+  type MessageGroupPosition,
+} from "../chat/transcript";
 import { generateUuidV4 } from "../../lib/uuid-polyfill";
 import type { Locale } from "../../lib/theme";
 import type { EntKey } from "../../i18n/enterprise";
@@ -158,51 +170,6 @@ function renderContentWithMentions(content: string): ReactNode {
     ) : (
       <span key={idx}>{part}</span>
     ),
-  );
-}
-
-function SenderHeader({
-  msg,
-  locale,
-  t,
-}: {
-  msg: ProjectMessageView;
-  locale: Locale;
-  t: EntT;
-}) {
-  const isBot = msg.senderKind === "PRIMARY_BOT";
-  const isSystem = msg.senderKind === "SYSTEM";
-  return (
-    <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[12px]">
-      <Badge
-        tone={isBot ? "enterprise" : isSystem ? "neutral" : "info"}
-        size="sm"
-        icon={
-          isBot ? (
-            <Bot className="size-3" strokeWidth={2} />
-          ) : isSystem ? undefined : (
-            <UserRound className="size-3" strokeWidth={2} />
-          )
-        }
-      >
-        {isBot
-          ? t("projectSenderPrimaryBot")
-          : isSystem
-            ? t("projectSenderSystem")
-            : t("projectSenderHuman")}
-      </Badge>
-      <span className="font-semibold text-[var(--text-primary)]">{msg.senderDisplay}</span>
-      {isBot && msg.ownerDisplay ? (
-        <span className="text-[11.5px] text-[var(--text-tertiary)]">
-          ({t("projectOwnerLabel")}: {msg.ownerDisplay})
-        </span>
-      ) : null}
-      {msg.createdAt ? (
-        <time className="ml-auto text-[11px] text-[var(--text-tertiary)]" dateTime={msg.createdAt}>
-          {formatTime(msg.createdAt, locale)}
-        </time>
-      ) : null}
-    </div>
   );
 }
 
@@ -569,6 +536,35 @@ function mergeProjectMessages(
   );
 }
 
+/** Primary-bot seats have no local bot profile; this marks their avatar with the primary crown. */
+const PRIMARY_SEAT_AVATAR = { isPrimary: true } as BotSummary;
+
+function senderKeyOf(msg: ProjectMessageView): string {
+  return `${msg.senderKind}:${msg.senderSeatId ?? msg.senderMemberId}`;
+}
+
+function sharesProjectBubbleRun(
+  previous: ProjectMessageView | undefined,
+  next: ProjectMessageView | undefined,
+): boolean {
+  if (!previous || !next) return false;
+  if (previous.messageType !== "text" || next.messageType !== "text") return false;
+  if (senderKeyOf(previous) !== senderKeyOf(next)) return false;
+  return !shouldShowIdleGapTimestamp(previous.createdAt, next.createdAt);
+}
+
+function groupPositionAt(
+  messages: readonly ProjectMessageView[],
+  index: number,
+): MessageGroupPosition {
+  const linksBefore = sharesProjectBubbleRun(messages[index - 1], messages[index]);
+  const linksAfter = sharesProjectBubbleRun(messages[index], messages[index + 1]);
+  if (linksBefore && linksAfter) return "middle";
+  if (linksBefore) return "last";
+  if (linksAfter) return "first";
+  return "single";
+}
+
 /**
  * Project space group chat timeline + composer (Hub Spec 014 Req 5, 6, 6A, 8 / Task 4.4).
  */
@@ -808,6 +804,52 @@ export function ProjectChatView({
 
   const mySeatIdSet = useMemo(() => new Set(mySeats.map((s) => s.seatId)), [mySeats]);
 
+  // Human messages posted by the signed-in member render on the right like regular chats.
+  const myMemberIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const seat of project.mySeats) if (seat.ownerMemberId) ids.add(seat.ownerMemberId);
+    if (currentUserId) ids.add(currentUserId);
+    return ids;
+  }, [project.mySeats, currentUserId]);
+  const isMine = useCallback(
+    (msg: ProjectMessageView) => msg.senderKind === "HUMAN" && myMemberIds.has(msg.senderMemberId),
+    [myMemberIds],
+  );
+
+  // Keep the stream padded above the floating composer dock.
+  const [dockHeight, setDockHeight] = useState(0);
+  const dockObserverRef = useRef<ResizeObserver | null>(null);
+  const attachDockRef = useCallback((el: HTMLFormElement | null) => {
+    dockObserverRef.current?.disconnect();
+    dockObserverRef.current = null;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => setDockHeight(el.offsetHeight));
+    observer.observe(el);
+    dockObserverRef.current = observer;
+  }, []);
+
+  // Stick to the newest message when the tail changes (not when older pages are prepended).
+  const lastTailIdRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const tailId = messages.length > 0 ? messages[messages.length - 1].messageId : null;
+    if (tailId === lastTailIdRef.current) return;
+    lastTailIdRef.current = tailId;
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages]);
+
+  // Auto-grow the composer textarea, capped at 6 lines by CSS max-height.
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const maxHeight = Number.parseFloat(window.getComputedStyle(el).maxHeight);
+    const next = el.scrollHeight;
+    const capped = Number.isFinite(maxHeight) && maxHeight > 0 ? Math.min(next, maxHeight) : next;
+    el.style.height = `${capped}px`;
+    el.dataset.overflow = String(Number.isFinite(maxHeight) && next > maxHeight);
+  }, [draft]);
+
   const needsAuthorization = useMemo(
     () => !archived && mySeats.some((s) => s.status !== "AUTHORIZED"),
     [archived, mySeats],
@@ -1031,73 +1073,188 @@ export function ProjectChatView({
     }
   };
 
-  return (
-    <div
-      data-testid={`project-chat-view-${project.projectId}`}
-      className="flex h-full min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]"
-    >
-      {/* Header */}
-      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-5 py-3">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span
-            className="inline-flex size-8 shrink-0 items-center justify-center rounded-[10px]"
-            style={{
-              background: "var(--status-enterprise-bg)",
-              color: "var(--status-enterprise-fg)",
-            }}
-          >
-            <FolderKanban className="size-4" strokeWidth={1.9} />
+  const seatSummary = t("projectSeatsSummary", {
+    authorized:
+      seats.length > 0
+        ? seats.filter((s) => s.status === "AUTHORIZED").length
+        : project.authorizedSeatCount,
+    total: seats.length > 0 ? seats.length : project.seatCount,
+  });
+  const capsuleTitle = [seatSummary, project.description?.trim() || null]
+    .filter(Boolean)
+    .join(" · ");
+
+  const renderMentionOption = (opt: MentionOption) => {
+    const flatIdx = mentionOptions.indexOf(opt);
+    const active = flatIdx === mentionActiveIdx;
+    const isSeat = opt.target.kind === "seat";
+    return (
+      <button
+        key={opt.key}
+        type="button"
+        role="option"
+        aria-selected={active}
+        data-testid={`mention-option-${opt.key}`}
+        onMouseDown={(e) => e.preventDefault()}
+        onPointerMove={() => setMentionActiveIdx(flatIdx)}
+        onClick={() => selectMentionOption(opt)}
+        className={`w-full flex items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+          active
+            ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
+            : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+        }`}
+      >
+        <span className="size-5 shrink-0 grid place-items-center overflow-hidden rounded-full">
+          <ChatBotAvatar
+            bot={isSeat ? PRIMARY_SEAT_AVATAR : null}
+            name={opt.token}
+            size={20}
+          />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[13px] font-medium leading-[18px] text-[var(--text-primary)]">
+            {opt.label}
           </span>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="truncate text-[15px] font-semibold text-[var(--text-primary)]">
-                {project.name}
-              </h1>
-              <Badge tone="enterprise" size="sm">
-                {t("projectTag")}
-              </Badge>
-              {archived ? (
-                <Badge tone="neutral" size="sm">
-                  {t("projectArchivedTag")}
-                </Badge>
-              ) : null}
-            </div>
-            <p className="truncate text-[12px] text-[var(--text-tertiary)]">
-              {t("projectSeatsSummary", {
-                authorized:
-                  seats.length > 0
-                    ? seats.filter((s) => s.status === "AUTHORIZED").length
-                    : project.authorizedSeatCount,
-                total: seats.length > 0 ? seats.length : project.seatCount,
-              })}
-              {project.description ? ` · ${project.description}` : ""}
-            </p>
+          {opt.subtitle ? (
+            <span className="block truncate text-[11px] leading-[15px] text-[var(--text-tertiary)]">
+              {opt.subtitle}
+            </span>
+          ) : null}
+        </span>
+        {isSeat && opt.status ? (
+          <Badge tone={opt.status === "AUTHORIZED" ? "success" : "warning"} size="sm">
+            {seatStatusLabel(opt.status, t)}
+          </Badge>
+        ) : !isSeat ? (
+          <Badge tone="neutral" size="sm">
+            {t("projectSenderHuman")}
+          </Badge>
+        ) : null}
+      </button>
+    );
+  };
+
+  const renderMessage = (msg: ProjectMessageView, index: number) => {
+    const prev = messages[index - 1];
+    const showGap = Boolean(msg.createdAt) && shouldShowIdleGapTimestamp(prev?.createdAt, msg.createdAt);
+    const gapEl = showGap ? (
+      <IdleGapTimestamp
+        createdAt={msg.createdAt}
+        first={index === 0}
+        label={formatIdleGapTimestamp(msg.createdAt, locale, {
+          today: translate(locale, "timestampToday"),
+          yesterday: translate(locale, "timestampYesterday"),
+        })}
+      />
+    ) : null;
+
+    if (msg.messageType === "system") {
+      return (
+        <div key={msg.messageId}>
+          {gapEl}
+          <div
+            data-testid={`project-msg-${msg.messageId}`}
+            data-sender-kind={msg.senderKind}
+            data-message-type={msg.messageType}
+            className="py-1 text-center text-body-sm text-[var(--text-tertiary)]"
+          >
+            {msg.content}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          {loading ? <Spinner size={14} /> : null}
-          <IconButton
-            label={t("refresh")}
-            size="sm"
-            onClick={() => void loadData({ mode: "refresh_tail" })}
-          >
-            <RefreshCw className="size-3.5" strokeWidth={1.75} />
-          </IconButton>
-          {onOpenProjectSpaces ? (
-            <Button
-              size="xs"
-              variant="secondary"
-              leftIcon={<Settings2 className="size-3.5" strokeWidth={1.75} />}
-              onClick={() => onOpenProjectSpaces(project.projectId)}
-            >
-              {t("projectManageSpaces")}
-            </Button>
-          ) : null}
-        </div>
-      </header>
+      );
+    }
 
-      {/* Banners (Unauthorized seat / Archived read-only / Load errors) */}
-      <div className="shrink-0 space-y-2 px-5 pt-3">
+    if (msg.messageType === "decision_request") {
+      return (
+        <div key={msg.messageId}>
+          {gapEl}
+          <div
+            data-testid={`project-msg-${msg.messageId}`}
+            data-sender-kind={msg.senderKind}
+            data-message-type={msg.messageType}
+          >
+            <DecisionRequestCardBlock msg={msg} allMessagesById={messagesById} t={t} />
+          </div>
+        </div>
+      );
+    }
+
+    const mine = isMine(msg);
+    const from = mine ? "user" : "assistant";
+    const isCard = msg.messageType === "task_card" || msg.messageType === "delivery_card";
+    const position = groupPositionAt(messages, index);
+    const isBot = msg.senderKind === "PRIMARY_BOT";
+    const senderName =
+      isBot && msg.ownerDisplay ? `${msg.senderDisplay} · ${msg.ownerDisplay}` : msg.senderDisplay;
+    const card =
+      msg.messageType === "task_card" ? (
+        <TaskCardBlock msg={msg} t={t} />
+      ) : msg.messageType === "delivery_card" ? (
+        <DeliveryCardBlock
+          msg={msg}
+          projectId={project.projectId}
+          canReview={canReviewDelivery(msg)}
+          readOnly={archived || paused}
+          client={client}
+          t={t}
+          onReviewed={() => {
+            void loadData({ silent: true, mode: "refresh_tail" });
+            onChanged?.();
+          }}
+        />
+      ) : null;
+
+    return (
+      <div key={msg.messageId}>
+        {gapEl}
+        <MessageBubbleRow
+          from={from}
+          groupPosition={position}
+          gutter={
+            mine
+              ? null
+              : {
+                  kind: "group",
+                  bot: isBot ? PRIMARY_SEAT_AVATAR : undefined,
+                  name: senderName || msg.senderMemberId,
+                }
+          }
+          data-testid={`project-msg-${msg.messageId}`}
+          data-sender-kind={msg.senderKind}
+          data-message-type={msg.messageType}
+          className={mine ? undefined : "bs-chat-bot-message"}
+          bubble={
+            isCard ? null : (
+              <div className="whitespace-pre-wrap break-words">
+                {renderContentWithMentions(msg.content)}
+              </div>
+            )
+          }
+          timestamp={
+            !mine && msg.createdAt
+              ? { createdAt: msg.createdAt, label: formatTime(msg.createdAt, locale) }
+              : null
+          }
+          footer={
+            card ? (
+              <div className="w-full">{card}</div>
+            ) : msg.pairRound?.final ? (
+              <Badge tone="warning" size="sm">
+                {t("projectPairFinalRound", {
+                  current: msg.pairRound.current,
+                  limit: msg.pairRound.limit,
+                })}
+              </Badge>
+            ) : null
+          }
+        />
+      </div>
+    );
+  };
+
+  const banners =
+    needsAuthorization || archived || Boolean(error) || Boolean(sendError) ? (
+      <div className="max-w-[var(--bs-chat-max,760px)] mx-auto pointer-events-auto space-y-2">
         {needsAuthorization ? (
           <Banner
             tone="warning"
@@ -1125,280 +1282,163 @@ export function ProjectChatView({
           </Banner>
         ) : null}
         <ErrorBar error={error} t={t} onRetry={() => void loadData()} />
+        <ErrorBar error={sendError} t={t} />
+      </div>
+    ) : null;
+
+  return (
+    <div
+      data-testid={`project-chat-view-${project.projectId}`}
+      className="relative flex h-full min-h-0 flex-1 flex-col"
+    >
+      {/* Floating glass capsule: the only place that declares this chat as a project space. */}
+      <div className="bs-side-chat-header" data-testid="project-chat-header">
+        <button
+          type="button"
+          data-testid="project-chat-capsule"
+          title={capsuleTitle}
+          aria-label={`${project.name} · ${t("projectTag")}`}
+          disabled={!onOpenProjectSpaces}
+          onClick={() => onOpenProjectSpaces?.(project.projectId)}
+          className="bs-side-chat-title-pill bs-glass-capsule cursor-pointer disabled:cursor-default"
+        >
+          <span
+            className="inline-flex size-[26px] shrink-0 items-center justify-center rounded-[8px]"
+            style={{
+              background: "var(--status-enterprise-bg)",
+              color: "var(--status-enterprise-fg)",
+            }}
+            aria-hidden="true"
+          >
+            <FolderKanban size={14} strokeWidth={1.9} />
+          </span>
+          <span className="min-w-0 truncate text-body-sm font-medium text-[var(--text-primary)]">
+            {project.name}
+          </span>
+          <Badge tone="enterprise" size="sm">
+            {t("projectTag")}
+          </Badge>
+        </button>
+
+        <div className="bs-side-chat-actions-pill bs-glass-capsule">
+          <button
+            type="button"
+            aria-label={t("refresh")}
+            title={t("refresh")}
+            className="bs-side-chat-action-btn"
+            onClick={() => void loadData({ mode: "refresh_tail" })}
+          >
+            {loading ? <Spinner size={13} /> : <RefreshCw size={14} strokeWidth={1.85} />}
+          </button>
+          {onOpenProjectSpaces ? (
+            <button
+              type="button"
+              aria-label={t("projectManageSpaces")}
+              title={t("projectManageSpaces")}
+              data-testid="project-manage-spaces-btn"
+              className="bs-side-chat-action-btn"
+              onClick={() => onOpenProjectSpaces(project.projectId)}
+            >
+              <Settings2 size={14} strokeWidth={1.85} />
+            </button>
+          ) : null}
+        </div>
       </div>
 
-      {/* Chronological Timeline */}
+      {/* Message stream (full-bleed under the floating glass composer, same as regular chats) */}
       <div
         ref={scrollRef}
         data-testid="project-chat-timeline"
-        className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-3"
+        className="flex-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain px-5 pt-14 pb-28 bs-scroll-fade-top"
+        style={dockHeight ? { paddingBottom: dockHeight + 24 } : undefined}
         aria-live="polite"
       >
-        {hasOlderMessages ? (
-          <div className="flex justify-center pb-1">
-            <Button
-              size="xs"
-              variant="secondary"
-              loading={loadingEarlier}
-              disabled={loadingEarlier}
-              data-testid="project-load-earlier-btn"
-              onClick={() => void loadEarlierMessages()}
-            >
-              {loadingEarlier
-                ? t("projectLoadingEarlierMessages")
-                : t("projectLoadEarlierMessages")}
-            </Button>
-          </div>
-        ) : null}
-
-        {!loading && messages.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-10 text-center text-[13px] text-[var(--text-secondary)]">
-            {t("emptyMessages")}
-          </div>
-        ) : null}
-
-        {messages.map((msg) => {
-          if (msg.messageType === "system") {
-            return (
-              <div
-                key={msg.messageId}
-                data-testid={`project-msg-${msg.messageId}`}
-                data-sender-kind={msg.senderKind}
-                className="flex justify-center py-1"
+        <div data-chat-column="" className="max-w-[var(--bs-chat-max,760px)] mx-auto space-y-5">
+          {hasOlderMessages ? (
+            <div className="flex justify-center">
+              <Button
+                size="xs"
+                variant="ghost"
+                pill
+                loading={loadingEarlier}
+                disabled={loadingEarlier}
+                data-testid="project-load-earlier-btn"
+                onClick={() => void loadEarlierMessages()}
               >
-                <div className="inline-flex flex-wrap items-center gap-1.5 rounded-full bg-[var(--bg-surface-subtle)] px-3 py-1 text-[12px] text-[var(--text-tertiary)]">
-                  <Badge tone="neutral" size="sm">
-                    {t("projectSenderSystem")}
-                  </Badge>
-                  <span>{msg.content}</span>
-                  {msg.createdAt ? (
-                    <time className="text-[11px] opacity-80" dateTime={msg.createdAt}>
-                      · {formatTime(msg.createdAt, locale)}
-                    </time>
-                  ) : null}
-                </div>
-              </div>
-            );
-          }
+                {loadingEarlier
+                  ? t("projectLoadingEarlierMessages")
+                  : t("projectLoadEarlierMessages")}
+              </Button>
+            </div>
+          ) : null}
 
-          return (
-            <article
-              key={msg.messageId}
-              data-testid={`project-msg-${msg.messageId}`}
-              data-sender-kind={msg.senderKind}
-              data-message-type={msg.messageType}
-              className="mx-auto max-w-[760px]"
-            >
-              <SenderHeader msg={msg} locale={locale} t={t} />
-
-              {msg.messageType === "task_card" ? (
-                <TaskCardBlock msg={msg} t={t} />
-              ) : msg.messageType === "delivery_card" ? (
-                <DeliveryCardBlock
-                  msg={msg}
-                  projectId={project.projectId}
-                  canReview={canReviewDelivery(msg)}
-                  readOnly={archived || paused}
-                  client={client}
-                  t={t}
-                  onReviewed={() => {
-                    void loadData({ silent: true, mode: "refresh_tail" });
-                    onChanged?.();
-                  }}
-                />
-              ) : msg.messageType === "decision_request" ? (
-                <DecisionRequestCardBlock msg={msg} allMessagesById={messagesById} t={t} />
-              ) : (
-                <div
-                  className="rounded-xl px-3.5 py-2.5 text-[13.5px] leading-[21px] text-[var(--text-primary)]"
-                  style={{
-                    background:
-                      msg.senderKind === "HUMAN"
-                        ? "var(--chat-user-bg, var(--bg-surface-subtle))"
-                        : "var(--bg-surface-card)",
-                    boxShadow: "inset 0 0 0 1px var(--border-hairline)",
-                  }}
-                >
-                  <div className="whitespace-pre-wrap break-words">
-                    {renderContentWithMentions(msg.content)}
-                  </div>
-                  {msg.pairRound?.final ? (
-                    <div className="mt-2">
-                      <Badge tone="warning" size="sm">
-                        {t("projectPairFinalRound", {
-                          current: msg.pairRound.current,
-                          limit: msg.pairRound.limit,
-                        })}
-                      </Badge>
-                    </div>
-                  ) : null}
-                </div>
-              )}
-            </article>
-          );
-        })}
+          {loading && messages.length === 0 ? (
+            <ChatLoadingState label={translate(locale, "chatLoading")} />
+          ) : messages.length === 0 ? (
+            <ChatEmptyState title={project.name} hint={t("projectMentionHint")} />
+          ) : (
+            <div className="bs-transcript" data-testid="project-chat-transcript">
+              {messages.map((msg, index) => renderMessage(msg, index))}
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* Composer (hidden when archived) */}
-      {!archived ? (
-        <div className="shrink-0 border-t border-[var(--border-hairline)] px-5 py-3">
-          <div className="relative mx-auto max-w-[760px]">
-            {/* @ Mention Popover */}
+      {/* Floating liquid-glass composer (hidden when archived; banners still float above) */}
+      <form
+        ref={attachDockRef}
+        className="bs-chat-composer-dock space-y-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void handleSend();
+        }}
+      >
+        {banners}
+        {!archived ? (
+          <div className="max-w-[var(--bs-chat-max,760px)] mx-auto bs-composer-glass px-3.5 py-2 space-y-2">
             {mentionQuery !== null ? (
               <div
                 role="listbox"
                 aria-label={t("projectMentionTrigger")}
                 data-testid="project-mention-picker"
-                className="bs-menu bs-glass-overlay absolute bottom-full left-0 z-20 mb-2 max-h-[260px] w-full max-w-[380px] overflow-y-auto"
+                className="bs-mention-popover bs-glass-overlay"
               >
                 {mentionOptions.length === 0 ? (
-                  <div className="px-3 py-4 text-center text-[12px] text-[var(--text-tertiary)]">
+                  <div className="px-3 py-2.5 text-body-sm text-[var(--text-tertiary)]">
                     {t("projectMentionEmpty")}
                   </div>
                 ) : (
-                  <>
+                  <div className="max-h-[268px] overflow-y-auto p-1.5 space-y-0.5">
                     {seatMentionOptions.length > 0 ? (
-                      <div>
-                        <div className="bs-menu-label">{t("projectMentionSeatsGroup")}</div>
-                        {seatMentionOptions.map((opt) => {
-                          const flatIdx = mentionOptions.indexOf(opt);
-                          const active = flatIdx === mentionActiveIdx;
-                          return (
-                            <button
-                              key={opt.key}
-                              type="button"
-                              role="option"
-                              aria-selected={active}
-                              data-testid={`mention-option-${opt.key}`}
-                              onMouseEnter={() => setMentionActiveIdx(flatIdx)}
-                              onClick={() => selectMentionOption(opt)}
-                              className={`bs-menu-item w-full justify-between text-left cursor-pointer ${
-                                active ? "bg-[var(--accent-soft)] text-[var(--accent-text)]" : ""
-                              }`}
-                            >
-                              <span className="flex min-w-0 items-center gap-2">
-                                <Bot className="size-3.5 shrink-0" strokeWidth={1.9} />
-                                <span className="min-w-0">
-                                  <span className="block truncate font-medium">{opt.label}</span>
-                                  {opt.subtitle ? (
-                                    <span className="block truncate text-[11px] text-[var(--text-tertiary)]">
-                                      {opt.subtitle}
-                                    </span>
-                                  ) : null}
-                                </span>
-                              </span>
-                              {opt.status ? (
-                                <Badge
-                                  tone={opt.status === "AUTHORIZED" ? "success" : "warning"}
-                                  size="sm"
-                                >
-                                  {seatStatusLabel(opt.status, t)}
-                                </Badge>
-                              ) : null}
-                            </button>
-                          );
-                        })}
-                      </div>
+                      <div className="bs-menu-label">{t("projectMentionSeatsGroup")}</div>
                     ) : null}
+                    {seatMentionOptions.map(renderMentionOption)}
                     {participantMentionOptions.length > 0 ? (
-                      <div>
-                        <div className="bs-menu-label">{t("projectMentionParticipantsGroup")}</div>
-                        {participantMentionOptions.map((opt) => {
-                          const flatIdx = mentionOptions.indexOf(opt);
-                          const active = flatIdx === mentionActiveIdx;
-                          return (
-                            <button
-                              key={opt.key}
-                              type="button"
-                              role="option"
-                              aria-selected={active}
-                              data-testid={`mention-option-${opt.key}`}
-                              onMouseEnter={() => setMentionActiveIdx(flatIdx)}
-                              onClick={() => selectMentionOption(opt)}
-                              className={`bs-menu-item w-full justify-between text-left cursor-pointer ${
-                                active ? "bg-[var(--accent-soft)] text-[var(--accent-text)]" : ""
-                              }`}
-                            >
-                              <span className="flex min-w-0 items-center gap-2">
-                                <UserRound className="size-3.5 shrink-0" strokeWidth={1.9} />
-                                <span className="truncate font-medium">{opt.label}</span>
-                              </span>
-                              <Badge tone="neutral" size="sm">
-                                {t("projectSenderHuman")}
-                              </Badge>
-                            </button>
-                          );
-                        })}
-                      </div>
+                      <div className="bs-menu-label">{t("projectMentionParticipantsGroup")}</div>
                     ) : null}
-                  </>
+                    {participantMentionOptions.map(renderMentionOption)}
+                  </div>
                 )}
               </div>
             ) : null}
 
-            <ErrorBar error={sendError} t={t} />
-
-            {selectedMentions.length > 0 ? (
-              <div className="mb-2 flex flex-wrap items-center gap-1.5">
-                {selectedMentions.map((item) => {
-                  const key =
-                    item.target.kind === "seat"
-                      ? `seat:${item.target.seatId}`
-                      : `member:${item.target.memberId}`;
-                  return (
-                    <Badge
-                      key={key}
-                      tone={item.target.kind === "seat" ? "enterprise" : "info"}
-                      size="sm"
-                      className="gap-1 pr-1"
-                    >
-                      <span>@{item.token}</span>
-                      <button
-                        type="button"
-                        aria-label={`${t("remove")} @${item.token}`}
-                        onClick={() =>
-                          setSelectedMentions((prev) =>
-                            prev.filter(
-                              (x) =>
-                                (x.target.kind === "seat"
-                                  ? `seat:${x.target.seatId}`
-                                  : `member:${x.target.memberId}`) !== key,
-                            ),
-                          )
-                        }
-                        className="inline-flex size-3.5 items-center justify-center rounded-full hover:bg-[var(--bg-surface-active)] cursor-pointer"
-                      >
-                        <X className="size-2.5" strokeWidth={2} />
-                      </button>
-                    </Badge>
-                  );
-                })}
-              </div>
-            ) : null}
-
-            <form
-              className="flex items-end gap-2"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void handleSend();
-              }}
-            >
+            <div className="flex items-end gap-2">
               <IconButton
                 label={t("projectMentionTrigger")}
                 size="sm"
-                variant="secondary"
                 disabled={paused}
                 data-testid="project-mention-trigger-btn"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={openMentionPickerManually}
               >
-                <AtSign className="size-4" strokeWidth={1.9} />
+                <AtSign strokeWidth={1.75} />
               </IconButton>
-              <Textarea
+              <textarea
                 ref={textareaRef}
-                className="flex-1"
-                rows={2}
+                rows={1}
                 aria-label={t("projectChatPlaceholder")}
                 placeholder={t("projectChatPlaceholder")}
+                title={t("projectMentionHint")}
                 value={draft}
                 disabled={paused || sending}
                 onChange={(e) => {
@@ -1407,23 +1447,23 @@ export function ProjectChatView({
                   updateMentionFromCursor(val, e.target.selectionStart ?? val.length);
                 }}
                 onKeyDown={handleComposerKeyDown}
+                className="bs-composer-textarea flex-1 min-w-0 text-body text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none disabled:cursor-not-allowed"
               />
-              <Button
+              <IconButton
                 type="submit"
+                label={t("send")}
                 variant="primary"
+                size="md"
+                pill
                 loading={sending}
-                disabled={paused || !draft.trim()}
-                leftIcon={<Send className="size-3.5" strokeWidth={1.9} />}
+                disabled={paused || sending || !draft.trim()}
               >
-                {t("send")}
-              </Button>
-            </form>
-            <p className="mt-1.5 text-[11.5px] text-[var(--text-tertiary)]">
-              {t("projectMentionHint")}
-            </p>
+                <ArrowUp strokeWidth={2} />
+              </IconButton>
+            </div>
           </div>
-        </div>
-      ) : null}
+        ) : null}
+      </form>
     </div>
   );
 }
