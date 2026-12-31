@@ -18,23 +18,23 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 edition = "2024"
 rust-version = "1.86"
 license = "MIT"
 
 [workspace.dependencies]
-botseat-hub-protocol = { version = "0.1.0-beta.10", path = "crates/botseat-hub-protocol" }
-botseat-core = { version = "0.1.0-beta.10", path = "crates/botseat-core" }
-botseat-sigstore = { version = "0.1.0-beta.10", path = "crates/botseat-sigstore" }
-botseat-os-sandbox = { version = "0.1.0-beta.10", path = "crates/botseat-os-sandbox" }
-botseat-db = { version = "0.1.0-beta.10", path = "crates/botseat-db" }
-botseat-computer = { version = "0.1.0-beta.10", path = "crates/botseat-computer" }
-botseat-messaging = { version = "0.1.0-beta.10", path = "crates/botseat-messaging" }
-botseat-plugins = { version = "0.1.0-beta.10", path = "crates/botseat-plugins" }
-botseat-host-bridge = { version = "0.1.0-beta.10", path = "crates/botseat-host-bridge" }
-botseat-server = { version = "0.1.0-beta.10", path = "crates/botseat-server" }
-botseat-worker = { version = "0.1.0-beta.10", path = "crates/botseat-worker" }
+botseat-hub-protocol = { version = "0.1.0-beta.11", path = "crates/botseat-hub-protocol" }
+botseat-core = { version = "0.1.0-beta.11", path = "crates/botseat-core" }
+botseat-sigstore = { version = "0.1.0-beta.11", path = "crates/botseat-sigstore" }
+botseat-os-sandbox = { version = "0.1.0-beta.11", path = "crates/botseat-os-sandbox" }
+botseat-db = { version = "0.1.0-beta.11", path = "crates/botseat-db" }
+botseat-computer = { version = "0.1.0-beta.11", path = "crates/botseat-computer" }
+botseat-messaging = { version = "0.1.0-beta.11", path = "crates/botseat-messaging" }
+botseat-plugins = { version = "0.1.0-beta.11", path = "crates/botseat-plugins" }
+botseat-host-bridge = { version = "0.1.0-beta.11", path = "crates/botseat-host-bridge" }
+botseat-server = { version = "0.1.0-beta.11", path = "crates/botseat-server" }
+botseat-worker = { version = "0.1.0-beta.11", path = "crates/botseat-worker" }
 
 # Pure core dependencies (zero IO / zero async / zero DB)
 serde = { version = "1", features = ["derive"] }
