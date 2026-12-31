@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkspaceShell } from "../app/WorkspaceShell";
 import { TooltipProvider } from "../components/ui/Tooltip";
+import { clearWorkspaceCacheForScope } from "../lib/workspace-cache";
 import { createEnterpriseClient, isParticipatingProjectChat } from "../features/enterprise/client";
 import { ProjectChatView, type ProjectChatViewHandle } from "../features/enterprise/ProjectChatView";
 import { ProjectPicker } from "../features/enterprise/ProjectPicker";
@@ -743,6 +744,161 @@ describe("ProjectChatView", () => {
     expect(screen.getByTestId("project-delivery-card-m-498")).toHaveTextContent(
       T("status_verified_accepted"),
     );
+  });
+
+  it("does not wipe messages, clear draft, or re-show loading skeleton when parent rerenders with a new onMarkRead callback", async () => {
+    const fake = fakeEnterpriseApi({
+      "GET /api/enterprise/projects/proj-alpha/seats": seatsFixture,
+      "GET /api/enterprise/projects/proj-alpha/messages": {
+        projectId: "proj-alpha",
+        channelId: "hub-chan-1",
+        localChannelId: "local-chan-1",
+        latestSequence: 1,
+        messages: [
+          {
+            messageId: "m-stable-1",
+            projectId: "proj-alpha",
+            sequence: 1,
+            senderKind: "HUMAN",
+            senderMemberId: "mem-bob",
+            senderDisplay: "Bob",
+            messageType: "text",
+            content: "Stay rendered across parent rerenders",
+            mentions: [],
+            createdAt: "2026-12-31T08:00:00Z",
+          },
+        ],
+      },
+    });
+    const client = createEnterpriseClient(fake.api)!;
+    const onMarkRead1 = vi.fn();
+    const onMarkRead2 = vi.fn();
+
+    const { rerender } = render(
+      <TooltipProvider>
+        <ProjectChatView
+          project={makeProject({ localChannelId: null, unreadCount: 1 })}
+          client={client}
+          locale="en-US"
+          paused={false}
+          refreshSeq={0}
+          onMarkRead={onMarkRead1}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(await screen.findByTestId("project-msg-m-stable-1")).toBeVisible();
+    expect(onMarkRead1).toHaveBeenCalledWith("local-chan-1");
+    expect(fake.find("GET", "/api/enterprise/projects/proj-alpha/messages")).toHaveLength(1);
+
+    const textarea = screen.getByLabelText(T("projectChatPlaceholder")) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Unsent draft text" } });
+    expect(textarea.value).toBe("Unsent draft text");
+
+    // Simulate WorkspaceShell rerendering with a brand-new inline onMarkRead & updated project metadata.
+    rerender(
+      <TooltipProvider>
+        <ProjectChatView
+          project={makeProject({ localChannelId: "local-chan-1", unreadCount: 0 })}
+          client={client}
+          locale="en-US"
+          paused={false}
+          refreshSeq={0}
+          onMarkRead={onMarkRead2}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(screen.queryByTestId("chat-loading-state")).toBeNull();
+    expect(screen.getByTestId("project-msg-m-stable-1")).toBeVisible();
+    expect((screen.getByLabelText(T("projectChatPlaceholder")) as HTMLTextAreaElement).value).toBe(
+      "Unsent draft text",
+    );
+    expect(fake.find("GET", "/api/enterprise/projects/proj-alpha/messages")).toHaveLength(1);
+  });
+
+  it("hydrates cached messages immediately when remounting a visited project chat without flashing loading state", async () => {
+    const scope = "ent-cache-test-scope";
+    clearWorkspaceCacheForScope(scope);
+    let resolveSecondFetch: ((val: unknown) => void) | null = null;
+    let fetchCount = 0;
+
+    const fake = fakeEnterpriseApi({
+      "GET /api/enterprise/projects/proj-alpha/seats": seatsFixture,
+      "GET /api/enterprise/projects/proj-alpha/messages": () => {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          return {
+            projectId: "proj-alpha",
+            channelId: "hub-chan-1",
+            latestSequence: 1,
+            messages: [
+              {
+                messageId: "m-cached-1",
+                projectId: "proj-alpha",
+                sequence: 1,
+                senderKind: "HUMAN",
+                senderMemberId: "mem-alice",
+                senderDisplay: "Alice",
+                messageType: "text",
+                content: "Cached project message",
+                mentions: [],
+                createdAt: "2026-12-31T08:00:00Z",
+              },
+            ],
+          };
+        }
+        return new Promise((resolve) => {
+          resolveSecondFetch = resolve;
+        });
+      },
+    });
+    const client = createEnterpriseClient(fake.api)!;
+
+    const first = render(
+      <TooltipProvider>
+        <ProjectChatView
+          project={makeProject()}
+          client={client}
+          authScope={scope}
+          locale="en-US"
+          paused={false}
+          refreshSeq={0}
+        />
+      </TooltipProvider>,
+    );
+    expect(await screen.findByTestId("project-msg-m-cached-1")).toBeVisible();
+    first.unmount();
+
+    // Remounting (e.g. switching from a bot DM back to the project chat) shows cached messages
+    // immediately on the first frame even while the silent tail refresh is still pending.
+    render(
+      <TooltipProvider>
+        <ProjectChatView
+          project={makeProject()}
+          client={client}
+          authScope={scope}
+          locale="en-US"
+          paused={false}
+          refreshSeq={0}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.getByTestId("project-msg-m-cached-1")).toBeVisible();
+    expect(screen.queryByTestId("chat-loading-state")).toBeNull();
+
+    // Resolve the background refresh cleanly
+    act(() => {
+      resolveSecondFetch?.({
+        projectId: "proj-alpha",
+        channelId: "hub-chan-1",
+        latestSequence: 1,
+        messages: [],
+      });
+    });
+    await waitFor(() => expect(fetchCount).toBeGreaterThanOrEqual(2));
+
+    clearWorkspaceCacheForScope(scope);
   });
 });
 
