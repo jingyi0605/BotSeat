@@ -1,3 +1,4 @@
+import { useOptionalWorkspace } from "../../stores/workspace";
 import {
   useCallback,
   useEffect,
@@ -431,10 +432,18 @@ export function PluginsView({
     }
   }, [api, applyDingTalkStatus]);
 
+  const pluginEventSeq = useOptionalWorkspace()?.pluginEventSeq ?? 0;
+
   useEffect(() => {
     void reload();
     void loadCommunityPlugins();
   }, [reload, loadCommunityPlugins]);
+
+  useEffect(() => {
+    if (pluginEventSeq > 0) {
+      void reload();
+    }
+  }, [pluginEventSeq, reload]);
 
   /** Run a mutation with a busy marker, then refresh everything. */
   const mutate = async (

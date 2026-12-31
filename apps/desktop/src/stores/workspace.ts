@@ -69,6 +69,7 @@ export interface WorkspaceContextValue {
   clearedChannelSeq: Record<string, number>;
   routineEventSeq: number;
   goalEventSeq: number;
+  pluginEventSeq: number;
   enterpriseEventSeq: number;
   preferencesEventSeq: number;
   timeZoneEventSeq: number;
@@ -610,6 +611,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [channelEventSeq, setChannelEventSeq] = useState<Record<string, number>>({});
   const [clearedChannelSeq, setClearedChannelSeq] = useState<Record<string, number>>({});
   const [goalEventSeq, setGoalEventSeq] = useState(0);
+  const [pluginEventSeq, setPluginEventSeq] = useState(0);
   const [enterpriseEventSeq, setEnterpriseEventSeq] = useState(0);
   const [routineEventSeq, setRoutineEventSeq] = useState(0);
   const [preferencesEventSeq, setPreferencesEventSeq] = useState(0);
@@ -1415,6 +1417,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           )) {
             setPreferencesEventSeq((n) => n + 1);
           }
+          if (events.some(({ topic }) => topic === "plugin.installed" || topic === "plugin.uninstalled")) {
+            setPluginEventSeq((n) => n + 1);
+          }
           if (deletedSideChats.length > 0) {
             for (const { channelId } of deletedSideChats) {
               clearChatDraft(session.authScope, `channel:${channelId}`, { bridge });
@@ -1648,6 +1653,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       clearedChannelSeq,
       routineEventSeq,
       goalEventSeq,
+      pluginEventSeq,
       enterpriseEventSeq,
       preferencesEventSeq,
       timeZoneEventSeq,
@@ -1704,6 +1710,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       clearedChannelSeq,
       routineEventSeq,
       goalEventSeq,
+      pluginEventSeq,
       enterpriseEventSeq,
       preferencesEventSeq,
       timeZoneEventSeq,
