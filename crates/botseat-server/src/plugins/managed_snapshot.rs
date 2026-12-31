@@ -108,6 +108,19 @@ pub(crate) fn search(vendor: Vendor, query: &str, limit: usize) -> Vec<(String, 
         .collect()
 }
 
+/// First `limit` apps of one vendor for unfiltered browsing.
+pub(crate) fn list(vendor: Vendor, limit: usize) -> Vec<(String, String)> {
+    let entries = match vendor {
+        Vendor::Pipedream => &snapshot().pipedream,
+        Vendor::Composio => &snapshot().composio,
+    };
+    entries
+        .iter()
+        .take(limit)
+        .map(|e| (e.slug.clone(), e.name.clone()))
+        .collect()
+}
+
 /// Number of apps one vendor contributes to the online market.
 pub(crate) fn count(vendor: Vendor) -> usize {
     match vendor {

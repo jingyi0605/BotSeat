@@ -1,6 +1,7 @@
 //! Spec 010 HTTP routes, lifecycle services, OAuth 2.1 / Device Link, External Drafts,
 //! Bitwarden per-read approval gate, signed webhooks, and Requirement 9 Platform Leverage.
 
+pub mod bot_tools;
 pub mod connections;
 pub mod dingtalk;
 pub mod drafts_and_bitwarden;
