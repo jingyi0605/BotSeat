@@ -36,6 +36,7 @@ pub struct InternalToolTurnContext {
     pub subagent_type: Option<String>,
     pub is_silent_digest: bool,
     pub user_message_id: Option<Uuid>,
+    pub project_id: Option<String>,
 }
 
 impl InternalToolTurnContext {
@@ -605,11 +606,37 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
             contract_tool("InstallEnterpriseSkill", "enterprise", false, false),
             contract_tool("InvokeEnterpriseTemplate", "enterprise", false, false),
         ];
+        if is_primary {
+            ent_tools.push(contract_tool(
+                "ListProjectSeats",
+                "enterprise",
+                false,
+                false,
+            ));
+            ent_tools.push(contract_tool(
+                "AssignProjectTask",
+                "enterprise",
+                false,
+                false,
+            ));
+            ent_tools.push(contract_tool(
+                "SubmitProjectDeliverable",
+                "enterprise",
+                false,
+                false,
+            ));
+            ent_tools.push(contract_tool(
+                "ReviewProjectDeliverable",
+                "enterprise",
+                false,
+                false,
+            ));
+        }
         ent_tools.sort_by(|a, b| a.name.cmp(&b.name));
         lazy_categories.push(InternalToolCategory {
             id: "enterprise",
             description:
-                "Enterprise Hub-governed role templates, workflow templates, and enterprise skills."
+                "Enterprise Hub-governed role templates, workflow templates, enterprise skills, and primary-bot project collaboration."
                     .to_owned(),
             tools: ent_tools,
         });
@@ -1061,6 +1088,7 @@ impl InternalToolsHttpClient {
             "isSubagent": ctx.is_subagent,
             "subagentType": ctx.subagent_type,
             "isCoordinatedAssignedTurn": ctx.group_mode == Some(GroupMode::Coordinated),
+            "projectId": ctx.project_id,
             "arguments": effective_args,
         }));
         if let Some(tok) = self
@@ -1778,6 +1806,7 @@ mod tests {
             subagent_type: None,
             is_silent_digest: false,
             user_message_id: None,
+            project_id: None,
         }
     }
 
@@ -1985,6 +2014,7 @@ mod os_sandbox_prompt_tests {
             subagent_type: None,
             is_silent_digest: false,
             user_message_id: None,
+            project_id: None,
         };
         let frozen = ctx.to_frozen_tool_plan_with_caps(true, false, false, true);
         assert!(frozen.has_sandbox);
@@ -2041,6 +2071,7 @@ mod os_sandbox_prompt_tests {
             subagent_type: None,
             is_silent_digest: false,
             user_message_id: None,
+            project_id: None,
         };
         let no_transfer_frozen = ctx.to_frozen_tool_plan_with_task_config_and_transfers(
             true,
@@ -2231,6 +2262,7 @@ mod os_sandbox_prompt_tests {
             subagent_type: None,
             is_silent_digest: false,
             user_message_id: None,
+            project_id: None,
         };
         let routine_ctx = base_ctx("routine");
 

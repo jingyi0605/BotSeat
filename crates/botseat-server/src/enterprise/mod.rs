@@ -7,6 +7,7 @@ pub mod handover_routes;
 pub mod hub_client;
 pub mod ownership_guard;
 pub mod plugin_routes;
+pub mod project_routes;
 pub mod template_routes;
 
 use std::sync::Arc;
@@ -163,6 +164,31 @@ pub fn mount_enterprise_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/internal/enterprise/collab/revocations",
             post(collab_routes::internal_handle_revocation),
+        )
+        // Project Space Primary-Bot Cross-Instance Group Chat (`Hub Spec 014` §3.3.5)
+        .route(
+            "/api/enterprise/projects",
+            get(project_routes::list_enterprise_projects),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/seats",
+            get(project_routes::list_project_seats),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/seats/{seat_id}/authorization",
+            post(project_routes::authorize_project_seat),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/messages",
+            get(project_routes::get_project_messages).post(project_routes::post_project_message),
+        )
+        .route(
+            "/api/enterprise/projects/{id}/deliveries/{delivery_id}/review",
+            post(project_routes::review_project_deliverable_as_owner),
+        )
+        .route(
+            "/api/internal/enterprise/projects/{id}/relay-reply",
+            post(project_routes::internal_relay_project_reply),
         )
         // Receiving employee handover progress (Spec 011.1, read-only)
         .route(

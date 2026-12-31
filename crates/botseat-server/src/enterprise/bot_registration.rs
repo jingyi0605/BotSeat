@@ -46,7 +46,12 @@ pub async fn create_and_register_enterprise_bot(
         )
         .await
     {
-        Ok(_) => Ok((created, dm_channel_id, true)),
+        Ok(_) => {
+            if created.is_primary {
+                crate::enterprise::project_routes::report_primary_bot_to_hub(state, &created).await;
+            }
+            Ok((created, dm_channel_id, true))
+        }
         Err((true, transient_err)) => {
             let ent_id = state
                 .config
@@ -91,6 +96,9 @@ pub async fn create_and_register_enterprise_bot(
             {
                 let _ = rollback_unregistered_bot(state, created.id, dm_channel_id).await;
                 return Err(db_err.into());
+            }
+            if created.is_primary {
+                crate::enterprise::project_routes::report_primary_bot_to_hub(state, &created).await;
             }
             Ok((created, dm_channel_id, false))
         }

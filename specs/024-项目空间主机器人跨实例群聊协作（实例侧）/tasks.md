@@ -57,8 +57,8 @@
 
 ## 阶段 2：实例侧与桌面端实现（对应 Hub Spec 014 任务 4.1 ～ 4.6）
 
-- [ ] 2.1 `ProjectChatBridge`：Hub 项目群 ↔ 本地频道（对应 Hub Spec 014 任务 4.1）
-  - 状态：TODO
+- [x] 2.1 `ProjectChatBridge`：Hub 项目群 ↔ 本地频道（对应 Hub Spec 014 任务 4.1）
+  - 状态：DONE
   - 这一步到底做什么：处理 `project.*` 入站事件，建立/更新本地 `enterprise_channel` 项目群频道（唯一本地成员为主机器人），按 `hubMessageId` 去重写入、按序号推进游标并支持断档补拉；仅被显式 `@` 且非自身消息时为主机器人入队回合；主机器人回复与真人发言转发至 Hub。
   - 做完你能看到什么：Hub 项目群消息实时同步到员工实例，主机器人只在被 `@` 时回应。
   - 先依赖什么：1.1、Hub Spec 014 阶段 2 完成
@@ -79,8 +79,8 @@
   - 对应需求：`requirements.md` 需求 2 / 验收 2.1 ～ 2.3；非功能需求 2 / 验收 2.1
   - 对应设计：`design.md` §2.3.2、§6.2
 
-- [ ] 2.2 主机器人项目群工具（Tier 3）与实例内协调引导（对应 Hub Spec 014 任务 4.2）
-  - 状态：TODO
+- [x] 2.2 主机器人项目群工具（Tier 3）与实例内协调引导（对应 Hub Spec 014 任务 4.2）
+  - 状态：DONE
   - 这一步到底做什么：在 `tool_contracts.json` 新增默认 Tier 3 的 `ListProjectSeats`、`AssignProjectTask`、`SubmitProjectDeliverable`、`ReviewProjectDeliverable`，实现仅主机器人可调用的服务端路由；在静态托管技能中加入实例内协调与 5 轮收敛引导；当 `pairRound.final == true` 时在回合尾部附静态提示（不进 Layer 0/1）。
   - 做完你能看到什么：主机器人可在项目群派单、交付、验收，非主机器人调用返回 `primary_bot_required`。
   - 先依赖什么：2.1
@@ -101,8 +101,8 @@
   - 对应需求：`requirements.md` 需求 3 / 验收 3.1 ～ 3.3；非功能需求 1 / 验收 1.2
   - 对应设计：`design.md` §2.2、§6.2
 
-- [ ] 2.3 项目上下文传递、用量头与主机器人变更上报（对应 Hub Spec 014 任务 4.3）
-  - 状态：TODO
+- [x] 2.3 项目上下文传递、用量头与主机器人变更上报（对应 Hub Spec 014 任务 4.3）
+  - 状态：DONE
   - 这一步到底做什么：项目群回合及派生实例内子任务传递 `projectId`，模型网关请求附带 `x-botseat-project-id` 与 `x-botseat-bot-id`；主机器人变更时调用 `PUT /api/v1/internal/instances/{instanceId}/primary-bot`。
   - 做完你能看到什么：项目内模型调用准确归集到 Hub 项目用量并受项目预算约束，主机器人更换后席位回到待授权。
   - 先依赖什么：2.1

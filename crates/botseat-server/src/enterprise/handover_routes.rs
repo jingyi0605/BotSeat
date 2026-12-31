@@ -265,6 +265,9 @@ pub async fn post_activate(
     }
     let repo = Spec011HandoverRepo::new(state.pool.clone());
     let bot = repo.activate_staged(&req.authority_receipt).await?;
+    if bot.is_primary {
+        crate::enterprise::project_routes::report_primary_bot_to_hub(&state, &bot).await;
+    }
     state.wakeup.notify();
 
     Ok(Json(json!({
@@ -300,6 +303,9 @@ pub async fn post_reconcile_timeout(
     match receipt.status.as_str() {
         "committed" => {
             let bot = repo.activate_staged(&receipt).await?;
+            if bot.is_primary {
+                crate::enterprise::project_routes::report_primary_bot_to_hub(&state, &bot).await;
+            }
             state.wakeup.notify();
             Ok(Json(json!({
                 "action": "activated",

@@ -3503,6 +3503,7 @@ impl DbPluginToolBridge {
                     },
                     is_silent_digest: false,
                     user_message_id: None,
+                    project_id: None,
                 },
                 None => crate::spec005::internal_tool_bridge::InternalToolTurnContext {
                     bot_id,
@@ -3526,6 +3527,7 @@ impl DbPluginToolBridge {
                     },
                     is_silent_digest: false,
                     user_message_id: None,
+                    project_id: None,
                 },
             };
             let out = client

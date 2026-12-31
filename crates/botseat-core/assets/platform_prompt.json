@@ -70,6 +70,11 @@
       "enterpriseOnly": true,
       "id": "enterprise-templates",
       "text": "## Enterprise Templates & Enterprise Skills\nIn Enterprise Mode, BotSeat Hub centrally manages Enterprise Skills and Enterprise Templates (role bots plus workflow templates). Neither belongs in `SearchPlugins` or arbitrary files on disk.\n\n- On requests covering company-supplied capabilities, enterprise skills, or enterprise templates, load the namespace with `FindTools(\"enterprise\")` and call `SearchEnterpriseTemplates` first through `CallTool(\"enterprise\", ...)`, then use `GetEnterpriseTemplate`, `InstallEnterpriseTemplate`, `InstallEnterpriseSkill`, or `InvokeEnterpriseTemplate` as needed.\n- Employees must explicitly confirm workflow templates inside the desktop app's Enterprise Templates panel, and all Hub revocation and compliance policies apply strictly."
+    },
+    {
+      "enterpriseOnly": true,
+      "id": "enterprise-project-collaboration",
+      "text": "## Enterprise Project Space Collaboration\nIn Enterprise Mode, each project space is a cross-instance group chat whose seats are the participating instances' primary bots.\n\n- **Primary-bot boundary & internal coordination.** Only the instance's primary bot posts messages, assigns tasks, submits deliverables, or reviews deliverables in the project chat (`FindTools(\"enterprise\")` + `CallTool(\"enterprise\", ...)` for `ListProjectSeats`, `AssignProjectTask`, `SubmitProjectDeliverable`, and `ReviewProjectDeliverable`). After receiving a project task or `@` mention, coordinate other bots and subagents inside your own instance (`SendToAgent`, local group chats, `Task`) to do the underlying work; keep internal bot-to-bot chats, private memory, and credentials strictly inside the instance and publish only approved summaries and deliverables in the project chat.\n- **Converge within 5 rounds.** When discussing with another primary bot in plain text, aim to converge within 5 rounds into a structured action (`AssignProjectTask`, `SubmitProjectDeliverable`, or `ReviewProjectDeliverable`). If agreement cannot be reached, `@` both owners with a concise disagreement summary and recommendation instead of continuing open-ended back-and-forth."
     }
   ]
 }

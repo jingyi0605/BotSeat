@@ -192,6 +192,8 @@ pub struct InternalToolCallRequest {
     #[serde(default)]
     pub user_message_id: Option<Uuid>,
     #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
     pub arguments: Value,
 }
 
@@ -3826,6 +3828,17 @@ pub async fn post_internal_tool_call(
                     "fromBotId": bot.id,
                     "priority": priority,
                 });
+                let resolved_send_project_id = resolve_effective_project_id(
+                    &state.pool,
+                    req.project_id.as_deref(),
+                    effective_channel_id,
+                )
+                .await;
+                if let Some(ref pid) = resolved_send_project_id
+                    && let Some(obj) = msg_meta.as_object_mut()
+                {
+                    obj.insert("projectId".to_owned(), json!(pid));
+                }
                 if !workspace_refs.is_empty()
                     && let Some(obj) = msg_meta.as_object_mut()
                 {
@@ -3914,9 +3927,15 @@ pub async fn post_internal_tool_call(
                 )
                 .await?;
             if target_id != bot.id {
+                let resolved_a2a_project_id = resolve_effective_project_id(
+                    &state.pool,
+                    req.project_id.as_deref(),
+                    effective_channel_id,
+                )
+                .await;
                 let is_a2a_reply_hop = effective_origin.as_deref() == Some("a2a")
                     && (effective_channel_id.is_none() || effective_channel_id == Some(ch_id));
-                let mut wake_job = if is_a2a_reply_hop {
+                let mut wake_payload = if is_a2a_reply_hop {
                     let origin_channel_id: Option<Uuid> = sqlx::query_scalar(
                         r#"
                         SELECT payload->>'originChannelId'
@@ -3934,38 +3953,38 @@ pub async fn post_internal_tool_call(
                     .ok()
                     .flatten()
                     .and_then(|s: String| Uuid::parse_str(&s).ok());
-                    EnqueueJob::new(
-                        JobQueueName::BotWake,
-                        json!({
-                            "kind": "agent_dm_reply",
-                            "botId": target_id,
-                            "channelId": origin_channel_id,
-                            "originChannelId": origin_channel_id,
-                            "agentChannelId": ch_id,
-                            "messageId": msg_id,
-                            "fromBotId": bot.id,
-                            "fromBotName": bot.name,
-                            "content": content,
-                            "workspaceRefs": workspace_refs,
-                        }),
-                    )
+                    json!({
+                        "kind": "agent_dm_reply",
+                        "botId": target_id,
+                        "channelId": origin_channel_id,
+                        "originChannelId": origin_channel_id,
+                        "agentChannelId": ch_id,
+                        "messageId": msg_id,
+                        "fromBotId": bot.id,
+                        "fromBotName": bot.name,
+                        "content": content,
+                        "workspaceRefs": workspace_refs,
+                    })
                 } else {
-                    EnqueueJob::new(
-                        JobQueueName::BotWake,
-                        json!({
-                            "kind": "agent_dm_message",
-                            "botId": target_id,
-                            "channelId": ch_id,
-                            "messageId": msg_id,
-                            "fromBotId": bot.id,
-                            "fromBotName": bot.name,
-                            "originChannelId": effective_channel_id,
-                            "content": content,
-                            "workspaceRefs": workspace_refs,
-                            "priority": priority,
-                        }),
-                    )
+                    json!({
+                        "kind": "agent_dm_message",
+                        "botId": target_id,
+                        "channelId": ch_id,
+                        "messageId": msg_id,
+                        "fromBotId": bot.id,
+                        "fromBotName": bot.name,
+                        "originChannelId": effective_channel_id,
+                        "content": content,
+                        "workspaceRefs": workspace_refs,
+                        "priority": priority,
+                    })
                 };
+                if let Some(ref pid) = resolved_a2a_project_id
+                    && let Some(obj) = wake_payload.as_object_mut()
+                {
+                    obj.insert("projectId".to_owned(), json!(pid));
+                }
+                let mut wake_job = EnqueueJob::new(JobQueueName::BotWake, wake_payload);
                 wake_job.dedupe_key = Some(format!(
                     "{}:{msg_id}",
                     if is_a2a_reply_hop {
@@ -9320,11 +9339,455 @@ pub async fn post_internal_tool_call(
             })))
         }
 
+        // --------------------------------------------------------------------
+        // Enterprise Project Space Primary-Bot Collaboration (`Hub Spec 014`)
+        // (`ListProjectSeats`, `AssignProjectTask`, `SubmitProjectDeliverable`,
+        //  `ReviewProjectDeliverable` — Tier 3 `enterprise` namespace, primary bot only)
+        // --------------------------------------------------------------------
+        "ListProjectSeats" => {
+            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_collab_disabled",
+                    "Enterprise project collaboration tools are only available in enterprise spaces",
+                ));
+            }
+            if !bot.is_primary {
+                return Err(ApiError::forbidden(
+                    botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED,
+                    "Only the instance's primary bot may invoke ListProjectSeats",
+                ));
+            }
+            let arg_pid = req
+                .arguments
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let project_id = match arg_pid {
+                Some(p) => p.to_owned(),
+                None => resolve_effective_project_id(
+                    &state.pool,
+                    req.project_id.as_deref(),
+                    effective_channel_id,
+                )
+                .await
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_project_id",
+                        "ListProjectSeats requires 'projectId'",
+                    )
+                })?,
+            };
+            let path = botseat_hub_protocol::paths::hub::project_seats(&project_id);
+            let resp = state
+                .enterprise
+                .hub_client
+                .get_project_json_as_primary_bot(
+                    &state.config,
+                    &bot.owner_user_id,
+                    &bot.id.to_string(),
+                    &path,
+                )
+                .await?;
+            Ok(Json(json!({
+                "ok": true,
+                "projectId": project_id,
+                "seats": resp.get("seats").cloned().unwrap_or_else(|| json!([])),
+            })))
+        }
+
+        "AssignProjectTask" => {
+            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_collab_disabled",
+                    "Enterprise project collaboration tools are only available in enterprise spaces",
+                ));
+            }
+            if !bot.is_primary {
+                return Err(ApiError::forbidden(
+                    botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED,
+                    "Only the instance's primary bot may invoke AssignProjectTask",
+                ));
+            }
+            let arg_pid = req
+                .arguments
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let project_id = match arg_pid {
+                Some(p) => p.to_owned(),
+                None => resolve_effective_project_id(
+                    &state.pool,
+                    req.project_id.as_deref(),
+                    effective_channel_id,
+                )
+                .await
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_project_id",
+                        "AssignProjectTask requires 'projectId'",
+                    )
+                })?,
+            };
+            let title = req
+                .arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("missing_title", "AssignProjectTask requires 'title'")
+                })?
+                .to_owned();
+            let instructions = req
+                .arguments
+                .get("instructions")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_instructions",
+                        "AssignProjectTask requires 'instructions'",
+                    )
+                })?
+                .to_owned();
+            let target_seat_id = req
+                .arguments
+                .get("targetSeatId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let target_handle = req
+                .arguments
+                .get("targetHandle")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if target_seat_id.is_none() && target_handle.is_none() {
+                return Err(ApiError::bad_request(
+                    "missing_target_seat",
+                    "AssignProjectTask requires 'targetSeatId' or 'targetHandle'",
+                ));
+            }
+            let risk_level = req
+                .arguments
+                .get("riskLevel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let acceptance_criteria: Vec<String> = req
+                .arguments
+                .get("acceptanceCriteria")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let idempotency_key = req
+                .arguments
+                .get("idempotencyKey")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("ptask-{}", new_uuid_v7()));
+
+            let hub_req = botseat_hub_protocol::project::AssignProjectTaskRequest {
+                idempotency_key: idempotency_key.clone(),
+                target_seat_id,
+                target_handle,
+                title,
+                instructions,
+                risk_level,
+                acceptance_criteria,
+            };
+            let body = serde_json::to_value(&hub_req).unwrap_or_else(|_| json!({}));
+            let path = botseat_hub_protocol::paths::hub::project_tasks(&project_id);
+            let resp = state
+                .enterprise
+                .hub_client
+                .post_project_json_as_primary_bot(
+                    &state.config,
+                    &bot.owner_user_id,
+                    &bot.id.to_string(),
+                    &path,
+                    &body,
+                    Some(&idempotency_key),
+                )
+                .await?;
+            Ok(Json(json!({
+                "ok": true,
+                "projectId": project_id,
+                "delegation": resp.get("delegation").cloned().unwrap_or(Value::Null),
+                "message": resp.get("message").cloned().unwrap_or(Value::Null),
+                "created": resp.get("created").and_then(Value::as_bool).unwrap_or(true),
+            })))
+        }
+
+        "SubmitProjectDeliverable" => {
+            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_collab_disabled",
+                    "Enterprise project collaboration tools are only available in enterprise spaces",
+                ));
+            }
+            if !bot.is_primary {
+                return Err(ApiError::forbidden(
+                    botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED,
+                    "Only the instance's primary bot may invoke SubmitProjectDeliverable",
+                ));
+            }
+            let arg_pid = req
+                .arguments
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let project_id = match arg_pid {
+                Some(p) => p.to_owned(),
+                None => resolve_effective_project_id(
+                    &state.pool,
+                    req.project_id.as_deref(),
+                    effective_channel_id,
+                )
+                .await
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_project_id",
+                        "SubmitProjectDeliverable requires 'projectId'",
+                    )
+                })?,
+            };
+            let delegation_id = req
+                .arguments
+                .get("delegationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_delegation_id",
+                        "SubmitProjectDeliverable requires 'delegationId'",
+                    )
+                })?;
+            let summary = req
+                .arguments
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_summary",
+                        "SubmitProjectDeliverable requires 'summary'",
+                    )
+                })?
+                .to_owned();
+            let evidence_refs: Vec<botseat_hub_protocol::project::ProjectEvidenceRef> = req
+                .arguments
+                .get("evidenceRefs")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| {
+                    ApiError::bad_request(
+                        "invalid_evidence_refs",
+                        format!("Invalid evidenceRefs payload: {e}"),
+                    )
+                })?
+                .unwrap_or_default();
+            let idempotency_key = req
+                .arguments
+                .get("idempotencyKey")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("pdeliv-{}", new_uuid_v7()));
+
+            let hub_req = botseat_hub_protocol::project::SubmitProjectDeliverableRequest {
+                idempotency_key: idempotency_key.clone(),
+                summary,
+                evidence_refs,
+            };
+            let body = serde_json::to_value(&hub_req).unwrap_or_else(|_| json!({}));
+            let path = botseat_hub_protocol::paths::hub::project_task_deliveries(
+                &project_id,
+                delegation_id,
+            );
+            let resp = state
+                .enterprise
+                .hub_client
+                .post_project_json_as_primary_bot(
+                    &state.config,
+                    &bot.owner_user_id,
+                    &bot.id.to_string(),
+                    &path,
+                    &body,
+                    Some(&idempotency_key),
+                )
+                .await?;
+            Ok(Json(json!({
+                "ok": true,
+                "projectId": project_id,
+                "delegation": resp.get("delegation").cloned().unwrap_or(Value::Null),
+                "delivery": resp.get("delivery").cloned().unwrap_or(Value::Null),
+                "message": resp.get("message").cloned().unwrap_or(Value::Null),
+                "idempotentReplay": resp.get("idempotentReplay").and_then(Value::as_bool).unwrap_or(false),
+            })))
+        }
+
+        "ReviewProjectDeliverable" => {
+            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_collab_disabled",
+                    "Enterprise project collaboration tools are only available in enterprise spaces",
+                ));
+            }
+            if !bot.is_primary {
+                return Err(ApiError::forbidden(
+                    botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED,
+                    "Only the instance's primary bot may invoke ReviewProjectDeliverable",
+                ));
+            }
+            let arg_pid = req
+                .arguments
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let project_id = match arg_pid {
+                Some(p) => p.to_owned(),
+                None => resolve_effective_project_id(
+                    &state.pool,
+                    req.project_id.as_deref(),
+                    effective_channel_id,
+                )
+                .await
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_project_id",
+                        "ReviewProjectDeliverable requires 'projectId'",
+                    )
+                })?,
+            };
+            let delivery_id = req
+                .arguments
+                .get("deliveryId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_delivery_id",
+                        "ReviewProjectDeliverable requires 'deliveryId'",
+                    )
+                })?;
+            let decision_raw = req
+                .arguments
+                .get("decision")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            let decision = match decision_raw.to_ascii_lowercase().as_str() {
+                "accept" => botseat_hub_protocol::project::ProjectDeliverableReviewDecision::Accept,
+                "rework" => botseat_hub_protocol::project::ProjectDeliverableReviewDecision::Rework,
+                "reject" => botseat_hub_protocol::project::ProjectDeliverableReviewDecision::Reject,
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "invalid_decision",
+                        "ReviewProjectDeliverable 'decision' must be 'accept', 'rework', or 'reject'",
+                    ));
+                }
+            };
+            let comment = req
+                .arguments
+                .get("comment")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let expected_lock_version = req
+                .arguments
+                .get("expectedLockVersion")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok());
+
+            let hub_req = botseat_hub_protocol::project::ReviewProjectDeliverableRequest {
+                decision,
+                comment,
+                expected_lock_version,
+            };
+            let body = serde_json::to_value(&hub_req).unwrap_or_else(|_| json!({}));
+            let path =
+                botseat_hub_protocol::paths::hub::project_delivery_review(&project_id, delivery_id);
+            let resp = state
+                .enterprise
+                .hub_client
+                .post_project_json_as_primary_bot(
+                    &state.config,
+                    &bot.owner_user_id,
+                    &bot.id.to_string(),
+                    &path,
+                    &body,
+                    None,
+                )
+                .await?;
+            Ok(Json(json!({
+                "ok": true,
+                "projectId": project_id,
+                "delegation": resp.get("delegation").cloned().unwrap_or(Value::Null),
+                "delivery": resp.get("delivery").cloned().unwrap_or(Value::Null),
+                "reworkRequiresReapproval": resp.get("reworkRequiresReapproval").and_then(Value::as_bool).unwrap_or(false),
+            })))
+        }
+
         other => Err(ApiError::not_found(
             "tool_not_found",
             format!("Unknown or unsupported internal tool '{other}'"),
         )),
     }
+}
+
+async fn resolve_effective_project_id(
+    pool: &PgPool,
+    explicit_project_id: Option<&str>,
+    channel_id: Option<Uuid>,
+) -> Option<String> {
+    if let Some(pid) = explicit_project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(pid.to_owned());
+    }
+    let cid = channel_id?;
+    if let Ok(Some(Some(pid))) = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT project_id FROM enterprise_channel_bindings WHERE channel_id = $1 LIMIT 1",
+    )
+    .bind(cid)
+    .fetch_optional(pool)
+    .await
+        && !pid.trim().is_empty()
+    {
+        return Some(pid);
+    }
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT metadata->>'projectId' FROM channels WHERE id = $1 LIMIT 1",
+    )
+    .bind(cid)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .flatten()
+    .filter(|s| !s.trim().is_empty())
 }
 
 fn slice_chars_paginated(

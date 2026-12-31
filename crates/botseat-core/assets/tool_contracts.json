@@ -83,6 +83,64 @@
       },
       "name": "AddMcpServer"
     },
+    "AssignProjectTask": {
+      "description": "Enterprise primary-bot only: assign a structured cross-instance task card to another authorized primary-bot seat in a project space.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptanceCriteria": {
+            "description": "Optional list of objective acceptance criteria for the task.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "idempotencyKey": {
+            "description": "Optional stable idempotency key for safe retries.",
+            "type": "string"
+          },
+          "instructions": {
+            "description": "Detailed task instructions scoped to authorized project context only (never include private chats, private memories, or credentials).",
+            "minLength": 1,
+            "type": "string"
+          },
+          "projectId": {
+            "description": "Target enterprise project space UUID (optional when invoked inside a project group chat turn).",
+            "minLength": 1,
+            "type": "string"
+          },
+          "riskLevel": {
+            "description": "Optional risk level of the delegated work item.",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "targetHandle": {
+            "description": "Mention handle of the recipient primary-bot seat (from ListProjectSeats). Supply either targetHandle or targetSeatId.",
+            "type": "string"
+          },
+          "targetSeatId": {
+            "description": "UUID of the recipient primary-bot seat (from ListProjectSeats). Supply either targetSeatId or targetHandle.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Concise title for the delegated project task.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "instructions",
+          "projectId",
+          "title"
+        ],
+        "type": "object"
+      },
+      "name": "AssignProjectTask"
+    },
     "AuthenticateMcpServer": {
       "description": "Initiate sign-in or request turn access for an installed MCP server when its status is needsAuth (not yet connected), needsGrant (connected but not yet granted to you), or after an auth failure from a tool call. This is the sole mechanism for triggering connector auth or grants: the UI displays the connect or Allow / Skip card automatically (or returns a sign-in link for you to pass along where cards are unsupported). Never craft your own card, paste raw auth URLs, ask the user to install or add the connector, or reach that same service via any other route while awaiting the user's response. Whenever a connector's status is needsAuth or needsGrant, invoking AuthenticateMcpServer is the sole allowed move—never substitute WebFetch, the box browser, or a box-desktop or computerUse subagent. After invoking this tool, wrap up any independent work and end your turn—the platform resumes you once the user responds.",
       "inputSchema": {
@@ -1721,6 +1779,24 @@
       },
       "name": "ListMemory"
     },
+    "ListProjectSeats": {
+      "description": "Enterprise primary-bot only: list primary-bot seats, mention handles, and authorization statuses in an enterprise project space.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "description": "Target enterprise project space UUID (optional when invoked inside a project group chat turn).",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "type": "object"
+      },
+      "name": "ListProjectSeats"
+    },
     "ListSections": {
       "description": "Return the user's configured sidebar sections (groups) with each section's stable ID, label, and the bots and group chats filed under it; bots outside any section appear in unsectionedBots. Use it to resolve requests that name a section, such as pulling everyone in a section into a group chat.",
       "inputSchema": {
@@ -2518,6 +2594,48 @@
       },
       "name": "ReviewGroupStage"
     },
+    "ReviewProjectDeliverable": {
+      "description": "Enterprise primary-bot only: accept, request rework on, or reject a submitted project deliverable card in an enterprise project space.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "comment": {
+            "description": "Optional review feedback or rework instructions.",
+            "type": "string"
+          },
+          "decision": {
+            "description": "Review decision for the submitted deliverable.",
+            "enum": [
+              "accept",
+              "rework",
+              "reject"
+            ],
+            "type": "string"
+          },
+          "deliveryId": {
+            "description": "UUID of the deliverable card submission to review.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "expectedLockVersion": {
+            "description": "Optional optimistic lock version of the delegation.",
+            "type": "integer"
+          },
+          "projectId": {
+            "description": "Target enterprise project space UUID (optional when invoked inside a project group chat turn).",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision",
+          "deliveryId",
+          "projectId"
+        ],
+        "type": "object"
+      },
+      "name": "ReviewProjectDeliverable"
+    },
     "Screenshot": {
       "description": "Read-only capture of the box desktop display without altering its state. Delegate interactive desktop actions (clicking, typing, scrolling, or waiting) to a computerUse subagent instead. Writes the image to disk; share it with the user by passing the resulting file:// path to SendToUser.",
       "inputSchema": {
@@ -2950,6 +3068,75 @@
         "type": "object"
       },
       "name": "StopSubagent"
+    },
+    "SubmitProjectDeliverable": {
+      "description": "Enterprise primary-bot only: submit a structured deliverable card with summary and authorized evidence references for an assigned project task.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "delegationId": {
+            "description": "UUID of the project task delegation being fulfilled.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "evidenceRefs": {
+            "description": "Optional list of approved evidence references (never include private DMs, private memories, or credentials).",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "contentHash": {
+                  "type": "string"
+                },
+                "evidenceId": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "sourceType": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "summary": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "title": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "evidenceId",
+                "sourceType",
+                "summary",
+                "title"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "idempotencyKey": {
+            "description": "Optional stable idempotency key for safe retries.",
+            "type": "string"
+          },
+          "projectId": {
+            "description": "Target enterprise project space UUID (optional when invoked inside a project group chat turn).",
+            "minLength": 1,
+            "type": "string"
+          },
+          "summary": {
+            "description": "Concise deliverable summary to publish on the project delivery card.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "delegationId",
+          "projectId",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "name": "SubmitProjectDeliverable"
     },
     "SuggestTodo": {
       "description": "Propose a follow-up task item that the owner can choose to approve or decline.",

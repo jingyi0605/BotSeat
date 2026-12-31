@@ -1292,22 +1292,56 @@ pub async fn flush_collab_outbox(
     let mut failed = 0usize;
 
     for ev in pending {
-        let target_path = match ev.event_type.as_str() {
-            "handover.bot_register" => "/api/v1/internal/handovers/bots/register",
-            "revocation.abort_ack" => "/api/v1/collab/revocations/abort-ack",
-            _ => "/api/v1/collab/events",
+        let res = if ev.event_type == "project.primary_bot_report" {
+            let inst = ev
+                .payload
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| state.config.instance_id.clone())
+                .unwrap_or_default();
+            let req = botseat_hub_protocol::project::ReportPrimaryBotRequest {
+                primary_bot_id: ev
+                    .payload
+                    .get("primaryBotId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                ownership_epoch: ev
+                    .payload
+                    .get("ownershipEpoch")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(1),
+                bot_display_name: ev
+                    .payload
+                    .get("botDisplayName")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            };
+            state
+                .enterprise
+                .hub_client
+                .put_report_primary_bot(&state.config, &inst, &req)
+                .await
+        } else {
+            let target_path = match ev.event_type.as_str() {
+                "handover.bot_register" => "/api/v1/internal/handovers/bots/register",
+                "revocation.abort_ack" => "/api/v1/collab/revocations/abort-ack",
+                _ => "/api/v1/collab/events",
+            };
+            state
+                .enterprise
+                .hub_client
+                .post_collab_json(
+                    &state.config,
+                    &auth.user_id,
+                    target_path,
+                    &ev.payload,
+                    Some(&ev.dedupe_key),
+                )
+                .await
         };
-        let res = state
-            .enterprise
-            .hub_client
-            .post_collab_json(
-                &state.config,
-                &auth.user_id,
-                target_path,
-                &ev.payload,
-                Some(&ev.dedupe_key),
-            )
-            .await;
         match res {
             Ok(_) => {
                 repo.mark_collab_event_processed(ev.id).await?;
@@ -1590,11 +1624,10 @@ pub async fn internal_ingest_collab_events(
                     .await;
             }
             Some(kind) if kind.is_project_event() => {
-                tracing::debug!(
-                    hub_event_id = %item.hub_event_id,
-                    event_type = %item.event_type,
-                    "received project space collab event; instance-side handling deferred"
-                );
+                crate::enterprise::project_routes::handle_inbound_project_event(
+                    &state, &ent_id, kind, &item,
+                )
+                .await?;
             }
             Some(kind) => {
                 if let Some(hub_del_id) = extract_hub_delegation_id(&item) {

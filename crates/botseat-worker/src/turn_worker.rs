@@ -645,6 +645,7 @@ impl JobHandler for AgentTurnJobHandler {
                 voice_stream,
                 preview_publisher: None,
                 cache_hints: None,
+                project_id: None,
             })
         } else {
             // Honest retryable error until Spec 008 `LlmGateway` is mounted on the daemon.

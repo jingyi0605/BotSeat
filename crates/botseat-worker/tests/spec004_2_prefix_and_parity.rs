@@ -130,6 +130,7 @@ fn static_contract_parity_and_spec016_018_011_guards() {
         subagent_type: None,
         is_silent_digest: false,
         user_message_id: None,
+        project_id: None,
     };
     let personal_plan = build_internal_tool_plan(&personal_ctx);
     let direct_names: BTreeSet<&str> = personal_plan
@@ -185,6 +186,7 @@ fn static_contract_parity_and_spec016_018_011_guards() {
         subagent_type: None,
         is_silent_digest: false,
         user_message_id: None,
+        project_id: None,
     };
     let ent_plan = build_internal_tool_plan(&ent_ctx);
     let ent_all_tools = ent_plan.all_tools();

@@ -1,0 +1,1060 @@
+//! PG17 integration tests for Hub Spec 014 / Outer Spec 024 (Tasks 4.1, 4.2, 4.3):
+//! - `ProjectChatBridge` inbound `project.*` events, local `enterprise_channel` with primary-bot-only
+//!   membership, mention-only triggering, self-message suppression, Hub message ID dedupe, gap
+//!   backfill via `GET /api/v1/projects/{id}/messages?afterSequence=`, card status updates, and
+//!   Fail-Closed revoke/archive run cancellation
+//! - Primary-bot reply relay headers (`x-hub-internal-token`, `x-botseat-enterprise-id`,
+//!   `x-botseat-member-id`, `x-botseat-instance-id`, `x-botseat-bot-id`)
+//! - Local desktop endpoints (`GET /api/enterprise/projects`, seat authorization auto-filling primary
+//!   bot metadata, `GET/POST /api/enterprise/projects/{id}/messages` with human enterprise session)
+//! - Tier 3 enterprise project tools (`ListProjectSeats`, `AssignProjectTask`,
+//!   `SubmitProjectDeliverable`, `ReviewProjectDeliverable`) rejecting non-primary bots with
+//!   `primary_bot_required`
+//! - Primary-bot reporting to Hub `PUT /api/v1/internal/instances/{instanceId}/primary-bot`
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::extract::State as AxumState;
+use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
+use axum::routing::any;
+use axum::{Json, Router};
+use botseat_core::enums::{BotStatus, EnterpriseLifecycle, SpaceType};
+use botseat_core::ids::new_uuid_v7;
+use botseat_core::models::Bot;
+use botseat_core::{AuthMode, DbMode, ResolvedSpaceEnv, SandboxProviderKind, ServerKind};
+use botseat_db::Spec005BotRepo;
+use botseat_hub_protocol::headers::{
+    HEADER_BOT_ID, HEADER_ENTERPRISE_ID, HEADER_HUB_INTERNAL_TOKEN, HEADER_INSTANCE_ID,
+    HEADER_MEMBER_ID,
+};
+use botseat_server::ServerConfig;
+use chrono::Utc;
+use common::{ENTERPRISE_CAPS_HEADER, TestApp, response_json};
+use serde_json::{Value, json};
+use sqlx::Row;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+struct RecordedHubRequest {
+    method: String,
+    path: String,
+    query: Option<String>,
+    headers: BTreeMap<String, String>,
+    body: Value,
+}
+
+#[derive(Default)]
+struct MockHubState {
+    requests: Mutex<Vec<RecordedHubRequest>>,
+    backfill_messages: Mutex<Vec<Value>>,
+    seats_response: Mutex<Vec<Value>>,
+}
+
+async fn mock_hub_handler(
+    AxumState(state): AxumState<Arc<MockHubState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body_bytes: axum::body::Bytes,
+) -> (StatusCode, Json<Value>) {
+    let mut hdr_map = BTreeMap::new();
+    for (k, v) in &headers {
+        if let Ok(s) = v.to_str() {
+            hdr_map.insert(k.as_str().to_ascii_lowercase(), s.to_owned());
+        }
+    }
+    let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+    let path = uri.path().to_owned();
+    let query = uri.query().map(str::to_owned);
+    state.requests.lock().unwrap().push(RecordedHubRequest {
+        method: method.as_str().to_owned(),
+        path: path.clone(),
+        query: query.clone(),
+        headers: hdr_map.clone(),
+        body: body.clone(),
+    });
+
+    if method == Method::GET && path == "/api/v1/me/workspaces" {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "enterpriseId": "ent-spec024",
+                "enterpriseName": "Acme Corp",
+                "workspaces": [{
+                    "projectId": "proj-1",
+                    "enterpriseId": "ent-spec024",
+                    "name": "Alpha Project",
+                    "description": "Cross-instance group chat",
+                    "status": "ACTIVE",
+                    "visibilityScope": "PROJECT_MEMBERS",
+                    "chatChannelId": "hub-ch-proj-1",
+                    "participation": "member",
+                    "myRole": "MEMBER",
+                    "mySeats": [{
+                        "seatId": "seat-alice",
+                        "projectId": "proj-1",
+                        "instanceId": "inst-alpha",
+                        "ownerMemberId": "member-alice",
+                        "status": "PENDING_AUTHORIZATION"
+                    }],
+                    "pendingTaskCount": 1
+                }],
+                "projects": [{
+                    "projectId": "proj-1",
+                    "enterpriseId": "ent-spec024",
+                    "name": "Alpha Project",
+                    "description": "Cross-instance group chat",
+                    "status": "ACTIVE",
+                    "visibilityScope": "PROJECT_MEMBERS",
+                    "chatChannelId": "hub-ch-proj-1",
+                    "participation": "member",
+                    "myRole": "MEMBER",
+                    "mySeats": [{
+                        "seatId": "seat-alice",
+                        "projectId": "proj-1",
+                        "instanceId": "inst-alpha",
+                        "ownerMemberId": "member-alice",
+                        "status": "PENDING_AUTHORIZATION"
+                    }],
+                    "pendingTaskCount": 1
+                }]
+            })),
+        );
+    }
+
+    if method == Method::GET && path.ends_with("/seats") {
+        let seats = state.seats_response.lock().unwrap().clone();
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "projectId": "proj-1",
+                "seats": seats,
+            })),
+        );
+    }
+
+    if method == Method::POST && path.ends_with("/authorization") {
+        let action = body
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("authorize");
+        let status = if action == "revoke" {
+            "REVOKED"
+        } else {
+            "AUTHORIZED"
+        };
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "seat": {
+                    "seatId": "seat-alice",
+                    "projectId": "proj-1",
+                    "instanceId": "inst-alpha",
+                    "ownerMemberId": "member-alice",
+                    "primaryBotId": body.get("primaryBotId").cloned().unwrap_or(Value::Null),
+                    "ownershipEpoch": body.get("ownershipEpoch").cloned().unwrap_or(Value::Null),
+                    "botDisplayName": body.get("botDisplayName").cloned().unwrap_or(Value::Null),
+                    "mentionHandle": "Jarvis-Alice",
+                    "status": status
+                }
+            })),
+        );
+    }
+
+    if method == Method::GET && path.ends_with("/messages") {
+        let msgs = state.backfill_messages.lock().unwrap().clone();
+        let latest = msgs
+            .iter()
+            .filter_map(|m| m.get("sequence").and_then(Value::as_i64))
+            .max()
+            .unwrap_or(0);
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "projectId": "proj-1",
+                "channelId": "hub-ch-proj-1",
+                "afterSequence": 0,
+                "latestSequence": latest,
+                "messages": msgs
+            })),
+        );
+    }
+
+    if method == Method::POST && path.ends_with("/messages") {
+        let is_primary_bot = hdr_map.contains_key(HEADER_HUB_INTERNAL_TOKEN);
+        let sender_kind = if is_primary_bot {
+            "PRIMARY_BOT"
+        } else {
+            "HUMAN"
+        };
+        let msg_id = format!("hub-msg-{}", new_uuid_v7());
+        return (
+            StatusCode::CREATED,
+            Json(json!({
+                "created": true,
+                "message": {
+                    "messageId": msg_id,
+                    "projectId": "proj-1",
+                    "channelId": "hub-ch-proj-1",
+                    "sequence": 7,
+                    "senderKind": sender_kind,
+                    "senderMemberId": "member-alice",
+                    "senderSeatId": if is_primary_bot { json!("seat-alice") } else { Value::Null },
+                    "senderInstanceId": if is_primary_bot { json!("inst-alpha") } else { Value::Null },
+                    "senderBotId": hdr_map.get(HEADER_BOT_ID).cloned(),
+                    "senderDisplay": if is_primary_bot { "Jarvis" } else { "Alice" },
+                    "messageType": "text",
+                    "content": body.get("content").and_then(Value::as_str).unwrap_or(""),
+                    "mentions": body.get("mentions").cloned().unwrap_or_else(|| json!([])),
+                    "clientRequestId": body.get("clientRequestId").cloned().unwrap_or(Value::Null),
+                    "createdAt": Utc::now().to_rfc3339()
+                }
+            })),
+        );
+    }
+
+    if method == Method::POST && path.ends_with("/tasks") {
+        return (
+            StatusCode::CREATED,
+            Json(json!({
+                "created": true,
+                "delegation": { "delegationId": "del-1", "status": "pending_acceptance" },
+                "message": { "messageId": "hub-task-msg-1", "messageType": "task_card" }
+            })),
+        );
+    }
+
+    if method == Method::POST && path.ends_with("/deliveries") {
+        return (
+            StatusCode::CREATED,
+            Json(json!({
+                "idempotentReplay": false,
+                "delegation": { "delegationId": "del-1", "status": "delivered" },
+                "delivery": { "deliveryId": "dlv-1", "deliveryVersion": 1 },
+                "message": { "messageId": "hub-dlv-msg-1", "messageType": "delivery_card" }
+            })),
+        );
+    }
+
+    if method == Method::POST && path.ends_with("/review") {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "delegation": { "delegationId": "del-1", "status": "verified_accepted" },
+                "delivery": { "deliveryId": "dlv-1", "reviewStatus": "accepted" },
+                "reworkRequiresReapproval": false
+            })),
+        );
+    }
+
+    if method == Method::PUT && path.ends_with("/primary-bot") {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "instanceId": "inst-alpha",
+                "primaryBotId": body.get("primaryBotId").cloned().unwrap_or(Value::Null),
+                "resetSeatIds": [],
+                "pausedDelegationIds": []
+            })),
+        );
+    }
+
+    if method == Method::POST && path == "/api/v1/internal/handovers/bots/register" {
+        return (StatusCode::OK, Json(json!({ "registered": true })));
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": { "code": "not_found", "message": path } })),
+    )
+}
+
+async fn start_mock_hub() -> (String, Arc<MockHubState>, tokio::task::JoinHandle<()>) {
+    let state = Arc::new(MockHubState::default());
+    let router = Router::new()
+        .fallback(any(mock_hub_handler))
+        .with_state(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hub");
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), state, handle)
+}
+
+async fn new_enterprise_app_with_hub(hub_url: String) -> (TestApp, String) {
+    let tmp = TempDir::new().expect("create temp dir");
+    let mut cfg = ServerConfig::for_tests(tmp.path().to_path_buf());
+    cfg.space_env = ResolvedSpaceEnv {
+        server_kind: ServerKind::EnterpriseEmployeeInstance,
+        space_type: SpaceType::Enterprise,
+        db_mode: DbMode::External,
+        database_url: None,
+        auth_mode: AuthMode::Required,
+        sandbox_provider: SandboxProviderKind::Docker,
+        enterprise_id: Some("ent-spec024".to_owned()),
+        enterprise_name: Some("Acme Corp".to_owned()),
+        hub_url: Some(hub_url),
+        hub_instance_token: Some("inst-tok".to_owned()),
+        has_enterprise_signal: true,
+    };
+    cfg.instance_id = Some("inst-alpha".to_owned());
+    cfg.enterprise_owner_user_id = Some("member-alice".to_owned());
+    cfg.control_token = Some("test-control-token".to_owned());
+    let app = TestApp::with_config(cfg, tmp).await;
+
+    // Seed a local session token for member-alice so `/api/enterprise/*` can be exercised directly
+    let token = "enterprise-user-session-token-123".to_owned();
+    let hash = botseat_core::ids::sha256_hex(token.as_bytes());
+    sqlx::query(
+        r#"
+        INSERT INTO users (id, username, display_name, password_hash, password_algo, is_shadow, created_at, updated_at)
+        VALUES ('member-alice', 'alice', 'Alice', 'x', 'scrypt', true, now(), now())
+        ON CONFLICT (id) DO NOTHING
+        "#,
+    )
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO sessions (id, user_id, token_hash, source, expires_at, created_at)
+        VALUES ($1, 'member-alice', $2, 'hub_shadow', now() + interval '1 day', now())
+        "#,
+    )
+    .bind(new_uuid_v7().to_string())
+    .bind(&hash)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    (app, token)
+}
+
+async fn seed_enterprise_bots(pool: &sqlx::PgPool) -> (Bot, Bot) {
+    let repo = Spec005BotRepo::new(pool.clone());
+    let now = Utc::now();
+    let make_bot = |name: &str| Bot {
+        id: new_uuid_v7(),
+        owner_user_id: "member-alice".to_owned(),
+        name: name.to_owned(),
+        title: None,
+        description: None,
+        instructions: "Enterprise test bot".to_owned(),
+        voice: None,
+        icon: None,
+        color: None,
+        named_by: Some("owner".to_owned()),
+        is_primary: false,
+        status: BotStatus::Active,
+        onboarding_status: "ready".to_owned(),
+        space_type: SpaceType::Enterprise,
+        enterprise_lifecycle: EnterpriseLifecycle::Active,
+        freeze_reason: None,
+        ownership_epoch: 2,
+        environment_mode: "none".to_owned(),
+        target_computer_id: None,
+        required_isolation_rank: 0,
+        default_working_directory: None,
+        inference_config: None,
+        drafting_policy: json!({}),
+        template_recipe: None,
+        notify_level: "every_message".to_owned(),
+        preferences: json!({}),
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+    };
+    let (primary, _) = repo.create_bot_with_dm(&make_bot("Jarvis")).await.unwrap();
+    assert!(primary.is_primary, "first enterprise bot must be primary");
+    let (secondary, _) = repo.create_bot_with_dm(&make_bot("Helper")).await.unwrap();
+    assert!(
+        !secondary.is_primary,
+        "second enterprise bot must NOT be primary"
+    );
+    (primary, secondary)
+}
+
+fn internal_post(path: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer test-control-token")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn user_req(method: Method, path: &str, token: &str, body: Option<Value>) -> Request<Body> {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-botseat-client-capabilities", ENTERPRISE_CAPS_HEADER);
+    if let Some(val) = body {
+        b = b.header("content-type", "application/json");
+        b.body(Body::from(val.to_string())).unwrap()
+    } else {
+        b.body(Body::empty()).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn project_chat_bridge_mention_only_self_skip_dedupe_gap_backfill_and_relay_headers() {
+    let (hub_url, hub_state, hub_handle) = start_mock_hub().await;
+    let (app, _token) = new_enterprise_app_with_hub(hub_url).await;
+    let (primary, secondary) = seed_enterprise_bots(&app.pool).await;
+
+    // 1. Inbound `project.seat_changed` (AUTHORIZED) creates local `enterprise_channel` with ONLY primary bot
+    let seat_ev = json!({
+        "hubEventId": "ev-seat-1",
+        "eventType": "project.seat_changed",
+        "hubChannelId": "hub-ch-proj-1",
+        "payload": {
+            "projectId": "proj-1",
+            "seatId": "seat-alice",
+            "instanceId": "inst-alpha",
+            "ownerMemberId": "member-alice",
+            "status": "AUTHORIZED",
+            "mentionHandle": "Jarvis-Alice",
+            "reason": "seat_authorized"
+        }
+    });
+    let resp = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            seat_ev,
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let channel_id: Uuid = sqlx::query_scalar(
+        "SELECT channel_id FROM enterprise_channel_bindings WHERE project_id = 'proj-1'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let member_bot_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT bot_id FROM channel_members WHERE channel_id = $1")
+            .bind(channel_id)
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        member_bot_ids,
+        vec![primary.id],
+        "project channel must have ONLY the instance primary bot as local member"
+    );
+
+    // 2. Inbound message seq 1 WITHOUT mentions -> recorded, ZERO turns triggered
+    let resp = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "hubEventId": "ev-msg-1",
+                "eventType": "project.message_posted",
+                "hubChannelId": "hub-ch-proj-1",
+                "payload": {
+                    "projectId": "proj-1",
+                    "channelId": "hub-ch-proj-1",
+                    "messageId": "hub-msg-1",
+                    "sequence": 1,
+                    "senderKind": "HUMAN",
+                    "senderMemberId": "member-bob",
+                    "senderDisplay": "Bob",
+                    "messageType": "text",
+                    "content": "Status update for everyone.",
+                    "mentions": []
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 3. Inbound message seq 2 mentioning a HUMAN member (not seat) -> ZERO turns triggered
+    let resp = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "hubEventId": "ev-msg-2",
+                "eventType": "project.message_posted",
+                "hubChannelId": "hub-ch-proj-1",
+                "payload": {
+                    "projectId": "proj-1",
+                    "channelId": "hub-ch-proj-1",
+                    "messageId": "hub-msg-2",
+                    "sequence": 2,
+                    "senderKind": "HUMAN",
+                    "senderMemberId": "member-bob",
+                    "senderDisplay": "Bob",
+                    "messageType": "text",
+                    "content": "@Alice please review this.",
+                    "mentions": [{ "kind": "member", "memberId": "member-alice" }]
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 4. Inbound message seq 3 sent BY OUR OWN SEAT (even mentioning self) -> ZERO turns triggered
+    let resp = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "hubEventId": "ev-msg-3",
+                "eventType": "project.message_posted",
+                "hubChannelId": "hub-ch-proj-1",
+                "payload": {
+                    "projectId": "proj-1",
+                    "channelId": "hub-ch-proj-1",
+                    "messageId": "hub-msg-3",
+                    "sequence": 3,
+                    "senderKind": "PRIMARY_BOT",
+                    "senderMemberId": "member-alice",
+                    "senderSeatId": "seat-alice",
+                    "senderInstanceId": "inst-alpha",
+                    "senderBotId": primary.id.to_string(),
+                    "senderDisplay": "Jarvis",
+                    "messageType": "text",
+                    "content": "Self echo @Jarvis-Alice",
+                    "mentions": [{ "kind": "seat", "seatId": "seat-alice" }]
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let wake_count_before_mention: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'enterprise_project_turn'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        wake_count_before_mention, 0,
+        "unmentioned, member-only, and self messages must enqueue zero turns"
+    );
+
+    // 5. Gap backfill + mention trigger: skip seq 4 & 5, deliver seq 6 mentioning `seat-alice` with `pairRound.final=true`
+    *hub_state.backfill_messages.lock().unwrap() = vec![
+        json!({
+            "messageId": "hub-msg-4",
+            "projectId": "proj-1",
+            "channelId": "hub-ch-proj-1",
+            "sequence": 4,
+            "senderKind": "HUMAN",
+            "senderMemberId": "member-bob",
+            "senderDisplay": "Bob",
+            "messageType": "text",
+            "content": "Missed message 4",
+            "mentions": [],
+            "createdAt": Utc::now().to_rfc3339()
+        }),
+        json!({
+            "messageId": "hub-msg-5",
+            "projectId": "proj-1",
+            "channelId": "hub-ch-proj-1",
+            "sequence": 5,
+            "senderKind": "PRIMARY_BOT",
+            "senderMemberId": "member-bob",
+            "senderSeatId": "seat-bob",
+            "senderInstanceId": "inst-beta",
+            "senderBotId": "bot-bob",
+            "senderDisplay": "Friday",
+            "messageType": "task_card",
+            "content": "Task card 5",
+            "mentions": [],
+            "cardRef": { "delegationId": "del-card-5" },
+            "cardStatus": "pending_acceptance",
+            "createdAt": Utc::now().to_rfc3339()
+        }),
+    ];
+
+    let msg6_payload = json!({
+        "projectId": "proj-1",
+        "channelId": "hub-ch-proj-1",
+        "messageId": "hub-msg-6",
+        "sequence": 6,
+        "senderKind": "PRIMARY_BOT",
+        "senderMemberId": "member-bob",
+        "senderSeatId": "seat-bob",
+        "senderInstanceId": "inst-beta",
+        "senderBotId": "bot-bob",
+        "senderDisplay": "Friday",
+        "messageType": "text",
+        "content": "@Jarvis-Alice let's finalize the API contract.",
+        "mentions": [{ "kind": "seat", "seatId": "seat-alice" }],
+        "pairRound": { "current": 5, "limit": 5, "final": true }
+    });
+    let resp = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "hubEventId": "ev-msg-6",
+                "eventType": "project.message_posted",
+                "hubChannelId": "hub-ch-proj-1",
+                "payload": msg6_payload
+            }),
+        ))
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Duplicate delivery with a DIFFERENT hubEventId but SAME hub messageId must dedupe cleanly
+    let resp_dup = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "hubEventId": "ev-msg-6-retry",
+                "eventType": "project.message_posted",
+                "hubChannelId": "hub-ch-proj-1",
+                "payload": msg6_payload
+            }),
+        ))
+        .await;
+    assert_eq!(resp_dup.status(), StatusCode::OK);
+
+    // Verify backfill HTTP call happened with `afterSequence=3`
+    {
+        let reqs = hub_state.requests.lock().unwrap();
+        assert!(
+            reqs.iter().any(|r| {
+                r.method == "GET"
+                    && r.path == "/api/v1/projects/proj-1/messages"
+                    && r.query.as_deref() == Some("afterSequence=3")
+            }),
+            "bridge must backfill missing messages via GET /api/v1/projects/proj-1/messages?afterSequence=3"
+        );
+    }
+
+    // Verify all 6 messages exist exactly once and cursor advanced to 6
+    let stored_hub_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT client_id FROM channel_messages WHERE channel_id = $1 ORDER BY (metadata->>'hubSequence')::bigint ASC",
+    )
+    .bind(channel_id)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_hub_ids,
+        vec![
+            "hub-msg-1",
+            "hub-msg-2",
+            "hub-msg-3",
+            "hub-msg-4",
+            "hub-msg-5",
+            "hub-msg-6"
+        ]
+    );
+    let cursor: i64 = sqlx::query_scalar(
+        "SELECT last_synced_sequence FROM enterprise_channel_bindings WHERE channel_id = $1",
+    )
+    .bind(channel_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(cursor, 6);
+
+    // Verify EXACTLY ONE `enterprise_project_turn` wake job was enqueued with `pairRound.final == true`
+    let wake_rows = sqlx::query(
+        "SELECT payload FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'enterprise_project_turn'",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(wake_rows.len(), 1);
+    let wake_payload: Value = wake_rows[0].try_get("payload").unwrap();
+    assert_eq!(wake_payload["botId"], json!(primary.id));
+    assert_eq!(wake_payload["projectId"], json!("proj-1"));
+    assert_eq!(wake_payload["pairRound"]["final"], json!(true));
+
+    // 6. `project.card_updated` merges status into local task_card message (hub-msg-5)
+    let resp_card = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "hubEventId": "ev-card-5",
+                "eventType": "project.card_updated",
+                "hubChannelId": "hub-ch-proj-1",
+                "payload": {
+                    "projectId": "proj-1",
+                    "channelId": "hub-ch-proj-1",
+                    "delegationId": "del-card-5",
+                    "status": "verified_accepted",
+                    "comment": "Looks great"
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(resp_card.status(), StatusCode::OK);
+    let card_meta: Value = sqlx::query_scalar(
+        "SELECT metadata FROM channel_messages WHERE channel_id = $1 AND client_id = 'hub-msg-5'",
+    )
+    .bind(channel_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(card_meta["cardStatus"], json!("verified_accepted"));
+
+    // 7. Primary-bot reply relay rejects secondary bot and sends exact 5 headers for primary bot
+    let sec_relay = app
+        .send(internal_post(
+            "/api/internal/enterprise/projects/proj-1/relay-reply",
+            json!({
+                "botId": secondary.id,
+                "channelId": channel_id,
+                "content": "Unauthorized non-primary reply"
+            }),
+        ))
+        .await;
+    assert_eq!(sec_relay.status(), StatusCode::FORBIDDEN);
+    let sec_body = response_json(sec_relay).await;
+    assert_eq!(sec_body["error"]["code"], json!("primary_bot_required"));
+
+    let prim_relay = app
+        .send(internal_post(
+            "/api/internal/enterprise/projects/proj-1/relay-reply",
+            json!({
+                "botId": primary.id,
+                "channelId": channel_id,
+                "content": "@Friday-Bob Agreed, dispatching task now.",
+                "clientRequestId": "run:test-run-7"
+            }),
+        ))
+        .await;
+    assert_eq!(prim_relay.status(), StatusCode::OK);
+    {
+        let reqs = hub_state.requests.lock().unwrap();
+        let relay_req = reqs
+            .iter()
+            .rev()
+            .find(|r| r.method == "POST" && r.path == "/api/v1/projects/proj-1/messages")
+            .expect("relay POST recorded");
+        assert_eq!(
+            relay_req
+                .headers
+                .get(HEADER_HUB_INTERNAL_TOKEN)
+                .map(String::as_str),
+            Some("inst-tok")
+        );
+        assert_eq!(
+            relay_req
+                .headers
+                .get(HEADER_ENTERPRISE_ID)
+                .map(String::as_str),
+            Some("ent-spec024")
+        );
+        assert_eq!(
+            relay_req.headers.get(HEADER_MEMBER_ID).map(String::as_str),
+            Some("member-alice")
+        );
+        assert_eq!(
+            relay_req
+                .headers
+                .get(HEADER_INSTANCE_ID)
+                .map(String::as_str),
+            Some("inst-alpha")
+        );
+        assert_eq!(
+            relay_req.headers.get(HEADER_BOT_ID).map(String::as_str),
+            Some(primary.id.to_string().as_str())
+        );
+    }
+
+    // 8. Seat revocation blocks subsequent triggers
+    let revoke_ev = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "hubEventId": "ev-seat-revoke",
+                "eventType": "project.seat_changed",
+                "hubChannelId": "hub-ch-proj-1",
+                "payload": {
+                    "projectId": "proj-1",
+                    "seatId": "seat-alice",
+                    "instanceId": "inst-alpha",
+                    "status": "REVOKED"
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(revoke_ev.status(), StatusCode::OK);
+    let post_revoke_mention = app
+        .send(internal_post(
+            "/api/internal/enterprise/collab/events",
+            json!({
+                "hubEventId": "ev-msg-8",
+                "eventType": "project.message_posted",
+                "hubChannelId": "hub-ch-proj-1",
+                "payload": {
+                    "projectId": "proj-1",
+                    "channelId": "hub-ch-proj-1",
+                    "messageId": "hub-msg-8",
+                    "sequence": 8,
+                    "senderKind": "HUMAN",
+                    "senderMemberId": "member-bob",
+                    "senderDisplay": "Bob",
+                    "messageType": "text",
+                    "content": "@Jarvis-Alice ping after revoke",
+                    "mentions": [{ "kind": "seat", "seatId": "seat-alice" }]
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(post_revoke_mention.status(), StatusCode::OK);
+    let wake_count_after_revoke: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'enterprise_project_turn'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        wake_count_after_revoke, 1,
+        "revoked seat must not enqueue any new project turns"
+    );
+
+    hub_handle.abort();
+}
+
+#[tokio::test]
+async fn local_project_endpoints_human_session_forwarding_primary_bot_reporting_and_fail_closed() {
+    let (hub_url, hub_state, hub_handle) = start_mock_hub().await;
+    let (app, token) = new_enterprise_app_with_hub(hub_url).await;
+
+    // 1. Creating the first enterprise bot via POST /api/bots reports primary bot to Hub
+    let create_bot_resp = app
+        .send(user_req(
+            Method::POST,
+            "/api/bots",
+            &token,
+            Some(json!({ "name": "Jarvis" })),
+        ))
+        .await;
+    assert_eq!(create_bot_resp.status(), StatusCode::CREATED);
+    let created_body = response_json(create_bot_resp).await;
+    let primary_bot_id = created_body["bot"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        created_body["bot"]
+            .get("isPrimary")
+            .or_else(|| created_body["bot"].get("is_primary")),
+        Some(&json!(true))
+    );
+    {
+        let reqs = hub_state.requests.lock().unwrap();
+        let report_req = reqs
+            .iter()
+            .find(|r| {
+                r.method == "PUT" && r.path == "/api/v1/internal/instances/inst-alpha/primary-bot"
+            })
+            .expect("primary bot creation must report to Hub");
+        assert_eq!(report_req.body["primaryBotId"], json!(primary_bot_id));
+        assert_eq!(report_req.body["botDisplayName"], json!("Jarvis"));
+    }
+
+    // 2. GET /api/enterprise/projects merges localChannelId & unreadCount
+    let list_resp = app
+        .send(user_req(
+            Method::GET,
+            "/api/enterprise/projects",
+            &token,
+            None,
+        ))
+        .await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_body = response_json(list_resp).await;
+    assert_eq!(list_body["projects"][0]["projectId"], json!("proj-1"));
+    assert!(list_body["projects"][0]["localChannelId"].is_string());
+    assert_eq!(list_body["projects"][0]["unreadCount"], json!(0));
+
+    // 3. POST /api/enterprise/projects/{id}/seats/{seatId}/authorization auto-fills primary bot info
+    let auth_resp = app
+        .send(user_req(
+            Method::POST,
+            "/api/enterprise/projects/proj-1/seats/seat-alice/authorization",
+            &token,
+            Some(json!({ "action": "authorize" })),
+        ))
+        .await;
+    assert_eq!(auth_resp.status(), StatusCode::OK);
+    let auth_body = response_json(auth_resp).await;
+    assert_eq!(auth_body["seat"]["status"], json!("AUTHORIZED"));
+    assert_eq!(auth_body["seat"]["primaryBotId"], json!(primary_bot_id));
+    assert_eq!(auth_body["seat"]["botDisplayName"], json!("Jarvis"));
+
+    // 4. POST /api/enterprise/projects/{id}/messages forwards user's enterprise session Bearer (NO internal token!)
+    let post_resp = app
+        .send(user_req(
+            Method::POST,
+            "/api/enterprise/projects/proj-1/messages",
+            &token,
+            Some(json!({
+                "content": "Hello team @Jarvis-Alice",
+                "mentions": [{ "kind": "seat", "seatId": "seat-alice" }]
+            })),
+        ))
+        .await;
+    assert_eq!(post_resp.status(), StatusCode::CREATED);
+    {
+        let reqs = hub_state.requests.lock().unwrap();
+        let human_req = reqs
+            .iter()
+            .rev()
+            .find(|r| r.method == "POST" && r.path == "/api/v1/projects/proj-1/messages")
+            .expect("human message POST forwarded to Hub");
+        assert_eq!(
+            human_req.headers.get("authorization").map(String::as_str),
+            Some(format!("Bearer {token}").as_str())
+        );
+        assert!(
+            !human_req.headers.contains_key(HEADER_HUB_INTERNAL_TOKEN),
+            "human post must authenticate via user session Bearer, NOT internal token"
+        );
+    }
+
+    // 5. Hub disconnect must fail closed (503 hub_unreachable_fail_closed)
+    hub_handle.abort();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let offline_resp = app
+        .send(user_req(
+            Method::GET,
+            "/api/enterprise/projects/proj-1/messages",
+            &token,
+            None,
+        ))
+        .await;
+    assert_eq!(offline_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let offline_body = response_json(offline_resp).await;
+    assert_eq!(
+        offline_body["error"]["code"],
+        json!("hub_unreachable_fail_closed")
+    );
+}
+
+#[tokio::test]
+async fn tier3_project_tools_enforce_primary_bot_and_forward_headers() {
+    let (hub_url, hub_state, hub_handle) = start_mock_hub().await;
+    let (app, _token) = new_enterprise_app_with_hub(hub_url).await;
+    let (primary, secondary) = seed_enterprise_bots(&app.pool).await;
+
+    *hub_state.seats_response.lock().unwrap() = vec![json!({
+        "seatId": "seat-bob",
+        "projectId": "proj-1",
+        "instanceId": "inst-beta",
+        "ownerMemberId": "member-bob",
+        "mentionHandle": "Friday-Bob",
+        "status": "AUTHORIZED"
+    })];
+
+    let tool_calls = [
+        ("ListProjectSeats", json!({ "projectId": "proj-1" })),
+        (
+            "AssignProjectTask",
+            json!({
+                "projectId": "proj-1",
+                "targetHandle": "Friday-Bob",
+                "title": "Build API",
+                "instructions": "Implement v1 endpoint"
+            }),
+        ),
+        (
+            "SubmitProjectDeliverable",
+            json!({
+                "projectId": "proj-1",
+                "delegationId": "del-1",
+                "summary": "Implemented and tested",
+                "evidenceRefs": [{
+                    "evidenceId": "ev-1",
+                    "title": "CI report",
+                    "summary": "All green",
+                    "sourceType": "test_report"
+                }]
+            }),
+        ),
+        (
+            "ReviewProjectDeliverable",
+            json!({
+                "projectId": "proj-1",
+                "deliveryId": "dlv-1",
+                "decision": "accept",
+                "comment": "Approved"
+            }),
+        ),
+    ];
+
+    // 1. Secondary (non-primary) enterprise bot MUST be rejected with 403 `primary_bot_required`
+    for (tool, args) in &tool_calls {
+        let resp = app
+            .send(internal_post(
+                "/api/internal/tools/call",
+                json!({
+                    "toolName": tool,
+                    "botId": secondary.id,
+                    "arguments": args
+                }),
+            ))
+            .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "non-primary bot must be forbidden from calling {tool}"
+        );
+        let body = response_json(resp).await;
+        assert_eq!(body["error"]["code"], json!("primary_bot_required"));
+    }
+
+    // 2. Primary enterprise bot succeeds for all 4 tools and forwards all 5 canonical headers
+    for (tool, args) in &tool_calls {
+        let resp = app
+            .send(internal_post(
+                "/api/internal/tools/call",
+                json!({
+                    "toolName": tool,
+                    "botId": primary.id,
+                    "arguments": args
+                }),
+            ))
+            .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "primary bot must succeed calling {tool}"
+        );
+        let body = response_json(resp).await;
+        assert_eq!(body["ok"], json!(true));
+    }
+
+    {
+        let reqs = hub_state.requests.lock().unwrap();
+        let expected_paths = [
+            ("GET", "/api/v1/projects/proj-1/seats"),
+            ("POST", "/api/v1/projects/proj-1/tasks"),
+            ("POST", "/api/v1/projects/proj-1/tasks/del-1/deliveries"),
+            ("POST", "/api/v1/projects/proj-1/deliveries/dlv-1/review"),
+        ];
+        for (method, path) in expected_paths {
+            let matched = reqs
+                .iter()
+                .find(|r| r.method == method && r.path == path)
+                .unwrap_or_else(|| panic!("expected Hub request {method} {path}"));
+            assert_eq!(
+                matched.headers.get(HEADER_BOT_ID).map(String::as_str),
+                Some(primary.id.to_string().as_str())
+            );
+            assert_eq!(
+                matched.headers.get(HEADER_INSTANCE_ID).map(String::as_str),
+                Some("inst-alpha")
+            );
+            assert_eq!(
+                matched.headers.get(HEADER_MEMBER_ID).map(String::as_str),
+                Some("member-alice")
+            );
+        }
+    }
+
+    hub_handle.abort();
+}

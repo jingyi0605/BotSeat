@@ -8,6 +8,12 @@ use std::time::Duration;
 use botseat_core::enterprise::HandoverAuthorityReceipt;
 use botseat_core::normalize_enterprise_error_code;
 use botseat_db::HubAuthoritativeBotRecord;
+use botseat_hub_protocol::headers::{
+    HEADER_BOT_ID, HEADER_ENTERPRISE_ID, HEADER_HUB_INTERNAL_TOKEN, HEADER_INSTANCE_ID,
+    HEADER_MEMBER_ID,
+};
+use botseat_hub_protocol::paths::hub as hub_paths;
+use botseat_hub_protocol::project::ReportPrimaryBotRequest;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -314,6 +320,174 @@ impl EnterpriseHubClient {
             ApiError::unavailable(
                 "hub_unreachable_fail_closed",
                 format!("Enterprise Hub revocation abort-ack unreachable: {e}"),
+            )
+        })?;
+        self.decode_hub_response(resp).await
+    }
+
+    fn apply_primary_bot_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        config: &ServerConfig,
+        member_id: &str,
+        bot_id: &str,
+    ) -> ApiResult<reqwest::RequestBuilder> {
+        let instance_id = config
+            .instance_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::unavailable(
+                    "hub_unreachable_fail_closed",
+                    "Enterprise instanceId is not configured",
+                )
+            })?;
+        if let Some(tok) = config.space_env.hub_instance_token.as_deref() {
+            req = req.header(HEADER_HUB_INTERNAL_TOKEN, tok);
+        }
+        if let Some(ent) = config.space_env.enterprise_id.as_deref() {
+            req = req.header(HEADER_ENTERPRISE_ID, ent);
+        }
+        req = req.header(HEADER_MEMBER_ID, member_id);
+        req = req.header(HEADER_INSTANCE_ID, instance_id);
+        req = req.header(HEADER_BOT_ID, bot_id);
+        Ok(req)
+    }
+
+    // ========================================================================
+    // Project Space Primary-Bot Collaboration (`Hub Spec 014`)
+    // ========================================================================
+
+    /// `GET` a Hub project-space endpoint, forwarding the user's enterprise session Bearer when
+    /// available and otherwise using instance internal + member headers.
+    pub async fn get_project_json(
+        &self,
+        config: &ServerConfig,
+        member_id: &str,
+        user_bearer: Option<&str>,
+        path_and_query: &str,
+    ) -> ApiResult<Value> {
+        let base = self.hub_base(config)?;
+        let url = format!("{base}/{}", path_and_query.trim_start_matches('/'));
+        let req = match user_bearer.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => self.http.get(&url).bearer_auth(tok),
+            None => self.apply_member_headers(self.http.get(&url), config, member_id),
+        };
+        let resp = req.send().await.map_err(|e| {
+            ApiError::unavailable(
+                "hub_unreachable_fail_closed",
+                format!("Enterprise Hub project endpoint unreachable: {e}"),
+            )
+        })?;
+        self.decode_hub_response(resp).await
+    }
+
+    /// `POST` to a Hub project-space endpoint using the user's enterprise session Bearer when
+    /// provided (required by Hub for human posts & owner reviews), or falling back to instance
+    /// internal + member headers when `require_user_session` is `false` (e.g., seat authorization).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_project_json_with_session(
+        &self,
+        config: &ServerConfig,
+        member_id: &str,
+        user_bearer: Option<&str>,
+        require_user_session: bool,
+        path: &str,
+        body: &Value,
+        idempotency_key: Option<&str>,
+    ) -> ApiResult<Value> {
+        let base = self.hub_base(config)?;
+        let url = format!("{base}/{}", path.trim_start_matches('/'));
+        let mut req = match user_bearer.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => self.http.post(&url).bearer_auth(tok).json(body),
+            None if require_user_session => {
+                return Err(ApiError::unauthorized(
+                    "enterprise_session_required",
+                    "User enterprise session Bearer token is required to post as a human participant in a project space",
+                ));
+            }
+            None => self.apply_member_headers(self.http.post(&url).json(body), config, member_id),
+        };
+        if let Some(idem) = idempotency_key {
+            req = req.header("idempotency-key", idem);
+        }
+        let resp = req.send().await.map_err(|e| {
+            ApiError::unavailable(
+                "hub_unreachable_fail_closed",
+                format!("Enterprise Hub project endpoint unreachable: {e}"),
+            )
+        })?;
+        self.decode_hub_response(resp).await
+    }
+
+    /// `GET` a Hub project-space endpoint authenticated as the instance's primary bot.
+    pub async fn get_project_json_as_primary_bot(
+        &self,
+        config: &ServerConfig,
+        member_id: &str,
+        bot_id: &str,
+        path_and_query: &str,
+    ) -> ApiResult<Value> {
+        let base = self.hub_base(config)?;
+        let url = format!("{base}/{}", path_and_query.trim_start_matches('/'));
+        let req = self.apply_primary_bot_headers(self.http.get(&url), config, member_id, bot_id)?;
+        let resp = req.send().await.map_err(|e| {
+            ApiError::unavailable(
+                "hub_unreachable_fail_closed",
+                format!("Enterprise Hub project endpoint unreachable: {e}"),
+            )
+        })?;
+        self.decode_hub_response(resp).await
+    }
+
+    /// `POST` to a Hub project-space endpoint authenticated strictly as `PRIMARY_BOT`
+    /// (`x-hub-internal-token`, `x-botseat-enterprise-id`, `x-botseat-member-id`,
+    /// `x-botseat-instance-id`, `x-botseat-bot-id`).
+    pub async fn post_project_json_as_primary_bot(
+        &self,
+        config: &ServerConfig,
+        member_id: &str,
+        bot_id: &str,
+        path: &str,
+        body: &Value,
+        idempotency_key: Option<&str>,
+    ) -> ApiResult<Value> {
+        let base = self.hub_base(config)?;
+        let url = format!("{base}/{}", path.trim_start_matches('/'));
+        let mut req = self.apply_primary_bot_headers(
+            self.http.post(&url).json(body),
+            config,
+            member_id,
+            bot_id,
+        )?;
+        if let Some(idem) = idempotency_key {
+            req = req.header("idempotency-key", idem);
+        }
+        let resp = req.send().await.map_err(|e| {
+            ApiError::unavailable(
+                "hub_unreachable_fail_closed",
+                format!("Enterprise Hub project endpoint unreachable: {e}"),
+            )
+        })?;
+        self.decode_hub_response(resp).await
+    }
+
+    /// Report this instance's current primary bot to Hub `PUT /api/v1/internal/instances/{instanceId}/primary-bot`.
+    pub async fn put_report_primary_bot(
+        &self,
+        config: &ServerConfig,
+        instance_id: &str,
+        body: &ReportPrimaryBotRequest,
+    ) -> ApiResult<Value> {
+        let base = self.hub_base(config)?;
+        let path = hub_paths::internal_instance_primary_bot(instance_id);
+        let url = format!("{base}{path}");
+        let req = self.apply_internal_headers(self.http.put(&url).json(body), config);
+        let resp = req.send().await.map_err(|e| {
+            ApiError::unavailable(
+                "hub_unreachable_fail_closed",
+                format!("Enterprise Hub primary-bot report unreachable: {e}"),
             )
         })?;
         self.decode_hub_response(resp).await

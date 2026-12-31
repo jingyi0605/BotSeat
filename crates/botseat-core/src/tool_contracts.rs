@@ -180,6 +180,7 @@ pub const READ_ONLY_SAFE_TOOLS: &[&str] = &[
     "ListGroupTasks",
     "ListMachines",
     "ListMemory",
+    "ListProjectSeats",
     "ListSections",
     "QueryOutcomes",
     "ReadAgentActivity",
@@ -506,11 +507,15 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "UpdateGroupMemory",
     "UpdateGroupTask",
     // Tier 3 enterprise
+    "AssignProjectTask",
     "GetEnterpriseTemplate",
     "InstallEnterpriseSkill",
     "InstallEnterpriseTemplate",
     "InvokeEnterpriseTemplate",
+    "ListProjectSeats",
+    "ReviewProjectDeliverable",
     "SearchEnterpriseTemplates",
+    "SubmitProjectDeliverable",
     // Tier 3 sandbox, desktop & browser
     "AwaitShell",
     "Computer",

@@ -171,6 +171,514 @@ impl Spec011CollabRepo {
         row.as_ref().map(row_to_channel_binding).transpose()
     }
 
+    pub async fn get_channel_binding_by_project_id(
+        &self,
+        enterprise_id: &str,
+        project_id: &str,
+    ) -> Result<Option<EnterpriseChannelBinding>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, channel_id, enterprise_id, hub_channel_id, project_id,
+                   after_sequence, last_synced_sequence, history_visible_from_seq,
+                   member_role, permissions, created_at, updated_at
+            FROM enterprise_channel_bindings
+            WHERE enterprise_id = $1 AND project_id = $2
+            ORDER BY created_at ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(enterprise_id)
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_channel_binding).transpose()
+    }
+
+    pub async fn get_channel_binding_by_channel_id(
+        &self,
+        channel_id: Uuid,
+    ) -> Result<Option<EnterpriseChannelBinding>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, channel_id, enterprise_id, hub_channel_id, project_id,
+                   after_sequence, last_synced_sequence, history_visible_from_seq,
+                   member_role, permissions, created_at, updated_at
+            FROM enterprise_channel_bindings
+            WHERE channel_id = $1
+            LIMIT 1
+            "#,
+        )
+        .bind(channel_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_channel_binding).transpose()
+    }
+
+    /// Ensure a local `enterprise_channel` project-chat channel exists for `(enterprise_id, project_id)`,
+    /// with the instance's primary bot as the ONLY local member in `channel_members` (`Hub Spec 014`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_project_channel_binding(
+        &self,
+        enterprise_id: &str,
+        hub_channel_id: &str,
+        project_id: &str,
+        name: &str,
+        member_role: &str,
+        permissions: &Value,
+        primary_bot_id: Option<Uuid>,
+        metadata_patch: Option<&Value>,
+    ) -> Result<EnterpriseChannelBinding, DbError> {
+        let mut tx = self.pool.begin().await?;
+
+        let existing = sqlx::query(
+            r#"
+            SELECT id, channel_id, enterprise_id, hub_channel_id, project_id,
+                   after_sequence, last_synced_sequence, history_visible_from_seq,
+                   member_role, permissions, created_at, updated_at
+            FROM enterprise_channel_bindings
+            WHERE enterprise_id = $1
+              AND (hub_channel_id = $2 OR project_id = $3)
+            ORDER BY CASE WHEN hub_channel_id = $2 THEN 0 ELSE 1 END, created_at ASC
+            LIMIT 1
+            FOR UPDATE
+            "#,
+        )
+        .bind(enterprise_id)
+        .bind(hub_channel_id)
+        .bind(project_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let mut base_meta = json!({
+            "enterpriseId": enterprise_id,
+            "hubChannelId": hub_channel_id,
+            "projectId": project_id,
+            "channelKind": "project",
+        });
+        if let Some(patch) = metadata_patch.and_then(Value::as_object)
+            && let Some(base_obj) = base_meta.as_object_mut()
+        {
+            for (k, v) in patch {
+                base_obj.insert(k.clone(), v.clone());
+            }
+        }
+
+        let row = if let Some(ex) = existing {
+            let id: Uuid = ex.try_get("id")?;
+            let channel_id: Uuid = ex.try_get("channel_id")?;
+            let existing_name: Option<String> = if name.trim().is_empty() {
+                None
+            } else {
+                Some(name.trim().to_owned())
+            };
+            sqlx::query(
+                r#"
+                UPDATE channels
+                SET name = COALESCE($2, name),
+                    metadata = COALESCE(metadata, '{}'::jsonb) || $3::jsonb,
+                    updated_at = now()
+                WHERE id = $1
+                "#,
+            )
+            .bind(channel_id)
+            .bind(existing_name)
+            .bind(&base_meta)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                r#"
+                UPDATE enterprise_channel_bindings
+                SET hub_channel_id = $2,
+                    project_id = $3,
+                    member_role = $4,
+                    permissions = COALESCE(permissions, '{}'::jsonb) || $5::jsonb,
+                    updated_at = now()
+                WHERE id = $1
+                RETURNING id, channel_id, enterprise_id, hub_channel_id, project_id,
+                          after_sequence, last_synced_sequence, history_visible_from_seq,
+                          member_role, permissions, created_at, updated_at
+                "#,
+            )
+            .bind(id)
+            .bind(hub_channel_id)
+            .bind(project_id)
+            .bind(member_role)
+            .bind(permissions)
+            .fetch_one(&mut *tx)
+            .await?
+        } else {
+            let channel_id = new_uuid_v7();
+            let direct_key = format!("enterprise_project:{enterprise_id}:{project_id}");
+            let channel_name = if name.trim().is_empty() {
+                format!("Project {project_id}")
+            } else {
+                name.trim().to_owned()
+            };
+            sqlx::query(
+                r#"
+                INSERT INTO channels (
+                    id, kind, name, direct_key, group_mode, metadata, created_at, updated_at
+                )
+                VALUES ($1, 'enterprise_channel', $2, $3, 'relay', $4, now(), now())
+                "#,
+            )
+            .bind(channel_id)
+            .bind(&channel_name)
+            .bind(&direct_key)
+            .bind(&base_meta)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO enterprise_channel_bindings (
+                    id, channel_id, enterprise_id, hub_channel_id, project_id,
+                    after_sequence, last_synced_sequence, history_visible_from_seq,
+                    member_role, permissions, created_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, 0, 0, 0, $6, $7, now(), now())
+                RETURNING id, channel_id, enterprise_id, hub_channel_id, project_id,
+                          after_sequence, last_synced_sequence, history_visible_from_seq,
+                          member_role, permissions, created_at, updated_at
+                "#,
+            )
+            .bind(new_uuid_v7())
+            .bind(channel_id)
+            .bind(enterprise_id)
+            .bind(hub_channel_id)
+            .bind(project_id)
+            .bind(member_role)
+            .bind(permissions)
+            .fetch_one(&mut *tx)
+            .await?
+        };
+
+        let channel_id: Uuid = row.try_get("channel_id")?;
+        if let Some(pbot_id) = primary_bot_id {
+            sqlx::query("DELETE FROM channel_members WHERE channel_id = $1 AND bot_id <> $2")
+                .bind(channel_id)
+                .bind(pbot_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                r#"
+                INSERT INTO channel_members (channel_id, bot_id, ordinal, created_at)
+                VALUES ($1, $2, 0, now())
+                ON CONFLICT (channel_id, bot_id) DO NOTHING
+                "#,
+            )
+            .bind(channel_id)
+            .bind(pbot_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        row_to_channel_binding(&row)
+    }
+
+    pub async fn get_channel_metadata(&self, channel_id: Uuid) -> Result<Option<Value>, DbError> {
+        let meta = sqlx::query_scalar::<_, Value>("SELECT metadata FROM channels WHERE id = $1")
+            .bind(channel_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(meta)
+    }
+
+    pub async fn merge_channel_metadata(
+        &self,
+        channel_id: Uuid,
+        patch: &Value,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE channels
+            SET metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb,
+                updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(channel_id)
+        .bind(patch)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Upsert a Hub project chat message into local `channel_messages`, deduplicated strictly
+    /// by `hub_message_id` (`client_id_scope = 'hub_project_msg'`) and optionally reconciling an
+    /// already-saved local primary-bot reply matching `client_request_id`.
+    ///
+    /// Returns `(local_message_id, was_newly_inserted)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_project_channel_message(
+        &self,
+        channel_id: Uuid,
+        hub_message_id: &str,
+        client_request_id: Option<&str>,
+        local_sender_kind: &str,
+        local_sender_bot_id: Option<Uuid>,
+        content: &str,
+        metadata: &Value,
+    ) -> Result<(Uuid, bool), DbError> {
+        let mut tx = self.pool.begin().await?;
+
+        // 1. Check exact Hub message ID deduplication first
+        if let Some(existing_id) = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT id
+            FROM channel_messages
+            WHERE channel_id = $1
+              AND client_id_scope = 'hub_project_msg'
+              AND client_id = $2
+            LIMIT 1
+            "#,
+        )
+        .bind(channel_id)
+        .bind(hub_message_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            sqlx::query(
+                r#"
+                UPDATE channel_messages
+                SET metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb,
+                    updated_at = now()
+                WHERE id = $1
+                "#,
+            )
+            .bind(existing_id)
+            .bind(metadata)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok((existing_id, false));
+        }
+
+        // 2. Reconcile with a locally-written primary-bot reply if `client_request_id` matches
+        if let Some(crid) = client_request_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(existing_id) = sqlx::query_scalar::<_, Uuid>(
+                r#"
+                SELECT id
+                FROM channel_messages
+                WHERE channel_id = $1
+                  AND client_id = $2
+                LIMIT 1
+                "#,
+            )
+            .bind(channel_id)
+            .bind(crid)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            sqlx::query(
+                r#"
+                UPDATE channel_messages
+                SET client_id_scope = 'hub_project_msg',
+                    client_id = $2,
+                    upstream_item_id = $2,
+                    metadata = COALESCE(metadata, '{}'::jsonb) || $3::jsonb,
+                    updated_at = now()
+                WHERE id = $1
+                "#,
+            )
+            .bind(existing_id)
+            .bind(hub_message_id)
+            .bind(metadata)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok((existing_id, false));
+        }
+
+        // 3. Atomic insert with ON CONFLICT safety net for concurrent delivery races
+        let new_id = new_uuid_v7();
+        let inserted = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            INSERT INTO channel_messages (
+                id, channel_id, sender_kind, sender_bot_id, source_run_id,
+                conversation_source, upstream_item_id, message_status,
+                client_id, client_id_scope, content, metadata, created_at, updated_at
+            )
+            VALUES (
+                $1, $2, $3, $4, NULL,
+                'enterprise_project', $5, 'completed',
+                $5, 'hub_project_msg', $6, $7, now(), now()
+            )
+            ON CONFLICT (channel_id, client_id_scope, client_id) WHERE client_id IS NOT NULL
+            DO NOTHING
+            RETURNING id
+            "#,
+        )
+        .bind(new_id)
+        .bind(channel_id)
+        .bind(local_sender_kind)
+        .bind(local_sender_bot_id)
+        .bind(hub_message_id)
+        .bind(content)
+        .bind(metadata)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(id) = inserted {
+            tx.commit().await?;
+            return Ok((id, true));
+        }
+
+        let existing_id = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT id
+            FROM channel_messages
+            WHERE channel_id = $1
+              AND client_id_scope = 'hub_project_msg'
+              AND client_id = $2
+            LIMIT 1
+            "#,
+        )
+        .bind(channel_id)
+        .bind(hub_message_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((existing_id, false))
+    }
+
+    /// Merge updated card status (`project.card_updated`) into matching local project channel messages.
+    pub async fn update_project_card_status(
+        &self,
+        channel_id: Uuid,
+        delegation_id: &str,
+        delivery_id: Option<&str>,
+        status: &str,
+        comment: Option<&str>,
+    ) -> Result<Vec<Uuid>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, metadata
+            FROM channel_messages
+            WHERE channel_id = $1
+              AND metadata->'projectMessage'->'cardRef'->>'delegationId' = $2
+              AND (
+                  $3::text IS NULL
+                  OR metadata->'projectMessage'->'cardRef'->>'deliveryId' = $3
+                  OR metadata->'projectMessage'->>'messageType' = 'task_card'
+              )
+            "#,
+        )
+        .bind(channel_id)
+        .bind(delegation_id)
+        .bind(delivery_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut updated_ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: Uuid = row.try_get("id")?;
+            let mut meta: Value = row.try_get("metadata")?;
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert("cardStatus".to_owned(), Value::String(status.to_owned()));
+                if let Some(c) = comment {
+                    obj.insert("reviewComment".to_owned(), Value::String(c.to_owned()));
+                }
+                if let Some(pm) = obj.get_mut("projectMessage").and_then(Value::as_object_mut) {
+                    pm.insert("cardStatus".to_owned(), Value::String(status.to_owned()));
+                    let inner_meta = pm.entry("metadata".to_owned()).or_insert_with(|| json!({}));
+                    if let Some(im) = inner_meta.as_object_mut() {
+                        im.insert("status".to_owned(), Value::String(status.to_owned()));
+                        if let Some(c) = comment {
+                            im.insert("reviewComment".to_owned(), Value::String(c.to_owned()));
+                        }
+                    }
+                }
+            }
+            sqlx::query(
+                "UPDATE channel_messages SET metadata = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(id)
+            .bind(&meta)
+            .execute(&self.pool)
+            .await?;
+            updated_ids.push(id);
+        }
+        Ok(updated_ids)
+    }
+
+    /// Cancel active `enterprise_project` runs on a project channel (Fail-Closed on revoke/archive).
+    pub async fn cancel_active_project_runs(
+        &self,
+        channel_id: Uuid,
+        reason_code: &str,
+    ) -> Result<u64, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE runs
+            SET status = 'cancelled',
+                pause_reason_code = $2,
+                completed_at = now(),
+                updated_at = now()
+            WHERE channel_id = $1
+              AND origin = 'enterprise_project'
+              AND status IN ('queued', 'running')
+            "#,
+        )
+        .bind(channel_id)
+        .bind(reason_code)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Compute local unread message count for a project channel via `channel_read_states`.
+    pub async fn count_unread_channel_messages(&self, channel_id: Uuid) -> Result<i64, DbError> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)::bigint
+            FROM channel_messages m
+            LEFT JOIN channel_read_states r ON r.channel_id = m.channel_id
+            WHERE m.channel_id = $1
+              AND m.sequence > COALESCE(r.last_read_sequence, 0)
+            "#,
+        )
+        .bind(channel_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    /// Resolve the active primary enterprise bot on this instance (preferring `owner_user_id` if given).
+    pub async fn find_active_enterprise_primary_bot(
+        &self,
+        owner_user_id: Option<&str>,
+    ) -> Result<Option<(Uuid, String, String, i32)>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, owner_user_id, name, ownership_epoch
+            FROM bots
+            WHERE space_type = 'enterprise'
+              AND is_primary = TRUE
+              AND status = 'active'
+              AND archived_at IS NULL
+            ORDER BY
+              CASE WHEN $1::text IS NOT NULL AND owner_user_id = $1 THEN 0 ELSE 1 END,
+              created_at ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(r) => Ok(Some((
+                r.try_get("id")?,
+                r.try_get("owner_user_id")?,
+                r.try_get("name")?,
+                r.try_get("ownership_epoch")?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
     pub async fn list_channel_bindings(
         &self,
         enterprise_id: &str,
