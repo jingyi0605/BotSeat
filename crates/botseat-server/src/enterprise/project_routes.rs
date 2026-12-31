@@ -1499,6 +1499,19 @@ pub async fn authorize_project_seat(
         }
     }
 
+    // A re-authorized seat re-registers local schedules that Hub paused or dropped meanwhile.
+    if req.action == SeatAuthorizationAction::Authorize
+        && let Err(err) = crate::enterprise::project_schedules::sync_project_schedules(
+            &state,
+            &auth.user_id,
+            user_bearer.as_deref(),
+            &project_id,
+        )
+        .await
+    {
+        warn!(project_id = %project_id, error = ?err, "Project schedule sync after authorization failed");
+    }
+
     let ev_repo = EventLogRepo::new(state.pool.clone());
     let _ = ev_repo
         .append(&NewEvent {
@@ -1823,7 +1836,13 @@ pub async fn save_delivery_to_project_knowledge(
         .await;
     state.wakeup.notify();
 
-    Ok((StatusCode::CREATED, Json(resp)).into_response())
+    // Hub answers 200 with `created: false` when the delivery was already saved.
+    let status = if resp.get("created").and_then(Value::as_bool) == Some(false) {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(resp)).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -2620,6 +2639,7 @@ pub async fn report_primary_bot_to_hub(state: &AppState, bot: &Bot) {
     if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise || !bot.is_primary {
         return;
     }
+    crate::enterprise::project_schedules::rebind_all_project_routines(state).await;
     let Some(instance_id) = state
         .config
         .instance_id

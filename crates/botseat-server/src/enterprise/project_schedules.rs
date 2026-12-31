@@ -14,6 +14,8 @@
 //!   - `DELETE /api/enterprise/projects/{id}/schedules/{routine_id}` (local disable + `pendingDelete` + `hubSynced=false` first, then Hub DELETE; hard-delete locally on Hub success/404, keep local `hubSynced=false` on failure to retry on next list)
 //!   - `POST /api/enterprise/projects/{id}/schedules/{routine_id}/toggle` (local first, then Hub)
 //!   - `POST /api/enterprise/projects/{id}/schedules/{routine_id}/test-run` (trigger local test run)
+//! - Self-healing (`sync_project_schedules`): routines follow a changed primary bot, and
+//!   registrations that Hub paused or dropped are re-registered once the seat is authorized again.
 //! - Internal worker gate & run-reporting endpoints:
 //!   - `POST /api/internal/enterprise/projects/{id}/schedules/{routine_id}/check-gate`
 //!   - `POST /api/internal/enterprise/projects/{id}/schedules/{routine_id}/report-run`
@@ -137,6 +139,22 @@ fn schedule_kind_to_hub(kind: RoutineScheduleKind) -> ApiResult<ProjectScheduleK
     }
 }
 
+/// Hub keeps a single `cronExpression` for display, so multiple expressions are joined with "; ".
+fn hub_cron_expression(routine: &Routine) -> Option<String> {
+    routine.cron_expression.as_ref()?;
+    let all: Vec<&str> = routine
+        .trigger_config
+        .get("schedules")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if all.len() > 1 {
+        Some(all.join("; "))
+    } else {
+        routine.cron_expression.clone()
+    }
+}
+
 fn routine_to_hub_upsert(routine: &Routine, seat_id: &str) -> ApiResult<ProjectScheduleUpsert> {
     let schedule_kind = schedule_kind_to_hub(routine.schedule_kind)?;
     Ok(ProjectScheduleUpsert {
@@ -144,7 +162,7 @@ fn routine_to_hub_upsert(routine: &Routine, seat_id: &str) -> ApiResult<ProjectS
         name: routine.name.clone(),
         prompt_summary: build_prompt_summary(&routine.prompt),
         schedule_kind,
-        cron_expression: routine.cron_expression.clone(),
+        cron_expression: hub_cron_expression(routine),
         interval_seconds: routine.interval_seconds,
         timezone: routine.timezone.clone(),
         enabled: routine.enabled,
@@ -174,7 +192,7 @@ fn routine_to_local_schedule_view(
         "name": routine.name,
         "promptSummary": build_prompt_summary(&routine.prompt),
         "scheduleKind": schedule_kind,
-        "cronExpression": routine.cron_expression,
+        "cronExpression": hub_cron_expression(routine),
         "intervalSeconds": routine.interval_seconds,
         "timezone": routine.timezone,
         "status": if routine.enabled { "enabled" } else { "disabled" },
@@ -479,6 +497,114 @@ async fn resolve_routine_seat_id(
     Ok(seat.seat_id)
 }
 
+/// Move a project routine to the owner's current primary bot when its bound bot is no longer the
+/// primary one. A rebound routine is marked `hubSynced = false` so it gets re-registered.
+async fn rebind_project_routine_to_primary_bot(
+    state: &AppState,
+    routine: &Routine,
+) -> ApiResult<Routine> {
+    let pending_delete = parse_project_routine_trigger_meta(&routine.trigger_config)
+        .is_none_or(|m| m.pending_delete);
+    let Some(old_bot_id) = routine.bot_id.or(routine.executor_bot_id) else {
+        return Ok(routine.clone());
+    };
+    let Some(old_bot) = Spec005BotRepo::new(state.pool.clone())
+        .get_bot(old_bot_id)
+        .await?
+    else {
+        return Ok(routine.clone());
+    };
+    if pending_delete || (old_bot.is_primary && old_bot.status == BotStatus::Active) {
+        return Ok(routine.clone());
+    }
+    let Some((new_bot_id, new_owner, _, _)) = Spec011CollabRepo::new(state.pool.clone())
+        .find_active_enterprise_primary_bot(Some(&old_bot.owner_user_id))
+        .await?
+    else {
+        return Ok(routine.clone());
+    };
+    // Never move a routine across owners.
+    if new_owner != old_bot.owner_user_id || new_bot_id == old_bot_id {
+        return Ok(routine.clone());
+    }
+    let r_repo = Spec005RoutineRepo::new(state.pool.clone());
+    let slug = deduplicate_bot_routine_slug(&r_repo, Some(new_bot_id), &routine.slug).await?;
+    sqlx::query(
+        r#"
+        UPDATE routines
+        SET bot_id = $2,
+            executor_bot_id = $2,
+            slug = $3,
+            trigger_config = COALESCE(trigger_config, '{}'::jsonb) || '{"hubSynced": false}'::jsonb,
+            updated_at = now()
+        WHERE id = $1
+        "#,
+    )
+    .bind(routine.id)
+    .bind(new_bot_id)
+    .bind(slug)
+    .execute(&state.pool)
+    .await?;
+    // The project channel must contain the bot that now executes the routine.
+    if let Some(channel_id) = routine.channel_id {
+        sqlx::query("DELETE FROM channel_members WHERE channel_id = $1 AND bot_id = $2")
+            .bind(channel_id)
+            .bind(old_bot_id)
+            .execute(&state.pool)
+            .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO channel_members (channel_id, bot_id, ordinal, created_at)
+            VALUES ($1, $2, 0, now())
+            ON CONFLICT (channel_id, bot_id) DO NOTHING
+            "#,
+        )
+        .bind(channel_id)
+        .bind(new_bot_id)
+        .execute(&state.pool)
+        .await?;
+    }
+    r_repo.get_routine(routine.id).await?.ok_or_else(|| {
+        ApiError::not_found("routine_not_found", "Project schedule routine not found")
+    })
+}
+
+async fn rebind_project_routines(state: &AppState, routines: &[Routine]) {
+    for routine in routines {
+        if let Err(err) = rebind_project_routine_to_primary_bot(state, routine).await {
+            warn!(
+                routine_id = %routine.id,
+                error = ?err,
+                "Failed rebinding project routine to the current primary bot"
+            );
+        }
+    }
+}
+
+/// Rebind every local project routine after the instance's primary bot changed.
+pub(crate) async fn rebind_all_project_routines(state: &AppState) {
+    let ids: Vec<Uuid> = match sqlx::query_scalar(
+        "SELECT id FROM routines WHERE COALESCE(trigger_config->>'projectId', '') <> ''",
+    )
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(ids) => ids,
+        Err(err) => {
+            warn!(error = %err, "Failed listing project routines for primary bot rebinding");
+            return;
+        }
+    };
+    let r_repo = Spec005RoutineRepo::new(state.pool.clone());
+    let mut routines = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Ok(Some(routine)) = r_repo.get_routine(id).await {
+            routines.push(routine);
+        }
+    }
+    rebind_project_routines(state, &routines).await;
+}
+
 async fn sync_routine_upsert_to_hub(
     state: &AppState,
     fallback_member_id: &str,
@@ -486,6 +612,7 @@ async fn sync_routine_upsert_to_hub(
     routine: &Routine,
     seat_id: &str,
 ) -> ApiResult<Value> {
+    let routine = &rebind_project_routine_to_primary_bot(state, routine).await?;
     let (member_id, bot_id) =
         resolve_routine_primary_bot_identity(state, routine, fallback_member_id).await?;
     let upsert = routine_to_hub_upsert(routine, seat_id)?;
@@ -755,6 +882,119 @@ async fn retry_unsynced_project_routines(
     }
 }
 
+/// Re-register synced local routines that Hub shows as `paused` or no longer lists, provided the
+/// seat is `AUTHORIZED` again. Returns the number of routines re-registered.
+async fn reregister_stale_project_routines(
+    state: &AppState,
+    member_id: &str,
+    user_bearer: Option<&str>,
+    project_id: &str,
+    hub_list: &Value,
+) -> ApiResult<usize> {
+    let listed = hub_schedule_items(hub_list);
+    let stale: Vec<Routine> = list_local_project_routines(&state.pool, project_id)
+        .await?
+        .into_iter()
+        .filter(|routine| {
+            let pending_delete = parse_project_routine_trigger_meta(&routine.trigger_config)
+                .is_none_or(|m| m.pending_delete);
+            let routine_ref = routine.id.to_string();
+            let entry = listed
+                .iter()
+                .find(|it| it.get("routineRef").and_then(Value::as_str) == Some(&routine_ref));
+            !pending_delete
+                && entry.is_none_or(|it| {
+                    it.get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("paused"))
+                })
+        })
+        .collect();
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    let seat =
+        resolve_instance_seat_from_hub(state, member_id, user_bearer, None, project_id).await?;
+    if !seat.status.eq_ignore_ascii_case("AUTHORIZED") {
+        return Ok(0);
+    }
+    let mut registered = 0;
+    for routine in &stale {
+        // A re-added member gets a new seat; keep the routine pointed at the current one.
+        sqlx::query(
+            r#"
+            UPDATE routines
+            SET trigger_config = COALESCE(trigger_config, '{}'::jsonb)
+                    || jsonb_build_object('seatId', $2::text, 'hubSynced', false),
+                updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(routine.id)
+        .bind(&seat.seat_id)
+        .execute(&state.pool)
+        .await?;
+        match sync_routine_upsert_to_hub(state, member_id, project_id, routine, &seat.seat_id).await
+        {
+            Ok(_) => {
+                set_routine_hub_synced(&state.pool, routine.id, true).await?;
+                registered += 1;
+            }
+            Err(err) => warn!(
+                project_id = %project_id,
+                routine_id = %routine.id,
+                error = ?err,
+                "Re-registering project schedule failed; will retry on next list"
+            ),
+        }
+    }
+    Ok(registered)
+}
+
+fn hub_schedule_items(resp: &Value) -> Vec<Value> {
+    resp.get("schedules")
+        .or_else(|| resp.get("items"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Bring local project routines and Hub registrations back in line and return Hub's list.
+pub(crate) async fn sync_project_schedules(
+    state: &AppState,
+    member_id: &str,
+    user_bearer: Option<&str>,
+    project_id: &str,
+) -> ApiResult<Value> {
+    let local = list_local_project_routines(&state.pool, project_id).await?;
+    rebind_project_routines(state, &local).await;
+    let local = list_local_project_routines(&state.pool, project_id).await?;
+    retry_unsynced_project_routines(state, member_id, project_id, &local).await;
+
+    let path = hub_paths::project_schedules(project_id);
+    let hub_resp = state
+        .enterprise
+        .hub_client
+        .get_project_json(&state.config, member_id, user_bearer, &path)
+        .await?;
+    match reregister_stale_project_routines(state, member_id, user_bearer, project_id, &hub_resp)
+        .await
+    {
+        Ok(0) => Ok(hub_resp),
+        Ok(_) => {
+            state
+                .enterprise
+                .hub_client
+                .get_project_json(&state.config, member_id, user_bearer, &path)
+                .await
+        }
+        Err(err) => {
+            warn!(project_id = %project_id, error = ?err, "Project schedule re-registration skipped");
+            Ok(hub_resp)
+        }
+    }
+}
+
 // ============================================================================
 // Desktop-Facing Project Schedule Endpoints (`Spec 024.1` Task 2.2)
 // ============================================================================
@@ -772,15 +1012,8 @@ pub async fn list_project_schedules(
     let _ent_id = require_enterprise_projects(&state)?;
     let user_bearer = extract_user_enterprise_bearer(&headers);
 
-    let initial_local = list_local_project_routines(&state.pool, &project_id).await?;
-    retry_unsynced_project_routines(&state, &auth.user_id, &project_id, &initial_local).await;
-
-    let path = hub_paths::project_schedules(&project_id);
-    let hub_resp = state
-        .enterprise
-        .hub_client
-        .get_project_json(&state.config, &auth.user_id, user_bearer.as_deref(), &path)
-        .await?;
+    let hub_resp =
+        sync_project_schedules(&state, &auth.user_id, user_bearer.as_deref(), &project_id).await?;
 
     let local_routines = list_local_project_routines(&state.pool, &project_id).await?;
     let local_map: HashMap<String, Routine> = local_routines
@@ -788,12 +1021,7 @@ pub async fn list_project_schedules(
         .map(|r| (r.id.to_string(), r))
         .collect();
 
-    let raw_items = hub_resp
-        .get("schedules")
-        .or_else(|| hub_resp.get("items"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let raw_items = hub_schedule_items(&hub_resp);
 
     let mut enriched: Vec<Value> = Vec::with_capacity(raw_items.len());
     for mut item in raw_items {
@@ -826,9 +1054,7 @@ pub async fn list_project_schedules(
                     }
                     obj.insert(
                         "cronExpression".to_owned(),
-                        local
-                            .cron_expression
-                            .clone()
+                        hub_cron_expression(local)
                             .map(Value::String)
                             .unwrap_or(Value::Null),
                     );
@@ -1859,18 +2085,49 @@ pub async fn internal_report_project_schedule_run(
     };
     let body = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
     let path = hub_paths::project_schedule_runs(&project_id, &routine_id);
-    let resp = state
-        .enterprise
-        .hub_client
-        .post_project_json_as_primary_bot(
-            &state.config,
-            &bot.owner_user_id,
-            &bot.id.to_string(),
-            &path,
-            &body,
-            None,
-        )
-        .await?;
+    let bot_id_text = bot.id.to_string();
+    let post_report = || {
+        state
+            .enterprise
+            .hub_client
+            .post_project_json_as_primary_bot(
+                &state.config,
+                &bot.owner_user_id,
+                &bot_id_text,
+                &path,
+                &body,
+                None,
+            )
+    };
+    let resp = match post_report().await {
+        Err(err) if is_hub_not_found(&err) => {
+            let routine = match Uuid::parse_str(&routine_id) {
+                Ok(id) => {
+                    Spec005RoutineRepo::new(state.pool.clone())
+                        .get_routine(id)
+                        .await?
+                }
+                Err(_) => None,
+            };
+            let Some(routine) = routine.filter(|r| {
+                parse_project_routine_trigger_meta(&r.trigger_config)
+                    .is_some_and(|m| m.project_id == project_id && !m.pending_delete)
+            }) else {
+                return Err(err);
+            };
+            sync_routine_upsert_to_hub(
+                &state,
+                &bot.owner_user_id,
+                &project_id,
+                &routine,
+                &report.seat_id,
+            )
+            .await?;
+            set_routine_hub_synced(&state.pool, routine.id, true).await?;
+            post_report().await?
+        }
+        other => other?,
+    };
     Ok(Json(json!({
         "reported": true,
         "hub": resp,

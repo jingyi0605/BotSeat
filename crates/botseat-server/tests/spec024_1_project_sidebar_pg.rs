@@ -534,6 +534,28 @@ async fn mock_hub_handler(
             )
                 .into_response();
         }
+        let routine_ref = path
+            .strip_prefix(&format!("{proj_prefix}/schedules/"))
+            .and_then(|s| s.strip_suffix("/runs"))
+            .unwrap_or_default();
+        if !state
+            .schedules
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|it| it.get("routineRef").and_then(Value::as_str) == Some(routine_ref))
+        {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": {
+                        "code": "project_schedule_not_found",
+                        "message": "Project schedule not found"
+                    }
+                })),
+            )
+                .into_response();
+        }
         return (
             StatusCode::OK,
             Json(json!({
@@ -1555,6 +1577,135 @@ async fn task_2_2_project_schedules_crud_rollback_unsynced_retry_gate_and_inboun
         assert_eq!(posted[1]["content"], json!("Routine message part 2"));
     }
     server_handle.abort();
+    hub_handle.abort();
+}
+
+#[tokio::test]
+async fn task_2_2_schedules_recover_after_restore_and_follow_primary_bot_change() {
+    let (hub_url, hub_state, hub_handle) = start_mock_hub().await;
+    let (app, token) = new_enterprise_app_with_hub(hub_url).await;
+    let (primary, secondary) = seed_enterprise_bots(&app.pool).await;
+    let seat = |status: &str| {
+        vec![json!({
+            "seatId": SEAT_ALICE_ID,
+            "projectId": PROJ_1_ID,
+            "instanceId": "inst-alpha",
+            "ownerMemberId": "member-alice",
+            "status": status
+        })]
+    };
+    *hub_state.seats.lock().unwrap() = seat("AUTHORIZED");
+    let binding = Spec011CollabRepo::new(app.pool.clone())
+        .ensure_project_channel_binding(
+            "ent-spec024-1",
+            "hub-ch-proj-1",
+            PROJ_1_ID,
+            "Alpha Project",
+            "member",
+            &json!({ "channelKind": "project" }),
+            Some(primary.id),
+            None,
+        )
+        .await
+        .unwrap();
+    let schedules_uri = format!("/api/enterprise/projects/{PROJ_1_ID}/schedules");
+    let list = || async {
+        response_json(
+            app.send(user_req(Method::GET, &schedules_uri, &token, None))
+                .await,
+        )
+        .await
+    };
+    let created = response_json(
+        app.send(user_req(
+            Method::POST,
+            &schedules_uri,
+            &token,
+            Some(json!({
+                "name": "Twice Daily",
+                "prompt": "Report",
+                "scheduleKind": "cron",
+                "cronExpressions": ["0 9 * * *", "0 18 * * *"]
+            })),
+        ))
+        .await,
+    )
+    .await;
+    let routine_id = created["routine"]["id"].as_str().unwrap().to_owned();
+    let hub_entry = || hub_state.schedules.lock().unwrap().first().cloned();
+    assert_eq!(
+        hub_entry().unwrap()["cronExpression"],
+        json!("0 9 * * *; 0 18 * * *")
+    );
+
+    // Paused on Hub while the seat is unauthorized: left alone.
+    hub_state.schedules.lock().unwrap()[0]["status"] = json!("paused");
+    *hub_state.seats.lock().unwrap() = seat("REVOKED");
+    assert_eq!(list().await["schedules"][0]["status"], json!("paused"));
+
+    // Re-authorizing through the instance re-registers it.
+    *hub_state.seats.lock().unwrap() = seat("AUTHORIZED");
+    let authorized = app
+        .send(user_req(
+            Method::POST,
+            &format!("/api/enterprise/projects/{PROJ_1_ID}/seats/{SEAT_ALICE_ID}/authorization"),
+            &token,
+            Some(json!({ "action": "authorize" })),
+        ))
+        .await;
+    assert_eq!(authorized.status(), StatusCode::OK);
+    assert_eq!(hub_entry().unwrap()["status"], json!("enabled"));
+
+    // A row that Hub dropped is restored by the next list.
+    hub_state.schedules.lock().unwrap().clear();
+    let listed = list().await;
+    assert_eq!(listed["schedules"][0]["routineRef"], json!(routine_id));
+    assert_eq!(listed["schedules"][0]["hubSynced"], json!(true));
+
+    // report-run on a missing row re-registers and retries once.
+    hub_state.schedules.lock().unwrap().clear();
+    let reported = app
+        .send(internal_req(
+            Method::POST,
+            &format!(
+                "/api/internal/enterprise/projects/{PROJ_1_ID}/schedules/{routine_id}/report-run"
+            ),
+            Some(json!({ "botId": primary.id, "seatId": SEAT_ALICE_ID, "status": "succeeded" })),
+        ))
+        .await;
+    assert_eq!(reported.status(), StatusCode::OK);
+    assert!(hub_entry().is_some());
+
+    // Switching the primary bot rebinds the routine and registers it as the new bot.
+    for (bot_id, is_primary) in [(primary.id, false), (secondary.id, true)] {
+        sqlx::query("UPDATE bots SET is_primary = $2 WHERE id = $1")
+            .bind(bot_id)
+            .bind(is_primary)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+    }
+    hub_state.requests.lock().unwrap().clear();
+    let listed = list().await;
+    assert_eq!(listed["schedules"][0]["hubSynced"], json!(true));
+    assert_eq!(
+        listed["schedules"][0]["localRoutine"]["bot_id"],
+        json!(secondary.id)
+    );
+    assert_eq!(
+        listed["schedules"][0]["localRoutine"]["executor_bot_id"],
+        json!(secondary.id)
+    );
+    assert!(hub_state.requests.lock().unwrap().iter().any(|r| {
+        r.method == "PUT" && r.headers.get(HEADER_BOT_ID) == Some(&secondary.id.to_string())
+    }));
+    let members: Vec<Uuid> =
+        sqlx::query_scalar("SELECT bot_id FROM channel_members WHERE channel_id = $1")
+            .bind(binding.channel_id)
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(members, vec![secondary.id]);
     hub_handle.abort();
 }
 

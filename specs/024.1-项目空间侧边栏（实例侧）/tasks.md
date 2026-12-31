@@ -47,6 +47,8 @@
   - 主要改哪里：`crates/botseat-server/src/spec005/internal_tools.rs`、`crates/botseat-worker/src/spec005/internal_tool_bridge.rs`
   - 验证方式：对应 Parity / PG17 回归测试。
 
+> 第 2 轮独立复核整改（任务 2.2，详见 `design.md` §2.3.2）：席位恢复后自动重新登记；主机器人更换后 Routine 改绑；上报 404 重新登记并重试一次；多 cron 表达式连接展示；交付物存入透传 200/201。回归用例 `task_2_2_schedules_recover_after_restore_and_follow_primary_bot_change`，`spec024_1_*` 与 `spec004_2_*` PG17 测试 18 项通过、1 项忽略（需外部 Magpie 服务）。
+
 ## 阶段 3：桌面端
 
 - [x] 3.1 胶囊打开侧边栏与成员区

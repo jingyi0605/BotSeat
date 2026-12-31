@@ -75,6 +75,14 @@ BotSeat Hub（Spec 015 接口）
 5. 执行结束上报 `POST .../runs`（状态、下次运行时间）。
 6. 编辑/启停/删除：先改本地 Routine，再同步 Hub；Hub 同步失败时保留本地修改并在侧边栏标记“未同步”，下次刷新自动重试。
 
+登记自愈（`sync_project_schedules`，在列表查询与席位授权成功后执行）：
+
+- 席位恢复 `AUTHORIZED` 后，本地项目 Routine 若在 Hub 上为 `paused` 或缺失，重新 `PUT` 登记；席位 ID 变化（移除后重新加入）时同步更新 `trigger_config.seatId`。
+- 主机器人更换后，把本人项目 Routine 的 `bot_id` / `executor_bot_id` 与项目群成员改到新的主机器人并重新登记；上报主机器人变更时、以及每次向 Hub 登记前执行同样的改绑，不跨所有者迁移。
+- 运行上报收到 404 时先重新登记，再重试一次。
+- Hub 仅有一个 `cronExpression` 展示字段，多条 cron 表达式用 `"; "` 连接。
+- 交付物存入知识库透传 Hub 的 200（已存在）/ 201（新建）。
+
 #### 2.3.3 知识库
 
 1. 列表：代理 Hub `GET .../knowledge`，透传 `canDelete` 与存储状态。
