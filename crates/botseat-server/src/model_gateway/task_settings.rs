@@ -129,7 +129,8 @@ fn classify_builtin_tool_group(name: &str) -> (&'static str, bool) {
         | "CreateBotShareJson" => ("memory", false),
         "CreateOutcome" | "UpdateOutcome" | "CloseOutcome" | "QueryOutcomes" | "TrackOutcome"
         | "CreateTodo" | "SuggestTodo" | "TodoWrite" => ("goals", false),
-        "SearchPlugins"
+        "GetPluginStats"
+        | "SearchPlugins"
         | "GetPlugin"
         | "InstallPlugin"
         | "UninstallPlugin"
