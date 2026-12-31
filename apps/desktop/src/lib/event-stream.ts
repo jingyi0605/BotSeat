@@ -237,24 +237,36 @@ export class EventStreamClient {
   private async runLoop(signal: AbortSignal): Promise<void> {
     let consecutiveSseUnsupported = 0;
     let pollCyclesSinceFallback = 0;
+    let consecutiveSnapshotRequired = 0;
     let backoffMs = this.initialBackoffMs;
 
     while (!this.stopped && !signal.aborted) {
       try {
+        let hitSnapshotRequired = false;
         if (consecutiveSseUnsupported < 2) {
-          await this.consumeSseOnce(signal);
+          hitSnapshotRequired = await this.consumeSseOnce(signal);
           consecutiveSseUnsupported = 0;
           pollCyclesSinceFallback = 0;
-          backoffMs = this.initialBackoffMs;
         } else {
-          await this.consumePollOnce(signal);
-          backoffMs = this.initialBackoffMs;
+          hitSnapshotRequired = await this.consumePollOnce(signal);
           pollCyclesSinceFallback += 1;
           // Periodically probe SSE recovery after 3 healthy long-poll cycles
           if (pollCyclesSinceFallback >= 3) {
             consecutiveSseUnsupported = 0;
             pollCyclesSinceFallback = 0;
           }
+        }
+        if (hitSnapshotRequired) {
+          consecutiveSnapshotRequired += 1;
+          // First recovery reconnects immediately; repeated consecutive `snapshot.required`
+          // responses back off so a mismatched cursor can never spin-loop.
+          if (consecutiveSnapshotRequired >= 2) {
+            await this.sleepWithWakeup(backoffMs, signal);
+            backoffMs = Math.min(backoffMs * 2, this.maxBackoffMs);
+          }
+        } else {
+          consecutiveSnapshotRequired = 0;
+          backoffMs = this.initialBackoffMs;
         }
       } catch (err) {
         if (this.stopped || signal.aborted) {
@@ -325,7 +337,7 @@ export class EventStreamClient {
     return headers;
   }
 
-  private async consumeSseOnce(signal: AbortSignal): Promise<void> {
+  private async consumeSseOnce(signal: AbortSignal): Promise<boolean> {
     const url = `${this.baseUrl}/api/v0/events?after=${encodeURIComponent(this.cursor)}&capabilities=parallelTasksV1`;
     const { controller: attempt, cleanup } = createLinkedAbortController(signal);
     this.attemptController = attempt;
@@ -367,7 +379,7 @@ export class EventStreamClient {
       if (this.attemptController === attempt) {
         this.attemptController = null;
       }
-      return;
+      return false;
     }
 
     if (response.status === 401) {
@@ -381,7 +393,7 @@ export class EventStreamClient {
       }
       this.callbacks.onUnauthorized?.();
       this.stop();
-      return;
+      return false;
     }
     if (!response.ok) {
       const msg = `SSE stream unavailable (${response.status})`;
@@ -494,7 +506,7 @@ export class EventStreamClient {
             closeStream();
             const freshCursor = await this.callbacks.onSnapshotRequired(reason);
             this.updateCursor(freshCursor);
-            return; // reconnect cleanly from fresh high-water mark
+            return true; // reconnect cleanly from fresh high-water mark
           }
           if (parsed.sequence) {
             this.updateCursor(parsed.sequence);
@@ -506,6 +518,7 @@ export class EventStreamClient {
           this.callbacks.onEvents(batch);
         }
       }
+      return false;
     } catch (err) {
       if (idleTimedOut) {
         throw new Error("SSE stream idle timeout");
@@ -533,7 +546,7 @@ export class EventStreamClient {
     }
   }
 
-  private async consumePollOnce(signal: AbortSignal): Promise<void> {
+  private async consumePollOnce(signal: AbortSignal): Promise<boolean> {
     // Use an immediate probe (`waitMs=0`) while disconnected so recovery clears the
     // offline banner right away instead of waiting up to 25s for the next event.
     const waitMs = this.connected ? this.pollWaitMs : 0;
@@ -559,7 +572,7 @@ export class EventStreamClient {
       if (response.status === 401) {
         this.callbacks.onUnauthorized?.();
         this.stop();
-        return;
+        return false;
       }
       if (!response.ok) {
         throw await parseStreamHttpError(response, `Long-poll failed (${response.status})`);
@@ -576,7 +589,7 @@ export class EventStreamClient {
         const reason = String(snapshotGap.payload?.reason ?? "cursor_gap");
         const freshCursor = await this.callbacks.onSnapshotRequired(reason);
         this.updateCursor(freshCursor);
-        return;
+        return true;
       }
 
       if (events.length > 0) {
@@ -586,6 +599,7 @@ export class EventStreamClient {
         }
         this.callbacks.onEvents(events);
       }
+      return false;
     } catch (err) {
       if (timedOut) {
         throw new Error("Long-poll timeout");

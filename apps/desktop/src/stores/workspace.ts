@@ -657,12 +657,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   activeSectionRef.current = activeSection;
 
   const refreshSnapshot = useCallback(
-    async (options?: { silent?: boolean }): Promise<string> => {
+    async (options?: { silent?: boolean; resetCursor?: boolean }): Promise<string> => {
       if (!api || !session) {
         return "0";
       }
+      const resetCursor = options?.resetCursor === true;
       if (refreshInFlightRef.current) {
-        return refreshInFlightRef.current;
+        if (!resetCursor) {
+          return refreshInFlightRef.current;
+        }
+        await refreshInFlightRef.current.catch(() => {});
       }
 
       const silent = options?.silent === true;
@@ -682,7 +686,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           const wasOfflineOrCached =
             loadErrorRef.current !== null ||
             (!liveSyncedRef.current && snapshotRef.current !== null);
-          const mergedCursor = maxDecimalCursor(snap.cursor, cursorRef.current);
+          // Authoritative server cursor must replace any stale/ahead local cursor on first live
+          // sync or explicit `snapshot.required` recovery; otherwise `cursor_ahead` loops forever.
+          const mergedCursor =
+            resetCursor || !liveSyncedRef.current
+              ? snap.cursor
+              : maxDecimalCursor(snap.cursor, cursorRef.current);
           const normalizedSnap =
             mergedCursor === snap.cursor ? snap : { ...snap, cursor: mergedCursor };
           liveSyncedRef.current = true;
@@ -1409,7 +1418,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           if (events.some(({ topic }) => topic.startsWith("goal.") || topic === "plugin_work.changed")) {
             setGoalEventSeq((n) => n + 1);
           }
-          if (events.some(({ topic }) => topic.startsWith("enterprise."))) {
+          if (
+            events.some(
+              ({ topic }) =>
+                topic.startsWith("enterprise.") && topic !== "enterprise.channel.synced",
+            )
+          ) {
             setEnterpriseEventSeq((n) => n + 1);
           }
           if (events.some(({ topic }) =>
@@ -1499,7 +1513,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           }
         },
         onSnapshotRequired: async () => {
-          const freshCursor = await refreshSnapshot();
+          const freshCursor = await refreshSnapshot({ resetCursor: true });
           if (!cancelled) {
             setReconnectSeq((n) => n + 1);
           }
