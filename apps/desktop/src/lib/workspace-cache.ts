@@ -1,8 +1,21 @@
 import type { ChannelDetailSnapshot, ClientBootstrapSnapshot } from "./types";
+import type {
+  ProjectMessageView,
+  ProjectParticipantView,
+  ProjectSeatView,
+} from "../features/enterprise/types";
 
 const WORKSPACE_CACHE_PREFIX = "botseat:cache:workspace:";
 const CHANNEL_CACHE_PREFIX = "botseat:cache:channel:";
+const PROJECT_CHAT_CACHE_PREFIX = "botseat:cache:project-chat:";
 const MAX_CACHED_MESSAGES = 200;
+
+export interface CachedProjectChatSnapshot {
+  projectId: string;
+  messages: ProjectMessageView[];
+  seats: ProjectSeatView[];
+  participants: ProjectParticipantView[];
+}
 
 const memoryFallback = new Map<string, string>();
 
@@ -55,6 +68,10 @@ function workspaceKey(authScope: string): string {
 
 function channelKey(authScope: string, channelId: string): string {
   return `${CHANNEL_CACHE_PREFIX}${authScope}:${channelId}`;
+}
+
+function projectChatKey(authScope: string, projectId: string): string {
+  return `${PROJECT_CHAT_CACHE_PREFIX}${authScope}:${projectId}`;
 }
 
 export function readCachedWorkspaceSnapshot(authScope: string): ClientBootstrapSnapshot | null {
@@ -130,14 +147,59 @@ export function writeCachedChannelDetail(
   }
 }
 
+export function readCachedProjectChat(
+  authScope: string,
+  projectId: string,
+): CachedProjectChatSnapshot | null {
+  if (!authScope || !projectId) return null;
+  try {
+    const raw = readRaw(projectChatKey(authScope, projectId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedProjectChatSnapshot> | null;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      parsed.projectId !== projectId ||
+      !Array.isArray(parsed.messages)
+    ) {
+      return null;
+    }
+    return {
+      projectId,
+      messages: parsed.messages,
+      seats: Array.isArray(parsed.seats) ? parsed.seats : [],
+      participants: Array.isArray(parsed.participants) ? parsed.participants : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedProjectChat(
+  authScope: string,
+  snapshot: CachedProjectChatSnapshot,
+): void {
+  if (!authScope || !snapshot.projectId) return;
+  try {
+    const trimmed: CachedProjectChatSnapshot =
+      snapshot.messages.length > MAX_CACHED_MESSAGES
+        ? { ...snapshot, messages: snapshot.messages.slice(-MAX_CACHED_MESSAGES) }
+        : snapshot;
+    writeRaw(projectChatKey(authScope, snapshot.projectId), JSON.stringify(trimmed));
+  } catch {
+    // Ignore serialization errors
+  }
+}
+
 export function clearWorkspaceCacheForScope(authScope: string): void {
   if (!authScope) return;
   const wsKey = workspaceKey(authScope);
   const channelPrefix = `${CHANNEL_CACHE_PREFIX}${authScope}:`;
+  const projectChatPrefix = `${PROJECT_CHAT_CACHE_PREFIX}${authScope}:`;
 
   memoryFallback.delete(wsKey);
   for (const key of Array.from(memoryFallback.keys())) {
-    if (key.startsWith(channelPrefix)) {
+    if (key.startsWith(channelPrefix) || key.startsWith(projectChatPrefix)) {
       memoryFallback.delete(key);
     }
   }
@@ -149,7 +211,7 @@ export function clearWorkspaceCacheForScope(authScope: string): void {
     const keysToRemove: string[] = [];
     for (let i = 0; i < storage.length; i += 1) {
       const key = storage.key(i);
-      if (key && key.startsWith(channelPrefix)) {
+      if (key && (key.startsWith(channelPrefix) || key.startsWith(projectChatPrefix))) {
         keysToRemove.push(key);
       }
     }
