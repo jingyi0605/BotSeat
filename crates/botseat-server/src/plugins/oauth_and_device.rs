@@ -1669,7 +1669,11 @@ async fn complete_oauth_exchange_with_pending(
             manifest.as_ref(),
             &secrets,
         ) {
-            let headers = crate::plugins::connections::build_http_mcp_headers(&secrets);
+            let headers = crate::plugins::connections::build_http_mcp_headers_with_def(
+                conn_def.as_ref(),
+                &next_config,
+                &secrets,
+            );
             let probe_res = async {
                 let client = HttpMcpClient::new(&endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
                     .map_err(|e| e.to_core_error())?;

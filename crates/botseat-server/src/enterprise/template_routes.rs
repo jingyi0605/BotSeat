@@ -1458,7 +1458,127 @@ async fn apply_directives_for_member(
                 .as_deref()
                 .map(botseat_core::enterprise::normalize_enterprise_plugin_key)
                 .filter(|s| !s.is_empty());
-            if let Some(norm) = target_plugin_key {
+            let credential_action = dir
+                .payload
+                .get("credentialAction")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            if let (Some(norm), Some(cred_act)) =
+                (target_plugin_key.as_deref(), credential_action.as_deref())
+                && matches!(cred_act, "refresh" | "clear")
+            {
+                // Spec 014 (M1): Enterprise-shared MCP credential rotation or clear.
+                let hub_cfg = state.config.plugin_hub_config();
+                let policy_member = member_id_hint
+                    .filter(|s| !s.trim().is_empty())
+                    .or(state.config.enterprise_owner_user_id.as_deref())
+                    .unwrap_or("system");
+                let _ = state
+                    .enterprise
+                    .plugin_policy
+                    .get_effective_policy(&hub_cfg, policy_member, true)
+                    .await;
+                let spec010_repo = botseat_db::Spec010PluginRepo::new(state.pool.clone());
+                let conns = spec010_repo
+                    .list_connections(Some(norm))
+                    .await
+                    .unwrap_or_default();
+                if cred_act == "clear" {
+                    let empty_enc =
+                        botseat_db::encrypt_secret(&state.config.auth_secret, b"{}").ok();
+                    for conn in conns {
+                        let _ = spec010_repo
+                            .update_connection_state(
+                                conn.id,
+                                botseat_core::enums::PluginConnectionStatus::NeedsAuth,
+                                &conn.config,
+                                empty_enc.as_deref(),
+                                Some("Enterprise shared credentials cleared by admin"),
+                            )
+                            .await;
+                    }
+                } else if let Ok(Some(item)) = state
+                    .enterprise
+                    .plugin_policy
+                    .install_check(&hub_cfg, policy_member, norm)
+                    .await
+                    && let Some(ref mcp) = item.mcp_config
+                    && !mcp.shared_headers.is_empty()
+                {
+                    let secrets_val = json!({ "headers": mcp.shared_headers });
+                    let raw = serde_json::to_vec(&secrets_val).unwrap_or_default();
+                    let synth_manifest =
+                        botseat_plugins::synthesize_enterprise_plugin_manifest(&item).ok();
+                    let conn_def = synth_manifest.as_ref().and_then(|m| m.connections.first());
+                    if let Ok(enc) = botseat_db::encrypt_secret(&state.config.auth_secret, &raw) {
+                        for conn in conns {
+                            let mut next_cfg = conn.config.clone();
+                            let mut next_status = conn.status;
+                            let mut next_error: Option<String> = None;
+                            // Spec 014 (R1 #6): Re-probe HTTP MCP after rotating shared credentials
+                            // so connections previously in `needs_auth`/`error` recover to `ready`.
+                            if let Some(def) = conn_def
+                                && let Some(ref endpoint) = def.endpoint
+                            {
+                                let headers = botseat_plugins::build_http_mcp_headers(
+                                    Some(def),
+                                    &next_cfg,
+                                    &secrets_val,
+                                );
+                                let probe_res = async {
+                                    let client = botseat_plugins::mcp_client::HttpMcpClient::new(
+                                        endpoint,
+                                        headers,
+                                        botseat_plugins::mcp_client::DEFAULT_HTTP_MCP_TIMEOUT,
+                                    )
+                                    .map_err(|e| e.to_core_error())?;
+                                    use botseat_plugins::mcp_client::McpTransport as _;
+                                    client.initialize().await.map_err(|e| e.to_core_error())?;
+                                    client.list_tools().await.map_err(|e| e.to_core_error())
+                                }
+                                .await;
+                                match probe_res {
+                                    Ok(probed) => {
+                                        let visible =
+                                            botseat_plugins::host_gate::filter_bot_visible_tools(
+                                                Some(def),
+                                                &probed,
+                                            );
+                                        next_cfg["tool_snapshot"] = serde_json::to_value(&visible)
+                                            .unwrap_or_else(|_| json!([]));
+                                        next_status =
+                                            botseat_core::enums::PluginConnectionStatus::Ready;
+                                    }
+                                    Err(err) => {
+                                        next_status =
+                                            botseat_core::enums::PluginConnectionStatus::Error;
+                                        next_error = Some(err.message().to_owned());
+                                    }
+                                }
+                            }
+                            let _ = spec010_repo
+                                .update_connection_state(
+                                    conn.id,
+                                    next_status,
+                                    &next_cfg,
+                                    Some(enc.as_slice()),
+                                    next_error.as_deref(),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            } else if let Some(norm) = target_plugin_key {
+                let hub_cfg = state.config.plugin_hub_config();
+                let policy_member = member_id_hint
+                    .filter(|s| !s.trim().is_empty())
+                    .or(state.config.enterprise_owner_user_id.as_deref())
+                    .unwrap_or("system");
+                let _ = state
+                    .enterprise
+                    .plugin_policy
+                    .get_effective_policy(&hub_cfg, policy_member, true)
+                    .await;
                 if let Ok(conns) = plugin_repo.list_connections(Some(&norm)).await {
                     for conn in conns {
                         let _ = state

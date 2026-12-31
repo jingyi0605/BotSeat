@@ -550,29 +550,7 @@ impl PluginNotificationDispatcher {
         } else if let Some(endpoint) =
             resolve_notif_http_endpoint(&conn.config, conn_def, manifest, secrets)
         {
-            let mut headers = BTreeMap::new();
-            if let Some(hdrs) = secrets.get("headers").and_then(Value::as_object) {
-                for (k, v) in hdrs {
-                    if let Some(s) = v.as_str() {
-                        headers.insert(k.clone(), s.to_owned());
-                    }
-                }
-            }
-            if !headers
-                .keys()
-                .any(|k| k.eq_ignore_ascii_case("authorization"))
-                && let Some(tok) = secrets
-                    .get("API_TOKEN")
-                    .or_else(|| secrets.get("token"))
-                    .or_else(|| secrets.get("GITHUB_TOKEN"))
-                    .or_else(|| secrets.get("access_token"))
-                    .or_else(|| secrets.get("oauth").and_then(|o| o.get("access_token")))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                headers.insert("Authorization".to_owned(), format!("Bearer {tok}"));
-            }
+            let headers = botseat_plugins::build_http_mcp_headers(conn_def, &conn.config, secrets);
             let client = HttpMcpClient::new(&endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
                 .map_err(|e| e.to_core_error())?;
             client
