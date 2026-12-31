@@ -332,10 +332,10 @@ export interface ProjectSeatView {
   authorizedBy: string | null;
   revokedAt: string | null;
   instanceHealth: string | null;
-  /** Optional online indicator returned by extended `/seats` endpoint. */
+  /** Optional online indicator returned by extended `/seats` endpoint (`instanceOnline`). */
   online?: boolean | null;
-  /** Optional avatar URL / visual icon returned by extended `/seats` endpoint. */
-  avatarUrl?: string | null;
+  /** Optional serialized JSON `{"icon":...,"color":...}` avatar reference from Hub `/seats`. */
+  botAvatarRef?: string | null;
   botIcon?: string | null;
   botColor?: string | null;
   createdAt: string | null;
@@ -532,6 +532,8 @@ export interface ProjectScheduleView {
   updatedAt: string;
   /** False when local routine changes have not yet synced to Hub (own schedules only). */
   hubSynced: boolean;
+  /** True when a local deletion failed Hub sync and is queued for retry. */
+  pendingDelete?: boolean;
 }
 
 export interface ProjectScheduleDetailView {

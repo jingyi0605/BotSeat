@@ -201,7 +201,8 @@ export function ProjectInspector({
   };
 
   const effectiveScheduleSeq = scheduleRefreshSeq + enterpriseRefreshSeq + manualRefreshSeq + localScheduleSeq;
-  const effectiveKnowledgeSeq = knowledgeRefreshSeq + enterpriseRefreshSeq + manualRefreshSeq;
+  // Reset knowledge pagination ONLY on knowledge events for this project or explicit manual refresh.
+  const effectiveKnowledgeSeq = knowledgeRefreshSeq + manualRefreshSeq;
 
   return (
     <>

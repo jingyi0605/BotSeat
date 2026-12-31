@@ -1121,6 +1121,23 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
     return mySeatIdSet.size > 0;
   };
 
+  /** Strict initiator check for saving an accepted delivery to project knowledge (no fallback). */
+  const isDeliveryInitiator = (msg: ProjectMessageView): boolean => {
+    if (archived || paused) return false;
+    if (currentUserId && msg.senderMemberId === currentUserId) return false;
+    if (msg.senderSeatId && mySeatIdSet.has(msg.senderSeatId)) return false;
+    if (msg.mentions.some((m) => m.kind === "seat" && mySeatIdSet.has(m.seatId))) return true;
+    const initiatorId = readMetaString(
+      msg.metadata,
+      "initiatorMemberId",
+      "initiator_member_id",
+      "originInitiatorUserId",
+    );
+    if (currentUserId && initiatorId && initiatorId === currentUserId) return true;
+    if (myMemberIds.size > 0 && initiatorId && myMemberIds.has(initiatorId)) return true;
+    return false;
+  };
+
   const handleSend = async () => {
     const content = draft.trim();
     if (!content || archived || paused || sending) return;
@@ -1315,7 +1332,7 @@ export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatView
           msg={msg}
           projectId={project.projectId}
           canReview={canReviewDelivery(msg)}
-          canSaveToKnowledge={canReviewDelivery(msg)}
+          canSaveToKnowledge={isDeliveryInitiator(msg)}
           readOnly={archived || paused}
           client={client}
           t={t}

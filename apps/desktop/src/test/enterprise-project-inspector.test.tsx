@@ -94,7 +94,8 @@ const seatsFixture = {
       mentionHandle: "Jarvis-Alice",
       status: "AUTHORIZED",
       instanceHealth: "healthy",
-      online: true,
+      instanceOnline: true,
+      botAvatarRef: JSON.stringify({ icon: "robot-v1-cat-0100", color: "teal" }),
     },
     {
       seatId: "seat-b",
@@ -106,7 +107,8 @@ const seatsFixture = {
       mentionHandle: "Friday-Bob",
       status: "AUTHORIZED",
       instanceHealth: "offline",
-      online: false,
+      instanceOnline: false,
+      botAvatarRef: null,
     },
     {
       seatId: "seat-removed",
@@ -277,7 +279,7 @@ describe("Spec 024.1 Task 3.1 — ProjectMembersSection", () => {
     const mySeatRow = await within(members).findByTestId("project-member-seat-seat-a");
     const otherSeatRow = within(members).getByTestId("project-member-seat-seat-b");
 
-    // Seat details: bot name, @handle, owner, status badge, online indicator
+    // Seat details: bot name, @handle, owner, status badge, online indicator, and parsed botAvatarRef / fallback letter
     expect(mySeatRow).toHaveTextContent("Jarvis");
     expect(mySeatRow).toHaveTextContent("@Jarvis-Alice");
     expect(mySeatRow).toHaveTextContent("Alice");
@@ -286,9 +288,13 @@ describe("Spec 024.1 Task 3.1 — ProjectMembersSection", () => {
       "data-online",
       "true",
     );
+    expect(mySeatRow.querySelector('[data-robot-icon="robot-v1-cat-0100"]')).not.toBeNull();
     expect(within(otherSeatRow).getByTestId("project-seat-online-dot-seat-b")).toHaveAttribute(
       "data-online",
       "false",
+    );
+    expect(within(otherSeatRow).getByTestId("project-seat-avatar-letter-seat-b")).toHaveTextContent(
+      "F",
     );
 
     // Removed seats and guests never render
@@ -756,6 +762,27 @@ describe("Spec 024.1 Task 3.3 — ProjectKnowledgePanel & DeliveryCardBlock save
         metadata: { title: "Draft", summary: "Pending" },
         createdAt: "2026-12-31T08:05:00Z",
       },
+      {
+        messageId: "m-third-party-accepted",
+        projectId: "proj-alpha",
+        sequence: 3,
+        senderKind: "PRIMARY_BOT",
+        senderMemberId: "mem-bob",
+        senderSeatId: "seat-b",
+        senderDisplay: "Friday",
+        ownerDisplay: "Bob",
+        messageType: "delivery_card",
+        content: "Accepted by Carol, not Alice",
+        mentions: [{ kind: "seat", seatId: "seat-carol", handle: "Nova-Carol" }],
+        cardRef: { delegationId: "del-3", deliveryId: "dlv-carol", deliveryVersion: 1 },
+        cardStatus: "verified_accepted",
+        metadata: {
+          title: "Carol Task",
+          summary: "Done",
+          initiatorMemberId: "mem-carol",
+        },
+        createdAt: "2026-12-31T08:10:00Z",
+      },
     ];
 
     const fake = fakeEnterpriseApi({
@@ -763,7 +790,7 @@ describe("Spec 024.1 Task 3.3 — ProjectKnowledgePanel & DeliveryCardBlock save
       "GET /api/enterprise/projects/proj-alpha/messages": {
         projectId: "proj-alpha",
         messages,
-        latestSequence: 2,
+        latestSequence: 3,
       },
       "POST /api/enterprise/projects/proj-alpha/deliveries/dlv-accepted/knowledge": {
         item: {
@@ -806,6 +833,12 @@ describe("Spec 024.1 Task 3.3 — ProjectKnowledgePanel & DeliveryCardBlock save
     const pendingCard = screen.getByTestId("project-delivery-card-m-pending");
     expect(within(pendingCard).queryByTestId("delivery-save-knowledge-m-pending")).toBeNull();
 
+    // Accepted delivery card initiated by a third party (Carol) must NOT show Save to knowledge to Alice
+    const carolCard = screen.getByTestId("project-delivery-card-m-third-party-accepted");
+    expect(
+      within(carolCard).queryByTestId("delivery-save-knowledge-m-third-party-accepted"),
+    ).toBeNull();
+
     fireEvent.click(saveBtn);
     await waitFor(() =>
       expect(
@@ -816,5 +849,224 @@ describe("Spec 024.1 Task 3.3 — ProjectKnowledgePanel & DeliveryCardBlock save
       await within(acceptedCard).findByTestId("delivery-saved-knowledge-m-accepted"),
     ).toHaveTextContent(T("projectDeliverySavedToKnowledge"));
     expect(onDeliverySavedToKnowledge).toHaveBeenCalledTimes(1);
+  });
+
+  it("honors pendingDelete on project schedules, debounces knowledge search, scopes knowledge refresh, and uses XHR when baseUrl is empty", async () => {
+    const fake = fakeEnterpriseApi({
+      "GET /api/enterprise/projects/proj-alpha/seats": seatsFixture,
+      "GET /api/enterprise/projects/proj-alpha/schedules": {
+        schedules: [
+          {
+            scheduleId: "sched-del",
+            projectId: "proj-alpha",
+            seatId: "seat-a",
+            routineRef: "rout-del",
+            botDisplayName: "Jarvis",
+            ownerMemberId: "mem-alice",
+            ownerDisplayName: "Alice",
+            ownedByMe: true,
+            name: "Deleting Schedule",
+            promptSummary: "Being deleted",
+            scheduleKind: "cron",
+            cronExpression: "0 9 * * *",
+            status: "disabled",
+            updatedAt: "2026-12-31T09:00:00Z",
+            hubSynced: false,
+            pendingDelete: true,
+          },
+        ],
+      },
+      "GET /api/enterprise/projects/proj-alpha/knowledge": ({ path }: { path: string }) => {
+        const qs = path.includes("?")
+          ? new URLSearchParams(path.split("?")[1])
+          : new URLSearchParams();
+        if (qs.get("cursor") === "cur-2") {
+          return {
+            items: [
+              {
+                itemId: "k-page2",
+                projectId: "proj-alpha",
+                fileName: "page2.md",
+                mimeType: "text/markdown",
+                sizeBytes: 100,
+                sha256: "p2",
+                sourceKind: "UPLOAD",
+                canDelete: true,
+                createdAt: "2026-12-31T08:00:00Z",
+                updatedAt: "2026-12-31T08:00:00Z",
+              },
+            ],
+            nextCursor: null,
+            storage: { name: "OSS", configured: true },
+          };
+        }
+        return {
+          items: [
+            {
+              itemId: "k-page1",
+              projectId: "proj-alpha",
+              fileName: qs.get("query") ? `filtered-${qs.get("query")}.md` : "page1.md",
+              mimeType: "text/markdown",
+              sizeBytes: 100,
+              sha256: "p1",
+              sourceKind: "UPLOAD",
+              canDelete: true,
+              createdAt: "2026-12-31T08:00:00Z",
+              updatedAt: "2026-12-31T08:00:00Z",
+            },
+          ],
+          nextCursor: qs.get("query") ? null : "cur-2",
+          storage: { name: "OSS", configured: true },
+        };
+      },
+    });
+    const client = createEnterpriseClient(fake.api)!;
+
+    const { rerender } = render(
+      <TooltipProvider>
+        <ProjectInspector
+          project={makeProject()}
+          client={client}
+          bots={localBots}
+          locale="en-US"
+          paused={false}
+          currentUserId="mem-alice"
+          enterpriseRefreshSeq={0}
+          knowledgeRefreshSeq={0}
+          onClose={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    // pendingDelete schedule shows Deleting badge and hides toggle/test/delete controls
+    const pendingRow = await screen.findByTestId("project-schedule-row-sched-del");
+    expect(
+      within(pendingRow).getByTestId("project-schedule-pending-delete-sched-del"),
+    ).toHaveTextContent(T("projectSchedulePendingDelete"));
+    expect(within(pendingRow).queryByTestId("project-schedule-toggle-sched-del")).toBeNull();
+    expect(within(pendingRow).queryByTestId("project-schedule-test-sched-del")).toBeNull();
+    expect(within(pendingRow).queryByTestId("project-schedule-delete-sched-del")).toBeNull();
+
+    // Switch to Knowledge tab and load page 2
+    fireEvent.click(screen.getByRole("radio", { name: T("projectInspectorTabKnowledge") }));
+    await screen.findByTestId("project-knowledge-row-k-page1");
+    fireEvent.click(screen.getByTestId("project-knowledge-load-more-btn"));
+    await screen.findByTestId("project-knowledge-row-k-page2");
+    const kbCallsBefore = fake.find("GET", "/api/enterprise/projects/proj-alpha/knowledge").length;
+
+    // Bumping unrelated enterpriseRefreshSeq must NOT reset knowledge list to page 1!
+    rerender(
+      <TooltipProvider>
+        <ProjectInspector
+          project={makeProject()}
+          client={client}
+          bots={localBots}
+          locale="en-US"
+          paused={false}
+          currentUserId="mem-alice"
+          enterpriseRefreshSeq={5}
+          knowledgeRefreshSeq={0}
+          onClose={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.getByTestId("project-knowledge-row-k-page2")).toBeVisible();
+    expect(fake.find("GET", "/api/enterprise/projects/proj-alpha/knowledge")).toHaveLength(
+      kbCallsBefore,
+    );
+
+    // Bumping knowledgeRefreshSeq (for this project) DOES reload page 1
+    rerender(
+      <TooltipProvider>
+        <ProjectInspector
+          project={makeProject()}
+          client={client}
+          bots={localBots}
+          locale="en-US"
+          paused={false}
+          currentUserId="mem-alice"
+          enterpriseRefreshSeq={5}
+          knowledgeRefreshSeq={1}
+          onClose={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    await waitFor(() =>
+      expect(fake.find("GET", "/api/enterprise/projects/proj-alpha/knowledge")).toHaveLength(
+        kbCallsBefore + 1,
+      ),
+    );
+
+    // Search input debounces 300ms before calling listProjectKnowledge
+    const callsBeforeSearch = fake.find(
+      "GET",
+      "/api/enterprise/projects/proj-alpha/knowledge",
+    ).length;
+    fireEvent.change(screen.getByTestId("project-knowledge-search"), {
+      target: { value: "arch" },
+    });
+    // Immediately after typing, no new request has fired yet
+    expect(fake.find("GET", "/api/enterprise/projects/proj-alpha/knowledge")).toHaveLength(
+      callsBeforeSearch,
+    );
+    await waitFor(
+      () =>
+        expect(fake.find("GET", "/api/enterprise/projects/proj-alpha/knowledge")).toHaveLength(
+          callsBeforeSearch + 1,
+        ),
+      { timeout: 1_000 },
+    );
+    expect(
+      fake.find("GET", "/api/enterprise/projects/proj-alpha/knowledge").at(-1)?.path,
+    ).toContain("query=arch");
+
+    // Upload progress still uses XMLHttpRequest with a relative URL when baseUrl === ""
+    const openedUrls: string[] = [];
+    const origXhr = globalThis.XMLHttpRequest;
+    class FakeRelativeXhr {
+      upload: { onprogress?: (ev: { lengthComputable: boolean; loaded: number; total: number }) => void } = {};
+      withCredentials = false;
+      status = 201;
+      responseText = JSON.stringify({
+        item: {
+          itemId: "k-rel",
+          projectId: "proj-alpha",
+          fileName: "rel.txt",
+          mimeType: "text/plain",
+          sizeBytes: 3,
+          sha256: "rel",
+          sourceKind: "UPLOAD",
+          canDelete: true,
+          createdAt: "2026-12-31T08:00:00Z",
+          updatedAt: "2026-12-31T08:00:00Z",
+        },
+      });
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      open(_method: string, url: string) {
+        openedUrls.push(url);
+      }
+      setRequestHeader() {}
+      send() {
+        this.upload.onprogress?.({ lengthComputable: true, loaded: 50, total: 100 });
+        this.onload?.();
+      }
+    }
+    globalThis.XMLHttpRequest = FakeRelativeXhr as unknown as typeof XMLHttpRequest;
+    try {
+      const relApi = Object.assign({}, fake.api, { getBaseUrl: () => "" }) as WorkspaceApi;
+      const relClient = createEnterpriseClient(relApi)!;
+      const progressEvents: number[] = [];
+      const uploaded = await relClient.uploadProjectKnowledge(
+        "proj-alpha",
+        new File(["abc"], "rel.txt", { type: "text/plain" }),
+        (p) => progressEvents.push(p),
+      );
+      expect(uploaded.itemId).toBe("k-rel");
+      expect(openedUrls).toEqual(["/api/enterprise/projects/proj-alpha/knowledge"]);
+      expect(progressEvents).toEqual([50, 100]);
+    } finally {
+      globalThis.XMLHttpRequest = origXhr;
+    }
   });
 });

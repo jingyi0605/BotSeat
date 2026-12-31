@@ -231,7 +231,8 @@ export function ProjectSchedulesPanel({
         <ul className="space-y-1" data-testid="project-schedules-list">
           {sortedSchedules.map((schedule) => {
             const desc = describeRoutineSchedule(scheduleToBotRoutine(schedule), locale, tv);
-            const isPausedOrDisabled = schedule.status !== "enabled";
+            const pendingDelete = Boolean(schedule.pendingDelete);
+            const isPausedOrDisabled = pendingDelete || schedule.status !== "enabled";
             const ownerBits = [
               schedule.botDisplayName,
               schedule.ownerDisplayName || schedule.ownerMemberId,
@@ -255,14 +256,18 @@ export function ProjectSchedulesPanel({
                 data-testid={`project-schedule-row-${schedule.scheduleId}`}
                 data-owned={schedule.ownedByMe ? "true" : "false"}
                 data-paused={isPausedOrDisabled ? "" : undefined}
+                data-pending-delete={pendingDelete ? "true" : undefined}
                 className="group flex items-start gap-1 rounded-[var(--radius-md)] px-1.5 transition-colors hover:bg-[var(--bg-surface-subtle)]"
               >
                 <button
                   type="button"
-                  onClick={() =>
-                    schedule.ownedByMe ? onEditSchedule(schedule) : onViewSchedule(schedule)
-                  }
-                  className="bs-inspector-routine min-w-0 flex-1 text-left outline-none focus-visible:shadow-[var(--shadow-focus)] rounded-[var(--radius-sm)] cursor-pointer"
+                  disabled={pendingDelete}
+                  onClick={() => {
+                    if (pendingDelete) return;
+                    if (schedule.ownedByMe) onEditSchedule(schedule);
+                    else onViewSchedule(schedule);
+                  }}
+                  className="bs-inspector-routine min-w-0 flex-1 text-left outline-none focus-visible:shadow-[var(--shadow-focus)] rounded-[var(--radius-sm)] cursor-pointer disabled:cursor-default"
                   data-paused={isPausedOrDisabled ? "" : undefined}
                 >
                   <span className="bs-inspector-routine-icon self-start mt-0.5" aria-hidden="true">
@@ -273,20 +278,32 @@ export function ProjectSchedulesPanel({
                       <span className="truncate text-body-sm font-medium text-[var(--text-primary)]">
                         {schedule.name}
                       </span>
-                      {schedule.ownedByMe && !schedule.hubSynced ? (
+                      {pendingDelete ? (
                         <Badge
                           tone="warning"
                           size="sm"
-                          data-testid={`project-schedule-unsynced-${schedule.scheduleId}`}
+                          data-testid={`project-schedule-pending-delete-${schedule.scheduleId}`}
                         >
-                          {t("projectScheduleUnsynced")}
+                          {t("projectSchedulePendingDelete")}
                         </Badge>
-                      ) : null}
-                      {schedule.status !== "enabled" ? (
-                        <Badge tone={scheduleStatusTone(schedule.status)} size="sm">
-                          {scheduleStatusLabel(schedule.status, t)}
-                        </Badge>
-                      ) : null}
+                      ) : (
+                        <>
+                          {schedule.ownedByMe && !schedule.hubSynced ? (
+                            <Badge
+                              tone="warning"
+                              size="sm"
+                              data-testid={`project-schedule-unsynced-${schedule.scheduleId}`}
+                            >
+                              {t("projectScheduleUnsynced")}
+                            </Badge>
+                          ) : null}
+                          {schedule.status !== "enabled" ? (
+                            <Badge tone={scheduleStatusTone(schedule.status)} size="sm">
+                              {scheduleStatusLabel(schedule.status, t)}
+                            </Badge>
+                          ) : null}
+                        </>
+                      )}
                     </span>
 
                     {ownerBits ? (
@@ -318,7 +335,7 @@ export function ProjectSchedulesPanel({
                   </span>
                 </button>
 
-                {schedule.ownedByMe && !archived && !paused ? (
+                {schedule.ownedByMe && !pendingDelete && !archived && !paused ? (
                   <span className="mt-1.5 flex shrink-0 items-center gap-0.5">
                     <IconButton
                       size="sm"

@@ -347,10 +347,33 @@ export function normalizeManifest(raw: unknown): HandoverManifestView {
   };
 }
 
+function parseBotAvatarRef(raw: string | null): { icon: string | null; color: string | null } {
+  if (!raw) return { icon: null, color: null };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      const rawIcon = optStr(obj.icon);
+      const icon =
+        rawIcon && !/^(?:https?:\/\/|data:|blob:|\/)/i.test(rawIcon) ? rawIcon : null;
+      const color = optStr(obj.color);
+      return { icon, color };
+    }
+  } catch {
+    /* ignore malformed botAvatarRef */
+  }
+  return { icon: null, color: null };
+}
+
 export function normalizeProjectSeat(raw: unknown): ProjectSeatView {
   const o = rec(raw);
   const rawStatus = str(pick(o, "status"), "PENDING_AUTHORIZATION").trim().toUpperCase();
-  const rawOnline = pick(o, "online", "isOnline", "is_online");
+  const rawOnline = pick(o, "instanceOnline", "instance_online", "online", "isOnline", "is_online");
+  const botAvatarRef = optStr(pick(o, "botAvatarRef", "bot_avatar_ref"));
+  const parsedAvatar = parseBotAvatarRef(botAvatarRef);
+  const rawIcon = optStr(pick(o, "botIcon", "bot_icon", "icon"));
+  const safeDirectIcon =
+    rawIcon && !/^(?:https?:\/\/|data:|blob:|\/)/i.test(rawIcon) ? rawIcon : null;
   return {
     seatId: str(pick(o, "seatId", "seat_id", "id")),
     projectId: str(pick(o, "projectId", "project_id")),
@@ -370,9 +393,9 @@ export function normalizeProjectSeat(raw: unknown): ProjectSeatView {
     revokedAt: optStr(pick(o, "revokedAt", "revoked_at")),
     instanceHealth: optStr(pick(o, "instanceHealth", "instance_health")),
     online: typeof rawOnline === "boolean" ? rawOnline : null,
-    avatarUrl: optStr(pick(o, "avatarUrl", "avatar_url", "botAvatarUrl", "bot_avatar_url")),
-    botIcon: optStr(pick(o, "botIcon", "bot_icon", "icon")),
-    botColor: optStr(pick(o, "botColor", "bot_color", "color")),
+    botAvatarRef,
+    botIcon: parsedAvatar.icon ?? safeDirectIcon,
+    botColor: parsedAvatar.color ?? optStr(pick(o, "botColor", "bot_color", "color")),
     createdAt: optStr(pick(o, "createdAt", "created_at")),
     updatedAt: optStr(pick(o, "updatedAt", "updated_at")),
   };
@@ -608,6 +631,7 @@ export function normalizeProjectSchedule(raw: unknown): ProjectScheduleView {
     lastRunStatus,
     updatedAt: str(pick(o, "updatedAt", "updated_at")),
     hubSynced: typeof rawHubSynced === "boolean" ? rawHubSynced : true,
+    pendingDelete: bool(pick(o, "pendingDelete", "pending_delete"), false),
   };
 }
 
@@ -1135,11 +1159,13 @@ export function createEnterpriseClient(api: WorkspaceApi | null, enterpriseSessi
       const encodedName = enc(file.name);
       const baseUrl = api?.getBaseUrl?.();
 
-      // Use XMLHttpRequest in live HTTP mode so large uploads stream real progress events.
-      if (onProgress && baseUrl && typeof XMLHttpRequest !== "undefined") {
+      // Use XMLHttpRequest in live HTTP mode (including relative URL when baseUrl is "")
+      // so large uploads stream real progress events.
+      if (onProgress && typeof baseUrl === "string" && typeof XMLHttpRequest !== "undefined") {
+        const uploadUrl = `${baseUrl.replace(/\/+$/, "")}${path}`;
         const parsed = await new Promise<unknown>((resolve, reject) => {
           const xhr = new XMLHttpRequest();
-          xhr.open("POST", `${baseUrl}${path}`);
+          xhr.open("POST", uploadUrl);
           xhr.withCredentials = true;
           xhr.setRequestHeader("Accept", "application/json");
           xhr.setRequestHeader(CLIENT_CAPABILITIES_HEADER, DESKTOP_CLIENT_CAPABILITIES.join(","));

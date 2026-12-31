@@ -993,7 +993,7 @@ export function WorkspaceShell({
     routineEventSeq,
     goalEventSeq,
     enterpriseEventSeq,
-    projectKnowledgeEventSeq,
+    projectKnowledgeEventSeqByProject,
     projectScheduleEventSeq,
     botTasksByBot,
     sideChatsByBot,
@@ -1190,7 +1190,9 @@ export function WorkspaceShell({
   const [enterpriseCenterPanel, setEnterpriseCenterPanel] = useState<EnterprisePanelId>("delegations");
   const [enterpriseCenterFocusProjectId, setEnterpriseCenterFocusProjectId] = useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
-  const [projectKnowledgeLocalSeq, setProjectKnowledgeLocalSeq] = useState(0);
+  const [projectKnowledgeLocalSeqByProject, setProjectKnowledgeLocalSeqByProject] = useState<
+    Record<string, number>
+  >({});
   const projectChatRef = useRef<ProjectChatViewHandle | null>(null);
   const [pluginsInitialView, setPluginsInitialView] = useState<PluginCenterView>("featured");
   const [storageComposerRefreshSeq, setStorageComposerRefreshSeq] = useState(0);
@@ -1992,7 +1994,10 @@ export function WorkspaceShell({
       locale={locale}
       paused={enterprisePaused}
       currentUserId={session?.user?.id ?? null}
-      knowledgeRefreshSeq={projectKnowledgeEventSeq + projectKnowledgeLocalSeq + reconnectSeq}
+      knowledgeRefreshSeq={
+        (projectKnowledgeEventSeqByProject[projectInspectorTarget.project.projectId] ?? 0) +
+        (projectKnowledgeLocalSeqByProject[projectInspectorTarget.project.projectId] ?? 0)
+      }
       scheduleRefreshSeq={projectScheduleEventSeq + reconnectSeq}
       enterpriseRefreshSeq={enterpriseRefresh}
       onOpenProjectSpaces={(pid) => {
@@ -2769,7 +2774,11 @@ export function WorkspaceShell({
                   setEnterpriseCenterOpen(true);
                 }}
                 onDeliverySavedToKnowledge={() => {
-                  setProjectKnowledgeLocalSeq((n) => n + 1);
+                  const pid = selectedProject.projectId;
+                  setProjectKnowledgeLocalSeqByProject((prev) => ({
+                    ...prev,
+                    [pid]: (prev[pid] ?? 0) + 1,
+                  }));
                 }}
                 onChanged={() => {
                   reloadEnterpriseProjects();

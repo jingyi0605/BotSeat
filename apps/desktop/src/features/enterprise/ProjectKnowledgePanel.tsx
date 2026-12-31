@@ -33,6 +33,7 @@ import type {
 } from "./types";
 
 const PAGE_LIMIT = 30;
+const SEARCH_DEBOUNCE_MS = 300;
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -135,6 +136,7 @@ export function ProjectKnowledgePanel({
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [storage, setStorage] = useState<ProjectKnowledgeStorageView | null>(null);
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -182,8 +184,16 @@ export function ProjectKnowledgePanel({
   );
 
   useEffect(() => {
-    void loadFirstPage(query);
-  }, [loadFirstPage, query, refreshSeq, localTick]);
+    if (query === debouncedQuery) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(query);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [query, debouncedQuery]);
+
+  useEffect(() => {
+    void loadFirstPage(debouncedQuery);
+  }, [loadFirstPage, debouncedQuery, refreshSeq, localTick]);
 
   const handleLoadMore = async () => {
     if (!nextCursor || loadingMore) return;
@@ -191,7 +201,7 @@ export function ProjectKnowledgePanel({
     setError(null);
     try {
       const res = await client.listProjectKnowledge(project.projectId, {
-        query: query.trim() || undefined,
+        query: debouncedQuery.trim() || undefined,
         cursor: nextCursor,
         limit: PAGE_LIMIT,
       });

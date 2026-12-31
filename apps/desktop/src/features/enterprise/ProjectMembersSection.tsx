@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { ChevronDown, ShieldAlert, UserRound } from "lucide-react";
-import { BotAvatar } from "../../components/brand/BotAvatar";
+import { BotAvatar, botToneVar } from "../../components/brand/BotAvatar";
 import { Badge, Button, Spinner } from "../../components/ui";
 import type { EntKey } from "../../i18n/enterprise";
 import type { BotSummary } from "../../lib/types";
@@ -237,14 +237,31 @@ export function ProjectMembersSection({
                       >
                         <span className="relative grid size-9 shrink-0 place-items-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)]">
                           <span className="size-full overflow-hidden rounded-[9px]">
-                            <BotAvatar
-                              size={36}
-                              icon={localBot?.icon ?? seat.botIcon}
-                              color={localBot?.color ?? seat.botColor}
-                              avatarUrl={localBot?.avatarUrl ?? seat.avatarUrl}
-                              fallbackName={botName}
-                              className="!rounded-none"
-                            />
+                            {(() => {
+                              const resolvedIcon = localBot?.icon ?? seat.botIcon ?? null;
+                              const resolvedColor = localBot?.color ?? seat.botColor ?? null;
+                              return (
+                                <BotAvatar
+                                  size={36}
+                                  icon={resolvedIcon}
+                                  color={resolvedColor}
+                                  avatarUrl={localBot?.avatarUrl}
+                                  fallbackName={resolvedIcon ? botName : undefined}
+                                  className="!rounded-none"
+                                >
+                                  <span
+                                    data-testid={`project-seat-avatar-letter-${seat.seatId}`}
+                                    className="grid size-full place-items-center text-[14px] font-semibold select-none"
+                                    style={{
+                                      background: botToneVar(resolvedColor),
+                                      color: "var(--avatar-fg)",
+                                    }}
+                                  >
+                                    {(botName.trim()[0] ?? "?").toUpperCase()}
+                                  </span>
+                                </BotAvatar>
+                              );
+                            })()}
                           </span>
                           <span
                             title={online ? t("projectSeatOnline") : t("projectSeatOffline")}

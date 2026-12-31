@@ -71,6 +71,7 @@ export interface WorkspaceContextValue {
   goalEventSeq: number;
   enterpriseEventSeq: number;
   projectKnowledgeEventSeq: number;
+  projectKnowledgeEventSeqByProject: Record<string, number>;
   projectScheduleEventSeq: number;
   preferencesEventSeq: number;
   timeZoneEventSeq: number;
@@ -614,6 +615,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [goalEventSeq, setGoalEventSeq] = useState(0);
   const [enterpriseEventSeq, setEnterpriseEventSeq] = useState(0);
   const [projectKnowledgeEventSeq, setProjectKnowledgeEventSeq] = useState(0);
+  const [projectKnowledgeEventSeqByProject, setProjectKnowledgeEventSeqByProject] = useState<
+    Record<string, number>
+  >({});
   const [projectScheduleEventSeq, setProjectScheduleEventSeq] = useState(0);
   const [routineEventSeq, setRoutineEventSeq] = useState(0);
   const [preferencesEventSeq, setPreferencesEventSeq] = useState(0);
@@ -1414,14 +1418,27 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           if (events.some(({ topic }) => topic.startsWith("enterprise."))) {
             setEnterpriseEventSeq((n) => n + 1);
           }
-          if (
-            events.some(
-              ({ topic }) =>
-                topic === "enterprise.project.knowledge_changed" ||
-                topic === "project.knowledge_changed",
-            )
-          ) {
+          const knowledgeEvents = events.filter(
+            ({ topic }) =>
+              topic === "enterprise.project.knowledge_changed" ||
+              topic === "project.knowledge_changed",
+          );
+          if (knowledgeEvents.length > 0) {
             setProjectKnowledgeEventSeq((n) => n + 1);
+            const affectedProjectIds = new Set<string>();
+            for (const ev of knowledgeEvents) {
+              const pid = String(ev.payload.projectId ?? ev.entityId ?? "").trim();
+              if (pid) affectedProjectIds.add(pid);
+            }
+            if (affectedProjectIds.size > 0) {
+              setProjectKnowledgeEventSeqByProject((prev) => {
+                const next = { ...prev };
+                for (const pid of affectedProjectIds) {
+                  next[pid] = (next[pid] ?? 0) + 1;
+                }
+                return next;
+              });
+            }
           }
           if (
             events.some(
@@ -1672,6 +1689,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       goalEventSeq,
       enterpriseEventSeq,
       projectKnowledgeEventSeq,
+      projectKnowledgeEventSeqByProject,
       projectScheduleEventSeq,
       preferencesEventSeq,
       timeZoneEventSeq,
@@ -1730,6 +1748,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       goalEventSeq,
       enterpriseEventSeq,
       projectKnowledgeEventSeq,
+      projectKnowledgeEventSeqByProject,
       projectScheduleEventSeq,
       preferencesEventSeq,
       timeZoneEventSeq,

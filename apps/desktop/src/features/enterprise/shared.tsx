@@ -77,6 +77,10 @@ export function errorText(err: unknown, t: EntT): string {
       return t("errProjectStorageUnavailable");
     case "project_knowledge_delete_forbidden":
       return t("errProjectKnowledgeDeleteForbidden");
+    case "delivery_knowledge_forbidden":
+      return t("errDeliveryKnowledgeForbidden");
+    case "delivery_not_accepted":
+      return t("errDeliveryNotAccepted");
     case "project_seat_not_found":
       return t("errProjectSeatNotFound");
     case "project_channel_not_linked":
