@@ -4,11 +4,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkspaceShell } from "../app/WorkspaceShell";
 import { TooltipProvider } from "../components/ui/Tooltip";
 import { EnterpriseCenterModal } from "../features/enterprise/EnterpriseCenterModal";
-import { useEnterpriseBadge } from "../features/enterprise/useEnterpriseBadge";
+import * as enterpriseBadgeModule from "../features/enterprise/useEnterpriseBadge";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import { AuthProvider, useAuth } from "../stores/auth";
 import { WorkspaceProvider } from "../stores/workspace";
-import { T, delegationRow, fakeEnterpriseApi } from "./enterprise-fixtures";
+import { T, apiError, delegationRow, fakeEnterpriseApi } from "./enterprise-fixtures";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -94,20 +94,51 @@ describe("EnterpriseCenterModal", () => {
 });
 
 function Badge({ api, enabled }: { api: never; enabled: boolean }) {
-  const n = useEnterpriseBadge(api, enabled, 0);
+  const n = enterpriseBadgeModule.useEnterpriseBadge(api, enabled, 0);
   return <span data-testid="badge">{n}</span>;
 }
 
 describe("useEnterpriseBadge", () => {
-  it("counts inbound delegations waiting for a decision", async () => {
+  it("counts all unhandled enterprise events across delegations, handovers, and provenance", async () => {
     const { api } = fakeEnterpriseApi({
-      "GET /api/enterprise/collab/delegations?direction=inbound": {
+      "GET /api/enterprise/collab/delegations": {
+        delegations: [
+          delegationRow({ id: "in-pending", direction: "inbound", status: "pending_acceptance" }),
+          delegationRow({ id: "in-accepted", direction: "inbound", status: "accepted" }),
+          delegationRow({ id: "out-delivered", direction: "outbound", status: "delivered" }),
+          delegationRow({ id: "out-done", direction: "outbound", status: "verified_accepted" }),
+        ],
+      },
+      "GET /api/enterprise/handover/incoming": {
+        handovers: [
+          { handover_id: "h-1", bot_id: "b-1", status: "staged", source_owner_user_id: "u1" },
+          { handover_id: "h-2", bot_id: "b-2", status: "activated", source_owner_user_id: "u2" },
+        ],
+      },
+      "GET /api/enterprise/templates/provenance": {
+        provenance: [
+          { id: "p-1", asset_key: "tpl-a", asset_version: "1.0", policy_status: "paused_pending_reauth" },
+          { id: "p-2", asset_key: "tpl-b", asset_version: "1.0", policy_status: "active" },
+        ],
+      },
+    });
+    render(<Badge api={api as never} enabled />);
+    await waitFor(() => expect(screen.getByTestId("badge")).toHaveTextContent("4"));
+  });
+
+  it("degrades gracefully when one endpoint fails", async () => {
+    const { api } = fakeEnterpriseApi({
+      "GET /api/enterprise/collab/delegations": {
         delegations: [
           delegationRow({ id: "a" }),
           delegationRow({ id: "b", status: "accepted" }),
           delegationRow({ id: "c" }),
         ],
       },
+      "GET /api/enterprise/handover/incoming": () => {
+        throw apiError(500, "internal_error");
+      },
+      "GET /api/enterprise/templates/provenance": { provenance: [] },
     });
     render(<Badge api={api as never} enabled />);
     await waitFor(() => expect(screen.getByTestId("badge")).toHaveTextContent("2"));
@@ -153,9 +184,13 @@ function shell(space: "personal" | "enterprise") {
   );
 }
 
-async function openAccountMenu() {
+async function waitForSidebarReady() {
   const list = await screen.findByTestId("sidebar-bot-list");
   await waitFor(() => expect(list.querySelectorAll("button").length).toBeGreaterThan(0));
+}
+
+async function openAccountMenu() {
+  await waitForSidebarReady();
   const trigger = await screen.findByTestId("sidebar-account-trigger");
   fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
   fireEvent.keyDown(trigger, { key: "Enter" });
@@ -163,19 +198,47 @@ async function openAccountMenu() {
   expect(screen.queryByRole("menuitem", { name: /Refresh Snapshot|Decision Inbox|Library/ })).toBeNull();
 }
 
-describe("account menu entry", () => {
+describe("sidebar enterprise collaboration entry", () => {
   it("is absent in a personal space", async () => {
     shell("personal");
     await openAccountMenu();
+    expect(screen.queryByTestId("sidebar-enterprise-collab")).toBeNull();
     expect(screen.queryByTestId("account-menu-enterprise")).toBeNull();
   });
 
-  it("opens the enterprise center from an enterprise space", async () => {
+  it("renders above the bottom account/plugin bar in an enterprise space and opens the modal", async () => {
     shell("enterprise");
+    await waitForSidebarReady();
+
+    const entry = await screen.findByTestId("sidebar-enterprise-collab");
+    const accountTrigger = screen.getByTestId("sidebar-account-trigger");
+    const connectApps = screen.getByTestId("sidebar-connect-apps");
+    const footer = entry.closest(".bs-sidebar-footer");
+    expect(footer).not.toBeNull();
+    expect(entry.className).toContain("bs-touch-target");
+    // Entry sits directly above the bottom account & plugin bar inside `.bs-sidebar-footer`.
+    expect(entry.compareDocumentPosition(accountTrigger) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(entry.compareDocumentPosition(connectApps) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByTestId("sidebar-enterprise-badge")).toBeNull();
+
+    // Not duplicated inside the account dropdown menu.
     await openAccountMenu();
-    fireEvent.click(await screen.findByTestId("account-menu-enterprise"));
+    expect(screen.queryByTestId("account-menu-enterprise")).toBeNull();
+
+    fireEvent.click(entry);
     expect(await screen.findByTestId("enterprise-center-modal")).toBeVisible();
     // Demo transport has no enterprise routes: the modal explains instead of failing.
     expect(screen.getByTestId("enterprise-demo-unsupported")).toBeVisible();
+  });
+
+  it("shows the unhandled events count badge on the sidebar enterprise button", async () => {
+    vi.spyOn(enterpriseBadgeModule, "useEnterpriseBadge").mockReturnValue(7);
+    shell("enterprise");
+    await waitForSidebarReady();
+
+    const entry = await screen.findByTestId("sidebar-enterprise-collab");
+    const badge = await screen.findByTestId("sidebar-enterprise-badge");
+    expect(entry).toContainElement(badge);
+    expect(badge).toHaveTextContent("7");
   });
 });

@@ -179,6 +179,7 @@
   [data-glass-disabled="false"] .bs-side-chat-title-pill,
   [data-glass-disabled="false"] .bs-side-chat-actions-pill,
   [data-glass-disabled="false"] .bs-side-chat-back-pill,
+  [data-glass-disabled="false"] .bs-sidebar-enterprise-btn,
   [data-glass-disabled="false"] .bs-sidebar-account-btn,
   [data-glass-disabled="false"] .bs-connect-apps {
     --blur-capsule: 5px;
@@ -192,6 +193,7 @@
   }
 
   /* Sidebar footer controls sit flat against the translucent sidebar with no drop shadow. */
+  .bs-sidebar-enterprise-btn.bs-glass-capsule,
   .bs-sidebar-account-btn.bs-glass-capsule,
   .bs-connect-apps.bs-glass-capsule {
     box-shadow: none;
@@ -219,6 +221,7 @@
   [data-glass-disabled="false"] .bs-chat-bot-pill:hover,
   [data-glass-disabled="false"] .bs-chat-voice-pill:hover,
   [data-glass-disabled="false"] .bs-side-chat-back-pill:hover,
+  [data-glass-disabled="false"] .bs-sidebar-enterprise-btn:is(:hover, [aria-pressed="true"]),
   [data-glass-disabled="false"] .bs-sidebar-account-btn:is(:hover, [data-state="open"]),
   [data-glass-disabled="false"] .bs-connect-apps:is(:hover, [data-expanded="true"]) {
     background-color: color-mix(in srgb, var(--bg-glass-floating) 46%, var(--text-primary) 6%);

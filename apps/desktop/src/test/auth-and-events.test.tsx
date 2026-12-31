@@ -860,13 +860,13 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     expect(clients.at(-1)!.getToken()).toBe("renewed-token");
     expect(homeClient.getToken()).toBe("home-token");
     act(() => homeClient.unauthorized());
-    expect(screen.getByTestId("account-menu-enterprise")).toBeVisible();
+    expect(screen.getByTestId("sidebar-enterprise-collab")).toBeVisible();
     const back = screen.getByRole("menuitem", { name: /书房/, current: false });
     fireEvent.click(back);
     await waitFor(() => expect(back).not.toBeInTheDocument());
     await openAccountMenu();
     expect(screen.getByRole("menuitem", { name: /书房/, current: true })).toBeVisible();
-    expect(screen.queryByTestId("account-menu-enterprise")).toBeNull();
+    expect(screen.queryByTestId("sidebar-enterprise-collab")).toBeNull();
     expect(bridge.writeLastProfile).toHaveBeenLastCalledWith(expect.objectContaining(homeSpace));
     expect(localStorage.getItem("botseat:saved-spaces")).not.toContain("token");
   });
