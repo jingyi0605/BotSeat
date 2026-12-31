@@ -103,8 +103,17 @@ export interface UserSummary {
   id: string;
   username: string;
   displayName?: string | null;
+  email?: string | null;
   /** Authenticated server path of the uploaded profile photo (cache-busted with `?v=`). */
   avatarUrl?: string | null;
+}
+
+export interface AuthSessionResponse {
+  user?: UserSummary | null;
+  spaceContext?: {
+    enterpriseId?: string | null;
+    enterpriseName?: string | null;
+  };
 }
 
 /** `GET /api/v0/profile` — the signed-in user's editable profile. */
@@ -245,6 +254,9 @@ export interface ClientBootstrapSnapshot {
   workspace: {
     userId: string;
     username: string;
+    displayName?: string | null;
+    email?: string | null;
+    avatarUrl?: string | null;
     locationEnabled: boolean;
   };
   bots: BotSummary[];

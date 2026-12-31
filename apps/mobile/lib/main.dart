@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 
 import 'bridge/api.dart' as ffi;
 import 'design_system/design_system.dart';
+import 'design_system/enterprise_watermark_overlay.dart';
 import 'features/chat/chat_state.dart';
 import 'live/live_backend_service.dart';
 import 'router/app_router.dart';
@@ -298,7 +299,25 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
         onGenerateRoute: _onGenerateRoute,
         builder: (context, child) => AppDesignHost(
           controller: _controller,
-          child: child ?? const SizedBox.shrink(),
+          child: AnimatedBuilder(
+            animation: _controller,
+            builder: (ctx, _) => Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                child ?? const SizedBox.shrink(),
+                EnterpriseWatermarkOverlay(
+                  active: _controller.isEnterprise,
+                  policy: _controller.enterpriseWatermarkPolicy,
+                  displayName: _controller.user?.displayName ?? '',
+                  email: _controller.user?.email ?? '',
+                  memberId: _controller.user?.id ?? '',
+                  enterpriseName: _controller.enterpriseName ?? '',
+                  clientType: 'mobile',
+                  isDark: MediaQuery.platformBrightnessOf(ctx) == Brightness.dark,
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

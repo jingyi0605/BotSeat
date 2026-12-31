@@ -4,6 +4,7 @@
 
 use axum::Json;
 use axum::extract::{Extension, State};
+use botseat_core::enterprise::PrivacyPolicyOp;
 use botseat_core::ids::new_uuid_v7;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -119,6 +120,11 @@ pub async fn put_location(
     Json(req): Json<PutLocationRequest>,
 ) -> ApiResult<Json<Value>> {
     require_location_enabled(&state)?;
+    state.enterprise_policy.check_privacy(
+        state.config.is_enterprise(),
+        auth.client_type.as_deref(),
+        PrivacyPolicyOp::LocationSubmission,
+    )?;
 
     if !matches!(req.fix.device.as_str(), "phone" | "computer") {
         return Err(ApiError::bad_request(
@@ -184,6 +190,13 @@ pub async fn put_location_sharing(
     Json(req): Json<PutLocationSharingRequest>,
 ) -> ApiResult<Json<Value>> {
     require_location_enabled(&state)?;
+    if req.enabled {
+        state.enterprise_policy.check_privacy(
+            state.config.is_enterprise(),
+            auth.client_type.as_deref(),
+            PrivacyPolicyOp::LocationSubmission,
+        )?;
+    }
     let mut tx = state.pool.begin().await?;
     let (mut root, entry) = load_or_init_user_location(&mut tx, &auth.user_id).await?;
     let current_rev = entry["sharing"]["revision"].as_str().unwrap_or_default();

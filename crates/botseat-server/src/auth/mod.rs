@@ -25,6 +25,8 @@ pub struct AuthContext {
     pub space_type: SpaceType,
     pub policy_state: SpacePolicyState,
     pub actor_ownership_epoch: Option<i32>,
+    /// Verified client type (`desktop` / `web` / `mobile`) propagated via Hub Ed25519 proxy context.
+    pub client_type: Option<String>,
 }
 
 impl AuthContext {

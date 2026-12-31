@@ -187,6 +187,8 @@ pub struct DaemonBotRunExecutor {
     workspace_staging_dir: Option<PathBuf>,
     watchdog: Option<Arc<SandboxBillingWatchdog>>,
     web_search: Option<Arc<dyn WebSearchProvider>>,
+    enterprise_policy: Option<Arc<botseat_core::enterprise::EnterpriseRuntimePolicy>>,
+    is_enterprise: bool,
 }
 
 impl DaemonBotRunExecutor {
@@ -204,7 +206,19 @@ impl DaemonBotRunExecutor {
             workspace_staging_dir: None,
             watchdog: None,
             web_search: None,
+            enterprise_policy: None,
+            is_enterprise: false,
         }
+    }
+
+    pub fn with_enterprise_policy(
+        mut self,
+        policy: Arc<botseat_core::enterprise::EnterpriseRuntimePolicy>,
+        is_enterprise: bool,
+    ) -> Self {
+        self.enterprise_policy = Some(policy);
+        self.is_enterprise = is_enterprise;
+        self
     }
 
     pub fn with_plugin_policy_hook(mut self, hook: Arc<dyn EnterprisePluginPolicyHook>) -> Self {
@@ -4179,6 +4193,8 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             visible_find_tools_in_history,
             freeze_sandbox_tools: Some(frozen_tool_plan.has_sandbox),
             disabled_tools: frozen_tool_plan.disabled_tool_identifiers.clone(),
+            enterprise_policy: self.enterprise_policy.clone(),
+            is_enterprise: self.is_enterprise,
             ..AgentTurnConfig::default()
         };
 
@@ -4195,6 +4211,13 @@ impl BotRunExecutor for DaemonBotRunExecutor {
 
         let should_extract_memory = !is_silent_digest
             && a2a_reply_to.is_none()
+            && self.enterprise_policy.as_ref().is_none_or(|p| {
+                p.check_memory(
+                    self.is_enterprise,
+                    botseat_core::enterprise::MemoryPolicyOp::AutomaticLearning,
+                )
+                .is_ok()
+            })
             && matches!(
                 req.origin.as_str(),
                 "user" | "group" | "external_inbound_wake"

@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { Badge, Button, Card, Input, PasswordInput, Select, Textarea } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
+import { useEnterprisePolicy } from "../../stores/enterprise-policy";
 import { translateRich, type RichMessageKey } from "../../i18n/rich";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -118,6 +119,7 @@ export function ChatCardRenderer({
     translateVars(locale, key, vars);
   const tr = (key: RichMessageKey) => translateRich(locale, key);
   const [busy, setBusy] = useState(false);
+  const enterprisePolicy = useEnterprisePolicy();
   const [credGrantMode, setCredGrantMode] = useState<CredentialGrantMode>("once");
   const [credTempDuration, setCredTempDuration] = useState<string>("3600");
   const [error, setError] = useState<{ key: RichMessageKey; detail?: string } | null>(null);
@@ -1573,7 +1575,22 @@ export function ChatCardRenderer({
               aria-label={t("cardCredApprovalTitle")}
               className="flex flex-col gap-1.5 text-caption text-[var(--text-secondary)]"
             >
-              {(["once", "temporary", "permanent"] as const).map((mode) => {
+              {(["once", "temporary", "permanent"] as const)
+                .filter((mode) => {
+                  if (!isEnterprise) return true;
+                  const cp = enterprisePolicy?.credentials;
+                  if (!cp) return true;
+                  if (mode === "permanent" && cp.allowPermanentGrants === false) return false;
+                  if (
+                    Array.isArray(cp.allowedGrantModes) &&
+                    cp.allowedGrantModes.length > 0 &&
+                    !cp.allowedGrantModes.includes(mode)
+                  ) {
+                    return false;
+                  }
+                  return true;
+                })
+                .map((mode) => {
                 const selected = credGrantMode === mode;
                 const labelText =
                   mode === "once"

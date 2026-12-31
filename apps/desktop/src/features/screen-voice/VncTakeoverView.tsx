@@ -6,6 +6,7 @@ import { Tooltip } from "../../components/ui/Tooltip";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import { BotSeatApiError, type WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
+import { useEnterprisePolicy } from "../../stores/enterprise-policy";
 
 export interface VncTakeoverViewProps {
   api: WorkspaceApi | null;
@@ -214,6 +215,7 @@ export function VncTakeoverView({
   enterprisePaused,
 }: VncTakeoverViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
+  const enterprisePolicy = useEnterprisePolicy();
   const [grant, setGrant] = useState<ControlGrant | null>(null);
   const [canvasState, setCanvasState] = useState<CanvasState>("checking");
   const [pending, setPending] = useState(false);
@@ -470,7 +472,18 @@ export function VncTakeoverView({
       </div>
     );
 
-  const controlButton = (
+  const policyAllowView =
+    enterprisePolicy?.computerAccess?.allowView !== false &&
+    enterprisePolicy?.computerAccess?.allowVnc !== false;
+  const policyAllowTakeover =
+    enterprisePolicy?.computerAccess?.allowControl !== false &&
+    enterprisePolicy?.computerAccess?.allowTakeover !== false;
+  const policyAllowClipboardCopy =
+    enterprisePolicy?.fileTransfer?.allowClipboardCopy !== false;
+  const policyAllowClipboardPaste =
+    enterprisePolicy?.fileTransfer?.allowClipboardPaste !== false;
+
+  const controlButton = policyAllowTakeover ? (
     <Button
       variant={controlling ? "secondary" : "primary"}
       size="sm"
@@ -481,6 +494,8 @@ export function VncTakeoverView({
     >
       {controlling ? t("vncReleaseBtn") : t("vncTakeOverBtn")}
     </Button>
+  ) : (
+    <Badge tone="neutral">{t("policyVncReadOnlyTakeoverBlocked")}</Badge>
   );
 
   const canvas = api && live ? (
@@ -496,14 +511,27 @@ export function VncTakeoverView({
   ) : null;
 
   const openViewer = () => {
-    if (!api) return;
+    if (!api || !policyAllowView) return;
     setLiveBotId(botId);
     setFullscreen(true);
   };
 
   const startLive = () => {
-    if (api) setLiveBotId(botId);
+    if (api && policyAllowView) setLiveBotId(botId);
   };
+
+  if (!policyAllowView) {
+    return (
+      <div className="flex flex-col gap-2" data-testid="vnc-takeover-panel">
+        <div
+          data-testid="vnc-policy-blocked"
+          className="bs-vnc-preview flex items-center justify-center px-4 text-center text-micro text-[var(--text-tertiary)]"
+        >
+          {t("policyVncViewBlocked")}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-2" data-testid="vnc-takeover-panel">
@@ -602,28 +630,32 @@ export function VncTakeoverView({
               {statusBadge}
               {controlling && api?.screenClipboard ? (
                 <>
-                  <Tooltip content={t("vncCopyFromBox")}>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={clipBusy}
-                      leftIcon={<ClipboardCopy strokeWidth={1.75} />}
-                      onClick={() => void copyFromBox()}
-                    >
-                      <span className="hidden md:inline">{t("vncCopyFromBox")}</span>
-                    </Button>
-                  </Tooltip>
-                  <Tooltip content={t("vncPasteToBox")}>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={clipBusy}
-                      leftIcon={<ClipboardPaste strokeWidth={1.75} />}
-                      onClick={() => void pasteToBox()}
-                    >
-                      <span className="hidden md:inline">{t("vncPasteToBox")}</span>
-                    </Button>
-                  </Tooltip>
+                  {policyAllowClipboardCopy ? (
+                    <Tooltip content={t("vncCopyFromBox")}>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={clipBusy}
+                        leftIcon={<ClipboardCopy strokeWidth={1.75} />}
+                        onClick={() => void copyFromBox()}
+                      >
+                        <span className="hidden md:inline">{t("vncCopyFromBox")}</span>
+                      </Button>
+                    </Tooltip>
+                  ) : null}
+                  {policyAllowClipboardPaste ? (
+                    <Tooltip content={t("vncPasteToBox")}>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={clipBusy}
+                        leftIcon={<ClipboardPaste strokeWidth={1.75} />}
+                        onClick={() => void pasteToBox()}
+                      >
+                        <span className="hidden md:inline">{t("vncPasteToBox")}</span>
+                      </Button>
+                    </Tooltip>
+                  ) : null}
                 </>
               ) : null}
               {controlButton}

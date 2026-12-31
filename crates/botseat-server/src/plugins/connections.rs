@@ -468,6 +468,14 @@ pub async fn connect_connection(
     state
         .plugins
         .check_policy(&auth, Some(&conn.plugin_key), PluginPolicyAction::Connect)?;
+    if botseat_plugins::connectors::plugin_category(&conn.plugin_key) == "storage" {
+        state.enterprise_policy.check_storage(
+            state.config.is_enterprise(),
+            botseat_core::enterprise::StoragePolicyOp::Connect {
+                connector_key: &conn.plugin_key,
+            },
+        )?;
+    }
 
     let manifest = load_plugin_manifest(&repo, &conn.plugin_key).await;
     let conn_def = manifest
@@ -2677,6 +2685,29 @@ pub async fn put_messaging_binding(
         Some(&conn.plugin_key),
         PluginPolicyAction::ConfigureMessaging,
     )?;
+    if state.config.is_enterprise() {
+        let binding_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_messaging_bindings b \
+             JOIN plugin_connections c ON c.id = b.connection_id \
+             WHERE c.owner_user_id = $1 AND b.enabled = true",
+        )
+        .bind(&auth.user_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+        let is_personal_acct = matches!(
+            conn.plugin_key.trim().to_ascii_lowercase().as_str(),
+            "whatsapp" | "signal" | "slack-stealth"
+        );
+        state.enterprise_policy.check_messaging(
+            true,
+            botseat_core::enterprise::MessagingOp::BindConnector {
+                connector_key: &conn.plugin_key,
+                is_personal_account: is_personal_acct,
+                current_binding_count: u32::try_from(binding_cnt.max(0)).unwrap_or(u32::MAX),
+            },
+        )?;
+    }
 
     // Target bot MUST exist, belong to owner, and be active (running non-subagent bot)
     let bot_row = sqlx::query("SELECT owner_user_id, status FROM bots WHERE id = $1")
@@ -2849,6 +2880,14 @@ pub async fn put_notification_subscription(
         Some(&conn.plugin_key),
         PluginPolicyAction::ConfigureNotifications,
     )?;
+    if sub.enabled {
+        state.enterprise_policy.check_push_notify(
+            state.config.is_enterprise(),
+            botseat_core::enterprise::PushNotifyOp::ExternalSubscription {
+                connector_key: &conn.plugin_key,
+            },
+        )?;
+    }
     if !sub.enabled
         && let Err(err) = repo
             .cancel_pending_notifications_for_connection(id, "subscription_disabled")
@@ -2881,6 +2920,12 @@ pub async fn test_notification_subscription(
         &auth,
         Some(&conn.plugin_key),
         PluginPolicyAction::ConfigureNotifications,
+    )?;
+    state.enterprise_policy.check_push_notify(
+        state.config.is_enterprise(),
+        botseat_core::enterprise::PushNotifyOp::ExternalSubscription {
+            connector_key: &conn.plugin_key,
+        },
     )?;
 
     let manifest = load_plugin_manifest(&repo, &conn.plugin_key).await;

@@ -15,6 +15,7 @@ import {
   isLocationRevisionConflict,
   recordLocationReported,
 } from "../../lib/user-location";
+import { useEnterprisePolicy } from "../../stores/enterprise-policy";
 import { SectionLabel, SettingsGroup, SettingsRow } from "./SettingsUi";
 
 export function LocationSharingRow({
@@ -30,6 +31,8 @@ export function LocationSharingRow({
 }) {
   const t = (key: AppMessageKey, vars?: Record<string, string | number>) =>
     vars ? translateVars(locale, key, vars) : translate(locale, key);
+  const enterprisePolicy = useEnterprisePolicy();
+  const policyBlocksLocation = enterprisePolicy?.privacy?.allowLocationSubmission === false;
 
   const [state, setState] = useState<UserLocationStateView | null>(null);
   const [serverDisabled, setServerDisabled] = useState(false);
@@ -182,11 +185,20 @@ export function LocationSharingRow({
           <>
             <SettingsRow
               title={t("settingsLocationTitle")}
-              description={t("settingsLocationDesc")}
+              description={
+                policyBlocksLocation
+                  ? t("policyLocationBlockedDesc")
+                  : t("settingsLocationDesc")
+              }
               control={
                 <Switch
                   checked={state?.sharing.enabled === true}
-                  disabled={loading || busy || !state}
+                  disabled={
+                    loading ||
+                    busy ||
+                    !state ||
+                    (policyBlocksLocation && state?.sharing.enabled !== true)
+                  }
                   ariaLabel={t("settingsLocationTitle")}
                   onCheckedChange={(checked) => void handleToggle(checked)}
                 />
@@ -202,7 +214,7 @@ export function LocationSharingRow({
                     <Button
                       variant="secondary"
                       size="xs"
-                      disabled={busy}
+                      disabled={busy || policyBlocksLocation}
                       leftIcon={<RefreshCw className="size-3.5" strokeWidth={1.75} />}
                       onClick={() => void handleUpdateNow()}
                     >

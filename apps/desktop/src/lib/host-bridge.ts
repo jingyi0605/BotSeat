@@ -1,3 +1,4 @@
+import { getEnterprisePolicy } from "../stores/enterprise-policy";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -1177,11 +1178,19 @@ export const hostBridge: HostBridge = {
   },
 
   async showNotification(payload: NotificationRequestPayload): Promise<NotificationDispatchResult> {
+    const policy = getEnterprisePolicy();
+    const effectivePayload: NotificationRequestPayload =
+      policy?.notifications?.allowMessagePreview === false
+        ? {
+            ...payload,
+            body: "New enterprise message (preview hidden by enterprise policy)",
+          }
+        : payload;
     if (isTauriDesktop()) {
-      return invoke<NotificationDispatchResult>("notification_show", { payload });
+      return invoke<NotificationDispatchResult>("notification_show", { payload: effectivePayload });
     }
     const focused = typeof document !== "undefined" && document.hasFocus();
-    if (focused && !payload.forceWhenFocused) {
+    if (focused && !effectivePayload.forceWhenFocused) {
       return { shown: false, suppressedReason: "window_focused" };
     }
     if (typeof Notification === "undefined") {
@@ -1199,15 +1208,15 @@ export const hostBridge: HostBridge = {
       return { shown: false, suppressedReason: "permission_denied" };
     }
     const now = Date.now();
-    const prev = webNotificationLastSent.get(payload.channelId);
+    const prev = webNotificationLastSent.get(effectivePayload.channelId);
     if (prev !== undefined && now - prev < 5000) {
       return { shown: false, suppressedReason: "throttled_5s" };
     }
-    webNotificationLastSent.set(payload.channelId, now);
+    webNotificationLastSent.set(effectivePayload.channelId, now);
     try {
-      const notice = new Notification(payload.title, {
-        body: payload.body,
-        tag: payload.channelId,
+      const notice = new Notification(effectivePayload.title, {
+        body: effectivePayload.body,
+        tag: effectivePayload.channelId,
       });
       notice.onclick = () => {
         if (typeof window !== "undefined") {
@@ -1215,15 +1224,15 @@ export const hostBridge: HostBridge = {
         }
         for (const cb of webNotificationClickListeners) {
           cb({
-            channelId: payload.channelId,
-            messageId: payload.messageId,
-            threadId: payload.threadId,
+            channelId: effectivePayload.channelId,
+            messageId: effectivePayload.messageId,
+            threadId: effectivePayload.threadId,
           });
         }
       };
       return { shown: true, suppressedReason: null };
     } catch {
-      webNotificationLastSent.delete(payload.channelId);
+      webNotificationLastSent.delete(effectivePayload.channelId);
       return { shown: false, suppressedReason: "web_dispatch_failed" };
     }
   },

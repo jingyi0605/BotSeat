@@ -1597,6 +1597,28 @@ pub async fn create_host_machine_grant(
     }
 
     let now = Utc::now();
+    // Spec 017: enforce granular `host_bridge.*` grant capabilities & clamp TTL.
+    let max_ttl_hours = state.enterprise_policy.check_host_bridge(
+        state.config.is_enterprise(),
+        botseat_core::enterprise::HostBridgeOp::CreateGrant {
+            scope: req.scope_type.as_str(),
+            requested_capabilities: &caps,
+            allow_shell: req.allow_host_shell,
+            allow_file_transfer: req.allow_file_transfer,
+            allow_browser_egress: req.allow_browser_egress,
+            is_permanent: req.expires_at.is_none(),
+        },
+    )?;
+    let clamped_expires_at = match (req.expires_at, max_ttl_hours) {
+        (Some(exp), Some(max_h)) => {
+            let max_exp = now + chrono::Duration::hours(i64::from(max_h));
+            Some(exp.min(max_exp))
+        }
+        (None, Some(max_h)) if state.config.is_enterprise() => {
+            Some(now + chrono::Duration::hours(i64::from(max_h)))
+        }
+        (exp, _) => exp,
+    };
     let grant = HostMachineGrant {
         id: new_uuid_v7(),
         machine_id: machine.id,
@@ -1607,7 +1629,7 @@ pub async fn create_host_machine_grant(
         allow_browser_egress: req.allow_browser_egress,
         allow_host_shell: req.allow_host_shell,
         allow_file_transfer: req.allow_file_transfer,
-        expires_at: req.expires_at,
+        expires_at: clamped_expires_at,
         revoked_at: None,
         created_at: now,
         updated_at: now,

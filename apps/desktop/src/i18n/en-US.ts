@@ -3738,5 +3738,9 @@ export const EN_US: Record<AppMessageKey, string> = {
   storageClientCacheCleanupSuccess: "Desktop cache cleaned: deleted {files} files, freed {bytes}.",
   storageConfirmAction: "Clean now",
   storageCleaning: "Cleaning…",
+  policyVncViewBlocked: "Viewing cloud computer screens is disabled on this client by enterprise policy.",
+  policyVncReadOnlyTakeoverBlocked: "Read-only (takeover disabled by policy)",
+  policyLocationBlockedDesc: "Location submission is disabled on this client by enterprise policy (you may still turn off or clear saved location).",
+  policyNotificationPreviewHidden: "You have a new enterprise message (preview hidden by enterprise policy).",
   ...GAPS_EN_US,
 };

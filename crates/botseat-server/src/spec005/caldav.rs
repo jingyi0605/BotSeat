@@ -123,6 +123,23 @@ pub async fn caldav_subpath_handler(
 }
 
 async fn dispatch_caldav(state: AppState, subpath: String, req: Request) -> Response {
+    // Spec 017: enforce `calendar.allow_caldav` & `calendar.allow_caldav_writeback` at runtime.
+    let is_write = matches!(
+        *req.method(),
+        axum::http::Method::PUT | axum::http::Method::DELETE | axum::http::Method::POST
+    );
+    let cal_op = if is_write {
+        botseat_core::enterprise::CalendarPolicyOp::CalDavWrite
+    } else {
+        botseat_core::enterprise::CalendarPolicyOp::CalDavRead
+    };
+    if state
+        .enterprise_policy
+        .check_calendar(state.config.is_enterprise(), cal_op)
+        .is_err()
+    {
+        return caldav_xml_error(StatusCode::FORBIDDEN, "D:need-privileges");
+    }
     let method = req.method().clone();
     let headers = req.headers().clone();
 

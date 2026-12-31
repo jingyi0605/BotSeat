@@ -1245,6 +1245,18 @@ pub async fn post_internal_tool_call(
                     "reason": "Location sharing is disabled on this server.",
                 })));
             }
+            if let Err(denial) = state.enterprise_policy.check_privacy(
+                state.config.is_enterprise(),
+                None,
+                botseat_core::enterprise::PrivacyPolicyOp::LocationUseByBots,
+            ) {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "available": false,
+                    "reason": denial.message,
+                    "policyKey": denial.policy_key,
+                })));
+            }
             let existing: Option<Value> = sqlx::query_scalar(
                 "SELECT value FROM system_settings WHERE namespace = 'user_location'",
             )
@@ -8424,6 +8436,7 @@ pub async fn post_internal_tool_call(
                 space_type: bot.space_type,
                 policy_state: botseat_core::enums::SpacePolicyState::Active,
                 actor_ownership_epoch: Some(bot.ownership_epoch),
+                client_type: None,
             };
             let draft_req = crate::plugins::drafts_and_bitwarden::CreateExternalDraftRequest {
                 connection_id: matched_conn.id,
@@ -8508,6 +8521,7 @@ pub async fn post_internal_tool_call(
                 space_type: bot.space_type,
                 policy_state: botseat_core::enums::SpacePolicyState::Active,
                 actor_ownership_epoch: Some(bot.ownership_epoch),
+                client_type: None,
             };
             let out = crate::plugins::drafts_and_bitwarden::credential_provider_status_core(
                 &state, &cred_auth,
@@ -8537,6 +8551,7 @@ pub async fn post_internal_tool_call(
                 space_type: bot.space_type,
                 policy_state: botseat_core::enums::SpacePolicyState::Active,
                 actor_ownership_epoch: Some(bot.ownership_epoch),
+                client_type: None,
             };
             let site = req
                 .arguments
@@ -8676,6 +8691,7 @@ pub async fn post_internal_tool_call(
                 space_type: bot.space_type,
                 policy_state: botseat_core::enums::SpacePolicyState::Active,
                 actor_ownership_epoch: Some(bot.ownership_epoch),
+                client_type: None,
             };
             let body = crate::plugins::drafts_and_bitwarden::BitwardenApprovalRequestBody {
                 connection_id,
@@ -8805,6 +8821,7 @@ pub async fn post_internal_tool_call(
                 space_type: bot.space_type,
                 policy_state: botseat_core::enums::SpacePolicyState::Active,
                 actor_ownership_epoch: Some(bot.ownership_epoch),
+                client_type: None,
             };
             let body = crate::plugins::drafts_and_bitwarden::BitwardenReadRequest {
                 connection_id,

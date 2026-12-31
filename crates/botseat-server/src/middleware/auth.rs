@@ -250,6 +250,11 @@ async fn authenticate_business_request(
             space_type: SpaceType::Enterprise,
             policy_state: effective_policy_state,
             actor_ownership_epoch: actor_epoch,
+            client_type: hub_ctx
+                .client_type
+                .as_deref()
+                .and_then(botseat_hub_protocol::policy::normalize_client_type)
+                .map(str::to_owned),
         });
     }
 
@@ -275,6 +280,11 @@ async fn authenticate_business_request(
                 space_type: cfg.space_env.space_type,
                 policy_state: effective_policy_state,
                 actor_ownership_epoch: actor_epoch,
+                client_type: headers
+                    .get(botseat_hub_protocol::headers::HEADER_CLIENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(botseat_hub_protocol::policy::normalize_client_type)
+                    .map(str::to_owned),
             });
         }
         if cfg.effective_auth_mode() == AuthMode::Required {
@@ -309,6 +319,11 @@ async fn authenticate_business_request(
             space_type: SpaceType::Personal,
             policy_state: effective_policy_state,
             actor_ownership_epoch: actor_epoch,
+            client_type: headers
+                .get(botseat_hub_protocol::headers::HEADER_CLIENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(botseat_hub_protocol::policy::normalize_client_type)
+                .map(str::to_owned),
         });
     }
 

@@ -1027,6 +1027,26 @@ async fn upload_file_core(
             }
         }
     }
+    if let Err(denial) = state.enterprise_policy.check_storage(
+        state.config.is_enterprise(),
+        botseat_core::enterprise::StoragePolicyOp::Operation {
+            connector_key: &target.connection.plugin_key,
+            operation: "write",
+            is_unapproved_write: !target.grant.require_write_approval,
+        },
+    ) {
+        let outcome = json!({
+            "kind": "rejected",
+            "code": denial.code,
+            "policyKey": denial.policy_key,
+            "message": denial.message,
+        });
+        return Ok(json!({
+            "ok": false,
+            "outcome": outcome,
+            "result": describe_upload_file_outcome(&outcome, source_path, connection_sel),
+        }));
+    }
     if let Err(outcome) = check_storage_grant_access(
         &target,
         bot,
@@ -1261,6 +1281,35 @@ async fn download_file_core(
                 target_ref.path = anc.path;
             }
         }
+    }
+    if let Err(denial) = state
+        .enterprise_policy
+        .check_storage(
+            state.config.is_enterprise(),
+            botseat_core::enterprise::StoragePolicyOp::Operation {
+                connector_key: &target.connection.plugin_key,
+                operation: "read",
+                is_unapproved_write: false,
+            },
+        )
+        .and_then(|()| {
+            state.enterprise_policy.check_storage(
+                state.config.is_enterprise(),
+                botseat_core::enterprise::StoragePolicyOp::ExternalImport,
+            )
+        })
+    {
+        let outcome = json!({
+            "kind": "rejected",
+            "code": denial.code,
+            "policyKey": denial.policy_key,
+            "message": denial.message,
+        });
+        return Ok(Err(json!({
+            "ok": false,
+            "outcome": outcome,
+            "result": describe_download_file_outcome(&outcome, &source_desc, connection_sel),
+        })));
     }
     if let Err(outcome) = check_storage_grant_access(
         &target,

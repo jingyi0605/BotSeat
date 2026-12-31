@@ -2572,6 +2572,63 @@ pub async fn approve_approval_request(
     } else {
         None
     };
+    // Spec 017: For credential approval requests, resolve the real provider key from the bound
+    // plugin connection and enforce `credentials.*` across ALL grant modes (`once`/`temporary`/`permanent`).
+    let mut temp_duration_secs = temp_duration_secs;
+    if state.config.is_enterprise() {
+        let pending_meta = sqlx::query(
+            "SELECT kind, request_payload FROM approval_requests WHERE id = $1 AND owner_user_id = $2",
+        )
+        .bind(id)
+        .bind(&auth.user_id)
+        .fetch_optional(&state.pool)
+        .await?;
+        if let Some(row) = pending_meta {
+            let kind_str: String = sqlx::Row::try_get(&row, "kind").unwrap_or_default();
+            let req_payload: Value =
+                sqlx::Row::try_get(&row, "request_payload").unwrap_or_else(|_| json!({}));
+            let is_cred_approval = matches!(
+                kind_str.as_str(),
+                "bitwarden_read" | "credential_read" | "vault_read"
+            ) || req_payload.get("itemId").is_some();
+            if is_cred_approval {
+                let conn_id_opt = req_payload
+                    .get("connectionId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let resolved_provider = if let Some(cid) = conn_id_opt {
+                    sqlx::query_scalar::<_, String>(
+                        "SELECT plugin_key FROM plugin_connections WHERE id = $1",
+                    )
+                    .bind(cid)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "bitwarden".to_owned())
+                } else {
+                    req_payload
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("bitwarden")
+                        .to_owned()
+                };
+                let max_temp_hours = state.enterprise_policy.check_credentials(
+                    true,
+                    botseat_core::enterprise::CredentialOp::CreateGrant {
+                        provider: &resolved_provider,
+                        grant_mode: resolved_grant_mode,
+                    },
+                )?;
+                if let (Some(dur), Some(max_h)) = (temp_duration_secs, max_temp_hours) {
+                    let max_secs = i64::from(max_h) * 3600;
+                    if dur > max_secs {
+                        temp_duration_secs = Some(max_secs);
+                    }
+                }
+            }
+        }
+    }
     let allow_in_routines = resolved_grant_mode == "permanent";
     let decision = body.as_ref().map(|b| {
         json!({
@@ -2599,8 +2656,11 @@ pub async fn approve_approval_request(
         .get("approvalType")
         .and_then(Value::as_str)
         == Some("storage_bot_write");
+    let allow_persistent = state
+        .enterprise_policy
+        .allow_persistent_always_allow(state.config.is_enterprise());
     if is_storage_approval {
-        let always_allow = body.as_ref().is_some_and(|b| b.always_allow_tool);
+        let always_allow = body.as_ref().is_some_and(|b| b.always_allow_tool) && allow_persistent;
         let note_str = body.as_ref().and_then(|b| b.note.as_deref());
         let exec_res = crate::plugins::storage_service::execute_approved_storage_bot_write(
             &state,
@@ -2670,7 +2730,7 @@ pub async fn approve_approval_request(
         }
     }
 
-    let always_allow = body.as_ref().is_some_and(|b| b.always_allow_tool);
+    let always_allow = body.as_ref().is_some_and(|b| b.always_allow_tool) && allow_persistent;
     let note_str = body.as_ref().and_then(|b| b.note.as_deref());
 
     // If user ticked "always allow this tool" on a non-storage plugin_tool_write approval card, persist Allow mode in PG17 (`P1-2`)

@@ -30,6 +30,11 @@ pub mod hub {
     pub const APP_PLUGINS_CATALOG_SYNC: &str = "/api/v1/internal/app-plugins/catalog-sync";
     pub const APP_PLUGINS_POLICY: &str = "/api/v1/app-plugins/policy";
 
+    // Unified effective policy distribution (`Hub Spec 017`)
+    pub const ME_EFFECTIVE_POLICY: &str = "/api/v1/me/effective-policy";
+    pub const INTERNAL_INSTANCE_EFFECTIVE_POLICY: &str =
+        "/api/v1/internal/instances/effective-policy";
+
     // Bot handover authority
     pub const HANDOVERS_BOTS_REGISTER: &str = "/api/v1/internal/handovers/bots/register";
     pub const HANDOVERS_RECONCILE_OWNERSHIP: &str =

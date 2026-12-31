@@ -841,6 +841,41 @@ impl JobHandler for AutomationQueueHandler {
             .filter(|s| !s.is_empty());
         }
 
+        // Spec 017: enforce `automation.allow_background_execution` for ALL enterprise routines
+        // (both standard user routines and project schedules), pausing cleanly without deletion.
+        let is_enterprise_routine = if let Some(bid) = bot_id {
+            sqlx::query_scalar::<_, String>("SELECT space_type FROM bots WHERE id = $1")
+                .bind(bid)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.eq_ignore_ascii_case("enterprise"))
+        } else {
+            project_id.is_some()
+        };
+        if is_enterprise_routine
+            && let Some(policy) = self.enterprise_policy.as_ref()
+            && policy
+                .check_automation(
+                    true,
+                    botseat_core::enterprise::AutomationOp::ExecuteBackground,
+                )
+                .is_err()
+        {
+            if let Some(exec_id) = persisted_execution_id {
+                let _ = r_repo
+                    .update_execution_status_with_run(
+                        exec_id,
+                        "skipped_paused",
+                        None,
+                        Some("paused_by_policy:automation_background_disabled"),
+                    )
+                    .await;
+            }
+            return Ok(());
+        }
+
         if let Some(ref pid) = project_id {
             if routine
                 .trigger_config
@@ -863,12 +898,25 @@ impl JobHandler for AutomationQueueHandler {
 
             let skip_decision: Option<(String, Option<String>, String)> = if let Some(policy) =
                 self.enterprise_policy.as_ref()
-                && !policy.is_background_consumption_allowed(true)
+                && !policy.is_background_consumption_allowed(is_enterprise_routine)
             {
                 Some((
                     "skipped_paused".to_owned(),
                     project_seat_id.clone(),
                     "enterprise_policy_paused".to_owned(),
+                ))
+            } else if let Some(policy) = self.enterprise_policy.as_ref()
+                && policy
+                    .check_automation(
+                        is_enterprise_routine,
+                        botseat_core::enterprise::AutomationOp::ProjectSchedule,
+                    )
+                    .is_err()
+            {
+                Some((
+                    "skipped_paused".to_owned(),
+                    project_seat_id.clone(),
+                    "paused_by_policy:project_schedules_disabled".to_owned(),
                 ))
             } else {
                 match (bot_id, self.project_schedule_bridge.as_ref()) {

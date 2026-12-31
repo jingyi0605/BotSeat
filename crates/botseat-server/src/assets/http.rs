@@ -4,13 +4,15 @@
 
 use axum::Json;
 use axum::body::{Body, to_bytes};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use botseat_core::enterprise::FileTransferAction;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::Deserialize;
 
 use crate::assets::store::MAX_JSON_BASE64_CHARS;
+use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
@@ -44,9 +46,29 @@ struct JsonAssetUpload {
 /// and Mode B (true streaming raw binary upload, hashed & written chunk-by-chunk to disk).
 pub async fn upload_asset(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthContext>>,
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<Response> {
+    let client_type = if state.config.is_enterprise() {
+        auth.as_ref().and_then(|e| e.0.client_type.as_deref())
+    } else {
+        auth.as_ref()
+            .and_then(|e| e.0.client_type.as_deref())
+            .or_else(|| {
+                headers
+                    .get(botseat_hub_protocol::headers::HEADER_CLIENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+            })
+    };
+    state.enterprise_policy.check_file_transfer(
+        state.config.is_enterprise(),
+        client_type,
+        FileTransferAction::Upload,
+        None,
+        None,
+    )?;
+
     let has_x_file_name = headers.contains_key("x-file-name");
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -74,6 +96,13 @@ pub async fn upload_asset(
             ApiError::bad_request("invalid_request", format!("Invalid JSON asset upload: {e}"))
         })?;
         drop(raw);
+        state.enterprise_policy.check_file_transfer(
+            state.config.is_enterprise(),
+            client_type,
+            FileTransferAction::Upload,
+            None,
+            parsed.file_name.as_deref(),
+        )?;
         let mime = parsed
             .mime_type
             .as_deref()
@@ -108,6 +137,14 @@ pub async fn upload_asset(
                     .into_owned()
             })
             .filter(|s| !s.is_empty());
+
+        state.enterprise_policy.check_file_transfer(
+            state.config.is_enterprise(),
+            client_type,
+            FileTransferAction::Upload,
+            None,
+            file_name.as_deref(),
+        )?;
 
         let data_stream = body.into_data_stream();
         let meta = state
@@ -173,25 +210,44 @@ pub fn parse_single_range(header_val: &str, total_size: u64) -> Option<ByteRange
 /// `GET /api/v0/assets/:sha256`
 pub async fn get_asset(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthContext>>,
     Path(sha256): Path<String>,
     Query(query): Query<AssetDownloadQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    serve_asset(&state, &sha256, &query, &headers, false).await
+    serve_asset(
+        &state,
+        auth.as_ref().map(|e| &e.0),
+        &sha256,
+        &query,
+        &headers,
+        false,
+    )
+    .await
 }
 
 /// `HEAD /api/v0/assets/:sha256`
 pub async fn head_asset(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthContext>>,
     Path(sha256): Path<String>,
     Query(query): Query<AssetDownloadQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    serve_asset(&state, &sha256, &query, &headers, true).await
+    serve_asset(
+        &state,
+        auth.as_ref().map(|e| &e.0),
+        &sha256,
+        &query,
+        &headers,
+        true,
+    )
+    .await
 }
 
 async fn serve_asset(
     state: &AppState,
+    auth: Option<&AuthContext>,
     sha256: &str,
     query: &AssetDownloadQuery,
     headers: &HeaderMap,
@@ -213,6 +269,23 @@ async fn serve_asset(
     };
 
     let total_size = meta.byte_size.max(0) as u64;
+    let client_type = if state.config.is_enterprise() {
+        auth.and_then(|a| a.client_type.as_deref())
+    } else {
+        auth.and_then(|a| a.client_type.as_deref()).or_else(|| {
+            headers
+                .get(botseat_hub_protocol::headers::HEADER_CLIENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+        })
+    };
+    let file_name = query.name.as_deref().or(meta.file_name.as_deref());
+    state.enterprise_policy.check_file_transfer(
+        state.config.is_enterprise(),
+        client_type,
+        FileTransferAction::Download,
+        Some(total_size),
+        file_name,
+    )?;
     let display_name = query
         .name
         .as_deref()

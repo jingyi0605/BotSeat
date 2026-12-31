@@ -225,9 +225,30 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
   );
 
   const verifySession = useCallback(
-    async (serverUrl: string, token: string): Promise<UserSummary> => {
-      const { workspace } = await makeLiveApi(serverUrl, () => {}, token).getClientBootstrap();
-      return { id: workspace.userId, username: workspace.username };
+    async (serverUrl: string, token: string, spaceKind?: SpaceKind): Promise<UserSummary> => {
+      const liveApi = makeLiveApi(serverUrl, () => {}, token);
+      const { workspace } = await liveApi.getClientBootstrap();
+      const base: UserSummary = {
+        id: workspace.userId,
+        username: workspace.username,
+        displayName: workspace.displayName?.trim() || null,
+        email: workspace.email?.trim() || null,
+        avatarUrl: workspace.avatarUrl ?? null,
+      };
+      if (spaceKind === "enterprise" && liveApi.getAuthSession) {
+        const authSession = await liveApi.getAuthSession().catch(() => null);
+        const hubUser = authSession?.user;
+        if (hubUser) {
+          return {
+            id: hubUser.id || base.id,
+            username: hubUser.username || base.username,
+            displayName: hubUser.displayName?.trim() || base.displayName || null,
+            email: hubUser.email?.trim() || base.email || null,
+            avatarUrl: hubUser.avatarUrl ?? base.avatarUrl ?? null,
+          };
+        }
+      }
+      return base;
     },
     [makeLiveApi],
   );
@@ -565,7 +586,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
               gen,
             });
             if (gen !== authGenRef.current || provOutcome === "handled") return;
-            const user = await verifySession(resolvedUrl, storedToken);
+            const user = await verifySession(resolvedUrl, storedToken, config.space.spaceKind);
             if (gen !== authGenRef.current) return;
             await activateAuthenticatedSession({
               mode: "live",
@@ -758,7 +779,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
               gen,
             });
             if (gen !== authGenRef.current || provOutcome === "handled") return;
-            const user = await verifySession(resolvedUrl, stored.token);
+            const user = await verifySession(resolvedUrl, stored.token, config.space.spaceKind);
             if (gen !== authGenRef.current) return;
             await activateAuthenticatedSession({
               mode: "live",
@@ -1249,7 +1270,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
             });
             if (gen !== authGenRef.current || provOutcome === "handled") return;
           }
-          user = await verifySession(serverUrl, token);
+          user = await verifySession(serverUrl, token, spaceKind);
         } catch (err) {
           if (gen !== authGenRef.current) return;
           if (spaceKind === "enterprise" && isEmployeeInstanceUnassignedError(err)) {
@@ -1459,7 +1480,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         if (!status || status.state === "READY" || status.bound) {
           provisionContextRef.current = null;
           setProvisionStatus(null);
-          const verifiedUser = await verifySession(ctx.serverUrl, ctx.token);
+          const verifiedUser = await verifySession(ctx.serverUrl, ctx.token, ctx.config.space.spaceKind);
           if (gen !== authGenRef.current) return;
           await activateAuthenticatedSession({
             mode: "live",
@@ -1516,7 +1537,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
             provisionContextRef.current = null;
             setProvisionStatus(null);
             try {
-              const verifiedUser = await verifySession(ctx.serverUrl, ctx.token);
+              const verifiedUser = await verifySession(ctx.serverUrl, ctx.token, ctx.config.space.spaceKind);
               if (cancelled) return;
               await activateAuthenticatedSession({
                 mode: "live",

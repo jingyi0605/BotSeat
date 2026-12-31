@@ -29,6 +29,9 @@ pub struct HubProxyContext {
     pub display_name: Option<String>,
     #[serde(default)]
     pub email: Option<String>,
+    /// Verified client type bound to the Hub session (`desktop` | `web` | `mobile` | `admin_web`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<String>,
 }
 
 /// Single Ed25519 signing public key entry returned by `GET /api/v1/internal/signing-public-key`.
@@ -161,6 +164,7 @@ mod tests {
             username: Some("alice".to_owned()),
             display_name: Some("Alice".to_owned()),
             email: Some("alice@example.com".to_owned()),
+            client_type: Some("desktop".to_owned()),
         };
 
         let signed = encode_and_sign_proxy_context(&ctx, pkcs8.as_ref(), "k-v1").unwrap();

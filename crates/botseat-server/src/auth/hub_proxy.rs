@@ -454,6 +454,7 @@ mod tests {
             username: Some("alice".to_owned()),
             display_name: Some("Alice".to_owned()),
             email: None,
+            client_type: Some("desktop".to_owned()),
         };
         let ctx_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&ctx).unwrap());
         let sig = kp.sign(ctx_b64.as_bytes());

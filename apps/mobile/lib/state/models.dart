@@ -38,6 +38,7 @@ class AppUser {
     required this.id,
     required this.displayName,
     required this.username,
+    this.email,
     this.avatarUrl,
     this.addressName,
   });
@@ -45,6 +46,7 @@ class AppUser {
   final String id;
   final String displayName;
   final String username;
+  final String? email;
 
   /// Authenticated server path of the uploaded profile photo (cache-busted with `?v=`).
   final String? avatarUrl;
@@ -54,6 +56,7 @@ class AppUser {
 
   AppUser copyWith({
     String? displayName,
+    String? email,
     String? avatarUrl,
     bool clearAvatarUrl = false,
     String? addressName,
@@ -63,6 +66,7 @@ class AppUser {
         id: id,
         displayName: displayName ?? this.displayName,
         username: username,
+        email: email ?? this.email,
         avatarUrl: clearAvatarUrl ? null : (avatarUrl ?? this.avatarUrl),
         addressName: clearAddressName ? null : (addressName ?? this.addressName),
       );

@@ -12,6 +12,12 @@ pub const HEADER_HUB_KEY_ID: &str = "x-botseat-hub-key-id";
 
 /// Comma-separated client capability declaration enforced via HTTP `426`.
 pub const HEADER_CLIENT_CAPABILITIES: &str = "x-botseat-client-capabilities";
+/// Client platform identifier declared by client apps (`desktop` | `web` | `mobile` | `admin_web`).
+pub const HEADER_CLIENT_TYPE: &str = "x-botseat-client-type";
+/// Client semantic version declared by client apps.
+pub const HEADER_CLIENT_VERSION: &str = "x-botseat-client-version";
+/// Monotonic enterprise policy revision hint returned by Hub responses.
+pub const HEADER_POLICY_REVISION: &str = "x-botseat-policy-revision";
 /// Auxiliary enterprise identifier header checked for consistency with signed proxy context.
 pub const HEADER_ENTERPRISE_ID: &str = "x-botseat-enterprise-id";
 /// Auxiliary member identifier header checked for consistency with signed proxy context.

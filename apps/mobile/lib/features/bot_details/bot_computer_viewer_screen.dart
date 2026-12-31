@@ -791,6 +791,16 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
             ),
           ),
         ),
+        if (controller.enterpriseEffectivePolicy != null &&
+            (!controller.enterpriseEffectivePolicy!.allowComputerView ||
+                !controller.enterpriseEffectivePolicy!.allowComputerVnc))
+          ShellNotice(
+            tone: NoticeTone.danger,
+            message: s.tr(
+              '企业安全策略已禁止移动端查看云电脑画面。',
+              'Enterprise policy prohibits viewing cloud computer screens on mobile.',
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(BotSeatMetrics.cardInset, 2, BotSeatMetrics.cardInset, 0),
           child: Row(
@@ -799,7 +809,13 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
                 key: const ValueKey<String>('computer-viewer-status-pill'),
                 label: isLive && _unavailable
                     ? s.tr('云电脑不可用', 'Unavailable')
-                    : (_controlling ? s.tr('你正在控制', 'You have control') : s.tr('只读观看', 'Watching')),
+                    : (_controlling
+                        ? s.tr('你正在控制', 'You have control')
+                        : (controller.enterpriseEffectivePolicy != null &&
+                                (!controller.enterpriseEffectivePolicy!.allowComputerControl ||
+                                    !controller.enterpriseEffectivePolicy!.allowComputerTakeover)
+                            ? s.tr('只读（策略禁止接管）', 'Read-only (Policy)')
+                            : s.tr('只读观看', 'Watching'))),
                 tone: isLive && _unavailable
                     ? StatusTone.overdue
                     : (_controlling ? StatusTone.pendingDecision : StatusTone.success),
@@ -810,7 +826,13 @@ class _BotComputerViewerScreenState extends State<BotComputerViewerScreen> with 
                 label: _controlling ? s.tr('归还控制', 'Return control') : s.tr('接管控制', 'Take over'),
                 secondary: _controlling,
                 compact: true,
-                onPressed: (_pending || controller.enterpriseFailClosed || (isLive && _unavailable && !_controlling))
+                onPressed: (_pending ||
+                        controller.enterpriseFailClosed ||
+                        (isLive && _unavailable && !_controlling) ||
+                        (!_controlling &&
+                            controller.enterpriseEffectivePolicy != null &&
+                            (!controller.enterpriseEffectivePolicy!.allowComputerControl ||
+                                !controller.enterpriseEffectivePolicy!.allowComputerTakeover)))
                     ? null
                     : _toggleTakeover,
               ),

@@ -50,6 +50,18 @@ pub const ERR_STORAGE_REPOSITORY_IN_USE: &str = "storage_repository_in_use";
 pub const ERR_STORAGE_PROBE_FAILED: &str = "storage_probe_failed";
 pub const ERR_PROJECT_SCHEDULE_SEAT_MISMATCH: &str = "project_schedule_seat_mismatch";
 
+// Unified CVAD-style Policy Engine (`Hub Spec 017`)
+pub const ERR_CLIENT_PLATFORM_FORBIDDEN: &str = "client_platform_forbidden";
+pub const ERR_SESSION_LIMIT_EXCEEDED: &str = "session_limit_exceeded";
+pub const ERR_POLICY_TOOL_FORBIDDEN: &str = "policy_tool_forbidden";
+pub const ERR_POLICY_FORBIDDEN: &str = "policy_forbidden";
+pub const ERR_POLICY_HOST_BRIDGE_FORBIDDEN: &str = "policy_host_bridge_forbidden";
+pub const ERR_POLICY_OUTBOUND_FORBIDDEN: &str = "policy_outbound_forbidden";
+pub const ERR_POLICY_CREDENTIAL_FORBIDDEN: &str = "policy_credential_forbidden";
+pub const ERR_POLICY_AUTOMATION_LIMIT: &str = "policy_automation_limit";
+pub const ERR_POLICY_COMPUTER_ACCESS_FORBIDDEN: &str = "policy_computer_access_forbidden";
+pub const ERR_POLICY_CALENDAR_FORBIDDEN: &str = "policy_calendar_forbidden";
+
 /// Errors produced by pure wire-protocol validation or optional cryptographic helpers.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProtocolError {
