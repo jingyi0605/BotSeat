@@ -806,6 +806,80 @@ export const DESKTOP_CLIENT_CAPABILITIES = [
 ] as const;
 
 export const CLIENT_CAPABILITIES_HEADER = "x-botseat-client-capabilities";
+export const CLIENT_TYPE_HEADER = "x-botseat-client-type";
+
+export function resolveDesktopOrWebClientType(): "desktop" | "web" {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window ? "desktop" : "web";
+}
+
+export interface EnterpriseWatermarkPolicy {
+  enabled: boolean;
+  textTemplate: string;
+  opacity: number;
+  angleDeg: number;
+  fontSizePx: number;
+  spacingPx: number;
+  scope: "full_app" | "chat_and_files" | "remote_desktop_only" | string;
+  includeMobile: boolean;
+}
+
+export interface EnterpriseEffectivePolicySnapshot {
+  enterpriseId: string;
+  memberId: string;
+  contentEtag: string;
+  policyRevision: number;
+  catalogVersion: string;
+  evaluatedAt: string;
+  clientType?: string | null;
+  watermark: EnterpriseWatermarkPolicy;
+  fileTransfer: {
+    allowFileDownload: boolean;
+    allowFileUpload: boolean;
+    allowFileShareInternal: boolean;
+    allowFileShareExternal: boolean;
+    maxDownloadSizeMb?: number | null;
+    blockedExtensions: string[];
+    allowClipboardCopy: boolean;
+    allowClipboardPaste: boolean;
+  };
+  computerAccess?: {
+    allowView: boolean;
+    allowControl: boolean;
+    allowTakeover: boolean;
+    allowFrameCapture: boolean;
+    allowVnc: boolean;
+    allowHandoff: boolean;
+  };
+  notifications?: {
+    allowMessagePreview: boolean;
+  };
+  privacy?: {
+    allowLocationSubmission: boolean;
+    allowLocationUseByBots: boolean;
+  };
+  voice?: {
+    allowRealtime: boolean;
+    allowGroupCalls: boolean;
+    allowNoteTranscription: boolean;
+  };
+  hostBridge?: {
+    enabled: boolean;
+    allowEnrollment: boolean;
+    allowShell: boolean;
+    allowFileTransfer: boolean;
+    allowBrowserEgress: boolean;
+    allowCookieImport: boolean;
+  };
+  credentials?: {
+    allowedGrantModes?: string[];
+    allowPermanentGrants: boolean;
+    allowRoutineUnattendedRead: boolean;
+    maxTemporaryGrantHours?: number | null;
+  };
+  tools?: {
+    allowLocalSkillImport?: boolean;
+  };
+}
 
 export class BotSeatApiError extends Error {
   readonly code: string;
@@ -902,10 +976,19 @@ export interface WorkspaceApi {
   requestJson?<T = unknown>(path: string, init?: RequestInit): Promise<T>;
   /** Generic authenticated request returning the raw `Response` (multipart upload / binary download). */
   requestRaw?(path: string, init?: RequestInit): Promise<Response>;
+  /** Fetch the member's unified CVAD/GPO effective policy snapshot from Hub (`Spec 017`). */
+  getEffectiveEnterprisePolicy?(
+    etag?: string,
+  ): Promise<
+    | { notModified: true }
+    | { notModified: false; etag?: string; policy: EnterpriseEffectivePolicySnapshot }
+    | null
+  >;
   /** Current bearer/session token used by the HTTP transport, if any. */
   getAuthToken?(): string | null;
   // Spec 004 core endpoints
   getAuthConfig(): Promise<AuthConfigResponse>;
+  getAuthSession?(): Promise<import("./types").AuthSessionResponse | null>;
   getEnterpriseInstanceProvisionStatus?(
     autoStart?: boolean,
   ): Promise<EnterpriseInstanceProvisionStatus | null>;
@@ -1732,6 +1815,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     const headers: Record<string, string> = {
       Accept: "application/json",
       [CLIENT_CAPABILITIES_HEADER]: DESKTOP_CLIENT_CAPABILITIES.join(","),
+      [CLIENT_TYPE_HEADER]: resolveDesktopOrWebClientType(),
       "x-botseat-capabilities": "parallelTasksV1",
       ...extra,
     };
@@ -1740,6 +1824,30 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       headers.Authorization = `Bearer ${token}`;
     }
     return headers;
+  }
+
+  async getEffectiveEnterprisePolicy(
+    etag?: string,
+  ): Promise<
+    | { notModified: true }
+    | { notModified: false; etag?: string; policy: EnterpriseEffectivePolicySnapshot }
+    | null
+  > {
+    const headers = this.buildHeaders(etag ? { "If-None-Match": etag } : undefined);
+    try {
+      const resp = await this.fetchImpl(`${this.baseUrl}/api/v1/me/effective-policy`, {
+        method: "GET",
+        credentials: "include",
+        headers,
+      });
+      if (resp.status === 304) return { notModified: true };
+      if (!resp.ok) return null;
+      const nextEtag = resp.headers.get("etag") ?? undefined;
+      const policy = (await resp.json()) as EnterpriseEffectivePolicySnapshot;
+      return { notModified: false, etag: nextEtag, policy };
+    } catch {
+      return null;
+    }
   }
 
   private async request<T>(
@@ -1845,6 +1953,18 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async getAuthConfig(): Promise<AuthConfigResponse> {
     return this.request<AuthConfigResponse>("/api/auth/config", { method: "GET" }, false);
+  }
+
+  async getAuthSession(): Promise<import("./types").AuthSessionResponse | null> {
+    try {
+      return await this.request<import("./types").AuthSessionResponse>(
+        "/api/auth/get-session",
+        { method: "GET", cache: "no-store" },
+        false,
+      );
+    } catch {
+      return null;
+    }
   }
 
   async getEnterpriseInstanceProvisionStatus(

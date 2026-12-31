@@ -253,15 +253,15 @@ impl DesktopHostBridgeManager {
     fn build_dispatcher(&self, is_enterprise: bool) -> Arc<HostBridgeDispatcher> {
         let mut dispatcher = HostBridgeDispatcher::new().with_receipts(Arc::clone(&self.receipts));
 
-        if let Some(chrome_root) = ChromeCookieCollector::default_chrome_root() {
-            let collector = Arc::new(ChromeCookieCollector::new(
-                chrome_root,
-                Arc::new(DesktopCookieKeyProvider),
-            ));
-            dispatcher.register_capability("RequestCookieOriginApproval", collector);
-        }
-
         if !is_enterprise {
+            if let Some(chrome_root) = ChromeCookieCollector::default_chrome_root() {
+                let collector = Arc::new(ChromeCookieCollector::new(
+                    chrome_root,
+                    Arc::new(DesktopCookieKeyProvider),
+                ));
+                dispatcher.register_capability("RequestCookieOriginApproval", collector);
+            }
+
             let screen_handler: Arc<dyn HostCapabilityHandler> =
                 Arc::clone(&self.screen_controller) as Arc<dyn HostCapabilityHandler>;
             dispatcher.register_capability("HostScreen", screen_handler);

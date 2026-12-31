@@ -1,7 +1,9 @@
 import {
   BotSeatApiError,
   CLIENT_CAPABILITIES_HEADER,
+  CLIENT_TYPE_HEADER,
   DESKTOP_CLIENT_CAPABILITIES,
+  resolveDesktopOrWebClientType,
   type WorkspaceApi,
 } from "../../lib/api-client";
 import type { RoutineExecutionView } from "../../lib/types";
@@ -1212,6 +1214,7 @@ export function createEnterpriseClient(api: WorkspaceApi | null, enterpriseSessi
           xhr.withCredentials = true;
           xhr.setRequestHeader("Accept", "application/json");
           xhr.setRequestHeader(CLIENT_CAPABILITIES_HEADER, DESKTOP_CLIENT_CAPABILITIES.join(","));
+          xhr.setRequestHeader(CLIENT_TYPE_HEADER, resolveDesktopOrWebClientType());
           xhr.setRequestHeader("x-botseat-capabilities", "parallelTasksV1");
           xhr.setRequestHeader("x-botseat-file-name", encodedName);
           xhr.setRequestHeader("Content-Type", contentType);

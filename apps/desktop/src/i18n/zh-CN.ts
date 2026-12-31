@@ -3728,6 +3728,10 @@ export const ZH_CN = {
   storageClientCacheCleanupSuccess: "桌面端缓存已清理：删除 {files} 个文件，释放 {bytes}。",
   storageConfirmAction: "确认清理",
   storageCleaning: "清理中…",
+  policyVncViewBlocked: "企业策略已禁止当前端查看云电脑画面",
+  policyVncReadOnlyTakeoverBlocked: "只读观看（企业策略禁止接管）",
+  policyLocationBlockedDesc: "企业安全策略已禁止当前客户端上报位置信息（仍可关闭或清除已有位置）",
+  policyNotificationPreviewHidden: "您有一条新的企业消息（内容预览已按企业安全策略隐藏）",
   ...GAPS_ZH_CN,
 } as const;
 

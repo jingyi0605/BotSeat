@@ -14,6 +14,8 @@ import '../l10n/app_strings.dart';
 import 'enterprise_branding.dart';
 import 'models.dart';
 import 'seed_data.dart';
+import '../design_system/enterprise_watermark_overlay.dart';
+import 'enterprise_policy.dart';
 
 export 'enterprise_branding.dart';
 export 'models.dart';
@@ -353,6 +355,7 @@ class AppController extends ChangeNotifier {
   /// Applies profile edits (display name / avatar) to the signed-in user.
   void updateUserProfile({
     String? displayName,
+    String? email,
     String? avatarUrl,
     bool clearAvatarUrl = false,
     String? addressName,
@@ -362,6 +365,7 @@ class AppController extends ChangeNotifier {
     if (current == null) return;
     _user = current.copyWith(
       displayName: displayName,
+      email: email,
       avatarUrl: avatarUrl,
       clearAvatarUrl: clearAvatarUrl,
       addressName: addressName,
@@ -953,6 +957,27 @@ class AppController extends ChangeNotifier {
     appUpdates.removeListener(_onAppUpdatesChanged);
     appUpdates.dispose();
     super.dispose();
+  }
+
+  MobileEnterprisePolicySnapshot? _enterpriseEffectivePolicy;
+  MobileEnterprisePolicySnapshot? get enterpriseEffectivePolicy =>
+      (isEnterprise && isSignedIn) ? _enterpriseEffectivePolicy : null;
+
+  MobileWatermarkPolicy? _enterpriseWatermarkPolicy;
+  MobileWatermarkPolicy? get enterpriseWatermarkPolicy =>
+      (isEnterprise && isSignedIn)
+          ? (_enterpriseEffectivePolicy?.watermark ?? _enterpriseWatermarkPolicy)
+          : null;
+
+  void setEnterpriseEffectivePolicy(MobileEnterprisePolicySnapshot? policy) {
+    _enterpriseEffectivePolicy = policy;
+    _enterpriseWatermarkPolicy = policy?.watermark;
+    notifyListeners();
+  }
+
+  void setEnterpriseWatermarkPolicy(MobileWatermarkPolicy? policy) {
+    _enterpriseWatermarkPolicy = policy;
+    notifyListeners();
   }
 }
 

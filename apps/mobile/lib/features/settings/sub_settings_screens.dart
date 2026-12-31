@@ -583,6 +583,8 @@ class _NetworkSettingsScreenState extends State<NetworkSettingsScreen> {
     final s = S.of(context);
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
+    final policyBlocksEgress =
+        controller.enterpriseEffectivePolicy?.allowHostBrowserEgress == false;
 
     if (controller.isLive && live != null) {
       final mode = (_liveData?['mode'] ?? (controller.settings.networkSharing ? 'auto' : 'direct')).toString().toLowerCase();
@@ -603,6 +605,14 @@ class _NetworkSettingsScreenState extends State<NetworkSettingsScreen> {
         title: s.tr('网络共享', 'Network sharing'),
         children: <Widget>[
           if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
+          if (policyBlocksEgress)
+            ShellNotice(
+              tone: NoticeTone.danger,
+              message: s.tr(
+                '企业安全策略已禁止云电脑借用员工设备作为浏览器网络出口。',
+                'Enterprise policy prohibits routing cloud browser egress through employee devices.',
+              ),
+            ),
           GroupedSection(
             footer: s.tr('控制云电脑浏览器与沙箱是否通过已连接的共享设备访问网络。',
                 'Controls whether cloud computers reach networks through connected sharing devices.'),
@@ -616,7 +626,9 @@ class _NetworkSettingsScreenState extends State<NetworkSettingsScreen> {
                 trailing: CapsuleToggle(
                   key: const ValueKey<String>('network-sharing-toggle'),
                   value: mode != 'direct',
-                  onChanged: _saving ? null : (v) => unawaited(_setMode(live, v ? 'auto' : 'direct')),
+                  onChanged: (_saving || (policyBlocksEgress && mode == 'direct'))
+                      ? null
+                      : (v) => unawaited(_setMode(live, v ? 'auto' : 'direct')),
                 ),
               ),
             ],
@@ -628,13 +640,13 @@ class _NetworkSettingsScreenState extends State<NetworkSettingsScreen> {
                 title: s.tr('自动切换（Auto）', 'Automatic (Auto)'),
                 subtitle: s.tr('有可用共享设备时优先走共享，否则回落直连', 'Prefer connected sharing host, fallback to direct'),
                 trailing: mode == 'auto' ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
-                onTap: _saving ? null : () => unawaited(_setMode(live, 'auto')),
+                onTap: (_saving || policyBlocksEgress) ? null : () => unawaited(_setMode(live, 'auto')),
               ),
               GroupedRow(
                 title: s.tr('仅通过共享设备（Host）', 'Shared host only (Host)'),
                 subtitle: s.tr('强制走已启用的桌面共享设备', 'Always route via enabled desktop sharing host'),
                 trailing: mode == 'host' ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
-                onTap: _saving ? null : () => unawaited(_setMode(live, 'host')),
+                onTap: (_saving || policyBlocksEgress) ? null : () => unawaited(_setMode(live, 'host')),
               ),
               GroupedRow(
                 title: s.tr('云端直连（Direct）', 'Cloud direct (Direct)'),
@@ -685,7 +697,9 @@ class _NetworkSettingsScreenState extends State<NetworkSettingsScreen> {
                 trailing: CapsuleToggle(
                   key: const ValueKey<String>('network-device-sharing-toggle'),
                   value: _deviceEgress?.enabled == true,
-                  onChanged: _busy ? null : (v) => unawaited(_toggleSharing(controller, v)),
+                  onChanged: (_busy || (policyBlocksEgress && _deviceEgress?.enabled != true))
+                      ? null
+                      : (v) => unawaited(_toggleSharing(controller, v)),
                 ),
               ),
               if (_deviceEgress != null)

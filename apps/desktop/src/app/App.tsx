@@ -2,7 +2,8 @@ import { setMicrophoneScope } from "../lib/microphone";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { hostBridge } from "../lib/host-bridge";
 import { AccountPreferenceContext, readAppearance, saveAppearance } from "../lib/account-preferences";
-import type { AccountPreferences } from "../lib/api-client";
+import type { AccountPreferences, EnterpriseEffectivePolicySnapshot } from "../lib/api-client";
+import { EnterpriseWatermarkOverlay } from "../components/EnterpriseWatermarkOverlay";
 import { writePersonalSpaceName } from "../lib/space-names";
 import {
   applyDesktopBrandingToDocument,
@@ -12,6 +13,7 @@ import {
 import { applyThemeToDocument } from "../lib/theme";
 import type { GlassCapabilities } from "../lib/glass";
 import { AuthProvider, useAuth } from "../stores/auth";
+import { setEnterprisePolicy as publishEnterprisePolicy } from "../stores/enterprise-policy";
 import { WorkspaceProvider, useWorkspace } from "../stores/workspace";
 import { AuthGate } from "./AuthGate";
 
@@ -35,6 +37,8 @@ function AccountApp() {
   const [remote, setRemote] = useState<AccountPreferences>();
   const [failed, setFailed] = useState(false);
   const [caps, setCaps] = useState<GlassCapabilities>();
+  const [enterprisePolicy, setEnterprisePolicy] = useState<EnterpriseEffectivePolicySnapshot | null>(null);
+  const enterprisePolicyEtag = useRef<string | undefined>(undefined);
   const desktopHost = hostBridge.isDesktop;
   const revision = useRef(0);
   const writes = useRef(Promise.resolve());
@@ -63,6 +67,77 @@ function AccountApp() {
       window.removeEventListener("focus", refresh);
     };
   }, [accept, api, preferencesEventSeq, reconnectSeq, session?.mode, transport]);
+
+  const { updateSessionUser } = useAuth();
+
+  useEffect(() => {
+    if (session?.mode !== "live" || session?.spaceKind !== "enterprise" || !api?.getAuthSession) {
+      return;
+    }
+    let active = true;
+    const syncIdentity = async () => {
+      const authSession = await api.getAuthSession?.().catch(() => null);
+      const hubUser = authSession?.user;
+      if (!active || !hubUser) return;
+      const nextDisplayName = hubUser.displayName?.trim() || null;
+      const nextEmail = hubUser.email?.trim() || null;
+      if (
+        (nextDisplayName && nextDisplayName !== session.user?.displayName) ||
+        (nextEmail !== null && nextEmail !== session.user?.email)
+      ) {
+        updateSessionUser({
+          ...(nextDisplayName ? { displayName: nextDisplayName } : {}),
+          ...(nextEmail !== null ? { email: nextEmail } : {}),
+        });
+      }
+    };
+    void syncIdentity();
+    return () => {
+      active = false;
+    };
+  }, [api, reconnectSeq, session?.authScope, session?.mode, session?.spaceKind, session?.user?.displayName, session?.user?.email, updateSessionUser]);
+
+  useEffect(() => {
+    if (session?.mode !== "live" || session?.spaceKind !== "enterprise" || !api?.getEffectiveEnterprisePolicy) {
+      setEnterprisePolicy(null);
+      publishEnterprisePolicy(null);
+      enterprisePolicyEtag.current = undefined;
+      return;
+    }
+    let active = true;
+    const syncPolicy = async () => {
+      const res = await api.getEffectiveEnterprisePolicy?.(enterprisePolicyEtag.current).catch(() => null);
+      if (!active || !res || res.notModified) return;
+      enterprisePolicyEtag.current = res.etag;
+      setEnterprisePolicy(res.policy);
+      publishEnterprisePolicy(res.policy);
+    };
+    void syncPolicy();
+    window.addEventListener("focus", syncPolicy);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", syncPolicy);
+    };
+  }, [api, reconnectSeq, session?.mode, session?.spaceKind, session?.authScope]);
+
+  // Enforce enterprise clipboard-copy restriction across desktop & web views when active.
+  useEffect(() => {
+    if (
+      session?.spaceKind !== "enterprise" ||
+      enterprisePolicy?.fileTransfer?.allowClipboardCopy !== false
+    ) {
+      return;
+    }
+    const blockCopy = (event: ClipboardEvent) => {
+      event.preventDefault();
+    };
+    document.addEventListener("copy", blockCopy, true);
+    document.addEventListener("cut", blockCopy, true);
+    return () => {
+      document.removeEventListener("copy", blockCopy, true);
+      document.removeEventListener("cut", blockCopy, true);
+    };
+  }, [enterprisePolicy?.fileTransfer?.allowClipboardCopy, session?.spaceKind]);
 
   useEffect(() => () => { revision.current++; }, []);
 
@@ -226,6 +301,15 @@ function AccountApp() {
         onChangeAppearance={(theme) => setDevice((old) => ({ ...old, theme }))}
         onChangeAccent={(accent) => save({ accent })}
         onToggleGlassDisabled={(disableNativeGlass) => setDevice((old) => ({ ...old, disableNativeGlass }))}
+      />
+      <EnterpriseWatermarkOverlay
+        active={session?.mode === "live" && session?.spaceKind === "enterprise"}
+        policy={enterprisePolicy?.watermark}
+        displayName={session?.user?.displayName || session?.user?.username}
+        email={session?.user?.email ?? ""}
+        memberId={session?.user?.id || enterprisePolicy?.memberId || ""}
+        enterpriseName={session?.enterpriseName ?? ""}
+        clientType={enterprisePolicy?.clientType ?? undefined}
       />
     </AccountPreferenceContext.Provider>
   );

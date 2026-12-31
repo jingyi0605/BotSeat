@@ -448,6 +448,16 @@ class _ComputerViewerScreenState extends State<ComputerViewerScreen> with Widget
             ),
           ),
         ),
+        if (controller.enterpriseEffectivePolicy != null &&
+            (!controller.enterpriseEffectivePolicy!.allowComputerControl ||
+                !controller.enterpriseEffectivePolicy!.allowComputerTakeover))
+          ShellNotice(
+            tone: NoticeTone.info,
+            message: s.tr(
+              '当前处于企业只读模式：策略禁止在移动端接管或操作云电脑键鼠。',
+              'Read-only mode: enterprise policy prohibits remote takeover on mobile.',
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
           child: Row(
@@ -458,7 +468,13 @@ class _ComputerViewerScreenState extends State<ComputerViewerScreen> with Widget
                   label: _hasControl ? s.tr('释放控制（回只读）', 'Release Control') : s.tr('接管控制', 'Take Over Control'),
                   secondary: _hasControl,
                   expand: true,
-                  onPressed: _busy ? null : _toggleTakeover,
+                  onPressed: (_busy ||
+                          (!_hasControl &&
+                              controller.enterpriseEffectivePolicy != null &&
+                              (!controller.enterpriseEffectivePolicy!.allowComputerControl ||
+                                  !controller.enterpriseEffectivePolicy!.allowComputerTakeover)))
+                      ? null
+                      : _toggleTakeover,
                 ),
               ),
               const SizedBox(width: 10),

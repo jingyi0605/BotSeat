@@ -10,6 +10,7 @@ import '../bridge/error.dart' as ffi_err;
 import '../bridge/rust_loader.dart';
 import '../bridge/types.dart' as ffi_types;
 import '../design_system/design_system.dart';
+import '../state/enterprise_policy.dart';
 import '../features/auth/sign_in_screen.dart';
 import '../features/chat/chat_attachments.dart';
 import '../features/chat/chat_state.dart';
@@ -432,6 +433,7 @@ class LiveBackendService extends ChangeNotifier {
       // Hydrate sidebar layout, group members, secondary panels, and real settings concurrently.
       await Future.wait<void>(<Future<void>>[
         _syncSidebarLayout(),
+        _syncEnterpriseEffectivePolicy(),
         _syncGroups(),
         _syncOutcomesAndPluginWork(),
         _syncSchedule(),
@@ -3094,6 +3096,46 @@ class LiveBackendService extends ChangeNotifier {
 
   /// Syncs real pinned bots, custom sections, and channel-to-section mapping
   /// from `GET /api/v0/settings/sidebar`.
+  Future<void> _syncEnterpriseEffectivePolicy() async {
+    if (!controller.isEnterprise) {
+      controller.setEnterpriseEffectivePolicy(null);
+      return;
+    }
+    try {
+      final raw = await ffi.apiRequest(
+        method: 'GET',
+        apiPath: '/api/v1/me/effective-policy',
+      );
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return;
+      controller.setEnterpriseEffectivePolicy(
+        MobileEnterprisePolicySnapshot.fromJson(decoded),
+      );
+    } catch (_) {
+      // Older Hub without Spec 017 unified policy endpoint: keep current state gracefully.
+    }
+    try {
+      final sessionRaw = await ffi.apiRequest(
+        method: 'GET',
+        apiPath: '/api/auth/get-session',
+      );
+      final sessionDecoded = jsonDecode(sessionRaw);
+      final hubUser = sessionDecoded is Map<String, dynamic> ? sessionDecoded['user'] : null;
+      if (hubUser is Map<String, dynamic>) {
+        final hubDisplayName = hubUser['displayName']?.toString().trim() ?? '';
+        final hubEmail = hubUser['email']?.toString().trim() ?? '';
+        if (hubDisplayName.isNotEmpty || hubEmail.isNotEmpty) {
+          controller.updateUserProfile(
+            displayName: hubDisplayName.isNotEmpty ? hubDisplayName : null,
+            email: hubEmail.isNotEmpty ? hubEmail : null,
+          );
+        }
+      }
+    } catch (_) {
+      // Best-effort Hub session identity enrichment.
+    }
+  }
+
   Future<void> _syncSidebarLayout() async {
     try {
       final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/settings/sidebar');
