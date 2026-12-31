@@ -21,7 +21,7 @@ use botseat_db::{
     CreateRoutineInput, DbError, JobQueueRepo, PgPoolFactory, Spec005BotRepo, Spec005ChatRepo,
     Spec005RoutineRepo, Spec011CollabRepo, run_migrations, validate_test_database_url,
 };
-use botseat_worker::runtime::JobHandler;
+use botseat_worker::runtime::{JobHandler, WorkerConfig, WorkerRuntime};
 use botseat_worker::spec005::executor::{
     BotRunExecutor, BotTurnOutcome, BotTurnRequest, CurationTurnRequest, RoutineTurnRequest,
     SubagentTurnRequest,
@@ -35,12 +35,27 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// Each test gets its own database: the paused routine pass sweeps every queued project
+/// execution, so tests sharing one database would skip or claim each other's jobs.
 async fn test_pool() -> PgPool {
-    let url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
+    let base_url = std::env::var("TEST_DATABASE_URL")
         .expect("TEST_DATABASE_URL must be set (run via scripts/test-db.sh)");
-    validate_test_database_url(&url).expect("refusing to run tests on non-test database");
-    let pool = PgPoolFactory::connect(&url, 8).await.expect("connect PG17");
+    validate_test_database_url(&base_url).expect("refusing to run tests on non-test database");
+    let admin = PgPoolFactory::connect_test(&base_url)
+        .await
+        .expect("connect admin PG17");
+    let db_name = format!("botseat_test_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE DATABASE {db_name}"))
+        .execute(&admin)
+        .await
+        .expect("create isolated test database");
+    admin.close().await;
+
+    let mut parsed = url::Url::parse(&base_url).expect("parse TEST_DATABASE_URL");
+    parsed.set_path(&format!("/{db_name}"));
+    let pool = PgPoolFactory::connect_test(parsed.as_str())
+        .await
+        .expect("connect isolated PG17");
     run_migrations(&pool).await.expect("run migrations");
     pool
 }
@@ -107,12 +122,12 @@ struct RecordedRunReport {
     seat_id: String,
     status: String,
     next_run_at: Option<DateTime<Utc>>,
-    error_summary: Option<String>,
 }
 
 struct MockProjectScheduleBridge {
     decision: Mutex<ProjectScheduleGateDecision>,
     reports: Mutex<Vec<RecordedRunReport>>,
+    fail_reports: Mutex<bool>,
 }
 
 #[async_trait]
@@ -136,15 +151,16 @@ impl ProjectScheduleBridge for MockProjectScheduleBridge {
         status: &str,
         _ran_at: DateTime<Utc>,
         next_run_at: Option<DateTime<Utc>>,
-        error_summary: Option<&str>,
     ) -> Result<(), String> {
+        if *self.fail_reports.lock().unwrap() {
+            return Err("simulated_hub_unreachable".to_owned());
+        }
         self.reports.lock().unwrap().push(RecordedRunReport {
             project_id: project_id.to_owned(),
             routine_id,
             seat_id: seat_id.to_owned(),
             status: status.to_owned(),
             next_run_at,
-            error_summary: error_summary.map(str::to_owned),
         });
         Ok(())
     }
@@ -280,6 +296,7 @@ async fn project_routine_gate_skip_reply_relay_and_run_reporting_pg17() {
             seat_id: "seat-alice".to_owned(),
         }),
         reports: Mutex::new(Vec::new()),
+        fail_reports: Mutex::new(false),
     });
     let relay = Arc::new(MockProjectReplyRelay::default());
     let policy = Arc::new(EnterpriseRuntimePolicy::new(
@@ -473,10 +490,198 @@ async fn project_routine_gate_skip_reply_relay_and_run_reporting_pg17() {
     assert_eq!(exec4_status, "failed");
     let last_report = bridge.reports.lock().unwrap().last().unwrap().clone();
     assert_eq!(last_report.status, "failed");
+
+    // 5. The job queue retries a failed execution with the same job -> it must run again
+    *executor.fail_with.lock().unwrap() = None;
+    let calls_before_retry = executor.calls.lock().unwrap().len();
+    handler.handle(&job4).await.expect("handle retried job");
+    assert_eq!(executor.calls.lock().unwrap().len(), calls_before_retry + 1);
+    let retried_status: String =
+        sqlx::query_scalar("SELECT status FROM routine_executions WHERE id = $1")
+            .bind(exec4.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(retried_status, "completed");
+}
+
+#[tokio::test]
+async fn paused_enterprise_runtime_records_and_reports_skipped_paused_without_executing_stale_runs_pg17()
+ {
+    let pool = test_pool().await;
+    let bot_repo = Spec005BotRepo::new(pool.clone());
+    let collab_repo = Spec011CollabRepo::new(pool.clone());
+    let r_repo = Spec005RoutineRepo::new(pool.clone());
+
+    let owner = format!("member-paused-{}", new_uuid_v7().simple());
+    let now = Utc::now();
+    let bot = Bot {
+        id: new_uuid_v7(),
+        owner_user_id: owner,
+        name: "JarvisPaused".to_owned(),
+        title: None,
+        description: None,
+        instructions: "Project primary bot".to_owned(),
+        voice: None,
+        icon: None,
+        color: None,
+        named_by: Some("owner".to_owned()),
+        is_primary: true,
+        status: BotStatus::Active,
+        onboarding_status: "ready".to_owned(),
+        space_type: SpaceType::Enterprise,
+        enterprise_lifecycle: EnterpriseLifecycle::Active,
+        freeze_reason: None,
+        ownership_epoch: 1,
+        environment_mode: "none".to_owned(),
+        target_computer_id: None,
+        required_isolation_rank: 0,
+        default_working_directory: None,
+        inference_config: None,
+        drafting_policy: json!({}),
+        template_recipe: None,
+        notify_level: "every_message".to_owned(),
+        preferences: json!({}),
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+    };
+    let (primary, _) = bot_repo.create_bot_with_dm(&bot).await.unwrap();
+
+    let project_id = format!("proj-paused-{}", new_uuid_v7().simple());
+    let binding = collab_repo
+        .ensure_project_channel_binding(
+            "ent-worker-paused",
+            &format!("hub-ch-{project_id}"),
+            &project_id,
+            "PausedProj",
+            "member",
+            &json!({ "channelKind": "project" }),
+            Some(primary.id),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Due project routine (next_run_at in the past)
+    let past_due = Utc::now() - Duration::minutes(5);
+    let routine = r_repo
+        .create_routine(&CreateRoutineInput {
+            bot_id: Some(primary.id),
+            channel_id: Some(binding.channel_id),
+            executor_bot_id: Some(primary.id),
+            slug: "paused-project-report".to_owned(),
+            name: "Paused Project Report".to_owned(),
+            prompt: "Should be skipped while paused".to_owned(),
+            schedule_kind: RoutineScheduleKind::Interval,
+            cron_expression: None,
+            interval_seconds: Some(3600),
+            timezone_mode: "user".to_owned(),
+            timezone: Some("UTC".to_owned()),
+            trigger_config: json!({
+                "projectId": project_id,
+                "seatId": "seat-paused",
+                "hubSynced": true
+            }),
+            enabled: true,
+            next_run_at: Some(past_due),
+        })
+        .await
+        .unwrap();
+
+    // Also enqueue a stale queued execution right before pause
+    let stale_exec = r_repo
+        .trigger_routine_execution(
+            routine.id,
+            RoutineExecutionKind::Scheduled,
+            Some(&format!("stale-before-pause-{}", new_uuid_v7())),
+            Some(past_due),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let bridge = Arc::new(MockProjectScheduleBridge {
+        decision: Mutex::new(ProjectScheduleGateDecision::Allowed {
+            seat_id: "seat-paused".to_owned(),
+        }),
+        reports: Mutex::new(Vec::new()),
+        fail_reports: Mutex::new(true), // Simulate Hub unreachable during pause!
+    });
+    let policy = Arc::new(EnterpriseRuntimePolicy::new(
+        SpacePolicyState::PausedUnverified,
+        Vec::new(),
+        true,
+    ));
+
+    // The pause gate only applies to enterprise instances, which the daemon marks with these.
+    let config = WorkerConfig {
+        enterprise_id: Some("ent-worker-paused".to_owned()),
+        ..WorkerConfig::default()
+    };
+    let mut runtime = WorkerRuntime::new(pool.clone(), config, None, None, None);
+    runtime.set_enterprise_policy(Arc::clone(&policy));
+    runtime.set_project_schedule_bridge(Arc::clone(&bridge) as _);
+
+    // 1. Run routine pass while enterprise is paused -> records skipped executions, advances next_run_at,
+    //    marks stale queued execution skipped, and queues pendingSkippedReport because Hub is unreachable
+    runtime
+        .run_routine_pass_once()
+        .await
+        .expect("paused routine pass");
+
+    let stale_status: String =
+        sqlx::query_scalar("SELECT status FROM routine_executions WHERE id = $1")
+            .bind(stale_exec.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stale_status, "skipped");
+
+    let queued_jobs_for_routine: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM job_queue WHERE queue_name = 'automation' AND payload->>'routineId' = $1",
+    )
+    .bind(routine.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        queued_jobs_for_routine, 0,
+        "stale queued automation jobs must be removed while paused"
+    );
+
+    let updated_routine = r_repo.get_routine(routine.id).await.unwrap().unwrap();
     assert!(
-        last_report
-            .error_summary
-            .as_deref()
-            .is_some_and(|s| s.contains("upstream model timeout"))
+        updated_routine.next_run_at.is_some_and(|t| t > Utc::now()),
+        "next_run_at must be advanced into the future so stale due run does not fire on resume"
+    );
+
+    // 2. Resume enterprise with Hub reachable -> flushes deferred skipped_paused report and
+    //    does NOT enqueue any stale execution!
+    *bridge.fail_reports.lock().unwrap() = false;
+    policy.set_policy_state(SpacePolicyState::Active);
+    runtime
+        .run_routine_pass_once()
+        .await
+        .expect("resumed routine pass");
+
+    {
+        let reports = bridge.reports.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].project_id, project_id);
+        assert_eq!(reports[0].routine_id, routine.id);
+        assert_eq!(reports[0].status, "skipped_paused");
+    }
+    let queued_jobs_after_resume: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM job_queue WHERE queue_name = 'automation' AND payload->>'routineId' = $1",
+    )
+    .bind(routine.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        queued_jobs_after_resume, 0,
+        "resuming enterprise must NOT execute stale runs that were due during pause"
     );
 }

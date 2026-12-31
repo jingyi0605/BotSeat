@@ -850,6 +850,7 @@ dependencies = [
  "botseat-messaging",
  "botseat-os-sandbox",
  "botseat-plugins",
+ "botseat-worker",
  "bytes",
  "calamine",
  "chrono",

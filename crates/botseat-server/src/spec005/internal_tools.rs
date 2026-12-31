@@ -2654,7 +2654,7 @@ pub async fn post_internal_tool_call(
             }
         }
 
-        "UpdateRoutine" => {
+        "UpdateRoutine" => boxed_arm(async {
             if req.arguments.get("model").is_some() && bot.space_type == SpaceType::Enterprise {
                 let ctx = botseat_core::SpaceContext::enterprise(
                     "",
@@ -2970,6 +2970,18 @@ pub async fn post_internal_tool_call(
                             )
                         })?;
                     let existing = resolve_bot_routine(target).await?;
+                    let project_meta =
+                        crate::enterprise::project_schedules::parse_project_routine_trigger_meta(
+                            &existing.trigger_config,
+                        );
+                    if let Some(ref meta) = project_meta
+                        && meta.pending_delete
+                    {
+                        return Err(ApiError::conflict(
+                            "routine_pending_delete",
+                            "Cannot edit a project schedule that is pending deletion",
+                        ));
+                    }
                     let schedule_opt = req
                         .arguments
                         .get("schedule")
@@ -2977,6 +2989,12 @@ pub async fn post_internal_tool_call(
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
                     let trigger_opt = req.arguments.get("trigger").filter(|v| !v.is_null());
+                    if project_meta.is_some() && trigger_opt.is_some() {
+                        return Err(ApiError::bad_request(
+                            "invalid_schedule_kind",
+                            "Project schedules only support 'cron' or 'interval' schedule kinds",
+                        ));
+                    }
 
                     let mut patch = UpdateRoutineInput {
                         name: req
@@ -3033,6 +3051,14 @@ pub async fn post_internal_tool_call(
                                 }
                             };
                         patch.schedule_kind = Some(parsed_sched.schedule_kind);
+                        if project_meta.is_some()
+                            && parsed_sched.schedule_kind == RoutineScheduleKind::Event
+                        {
+                            return Err(ApiError::bad_request(
+                                "invalid_schedule_kind",
+                                "Project schedules only support 'cron' or 'interval' schedule kinds",
+                            ));
+                        }
                         match parsed_sched.schedule_kind {
                             RoutineScheduleKind::Cron => {
                                 let expr = parsed_sched.cron_expression.unwrap();
@@ -3052,7 +3078,15 @@ pub async fn post_internal_tool_call(
                                 };
                                 patch.cron_expression = Some(Some(expr.clone()));
                                 patch.interval_seconds = Some(None);
-                                patch.trigger_config = Some(json!({ "schedules": [expr] }));
+                                let mut next_cfg = if project_meta.is_some() {
+                                    existing.trigger_config.clone()
+                                } else {
+                                    json!({})
+                                };
+                                if let Some(obj) = next_cfg.as_object_mut() {
+                                    obj.insert("schedules".to_owned(), json!([expr]));
+                                }
+                                patch.trigger_config = Some(next_cfg);
                                 patch.next_run_at = Some(next_utc);
                             }
                             RoutineScheduleKind::Interval => {
@@ -3078,12 +3112,24 @@ pub async fn post_internal_tool_call(
                         patch.next_run_at = Some(None);
                     }
 
-                    let updated = r_repo
+                    let mut updated = r_repo
                         .update_routine(existing.id, &patch)
                         .await?
                         .ok_or_else(|| {
                             ApiError::not_found("routine_not_found", "Routine not found")
                         })?;
+                    let mut hub_synced: Option<bool> = None;
+                    if let Some(ref meta) = project_meta {
+                        let synced =
+                            crate::enterprise::project_schedules::sync_project_routine_after_local_update(
+                                &state,
+                                &bot.owner_user_id,
+                                &mut updated,
+                                meta,
+                            )
+                            .await?;
+                        hub_synced = Some(synced);
+                    }
                     let mut webhook_info = Value::Null;
                     if updated.schedule_kind == RoutineScheduleKind::Event
                         && crate::spec005::routines::trigger_contains_webhook(
@@ -3119,6 +3165,7 @@ pub async fn post_internal_tool_call(
                     Ok(Json(json!({
                         "ok": true,
                         "routine": updated,
+                        "hubSynced": hub_synced,
                         "webhook": webhook_info,
                     })))
                 }
@@ -3137,14 +3184,40 @@ pub async fn post_internal_tool_call(
                             )
                         })?;
                     let existing = resolve_bot_routine(target).await?;
-                    let updated = r_repo
+                    let project_meta =
+                        crate::enterprise::project_schedules::parse_project_routine_trigger_meta(
+                            &existing.trigger_config,
+                        );
+                    if let Some(ref meta) = project_meta
+                        && meta.pending_delete
+                    {
+                        return Err(ApiError::conflict(
+                            "routine_pending_delete",
+                            "Cannot pause a project schedule that is pending deletion",
+                        ));
+                    }
+                    let mut updated = r_repo
                         .set_routine_enabled_with_next_run(existing.id, false, None)
                         .await?
                         .ok_or_else(|| {
                             ApiError::not_found("routine_not_found", "Routine not found")
                         })?;
+                    let mut hub_synced: Option<bool> = None;
+                    if let Some(ref meta) = project_meta {
+                        let synced =
+                            crate::enterprise::project_schedules::sync_project_routine_after_local_update(
+                                &state,
+                                &bot.owner_user_id,
+                                &mut updated,
+                                meta,
+                            )
+                            .await?;
+                        hub_synced = Some(synced);
+                    }
                     state.wakeup.notify();
-                    Ok(Json(json!({ "ok": true, "routine": updated })))
+                    Ok(Json(
+                        json!({ "ok": true, "routine": updated, "hubSynced": hub_synced }),
+                    ))
                 }
                 "resume" => {
                     let target = req
@@ -3161,20 +3234,46 @@ pub async fn post_internal_tool_call(
                             )
                         })?;
                     let existing = resolve_bot_routine(target).await?;
+                    let project_meta =
+                        crate::enterprise::project_schedules::parse_project_routine_trigger_meta(
+                            &existing.trigger_config,
+                        );
+                    if let Some(ref meta) = project_meta
+                        && meta.pending_delete
+                    {
+                        return Err(ApiError::conflict(
+                            "routine_pending_delete",
+                            "Cannot resume a project schedule that is pending deletion",
+                        ));
+                    }
                     let next_run = crate::spec005::routines::recompute_routine_next_run_at(
                         &state.pool,
                         &bot.owner_user_id,
                         &existing,
                     )
                     .await?;
-                    let updated = r_repo
+                    let mut updated = r_repo
                         .set_routine_enabled_with_next_run(existing.id, true, Some(next_run))
                         .await?
                         .ok_or_else(|| {
                             ApiError::not_found("routine_not_found", "Routine not found")
                         })?;
+                    let mut hub_synced: Option<bool> = None;
+                    if let Some(ref meta) = project_meta {
+                        let synced =
+                            crate::enterprise::project_schedules::sync_project_routine_after_local_update(
+                                &state,
+                                &bot.owner_user_id,
+                                &mut updated,
+                                meta,
+                            )
+                            .await?;
+                        hub_synced = Some(synced);
+                    }
                     state.wakeup.notify();
-                    Ok(Json(json!({ "ok": true, "routine": updated })))
+                    Ok(Json(
+                        json!({ "ok": true, "routine": updated, "hubSynced": hub_synced }),
+                    ))
                 }
                 "run" | "trigger" => {
                     let target = req
@@ -3222,6 +3321,28 @@ pub async fn post_internal_tool_call(
                             )
                         })?;
                     let existing = resolve_bot_routine(target).await?;
+                    if let Some(meta) =
+                        crate::enterprise::project_schedules::parse_project_routine_trigger_meta(
+                            &existing.trigger_config,
+                        )
+                    {
+                        let (hub_synced, pending_delete) =
+                            crate::enterprise::project_schedules::delete_project_routine_with_hub_sync(
+                                &state,
+                                &bot.owner_user_id,
+                                &existing,
+                                &meta,
+                            )
+                            .await?;
+                        state.wakeup.notify();
+                        return Ok(Json(json!({
+                            "ok": true,
+                            "deletedId": existing.id,
+                            "name": existing.name,
+                            "hubSynced": hub_synced,
+                            "pendingDelete": pending_delete,
+                        })));
+                    }
                     let deleted = r_repo.delete_routine(existing.id).await?;
                     state.wakeup.notify();
                     Ok(Json(json!({
@@ -3237,7 +3358,8 @@ pub async fn post_internal_tool_call(
                     ),
                 )),
             }
-        }
+        })
+        .await,
 
         // --------------------------------------------------------------------
         // Messaging, Direct-Text Preview, Cards & Place References (`FP-030`..`FP-032`)
@@ -9344,7 +9466,7 @@ pub async fn post_internal_tool_call(
         // (`ListProjectSeats`, `AssignProjectTask`, `SubmitProjectDeliverable`,
         //  `ReviewProjectDeliverable` — Tier 3 `enterprise` namespace, primary bot only)
         // --------------------------------------------------------------------
-        "ListProjectSeats" => {
+        "ListProjectSeats" => boxed_arm(async {
             if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
                 return Err(ApiError::forbidden(
                     "enterprise_collab_disabled",
@@ -9394,9 +9516,10 @@ pub async fn post_internal_tool_call(
                 "projectId": project_id,
                 "seats": resp.get("seats").cloned().unwrap_or_else(|| json!([])),
             })))
-        }
+        })
+        .await,
 
-        "AssignProjectTask" => {
+        "AssignProjectTask" => boxed_arm(async {
             if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
                 return Err(ApiError::forbidden(
                     "enterprise_collab_disabled",
@@ -9532,9 +9655,10 @@ pub async fn post_internal_tool_call(
                 "message": resp.get("message").cloned().unwrap_or(Value::Null),
                 "created": resp.get("created").and_then(Value::as_bool).unwrap_or(true),
             })))
-        }
+        })
+        .await,
 
-        "SubmitProjectDeliverable" => {
+        "SubmitProjectDeliverable" => boxed_arm(async {
             if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
                 return Err(ApiError::forbidden(
                     "enterprise_collab_disabled",
@@ -9645,9 +9769,10 @@ pub async fn post_internal_tool_call(
                 "message": resp.get("message").cloned().unwrap_or(Value::Null),
                 "idempotentReplay": resp.get("idempotentReplay").and_then(Value::as_bool).unwrap_or(false),
             })))
-        }
+        })
+        .await,
 
-        "ReviewProjectDeliverable" => {
+        "ReviewProjectDeliverable" => boxed_arm(async {
             if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
                 return Err(ApiError::forbidden(
                     "enterprise_collab_disabled",
@@ -9750,9 +9875,10 @@ pub async fn post_internal_tool_call(
                 "delivery": resp.get("delivery").cloned().unwrap_or(Value::Null),
                 "reworkRequiresReapproval": resp.get("reworkRequiresReapproval").and_then(Value::as_bool).unwrap_or(false),
             })))
-        }
+        })
+        .await,
 
-        "ProjectSpaceListKnowledge" => {
+        "ProjectSpaceListKnowledge" => boxed_arm(async {
             if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
                 return Err(ApiError::forbidden(
                     "enterprise_collab_disabled",
@@ -9772,24 +9898,28 @@ pub async fn post_internal_tool_call(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let project_id = match arg_pid {
-                Some(p) => p.to_owned(),
-                None => resolve_effective_project_id(
-                    &state.pool,
-                    req.project_id.as_deref(),
-                    effective_channel_id,
-                )
-                .await
-                .ok_or_else(|| {
-                    ApiError::bad_request(
-                        "missing_project_id",
-                        "ProjectSpaceListKnowledge requires 'projectId'",
+                Some(p) => validate_hub_uuid_arg(p, "projectId")?,
+                None => {
+                    let inferred = resolve_effective_project_id(
+                        &state.pool,
+                        req.project_id.as_deref(),
+                        effective_channel_id,
                     )
-                })?,
+                    .await
+                    .ok_or_else(|| {
+                        ApiError::bad_request(
+                            "missing_project_id",
+                            "ProjectSpaceListKnowledge requires 'projectId'",
+                        )
+                    })?;
+                    validate_hub_uuid_arg(&inferred, "projectId")?
+                }
             };
             // Verify authorized seat BEFORE calling Hub knowledge endpoints
             ensure_authorized_project_seat(&state, &bot, &project_id).await?;
 
-            let mut path = botseat_hub_protocol::paths::hub::project_knowledge(&project_id);
+            let encoded_project_id = encode_hub_path_segment(&project_id);
+            let mut path = botseat_hub_protocol::paths::hub::project_knowledge(&encoded_project_id);
             let mut params: Vec<String> = Vec::new();
             if let Some(q) = req
                 .arguments
@@ -9827,9 +9957,10 @@ pub async fn post_internal_tool_call(
                 "nextCursor": resp.get("nextCursor").cloned().unwrap_or(Value::Null),
                 "storage": resp.get("storage").cloned().unwrap_or_else(|| json!({ "configured": false })),
             })))
-        }
+        })
+        .await,
 
-        "ProjectSpaceReadKnowledge" => {
+        "ProjectSpaceReadKnowledge" => boxed_arm(async {
             if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
                 return Err(ApiError::forbidden(
                     "enterprise_collab_disabled",
@@ -9849,21 +9980,24 @@ pub async fn post_internal_tool_call(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let project_id = match arg_pid {
-                Some(p) => p.to_owned(),
-                None => resolve_effective_project_id(
-                    &state.pool,
-                    req.project_id.as_deref(),
-                    effective_channel_id,
-                )
-                .await
-                .ok_or_else(|| {
-                    ApiError::bad_request(
-                        "missing_project_id",
-                        "ProjectSpaceReadKnowledge requires 'projectId'",
+                Some(p) => validate_hub_uuid_arg(p, "projectId")?,
+                None => {
+                    let inferred = resolve_effective_project_id(
+                        &state.pool,
+                        req.project_id.as_deref(),
+                        effective_channel_id,
                     )
-                })?,
+                    .await
+                    .ok_or_else(|| {
+                        ApiError::bad_request(
+                            "missing_project_id",
+                            "ProjectSpaceReadKnowledge requires 'projectId'",
+                        )
+                    })?;
+                    validate_hub_uuid_arg(&inferred, "projectId")?
+                }
             };
-            let item_id = req
+            let raw_item_id = req
                 .arguments
                 .get("itemId")
                 .and_then(Value::as_str)
@@ -9875,6 +10009,8 @@ pub async fn post_internal_tool_call(
                         "ProjectSpaceReadKnowledge requires 'itemId'",
                     )
                 })?;
+            let item_id = validate_hub_uuid_arg(raw_item_id, "itemId")?;
+            let item_id = item_id.as_str();
             let save_to_workspace = req
                 .arguments
                 .get("saveToWorkspace")
@@ -9884,12 +10020,15 @@ pub async fn post_internal_tool_call(
             // Verify authorized seat BEFORE calling Hub knowledge content endpoints
             ensure_authorized_project_seat(&state, &bot, &project_id).await?;
 
+            let encoded_project_id = encode_hub_path_segment(&project_id);
+            let encoded_item_id = encode_hub_path_segment(item_id);
+
             if !save_to_workspace {
                 let text_path = format!(
                     "{}?mode=text",
                     botseat_hub_protocol::paths::hub::project_knowledge_content(
-                        &project_id,
-                        item_id
+                        &encoded_project_id,
+                        &encoded_item_id
                     )
                 );
                 match state
@@ -9953,7 +10092,10 @@ pub async fn post_internal_tool_call(
 
             let binary_path = format!(
                 "{}?mode=binary",
-                botseat_hub_protocol::paths::hub::project_knowledge_content(&project_id, item_id)
+                botseat_hub_protocol::paths::hub::project_knowledge_content(
+                    &encoded_project_id,
+                    &encoded_item_id
+                )
             );
             let (bytes, content_type, content_disp, file_name_hdr) = state
                 .enterprise
@@ -9983,13 +10125,23 @@ pub async fn post_internal_tool_call(
                 .unwrap_or_else(|| item_id.to_owned());
 
             let safe_project = sanitize_project_knowledge_segment(&project_id, "project");
-            let safe_name = sanitize_project_knowledge_segment(&raw_name, item_id);
-            let rel_path = format!("project-knowledge/{safe_project}/{safe_name}");
+            let base_safe_name = sanitize_project_knowledge_segment(&raw_name, item_id);
             let staging_root = state
                 .config
                 .asset_root
                 .join("workspace-staging")
                 .join(bot.id.to_string());
+            let base_rel_path = format!("project-knowledge/{safe_project}/{base_safe_name}");
+            let base_full_path = staging_root.join(&base_rel_path);
+            let collision = tokio::fs::try_exists(&base_full_path)
+                .await
+                .unwrap_or(false);
+            let safe_name = if collision {
+                disambiguate_workspace_file_name(&base_safe_name, item_id)
+            } else {
+                base_safe_name
+            };
+            let rel_path = format!("project-knowledge/{safe_project}/{safe_name}");
             let full_path = staging_root.join(&rel_path);
             if let Some(parent) = full_path.parent() {
                 tokio::fs::create_dir_all(parent).await.map_err(|e| {
@@ -10033,13 +10185,23 @@ pub async fn post_internal_tool_call(
                 "localPath": full_path.to_string_lossy(),
                 "downloadEndpoint": download_endpoint,
             })))
-        }
+        })
+        .await,
 
         other => Err(ApiError::not_found(
             "tool_not_found",
             format!("Unknown or unsupported internal tool '{other}'"),
         )),
     }
+}
+
+/// Run a dispatcher match arm as its own heap future. `post_internal_tool_call` is so large that
+/// every local kept inline grows its poll frame and can overflow a 2 MiB thread in debug builds.
+fn boxed_arm<F>(arm: F) -> std::pin::Pin<Box<F>>
+where
+    F: std::future::Future<Output = ApiResult<Json<Value>>>,
+{
+    Box::pin(arm)
 }
 
 async fn resolve_effective_project_id(
@@ -10109,6 +10271,49 @@ async fn ensure_authorized_project_seat(
         ));
     }
     Ok(seat)
+}
+
+const HUB_PATH_SEGMENT_ENCODE_SET: &percent_encoding::AsciiSet =
+    &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+
+fn encode_hub_path_segment(raw: &str) -> String {
+    percent_encoding::utf8_percent_encode(raw, HUB_PATH_SEGMENT_ENCODE_SET).to_string()
+}
+
+fn validate_hub_uuid_arg(raw: &str, field: &str) -> ApiResult<String> {
+    let trimmed = raw.trim();
+    Uuid::parse_str(trimmed).map_err(|_| {
+        ApiError::bad_request(
+            format!("invalid_{}", field.to_ascii_lowercase()),
+            format!("'{field}' must be a valid UUID"),
+        )
+    })?;
+    Ok(trimmed.to_owned())
+}
+
+/// Resolve a same-name collision in `project-knowledge/{projectId}/` as `{fileStem}-{itemId8}.{ext}`.
+pub fn disambiguate_workspace_file_name(safe_name: &str, item_id: &str) -> String {
+    let suffix: String = item_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    let suffix = if suffix.is_empty() {
+        "item".to_owned()
+    } else {
+        suffix
+    };
+    if let Some((stem, ext)) = safe_name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+    {
+        return format!("{stem}-{suffix}.{ext}");
+    }
+    format!("{safe_name}-{suffix}")
 }
 
 /// Sanitize a single path segment (project ID or filename) for saving under

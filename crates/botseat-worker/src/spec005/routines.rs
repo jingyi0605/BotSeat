@@ -29,6 +29,113 @@ use crate::spec005::relay::{HttpProjectReplyRelay, ProjectReplyRelay};
 const AUTOMATION_LEASE_SECS: i64 = 120;
 const AUTOMATION_HEARTBEAT_INTERVAL: StdDuration = StdDuration::from_secs(20);
 
+/// Advance a due routine's `next_run_at` to the next future fire time, preserving existing
+/// `next_run_at` on cron/timezone parse errors. Returns the newly computed `next_run_at` if updated.
+async fn advance_routine_next_run_after_fire(
+    pool: &PgPool,
+    r_repo: &Spec005RoutineRepo,
+    cal_repo: &Spec005CalendarRepo,
+    routine: &botseat_core::models::Routine,
+) -> Result<Option<DateTime<Utc>>, DbError> {
+    match routine.schedule_kind {
+        RoutineScheduleKind::Interval => {
+            let secs = routine.interval_seconds.unwrap_or(300).max(300);
+            let next_run = Utc::now() + Duration::seconds(i64::from(secs));
+            r_repo
+                .advance_routine_next_run(routine.id, Some(next_run))
+                .await?;
+            Ok(Some(next_run))
+        }
+        RoutineScheduleKind::Cron => {
+            let owner = sqlx::query_scalar::<_, String>(
+                "SELECT owner_user_id FROM routine_owners WHERE id = $1",
+            )
+            .bind(routine.id)
+            .fetch_one(pool)
+            .await?;
+            let owner_tz = cal_repo.effective_owner_time_zone(&owner).await?;
+            let tz = if routine.timezone_mode == "fixed" {
+                routine.timezone.as_deref().unwrap_or(&owner_tz)
+            } else {
+                &owner_tz
+            };
+            let mut exprs: Vec<String> = routine
+                .trigger_config
+                .get("schedules")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if exprs.is_empty()
+                && let Some(ref single) = routine.cron_expression
+            {
+                exprs.push(single.clone());
+            }
+            let mut parsed = Vec::with_capacity(exprs.len());
+            let mut parse_failed = false;
+            for e in &exprs {
+                match CronSchedule::parse(e) {
+                    Ok(sched) => parsed.push(sched),
+                    Err(err) => {
+                        error!(
+                            routine_id = %routine.id,
+                            cron_expression = %e,
+                            error = %err,
+                            "Failed to parse routine cron expression; preserving existing next_run_at"
+                        );
+                        parse_failed = true;
+                    }
+                }
+            }
+            if parse_failed || parsed.is_empty() {
+                return Ok(routine.next_run_at);
+            }
+            match cal_repo.utc_to_local_naive(Utc::now(), tz).await {
+                Ok(now_local) => {
+                    if let Some(next_local) = compute_next_cron_naive(&parsed, now_local) {
+                        match cal_repo.local_naive_to_utc(next_local, tz).await {
+                            Ok(next_utc) => {
+                                r_repo
+                                    .advance_routine_next_run(routine.id, Some(next_utc))
+                                    .await?;
+                                return Ok(Some(next_utc));
+                            }
+                            Err(err) => {
+                                error!(
+                                    routine_id = %routine.id,
+                                    timezone = %tz,
+                                    error = %err,
+                                    "Failed to convert next cron fire to UTC; preserving existing next_run_at"
+                                );
+                            }
+                        }
+                    } else {
+                        error!(
+                            routine_id = %routine.id,
+                            timezone = %tz,
+                            "No upcoming cron trigger found within 4 years; preserving existing next_run_at"
+                        );
+                    }
+                }
+                Err(err) => {
+                    error!(
+                        routine_id = %routine.id,
+                        timezone = %tz,
+                        error = %err,
+                        "Failed to evaluate routine timezone; preserving existing next_run_at"
+                    );
+                }
+            }
+            Ok(routine.next_run_at)
+        }
+        RoutineScheduleKind::Event => Ok(None),
+    }
+}
+
 /// Scan due `cron` and `interval` routines (including those on hidden sidebar channels, excluding
 /// archived/frozen bots), trigger deduplicated `routine_executions` (`dedupe_key = routine:<id>:<ts>`),
 /// and advance `next_run_at`. If cron/timezone resolution fails, logs a structured error and
@@ -57,104 +164,356 @@ pub async fn dispatch_due_routines(pool: &PgPool) -> Result<usize, DbError> {
             triggered += 1;
         }
 
-        // Compute next_run_at; NEVER overwrite with NULL on cron/tz parse errors!
-        match routine.schedule_kind {
-            RoutineScheduleKind::Interval => {
-                let secs = routine.interval_seconds.unwrap_or(300).max(300);
-                let next_run = Utc::now() + Duration::seconds(i64::from(secs));
-                r_repo
-                    .advance_routine_next_run(routine.id, Some(next_run))
-                    .await?;
-            }
-            RoutineScheduleKind::Cron => {
-                let owner = sqlx::query_scalar::<_, String>(
-                    "SELECT owner_user_id FROM routine_owners WHERE id = $1",
+        let _ = advance_routine_next_run_after_fire(pool, &r_repo, &cal_repo, &routine).await?;
+    }
+
+    Ok(triggered)
+}
+
+async fn resolve_project_routine_seat_id(
+    pool: &PgPool,
+    routine: &botseat_core::models::Routine,
+) -> Result<Option<String>, DbError> {
+    if let Some(sid) = routine
+        .trigger_config
+        .get("seatId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Some(sid.to_owned()));
+    }
+    if let Some(cid) = routine.channel_id {
+        let cached = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT metadata->>'mySeatId' FROM channels WHERE id = $1",
+        )
+        .bind(cid)
+        .fetch_optional(pool)
+        .await?
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+        return Ok(cached);
+    }
+    Ok(None)
+}
+
+async fn persist_pending_skipped_report(
+    pool: &PgPool,
+    routine_id: Uuid,
+    ran_at: DateTime<Utc>,
+    next_run_at: Option<DateTime<Utc>>,
+) -> Result<(), DbError> {
+    let payload = json!({
+        "status": "skipped_paused",
+        "ranAt": ran_at.to_rfc3339(),
+        "nextRunAt": next_run_at.map(|t| t.to_rfc3339()),
+    });
+    sqlx::query(
+        r#"
+        UPDATE routines
+        SET trigger_config = jsonb_set(
+                COALESCE(trigger_config, '{}'::jsonb),
+                '{pendingSkippedReport}',
+                $2::jsonb,
+                true
+            ),
+            updated_at = now()
+        WHERE id = $1
+        "#,
+    )
+    .bind(routine_id)
+    .bind(payload)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// While enterprise background consumption is paused, record and report `skipped_paused` for any
+/// due project routines (advancing `next_run_at` so stale runs never fire on resume) and mark any
+/// already-queued project routine executions as `skipped` so they are never executed after resume.
+pub async fn skip_due_project_routines_while_paused(
+    pool: &PgPool,
+    bridge: Option<&dyn ProjectScheduleBridge>,
+) -> Result<usize, DbError> {
+    let r_repo = Spec005RoutineRepo::new(pool.clone());
+    let cal_repo = Spec005CalendarRepo::new(pool.clone());
+    let mut skipped_count = 0usize;
+
+    // 1. Due project routines: record skipped execution, advance next_run_at, and report skipped_paused
+    let due = r_repo.list_due_routines().await?;
+    for routine in due {
+        let Some(project_id) = routine
+            .trigger_config
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if routine
+            .trigger_config
+            .get("pendingDelete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let scheduled_for = routine.next_run_at.unwrap_or_else(Utc::now);
+        let dedupe_key = format!("routine:{}:{}", routine.id, scheduled_for.timestamp());
+        let rev_id: Option<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT rr.id
+            FROM routine_revisions rr
+            INNER JOIN routines r ON r.id = rr.routine_id AND r.current_revision = rr.revision
+            WHERE r.id = $1
+            LIMIT 1
+            "#,
+        )
+        .bind(routine.id)
+        .fetch_optional(pool)
+        .await?;
+        let Some(routine_revision_id) = rev_id else {
+            continue;
+        };
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO routine_executions (
+                id, routine_id, routine_revision_id, run_id, channel_message_id,
+                kind, status, dedupe_key, scheduled_for, started_at, completed_at, error, created_at
+            )
+            VALUES ($1, $2, $3, NULL, NULL, 'scheduled', 'skipped', $4, $5, now(), now(), 'skipped_paused: enterprise_policy_paused', now())
+            ON CONFLICT (dedupe_key) DO NOTHING
+            "#,
+        )
+        .bind(new_uuid_v7())
+        .bind(routine.id)
+        .bind(routine_revision_id)
+        .bind(&dedupe_key)
+        .bind(scheduled_for)
+        .execute(pool)
+        .await?
+        .rows_affected();
+
+        let next_run =
+            advance_routine_next_run_after_fire(pool, &r_repo, &cal_repo, &routine).await?;
+        if inserted == 0 {
+            continue;
+        }
+        skipped_count += 1;
+
+        let ran_at = Utc::now();
+        let bot_id = routine.bot_id.or(routine.executor_bot_id);
+        let seat_id = resolve_project_routine_seat_id(pool, &routine).await?;
+        let mut reported = false;
+        if let (Some(b), Some(bid), Some(sid)) = (bridge, bot_id, seat_id.as_deref()) {
+            match b
+                .report_run(
+                    &project_id,
+                    routine.id,
+                    bid,
+                    sid,
+                    "skipped_paused",
+                    ran_at,
+                    next_run,
                 )
-                .bind(routine.id)
-                .fetch_one(pool)
-                .await?;
-                let owner_tz = cal_repo.effective_owner_time_zone(&owner).await?;
-                let tz = if routine.timezone_mode == "fixed" {
-                    routine.timezone.as_deref().unwrap_or(&owner_tz)
-                } else {
-                    &owner_tz
-                };
-                let mut exprs: Vec<String> = routine
-                    .trigger_config
-                    .get("schedules")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if exprs.is_empty()
-                    && let Some(ref single) = routine.cron_expression
+                .await
+            {
+                Ok(()) => reported = true,
+                Err(err) => {
+                    warn!(
+                        project_id = %project_id,
+                        routine_id = %routine.id,
+                        error = %err,
+                        "Failed reporting paused project schedule skip to Hub; will retry on resume"
+                    );
+                }
+            }
+        }
+        if !reported {
+            let _ = persist_pending_skipped_report(pool, routine.id, ran_at, next_run).await;
+        }
+    }
+
+    // 2. Already-queued executions for project routines: mark skipped and drop queued automation jobs
+    // so stale runs enqueued right before pause do NOT execute after resume.
+    let stale_rows = sqlx::query(
+        r#"
+        SELECT re.id AS exec_id, re.routine_id
+        FROM routine_executions re
+        INNER JOIN routines r ON r.id = re.routine_id
+        WHERE re.status = 'queued'
+          AND COALESCE(r.trigger_config->>'projectId', '') <> ''
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    for row in stale_rows {
+        let exec_id: Uuid = row.try_get("exec_id")?;
+        let routine_id: Uuid = row.try_get("routine_id")?;
+        let updated = sqlx::query(
+            r#"
+            UPDATE routine_executions
+            SET status = 'skipped',
+                completed_at = now(),
+                error = 'skipped_paused: enterprise_policy_paused'
+            WHERE id = $1 AND status = 'queued'
+            "#,
+        )
+        .bind(exec_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            continue;
+        }
+        let _ = sqlx::query(
+            r#"
+            DELETE FROM job_queue
+            WHERE queue_name = 'automation'
+              AND status IN ('queued', 'retry_scheduled')
+              AND payload->>'executionId' = $1
+            "#,
+        )
+        .bind(exec_id.to_string())
+        .execute(pool)
+        .await;
+        skipped_count += 1;
+
+        if let Some(routine) = r_repo.get_routine(routine_id).await?
+            && let Some(project_id) = routine
+                .trigger_config
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let ran_at = Utc::now();
+            let bot_id = routine.bot_id.or(routine.executor_bot_id);
+            let seat_id = resolve_project_routine_seat_id(pool, &routine).await?;
+            let mut reported = false;
+            if let (Some(b), Some(bid), Some(sid)) = (bridge, bot_id, seat_id.as_deref()) {
+                match b
+                    .report_run(
+                        project_id,
+                        routine.id,
+                        bid,
+                        sid,
+                        "skipped_paused",
+                        ran_at,
+                        routine.next_run_at,
+                    )
+                    .await
                 {
-                    exprs.push(single.clone());
-                }
-                let mut parsed = Vec::with_capacity(exprs.len());
-                let mut parse_failed = false;
-                for e in &exprs {
-                    match CronSchedule::parse(e) {
-                        Ok(sched) => parsed.push(sched),
-                        Err(err) => {
-                            error!(
-                                routine_id = %routine.id,
-                                cron_expression = %e,
-                                error = %err,
-                                "Failed to parse routine cron expression; preserving existing next_run_at"
-                            );
-                            parse_failed = true;
-                        }
-                    }
-                }
-                if parse_failed || parsed.is_empty() {
-                    continue;
-                }
-                match cal_repo.utc_to_local_naive(Utc::now(), tz).await {
-                    Ok(now_local) => {
-                        if let Some(next_local) = compute_next_cron_naive(&parsed, now_local) {
-                            match cal_repo.local_naive_to_utc(next_local, tz).await {
-                                Ok(next_utc) => {
-                                    r_repo
-                                        .advance_routine_next_run(routine.id, Some(next_utc))
-                                        .await?;
-                                }
-                                Err(err) => {
-                                    error!(
-                                        routine_id = %routine.id,
-                                        timezone = %tz,
-                                        error = %err,
-                                        "Failed to convert next cron fire to UTC; preserving existing next_run_at"
-                                    );
-                                }
-                            }
-                        } else {
-                            error!(
-                                routine_id = %routine.id,
-                                timezone = %tz,
-                                "No upcoming cron trigger found within 4 years; preserving existing next_run_at"
-                            );
-                        }
-                    }
+                    Ok(()) => reported = true,
                     Err(err) => {
-                        error!(
+                        warn!(
+                            project_id = %project_id,
                             routine_id = %routine.id,
-                            timezone = %tz,
                             error = %err,
-                            "Failed to evaluate routine timezone; preserving existing next_run_at"
+                            "Failed reporting stale queued project routine skip to Hub; will retry on resume"
                         );
                     }
                 }
             }
-            RoutineScheduleKind::Event => {}
+            if !reported {
+                let _ =
+                    persist_pending_skipped_report(pool, routine.id, ran_at, routine.next_run_at)
+                        .await;
+            }
         }
     }
 
-    Ok(triggered)
+    Ok(skipped_count)
+}
+
+/// Flush any deferred `skipped_paused` reports that could not reach Hub while enterprise was paused.
+pub async fn flush_pending_project_schedule_skip_reports(
+    pool: &PgPool,
+    bridge: &dyn ProjectScheduleBridge,
+) -> Result<usize, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id
+        FROM routines
+        WHERE COALESCE(trigger_config->>'projectId', '') <> ''
+          AND trigger_config ? 'pendingSkippedReport'
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    let r_repo = Spec005RoutineRepo::new(pool.clone());
+    let mut flushed = 0usize;
+    for row in rows {
+        let routine_id: Uuid = row.try_get("id")?;
+        let Some(routine) = r_repo.get_routine(routine_id).await? else {
+            continue;
+        };
+        let Some(project_id) = routine
+            .trigger_config
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(pending) = routine.trigger_config.get("pendingSkippedReport") else {
+            continue;
+        };
+        let status = pending
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("skipped_paused");
+        let ran_at = pending
+            .get("ranAt")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+        let next_run = pending
+            .get("nextRunAt")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .or(routine.next_run_at);
+        let Some(bid) = routine.bot_id.or(routine.executor_bot_id) else {
+            continue;
+        };
+        let Some(sid) = resolve_project_routine_seat_id(pool, &routine).await? else {
+            continue;
+        };
+        match bridge
+            .report_run(project_id, routine.id, bid, &sid, status, ran_at, next_run)
+            .await
+        {
+            Ok(()) => {
+                sqlx::query(
+                    r#"
+                    UPDATE routines
+                    SET trigger_config = COALESCE(trigger_config, '{}'::jsonb) - 'pendingSkippedReport',
+                        updated_at = now()
+                    WHERE id = $1
+                    "#,
+                )
+                .bind(routine.id)
+                .execute(pool)
+                .await?;
+                flushed += 1;
+            }
+            Err(err) => {
+                warn!(
+                    project_id = %project_id,
+                    routine_id = %routine.id,
+                    error = %err,
+                    "Retrying pending skipped_paused report to Hub failed"
+                );
+            }
+        }
+    }
+    Ok(flushed)
 }
 
 /// Decision returned by pre-execution authorization check for a project routine (`Spec 024.1` Task 2.2).
@@ -193,7 +552,6 @@ pub trait ProjectScheduleBridge: Send + Sync {
         status: &str,
         ran_at: DateTime<Utc>,
         next_run_at: Option<DateTime<Utc>>,
-        error_summary: Option<&str>,
     ) -> Result<(), String>;
 }
 
@@ -296,7 +654,6 @@ impl ProjectScheduleBridge for HttpProjectScheduleBridge {
         status: &str,
         ran_at: DateTime<Utc>,
         next_run_at: Option<DateTime<Utc>>,
-        error_summary: Option<&str>,
     ) -> Result<(), String> {
         let base = self.internal_server_url.trim_end_matches('/');
         let url = format!(
@@ -308,7 +665,6 @@ impl ProjectScheduleBridge for HttpProjectScheduleBridge {
             "status": status,
             "ranAt": ran_at.to_rfc3339(),
             "nextRunAt": next_run_at.map(|t| t.to_rfc3339()),
-            "errorSummary": error_summary,
         }));
         if let Some(tok) = self
             .control_token
@@ -429,6 +785,19 @@ impl JobHandler for AutomationQueueHandler {
         let Some(routine) = r_repo.get_routine(routine_id).await? else {
             return Ok(());
         };
+
+        // Never run an execution already marked `skipped` (e.g. swept while enterprise was paused).
+        // `failed` must stay runnable: the job queue retries the same execution.
+        if let Some(exec_id) = persisted_execution_id {
+            let cur_status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM routine_executions WHERE id = $1")
+                    .bind(exec_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            if cur_status.as_deref() == Some("skipped") {
+                return Ok(());
+            }
+        }
 
         let mut bot_id = routine.bot_id.or(routine.executor_bot_id);
         if bot_id.is_none()
@@ -568,7 +937,6 @@ impl JobHandler for AutomationQueueHandler {
                             &skip_status,
                             Utc::now(),
                             next_run,
-                            Some(&skip_reason),
                         )
                         .await
                     {
@@ -678,7 +1046,7 @@ impl JobHandler for AutomationQueueHandler {
             let _ = task.await;
         }
 
-        let report_outcome: Option<(&'static str, Option<String>)>;
+        let report_outcome: Option<&'static str>;
         let final_res = match exec_res {
             Ok(outcome) => {
                 // Project routine reply bridge (`Spec 024.1` Task 2.2):
@@ -761,7 +1129,7 @@ impl JobHandler for AutomationQueueHandler {
                             )
                             .await;
                     }
-                    report_outcome = Some(("failed", Some(relay_err)));
+                    report_outcome = Some("failed");
                     Ok(())
                 } else {
                     if let Some(rid) = created_run_id {
@@ -779,7 +1147,7 @@ impl JobHandler for AutomationQueueHandler {
                             )
                             .await?;
                     }
-                    report_outcome = Some(("succeeded", None));
+                    report_outcome = Some("succeeded");
                     Ok(())
                 }
             }
@@ -800,12 +1168,12 @@ impl JobHandler for AutomationQueueHandler {
                         )
                         .await;
                 }
-                report_outcome = Some(("failed", Some(err_msg)));
+                report_outcome = Some("failed");
                 Err(err)
             }
         };
 
-        if let (Some(pid), Some((rep_status, rep_err)), Some(bridge), Some(bid), Some(sid)) = (
+        if let (Some(pid), Some(rep_status), Some(bridge), Some(bid), Some(sid)) = (
             project_id.as_deref(),
             report_outcome,
             self.project_schedule_bridge.as_ref(),
@@ -819,16 +1187,7 @@ impl JobHandler for AutomationQueueHandler {
                 .flatten()
                 .and_then(|r| r.next_run_at);
             if let Err(err) = bridge
-                .report_run(
-                    pid,
-                    routine.id,
-                    bid,
-                    sid,
-                    rep_status,
-                    Utc::now(),
-                    next_run,
-                    rep_err.as_deref(),
-                )
+                .report_run(pid, routine.id, bid, sid, rep_status, Utc::now(), next_run)
                 .await
             {
                 warn!(

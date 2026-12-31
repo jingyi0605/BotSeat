@@ -72,11 +72,11 @@
 ## 阶段 4：验收
 
 - [ ] 4.1 全量检查与预览同步
-  - 状态：TODO
+  - 状态：IN_PROGRESS（第 1 轮独立复核阻塞项/重要项/细节项已修复，待合入集成与预览同步）
   - 这一步到底做什么：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、相关测试、桌面端 typecheck 与 Vitest；合入 `feat/project-space-integration` 后执行 `sync-preview.sh`；询问用户是否热更新远端数字员工。
   - 先依赖什么：2.x、3.x
 
 - [ ] 4.2 真实环境端到端验收与独立复核
-  - 状态：TODO
+  - 状态：IN_REVIEW（第 1 轮独立复核完成并已闭环整改，待第 2 轮复核与真实环境端到端验收）
   - 这一步到底做什么：按 Hub Spec 015 §7.3 验收，委派独立 Agent 复核（最多 2 轮）。
   - 先依赖什么：4.1、Hub Spec 015 阶段 1 ～ 3

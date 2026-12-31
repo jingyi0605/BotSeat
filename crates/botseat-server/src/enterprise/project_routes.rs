@@ -1368,8 +1368,31 @@ pub struct LocalSeatAuthorizationRequest {
     pub bot_display_name: Option<String>,
 }
 
+/// Build `botAvatarRef` JSON (`{"icon":...,"color":...}`) from a primary bot's non-URL icon/color.
+fn build_primary_bot_avatar_ref(bot: &Bot) -> Option<String> {
+    let icon = bot.icon.as_deref().map(str::trim).filter(|s| {
+        if s.is_empty() || s.starts_with('/') {
+            return false;
+        }
+        let lower = s.to_ascii_lowercase();
+        !(lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:")
+            || lower.starts_with("blob:"))
+    });
+    let color = bot
+        .color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if icon.is_none() && color.is_none() {
+        return None;
+    }
+    Some(json!({ "icon": icon, "color": color }).to_string())
+}
+
 /// `POST /api/enterprise/projects/{id}/seats/{seat_id}/authorization`
-/// Auto-fills this instance's primary bot id / ownership epoch / display name on `authorize`.
+/// Auto-fills this instance's primary bot id / ownership epoch / display name / avatar ref on `authorize`.
 pub async fn authorize_project_seat(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -1380,7 +1403,7 @@ pub async fn authorize_project_seat(
     let ent_id = require_enterprise_projects(&state)?;
     let repo = Spec011CollabRepo::new(state.pool.clone());
 
-    let (primary_bot_id, ownership_epoch, bot_display_name) = match req.action {
+    let (primary_bot_id, ownership_epoch, bot_display_name, bot_avatar_ref) = match req.action {
         SeatAuthorizationAction::Authorize => {
             let local_primary = repo
                 .find_active_enterprise_primary_bot(Some(&auth.user_id))
@@ -1403,9 +1426,18 @@ pub async fn authorize_project_seat(
                 .bot_display_name
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| local_primary.as_ref().map(|(_, _, name, _)| name.clone()));
-            (Some(pbot_id), Some(epoch), display_name)
+            let avatar_ref = if let Ok(bot_uuid) = Uuid::parse_str(&pbot_id) {
+                Spec005BotRepo::new(state.pool.clone())
+                    .get_bot(bot_uuid)
+                    .await?
+                    .as_ref()
+                    .and_then(build_primary_bot_avatar_ref)
+            } else {
+                None
+            };
+            (Some(pbot_id), Some(epoch), display_name, avatar_ref)
         }
-        SeatAuthorizationAction::Revoke => (None, None, None),
+        SeatAuthorizationAction::Revoke => (None, None, None, None),
     };
 
     let hub_req = SeatAuthorizationRequest {
@@ -1413,6 +1445,7 @@ pub async fn authorize_project_seat(
         primary_bot_id,
         ownership_epoch,
         bot_display_name,
+        bot_avatar_ref,
     };
     let body = serde_json::to_value(&hub_req).unwrap_or_else(|_| json!({}));
     let user_bearer = extract_user_enterprise_bearer(&headers);
@@ -2424,7 +2457,11 @@ pub async fn internal_relay_project_reply(
         .client_request_id
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .or_else(|| req.run_id.map(|r| format!("run:{r}")))
+        .or_else(|| match (req.run_id, req.local_message_id) {
+            (Some(r), Some(mid)) => Some(format!("run:{r}:{mid}")),
+            (Some(r), None) => Some(format!("run:{r}")),
+            _ => None,
+        })
         .unwrap_or_else(|| format!("bot-reply-{}", new_uuid_v7()));
 
     let repo = Spec011CollabRepo::new(state.pool.clone());

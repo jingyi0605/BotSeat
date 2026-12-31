@@ -633,7 +633,13 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 worker_id.clone(),
                 hooks.bot_run_executor.clone(),
             );
-            // Wire `Automation` handler with enterprise runtime policy & project schedule gate/reply bridge
+            // Wire `Automation` handler & runtime routine pass with enterprise policy & project schedule bridge
+            runtime.set_project_schedule_bridge(Arc::new(
+                botseat_worker::spec005::routines::HttpProjectScheduleBridge::new(
+                    internal_server_url.clone(),
+                    config.control_token.clone(),
+                ),
+            ));
             runtime.register_handler(
                 JobQueueName::Automation,
                 2,

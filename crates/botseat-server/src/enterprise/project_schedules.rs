@@ -41,8 +41,7 @@ use botseat_db::{
 use botseat_hub_protocol::errors::ERR_PRIMARY_BOT_REQUIRED;
 use botseat_hub_protocol::paths::hub as hub_paths;
 use botseat_hub_protocol::project::{
-    ProjectScheduleKind, ProjectScheduleRunReport, ProjectScheduleRunStatus, ProjectScheduleStatus,
-    ProjectScheduleUpsert,
+    ProjectScheduleKind, ProjectScheduleRunReport, ProjectScheduleRunStatus, ProjectScheduleUpsert,
 };
 use chrono::{Duration, Utc};
 use serde::Deserialize;
@@ -63,6 +62,17 @@ use crate::spec005::routines::{
 use crate::state::AppState;
 
 const PROMPT_SUMMARY_MAX_CHARS: usize = 200;
+
+/// RFC 3986 unreserved-preserving percent-encoding set for query values and path segments.
+const UNRESERVED_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+fn encode_uri_component(raw: &str) -> String {
+    percent_encoding::utf8_percent_encode(raw, UNRESERVED_ENCODE_SET).to_string()
+}
 
 /// Build a concise single-line summary of a routine prompt for Hub registration.
 pub fn build_prompt_summary(prompt: &str) -> String {
@@ -129,11 +139,6 @@ fn schedule_kind_to_hub(kind: RoutineScheduleKind) -> ApiResult<ProjectScheduleK
 
 fn routine_to_hub_upsert(routine: &Routine, seat_id: &str) -> ApiResult<ProjectScheduleUpsert> {
     let schedule_kind = schedule_kind_to_hub(routine.schedule_kind)?;
-    let status = if routine.enabled {
-        ProjectScheduleStatus::Enabled
-    } else {
-        ProjectScheduleStatus::Disabled
-    };
     Ok(ProjectScheduleUpsert {
         seat_id: seat_id.to_owned(),
         name: routine.name.clone(),
@@ -142,7 +147,7 @@ fn routine_to_hub_upsert(routine: &Routine, seat_id: &str) -> ApiResult<ProjectS
         cron_expression: routine.cron_expression.clone(),
         interval_seconds: routine.interval_seconds,
         timezone: routine.timezone.clone(),
-        status,
+        enabled: routine.enabled,
         next_run_at: routine.next_run_at.map(|t| t.to_rfc3339()),
     })
 }
@@ -434,22 +439,241 @@ async fn emit_project_schedule_changed(
     state.wakeup.notify();
 }
 
+async fn resolve_routine_primary_bot_identity(
+    state: &AppState,
+    routine: &Routine,
+    fallback_member_id: &str,
+) -> ApiResult<(String, String)> {
+    if let Some(bid) = routine.bot_id.or(routine.executor_bot_id)
+        && let Some(bot) = Spec005BotRepo::new(state.pool.clone()).get_bot(bid).await?
+    {
+        return Ok((bot.owner_user_id, bot.id.to_string()));
+    }
+    let collab_repo = Spec011CollabRepo::new(state.pool.clone());
+    if let Some((pbot_id, owner_id, _, _)) = collab_repo
+        .find_active_enterprise_primary_bot(Some(fallback_member_id))
+        .await?
+    {
+        return Ok((owner_id, pbot_id.to_string()));
+    }
+    Err(ApiError::conflict(
+        ERR_PRIMARY_BOT_REQUIRED,
+        "No active enterprise primary bot is available on this instance",
+    ))
+}
+
+async fn resolve_routine_seat_id(
+    state: &AppState,
+    fallback_member_id: &str,
+    project_id: &str,
+    routine: &Routine,
+    meta_seat_id: Option<&str>,
+) -> ApiResult<String> {
+    if let Some(sid) = meta_seat_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(sid.to_owned());
+    }
+    let (member_id, bot_id) =
+        resolve_routine_primary_bot_identity(state, routine, fallback_member_id).await?;
+    let seat =
+        resolve_instance_seat_from_hub(state, &member_id, None, Some(&bot_id), project_id).await?;
+    Ok(seat.seat_id)
+}
+
 async fn sync_routine_upsert_to_hub(
     state: &AppState,
-    member_id: &str,
-    user_bearer: Option<&str>,
+    fallback_member_id: &str,
     project_id: &str,
     routine: &Routine,
     seat_id: &str,
 ) -> ApiResult<Value> {
+    let (member_id, bot_id) =
+        resolve_routine_primary_bot_identity(state, routine, fallback_member_id).await?;
     let upsert = routine_to_hub_upsert(routine, seat_id)?;
     let body = serde_json::to_value(&upsert).unwrap_or_else(|_| json!({}));
-    let path = hub_paths::project_schedule_item(project_id, &routine.id.to_string());
+    let path = hub_paths::project_schedule_item(
+        &encode_uri_component(project_id),
+        &encode_uri_component(&routine.id.to_string()),
+    );
     state
         .enterprise
         .hub_client
-        .put_project_json(&state.config, member_id, user_bearer, &path, &body)
+        .put_project_json_as_primary_bot(&state.config, &member_id, &bot_id, &path, &body)
         .await
+}
+
+async fn delete_routine_from_hub(
+    state: &AppState,
+    fallback_member_id: &str,
+    project_id: &str,
+    routine: &Routine,
+    seat_id: &str,
+) -> ApiResult<Value> {
+    let (member_id, bot_id) =
+        resolve_routine_primary_bot_identity(state, routine, fallback_member_id).await?;
+    let path = format!(
+        "{}?seatId={}",
+        hub_paths::project_schedule_item(
+            &encode_uri_component(project_id),
+            &encode_uri_component(&routine.id.to_string()),
+        ),
+        encode_uri_component(seat_id),
+    );
+    state
+        .enterprise
+        .hub_client
+        .delete_project_json_as_primary_bot(&state.config, &member_id, &bot_id, &path)
+        .await
+}
+
+/// Shared Hub-sync helper for generic routine endpoints (`PATCH /api/v0/routines/:id`,
+/// `pause`, `resume`) and the `UpdateRoutine` bot tool when modifying a project-bound routine.
+/// Returns `Ok(true)` if Hub sync succeeded, or `Ok(false)` if local change was kept with
+/// `hubSynced = false` for automatic retry on next list.
+pub async fn sync_project_routine_after_local_update(
+    state: &AppState,
+    member_id: &str,
+    routine: &mut Routine,
+    meta: &ProjectRoutineTriggerMeta,
+) -> ApiResult<bool> {
+    set_routine_hub_synced(&state.pool, routine.id, false).await?;
+    if let Some(obj) = routine.trigger_config.as_object_mut() {
+        obj.insert("hubSynced".to_owned(), Value::Bool(false));
+    }
+    let seat_id = match resolve_routine_seat_id(
+        state,
+        member_id,
+        &meta.project_id,
+        routine,
+        meta.seat_id.as_deref(),
+    )
+    .await
+    {
+        Ok(sid) => sid,
+        Err(err) => {
+            warn!(
+                project_id = %meta.project_id,
+                routine_id = %routine.id,
+                error = ?err,
+                "Failed resolving seatId for project routine Hub sync; marked hubSynced=false"
+            );
+            emit_project_schedule_changed(
+                state,
+                &meta.project_id,
+                meta.seat_id.as_deref(),
+                &routine.id.to_string(),
+                "upserted",
+            )
+            .await;
+            return Ok(false);
+        }
+    };
+    match sync_routine_upsert_to_hub(state, member_id, &meta.project_id, routine, &seat_id).await {
+        Ok(_) => {
+            set_routine_hub_synced(&state.pool, routine.id, true).await?;
+            if let Some(obj) = routine.trigger_config.as_object_mut() {
+                obj.insert("hubSynced".to_owned(), Value::Bool(true));
+            }
+            emit_project_schedule_changed(
+                state,
+                &meta.project_id,
+                Some(&seat_id),
+                &routine.id.to_string(),
+                "upserted",
+            )
+            .await;
+            Ok(true)
+        }
+        Err(err) => {
+            let (code, msg) = api_error_code_and_message(&err);
+            warn!(
+                project_id = %meta.project_id,
+                routine_id = %routine.id,
+                error_code = %code,
+                error_message = %msg,
+                "Hub sync failed after generic project routine mutation; marked hubSynced=false"
+            );
+            emit_project_schedule_changed(
+                state,
+                &meta.project_id,
+                Some(&seat_id),
+                &routine.id.to_string(),
+                "upserted",
+            )
+            .await;
+            Ok(false)
+        }
+    }
+}
+
+/// Shared Hub-sync deletion helper for generic routine DELETE and `UpdateRoutine(delete)`
+/// on project-bound routines. Returns `(hub_synced, pending_delete)`.
+pub async fn delete_project_routine_with_hub_sync(
+    state: &AppState,
+    member_id: &str,
+    routine: &Routine,
+    meta: &ProjectRoutineTriggerMeta,
+) -> ApiResult<(bool, bool)> {
+    let _ = mark_routine_pending_delete(&state.pool, routine.id).await?;
+    let seat_res = resolve_routine_seat_id(
+        state,
+        member_id,
+        &meta.project_id,
+        routine,
+        meta.seat_id.as_deref(),
+    )
+    .await;
+    let hub_res = match seat_res {
+        Ok(ref sid) => {
+            delete_routine_from_hub(state, member_id, &meta.project_id, routine, sid).await
+        }
+        Err(err) => Err(err),
+    };
+    let r_repo = Spec005RoutineRepo::new(state.pool.clone());
+    match hub_res {
+        Ok(_) => {
+            let _ = r_repo.delete_routine(routine.id).await?;
+            emit_project_schedule_changed(
+                state,
+                &meta.project_id,
+                meta.seat_id.as_deref(),
+                &routine.id.to_string(),
+                "deleted",
+            )
+            .await;
+            Ok((true, false))
+        }
+        Err(err) if is_hub_not_found(&err) => {
+            let _ = r_repo.delete_routine(routine.id).await?;
+            emit_project_schedule_changed(
+                state,
+                &meta.project_id,
+                meta.seat_id.as_deref(),
+                &routine.id.to_string(),
+                "deleted",
+            )
+            .await;
+            Ok((true, false))
+        }
+        Err(err) => {
+            let (code, msg) = api_error_code_and_message(&err);
+            warn!(
+                project_id = %meta.project_id,
+                routine_id = %routine.id,
+                error_code = %code,
+                error_message = %msg,
+                "Hub DELETE failed for generic project routine delete; kept local pendingDelete=true"
+            );
+            emit_project_schedule_changed(
+                state,
+                &meta.project_id,
+                meta.seat_id.as_deref(),
+                &routine.id.to_string(),
+                "deleted",
+            )
+            .await;
+            Ok((false, true))
+        }
+    }
 }
 
 fn is_hub_not_found(err: &ApiError) -> bool {
@@ -465,7 +689,6 @@ fn is_hub_not_found(err: &ApiError) -> bool {
 async fn retry_unsynced_project_routines(
     state: &AppState,
     member_id: &str,
-    user_bearer: Option<&str>,
     project_id: &str,
     local_routines: &[Routine],
 ) {
@@ -477,15 +700,28 @@ async fn retry_unsynced_project_routines(
         if meta.hub_synced {
             continue;
         }
-        let routine_ref = routine.id.to_string();
+        let seat_id = match resolve_routine_seat_id(
+            state,
+            member_id,
+            project_id,
+            routine,
+            meta.seat_id.as_deref(),
+        )
+        .await
+        {
+            Ok(sid) => sid,
+            Err(err) => {
+                warn!(
+                    project_id = %project_id,
+                    routine_id = %routine.id,
+                    error = ?err,
+                    "Retry sync skipped: could not resolve seatId"
+                );
+                continue;
+            }
+        };
         if meta.pending_delete {
-            let path = hub_paths::project_schedule_item(project_id, &routine_ref);
-            match state
-                .enterprise
-                .hub_client
-                .delete_project_json(&state.config, member_id, user_bearer, &path)
-                .await
-            {
+            match delete_routine_from_hub(state, member_id, project_id, routine, &seat_id).await {
                 Ok(_) => {
                     let _ = r_repo.delete_routine(routine.id).await;
                 }
@@ -503,19 +739,7 @@ async fn retry_unsynced_project_routines(
             }
             continue;
         }
-        let Some(seat_id) = meta.seat_id.as_deref() else {
-            continue;
-        };
-        match sync_routine_upsert_to_hub(
-            state,
-            member_id,
-            user_bearer,
-            project_id,
-            routine,
-            seat_id,
-        )
-        .await
-        {
+        match sync_routine_upsert_to_hub(state, member_id, project_id, routine, &seat_id).await {
             Ok(_) => {
                 let _ = set_routine_hub_synced(&state.pool, routine.id, true).await;
             }
@@ -549,14 +773,7 @@ pub async fn list_project_schedules(
     let user_bearer = extract_user_enterprise_bearer(&headers);
 
     let initial_local = list_local_project_routines(&state.pool, &project_id).await?;
-    retry_unsynced_project_routines(
-        &state,
-        &auth.user_id,
-        user_bearer.as_deref(),
-        &project_id,
-        &initial_local,
-    )
-    .await;
+    retry_unsynced_project_routines(&state, &auth.user_id, &project_id, &initial_local).await;
 
     let path = hub_paths::project_schedules(&project_id);
     let hub_resp = state
@@ -572,7 +789,8 @@ pub async fn list_project_schedules(
         .collect();
 
     let raw_items = hub_resp
-        .get("items")
+        .get("schedules")
+        .or_else(|| hub_resp.get("items"))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -671,7 +889,7 @@ pub async fn list_project_schedules(
 
     Ok(Json(json!({
         "projectId": project_id,
-        "items": enriched,
+        "schedules": enriched,
     })))
 }
 
@@ -839,11 +1057,10 @@ pub async fn create_project_schedule(
         })
         .await?;
 
-    // Register to Hub; on ANY Hub failure, roll back the local routine and return the error.
+    // Register to Hub as the owning instance; on ANY Hub failure, roll back the local routine.
     let hub_resp = match sync_routine_upsert_to_hub(
         &state,
         &auth.user_id,
-        user_bearer.as_deref(),
         &project_id,
         &routine,
         &seat.seat_id,
@@ -919,7 +1136,8 @@ pub async fn get_project_schedule(
                 .await
             {
                 Ok(resp) => resp
-                    .get("items")
+                    .get("schedules")
+                    .or_else(|| resp.get("items"))
                     .and_then(Value::as_array)
                     .and_then(|items| {
                         items
@@ -956,7 +1174,8 @@ pub async fn get_project_schedule(
         .await?;
     let target = routine_id_raw.trim();
     let matched = hub_resp
-        .get("items")
+        .get("schedules")
+        .or_else(|| hub_resp.get("items"))
         .and_then(Value::as_array)
         .and_then(|items| {
             items.iter().find(|it| {
@@ -1167,15 +1386,7 @@ pub async fn patch_project_schedule(
             "No seatId associated with this project schedule",
         ))
     } else {
-        sync_routine_upsert_to_hub(
-            &state,
-            &auth.user_id,
-            user_bearer.as_deref(),
-            &project_id,
-            &updated,
-            &seat_id,
-        )
-        .await
+        sync_routine_upsert_to_hub(&state, &auth.user_id, &project_id, &updated, &seat_id).await
     };
 
     match sync_result {
@@ -1280,7 +1491,7 @@ pub async fn toggle_project_schedule(
         obj.insert("hubSynced".to_owned(), Value::Bool(false));
     }
 
-    let user_bearer = extract_user_enterprise_bearer(&headers);
+    let _ = headers;
     let seat_id = meta.seat_id.clone().unwrap_or_default();
     let sync_result = if seat_id.is_empty() {
         Err(ApiError::not_found(
@@ -1288,15 +1499,7 @@ pub async fn toggle_project_schedule(
             "No seatId associated with this project schedule",
         ))
     } else {
-        sync_routine_upsert_to_hub(
-            &state,
-            &auth.user_id,
-            user_bearer.as_deref(),
-            &project_id,
-            &updated,
-            &seat_id,
-        )
-        .await
+        sync_routine_upsert_to_hub(&state, &auth.user_id, &project_id, &updated, &seat_id).await
     };
 
     match sync_result {
@@ -1361,7 +1564,7 @@ pub async fn toggle_project_schedule(
 pub async fn delete_project_schedule(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     Path((project_id, routine_id_raw)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     let _ent_id = require_enterprise_projects(&state)?;
@@ -1369,14 +1572,20 @@ pub async fn delete_project_schedule(
         verify_owned_project_routine(&state, &auth, &project_id, &routine_id_raw).await?;
 
     let _ = mark_routine_pending_delete(&state.pool, existing.id).await?;
-    let user_bearer = extract_user_enterprise_bearer(&headers);
-    let path = hub_paths::project_schedule_item(&project_id, &existing.id.to_string());
-
-    let hub_res = state
-        .enterprise
-        .hub_client
-        .delete_project_json(&state.config, &auth.user_id, user_bearer.as_deref(), &path)
-        .await;
+    let seat_res = resolve_routine_seat_id(
+        &state,
+        &auth.user_id,
+        &project_id,
+        &existing,
+        meta.seat_id.as_deref(),
+    )
+    .await;
+    let hub_res = match seat_res {
+        Ok(ref sid) => {
+            delete_routine_from_hub(&state, &auth.user_id, &project_id, &existing, sid).await
+        }
+        Err(err) => Err(err),
+    };
 
     let r_repo = Spec005RoutineRepo::new(state.pool.clone());
     match hub_res {
@@ -1627,8 +1836,6 @@ pub struct InternalReportProjectScheduleRunRequest {
     pub ran_at: Option<String>,
     #[serde(default)]
     pub next_run_at: Option<String>,
-    #[serde(default)]
-    pub error_summary: Option<String>,
 }
 
 /// `POST /api/internal/enterprise/projects/{id}/schedules/{routine_id}/report-run`
@@ -1649,7 +1856,6 @@ pub async fn internal_report_project_schedule_run(
         status: req.status,
         ran_at: req.ran_at.or_else(|| Some(Utc::now().to_rfc3339())),
         next_run_at: req.next_run_at,
-        error_summary: req.error_summary,
     };
     let body = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
     let path = hub_paths::project_schedule_runs(&project_id, &routine_id);

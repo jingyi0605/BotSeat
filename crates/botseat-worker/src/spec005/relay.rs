@@ -155,13 +155,17 @@ impl ProjectReplyRelay for HttpProjectReplyRelay {
     ) -> Result<(), String> {
         let base = self.internal_server_url.trim_end_matches('/');
         let url = format!("{base}/api/internal/enterprise/projects/{project_id}/relay-reply");
+        let client_request_id = match local_message_id {
+            Some(mid) => format!("run:{run_id}:{mid}"),
+            None => format!("run:{run_id}"),
+        };
         let mut req = self.http.post(&url).json(&json!({
             "botId": bot_id,
             "channelId": channel_id,
             "localMessageId": local_message_id,
             "runId": run_id,
             "content": content,
-            "clientRequestId": format!("run:{run_id}"),
+            "clientRequestId": client_request_id,
         }));
         if let Some(tok) = self
             .control_token
