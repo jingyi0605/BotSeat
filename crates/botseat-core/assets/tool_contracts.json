@@ -83,6 +83,53 @@
       },
       "name": "AddMcpServer"
     },
+    "AssignProjectTask": {
+      "description": "Assign low risk summary work to a mutually approved primary bot. Restrict resources to approved labels. Supply a stable UUID for retries.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "clientRequestId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "instructions": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "projectId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "resources": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "targetSeatId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectId",
+          "targetSeatId",
+          "title",
+          "instructions",
+          "resources",
+          "clientRequestId"
+        ],
+        "type": "object"
+      },
+      "name": "AssignProjectTask"
+    },
     "AuthenticateMcpServer": {
       "description": "Initiate sign-in or request turn access for an installed MCP server when its status is needsAuth (not yet connected), needsGrant (connected but not yet granted to you), or after an auth failure from a tool call. This is the sole mechanism for triggering connector auth or grants: the UI displays the connect or Allow / Skip card automatically (or returns a sign-in link for you to pass along where cards are unsupported). Never craft your own card, paste raw auth URLs, ask the user to install or add the connector, or reach that same service via any other route while awaiting the user's response. Whenever a connector's status is needsAuth or needsGrant, invoking AuthenticateMcpServer is the sole allowed move—never substitute WebFetch, the box browser, or a box-desktop or computerUse subagent. After invoking this tool, wrap up any independent work and end your turn—the platform resumes you once the user responds.",
       "inputSchema": {
@@ -1721,6 +1768,23 @@
       },
       "name": "ListMemory"
     },
+    "ListProjectSeats": {
+      "description": "List mutually approved primary bots and resource labels for an enterprise project.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "type": "object"
+      },
+      "name": "ListProjectSeats"
+    },
     "ListSections": {
       "description": "Return the user's configured sidebar sections (groups) with each section's stable ID, label, and the bots and group chats filed under it; bots outside any section appear in unsectionedBots. Use it to resolve requests that name a section, such as pulling everyone in a section into a group chat.",
       "inputSchema": {
@@ -1978,6 +2042,33 @@
       },
       "name": "ReadFile"
     },
+    "ReadProjectMessage": {
+      "description": "Read only the project message addressed to this primary bot. Use the exact message ID and grant version from the wake-up.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "messageId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "projectId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "projectId",
+          "messageId",
+          "version"
+        ],
+        "type": "object"
+      },
+      "name": "ReadProjectMessage"
+    },
     "ReadSkill": {
       "description": "Load full Markdown instructions by `slug` or `id` for an enabled plugin skill, a user-saved skill, or a built-in managed skill (including `scheduling`, `skill-authoring`, and `routines`). Available regardless of whether a cloud sandbox is active.",
       "inputSchema": {
@@ -2189,6 +2280,34 @@
         "type": "object"
       },
       "name": "ReportGroupWork"
+    },
+    "ReportProjectProgress": {
+      "description": "Report a brief progress summary for an incoming project task.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "delegationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "projectId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "summary": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectId",
+          "delegationId",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "name": "ReportProjectProgress"
     },
     "RequestCookieOriginApproval": {
       "description": "Query Chrome cookie origins available on the user's host computer (when origins is omitted) or trigger an interactive consent prompt to import cookies for chosen origins, waiting for Deny, Always allow, or Approve once (already-approved pairs are skipped). Listing without origins is always safe; never fabricate origins. Never request cookie imports for Airtable, Databricks, Rippling, United Airlines (united.com), Okta, or Linear unless the listing confirms an existing Chrome session—fresh logins created solely to import will not persist on those services, so direct the user to sign in inside the box instead.",
@@ -2518,6 +2637,47 @@
       },
       "name": "ReviewGroupStage"
     },
+    "ReviewProjectDeliverable": {
+      "description": "Accept or request rework for the latest delivery only if delegated review authority permits.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "enum": [
+              "accept",
+              "rework"
+            ],
+            "type": "string"
+          },
+          "delegationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "feedback": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "projectId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "projectId",
+          "delegationId",
+          "version",
+          "decision",
+          "feedback"
+        ],
+        "type": "object"
+      },
+      "name": "ReviewProjectDeliverable"
+    },
     "Screenshot": {
       "description": "Read-only capture of the box desktop display without altering its state. Delegate interactive desktop actions (clicking, typing, scrolling, or waiting) to a computerUse subagent instead. Writes the image to disk; share it with the user by passing the resulting file:// path to SendToUser.",
       "inputSchema": {
@@ -2657,6 +2817,39 @@
         "type": "object"
       },
       "name": "SendIMessage"
+    },
+    "SendProjectMessage": {
+      "description": "Post an approved project summary and address a peer in the project room. Visible to all project members. Never send private context.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "clientRequestId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "content": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "projectId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "targetSeatId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectId",
+          "targetSeatId",
+          "content",
+          "clientRequestId"
+        ],
+        "type": "object"
+      },
+      "name": "SendProjectMessage"
     },
     "SendToAgent": {
       "description": "Asynchronously message another agent belonging to the user or post to a group chat you are a member of, addressing it by ID (use SendToUser to message the user directly). Delivery is fire-and-forget and returns an acknowledgement immediately without any reply—do not poll or wait in the same turn; responses arrive separately later (priority replies wake you in a new turn, while non-priority ones surface on your next turn). The mandatory `priority` flag controls 1:1 wake behavior: set `priority=true` when action is required or someone awaits an answer (tasks, needed questions, handoffs, halts, or plan changes—default to true when uncertain); set `priority=false` for informational notices (status updates, FYIs, acknowledgements, thanks, or replies nobody is waiting on) queued until the recipient's next turn without waking them. Group posts are always delivered right away. Attach visual context (screenshots, charts, photos) via `images` (`[{\"url\":\"file:///workspace/capture.png\",\"alt\":\"...\"}]`, supporting file:// or https://); never embed images as markdown `![](...)` syntax in message text. Use this tool with restraint: waking peers or groups is an external side effect akin to sending messages for the user. Only reach out when it genuinely advances the user's objective—never merely because another agent was mentioned or complained about—and never spam groups. Never forward raw user complaints or private remarks verbatim; summarize only the constructive, actionable substance neutrally. When unsure whether outreach is wanted, handle it yourself or check with the user first. Messaging one directly relevant peer is routine, but contacting multiple agents for the same task or posting to a group triggers a fan-out whose replies land in the user's chats; only fan out upon explicit user instruction, otherwise propose it through a question widget and wait for approval—never fan out proactively while awaiting user input or decisions.",
@@ -2950,6 +3143,44 @@
         "type": "object"
       },
       "name": "StopSubagent"
+    },
+    "SubmitProjectDeliverable": {
+      "description": "Deliver a summary for an assigned project task. Use the current task version and next delivery version.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "delegationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "deliveryVersion": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "projectId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "summary": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "projectId",
+          "delegationId",
+          "summary",
+          "version",
+          "deliveryVersion"
+        ],
+        "type": "object"
+      },
+      "name": "SubmitProjectDeliverable"
     },
     "SuggestTodo": {
       "description": "Propose a follow-up task item that the owner can choose to approve or decline.",

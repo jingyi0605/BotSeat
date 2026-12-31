@@ -176,3 +176,21 @@ mod tests {
         );
     }
 }
+
+/// Addressed wake-ups contain references only. Fetch the scoped content at execution time.
+pub const PROJECT_STOPPED: &str = "project.stopped";
+pub const PROJECT_MENTION: &str = "project.mentioned";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectMention {
+    #[serde(default)]
+    pub from_owner: bool,
+    pub sender_seat_id: Option<String>,
+    pub project_id: String,
+    pub seat_id: String,
+    pub bot_id: String,
+    pub ownership_epoch: i32,
+    pub message_id: String,
+    pub version: i64,
+}

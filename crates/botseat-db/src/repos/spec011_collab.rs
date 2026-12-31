@@ -577,11 +577,10 @@ impl Spec011CollabRepo {
                 updated_at = now()
             WHERE enterprise_id = $1
               AND status NOT IN ('verified_accepted', 'rejected', 'cancelled', 'revoked_aborted')
-              AND (
-                  ($2::text IS NOT NULL AND (sender_user_id = $2 OR recipient_user_id = $2 OR origin_initiator_user_id = $2))
-                  OR ($3::text IS NOT NULL AND origin_scope_ceiling->>'projectId' = $3)
-                  OR ($4::text IS NOT NULL AND hub_delegation_id = $4)
-              )
+              AND COALESCE($2::text,$3::text,$4::text) IS NOT NULL
+              AND ($2 IS NULL OR sender_user_id = $2 OR recipient_user_id = $2 OR origin_initiator_user_id = $2)
+              AND ($3 IS NULL OR COALESCE(origin_scope_ceiling #>> '{originScopeCeiling,projectId}',origin_scope_ceiling->>'projectId',payload->>'projectId') = $3)
+              AND ($4 IS NULL OR hub_delegation_id = $4)
             RETURNING hub_delegation_id
             "#,
         )
