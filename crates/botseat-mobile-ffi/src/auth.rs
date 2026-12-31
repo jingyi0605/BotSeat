@@ -72,10 +72,51 @@ pub async fn sign_in(
         .and_then(|v| v.as_str())
         .map(str::to_owned);
 
+    let mut enterprise_id = req
+        .enterprise_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| extract_json_str(&val, &["enterpriseId"]))
+        .or_else(|| extract_json_str(&val, &["space", "enterpriseId"]))
+        .or_else(|| extract_json_str(&val, &["spaceContext", "enterpriseId"]))
+        .or_else(|| extract_json_str(&user, &["enterpriseId"]));
+    let mut enterprise_name = req
+        .enterprise_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| extract_json_str(&val, &["enterpriseName"]))
+        .or_else(|| extract_json_str(&val, &["space", "enterpriseName"]))
+        .or_else(|| extract_json_str(&val, &["spaceContext", "enterpriseName"]));
+
+    if req.space_kind == MobileSpaceKind::Enterprise && enterprise_id.is_none() {
+        if let Ok((_cfg_status, cfg_val)) = http
+            .request_public_json(
+                &req.server_url,
+                req.space_kind,
+                Method::GET,
+                "/api/v0/auth/config",
+                None,
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            enterprise_id = extract_json_str(&cfg_val, &["enterpriseId"])
+                .or_else(|| extract_json_str(&cfg_val, &["space", "enterpriseId"]));
+            if enterprise_name.is_none() {
+                enterprise_name = extract_json_str(&cfg_val, &["enterpriseName"])
+                    .or_else(|| extract_json_str(&cfg_val, &["space", "enterpriseName"]));
+            }
+        }
+    }
+
     let pk = compute_space_partition_key(
         req.space_kind,
         &req.server_url,
-        req.enterprise_id.as_deref(),
+        enterprise_id.as_deref(),
         Some(&user_id),
     )?;
 
@@ -90,8 +131,8 @@ pub async fn sign_in(
         user_id,
         username,
         display_name,
-        enterprise_id: req.enterprise_id.clone(),
-        enterprise_name: req.enterprise_name.clone(),
+        enterprise_id,
+        enterprise_name,
         connection_state: EnterpriseConnectionState::EnterpriseOnline,
         model_policy,
         has_token: true,
@@ -265,6 +306,17 @@ pub async fn sign_out(
         }
     }
     Ok(())
+}
+
+fn extract_json_str(root: &serde_json::Value, path: &[&str]) -> Option<String> {
+    let mut cur = root;
+    for key in path {
+        cur = cur.get(*key)?;
+    }
+    cur.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn parse_cursor_field(val: &serde_json::Value) -> i64 {

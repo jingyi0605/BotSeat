@@ -59,6 +59,8 @@ class LiveBackendService extends ChangeNotifier {
   ffi_types.SyncState _syncState = ffi_types.SyncState.hydratingCache;
   String? _lastError;
   String? _activeChannelId;
+  final Map<String, ({String? enterpriseId, String? enterpriseName})> _probedEnterpriseMeta =
+      <String, ({String? enterpriseId, String? enterpriseName})>{};
   final Set<String> _avatarInFlight = <String>{};
   final _assetInFlight = <String, Future<Uint8List?>>{};
   final Set<String> _assetFailed = <String>{};
@@ -5632,12 +5634,22 @@ class FfiSignInDelegate implements SignInDelegate {
       );
       final map = jsonDecode(raw) as Map<String, dynamic>;
       final spaceObj = map['space'] is Map ? map['space'] as Map : null;
-      final enterpriseName = (map['enterpriseName'] ?? spaceObj?['enterpriseName'])?.toString();
+      final enterpriseId = (map['enterpriseId'] ?? spaceObj?['enterpriseId'])?.toString().trim();
+      final enterpriseName = (map['enterpriseName'] ?? spaceObj?['enterpriseName'])?.toString().trim();
+      final normalizedUrl = url.trim().replaceAll(RegExp(r'/+$'), '');
+      if (enterprise &&
+          ((enterpriseId != null && enterpriseId.isNotEmpty) ||
+              (enterpriseName != null && enterpriseName.isNotEmpty))) {
+        service._probedEnterpriseMeta[normalizedUrl] = (
+          enterpriseId: (enterpriseId != null && enterpriseId.isNotEmpty) ? enterpriseId : null,
+          enterpriseName: (enterpriseName != null && enterpriseName.isNotEmpty) ? enterpriseName : null,
+        );
+      }
       final branding = enterprise ? EnterpriseBrandingProfile.tryParse(map['branding']) : null;
       return ServerProbeResult(
         ok: true,
         serverVersion: (map['version'] ?? map['serverVersion'] ?? 'live').toString(),
-        enterpriseName: enterpriseName,
+        enterpriseName: (enterpriseName != null && enterpriseName.isNotEmpty) ? enterpriseName : null,
         branding: branding,
       );
     } catch (err) {
@@ -5655,12 +5667,18 @@ class FfiSignInDelegate implements SignInDelegate {
   }) async {
     try {
       await service.ensureCoreReady();
+      final trimmedUrl = url.trim();
+      final probedMeta = enterprise
+          ? service._probedEnterpriseMeta[trimmedUrl.replaceAll(RegExp(r'/+$'), '')]
+          : null;
       final session = await ffi.signIn(
         req: ffi_types.SignInRequest(
-          serverUrl: url.trim(),
+          serverUrl: trimmedUrl,
           username: username.trim(),
           password: password,
           spaceKind: enterprise ? ffi_types.MobileSpaceKind.enterprise : ffi_types.MobileSpaceKind.personal,
+          enterpriseId: probedMeta?.enterpriseId,
+          enterpriseName: probedMeta?.enterpriseName,
         ),
       );
       await service.onSignedIn(session);
