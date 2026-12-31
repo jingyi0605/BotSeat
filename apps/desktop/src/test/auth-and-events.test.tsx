@@ -860,13 +860,13 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     expect(clients.at(-1)!.getToken()).toBe("renewed-token");
     expect(homeClient.getToken()).toBe("home-token");
     act(() => homeClient.unauthorized());
-    expect(screen.getByTestId("account-menu-enterprise")).toBeVisible();
+    expect(screen.getByTestId("sidebar-enterprise-collab")).toBeVisible();
     const back = screen.getByRole("menuitem", { name: /书房/, current: false });
     fireEvent.click(back);
     await waitFor(() => expect(back).not.toBeInTheDocument());
     await openAccountMenu();
     expect(screen.getByRole("menuitem", { name: /书房/, current: true })).toBeVisible();
-    expect(screen.queryByTestId("account-menu-enterprise")).toBeNull();
+    expect(screen.queryByTestId("sidebar-enterprise-collab")).toBeNull();
     expect(bridge.writeLastProfile).toHaveBeenLastCalledWith(expect.objectContaining(homeSpace));
     expect(localStorage.getItem("botseat:saved-spaces")).not.toContain("token");
   });
@@ -1818,6 +1818,154 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
         expect(screen.getAllByText("AfterReconnectBot").length).toBeGreaterThan(0);
       });
       expect(getChannelDetail.mock.calls.length).toBeGreaterThanOrEqual(2);
+      streamHolder.close?.();
+      view.unmount();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("resets an ahead cursor back to the authoritative bootstrap cursor on snapshot.required (cursor_ahead) without looping", async () => {
+    const serverUrl = "http://127.0.0.1:5175";
+    const sessionScope = buildAuthScope({
+      spaceKind: "personal",
+      serverUrl,
+      userId: "session",
+    });
+    const keyring = new Map<string, string>([[sessionScope, "live-token"]]);
+    const bridge = createFakeBridge({
+      readLastProfile: () => ({
+        serverUrl,
+        connectToEnterprise: false,
+        spaceKind: "personal",
+        mode: "live",
+        authMode: "required",
+        user: { id: "u-ahead", username: "dana" },
+      }),
+      async readAuthToken(scope) {
+        return keyring.get(scope) ?? null;
+      },
+    });
+
+    let bootstrapCalls = 0;
+    const makeSnap = (cursor: string): ClientBootstrapSnapshot => ({
+      cursor,
+      workspace: { userId: "u-ahead", username: "dana", locationEnabled: false },
+      bots: [
+        {
+          id: "bot-ahead",
+          name: "AheadBot",
+          status: "idle",
+          spaceType: "personal",
+          enterpriseLifecycle: "active",
+          ownershipEpoch: 1,
+          notifyLevel: "all",
+          updatedAt: "2026-12-31T00:00:00Z",
+        },
+      ],
+      channels: [
+        {
+          id: "chan-ahead",
+          kind: "direct",
+          name: "AheadBot",
+          groupMode: "direct",
+          notificationsMuted: false,
+          hiddenFromSidebar: false,
+          updatedAt: "2026-12-31T00:00:00Z",
+        },
+      ],
+      latestMessages: [],
+      activeRuns: [],
+      channelRounds: [],
+      subagents: [],
+      runtime: {},
+      capabilities: { instance: [], modelSettingsHidden: false },
+      spaceContext: { spaceType: "personal", serverKind: "personal", policyState: "active" },
+    });
+
+    // Call 1 (verifySession) + Call 2 (initial bootstrap) return cursor "500";
+    // Call 3 (snapshot.required recovery after DB reset) returns authoritative lower cursor "12".
+    const getClientBootstrap = vi.fn(async () => {
+      bootstrapCalls += 1;
+      return makeSnap(bootstrapCalls >= 3 ? "12" : "500");
+    });
+
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => ({
+        mode: "required" as const,
+        serverKind: "personal" as const,
+        space: { spaceKind: "personal" as const },
+      })),
+      getClientBootstrap,
+      getChannelUnread: vi.fn(async () => ({})),
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      listOutcomes: vi.fn(async () => []),
+      getSettingsWorkspace: vi.fn(async () => null),
+      getInferenceSettings: vi.fn(async () => ({
+        inference: { providerId: "deepseek-api", modelId: "deepseek-chat", reasoning: "medium" },
+        providers: [],
+        models: [],
+        modelProviderId: "deepseek-api",
+      })),
+      getChannelDetail: vi.fn(async () => ({ channelId: "chan-ahead", messages: [] })),
+    } as unknown as WorkspaceApi;
+
+    const seenAfterParams: string[] = [];
+    const streamHolder: { close: (() => void) | null } = { close: null };
+    const origFetch = globalThis.fetch;
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const after = new URL(url).searchParams.get("after") ?? "";
+      seenAfterParams.push(after);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (seenAfterParams.length === 1) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'id: 12\nevent: product\ndata: {"sequence":"12","topic":"snapshot.required","payload":{"reason":"cursor_ahead","latestAvailable":"12"},"createdAt":"2026-12-31T00:00:00Z"}\n\n',
+              ),
+            );
+          } else {
+            controller.enqueue(new TextEncoder().encode(": connected\n\n"));
+            streamHolder.close = () => controller.close();
+          }
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    try {
+      const view = render(
+        <TooltipProvider>
+          <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+            <WorkspaceProvider>
+              <AuthGate
+                locale="zh-CN"
+                appearance="light"
+                accent="black"
+                glassDisabled={false}
+                glassBackend="liquid-glass"
+                desktopHost
+                onChangeLocale={() => {}}
+                onChangeAppearance={() => {}}
+                onChangeAccent={() => {}}
+                onToggleGlassDisabled={() => {}}
+              />
+            </WorkspaceProvider>
+          </AuthProvider>
+        </TooltipProvider>,
+      );
+
+      await screen.findByTestId("workspace-viewport");
+      await waitFor(() => expect(seenAfterParams.length).toBeGreaterThanOrEqual(2));
+      // First stream used stale cursor "500"; recovery MUST reset to authoritative "12" (never stay at "500").
+      expect(seenAfterParams[0]).toBe("500");
+      expect(seenAfterParams[1]).toBe("12");
+      expect(seenAfterParams).toHaveLength(2);
       streamHolder.close?.();
       view.unmount();
     } finally {

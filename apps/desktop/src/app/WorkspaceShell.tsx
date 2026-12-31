@@ -1162,6 +1162,7 @@ export function WorkspaceShell({
   const [connectFocus, setConnectFocus] = useState(false);
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [enterpriseCenterOpen, setEnterpriseCenterOpen] = useState(false);
+  const [enterpriseLocalRefreshSeq, setEnterpriseLocalRefreshSeq] = useState(0);
   const [pluginsInitialView, setPluginsInitialView] = useState<PluginCenterView>("featured");
   const [storageComposerRefreshSeq, setStorageComposerRefreshSeq] = useState(0);
   const connectExpanded = pluginsOpen || connectHover || connectFocus;
@@ -1299,11 +1300,12 @@ export function WorkspaceShell({
     snapshot?.spaceContext.spaceType === "enterprise" ||
     Boolean(snapshot?.capabilities.modelSettingsHidden);
   // Personal spaces never mount the enterprise center and never poll its endpoints.
-  const enterpriseRefresh = enterpriseEventSeq + reconnectSeq;
+  const enterprisePanelRefresh = enterpriseEventSeq + reconnectSeq;
+  const enterpriseBadgeRefresh = enterprisePanelRefresh + enterpriseLocalRefreshSeq;
   const enterpriseBadge = useEnterpriseBadge(
     enterprisePaused ? null : api,
     isEnterprise,
-    enterpriseRefresh,
+    enterpriseBadgeRefresh,
   );
 
   const selectedChannel =
@@ -2031,7 +2033,12 @@ export function WorkspaceShell({
             {/* Unified scrollable roster (Pinned Grid + 1:1 Bot List) */}
             <nav
               aria-label={t("appName")}
-              className="bs-sidebar-nav flex-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain flex flex-col pr-0.5 pb-[calc(57px+env(safe-area-inset-bottom,0px))]"
+              data-enterprise={isEnterprise ? "true" : undefined}
+              className={`bs-sidebar-nav flex-1 min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain flex flex-col pr-0.5 ${
+                isEnterprise
+                  ? "pb-[calc(103px+env(safe-area-inset-bottom,0px))]"
+                  : "pb-[calc(57px+env(safe-area-inset-bottom,0px))]"
+              }`}
             >
               {/* Pinned Bots Grid (OutcomeGo-style circular avatars with centered names) */}
               {pinnedRosterItems.length > 0 && (
@@ -2237,6 +2244,7 @@ export function WorkspaceShell({
           <div
             className="bs-sidebar-footer"
             data-connect-expanded={connectExpanded ? "true" : undefined}
+            data-enterprise={isEnterprise ? "true" : undefined}
           >
             <div className="bs-sidebar-footer-blur" aria-hidden="true">
               <span className="bs-sidebar-footer-blur-layer" />
@@ -2246,6 +2254,47 @@ export function WorkspaceShell({
               <span className="bs-sidebar-footer-blur-layer" />
               <span className="bs-sidebar-footer-blur-layer" />
             </div>
+            {isEnterprise && (
+              <div className="bs-sidebar-footer-enterprise">
+                <button
+                  type="button"
+                  data-testid="sidebar-enterprise-collab"
+                  aria-label={
+                    enterpriseBadge > 0
+                      ? `${entTranslate(locale, "centerTitle")} · ${enterpriseBadge}`
+                      : entTranslate(locale, "centerTitle")
+                  }
+                  aria-pressed={enterpriseCenterOpen}
+                  disabled={busy}
+                  onClick={() => {
+                    setEnterpriseCenterOpen(true);
+                    closeSidebarOnMobile();
+                  }}
+                  className="bs-sidebar-enterprise-btn bs-glass-capsule bs-touch-target"
+                >
+                  <span className="bs-sidebar-enterprise-icon" aria-hidden="true">
+                    <Building2 className="size-[15px]" strokeWidth={1.75} />
+                  </span>
+                  <span className="bs-sidebar-enterprise-label">
+                    {entTranslate(locale, "centerTitle")}
+                  </span>
+                  {enterpriseBadge > 0 ? (
+                    <span
+                      data-testid="sidebar-enterprise-badge"
+                      className="ml-auto inline-flex shrink-0 items-center"
+                    >
+                      <CountBadge count={enterpriseBadge} tone="danger" size="sm" />
+                    </span>
+                  ) : (
+                    <ChevronRight
+                      className="ml-auto size-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
+              </div>
+            )}
             <div className="bs-sidebar-footer-bar">
               <DropdownMenu open={desktopUpdate.menuOpen} onOpenChange={desktopUpdate.onOpenChange}>
                 <DropdownMenuTrigger asChild>
@@ -2326,20 +2375,6 @@ export function WorkspaceShell({
                   >
                     {t("navSettings")}
                   </DropdownMenuItem>
-                  {isEnterprise && (
-                    <DropdownMenuItem
-                      icon={<Building2 strokeWidth={1.75} />}
-                      disabled={busy}
-                      data-testid="account-menu-enterprise"
-                      onSelect={() => {
-                        setEnterpriseCenterOpen(true);
-                        closeSidebarOnMobile();
-                      }}
-                    >
-                      {entTranslate(locale, "centerTitle")}
-                      {enterpriseBadge > 0 ? ` · ${enterpriseBadge}` : ""}
-                    </DropdownMenuItem>
-                  )}
                   {isEnterprise && session?.mode === "demo" && (
                     <DropdownMenuItem
                       icon={enterprisePaused ? <Wifi strokeWidth={1.75} /> : <WifiOff strokeWidth={1.75} />}
@@ -3134,18 +3169,26 @@ export function WorkspaceShell({
           <Suspense fallback={null}>
             <LazyEnterpriseCenterModal
               open={enterpriseCenterOpen}
-              onOpenChange={setEnterpriseCenterOpen}
+              onOpenChange={(nextOpen) => {
+                setEnterpriseCenterOpen(nextOpen);
+                if (!nextOpen) {
+                  setEnterpriseLocalRefreshSeq((n) => n + 1);
+                }
+              }}
               isEnterprise={isEnterprise}
               api={api}
               locale={locale}
               bots={snapshot?.bots ?? []}
               enterprisePaused={enterprisePaused}
-              refreshSeq={enterpriseRefresh}
+              refreshSeq={enterprisePanelRefresh}
               onOpenBot={(botId) => {
                 selectBot(botId);
                 setActiveSection("chat");
               }}
-              onChanged={() => void refreshSnapshot()}
+              onChanged={() => {
+                setEnterpriseLocalRefreshSeq((n) => n + 1);
+                void refreshSnapshot();
+              }}
             />
           </Suspense>
         </ChunkErrorBoundary>
