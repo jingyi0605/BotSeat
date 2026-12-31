@@ -64,6 +64,8 @@ pub const BASE_PARENT_ONLY_TOOLS: &[&str] = &[
     "RestartMcpServers",
     "RenameMcpAccount",
     "ListProjectSeats",
+    "ProjectSpaceListKnowledge",
+    "ProjectSpaceReadKnowledge",
     "AssignProjectTask",
     "SubmitProjectDeliverable",
     "ReviewProjectDeliverable",

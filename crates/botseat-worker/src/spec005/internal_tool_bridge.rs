@@ -614,6 +614,18 @@ pub fn build_internal_tool_plan_with_frozen_and_routine_grants(
                 false,
             ));
             ent_tools.push(contract_tool(
+                "ProjectSpaceListKnowledge",
+                "enterprise",
+                false,
+                false,
+            ));
+            ent_tools.push(contract_tool(
+                "ProjectSpaceReadKnowledge",
+                "enterprise",
+                false,
+                true,
+            ));
+            ent_tools.push(contract_tool(
                 "AssignProjectTask",
                 "enterprise",
                 false,

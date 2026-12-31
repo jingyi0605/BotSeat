@@ -27,6 +27,8 @@ use tokio::net::TcpListener;
 fn project_tools_stay_tier3_enterprise_primary_only_and_guidance_is_static() {
     let project_tools = [
         "ListProjectSeats",
+        "ProjectSpaceListKnowledge",
+        "ProjectSpaceReadKnowledge",
         "AssignProjectTask",
         "SubmitProjectDeliverable",
         "ReviewProjectDeliverable",

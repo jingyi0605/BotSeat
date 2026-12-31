@@ -11,8 +11,8 @@
 
 ## 阶段 1：契约
 
-- [ ] 1.1 协议类型与工具契约
-  - 状态：TODO
+- [x] 1.1 协议类型与工具契约
+  - 状态：DONE
   - 这一步到底做什么：在 `feat/project-space-protocol` 分支的 `botseat-hub-protocol` 新增知识库/定时任务 DTO、路径常量、两个 `project.*` 事件；在 `botseat-core` 新增 `ProjectSpaceListKnowledge`、`ProjectSpaceReadKnowledge` Tier 3 契约与桌面端内置工具目录中英文条目。
   - 做完你能看到什么：协议往返测试、工具契约注册测试与 `spec005-4-tool-catalog` 通过。
   - 先依赖什么：无

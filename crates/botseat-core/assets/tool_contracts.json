@@ -1824,6 +1824,58 @@
       },
       "name": "MessageSubagent"
     },
+    "ProjectSpaceListKnowledge": {
+      "description": "Enterprise primary-bot only: list files stored in an enterprise project space knowledge base, with optional filename keyword filtering and result limit.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "description": "Maximum number of knowledge items to return (1 to 50).",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "projectId": {
+            "description": "Target enterprise project space UUID (optional when invoked inside a project group chat turn).",
+            "minLength": 1,
+            "type": "string"
+          },
+          "query": {
+            "description": "Optional filename keyword filter.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "ProjectSpaceListKnowledge"
+    },
+    "ProjectSpaceReadKnowledge": {
+      "description": "Enterprise primary-bot only: read a file from an enterprise project space knowledge base. Returns up to 64 KiB of UTF-8 text with a truncated flag for text files, or downloads binary files (or any file when saveToWorkspace is true) into the bot workspace and returns the local path.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "itemId": {
+            "description": "Knowledge item UUID returned by ProjectSpaceListKnowledge.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "projectId": {
+            "description": "Target enterprise project space UUID (optional when invoked inside a project group chat turn).",
+            "minLength": 1,
+            "type": "string"
+          },
+          "saveToWorkspace": {
+            "description": "When true, download the raw file into the bot workspace and return its local path instead of inline text.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "itemId"
+        ],
+        "type": "object"
+      },
+      "name": "ProjectSpaceReadKnowledge"
+    },
     "QueryOutcomes": {
       "description": "Search native Outcomes across every kind (scheduled_once, todo, standard, tracked, explore_idea, note) with optional filtering by kinds, statuses, tags, or search string. Returns title, summary, full description (Markdown note body), tags, and libraryEntryId when linked to a note card. Read-only.",
       "inputSchema": {

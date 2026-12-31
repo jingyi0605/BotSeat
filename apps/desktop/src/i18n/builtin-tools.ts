@@ -200,6 +200,8 @@ export const BUILTIN_TOOL_GROUPS: ReadonlyArray<BuiltinToolGroup> = [
       ["InvokeEnterpriseTemplate", "Run template", "Run a task with an approved enterprise template.", "运行模板", "用已审批的企业模板执行任务。"],
       ["InstallEnterpriseSkill", "Install enterprise skill", "Install an approved enterprise skill.", "安装企业技能", "安装已审批的企业技能。"],
       ["ListProjectSeats", "List project seats", "List primary-bot seats and mention handles in a project space.", "查看项目席位", "查看项目空间中的主机器人席位与 @ 句柄。"],
+      ["ProjectSpaceListKnowledge", "List project knowledge", "List files stored in an enterprise project space knowledge base.", "列出项目知识库", "列出企业项目空间知识库中存储的文件。"],
+      ["ProjectSpaceReadKnowledge", "Read project knowledge", "Read text or download files from an enterprise project space knowledge base.", "读取项目知识库", "读取企业项目空间知识库中的文本或下载文件到工作区。"],
       ["AssignProjectTask", "Assign project task", "Assign a cross-instance task card to an authorized seat in a project chat.", "派发项目任务", "在项目群中向已授权席位派发跨实例任务卡。"],
       ["SubmitProjectDeliverable", "Submit project deliverable", "Submit a structured deliverable card with summary and authorized evidence.", "提交项目成果", "提交包含摘要与已授权证据的结构化成果卡。"],
       ["ReviewProjectDeliverable", "Review project deliverable", "Accept, request rework on, or reject a submitted project deliverable.", "验收项目成果", "对已提交的项目成果卡执行验收通过、要求返工或驳回。"],

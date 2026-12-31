@@ -33,7 +33,7 @@ use botseat_hub_protocol::project::{
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tracing::warn;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::auth::AuthContext;
@@ -1147,6 +1147,16 @@ pub async fn handle_inbound_project_event(
                     }),
                 })
                 .await;
+        }
+
+        InboundCollabEventType::ProjectKnowledgeChanged
+        | InboundCollabEventType::ProjectScheduleChanged => {
+            debug!(
+                hub_event_id = %item.hub_event_id,
+                event_type = %item.event_type,
+                project_id = %project_id,
+                "ignoring inbound project knowledge/schedule event until Spec 024.1 tasks 2.1/2.2"
+            );
         }
 
         _ => {}

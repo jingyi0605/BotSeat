@@ -9752,6 +9752,14 @@ pub async fn post_internal_tool_call(
             })))
         }
 
+        // TODO(Spec 024.1 task 2.3): implement ProjectSpaceListKnowledge and ProjectSpaceReadKnowledge routing.
+        "ProjectSpaceListKnowledge" | "ProjectSpaceReadKnowledge" => Err(ApiError::custom(
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "Project space knowledge tool routing is pending Spec 024.1 task 2.3",
+            false,
+        )),
+
         other => Err(ApiError::not_found(
             "tool_not_found",
             format!("Unknown or unsupported internal tool '{other}'"),
