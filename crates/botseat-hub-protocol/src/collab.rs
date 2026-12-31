@@ -30,6 +30,14 @@ pub enum InboundCollabEventType {
     DelegationRevokedAborted,
     /// Recipient forwarded the delegation downstream.
     DelegationForwarded,
+    /// New message posted in a project space group chat (`Hub Spec 014`).
+    ProjectMessagePosted,
+    /// Task or delivery card status updated in a project space group chat (`Hub Spec 014`).
+    ProjectCardUpdated,
+    /// Project seat added, authorized, revoked, transferred, or removed (`Hub Spec 014`).
+    ProjectSeatChanged,
+    /// Project space lifecycle state changed (`Hub Spec 014`).
+    ProjectStateChanged,
 }
 
 impl InboundCollabEventType {
@@ -53,6 +61,10 @@ impl InboundCollabEventType {
                 Some(Self::DelegationRevokedAborted)
             }
             "delegation.forwarded" => Some(Self::DelegationForwarded),
+            "project.message_posted" => Some(Self::ProjectMessagePosted),
+            "project.card_updated" => Some(Self::ProjectCardUpdated),
+            "project.seat_changed" => Some(Self::ProjectSeatChanged),
+            "project.state_changed" => Some(Self::ProjectStateChanged),
             _ => None,
         }
     }
@@ -71,14 +83,35 @@ impl InboundCollabEventType {
             Self::DelegationCancelled => "delegation.cancelled",
             Self::DelegationRevokedAborted => "delegation.revoked_aborted",
             Self::DelegationForwarded => "delegation.forwarded",
+            Self::ProjectMessagePosted => "project.message_posted",
+            Self::ProjectCardUpdated => "project.card_updated",
+            Self::ProjectSeatChanged => "project.seat_changed",
+            Self::ProjectStateChanged => "project.state_changed",
         }
     }
 
+    /// Returns `true` for project space group chat events (`Hub Spec 014`).
+    pub const fn is_project_event(&self) -> bool {
+        matches!(
+            self,
+            Self::ProjectMessagePosted
+                | Self::ProjectCardUpdated
+                | Self::ProjectSeatChanged
+                | Self::ProjectStateChanged
+        )
+    }
+
     /// Target local `enterprise_delegations.status` value for lifecycle update events.
-    /// Returns `None` for creation (`delegation.received`) and metadata-only (`delegation.forwarded`).
+    /// Returns `None` for creation (`delegation.received`), metadata-only (`delegation.forwarded`),
+    /// and project space (`project.*`) events.
     pub const fn target_delegation_status(&self) -> Option<&'static str> {
         match self {
-            Self::DelegationReceived | Self::DelegationForwarded => None,
+            Self::DelegationReceived
+            | Self::DelegationForwarded
+            | Self::ProjectMessagePosted
+            | Self::ProjectCardUpdated
+            | Self::ProjectSeatChanged
+            | Self::ProjectStateChanged => None,
             Self::DelegationAccepted => Some("accepted"),
             Self::DelegationRejected => Some("rejected"),
             Self::DelegationProgress => Some("in_progress"),
@@ -174,5 +207,39 @@ mod tests {
                 .and_then(|e| e.target_delegation_status()),
             Some("accepted")
         );
+    }
+
+    #[test]
+    fn parses_project_space_events_and_wire_strings() {
+        let cases = [
+            (
+                InboundCollabEventType::ProjectMessagePosted,
+                "project.message_posted",
+            ),
+            (
+                InboundCollabEventType::ProjectCardUpdated,
+                "project.card_updated",
+            ),
+            (
+                InboundCollabEventType::ProjectSeatChanged,
+                "project.seat_changed",
+            ),
+            (
+                InboundCollabEventType::ProjectStateChanged,
+                "project.state_changed",
+            ),
+        ];
+        for (variant, wire) in cases {
+            assert_eq!(variant.as_str(), wire);
+            assert_eq!(InboundCollabEventType::parse(wire), Some(variant));
+            assert_eq!(
+                InboundCollabEventType::parse(&format!("  {}  ", wire.to_ascii_uppercase())),
+                Some(variant)
+            );
+            assert!(variant.is_project_event());
+            assert_eq!(variant.target_delegation_status(), None);
+        }
+        assert!(!InboundCollabEventType::DelegationReceived.is_project_event());
+        assert_eq!(InboundCollabEventType::parse("project.unknown"), None);
     }
 }

@@ -1375,29 +1375,37 @@ fn build_hub_lifecycle_payload_patch(item: &InboundHubCollabEvent) -> Value {
     Value::Object(patch)
 }
 
-fn event_topic_for_inbound_collab(kind: InboundCollabEventType) -> &'static str {
+fn event_topic_for_inbound_collab(kind: InboundCollabEventType) -> Option<&'static str> {
     match kind {
-        InboundCollabEventType::DelegationReceived => event_topics::ENTERPRISE_DELEGATION_RECEIVED,
-        InboundCollabEventType::DelegationAccepted => event_topics::ENTERPRISE_DELEGATION_ACCEPTED,
+        InboundCollabEventType::DelegationReceived => {
+            Some(event_topics::ENTERPRISE_DELEGATION_RECEIVED)
+        }
+        InboundCollabEventType::DelegationAccepted => {
+            Some(event_topics::ENTERPRISE_DELEGATION_ACCEPTED)
+        }
         InboundCollabEventType::DelegationDelivered => {
-            event_topics::ENTERPRISE_DELEGATION_DELIVERED
+            Some(event_topics::ENTERPRISE_DELEGATION_DELIVERED)
         }
         InboundCollabEventType::DelegationForwarded => {
-            event_topics::ENTERPRISE_DELEGATION_FORWARDED
+            Some(event_topics::ENTERPRISE_DELEGATION_FORWARDED)
         }
         InboundCollabEventType::DelegationReworkRequested => {
-            event_topics::ENTERPRISE_DELEGATION_REWORK_RECEIVED
+            Some(event_topics::ENTERPRISE_DELEGATION_REWORK_RECEIVED)
         }
         InboundCollabEventType::DelegationRevokedAborted => {
-            event_topics::ENTERPRISE_DELEGATION_REVOKED_ABORTED
+            Some(event_topics::ENTERPRISE_DELEGATION_REVOKED_ABORTED)
         }
         InboundCollabEventType::DelegationRejected
         | InboundCollabEventType::DelegationProgress
         | InboundCollabEventType::DelegationPausedPolicy
         | InboundCollabEventType::DelegationVerifiedAccepted
         | InboundCollabEventType::DelegationCancelled => {
-            event_topics::ENTERPRISE_DELEGATION_DECIDED
+            Some(event_topics::ENTERPRISE_DELEGATION_DECIDED)
         }
+        InboundCollabEventType::ProjectMessagePosted
+        | InboundCollabEventType::ProjectCardUpdated
+        | InboundCollabEventType::ProjectSeatChanged
+        | InboundCollabEventType::ProjectStateChanged => None,
     }
 }
 
@@ -1581,6 +1589,13 @@ pub async fn internal_ingest_collab_events(
                     })
                     .await;
             }
+            Some(kind) if kind.is_project_event() => {
+                tracing::debug!(
+                    hub_event_id = %item.hub_event_id,
+                    event_type = %item.event_type,
+                    "received project space collab event; instance-side handling deferred"
+                );
+            }
             Some(kind) => {
                 if let Some(hub_del_id) = extract_hub_delegation_id(&item) {
                     let hub_lock_ver = item
@@ -1601,17 +1616,19 @@ pub async fn internal_ingest_collab_events(
                     {
                         HubDelegationSyncOutcome::Updated(updated) => {
                             updated_delegations.push(hub_del_id.clone());
-                            let _ = ev_repo
-                                .append(&NewEvent {
-                                    topic: event_topic_for_inbound_collab(kind).to_owned(),
-                                    entity_id: Some(hub_del_id),
-                                    payload: json!({
-                                        "status": updated.status,
-                                        "acceptanceLockVersion": updated.acceptance_lock_version,
-                                        "eventType": item.event_type,
-                                    }),
-                                })
-                                .await;
+                            if let Some(topic) = event_topic_for_inbound_collab(kind) {
+                                let _ = ev_repo
+                                    .append(&NewEvent {
+                                        topic: topic.to_owned(),
+                                        entity_id: Some(hub_del_id),
+                                        payload: json!({
+                                            "status": updated.status,
+                                            "acceptanceLockVersion": updated.acceptance_lock_version,
+                                            "eventType": item.event_type,
+                                        }),
+                                    })
+                                    .await;
+                            }
                         }
                         HubDelegationSyncOutcome::LateReceipt(current) => {
                             late_receipts.push(hub_del_id.clone());

@@ -18,6 +18,12 @@ pub const HEADER_ENTERPRISE_ID: &str = "x-botseat-enterprise-id";
 pub const HEADER_MEMBER_ID: &str = "x-botseat-member-id";
 /// Positive integer bot ownership epoch header (`409 ownership_epoch_stale` on mismatch).
 pub const HEADER_OWNERSHIP_EPOCH: &str = "x-botseat-ownership-epoch";
+/// Employee instance identifier forwarded by an employee instance to Hub (`Hub Spec 014`).
+pub const HEADER_INSTANCE_ID: &str = "x-botseat-instance-id";
+/// Bot identifier forwarded by an employee instance to Hub (`Hub Spec 014`).
+pub const HEADER_BOT_ID: &str = "x-botseat-bot-id";
+/// Project space identifier forwarded to Hub model gateway for usage attribution & budget checks (`Hub Spec 014`).
+pub const HEADER_PROJECT_ID: &str = "x-botseat-project-id";
 
 /// Instance-level internal authentication token (`Employee Instance → Hub`).
 pub const HEADER_HUB_INTERNAL_TOKEN: &str = "x-hub-internal-token";
