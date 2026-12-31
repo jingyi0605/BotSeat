@@ -22,6 +22,9 @@ import type {
   PendingVerificationView,
   PolicySyncResult,
   PreflightInput,
+  ProjectMessage,
+  ProjectWorkspace,
+  ProjectScope,
   PreflightResult,
   RuleInput,
   SanitizationBlocker,
@@ -138,18 +141,19 @@ export function normalizeDelegation(raw: unknown): DelegationView {
     senderUserId: str(pick(o, "senderUserId", "sender_user_id")),
     recipientUserId: str(pick(o, "recipientUserId", "recipient_user_id")),
     acceptanceLockVersion: num(pick(o, "acceptanceLockVersion", "acceptance_lock_version"), 1),
-    title: str(payload.title ?? hub.title ?? hub.purpose),
+    title: str(payload.title ?? hub.title ?? hub.purpose ?? payload.note),
     instructions: str(payload.instructions ?? hub.instructions ?? hub.expectedDeliverable),
     riskLevel: str(payload.riskLevel ?? hub.riskLevel, "medium"),
     originChain: normalizeOriginChain(pick(o, "originScopeCeiling", "origin_scope_ceiling")),
     originInitiatorUserId: str(pick(o, "originInitiatorUserId", "origin_initiator_user_id")),
     parentDelegationId: optStr(pick(o, "parentDelegationId", "parent_delegation_id")),
     executorBotId: optStr(payload.executorBotId),
-    decisionReason: optStr(payload.decisionReason),
+    executorTaskId: optStr(payload.executorTaskId),
+    decisionReason: optStr(payload.decisionReason ?? payload.reason ?? payload.revocationReason),
     narrowedScope: narrowed,
     progress: normalizeDelivery(payload.latestProgress),
     delivery: normalizeDelivery(payload.delivery),
-    acceptanceFeedback: optStr(payload.acceptanceFeedback),
+    acceptanceFeedback: optStr(payload.acceptanceFeedback ?? payload.feedback ?? payload.reworkReason),
     autoAcceptedRuleId: optStr(payload.autoAcceptedRuleId),
     note: optStr(payload.note),
     createdAt: str(pick(o, "createdAt", "created_at")),
@@ -370,6 +374,27 @@ export function createEnterpriseClient(api: WorkspaceApi | null) {
     requestJson<T>(path, { method, ...(body === undefined ? {} : jsonBody(body)) });
 
   return {
+    async projects() {
+      const result = await get<{ workspaces: ProjectWorkspace[] }>("/api/v1/me/workspaces");
+      return result.workspaces.filter((p) => p.participating);
+    },
+    async authorizeProject(id: string, seat: string, version: number, scope?: ProjectScope, primary?: {id: string; ownershipEpoch: number}) {
+      return send("POST", `/api/v1/projects/${enc(id)}/seats/${enc(seat)}/authorization`, {
+        action: scope ? "authorize" : "revoke", version, scope,
+        ...(scope && primary ? {botId: primary.id, ownershipEpoch: primary.ownershipEpoch} : {}),
+      });
+    },
+    async projectMessages(id: string) {
+      return (await get<{ messages: ProjectMessage[] }>(`/api/v1/projects/${enc(id)}/messages`)).messages;
+    },
+    async publishProjectMessage(id: string, content: string, clientRequestId: string, targetSeatId?: string) {
+      return send("POST", `/api/v1/projects/${enc(id)}/messages`, { content, clientRequestId, targetSeatId });
+    },
+    async reviewProjectTask(id: string, version: number, decision: "accept" | "rework", feedback: string) {
+      return send("POST", `/api/v1/collab/delegations/${enc(id)}/acceptance`, {
+        decision, expectedAcceptanceLockVersion: version, feedback,
+      });
+    },
     // ---- collaboration ----
     async listDelegations(direction?: DelegationDirection): Promise<DelegationView[]> {
       const qs = direction ? `?direction=${direction}` : "";
@@ -379,6 +404,14 @@ export function createEnterpriseClient(api: WorkspaceApi | null) {
     async createDelegation(input: CreateDelegationInput): Promise<DelegationView> {
       const raw = await send<Rec>("POST", `${BASE}/collab/delegations`, input);
       return normalizeDelegation(rec(raw).delegation);
+    },
+    async retryAssignment(id: string): Promise<DelegationView> {
+      const raw = await send<Rec>("POST", `${BASE}/collab/delegations/${enc(id)}/assignment`);
+      return normalizeDelegation(rec(raw).delegation);
+    },
+    async taskDraft(botId: string, taskId: string) {
+      const task = await api?.getBotTask?.(botId, taskId);
+      return task?.resultSummary ?? task?.resultText ?? null;
     },
     async decide(id: string, input: DecisionInput): Promise<DelegationView> {
       const raw = await send<Rec>("POST", `${BASE}/collab/delegations/${enc(id)}/decision`, input);

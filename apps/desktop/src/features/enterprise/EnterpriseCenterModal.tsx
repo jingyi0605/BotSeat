@@ -3,6 +3,7 @@ import * as DialogPrimitive from "@radix-ui/react-dialog";
 import {
   BookOpen,
   Contact,
+  FolderKanban,
   FileUp,
   Hash,
   PackageOpen,
@@ -23,6 +24,7 @@ import { createEnterpriseClient } from "./client";
 import { DelegationsPanel } from "./DelegationsPanel";
 import { DirectoryPanel } from "./DirectoryPanel";
 import { HandoverPanel } from "./HandoverPanel";
+import { ProjectSpacesPanel } from "./ProjectSpacesPanel";
 import { SkillsPanel } from "./SkillsPanel";
 import { SubmissionPanel } from "./SubmissionPanel";
 import { TemplateCenterPanel } from "./TemplateCenterPanel";
@@ -30,6 +32,7 @@ import { useEntT } from "./shared";
 
 export type EnterprisePanelId =
   | "delegations"
+  | "projects"
   | "directory"
   | "channels"
   | "rules"
@@ -40,6 +43,7 @@ export type EnterprisePanelId =
 
 const NAV: { id: EnterprisePanelId; icon: LucideIcon; label: EntKey }[] = [
   { id: "delegations", icon: Send, label: "navDelegations" },
+  { id: "projects", icon: FolderKanban, label: "navProjects" },
   { id: "directory", icon: Contact, label: "navDirectory" },
   { id: "channels", icon: Hash, label: "navChannels" },
   { id: "rules", icon: ShieldCheck, label: "navRules" },
@@ -153,6 +157,9 @@ export function EnterpriseCenterModal({
                   <Banner tone="info" data-testid="enterprise-demo-unsupported">
                     {t("demoUnsupported")}
                   </Banner>
+                ) : panel === "projects" ? (
+                  <ProjectSpacesPanel client={client} t={t} locale={locale} paused={enterprisePaused}
+                    primary={bots.find((b) => b.isPrimary)} onOpenBot={openBot} refreshSeq={refreshSeq} />
                 ) : panel === "delegations" ? (
                   <DelegationsPanel
                     client={client}
