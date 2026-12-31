@@ -663,6 +663,7 @@ abstract final class BotSeatIcons {
   static const String _f = 'MaterialIcons';
   static const IconData chevronLeft = IconData(0xf63a, fontFamily: _f, matchTextDirection: true);
   static const IconData chevronRight = IconData(0xf63b, fontFamily: _f, matchTextDirection: true);
+  static const IconData chevronUp = IconData(0xf71f, fontFamily: _f);
   static const IconData chevronDown = IconData(0xf720, fontFamily: _f);
   static const IconData chevronUpDown = IconData(0xf0263, fontFamily: _f);
   static const IconData search = IconData(0xf013d, fontFamily: _f);
@@ -721,6 +722,10 @@ abstract final class BotSeatIcons {
   static const IconData house = IconData(0xf107, fontFamily: _f);
   static const IconData map = IconData(0xf2ac, fontFamily: _f);
   static const IconData message = IconData(0xf62f, fontFamily: _f);
+  static const IconData messagePlus = IconData(0xf52e, fontFamily: _f);
+  static const IconData layers = IconData(0xf847, fontFamily: _f);
+  static const IconData warning = IconData(0xf02a0, fontFamily: _f);
+  static const IconData xCircle = IconData(0xf616, fontFamily: _f);
   static const IconData puzzle = IconData(0xf03f, fontFamily: _f);
   static const IconData refresh = IconData(0xf00e9, fontFamily: _f);
   static const IconData info = IconData(0xf815, fontFamily: _f);

@@ -173,6 +173,12 @@ class S {
   String get backToPrimaryChat => tr('返回主私聊', 'Back to primary');
   String get newParallelTask => tr('新建并行任务', 'New parallel task');
   String get newTemporarySession => tr('新建临时会话', 'New temporary session');
+  String get createTemporarySession => tr('创建临时会话', 'Create temporary session');
+  String get composerActivityToggle =>
+      tr('展开或收起并行任务与临时会话', 'Toggle parallel tasks and temporary sessions');
+  String get clearFinishedTasks => tr('清空已结束任务', 'Delete finished parallel tasks');
+  String get deleteTask => tr('删除记录', 'Delete record');
+  String taskHistoryToggle(int n) => tr('历史记录 ($n)', 'History ($n)');
   String get bringToChat => tr('带回对话', 'Bring to chat');
   String get broughtToChat => tr('已带回对话', 'Brought to chat');
   String get stopThisTask => tr('停止此任务', 'Stop this task');
