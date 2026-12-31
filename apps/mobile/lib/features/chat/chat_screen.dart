@@ -1782,14 +1782,18 @@ class _ChatScreenState extends State<ChatScreen> {
                   aboveComposerLeading: aboveComposerLeading,
                   // Shares the composer's backdrop group: steady state stays at
                   // 2/3 live glass slots, leaving one free for composer sheets.
-                  aboveComposerTrailing: (_showScrollToBottom || (!_followStream && _streaming))
-                      ? GlassIconCapsuleButton(
-                          key: const ValueKey<String>('chat-jump-bottom'),
-                          icon: BotSeatIcons.arrowDown,
-                          size: 40,
-                          iconSize: 18,
-                          semanticLabel: s.tr('回到底部', 'Scroll to bottom'),
-                          onPressed: _jumpToBottom,
+                  aboveComposerCenter: (_showScrollToBottom || (!_followStream && _streaming))
+                      ? SizedBox(
+                          width: 40,
+                          height: 40,
+                          child: GlassIconCapsuleButton(
+                            key: const ValueKey<String>('chat-jump-bottom'),
+                            icon: BotSeatIcons.arrowDown,
+                            size: 40,
+                            iconSize: 18,
+                            semanticLabel: s.tr('回到底部', 'Scroll to bottom'),
+                            onPressed: _jumpToBottom,
+                          ),
                         )
                       : null,
                 ),

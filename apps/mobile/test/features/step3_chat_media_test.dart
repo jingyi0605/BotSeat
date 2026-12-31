@@ -145,10 +145,13 @@ void main() {
       await tester.pump();
       expect(byKey('chat-jump-bottom'), findsNothing);
 
-      // Scrolling up past threshold reveals the button within the glass budget.
+      // Scrolling up past threshold reveals the button horizontally centered within the glass budget.
       scrollController.jumpTo(320);
       await tester.pump();
       expect(byKey('chat-jump-bottom'), findsOneWidget);
+      final jumpCenterX = tester.getCenter(byKey('chat-jump-bottom')).dx;
+      final screenCenterX = tester.getCenter(find.byType(ChatScreen)).dx;
+      expect(jumpCenterX, closeTo(screenCenterX, 2.0));
       // The jump button is real floating Liquid Glass: a live BackdropFilter
       // inside a LiquidGlassSurface, still within the 3-surface budget
       // (top bar + composer + jump button).
