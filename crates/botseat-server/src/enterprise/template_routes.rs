@@ -1002,7 +1002,7 @@ pub async fn get_enterprise_skills_catalog(
         .get_collab_json(
             &state.config,
             &auth.user_id,
-            "/api/v1/templates/assets?kind=enterprise_skill",
+            "/api/v1/templates/assets?kind=skill",
         )
         .await?;
     let assets_repo = Spec011AssetsRepo::new(state.pool.clone());
