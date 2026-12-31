@@ -332,6 +332,12 @@ export interface ProjectSeatView {
   authorizedBy: string | null;
   revokedAt: string | null;
   instanceHealth: string | null;
+  /** Optional online indicator returned by extended `/seats` endpoint. */
+  online?: boolean | null;
+  /** Optional avatar URL / visual icon returned by extended `/seats` endpoint. */
+  avatarUrl?: string | null;
+  botIcon?: string | null;
+  botColor?: string | null;
   createdAt: string | null;
   updatedAt: string | null;
 }
@@ -445,4 +451,110 @@ export interface ReviewProjectDeliverableInput {
   decision: ProjectDeliverableReviewDecision;
   comment?: string;
   expectedLockVersion?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Project Space Knowledge Base & Schedules (Hub Spec 015 / Spec 024.1)
+// ---------------------------------------------------------------------------
+
+export type ProjectKnowledgeSourceKind = "UPLOAD" | "DELIVERY" | (string & {});
+
+export interface ProjectKnowledgeUploaderView {
+  memberId: string;
+  displayName: string;
+}
+
+export interface ProjectKnowledgeStorageView {
+  name: string | null;
+  configured: boolean;
+}
+
+export interface ProjectKnowledgeItemView {
+  itemId: string;
+  projectId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  uploadedBy: ProjectKnowledgeUploaderView | null;
+  sourceKind: ProjectKnowledgeSourceKind;
+  sourceDeliveryId: string | null;
+  canDelete: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectKnowledgeListResult {
+  items: ProjectKnowledgeItemView[];
+  nextCursor: string | null;
+  storage: ProjectKnowledgeStorageView;
+}
+
+export interface ProjectKnowledgeTextContent {
+  itemId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  content: string;
+  truncated: boolean;
+}
+
+export type ProjectScheduleKind = "cron" | "interval";
+
+export type ProjectScheduleStatus = "enabled" | "disabled" | "paused" | (string & {});
+
+export type ProjectScheduleRunStatus =
+  | "succeeded"
+  | "failed"
+  | "skipped_unauthorized"
+  | "skipped_paused"
+  | (string & {});
+
+export interface ProjectScheduleView {
+  scheduleId: string;
+  projectId: string;
+  seatId: string;
+  routineRef: string;
+  botDisplayName: string | null;
+  ownerMemberId: string;
+  ownerDisplayName: string | null;
+  ownedByMe: boolean;
+  name: string;
+  promptSummary: string;
+  scheduleKind: ProjectScheduleKind;
+  cronExpression: string | null;
+  intervalSeconds: number | null;
+  timezone: string | null;
+  status: ProjectScheduleStatus;
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+  lastRunStatus: ProjectScheduleRunStatus | null;
+  updatedAt: string;
+  /** False when local routine changes have not yet synced to Hub (own schedules only). */
+  hubSynced: boolean;
+}
+
+export interface ProjectScheduleDetailView {
+  schedule: ProjectScheduleView | null;
+  routineId: string;
+  name: string;
+  prompt: string;
+  scheduleKind: ProjectScheduleKind;
+  cronExpressions: string[];
+  intervalSeconds: number | null;
+  timezone: string | null;
+  enabled: boolean;
+  ownedByMe: boolean;
+  hubSynced: boolean;
+  executions: import("../../lib/types").RoutineExecutionView[];
+}
+
+export interface ProjectScheduleMutationInput {
+  name: string;
+  prompt: string;
+  scheduleKind: ProjectScheduleKind;
+  cronExpressions?: string[];
+  intervalSeconds?: number | null;
+  timezone?: string | null;
+  enabled?: boolean;
 }

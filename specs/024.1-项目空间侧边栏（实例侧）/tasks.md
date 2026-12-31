@@ -49,22 +49,22 @@
 
 ## 阶段 3：桌面端
 
-- [ ] 3.1 胶囊打开侧边栏与成员区
-  - 状态：TODO
+- [x] 3.1 胶囊打开侧边栏与成员区
+  - 状态：DONE
   - 这一步到底做什么：`ProjectChatView` 胶囊改为打开侧边栏并去掉右侧操作胶囊；`WorkspaceShell` 在选中项目时把检查器内容换成 `ProjectInspector`；实现标题栏与成员区。
   - 先依赖什么：2.1
   - 开始前先看：需求 1、2；`design.md` §2.3.1；`features/workspace/BotInspector.tsx`、`GroupMembersSection.tsx`
   - 主要改哪里：`apps/desktop/src/features/enterprise/ProjectInspector*.tsx`（新）、`ProjectChatView.tsx`、`app/WorkspaceShell.tsx`、`i18n/enterprise.ts`
   - 验证方式：Vitest。
 
-- [ ] 3.2 定时任务页签与编辑器
-  - 状态：TODO
+- [x] 3.2 定时任务页签与编辑器
+  - 状态：DONE
   - 先依赖什么：2.2、3.1
   - 开始前先看：需求 3；`features/workspace/InspectorActivity.tsx`、`InspectorRoutineEditor.tsx`
   - 验证方式：Vitest（本人可编辑、他人只读、未同步提示）。
 
-- [ ] 3.3 知识库页签与交付卡片存入
-  - 状态：TODO
+- [x] 3.3 知识库页签与交付卡片存入
+  - 状态：DONE
   - 先依赖什么：2.1、3.1
   - 开始前先看：需求 4；`features/workspace/LibraryView.tsx`
   - 验证方式：Vitest（上传、删除权限、未配置存储、存入知识库）。

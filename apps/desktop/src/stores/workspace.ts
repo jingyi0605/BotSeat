@@ -70,6 +70,8 @@ export interface WorkspaceContextValue {
   routineEventSeq: number;
   goalEventSeq: number;
   enterpriseEventSeq: number;
+  projectKnowledgeEventSeq: number;
+  projectScheduleEventSeq: number;
   preferencesEventSeq: number;
   timeZoneEventSeq: number;
   latestTimeZone: UserTimeZoneView | null;
@@ -611,6 +613,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [clearedChannelSeq, setClearedChannelSeq] = useState<Record<string, number>>({});
   const [goalEventSeq, setGoalEventSeq] = useState(0);
   const [enterpriseEventSeq, setEnterpriseEventSeq] = useState(0);
+  const [projectKnowledgeEventSeq, setProjectKnowledgeEventSeq] = useState(0);
+  const [projectScheduleEventSeq, setProjectScheduleEventSeq] = useState(0);
   const [routineEventSeq, setRoutineEventSeq] = useState(0);
   const [preferencesEventSeq, setPreferencesEventSeq] = useState(0);
   const [timeZoneEventSeq, setTimeZoneEventSeq] = useState(0);
@@ -1410,6 +1414,24 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           if (events.some(({ topic }) => topic.startsWith("enterprise."))) {
             setEnterpriseEventSeq((n) => n + 1);
           }
+          if (
+            events.some(
+              ({ topic }) =>
+                topic === "enterprise.project.knowledge_changed" ||
+                topic === "project.knowledge_changed",
+            )
+          ) {
+            setProjectKnowledgeEventSeq((n) => n + 1);
+          }
+          if (
+            events.some(
+              ({ topic }) =>
+                topic === "enterprise.project.schedule_changed" ||
+                topic === "project.schedule_changed",
+            )
+          ) {
+            setProjectScheduleEventSeq((n) => n + 1);
+          }
           if (events.some(({ topic }) =>
             topic === "settings.preferences.updated" || topic === "notification.presence.changed"
           )) {
@@ -1649,6 +1671,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       routineEventSeq,
       goalEventSeq,
       enterpriseEventSeq,
+      projectKnowledgeEventSeq,
+      projectScheduleEventSeq,
       preferencesEventSeq,
       timeZoneEventSeq,
       latestTimeZone,
@@ -1705,6 +1729,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       routineEventSeq,
       goalEventSeq,
       enterpriseEventSeq,
+      projectKnowledgeEventSeq,
+      projectScheduleEventSeq,
       preferencesEventSeq,
       timeZoneEventSeq,
       latestTimeZone,

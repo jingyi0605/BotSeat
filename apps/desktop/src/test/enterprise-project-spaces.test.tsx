@@ -1,10 +1,10 @@
-import { useEffect } from "react";
+import { act, createRef, useEffect } from "react";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkspaceShell } from "../app/WorkspaceShell";
 import { TooltipProvider } from "../components/ui/Tooltip";
 import { createEnterpriseClient, isParticipatingProjectChat } from "../features/enterprise/client";
-import { ProjectChatView } from "../features/enterprise/ProjectChatView";
+import { ProjectChatView, type ProjectChatViewHandle } from "../features/enterprise/ProjectChatView";
 import { ProjectPicker } from "../features/enterprise/ProjectPicker";
 import { ProjectSpacesCenter } from "../features/enterprise/ProjectSpacesCenter";
 import type { ProjectSummaryView } from "../features/enterprise/types";
@@ -692,10 +692,12 @@ describe("ProjectChatView", () => {
       },
     });
     const client = createEnterpriseClient(fake.api)!;
+    const chatRef = createRef<ProjectChatViewHandle>();
 
     render(
       <TooltipProvider>
         <ProjectChatView
+          ref={chatRef}
           project={makeProject()}
           client={client}
           locale="en-US"
@@ -704,6 +706,9 @@ describe("ProjectChatView", () => {
         />
       </TooltipProvider>,
     );
+
+    // Right-side actions capsule was moved into the project inspector header
+    expect(screen.queryByTestId("project-manage-spaces-btn")).toBeNull();
 
     // Initial load fetches #301..#500; load earlier twice so all 500 messages (#1..#500) are loaded
     expect(await screen.findByTestId("project-msg-m-500")).toBeVisible();
@@ -725,8 +730,10 @@ describe("ProjectChatView", () => {
       serverMessages.push(makeMsg(seq));
     }
 
-    // Click refresh button -> must catch up forward (#501..#505) AND refresh card #498
-    fireEvent.click(screen.getByRole("button", { name: T("refresh") }));
+    // Trigger refresh (invoked by the inspector header refresh button) -> catches up forward AND updates card #498
+    act(() => {
+      chatRef.current?.refresh();
+    });
 
     expect(await screen.findByTestId("project-msg-m-505")).toBeVisible();
     for (let seq = 501; seq <= 505; seq += 1) {

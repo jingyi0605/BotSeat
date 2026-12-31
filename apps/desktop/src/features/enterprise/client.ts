@@ -1,4 +1,10 @@
-import type { WorkspaceApi } from "../../lib/api-client";
+import {
+  BotSeatApiError,
+  CLIENT_CAPABILITIES_HEADER,
+  DESKTOP_CLIENT_CAPABILITIES,
+  type WorkspaceApi,
+} from "../../lib/api-client";
+import type { RoutineExecutionView } from "../../lib/types";
 import type {
   AssetView,
   AutoAcceptRuleView,
@@ -25,12 +31,23 @@ import type {
   PreflightInput,
   PreflightResult,
   ProjectCardRefView,
+  ProjectKnowledgeItemView,
+  ProjectKnowledgeListResult,
+  ProjectKnowledgeStorageView,
+  ProjectKnowledgeTextContent,
+  ProjectKnowledgeUploaderView,
   ProjectMentionTarget,
   ProjectMessageType,
   ProjectMessageView,
   ProjectMessagesResult,
   ProjectParticipantView,
   ProjectParticipation,
+  ProjectScheduleDetailView,
+  ProjectScheduleKind,
+  ProjectScheduleMutationInput,
+  ProjectScheduleRunStatus,
+  ProjectScheduleStatus,
+  ProjectScheduleView,
   ProjectSeatView,
   ProjectSeatsResult,
   ProjectSenderKind,
@@ -333,6 +350,7 @@ export function normalizeManifest(raw: unknown): HandoverManifestView {
 export function normalizeProjectSeat(raw: unknown): ProjectSeatView {
   const o = rec(raw);
   const rawStatus = str(pick(o, "status"), "PENDING_AUTHORIZATION").trim().toUpperCase();
+  const rawOnline = pick(o, "online", "isOnline", "is_online");
   return {
     seatId: str(pick(o, "seatId", "seat_id", "id")),
     projectId: str(pick(o, "projectId", "project_id")),
@@ -351,6 +369,10 @@ export function normalizeProjectSeat(raw: unknown): ProjectSeatView {
     authorizedBy: optStr(pick(o, "authorizedBy", "authorized_by")),
     revokedAt: optStr(pick(o, "revokedAt", "revoked_at")),
     instanceHealth: optStr(pick(o, "instanceHealth", "instance_health")),
+    online: typeof rawOnline === "boolean" ? rawOnline : null,
+    avatarUrl: optStr(pick(o, "avatarUrl", "avatar_url", "botAvatarUrl", "bot_avatar_url")),
+    botIcon: optStr(pick(o, "botIcon", "bot_icon", "icon")),
+    botColor: optStr(pick(o, "botColor", "bot_color", "color")),
     createdAt: optStr(pick(o, "createdAt", "created_at")),
     updatedAt: optStr(pick(o, "updatedAt", "updated_at")),
   };
@@ -513,6 +535,155 @@ export function isParticipatingProjectChat(project: ProjectSummaryView): boolean
   if (project.participation !== "member") return false;
   if (project.myRole && project.myRole.trim().toUpperCase() === "GUEST") return false;
   return Boolean(project.projectId);
+}
+
+function normalizeKnowledgeUploader(raw: unknown): ProjectKnowledgeUploaderView | null {
+  const o = rec(raw);
+  const memberId = str(pick(o, "memberId", "member_id", "userId", "id"));
+  const displayName = str(pick(o, "displayName", "display_name", "name"), memberId);
+  if (!memberId && !displayName) return null;
+  return { memberId, displayName };
+}
+
+function normalizeKnowledgeStorage(raw: unknown): ProjectKnowledgeStorageView {
+  const o = rec(raw);
+  return {
+    name: optStr(o.name),
+    configured: bool(o.configured, false),
+  };
+}
+
+export function normalizeProjectKnowledgeItem(raw: unknown): ProjectKnowledgeItemView {
+  const o = rec(raw);
+  const rawSource = str(pick(o, "sourceKind", "source_kind"), "UPLOAD").trim().toUpperCase();
+  return {
+    itemId: str(pick(o, "itemId", "item_id", "id")),
+    projectId: str(pick(o, "projectId", "project_id")),
+    fileName: str(pick(o, "fileName", "file_name", "name"), "untitled"),
+    mimeType: str(pick(o, "mimeType", "mime_type"), "application/octet-stream"),
+    sizeBytes: num(pick(o, "sizeBytes", "size_bytes"), 0),
+    sha256: str(o.sha256),
+    uploadedBy: normalizeKnowledgeUploader(pick(o, "uploadedBy", "uploaded_by")),
+    sourceKind: rawSource === "DELIVERY" ? "DELIVERY" : "UPLOAD",
+    sourceDeliveryId: optStr(pick(o, "sourceDeliveryId", "source_delivery_id")),
+    canDelete: bool(pick(o, "canDelete", "can_delete"), false),
+    createdAt: str(pick(o, "createdAt", "created_at")),
+    updatedAt: str(pick(o, "updatedAt", "updated_at")),
+  };
+}
+
+export function normalizeProjectSchedule(raw: unknown): ProjectScheduleView {
+  const o = rec(raw);
+  const rawKind = str(pick(o, "scheduleKind", "schedule_kind"), "cron").trim().toLowerCase();
+  const scheduleKind: ProjectScheduleKind = rawKind === "interval" ? "interval" : "cron";
+  const rawStatus = str(o.status, "enabled").trim().toLowerCase();
+  const status: ProjectScheduleStatus =
+    rawStatus === "paused" || rawStatus === "disabled" || rawStatus === "enabled"
+      ? rawStatus
+      : "enabled";
+  const rawRunStatus = optStr(pick(o, "lastRunStatus", "last_run_status"));
+  const lastRunStatus: ProjectScheduleRunStatus | null = rawRunStatus
+    ? (rawRunStatus.toLowerCase() as ProjectScheduleRunStatus)
+    : null;
+  const rawInterval = pick(o, "intervalSeconds", "interval_seconds");
+  const rawHubSynced = pick(o, "hubSynced", "hub_synced");
+  return {
+    scheduleId: str(pick(o, "scheduleId", "schedule_id", "routineRef", "routine_ref", "id")),
+    projectId: str(pick(o, "projectId", "project_id")),
+    seatId: str(pick(o, "seatId", "seat_id")),
+    routineRef: str(pick(o, "routineRef", "routine_ref", "routineId", "routine_id", "scheduleId", "id")),
+    botDisplayName: optStr(pick(o, "botDisplayName", "bot_display_name")),
+    ownerMemberId: str(pick(o, "ownerMemberId", "owner_member_id")),
+    ownerDisplayName: optStr(pick(o, "ownerDisplayName", "owner_display_name")),
+    ownedByMe: bool(pick(o, "ownedByMe", "owned_by_me"), false),
+    name: str(o.name),
+    promptSummary: str(pick(o, "promptSummary", "prompt_summary", "prompt")),
+    scheduleKind,
+    cronExpression: optStr(pick(o, "cronExpression", "cron_expression")),
+    intervalSeconds: rawInterval !== undefined ? num(rawInterval) : null,
+    timezone: optStr(o.timezone),
+    status,
+    nextRunAt: optStr(pick(o, "nextRunAt", "next_run_at")),
+    lastRunAt: optStr(pick(o, "lastRunAt", "last_run_at")),
+    lastRunStatus,
+    updatedAt: str(pick(o, "updatedAt", "updated_at")),
+    hubSynced: typeof rawHubSynced === "boolean" ? rawHubSynced : true,
+  };
+}
+
+function normalizeRoutineExecution(raw: unknown, idx: number): RoutineExecutionView {
+  const o = rec(raw);
+  return {
+    id: str(pick(o, "id", "executionId", "execution_id"), `exec-${idx}`),
+    status: str(o.status, "unknown"),
+    startedAt: str(pick(o, "startedAt", "started_at", "ranAt", "ran_at", "createdAt", "created_at")),
+    finishedAt: optStr(pick(o, "finishedAt", "finished_at")),
+    error: optStr(pick(o, "error", "errorSummary", "error_summary")),
+  };
+}
+
+export function normalizeProjectScheduleDetail(
+  raw: unknown,
+  fallbackRoutineId: string,
+): ProjectScheduleDetailView {
+  const o = rec(raw);
+  const routineRec = rec(o.routine);
+  const scheduleRec = rec(o.schedule);
+  const src = Object.keys(routineRec).length > 0 ? routineRec : Object.keys(scheduleRec).length > 0 ? scheduleRec : o;
+  const schedule = Object.keys(scheduleRec).length > 0
+    ? normalizeProjectSchedule(scheduleRec)
+    : o.scheduleId || o.schedule_id || o.routineRef || o.routine_ref
+      ? normalizeProjectSchedule(o)
+      : null;
+
+  const rawKind = str(
+    pick(src, "scheduleKind", "schedule_kind") ?? schedule?.scheduleKind,
+    "cron",
+  )
+    .trim()
+    .toLowerCase();
+  const scheduleKind: ProjectScheduleKind = rawKind === "interval" ? "interval" : "cron";
+
+  const triggerCfg = rec(pick(src, "triggerConfig", "trigger_config"));
+  const cronList = strList(
+    pick(src, "cronExpressions", "cron_expressions", "schedules") ?? triggerCfg.schedules,
+  );
+  const singleCron = optStr(pick(src, "cronExpression", "cron_expression")) ?? schedule?.cronExpression ?? null;
+  const cronExpressions = cronList.length > 0 ? cronList : singleCron ? [singleCron] : [];
+
+  const rawInterval = pick(src, "intervalSeconds", "interval_seconds");
+  const intervalSeconds =
+    rawInterval !== undefined ? num(rawInterval) : (schedule?.intervalSeconds ?? null);
+
+  const rawEnabled = pick(src, "enabled");
+  const enabled =
+    typeof rawEnabled === "boolean"
+      ? rawEnabled
+      : (schedule?.status ?? str(src.status, "enabled").toLowerCase()) === "enabled";
+
+  const ownedByMe =
+    typeof pick(o, "ownedByMe", "owned_by_me") === "boolean"
+      ? bool(pick(o, "ownedByMe", "owned_by_me"))
+      : schedule?.ownedByMe ?? Object.keys(routineRec).length > 0;
+
+  const rawHubSynced = pick(o, "hubSynced", "hub_synced") ?? pick(src, "hubSynced", "hub_synced");
+  const hubSynced =
+    typeof rawHubSynced === "boolean" ? rawHubSynced : (schedule?.hubSynced ?? true);
+
+  return {
+    schedule,
+    routineId: str(pick(src, "id", "routineRef", "routine_ref"), fallbackRoutineId),
+    name: str(src.name ?? schedule?.name),
+    prompt: str(pick(src, "prompt", "promptSummary", "prompt_summary") ?? schedule?.promptSummary),
+    scheduleKind,
+    cronExpressions,
+    intervalSeconds,
+    timezone: optStr(src.timezone) ?? schedule?.timezone ?? null,
+    enabled,
+    ownedByMe,
+    hubSynced,
+    executions: arr(o.executions ?? o.runs).map(normalizeRoutineExecution),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -929,6 +1100,251 @@ export function createEnterpriseClient(api: WorkspaceApi | null, enterpriseSessi
           body,
           sessionHeaders(),
         ),
+      );
+    },
+
+    // ---- project knowledge base (Hub Spec 015 / Spec 024.1) ----
+    async listProjectKnowledge(
+      projectId: string,
+      opts?: { query?: string; cursor?: string; limit?: number },
+    ): Promise<ProjectKnowledgeListResult> {
+      const params = new URLSearchParams();
+      if (opts?.query?.trim()) params.set("query", opts.query.trim());
+      if (opts?.cursor) params.set("cursor", opts.cursor);
+      if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+      const qs = params.toString();
+      const raw = rec(
+        await get<unknown>(
+          `${BASE}/projects/${enc(projectId)}/knowledge${qs ? `?${qs}` : ""}`,
+          sessionHeaders(),
+        ),
+      );
+      return {
+        items: arr(raw.items).map(normalizeProjectKnowledgeItem),
+        nextCursor: optStr(pick(raw, "nextCursor", "next_cursor")),
+        storage: normalizeKnowledgeStorage(raw.storage),
+      };
+    },
+    async uploadProjectKnowledge(
+      projectId: string,
+      file: File,
+      onProgress?: (percent: number) => void,
+    ): Promise<ProjectKnowledgeItemView> {
+      const path = `${BASE}/projects/${enc(projectId)}/knowledge`;
+      const contentType = file.type || "application/octet-stream";
+      const encodedName = enc(file.name);
+      const baseUrl = api?.getBaseUrl?.();
+
+      // Use XMLHttpRequest in live HTTP mode so large uploads stream real progress events.
+      if (onProgress && baseUrl && typeof XMLHttpRequest !== "undefined") {
+        const parsed = await new Promise<unknown>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", `${baseUrl}${path}`);
+          xhr.withCredentials = true;
+          xhr.setRequestHeader("Accept", "application/json");
+          xhr.setRequestHeader(CLIENT_CAPABILITIES_HEADER, DESKTOP_CLIENT_CAPABILITIES.join(","));
+          xhr.setRequestHeader("x-botseat-capabilities", "parallelTasksV1");
+          xhr.setRequestHeader("x-botseat-file-name", encodedName);
+          xhr.setRequestHeader("Content-Type", contentType);
+          const authToken = api?.getAuthToken?.();
+          if (authToken) xhr.setRequestHeader("Authorization", `Bearer ${authToken}`);
+          const sh = sessionHeaders();
+          if (sh) {
+            for (const [k, v] of Object.entries(sh)) xhr.setRequestHeader(k, v);
+          }
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable && ev.total > 0) {
+              onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+            }
+          };
+          xhr.onerror = () =>
+            reject(
+              new BotSeatApiError({
+                code: "network_unreachable",
+                message: "Network request failed",
+                status: 0,
+              }),
+            );
+          xhr.onload = () => {
+            const text = xhr.responseText ?? "";
+            if (xhr.status >= 200 && xhr.status < 300) {
+              onProgress(100);
+              try {
+                resolve(text ? JSON.parse(text) : {});
+              } catch {
+                resolve({});
+              }
+              return;
+            }
+            type ErrBody = { code?: string; message?: string; details?: unknown };
+            let errObj: ErrBody | null = null;
+            try {
+              const body = JSON.parse(text) as { error?: ErrBody } & ErrBody;
+              errObj = body.error ?? (body.code || body.message ? body : null);
+            } catch {
+              errObj = null;
+            }
+            reject(
+              new BotSeatApiError({
+                code: errObj?.code ?? `http_${xhr.status}`,
+                message: errObj?.message ?? (text || `Request failed (${xhr.status})`),
+                status: xhr.status,
+                details: errObj?.details,
+              }),
+            );
+          };
+          xhr.send(file);
+        });
+        const o = rec(parsed);
+        return normalizeProjectKnowledgeItem(o.item ?? o);
+      }
+
+      onProgress?.(10);
+      const res = await requestRaw(path, {
+        method: "POST",
+        body: file,
+        headers: {
+          ...sessionHeaders(),
+          "x-botseat-file-name": encodedName,
+          "content-type": contentType,
+        },
+      });
+      onProgress?.(100);
+      const raw = rec(await res.json().catch(() => ({})));
+      return normalizeProjectKnowledgeItem(raw.item ?? raw);
+    },
+    async fetchProjectKnowledgeContent(
+      projectId: string,
+      itemId: string,
+      mode: "binary" | "text" = "binary",
+    ): Promise<{
+      bytes?: Uint8Array;
+      text?: ProjectKnowledgeTextContent;
+      contentType: string;
+      fileName: string;
+    }> {
+      const path = `${BASE}/projects/${enc(projectId)}/knowledge/${enc(itemId)}?mode=${mode}`;
+      if (mode === "text") {
+        const raw = rec(await get<unknown>(path, sessionHeaders()));
+        const text: ProjectKnowledgeTextContent = {
+          itemId: str(pick(raw, "itemId", "item_id"), itemId),
+          fileName: str(pick(raw, "fileName", "file_name"), itemId),
+          mimeType: str(pick(raw, "mimeType", "mime_type"), "text/plain"),
+          sizeBytes: num(pick(raw, "sizeBytes", "size_bytes"), 0),
+          content: str(raw.content),
+          truncated: bool(raw.truncated, false),
+        };
+        return { text, contentType: text.mimeType, fileName: text.fileName };
+      }
+      const res = await requestRaw(path, { method: "GET", headers: sessionHeaders() });
+      const buf = await res.arrayBuffer();
+      return {
+        bytes: new Uint8Array(buf),
+        contentType: res.headers.get("content-type") ?? "application/octet-stream",
+        fileName: fileNameFromDisposition(res.headers.get("content-disposition"), itemId),
+      };
+    },
+    async deleteProjectKnowledge(projectId: string, itemId: string): Promise<void> {
+      await send(
+        "DELETE",
+        `${BASE}/projects/${enc(projectId)}/knowledge/${enc(itemId)}`,
+        undefined,
+        sessionHeaders(),
+      );
+    },
+    async saveDeliveryToProjectKnowledge(
+      projectId: string,
+      deliveryId: string,
+    ): Promise<ProjectKnowledgeItemView> {
+      const raw = rec(
+        await send<unknown>(
+          "POST",
+          `${BASE}/projects/${enc(projectId)}/deliveries/${enc(deliveryId)}/knowledge`,
+          {},
+          sessionHeaders(),
+        ),
+      );
+      return normalizeProjectKnowledgeItem(raw.item ?? raw);
+    },
+
+    // ---- project schedules (Hub Spec 015 / Spec 024.1) ----
+    async listProjectSchedules(projectId: string): Promise<ProjectScheduleView[]> {
+      const raw = await get<unknown>(
+        `${BASE}/projects/${enc(projectId)}/schedules`,
+        sessionHeaders(),
+      );
+      return listFrom(raw, "schedules", "items").map(normalizeProjectSchedule);
+    },
+    async getProjectScheduleDetail(
+      projectId: string,
+      routineId: string,
+    ): Promise<ProjectScheduleDetailView> {
+      const raw = await get<unknown>(
+        `${BASE}/projects/${enc(projectId)}/schedules/${enc(routineId)}`,
+        sessionHeaders(),
+      );
+      return normalizeProjectScheduleDetail(raw, routineId);
+    },
+    async createProjectSchedule(
+      projectId: string,
+      input: ProjectScheduleMutationInput,
+    ): Promise<ProjectScheduleView> {
+      const raw = rec(
+        await send<unknown>(
+          "POST",
+          `${BASE}/projects/${enc(projectId)}/schedules`,
+          input,
+          sessionHeaders(),
+        ),
+      );
+      return normalizeProjectSchedule(raw.schedule ?? raw);
+    },
+    async updateProjectSchedule(
+      projectId: string,
+      routineId: string,
+      input: ProjectScheduleMutationInput,
+    ): Promise<ProjectScheduleView> {
+      const raw = rec(
+        await send<unknown>(
+          "PATCH",
+          `${BASE}/projects/${enc(projectId)}/schedules/${enc(routineId)}`,
+          input,
+          sessionHeaders(),
+        ),
+      );
+      return normalizeProjectSchedule(raw.schedule ?? raw);
+    },
+    async deleteProjectSchedule(projectId: string, routineId: string): Promise<void> {
+      await send(
+        "DELETE",
+        `${BASE}/projects/${enc(projectId)}/schedules/${enc(routineId)}`,
+        undefined,
+        sessionHeaders(),
+      );
+    },
+    async toggleProjectSchedule(
+      projectId: string,
+      routineId: string,
+      enabled: boolean,
+    ): Promise<ProjectScheduleView | null> {
+      const raw = rec(
+        await send<unknown>(
+          "POST",
+          `${BASE}/projects/${enc(projectId)}/schedules/${enc(routineId)}/toggle`,
+          { enabled },
+          sessionHeaders(),
+        ),
+      );
+      return raw.schedule || raw.scheduleId || raw.routineRef
+        ? normalizeProjectSchedule(raw.schedule ?? raw)
+        : null;
+    },
+    async testRunProjectSchedule(projectId: string, routineId: string): Promise<void> {
+      await send(
+        "POST",
+        `${BASE}/projects/${enc(projectId)}/schedules/${enc(routineId)}/test-run`,
+        {},
+        sessionHeaders(),
       );
     },
   };

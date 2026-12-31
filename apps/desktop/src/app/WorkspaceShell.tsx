@@ -131,7 +131,8 @@ import {
 } from "../features/settings/settingsNavigation";
 import type { PluginCenterView } from "../features/workspace/PluginsView";
 import type { EnterprisePanelId } from "../features/enterprise/EnterpriseCenterModal";
-import { ProjectChatView } from "../features/enterprise/ProjectChatView";
+import { ProjectChatView, type ProjectChatViewHandle } from "../features/enterprise/ProjectChatView";
+import { ProjectInspector } from "../features/enterprise/ProjectInspector";
 import { createEnterpriseClient } from "../features/enterprise/client";
 import type { ProjectSummaryView } from "../features/enterprise/types";
 import { useEnterpriseBadge } from "../features/enterprise/useEnterpriseBadge";
@@ -992,6 +993,8 @@ export function WorkspaceShell({
     routineEventSeq,
     goalEventSeq,
     enterpriseEventSeq,
+    projectKnowledgeEventSeq,
+    projectScheduleEventSeq,
     botTasksByBot,
     sideChatsByBot,
     activeSideChatByBot,
@@ -1187,6 +1190,8 @@ export function WorkspaceShell({
   const [enterpriseCenterPanel, setEnterpriseCenterPanel] = useState<EnterprisePanelId>("delegations");
   const [enterpriseCenterFocusProjectId, setEnterpriseCenterFocusProjectId] = useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [projectKnowledgeLocalSeq, setProjectKnowledgeLocalSeq] = useState(0);
+  const projectChatRef = useRef<ProjectChatViewHandle | null>(null);
   const [pluginsInitialView, setPluginsInitialView] = useState<PluginCenterView>("featured");
   const [storageComposerRefreshSeq, setStorageComposerRefreshSeq] = useState(0);
   const connectExpanded = pluginsOpen || connectHover || connectFocus;
@@ -1964,16 +1969,58 @@ export function WorkspaceShell({
 
   const searchShortcutHint = formatBindingForDisplay(shortcuts.bindings.globalSearch);
 
+  const projectInspectorTarget =
+    selectedProject && enterpriseClient
+      ? { kind: "project" as const, project: selectedProject }
+      : null;
   const chat: InspectorTarget | null = selectedProject ? null : (group ?? selectedBot);
-  const inspector = selectedProject ? null : (group ?? activityBot);
+  const inspector = projectInspectorTarget ? null : (group ?? activityBot);
+  const hasInspectorTarget = projectInspectorTarget !== null || inspector !== null;
   useChatColumnWidthLock(
     mainCanvasRef,
     !sidebarCollapsed,
     sidebarDocked,
-    inspectorOpen && inspector !== null,
+    inspectorOpen && hasInspectorTarget,
     activeSection === "chat" && !inspectorFloating,
   );
-  const inspectorBody = inspector ? (
+  const inspectorBody = projectInspectorTarget && enterpriseClient ? (
+    <ProjectInspector
+      key={projectInspectorTarget.project.projectId}
+      project={projectInspectorTarget.project}
+      client={enterpriseClient}
+      bots={snapshot?.bots ?? []}
+      locale={locale}
+      paused={enterprisePaused}
+      currentUserId={session?.user?.id ?? null}
+      knowledgeRefreshSeq={projectKnowledgeEventSeq + projectKnowledgeLocalSeq + reconnectSeq}
+      scheduleRefreshSeq={projectScheduleEventSeq + reconnectSeq}
+      enterpriseRefreshSeq={enterpriseRefresh}
+      onOpenProjectSpaces={(pid) => {
+        setEnterpriseCenterFocusProjectId(pid);
+        setEnterpriseCenterPanel("projects");
+        setEnterpriseCenterOpen(true);
+      }}
+      onSelectBot={(botId) => {
+        setSelectedProjectId(null);
+        selectBot(botId);
+        setActiveSection("chat");
+      }}
+      onInsertMention={(target, token) => {
+        projectChatRef.current?.insertMention(target, token);
+      }}
+      onPreviewDocument={setPreviewDoc}
+      onRefreshChat={() => {
+        projectChatRef.current?.refresh();
+      }}
+      onChanged={() => {
+        reloadEnterpriseProjects();
+        void refreshSnapshot();
+      }}
+      onClose={() => {
+        setInspectorOpen(false);
+      }}
+    />
+  ) : inspector ? (
     <BotInspector
       api={api}
       key={inspector.id}
@@ -2707,16 +2754,22 @@ export function WorkspaceShell({
             const localCid = selectedProject.localChannelId;
             return (
               <ProjectChatView
+                ref={projectChatRef}
                 project={selectedProject}
                 client={enterpriseClient}
                 locale={locale}
                 paused={enterprisePaused}
                 refreshSeq={enterpriseRefresh + (localCid ? (channelEventSeq[localCid] ?? 0) : 0)}
                 currentUserId={session?.user?.id ?? null}
+                inspectorOpen={inspectorOpen}
+                onOpenInspector={() => setInspectorOpen(true)}
                 onOpenProjectSpaces={(pid) => {
                   setEnterpriseCenterFocusProjectId(pid);
                   setEnterpriseCenterPanel("projects");
                   setEnterpriseCenterOpen(true);
+                }}
+                onDeliverySavedToKnowledge={() => {
+                  setProjectKnowledgeLocalSeq((n) => n + 1);
                 }}
                 onChanged={() => {
                   reloadEnterpriseProjects();

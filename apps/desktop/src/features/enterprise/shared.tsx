@@ -66,10 +66,26 @@ export function errorText(err: unknown, t: EntT): string {
       return t("errSkillSha");
     case "knowledge_file_sha256_mismatch":
       return t("errKnowledgeSha");
+    case "project_storage_not_configured":
+      return t("projectKnowledgeStorageNotConfigured");
+    case "project_knowledge_too_large":
+    case "file_too_large":
+    case "payload_too_large":
+      return t("errProjectKnowledgeTooLarge");
+    case "project_storage_unavailable":
+    case "storage_unavailable":
+      return t("errProjectStorageUnavailable");
+    case "project_knowledge_delete_forbidden":
+      return t("errProjectKnowledgeDeleteForbidden");
+    case "project_seat_not_found":
+      return t("errProjectSeatNotFound");
+    case "project_channel_not_linked":
+      return t("errProjectChannelNotLinked");
     case "network_unreachable":
     case "hub_unreachable":
       return t("errHubUnreachable");
     default:
+      if (err.status === 413) return t("errProjectKnowledgeTooLarge");
       if (err.status >= 500) return `${t("errHubUnreachable")}${detail}`;
       return err.message || t("errGeneric");
   }

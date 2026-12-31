@@ -1,6 +1,8 @@
 import {
+  forwardRef,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -12,19 +14,18 @@ import {
   AlertTriangle,
   ArrowUp,
   AtSign,
+  BookMarked,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   ClipboardList,
   FolderKanban,
   PackageCheck,
-  RefreshCw,
   RotateCcw,
-  Settings2,
   ShieldAlert,
   XCircle,
 } from "lucide-react";
-import { Badge, Banner, Button, Card, IconButton, Spinner, Textarea } from "../../components/ui";
+import { Badge, Banner, Button, Card, IconButton, Textarea } from "../../components/ui";
 import type { BotSummary } from "../../lib/types";
 import { translate } from "../../i18n";
 import {
@@ -53,6 +54,13 @@ import type {
   ProjectSummaryView,
 } from "./types";
 
+export interface ProjectChatViewHandle {
+  /** Insert an `@` mention into the composer and focus it (used by ProjectMembersSection). */
+  insertMention: (target: ProjectMentionTarget, token: string) => void;
+  /** Refresh the project chat timeline and seats (used by ProjectInspector header refresh). */
+  refresh: () => void;
+}
+
 export interface ProjectChatViewProps {
   project: ProjectSummaryView;
   client: EnterpriseClient;
@@ -62,8 +70,14 @@ export interface ProjectChatViewProps {
   refreshSeq: number;
   /** Current signed-in user ID (used to refine owner review controls when available). */
   currentUserId?: string | null;
-  /** Navigate to the unified Project Spaces & Collaboration center (e.g. from the Authorize banner or header). */
+  /** Whether the right-side project inspector is currently open (hides the top capsule like regular chats). */
+  inspectorOpen?: boolean;
+  /** Open the right-side project inspector when clicking the top glass capsule. */
+  onOpenInspector?: () => void;
+  /** Navigate to the unified Project Spaces & Collaboration center (e.g. from the Authorize banner). */
   onOpenProjectSpaces?: (projectId: string) => void;
+  /** Called after saving an accepted delivery into the project knowledge base. */
+  onDeliverySavedToKnowledge?: () => void;
   /** Called after review/post/sync so parent shell can refresh project badges/unread counts. */
   onChanged?: () => void;
   /** Optional hook to mark the local project channel read when opened. */
@@ -256,23 +270,30 @@ function DeliveryCardBlock({
   msg,
   projectId,
   canReview,
+  canSaveToKnowledge,
   readOnly,
   client,
   t,
   onReviewed,
+  onSavedToKnowledge,
 }: {
   msg: ProjectMessageView;
   projectId: string;
   canReview: boolean;
+  canSaveToKnowledge: boolean;
   readOnly: boolean;
   client: EnterpriseClient;
   t: EntT;
   onReviewed: () => void;
+  onSavedToKnowledge?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [comment, setComment] = useState("");
   const [busyDecision, setBusyDecision] = useState<ProjectDeliverableReviewDecision | null>(null);
   const [reviewError, setReviewError] = useState<unknown>(null);
+  const [savingKnowledge, setSavingKnowledge] = useState(false);
+  const [savedKnowledge, setSavedKnowledge] = useState(false);
+  const [saveKnowledgeError, setSaveKnowledgeError] = useState<unknown>(null);
 
   const deliveryId = msg.cardRef?.deliveryId ?? readMetaString(msg.metadata, "deliveryId", "delivery_id");
   const title = readMetaString(msg.metadata, "title", "taskTitle") || t("projectDeliveryCard");
@@ -282,7 +303,11 @@ function DeliveryCardBlock({
   const targetSeat = msg.mentions.find((m) => m.kind === "seat");
   const normalizedStatus = (msg.cardStatus ?? "").trim().toLowerCase();
   const isReviewableStatus = !TERMINAL_DELIVERY_STATUSES.has(normalizedStatus);
+  const isAcceptedStatus =
+    normalizedStatus === "accepted" || normalizedStatus === "verified_accepted";
   const showReviewControls = Boolean(deliveryId) && canReview && isReviewableStatus && !readOnly;
+  const showSaveToKnowledge =
+    Boolean(deliveryId) && canSaveToKnowledge && isAcceptedStatus && !readOnly;
 
   const submitReview = async (decision: ProjectDeliverableReviewDecision) => {
     if (!deliveryId) return;
@@ -304,6 +329,21 @@ function DeliveryCardBlock({
       setReviewError(err);
     } finally {
       setBusyDecision(null);
+    }
+  };
+
+  const handleSaveToKnowledge = async () => {
+    if (!deliveryId || savingKnowledge) return;
+    setSavingKnowledge(true);
+    setSaveKnowledgeError(null);
+    try {
+      await client.saveDeliveryToProjectKnowledge(projectId, deliveryId);
+      setSavedKnowledge(true);
+      onSavedToKnowledge?.();
+    } catch (err) {
+      setSaveKnowledgeError(err);
+    } finally {
+      setSavingKnowledge(false);
     }
   };
 
@@ -423,6 +463,37 @@ function DeliveryCardBlock({
                 </Button>
               </div>
               <ErrorBar error={reviewError} t={t} />
+            </div>
+          ) : null}
+
+          {showSaveToKnowledge ? (
+            <div
+              className="mt-3 space-y-1.5 border-t border-[var(--border-hairline)] pt-2.5"
+              data-testid={`delivery-knowledge-actions-${msg.messageId}`}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  loading={savingKnowledge}
+                  disabled={savingKnowledge}
+                  leftIcon={<BookMarked className="size-3.5" strokeWidth={1.9} />}
+                  data-testid={`delivery-save-knowledge-${msg.messageId}`}
+                  onClick={() => void handleSaveToKnowledge()}
+                >
+                  {t("projectDeliverySaveToKnowledge")}
+                </Button>
+                {savedKnowledge ? (
+                  <span
+                    role="status"
+                    data-testid={`delivery-saved-knowledge-${msg.messageId}`}
+                    className="text-[12px] font-medium text-[var(--status-success-fg)]"
+                  >
+                    {t("projectDeliverySavedToKnowledge")}
+                  </span>
+                ) : null}
+              </div>
+              <ErrorBar error={saveKnowledgeError} t={t} />
             </div>
           ) : null}
         </div>
@@ -568,17 +639,24 @@ function groupPositionAt(
 /**
  * Project space group chat timeline + composer (Hub Spec 014 Req 5, 6, 6A, 8 / Task 4.4).
  */
-export function ProjectChatView({
-  project,
-  client,
-  locale,
-  paused,
-  refreshSeq,
-  currentUserId = null,
-  onOpenProjectSpaces,
-  onChanged,
-  onMarkRead,
-}: ProjectChatViewProps) {
+export const ProjectChatView = forwardRef<ProjectChatViewHandle, ProjectChatViewProps>(
+  function ProjectChatView(
+    {
+      project,
+      client,
+      locale,
+      paused,
+      refreshSeq,
+      currentUserId = null,
+      inspectorOpen = false,
+      onOpenInspector,
+      onOpenProjectSpaces,
+      onDeliverySavedToKnowledge,
+      onChanged,
+      onMarkRead,
+    },
+    ref,
+  ) {
   const t = useEntT(locale);
   const [messages, setMessages] = useState<ProjectMessageView[]>([]);
   const [seats, setSeats] = useState<ProjectSeatView[]>([]);
@@ -986,6 +1064,42 @@ export function ProjectChatView({
     setMentionActiveIdx(0);
   };
 
+  useImperativeHandle(
+    ref,
+    () => ({
+      insertMention(target: ProjectMentionTarget, token: string) {
+        if (archived || paused) return;
+        const insertToken = `@${token} `;
+        setDraft((prev) => {
+          const needsSpace = prev.length > 0 && !/\s$/.test(prev);
+          return `${prev}${needsSpace ? " " : ""}${insertToken}`;
+        });
+        setSelectedMentions((prev) => {
+          const key =
+            target.kind === "seat" ? `seat:${target.seatId}` : `member:${target.memberId}`;
+          if (
+            prev.some(
+              (item) =>
+                (item.target.kind === "seat"
+                  ? `seat:${item.target.seatId}`
+                  : `member:${item.target.memberId}`) === key,
+            )
+          ) {
+            return prev;
+          }
+          return [...prev, { token, target }];
+        });
+        setMentionTriggerIndex(null);
+        setMentionQuery(null);
+        window.setTimeout(() => textareaRef.current?.focus(), 0);
+      },
+      refresh() {
+        void loadData({ mode: "refresh_tail" });
+      },
+    }),
+    [archived, paused, loadData],
+  );
+
   const canReviewDelivery = (msg: ProjectMessageView): boolean => {
     if (archived || paused) return false;
     // Never let the delivering party review its own delivery when we can tell
@@ -994,8 +1108,15 @@ export function ProjectChatView({
     // If the delivery card @-mentions one of my seats, I am the initiating owner
     if (msg.mentions.some((m) => m.kind === "seat" && mySeatIdSet.has(m.seatId))) return true;
     // Or if metadata explicitly identifies me as initiator
-    const initiatorId = readMetaString(msg.metadata, "initiatorMemberId", "senderMemberId");
+    const initiatorId = readMetaString(
+      msg.metadata,
+      "initiatorMemberId",
+      "initiator_member_id",
+      "senderMemberId",
+      "originInitiatorUserId",
+    );
     if (currentUserId && initiatorId && initiatorId === currentUserId) return true;
+    if (myMemberIds.size > 0 && initiatorId && myMemberIds.has(initiatorId)) return true;
     // If I own a seat in this project that isn't the sender seat, allow owner review (Hub enforces authority)
     return mySeatIdSet.size > 0;
   };
@@ -1194,11 +1315,16 @@ export function ProjectChatView({
           msg={msg}
           projectId={project.projectId}
           canReview={canReviewDelivery(msg)}
+          canSaveToKnowledge={canReviewDelivery(msg)}
           readOnly={archived || paused}
           client={client}
           t={t}
           onReviewed={() => {
             void loadData({ silent: true, mode: "refresh_tail" });
+            onChanged?.();
+          }}
+          onSavedToKnowledge={() => {
+            onDeliverySavedToKnowledge?.();
             onChanged?.();
           }}
         />
@@ -1291,59 +1417,44 @@ export function ProjectChatView({
       data-testid={`project-chat-view-${project.projectId}`}
       className="relative flex h-full min-h-0 flex-1 flex-col"
     >
-      {/* Floating glass capsule: the only place that declares this chat as a project space. */}
-      <div className="bs-side-chat-header" data-testid="project-chat-header">
-        <button
-          type="button"
-          data-testid="project-chat-capsule"
-          title={capsuleTitle}
-          aria-label={`${project.name} · ${t("projectTag")}`}
-          disabled={!onOpenProjectSpaces}
-          onClick={() => onOpenProjectSpaces?.(project.projectId)}
-          className="bs-side-chat-title-pill bs-glass-capsule cursor-pointer disabled:cursor-default"
-        >
-          <span
-            className="inline-flex size-[26px] shrink-0 items-center justify-center rounded-[8px]"
-            style={{
-              background: "var(--status-enterprise-bg)",
-              color: "var(--status-enterprise-fg)",
-            }}
-            aria-hidden="true"
-          >
-            <FolderKanban size={14} strokeWidth={1.9} />
-          </span>
-          <span className="min-w-0 truncate text-body-sm font-medium text-[var(--text-primary)]">
-            {project.name}
-          </span>
-          <Badge tone="enterprise" size="sm">
-            {t("projectTag")}
-          </Badge>
-        </button>
-
-        <div className="bs-side-chat-actions-pill bs-glass-capsule">
+      {/* Floating glass capsule: hidden while the right inspector is open, matching regular group chats. */}
+      {!inspectorOpen ? (
+        <div className="bs-side-chat-header" data-testid="project-chat-header">
           <button
             type="button"
-            aria-label={t("refresh")}
-            title={t("refresh")}
-            className="bs-side-chat-action-btn"
-            onClick={() => void loadData({ mode: "refresh_tail" })}
+            data-testid="project-chat-capsule"
+            title={capsuleTitle}
+            aria-label={`${project.name} · ${t("projectTag")}`}
+            aria-expanded={inspectorOpen}
+            disabled={!onOpenInspector && !onOpenProjectSpaces}
+            onClick={() => {
+              if (onOpenInspector) {
+                onOpenInspector();
+              } else {
+                onOpenProjectSpaces?.(project.projectId);
+              }
+            }}
+            className="bs-side-chat-title-pill bs-glass-capsule cursor-pointer disabled:cursor-default"
           >
-            {loading ? <Spinner size={13} /> : <RefreshCw size={14} strokeWidth={1.85} />}
-          </button>
-          {onOpenProjectSpaces ? (
-            <button
-              type="button"
-              aria-label={t("projectManageSpaces")}
-              title={t("projectManageSpaces")}
-              data-testid="project-manage-spaces-btn"
-              className="bs-side-chat-action-btn"
-              onClick={() => onOpenProjectSpaces(project.projectId)}
+            <span
+              className="inline-flex size-[26px] shrink-0 items-center justify-center rounded-[8px]"
+              style={{
+                background: "var(--status-enterprise-bg)",
+                color: "var(--status-enterprise-fg)",
+              }}
+              aria-hidden="true"
             >
-              <Settings2 size={14} strokeWidth={1.85} />
-            </button>
-          ) : null}
+              <FolderKanban size={14} strokeWidth={1.9} />
+            </span>
+            <span className="min-w-0 truncate text-body-sm font-medium text-[var(--text-primary)]">
+              {project.name}
+            </span>
+            <Badge tone="enterprise" size="sm">
+              {t("projectTag")}
+            </Badge>
+          </button>
         </div>
-      </div>
+      ) : null}
 
       {/* Message stream (full-bleed under the floating glass composer, same as regular chats) */}
       <div
@@ -1466,4 +1577,4 @@ export function ProjectChatView({
       </form>
     </div>
   );
-}
+});
