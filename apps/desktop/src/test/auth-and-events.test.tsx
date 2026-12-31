@@ -3252,4 +3252,131 @@ describe("Enterprise unassigned employee instance gate", () => {
     await screen.findByTestId("onboarding-flow", {}, { timeout: 5000 });
     expect(screen.getByText("创建第一个机器人")).toBeInTheDocument();
   });
+
+  it("displays live enterprise instance provisioning progress and auto-enters workspace once READY", async () => {
+    const enterpriseId = "ent-live-prov-1";
+    const userId = "u-prov-1";
+    const serverUrl = "https://hub.example.test";
+    const bridge = createFakeBridge({
+      readLastProfile: () => ({
+        mode: "live",
+        serverUrl,
+        connectToEnterprise: true,
+        spaceKind: "enterprise",
+        enterpriseId,
+        enterpriseName: "测试组织",
+        authMode: "required",
+        user: { id: userId, username: "jackson", displayName: "Jackson Zhang" },
+      }),
+      readAuthToken: vi.fn(async () => "prov-ent-token"),
+    });
+
+    let ready = false;
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => ({
+        mode: "required" as const,
+        serverKind: "enterprise_hub" as const,
+        space: {
+          spaceKind: "enterprise" as const,
+          enterpriseId,
+          enterpriseName: "测试组织",
+        },
+      })),
+      getEnterpriseInstanceProvisionStatus: vi.fn(async () => {
+        if (!ready) {
+          return {
+            state: "PROVISIONING",
+            bound: false,
+            canAutoProvision: true,
+            task: {
+              taskId: "tsk-prov-live-1",
+              status: "RUNNING",
+              title: "自动创建工作实例 · Jackson Zhang",
+              targetLabel: "研发 / 研发",
+              stage: "provisioning",
+              progressPercent: 50,
+              progressSummary: "正在实例目录「研发」对应的计算节点下发容器并等待就绪…",
+              logs: [
+                {
+                  at: "2026-12-31T01:30:00Z",
+                  level: "info",
+                  stage: "prepare",
+                  message: "已准备独立数据库与共享 SMB 存储卷",
+                },
+                {
+                  at: "2026-12-31T01:30:05Z",
+                  level: "info",
+                  stage: "provisioning",
+                  message: "正在 K3s 集群启动 Worker 与云电脑 Pod",
+                },
+              ],
+            },
+          };
+        }
+        return {
+          state: "READY",
+          bound: true,
+          canAutoProvision: false,
+          task: null,
+        };
+      }),
+      getClientBootstrap: vi.fn(async () => ({
+        cursor: "1",
+        workspace: { userId, username: "jackson", locationEnabled: false },
+        bots: [],
+        channels: [],
+        latestMessages: [],
+        activeRuns: [],
+        channelRounds: [],
+        subagents: [],
+        runtime: {},
+        capabilities: { instance: [], modelSettingsHidden: true },
+        spaceContext: {
+          spaceType: "enterprise" as const,
+          serverKind: "enterprise" as const,
+          enterpriseId,
+          enterpriseName: "测试组织",
+          instanceId: "inst-prov-ready-1",
+          policyState: "active" as const,
+        },
+      })),
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      listOutcomes: vi.fn(async () => []),
+      getSettingsWorkspace: vi.fn(async () => null),
+      signOut: vi.fn(async () => {}),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="css-fallback"
+              desktopHost
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    const gate = await screen.findByTestId("enterprise-instance-provisioning-gate");
+    expect(gate).toHaveTextContent("正在为您创建企业工作实例");
+    expect(gate).toHaveTextContent("50%");
+    expect(gate).toHaveTextContent("正在 K3s 集群启动 Worker 与云电脑 Pod");
+
+    // Flip Hub status to READY and click refresh (or let polling pick it up)
+    ready = true;
+    fireEvent.click(screen.getByRole("button", { name: "刷新进度" }));
+
+    await screen.findByTestId("onboarding-flow", {}, { timeout: 5000 });
+    expect(screen.getByText("创建第一个机器人")).toBeInTheDocument();
+  });
 });

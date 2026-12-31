@@ -425,6 +425,16 @@ export const ZH_CN = {
   enterpriseCheckAgainBtn: "重新检查",
   enterpriseInstanceUnassignedOrg: "当前企业",
   enterpriseInstanceUnassignedAccount: "已登录账号",
+  enterpriseProvisioningTitle: "正在为您创建企业工作实例",
+  enterpriseProvisioningFailedTitle: "企业工作实例创建失败",
+  enterpriseProvisioningDesc:
+    "系统已命中您的企业交付组，正在自动分配独立数据库、共享存储与专属计算容器，完成后将自动进入工作区。",
+  enterpriseProvisioningFailedDesc:
+    "自动创建企业工作实例时遇到异常，您可以点击下方按钮重试或联系企业管理员查看全局任务中心日志。",
+  enterpriseProvisioningStageLabel: "当前进展",
+  enterpriseProvisioningLogsTitle: "实时创建动态",
+  enterpriseProvisioningRefreshBtn: "刷新进度",
+  enterpriseProvisioningRetryBtn: "重试创建",
   enterpriseSimulateDisconnect: "模拟 Hub 断连",
   enterpriseRestoreConnect: "恢复 Hub 连接",
   enterpriseModelHiddenNotice: "企业空间由 Hub 统一治理模型与密钥：全部模型服务商与自定义模型入口已彻底隐藏，仅展示本人只读 Token 用量。",

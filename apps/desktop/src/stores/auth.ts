@@ -10,7 +10,12 @@ import {
   type ReactNode,
 } from "react";
 import type { DemoWorkspaceApi } from "../lib/demo-adapter";
-import { BotSeatApiError, HttpWorkspaceApi, type WorkspaceApi } from "../lib/api-client";
+import {
+  BotSeatApiError,
+  HttpWorkspaceApi,
+  type EnterpriseInstanceProvisionStatus,
+  type WorkspaceApi,
+} from "../lib/api-client";
 import {
   buildAuthScope,
   hostBridge,
@@ -111,6 +116,7 @@ export type AuthPhase =
   | "credentials"
   | "setup"
   | "enterprise_paused_offline"
+  | "enterprise_instance_provisioning"
   | "enterprise_instance_unassigned"
   | "authenticated";
 
@@ -132,6 +138,7 @@ export interface AuthContextValue {
   probedConfig: AuthConfigResponse | null;
   probedServerUrl: string;
   pendingUser: UserSummary | null;
+  provisionStatus: EnterpriseInstanceProvisionStatus | null;
   errorCode: string | null;
   errorMessage: string | null;
   busy: boolean;
@@ -142,6 +149,7 @@ export interface AuthContextValue {
   demoModeAvailable: boolean;
   probeServer: (serverUrl: string, expectedSpace?: SpaceKind) => Promise<void>;
   retryRestore: () => Promise<void>;
+  refreshProvisionStatus: (autoStart?: boolean) => Promise<void>;
   signIn: (username: string, password: string, setupCode?: string) => Promise<void>;
   enterDemoMode: (spaceKind: SpaceKind) => Promise<void>;
   signOut: () => Promise<void>;
@@ -175,7 +183,16 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
   const [probedConfig, setProbedConfig] = useState<AuthConfigResponse | null>(null);
   const [probedServerUrl, setProbedServerUrl] = useState<string>("");
   const [pendingUser, setPendingUser] = useState<UserSummary | null>(null);
+  const [provisionStatus, setProvisionStatus] = useState<EnterpriseInstanceProvisionStatus | null>(
+    null,
+  );
   const [errorCode, setErrorCode] = useState<string | null>(null);
+  const provisionContextRef = useRef<{
+    serverUrl: string;
+    config: AuthConfigResponse;
+    token: string;
+    user: UserSummary | null;
+  } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [enterprisePaused, setEnterprisePaused] = useState(false);
@@ -207,6 +224,69 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       return { id: workspace.userId, username: workspace.username };
     },
     [makeLiveApi],
+  );
+
+  const checkEnterpriseProvisioning = useCallback(
+    async (params: {
+      serverUrl: string;
+      config: AuthConfigResponse;
+      token: string;
+      user: UserSummary | null;
+      autoStart: boolean;
+      gen: number;
+    }): Promise<"ready" | "handled"> => {
+      const { serverUrl, config, token, user, autoStart, gen } = params;
+      if (config.space.spaceKind !== "enterprise") return "ready";
+      const liveApi = makeLiveApi(serverUrl, () => {}, token);
+      if (!liveApi.getEnterpriseInstanceProvisionStatus) return "ready";
+
+      const status = await liveApi.getEnterpriseInstanceProvisionStatus(autoStart);
+      if (gen !== authGenRef.current) return "handled";
+      if (!status || status.state === "READY" || status.bound) {
+        provisionContextRef.current = null;
+        setProvisionStatus(null);
+        return "ready";
+      }
+
+      const pendingProfile: SavedConnectionProfile = {
+        serverUrl,
+        connectToEnterprise: true,
+        spaceKind: "enterprise",
+        enterpriseId: config.space.enterpriseId ?? null,
+        enterpriseName: config.space.enterpriseName ?? null,
+        mode: "live",
+        authMode: config.mode,
+        user,
+      };
+      if (!bridge.isHostedWeb) setSavedSpaces(rememberSpace(pendingProfile));
+      bridge.writeLastProfile(pendingProfile);
+      setProbedConfig(config);
+      setProbedServerUrl(serverUrl);
+      setEnterprisePaused(false);
+      setPendingUser(user);
+      setSession(null);
+      sessionRef.current = null;
+      if (bridge.isDesktop) {
+        void bridge.stopHostBridge?.().catch(() => {});
+      }
+
+      if (status.state === "PROVISIONING" || status.state === "FAILED") {
+        provisionContextRef.current = { serverUrl, config, token, user };
+        setProvisionStatus(status);
+        setErrorCode(status.state === "FAILED" ? "instance_provision_failed" : null);
+        setErrorMessage(status.errorMessage ?? status.task?.errorMessage ?? null);
+        setPhase("enterprise_instance_provisioning");
+        return "handled";
+      }
+
+      provisionContextRef.current = null;
+      setProvisionStatus(null);
+      setErrorCode("employee_instance_unassigned");
+      setErrorMessage(null);
+      setPhase("enterprise_instance_unassigned");
+      return "handled";
+    },
+    [bridge, makeLiveApi],
   );
 
   const readStoredSessionToken = useCallback(
@@ -459,6 +539,15 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
 
         if (storedToken) {
           try {
+            const provOutcome = await checkEnterpriseProvisioning({
+              serverUrl: resolvedUrl,
+              config,
+              token: storedToken,
+              user: null,
+              autoStart: true,
+              gen,
+            });
+            if (gen !== authGenRef.current || provOutcome === "handled") return;
             const user = await verifySession(resolvedUrl, storedToken);
             if (gen !== authGenRef.current) return;
             await activateAuthenticatedSession({
@@ -643,6 +732,15 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           }
 
           try {
+            const provOutcome = await checkEnterpriseProvisioning({
+              serverUrl: resolvedUrl,
+              config,
+              token: stored.token,
+              user: saved.user ?? null,
+              autoStart: true,
+              gen,
+            });
+            if (gen !== authGenRef.current || provOutcome === "handled") return;
             const user = await verifySession(resolvedUrl, stored.token);
             if (gen !== authGenRef.current) return;
             await activateAuthenticatedSession({
@@ -855,6 +953,15 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
 
         if (probedConfig.space.spaceKind === "enterprise") {
           try {
+            const provOutcome = await checkEnterpriseProvisioning({
+              serverUrl: probedServerUrl,
+              config: { ...probedConfig, ownerSetup: undefined },
+              token: res.token,
+              user: res.user,
+              autoStart: true,
+              gen,
+            });
+            if (gen !== authGenRef.current || provOutcome === "handled") return;
             await verifySession(probedServerUrl, res.token);
             if (gen !== authGenRef.current) return;
           } catch (verifyErr) {
@@ -1114,9 +1221,44 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         if (!stored.token) return "expired";
         token = stored.token;
         try {
+          if (spaceKind === "enterprise") {
+            const provOutcome = await checkEnterpriseProvisioning({
+              serverUrl,
+              config,
+              token,
+              user: null,
+              autoStart: true,
+              gen,
+            });
+            if (gen !== authGenRef.current || provOutcome === "handled") return;
+          }
           user = await verifySession(serverUrl, token);
         } catch (err) {
           if (gen !== authGenRef.current) return;
+          if (spaceKind === "enterprise" && isEmployeeInstanceUnassignedError(err)) {
+            const pendingProfile: SavedConnectionProfile = {
+              serverUrl,
+              connectToEnterprise: true,
+              spaceKind: "enterprise",
+              enterpriseId: config.space.enterpriseId ?? null,
+              enterpriseName: config.space.enterpriseName ?? null,
+              mode: "live",
+              authMode: config.mode,
+              user: null,
+            };
+            if (!bridge.isHostedWeb) setSavedSpaces(rememberSpace(pendingProfile));
+            bridge.writeLastProfile(pendingProfile);
+            setProbedConfig(config);
+            setProbedServerUrl(serverUrl);
+            setPendingUser(null);
+            setEnterprisePaused(false);
+            setSession(null);
+            sessionRef.current = null;
+            setErrorCode("employee_instance_unassigned");
+            setErrorMessage(err instanceof Error ? err.message : null);
+            setPhase("enterprise_instance_unassigned");
+            return;
+          }
           if (!isAuthRejectionError(err)) return "failed";
           await clearStoredScopes([stored.scope]);
           return "expired";
@@ -1156,6 +1298,8 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
   const switchServer = useCallback(() => {
     authGenRef.current += 1;
     sessionRef.current = null;
+    provisionContextRef.current = null;
+    setProvisionStatus(null);
     setPendingUser(null);
     setEnterprisePaused(false);
     setSession(null);
@@ -1278,6 +1422,118 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     };
   }, [bridge.isHostedWeb, phase, probedConfig, retryRestore]);
 
+  const refreshProvisionStatus = useCallback(
+    async (autoStart = false) => {
+      const ctx = provisionContextRef.current;
+      if (!ctx) {
+        await retryRestore();
+        return;
+      }
+      const gen = authGenRef.current;
+      setBusy(true);
+      try {
+        const liveApi = makeLiveApi(ctx.serverUrl, () => {}, ctx.token);
+        if (!liveApi.getEnterpriseInstanceProvisionStatus) {
+          await retryRestore();
+          return;
+        }
+        const status = await liveApi.getEnterpriseInstanceProvisionStatus(autoStart);
+        if (gen !== authGenRef.current) return;
+        if (!status || status.state === "READY" || status.bound) {
+          provisionContextRef.current = null;
+          setProvisionStatus(null);
+          const verifiedUser = await verifySession(ctx.serverUrl, ctx.token);
+          if (gen !== authGenRef.current) return;
+          await activateAuthenticatedSession({
+            mode: "live",
+            serverUrl: ctx.serverUrl,
+            config: ctx.config,
+            token: ctx.token,
+            user: verifiedUser,
+            persistToken: false,
+          });
+          return;
+        }
+        if (status.state === "PROVISIONING" || status.state === "FAILED") {
+          setProvisionStatus(status);
+          setErrorCode(status.state === "FAILED" ? "instance_provision_failed" : null);
+          setErrorMessage(status.errorMessage ?? status.task?.errorMessage ?? null);
+          setPhase("enterprise_instance_provisioning");
+          return;
+        }
+        provisionContextRef.current = null;
+        setProvisionStatus(null);
+        setErrorCode("employee_instance_unassigned");
+        setPhase("enterprise_instance_unassigned");
+      } catch (err) {
+        if (gen !== authGenRef.current) return;
+        if (isAuthRejectionError(err)) {
+          provisionContextRef.current = null;
+          setProvisionStatus(null);
+          setPhase("credentials");
+        }
+      } finally {
+        if (gen === authGenRef.current) setBusy(false);
+      }
+    },
+    [activateAuthenticatedSession, makeLiveApi, retryRestore, verifySession],
+  );
+
+  // Auto-poll Hub live provisioning status every 1.5s while instance is being created
+  useEffect(() => {
+    if (phase !== "enterprise_instance_provisioning") return;
+    if (provisionStatus?.state !== "PROVISIONING") return;
+    const ctx = provisionContextRef.current;
+    if (!ctx) return;
+
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (cancelled) return;
+      const liveApi = makeLiveApi(ctx.serverUrl, () => {}, ctx.token);
+      if (!liveApi.getEnterpriseInstanceProvisionStatus) return;
+      void liveApi
+        .getEnterpriseInstanceProvisionStatus(false)
+        .then(async (status) => {
+          if (cancelled) return;
+          if (!status || status.state === "READY" || status.bound) {
+            provisionContextRef.current = null;
+            setProvisionStatus(null);
+            try {
+              const verifiedUser = await verifySession(ctx.serverUrl, ctx.token);
+              if (cancelled) return;
+              await activateAuthenticatedSession({
+                mode: "live",
+                serverUrl: ctx.serverUrl,
+                config: ctx.config,
+                token: ctx.token,
+                user: verifiedUser,
+                persistToken: false,
+              });
+            } catch {
+              // Next tick or manual refresh can retry verification
+            }
+            return;
+          }
+          if (status.state === "PROVISIONING" || status.state === "FAILED") {
+            setProvisionStatus(status);
+            setErrorCode(status.state === "FAILED" ? "instance_provision_failed" : null);
+            setErrorMessage(status.errorMessage ?? status.task?.errorMessage ?? null);
+            return;
+          }
+          provisionContextRef.current = null;
+          setProvisionStatus(null);
+          setErrorCode("employee_instance_unassigned");
+          setPhase("enterprise_instance_unassigned");
+        })
+        .catch(() => {});
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activateAuthenticatedSession, makeLiveApi, phase, provisionStatus?.state, verifySession]);
+
   const value = useMemo<AuthContextValue>(
     () => ({
       phase,
@@ -1285,6 +1541,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       probedConfig,
       probedServerUrl,
       pendingUser,
+      provisionStatus,
       errorCode,
       errorMessage,
       busy,
@@ -1295,6 +1552,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       demoModeAvailable,
       probeServer,
       retryRestore,
+      refreshProvisionStatus,
       signIn,
       enterDemoMode,
       signOut,
@@ -1314,6 +1572,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       probedConfig,
       probedServerUrl,
       pendingUser,
+      provisionStatus,
       errorCode,
       errorMessage,
       busy,
@@ -1323,6 +1582,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       demoModeAvailable,
       probeServer,
       retryRestore,
+      refreshProvisionStatus,
       signIn,
       enterDemoMode,
       signOut,

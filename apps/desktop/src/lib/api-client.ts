@@ -857,6 +857,36 @@ export interface AccountPreferences {
   streamBotReplies: boolean;
 }
 
+export interface EnterpriseInstanceProvisionTaskLog {
+  at: string;
+  level: string;
+  stage: string;
+  message: string;
+}
+
+export interface EnterpriseInstanceProvisionTask {
+  taskId: string;
+  status: string;
+  title: string;
+  targetLabel?: string;
+  stage: string;
+  progressPercent: number;
+  progressSummary: string;
+  resultSummary?: string | null;
+  errorMessage?: string | null;
+  logs?: EnterpriseInstanceProvisionTaskLog[];
+  startedAt?: string;
+  updatedAt?: string;
+}
+
+export interface EnterpriseInstanceProvisionStatus {
+  state: "READY" | "PROVISIONING" | "FAILED" | "UNASSIGNED" | string;
+  bound: boolean;
+  canAutoProvision: boolean;
+  task?: EnterpriseInstanceProvisionTask | null;
+  errorMessage?: string | null;
+}
+
 export interface WorkspaceApi {
   getAccountPreferences?(): Promise<AccountPreferences>;
   patchAccountPreferences?(patch: Partial<AccountPreferences>): Promise<AccountPreferences>;
@@ -873,6 +903,9 @@ export interface WorkspaceApi {
   requestRaw?(path: string, init?: RequestInit): Promise<Response>;
   // Spec 004 core endpoints
   getAuthConfig(): Promise<AuthConfigResponse>;
+  getEnterpriseInstanceProvisionStatus?(
+    autoStart?: boolean,
+  ): Promise<EnterpriseInstanceProvisionStatus | null>;
   login(username: string, password: string, action?: "login" | "setup", setupCode?: string): Promise<LoginResponse>;
   signOut(): Promise<void>;
   getClientBootstrap(): Promise<ClientBootstrapSnapshot>;
@@ -1803,6 +1836,23 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async getAuthConfig(): Promise<AuthConfigResponse> {
     return this.request<AuthConfigResponse>("/api/auth/config", { method: "GET" }, false);
+  }
+
+  async getEnterpriseInstanceProvisionStatus(
+    autoStart = false,
+  ): Promise<EnterpriseInstanceProvisionStatus | null> {
+    try {
+      const qs = autoStart ? "?autoStart=true" : "";
+      return await this.request<EnterpriseInstanceProvisionStatus>(
+        `/api/v1/me/instance/provision-status${qs}`,
+        { method: "GET", cache: "no-store" },
+      );
+    } catch (err) {
+      if (err instanceof BotSeatApiError && (err.status === 404 || err.status === 405)) {
+        return null;
+      }
+      throw err;
+    }
   }
 
   async login(
