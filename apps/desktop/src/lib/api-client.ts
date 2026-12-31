@@ -953,6 +953,7 @@ export interface WorkspaceApi {
       clientId?: string;
       attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>;
       replyPreview?: ReplyQuoteSnapshot | null;
+      delegationRecipientId?: string;
     },
   ): Promise<ChatMessage>;
   toggleMessageReaction?(messageId: string, emoji: string): Promise<ChatMessage>;
@@ -2249,10 +2250,12 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       clientId?: string;
       attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>;
       replyPreview?: ReplyQuoteSnapshot | null;
+      delegationRecipientId?: string;
     },
   ): Promise<ChatMessage> {
     const metadata: Record<string, unknown> = {};
     if (isHostedWebMode()) metadata.clientPlatform = "web";
+    if (options?.delegationRecipientId) metadata.delegationRecipientId = options.delegationRecipientId;
     if (replyToId) {
       metadata.replyToMessageId = replyToId;
       if (options?.replyPreview) {

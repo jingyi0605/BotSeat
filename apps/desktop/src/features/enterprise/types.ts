@@ -72,6 +72,7 @@ export interface DelegationView {
   originInitiatorUserId: string;
   parentDelegationId: string | null;
   executorBotId: string | null;
+  executorTaskId?: string | null;
   decisionReason: string | null;
   narrowedScope: ScopeView | null;
   progress: DeliveryView | null;
@@ -83,7 +84,10 @@ export interface DelegationView {
   updatedAt: string;
 }
 
+export type InstanceStatus = "online" | "working" | "offline";
+
 export interface DirectoryMember {
+  instanceStatus: InstanceStatus;
   userId: string;
   displayName: string;
   memberType: string;
@@ -251,7 +255,7 @@ export interface CreateDelegationInput {
   title: string;
   instructions: string;
   riskLevel: "low" | "medium" | "high";
-  scopeCeiling?: { projectId?: string; allowedResources: string[]; maxForwardDepth: number };
+  scopeCeiling?: { projectId?: string; allowedResources: string[] };
   idempotencyKey: string;
 }
 
@@ -302,4 +306,47 @@ export interface PreflightInput {
   projectId?: string;
   executionEnvironmentId?: string;
   authorizedPlugins?: string[];
+}
+
+export type ProjectOperation = "message" | "assign" | "receive" | "deliver" | "review";
+
+export interface ProjectScope {
+  purpose: string;
+  peers: string[];
+  resources: string[];
+  operations: ProjectOperation[];
+  expiresAt: string;
+}
+
+export interface ProjectSeat {
+  seatId: string;
+  displayName: string;
+  botName: string | null;
+  mine: boolean;
+  version: number;
+  status: "PENDING_AUTHORIZATION" | "AUTHORIZED" | "EXPIRED" | "REVOKED";
+  scope?: Partial<ProjectScope> | null;
+}
+
+export interface ProjectWorkspace {
+  projectId: string;
+  name: string;
+  description: string;
+  participating: boolean;
+  status: "ACTIVE" | "ARCHIVED";
+  seats: ProjectSeat[];
+}
+
+export interface ProjectMessage {
+  messageId: string;
+  sender: string;
+  senderType: "bot" | "system" | "user";
+  content: string;
+  createdAt: string;
+  status: DelegationStatus | null;
+  type: "text" | "task_card" | "delivery_card";
+  delegationId?: string;
+  version?: number;
+  summary?: string;
+  canReview?: boolean;
 }

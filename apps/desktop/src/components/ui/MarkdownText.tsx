@@ -1,6 +1,10 @@
-import { Fragment, memo, useState, type ReactNode } from "react";
+import { createContext, Fragment, memo, useContext, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
 import { cn } from "../../lib/cn";
+
+// Decorate plain text inside Markdown without rewriting links, code, math or the source.
+type TextDecorator = (text: string) => ReactNode;
+export const MarkdownTextDecorator = createContext<TextDecorator | undefined>(undefined);
 
 export interface MarkdownTextProps {
   content: string;
@@ -247,10 +251,11 @@ function pushText(
   offset: number,
   keyPrefix: string,
   animate: boolean,
+  decorate?: TextDecorator,
 ): void {
   if (!text) return;
   if (!animate) {
-    nodes.push(text);
+    nodes.push(decorate ? <Fragment key={keyPrefix + "-t" + offset}>{decorate(text)}</Fragment> : text);
     return;
   }
   for (const match of text.matchAll(STREAM_TOKEN_RE)) {
@@ -276,6 +281,7 @@ function renderInline(
   keyPrefix: string,
   renderInlineMath?: (tex: string, key: string) => ReactNode,
   animate = false,
+  decorate?: TextDecorator,
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   // Order matters: inline code first, then inline math, links, bold, strike, italic (*text* or _text_)
@@ -289,7 +295,7 @@ function renderInline(
 
   while ((match = tokenRe.exec(text)) !== null) {
     if (match.index > lastIndex) {
-      pushText(nodes, text.slice(lastIndex, match.index), lastIndex, keyPrefix, animate);
+      pushText(nodes, text.slice(lastIndex, match.index), lastIndex, keyPrefix, animate, decorate);
     }
 
     const key = `${keyPrefix}-${idx++}`;
@@ -352,20 +358,20 @@ function renderInline(
         const inner = boldStarInner ?? boldUnderInner ?? "";
         nodes.push(
           <strong key={key} className="font-semibold text-[var(--text-primary)]">
-            {renderInline(inner, `${key}-b`, renderInlineMath, animate)}
+            {renderInline(inner, `${key}-b`, renderInlineMath, animate, decorate)}
           </strong>,
         );
       } else if (strikeMatch) {
         nodes.push(
           <del key={key} className="line-through text-[var(--text-tertiary)]">
-            {renderInline(strikeInner, `${key}-s`, renderInlineMath, animate)}
+            {renderInline(strikeInner, `${key}-s`, renderInlineMath, animate, decorate)}
           </del>,
         );
       } else if (italicStar || italicUnder) {
         const inner = italicStarInner ?? italicUnderInner ?? "";
         nodes.push(
           <em key={key} className="italic">
-            {renderInline(inner, `${key}-i`, renderInlineMath, animate)}
+            {renderInline(inner, `${key}-i`, renderInlineMath, animate, decorate)}
           </em>,
         );
       }
@@ -375,7 +381,7 @@ function renderInline(
   }
 
   if (lastIndex < text.length) {
-    pushText(nodes, text.slice(lastIndex), lastIndex, keyPrefix, animate);
+    pushText(nodes, text.slice(lastIndex), lastIndex, keyPrefix, animate, decorate);
   }
 
   return nodes;
@@ -454,6 +460,9 @@ const MarkdownBlockView = memo(
     renderInlineMath,
     animate,
   }: MarkdownBlockViewProps) {
+    const decorate = useContext(MarkdownTextDecorator);
+    const inline = (text: string, prefix: string) =>
+      renderInline(text, prefix, renderInlineMath, animate, decorate);
     if (block.type === "heading") {
       const headingClass =
         block.level === 1
@@ -465,7 +474,7 @@ const MarkdownBlockView = memo(
               : "text-body-sm font-semibold pt-0.5";
       return (
         <div role="heading" aria-level={block.level} className={headingClass}>
-          {renderInline(block.text, key, renderInlineMath, animate)}
+          {inline(block.text, key)}
         </div>
       );
     }
@@ -498,7 +507,7 @@ const MarkdownBlockView = memo(
         <blockquote className="pl-3.5 border-l-2 border-[var(--border-strong)] text-[var(--text-secondary)] space-y-1">
           {block.lines.map((line, li) => (
             <p key={`${key}-q-${li}`}>
-              {renderInline(line, `${key}-q-${li}`, renderInlineMath, animate)}
+              {inline(line, `${key}-q-${li}`)}
             </p>
           ))}
         </blockquote>
@@ -527,7 +536,7 @@ const MarkdownBlockView = memo(
                   {item.checked && <Check className="w-2.5 h-2.5" strokeWidth={2.5} />}
                 </span>
               )}
-              <span>{renderInline(item.text, `${key}-ul-${ii}`, renderInlineMath, animate)}</span>
+              <span>{inline(item.text, `${key}-ul-${ii}`)}</span>
             </li>
           ))}
         </ul>
@@ -542,7 +551,7 @@ const MarkdownBlockView = memo(
         >
           {block.items.map((item, ii) => (
             <li key={`${key}-oli-${ii}`}>
-              {renderInline(item, `${key}-ol-${ii}`, renderInlineMath, animate)}
+              {inline(item, `${key}-ol-${ii}`)}
             </li>
           ))}
         </ol>
@@ -566,7 +575,7 @@ const MarkdownBlockView = memo(
                     className="px-3 py-2 font-medium text-[var(--text-secondary)]"
                     style={{ textAlign: block.aligns[hi] ?? "left" }}
                   >
-                    {renderInline(header, `${key}-th-${hi}`, renderInlineMath, animate)}
+                    {inline(header, `${key}-th-${hi}`)}
                   </th>
                 ))}
               </tr>
@@ -580,7 +589,7 @@ const MarkdownBlockView = memo(
                       className="px-3 py-2 text-[var(--text-primary)]"
                       style={{ textAlign: block.aligns[ci] ?? "left" }}
                     >
-                      {renderInline(row[ci] ?? "", `${key}-td-${ri}-${ci}`, renderInlineMath, animate)}
+                      {inline(row[ci] ?? "", `${key}-td-${ri}-${ci}`)}
                     </td>
                   ))}
                 </tr>
@@ -596,7 +605,7 @@ const MarkdownBlockView = memo(
         {block.lines.map((line, li) => (
           <Fragment key={`${key}-p-${li}`}>
             {li > 0 && <br />}
-            {renderInline(line, `${key}-p-${li}`, renderInlineMath, animate)}
+            {inline(line, `${key}-p-${li}`)}
           </Fragment>
         ))}
       </p>

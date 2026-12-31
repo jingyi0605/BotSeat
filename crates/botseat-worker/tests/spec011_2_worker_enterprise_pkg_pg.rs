@@ -91,6 +91,73 @@ async fn isolated_pg_pool() -> PgPool {
 }
 
 #[tokio::test]
+async fn worker_enterprise_presence_only_reports_live_owned_leases() {
+    use axum::{Json, Router, http::HeaderMap, routing::post};
+    use botseat_worker::enterprise::{EnterpriseSyncConfig, report_instance_presence};
+    let pool = isolated_pg_pool().await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = EnterpriseSyncConfig {
+        hub_url: format!("http://{}", listener.local_addr().unwrap()),
+        enterprise_id: "org".into(),
+        owner_user_id: Some("owner".into()),
+        instance_id: Some("instance".into()),
+        hub_instance_token: Some("test".into()),
+    };
+    let app = Router::new().route(
+        "/api/v1/internal/instances/presence",
+        post(
+            move |headers: HeaderMap, Json(payload): Json<serde_json::Value>| async move {
+                tx.send((headers, payload)).await.unwrap();
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let check =
+        async |working: bool,
+               rx: &mut tokio::sync::mpsc::Receiver<(HeaderMap, serde_json::Value)>| {
+            report_instance_presence(&pool, &cfg).await.unwrap();
+            let (headers, body) = rx.recv().await.unwrap();
+            assert_eq!(headers["x-hub-internal-token"], "test");
+            assert_eq!(headers["x-botseat-enterprise-id"], "org");
+            assert_eq!(headers["x-botseat-member-id"], "owner");
+            assert_eq!(headers["x-botseat-instance-id"], "instance");
+            assert_eq!(body, json!({"working":working}));
+        };
+    sqlx::query("INSERT INTO users(id) VALUES ('owner'),('other')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let bot = Uuid::new_v4();
+    sqlx::query("INSERT INTO bots(id,owner_user_id,name,status,onboarding_status,space_type,enterprise_lifecycle,environment_mode)
+        VALUES ($1,'owner','Writer','active','ready','enterprise','active','default_shared')")
+        .bind(bot).execute(&pool).await.unwrap();
+    check(false, &mut rx).await;
+    sqlx::query("INSERT INTO bot_run_leases(bot_id,scope,run_id,lease_token,owner_worker_id,expires_at)
+        VALUES($1,'foreground',gen_random_uuid(),gen_random_uuid(),'worker',NOW()+interval '1 minute')")
+        .bind(bot).execute(&pool).await.unwrap();
+    check(true, &mut rx).await;
+    sqlx::query("UPDATE bots SET owner_user_id='other' WHERE id=$1")
+        .bind(bot)
+        .execute(&pool)
+        .await
+        .unwrap();
+    check(false, &mut rx).await;
+    sqlx::query("UPDATE bots SET owner_user_id='owner' WHERE id=$1")
+        .bind(bot)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE bot_run_leases SET expires_at=NOW() WHERE bot_id=$1")
+        .bind(bot)
+        .execute(&pool)
+        .await
+        .unwrap();
+    check(false, &mut rx).await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn worker_enterprise_bridge_runs_verified_enterprise_custom_and_blocks_unverified_stdio() {
     let pool = isolated_pg_pool().await;
     let owner_id = "worker-ent-owner-0112".to_owned();

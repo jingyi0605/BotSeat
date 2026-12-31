@@ -33,7 +33,32 @@ export type ChatDraftAttachmentMeta =
       sourceLabel?: string;
     };
 
+export interface DraftColleague {
+  userId: string;
+  displayName: string;
+  description: string;
+}
+
+export function canStartColleague(textBeforeHash: string): boolean {
+  return !textBeforeHash || /[\s\p{Script=Han}，。！？、（(：]$/u.test(textBeforeHash);
+}
+
+// An edited or removed name must never silently keep the previous recipient ID.
+export function intactColleague(text: string, value: unknown): DraftColleague | undefined {
+  const entry = value as Partial<DraftColleague> | null;
+  if (!entry || typeof entry.userId !== "string" || !entry.userId ||
+      typeof entry.displayName !== "string" || !entry.displayName ||
+      typeof entry.description !== "string") return;
+  const token = "#" + entry.displayName;
+  const start = text.indexOf(token);
+  if (start < 0 || !canStartColleague(text.slice(0, start)) || text.indexOf(token, start + 1) >= 0) return;
+  const after = text.slice(start + token.length);
+  if (after && !/^[\s\p{P}]/u.test(after)) return;
+  return { userId: entry.userId, displayName: entry.displayName, description: entry.description };
+}
+
 export interface ChatDraftRecord {
+  colleague?: DraftColleague;
   text: string;
   replyTo?: ChatDraftReply | null;
   attachments?: ChatDraftAttachmentMeta[];
@@ -182,6 +207,7 @@ function normalizeDraftRecord(raw: unknown): ChatDraftRecord | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const text = typeof obj.text === "string" ? obj.text : "";
+  const colleague = intactColleague(text, obj.colleague);
   const replyTo = toChatDraftReply(obj.replyTo as ChatDraftReply | null | undefined);
   const attachments = Array.isArray(obj.attachments)
     ? obj.attachments
@@ -193,6 +219,7 @@ function normalizeDraftRecord(raw: unknown): ChatDraftRecord | null {
     typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0;
   return {
     text,
+    ...(colleague && { colleague }),
     ...(replyTo ? { replyTo } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
     updatedAt,
@@ -379,13 +406,16 @@ export function readChatDraft(authScope: string, draftKey: string | null): ChatD
 export function writeChatDraft(
   authScope: string,
   draftKey: string | null,
-  draft: { text: string; replyTo?: ChatMessage | ChatDraftReply | null },
+  draft: { text: string; replyTo?: ChatMessage | ChatDraftReply | null; colleague?: DraftColleague | null },
   options?: { bridge?: HostBridge; immediate?: boolean },
 ): void {
   if (!authScope || !draftKey) return;
   const nextReply = toChatDraftReply(draft.replyTo);
   const currentMap = readScopeMap(authScope);
   const existingAttachments = currentMap[draftKey]?.attachments ?? [];
+  // A rich-text edit explicitly clears the ID when the atom was replaced by plain text.
+  const colleague = intactColleague(draft.text,
+    draft.colleague === undefined ? currentMap[draftKey]?.colleague : draft.colleague);
   const nextMap: ChatDraftMap = { ...currentMap };
 
   if (!draft.text && !nextReply && existingAttachments.length === 0) {
@@ -394,6 +424,7 @@ export function writeChatDraft(
   } else {
     nextMap[draftKey] = {
       text: draft.text,
+      ...(colleague && { colleague }),
       ...(nextReply ? { replyTo: nextReply } : {}),
       ...(existingAttachments.length > 0 ? { attachments: existingAttachments } : {}),
       updatedAt: Date.now(),
@@ -547,6 +578,7 @@ export function writeChatDraftAttachments(
   } else {
     nextMap[draftKey] = {
       text,
+      ...(existingRecord?.colleague && { colleague: existingRecord.colleague }),
       ...(replyTo ? { replyTo } : {}),
       ...(nextMeta.length > 0 ? { attachments: nextMeta } : {}),
       updatedAt: Date.now(),

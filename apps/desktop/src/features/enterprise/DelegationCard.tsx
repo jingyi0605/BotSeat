@@ -1,6 +1,8 @@
-import { useState } from "react";
-import { ChevronDown, ChevronRight, Forward, Plus, Trash2 } from "lucide-react";
+import { useState, type RefObject } from "react";
+import { ChevronDown, ChevronRight, Forward, Trash2 } from "lucide-react";
 import { Badge, Button, Card, Input, Select, Switch, Textarea } from "../../components/ui";
+import type { DraftColleague } from "../../lib/chat-drafts";
+import { ColleagueTag, colleagueSelectOptions } from "./ColleagueTag";
 import type { BotSummary } from "../../lib/types";
 import type { Locale } from "../../lib/theme";
 import type { EnterpriseClient } from "./client";
@@ -14,17 +16,11 @@ import {
 } from "./shared";
 import type {
   DelegationView,
-  DeliveryInput,
   DeliveryView,
   DirectoryMember,
-  EvidenceRefView,
 } from "./types";
+import { canReportProgress, hasForwardLimit, isOpenDelegation } from "./delegationState";
 import { BotSeatApiError } from "../../lib/api-client";
-
-/** Evidence source types the server accepts outbound (private/credential/file kinds are never offered). */
-export const EVIDENCE_SOURCE_TYPES = ["outcome_artifact", "document", "report", "link"] as const;
-
-const ACTIVE_RECEIVER = new Set(["accepted", "in_progress", "rework_requested"]);
 
 type Mode = null | "narrow" | "reject" | "progress" | "deliver" | "forward" | "rework";
 
@@ -37,6 +33,9 @@ export interface DelegationCardProps {
   paused: boolean;
   /** Replace the card with the server's fresh record. */
   onUpdated: (next: DelegationView) => void;
+  onChat?: (prompt: string) => void;
+  /** Open directly on the response field from the chat picker. */
+  quick?: { counterpart: DraftColleague; inputRef: RefObject<HTMLTextAreaElement | null> };
   /** Reload the whole list (after a stale-version conflict). */
   onStale: () => void;
 }
@@ -80,10 +79,6 @@ function DeliveryBlock({ title, d, t }: { title: string; d: DeliveryView; t: Ent
   );
 }
 
-function newEvidenceId(): string {
-  return `ev-${Math.random().toString(36).slice(2, 10)}`;
-}
-
 export function DelegationCard({
   delegation: d,
   client,
@@ -92,10 +87,14 @@ export function DelegationCard({
   bots,
   paused,
   onUpdated,
+  onChat,
+  quick,
   onStale,
 }: DelegationCardProps) {
   const [expanded, setExpanded] = useState(false);
-  const [mode, setMode] = useState<Mode>(null);
+  const inbound = d.direction === "inbound";
+  const inReceiverFlow = inbound && canReportProgress(d.status);
+  const [mode, setMode] = useState<Mode>(quick && inReceiverFlow ? "progress" : null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
@@ -105,18 +104,14 @@ export function DelegationCard({
   const [nResources, setNResources] = useState((d.originChain?.scope.allowedResources ?? []).join(", "));
   const [reason, setReason] = useState("");
   const [summary, setSummary] = useState("");
-  const [milestone, setMilestone] = useState("");
-  const [evidence, setEvidence] = useState<EvidenceRefView[]>([]);
-  const [gaps, setGaps] = useState("");
   const [needsVerification, setNeedsVerification] = useState(false);
   const [fwdTo, setFwdTo] = useState("");
-  const [fwdProject, setFwdProject] = useState(d.originChain?.scope.projectId ?? "");
-  const [fwdResources, setFwdResources] = useState((d.originChain?.scope.allowedResources ?? []).join(", "));
+  const [fwdProject, setFwdProject] = useState(d.narrowedScope?.projectId ?? d.originChain?.scope.projectId ?? "");
+  const [fwdResources, setFwdResources] = useState((d.narrowedScope?.allowedResources ?? d.originChain?.scope.allowedResources ?? []).join(", "));
   const [fwdNote, setFwdNote] = useState("");
   const [people, setPeople] = useState<DirectoryMember[] | null>(null);
   const [feedback, setFeedback] = useState("");
 
-  const inbound = d.direction === "inbound";
   const counterpart = inbound ? d.senderUserId : d.recipientUserId;
   const readOnly = paused || busy;
   const depthLimit = d.originChain?.scope.maxForwardDepth ?? 3;
@@ -130,9 +125,6 @@ export function DelegationCard({
       setMode(null);
       // Forms share state across modes; start the next one clean.
       setSummary("");
-      setMilestone("");
-      setEvidence([]);
-      setGaps("");
       setNeedsVerification(false);
       setReason("");
       setFeedback("");
@@ -155,17 +147,13 @@ export function DelegationCard({
     }
   };
 
-  const progressPayload = (): DeliveryInput => ({
-    summaryText: summary.trim(),
-    ...(milestone.trim() ? { progressMilestone: milestone.trim() } : {}),
-  });
-
-  const deliveryPayload = (): DeliveryInput => ({
-    ...progressPayload(),
-    authorizedEvidenceRefs: evidence.filter((e) => e.title.trim()),
-    uncoveredGaps: splitList(gaps),
-    needsVerification,
-  });
+  const respond = (delivery: boolean) => {
+    const summaryText = summary.trim();
+    if (!summaryText || readOnly || !inReceiverFlow) return;
+    void run(() => delivery
+      ? client.deliver(d.id, { summaryText, authorizedEvidenceRefs: [], uncoveredGaps: [], needsVerification })
+      : client.reportProgress(d.id, { summaryText }));
+  };
 
   const scopeOf = (project: string, resources: string) => ({
     ...(project.trim() ? { projectId: project.trim() } : {}),
@@ -173,7 +161,6 @@ export function DelegationCard({
     maxForwardDepth: depthLimit,
   });
 
-  const inReceiverFlow = inbound && ACTIVE_RECEIVER.has(d.status);
   const awaitingMyDecision = inbound && d.status === "pending_acceptance";
   const awaitingMyAcceptance = !inbound && d.status === "delivered";
   const canCancel = !inbound && d.status === "pending_acceptance";
@@ -215,24 +202,26 @@ export function DelegationCard({
               </Badge>
             ) : null}
           </div>
-          <div className="mt-0.5 text-[12px] text-[var(--text-tertiary)]">
-            {inbound ? t("from") : t("to")}: {counterpart || "—"} · {formatTime(d.updatedAt, locale)}
+          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--text-tertiary)]">
+            <span>{inbound ? t("from") : t("to")}</span>
+            {quick ? <ColleagueTag person={quick.counterpart} /> : counterpart || "—"}
+            <span>{formatTime(d.updatedAt, locale)}</span>
           </div>
         </div>
       </div>
 
-      {expanded ? (
+      {expanded || quick ? (
         <div className="mt-3 border-t border-[var(--border-subtle)] pt-3 text-[12.5px]">
           {d.instructions ? (
             <p className="whitespace-pre-wrap text-[var(--text-secondary)]">{d.instructions}</p>
           ) : null}
-          {d.originChain ? (
+          {expanded && d.originChain ? (
             <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[var(--text-secondary)]">
               <dt className="text-[var(--text-tertiary)]">{t("originInitiator")}</dt>
               <dd>{d.originChain.originInitiatorUserId}</dd>
               <dt className="text-[var(--text-tertiary)]">{t("hops")}</dt>
               <dd>
-                {d.originChain.hopCount} / {d.originChain.scope.maxForwardDepth}
+                {d.originChain.hopCount}{hasForwardLimit(depthLimit) && " / " + depthLimit}
               </dd>
               {d.originChain.visitedUserIds.length > 0 ? (
                 <>
@@ -276,6 +265,11 @@ export function DelegationCard({
       ) : null}
 
       <div className="mt-3 flex flex-wrap gap-2">
+        {onChat && isOpenDelegation(d.status) && (
+          <Button size="sm" disabled={readOnly} onClick={() => onChat(t("chatTaskPrompt", { id: d.id }))}>
+            {t("chatFollowUp")}
+          </Button>
+        )}
         {awaitingMyDecision ? (
           <>
             <Button
@@ -312,7 +306,22 @@ export function DelegationCard({
             {t("cancelDelegation")}
           </Button>
         ) : null}
-        {inReceiverFlow ? (
+        {inReceiverFlow && d.executorBotId && (
+          d.executorTaskId ? <Button size="sm" disabled={readOnly} onClick={async () => {
+            setBusy(true);
+            setError(null);
+            try {
+              const draft = await client.taskDraft(d.executorBotId!, d.executorTaskId!);
+              if (!draft) { setError(new Error(t("draftPending"))); return; }
+              setSummary(draft);
+              setMode("deliver");
+            } catch (err) { setError(err); } finally { setBusy(false); }
+          }}>{t("reviewDraft")}</Button> :
+          <Button size="sm" disabled={readOnly} onClick={() => void run(() => client.retryAssignment(d.id))}>
+            {t("retryAssignment")}
+          </Button>
+        )}
+        {inReceiverFlow && !quick ? (
           <>
             <Button size="sm" disabled={readOnly} onClick={() => openMode("progress")}>
               {t("reportProgress")}
@@ -413,112 +422,45 @@ export function DelegationCard({
         </form>
       ) : null}
 
-      {mode === "progress" ? (
+      {inReceiverFlow && (mode === "progress" || mode === "deliver") ? (
         <form
           className="mt-3 space-y-2"
           onSubmit={(e) => {
             e.preventDefault();
-            void run(() => client.reportProgress(d.id, progressPayload()));
+            respond(!quick && mode === "deliver");
           }}
         >
           <Textarea
-            label={t("summaryRequired")}
-            rows={3}
-            required
-            value={summary}
-            onChange={(e) => setSummary(e.target.value)}
-          />
-          <Input
-            label={t("milestone")}
-            value={milestone}
-            onChange={(e) => setMilestone(e.target.value)}
-          />
-          <Button type="submit" size="sm" variant="primary" disabled={readOnly || !summary.trim()}>
-            {t("send")}
-          </Button>
-        </form>
-      ) : null}
-
-      {mode === "deliver" ? (
-        <form
-          className="mt-3 space-y-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void run(() => client.deliver(d.id, deliveryPayload()));
-          }}
-        >
-          <Textarea
-            label={t("summaryRequired")}
+            ref={quick?.inputRef}
+            label={t(quick ? "replyOrDeliver" : "summaryRequired")}
             rows={4}
             required
             value={summary}
+            disabled={readOnly}
             onChange={(e) => setSummary(e.target.value)}
           />
-          <div>
-            <FieldLabel>{t("evidence")}</FieldLabel>
-            {evidence.map((ev, idx) => (
-              <div key={ev.evidenceId} className="mb-2 grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_160px_auto]">
-                <Input
-                  aria-label={t("evidenceTitle")}
-                  placeholder={t("evidenceTitle")}
-                  value={ev.title}
-                  onChange={(e) =>
-                    setEvidence((rows) => rows.map((r, i) => (i === idx ? { ...r, title: e.target.value } : r)))
-                  }
-                />
-                <Input
-                  aria-label={t("evidenceSummary")}
-                  placeholder={t("evidenceSummary")}
-                  value={ev.summary}
-                  onChange={(e) =>
-                    setEvidence((rows) => rows.map((r, i) => (i === idx ? { ...r, summary: e.target.value } : r)))
-                  }
-                />
-                <Select
-                  aria-label={t("evidenceType")}
-                  value={ev.sourceType}
-                  onValueChange={(v) =>
-                    setEvidence((rows) => rows.map((r, i) => (i === idx ? { ...r, sourceType: v } : r)))
-                  }
-                  options={EVIDENCE_SOURCE_TYPES.map((v) => ({ value: v, label: t(`evType_${v}` as never) }))}
-                />
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  aria-label={t("remove")}
-                  onClick={() => setEvidence((rows) => rows.filter((_, i) => i !== idx))}
-                >
-                  <Trash2 className="size-3.5" />
-                </Button>
-              </div>
-            ))}
-            <Button
-              size="xs"
-              variant="ghost"
-              leftIcon={<Plus className="size-3.5" />}
-              onClick={() =>
-                setEvidence((rows) => [
-                  ...rows,
-                  { evidenceId: newEvidenceId(), title: "", summary: "", sourceType: "outcome_artifact" },
-                ])
-              }
-            >
-              {t("addEvidence")}
+          {quick || mode === "deliver" ? (
+            <label className="flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)]">
+              <Switch
+                checked={needsVerification}
+                onCheckedChange={setNeedsVerification}
+                ariaLabel={t("needsVerificationToggle")}
+                size="sm"
+                disabled={readOnly}
+              />
+              {t("needsVerificationToggle")}
+            </label>
+          ) : null}
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button type="submit" size="sm" variant="primary" disabled={readOnly || !summary.trim()}>
+              {t(quick ? "replyProgress" : mode === "deliver" ? "deliver" : "send")}
             </Button>
+            {quick && (
+              <Button type="button" size="sm" disabled={readOnly || !summary.trim()} onClick={() => respond(true)}>
+                {t("deliver")}
+              </Button>
+            )}
           </div>
-          <Textarea label={t("gapsHint")} rows={2} value={gaps} onChange={(e) => setGaps(e.target.value)} />
-          <label className="flex items-center gap-2 text-[12.5px] text-[var(--text-secondary)]">
-            <Switch
-              checked={needsVerification}
-              onCheckedChange={setNeedsVerification}
-              ariaLabel={t("needsVerificationToggle")}
-              size="sm"
-            />
-            {t("needsVerificationToggle")}
-          </label>
-          <Button type="submit" size="sm" variant="primary" disabled={readOnly || !summary.trim()}>
-            {t("deliver")}
-          </Button>
         </form>
       ) : null}
 
@@ -541,17 +483,15 @@ export function DelegationCard({
             <FieldLabel>{t("forwardTo")}</FieldLabel>
             <Select
               value={fwdTo}
+              className={fwdTo ? "bs-colleague-select" : undefined}
               onValueChange={setFwdTo}
               searchable
               placeholder={t("chooseColleague")}
               aria-label={t("forwardTo")}
-              options={(people ?? [])
-                .filter(
-                  (p) =>
-                    p.userId !== d.originInitiatorUserId &&
-                    !(d.originChain?.visitedUserIds ?? []).includes(p.userId),
-                )
-                .map((p) => ({ value: p.userId, label: p.displayName }))}
+              options={colleagueSelectOptions((people ?? []).filter(
+                (p) => p.userId !== d.originInitiatorUserId &&
+                  !(d.originChain?.visitedUserIds ?? []).includes(p.userId),
+              ))}
             />
           </div>
           <p className="text-[12px] text-[var(--text-tertiary)]">{t("forwardScopeHint")}</p>

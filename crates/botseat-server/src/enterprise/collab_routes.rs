@@ -33,7 +33,7 @@ use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
-fn require_enterprise_collab(state: &AppState) -> ApiResult<String> {
+pub(super) fn require_enterprise_collab(state: &AppState) -> ApiResult<String> {
     if !state.config.is_enterprise() {
         return Err(ApiError::forbidden(
             "enterprise_collab_disabled",
@@ -52,7 +52,7 @@ fn require_enterprise_collab(state: &AppState) -> ApiResult<String> {
 /// - Force `controllableBot = false`
 /// - Strip any remote bot IDs or direct bot links
 /// - Force `delegatable = false` for `guest` members
-fn sanitize_directory_entry(raw: &Value) -> Value {
+pub(super) fn sanitize_directory_entry(raw: &Value) -> Value {
     let mut obj = raw.as_object().cloned().unwrap_or_default();
     for forbidden in [
         "botId",
@@ -85,6 +85,8 @@ fn sanitize_directory_entry(raw: &Value) -> Value {
 #[derive(Debug, Deserialize)]
 pub struct DirectoryQuery {
     pub q: Option<String>,
+    #[serde(default, rename = "forDelegation")]
+    pub for_delegation: bool,
 }
 
 /// `GET /api/enterprise/collab/directory`
@@ -94,6 +96,15 @@ pub async fn get_directory(
     Query(q): Query<DirectoryQuery>,
 ) -> ApiResult<Json<Value>> {
     let _ent_id = require_enterprise_collab(&state)?;
+    if q.for_delegation {
+        let members = super::delegation_chat::directory(
+            &state,
+            &auth.user_id,
+            super::delegation_chat::DirectoryLookup::Picker,
+        )
+        .await?;
+        return Ok(Json(json!({"members":members})));
+    }
     let path = match q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(term) => format!(
             "/api/v1/collab/directory?q={}",
@@ -336,6 +347,7 @@ pub struct ListDelegationsQuery {
 /// `GET /api/enterprise/collab/delegations`
 pub async fn list_delegations(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Query(q): Query<ListDelegationsQuery>,
 ) -> ApiResult<Json<Value>> {
     let ent_id = require_enterprise_collab(&state)?;
@@ -345,7 +357,13 @@ pub async fn list_delegations(
         _ => None,
     };
     let repo = Spec011CollabRepo::new(state.pool.clone());
-    let items = repo.list_delegations(&ent_id, dir).await?;
+    let mut items = repo.list_delegations(&ent_id, dir).await?;
+    items.retain(|d| {
+        d.payload["raw"]["projectGrant"].is_null()
+            && (d.sender_user_id == auth.user_id
+                || d.recipient_user_id == auth.user_id
+                || d.origin_initiator_user_id == auth.user_id)
+    });
     Ok(Json(json!({ "delegations": items })))
 }
 
@@ -411,7 +429,12 @@ pub async fn create_delegation(
     let origin_chain = OriginChain {
         origin_initiator_user_id: auth.user_id.clone(),
         origin_outcome_ref: origin_outcome_ref.clone(),
-        origin_scope_ceiling: req.scope_ceiling.clone(),
+        // Only new human delegations start without a hop limit. Forwarding
+        // continues to use the original ceiling stored with the parent.
+        origin_scope_ceiling: DelegationScope {
+            max_forward_depth: DelegationScope::UNLIMITED_FORWARD_DEPTH,
+            ..req.scope_ceiling
+        },
         hop_count: 0,
         visited_user_ids: vec![auth.user_id.clone(), req.recipient_user_id.clone()],
     };
@@ -565,6 +588,20 @@ pub async fn decide_delegation(
         }
     };
 
+    if next_status == "accepted"
+        && let Some(id) = req.executor_bot_id
+    {
+        let bot = crate::spec005::bots::load_owned_bot(&state, &auth, id).await?;
+        if !bot.is_active()
+            || bot.space_type != botseat_core::enums::SpaceType::Enterprise
+            || bot.owner_user_id != auth.user_id
+        {
+            return Err(ApiError::forbidden(
+                "invalid_delegation_executor",
+                "Choose an active enterprise bot you own",
+            ));
+        }
+    }
     // Validate local state transition BEFORE calling Hub so invalid/late actions fail fast
     validate_delegation_transition(&existing.status, next_status)?;
 
@@ -590,7 +627,7 @@ pub async fn decide_delegation(
         )
         .await?;
 
-    let updated = repo
+    let mut updated = repo
         .transition_delegation(
             existing.id,
             next_status,
@@ -604,6 +641,16 @@ pub async fn decide_delegation(
         )
         .await?;
 
+    // Hub acceptance has already committed. Keep it visible and offer a local
+    // idempotent retry if the selected employee bot cannot start yet.
+    if next_status == "accepted"
+        && req.executor_bot_id.is_some()
+        && super::assignment::start(&state, &mut updated)
+            .await
+            .is_err()
+    {
+        tracing::warn!(delegation_id=%updated.id,"Accepted delegation is awaiting local assignment");
+    }
     let ev_repo = EventLogRepo::new(state.pool.clone());
     let _ = ev_repo
         .append(&NewEvent {
@@ -1139,6 +1186,17 @@ pub async fn delete_auto_accept_rule(
 ) -> ApiResult<Json<Value>> {
     let ent_id = require_enterprise_collab(&state)?;
     let repo = Spec011CollabRepo::new(state.pool.clone());
+    if let Some(rule) = repo
+        .list_auto_accept_rules(&ent_id, &auth.user_id)
+        .await?
+        .into_iter()
+        .find(|r| r.id == rule_id)
+    {
+        state.enterprise.hub_client.put_collab_json(&state.config,&auth.user_id,"/api/v1/collab/auto-accept-rules",
+           &json!({"ruleId":rule.id,"name":rule.name,"allowedSenderUserIds":rule.allowed_sender_user_ids,
+              "allowedProjectIds":rule.allowed_project_ids,"maxRiskLevel":"low","executorBotId":rule.executor_bot_id,
+              "enabled":false,"expiresAt":rule.expires_at})).await?;
+    }
     let deleted = repo
         .delete_auto_accept_rule(&ent_id, &auth.user_id, rule_id)
         .await?;
@@ -1351,6 +1409,9 @@ fn build_hub_lifecycle_payload_patch(item: &InboundHubCollabEvent) -> Value {
         }),
     );
     if let Some(obj) = item.payload.as_object() {
+        if let Some(feedback) = obj.get("feedback").or_else(|| obj.get("reworkReason")) {
+            patch.insert("acceptanceFeedback".to_owned(), feedback.clone());
+        }
         for key in [
             "delivery",
             "deliverySummary",
@@ -1441,6 +1502,19 @@ pub async fn internal_ingest_collab_events(
             last_error: None,
             created_at: now,
         };
+        if item.event_type == botseat_hub_protocol::collab::PROJECT_STOPPED {
+            super::project::stop(&state, &record).await?;
+            processed += 1;
+            continue;
+        }
+        if item.event_type == botseat_hub_protocol::collab::PROJECT_MENTION {
+            if super::project::enqueue(&state, &record).await? {
+                processed += 1;
+            } else {
+                deduplicated += 1;
+            }
+            continue;
+        }
         let inserted = repo.record_collab_event_idempotent(&record).await?;
         if !inserted {
             deduplicated += 1;
@@ -1497,7 +1571,13 @@ pub async fn internal_ingest_collab_events(
                 // Check Hub auto-accept policy (Fail-Closed: if Hub forbids or unreachable -> manual pending_acceptance)
                 let mut initial_status = "pending_acceptance".to_owned();
                 let mut matched_rule_id: Option<Uuid> = None;
-                if risk_level == "low"
+                if item.payload["status"] == "accepted" {
+                    initial_status = "accepted".to_owned();
+                    matched_rule_id = item.payload["autoAcceptedRuleId"]
+                        .as_str()
+                        .and_then(|id| Uuid::parse_str(id).ok());
+                } else if item.payload.get("status").is_none()
+                    && risk_level == "low"
                     && let Ok(policy) = state
                         .enterprise
                         .hub_client
@@ -1543,6 +1623,15 @@ pub async fn internal_ingest_collab_events(
                     }
                 }
 
+                let executor = if let Some(rule) = matched_rule_id {
+                    repo.list_auto_accept_rules(&ent_id, &recipient)
+                        .await?
+                        .into_iter()
+                        .find(|r| r.enabled && r.id == rule)
+                        .and_then(|r| r.executor_bot_id)
+                } else {
+                    None
+                };
                 let del = EnterpriseDelegation {
                     id: new_uuid_v7(),
                     hub_delegation_id: hub_del_id.clone(),
@@ -1562,12 +1651,20 @@ pub async fn internal_ingest_collab_events(
                     acceptance_lock_version: 1,
                     payload: json!({
                         "raw": item.payload,
+                        "executorBotId": executor,
                         "autoAcceptedRuleId": matched_rule_id,
                     }),
                     created_at: now,
                     updated_at: now,
                 };
-                let _ = repo.upsert_delegation(&del).await?;
+                let mut saved = repo.upsert_delegation(&del).await?;
+                if executor.is_some()
+                    && saved.status == "accepted"
+                    && super::assignment::start(&state, &mut saved).await.is_err()
+                {
+                    tracing::warn!(delegation_id=%saved.id,"Auto-accepted delegation is awaiting local assignment");
+                }
+                super::delegation_chat::notify(&state, &saved, &item.hub_event_id).await;
 
                 let _ = ev_repo
                     .append(&NewEvent {
@@ -1600,6 +1697,8 @@ pub async fn internal_ingest_collab_events(
                         .await?
                     {
                         HubDelegationSyncOutcome::Updated(updated) => {
+                            super::delegation_chat::notify(&state, &updated, &item.hub_event_id)
+                                .await;
                             updated_delegations.push(hub_del_id.clone());
                             let _ = ev_repo
                                 .append(&NewEvent {
@@ -1702,10 +1801,25 @@ pub async fn internal_handle_revocation(
         )
         .await?;
 
-    // Cancel any active local runs associated with aborted user if target_user_id matches
-    let cancelled_runs = if let Some(ref uid) = req.target_user_id {
-        sqlx::query(
-            r#"
+    // A project or task revocation must not cancel other work belonging to the same person.
+    let targeted = if req.project_id.is_some() || req.hub_delegation_id.is_some() {
+        sqlx::query("UPDATE runs r SET status='cancelled',pause_reason_code='project_revoked',completed_at=now(),updated_at=now()
+          FROM channels c,bots b WHERE r.channel_id=c.id AND r.bot_id=b.id AND b.space_type='enterprise'
+          AND r.status IN ('queued','running') AND c.metadata ? 'hubProjectId'
+          AND ($1::text IS NULL OR c.metadata->>'hubProjectId'=$1)
+          AND ($2::text IS NULL OR c.metadata->>'hubDelegationId'=$2)
+          AND ($3::text IS NULL OR b.owner_user_id=$3)")
+          .bind(&req.project_id).bind(&req.hub_delegation_id).bind(&req.target_user_id).execute(&state.pool).await?.rows_affected()
+    } else {
+        0
+    };
+    let cancelled_runs = targeted
+        + if req.project_id.is_none()
+            && req.hub_delegation_id.is_none()
+            && let Some(ref uid) = req.target_user_id
+        {
+            sqlx::query(
+                r#"
             UPDATE runs r
             SET status = 'cancelled',
                 pause_reason_code = 'member_revoked',
@@ -1717,14 +1831,14 @@ pub async fn internal_handle_revocation(
               AND b.space_type = 'enterprise'
               AND r.status IN ('queued', 'running')
             "#,
-        )
-        .bind(uid)
-        .execute(&state.pool)
-        .await?
-        .rows_affected()
-    } else {
-        0
-    };
+            )
+            .bind(uid)
+            .execute(&state.pool)
+            .await?
+            .rows_affected()
+        } else {
+            0
+        };
 
     let ack_body = json!({
         "revocationId": req.revocation_id,

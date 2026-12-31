@@ -1592,6 +1592,35 @@ impl JobHandler for BotWakeQueueHandler {
                         .await?;
                 }
             }
+            "project_mention" => {
+                let id = |k: &str| {
+                    job.payload[k]
+                        .as_str()
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                };
+                let (Some(bid), Some(cid)) = (id("botId"), id("channelId")) else {
+                    return Ok(());
+                };
+                let Some(bot) = Spec005BotRepo::new(self.pool.clone()).get_bot(bid).await? else {
+                    return Ok(());
+                };
+                if !bot.is_primary
+                    || !bot.is_active()
+                    || job.payload["ownershipEpoch"] != bot.ownership_epoch
+                    || bot.space_type != botseat_core::enums::SpaceType::Enterprise
+                {
+                    return Ok(());
+                }
+                self.process_scoped_bot_turn(
+                    bid,
+                    cid,
+                    None,
+                    BotLeaseScope::Foreground.as_scope_key(),
+                    "a2a",
+                    job.payload.clone(),
+                )
+                .await?;
+            }
             "agent_dm_message" => {
                 let bot_id = job
                     .payload

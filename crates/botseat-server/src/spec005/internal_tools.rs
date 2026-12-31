@@ -240,6 +240,7 @@ pub async fn post_internal_tool_call(
         effective_is_subagent,
         effective_subagent_type,
         effective_run_status,
+        run_channel_id,
     ) = if let Some(rid) = req.run_id {
         let runtime_repo = RuntimeRepo::new(state.pool.clone());
         let auth_run = runtime_repo
@@ -297,6 +298,7 @@ pub async fn post_internal_tool_call(
             auth_run.is_subagent || req.is_subagent,
             auth_run.subagent_type.or(req.subagent_type.clone()),
             Some(auth_run.status),
+            auth_run.channel_id,
         )
     } else {
         (
@@ -304,6 +306,7 @@ pub async fn post_internal_tool_call(
             req.channel_id,
             req.is_subagent,
             req.subagent_type.clone(),
+            None,
             None,
         )
     };
@@ -343,10 +346,110 @@ pub async fn post_internal_tool_call(
     let channel_kind = channel.as_ref().map(|c| c.kind);
 
     match req.tool_name.as_str() {
+        "FindEnterpriseColleagues"
+        | "ListEnterpriseDelegations"
+        | "PrepareEnterpriseDelegation" => {
+            if effective_is_subagent
+                || effective_origin.as_deref() != Some("user")
+                || effective_run_status.as_deref() != Some("running")
+                || channel_kind != Some(ChannelKind::BotDm)
+            {
+                return Err(ApiError::forbidden(
+                    "delegation_chat_required",
+                    "Use the primary bot’s private chat",
+                ));
+            }
+            let result = crate::enterprise::delegation_chat::invoke(
+                &state,
+                &bot,
+                run_channel_id,
+                req.run_id,
+                &req.tool_name,
+                &req.arguments,
+            )
+            .await?;
+            Ok(Json(json!({"ok":true, "result":result})))
+        }
         // --------------------------------------------------------------------
         // Bot & Channel Administration (`CreateAgent`, `UpdateAgent`, `ListAgents`,
         // `CreateChannel`, `UpdateChannel`, `DisconnectChannel`, `ListSections`, `ReactToMessage`)
         // --------------------------------------------------------------------
+        "ListProjectSeats"
+        | "ReadProjectMessage"
+        | "SendProjectMessage"
+        | "AssignProjectTask"
+        | "ReportProjectProgress"
+        | "SubmitProjectDeliverable"
+        | "ReviewProjectDeliverable" => {
+            if effective_is_subagent
+                || effective_run_status.as_deref() != Some("running")
+                || !bot.is_primary
+                || !bot.is_active()
+                || !state.config.is_enterprise()
+                || bot.space_type != SpaceType::Enterprise
+            {
+                return Err(ApiError::forbidden(
+                    "primary_bot_required",
+                    "Project actions require a running top-level enterprise primary bot",
+                ));
+            }
+            if let Some(project) = channel
+                .as_ref()
+                .and_then(|c| c.metadata.get("hubProjectId"))
+                && project != &req.arguments["projectId"]
+            {
+                return Err(ApiError::forbidden(
+                    "project_scope_mismatch",
+                    "Cannot switch projects in an incoming project turn",
+                ));
+            }
+            let grant = channel
+                .as_ref()
+                .and_then(|c| c.metadata["grantVersion"].as_i64());
+            if let Some(c) = channel.as_ref().filter(|_| grant.is_some()) {
+                let mismatch = match req.tool_name.as_str() {
+                    "ReadProjectMessage" => req.arguments["messageId"] != c.metadata["messageId"],
+                    "ListProjectSeats" | "AssignProjectTask" => c.metadata["fromOwner"] != true,
+                    "SendProjectMessage" => {
+                        !c.metadata["hubDelegationId"].is_null()
+                            || (c.metadata["fromOwner"] != true
+                                && req.arguments["targetSeatId"] != c.metadata["senderSeatId"])
+                    }
+                    "ReportProjectProgress"
+                    | "SubmitProjectDeliverable"
+                    | "ReviewProjectDeliverable" => {
+                        req.arguments["delegationId"] != c.metadata["hubDelegationId"]
+                    }
+                    _ => true,
+                };
+                if mismatch {
+                    return Err(ApiError::forbidden(
+                        "project_scope_mismatch",
+                        "This turn can only respond to its addressed project item",
+                    ));
+                }
+            }
+            let result = crate::enterprise::project::invoke(
+                &state,
+                &bot,
+                &req.tool_name,
+                &req.arguments,
+                if let Some(version) = grant {
+                    let seat = channel
+                        .as_ref()
+                        .and_then(|c| c.metadata["seatId"].as_str())
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .ok_or_else(|| {
+                            ApiError::forbidden("invalid_project_grant", "Missing originating seat")
+                        })?;
+                    Some((seat, version))
+                } else {
+                    None
+                },
+            )
+            .await?;
+            Ok(Json(json!({"ok":true,"result":result})))
+        }
         "CreateAgent" => {
             if !bot.is_primary {
                 return Err(ApiError::forbidden(

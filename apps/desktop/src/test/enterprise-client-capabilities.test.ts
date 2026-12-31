@@ -25,10 +25,11 @@ describe("enterprise client capabilities", () => {
           "bot_ownership_guard_v1",
           "enterprise_disconnect_fail_closed_v1",
           "hide_model_settings_v1",
+          "parallelTasksV1",
           "space_isolation_v1",
         ],
       );
     }
-    expect(DESKTOP_CLIENT_CAPABILITIES).toHaveLength(4);
+    expect(DESKTOP_CLIENT_CAPABILITIES).toHaveLength(5);
   });
 });

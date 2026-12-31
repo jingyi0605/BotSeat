@@ -1,15 +1,19 @@
+import { InlineComposer, type ComposerInput } from "./InlineComposer";
+import { MessageReferences, taskIds, useDelegationTasks } from "./DelegationReferences";
 import { BotAvatar } from "../../components/brand/BotAvatar";
 import {
   Fragment,
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ChangeEvent,
   type ClipboardEvent,
+  type FocusEvent,
   type FormEvent,
   type KeyboardEvent,
   type MouseEvent as ReactMouseEvent,
@@ -54,6 +58,7 @@ import {
   IconButton,
   lazyWithRetry,
   MarkdownText,
+  SearchInput,
   Spinner,
   StatusDot,
   type ContextMenuItemSpec,
@@ -72,6 +77,14 @@ import {
   parseMessageReactions,
 } from "./MessageReactions";
 import { useOptionalWorkspace } from "../../stores/workspace";
+import type { DelegationOption } from "../enterprise/colleagueSearch";
+import { useDelegationContacts, type ColleagueOption } from "../enterprise/colleagueDirectory";
+import { ColleagueTag, colleagueName } from "../enterprise/ColleagueTag";
+import { createEnterpriseClient } from "../enterprise/client";
+import { QuickDelegationDialog } from "../enterprise/QuickDelegationDialog";
+import { InstanceStatusDot, statusKey, useEntT } from "../enterprise/shared";
+import { useColleaguePicker } from "../enterprise/useColleaguePicker";
+import { DelegationChatCard } from "../enterprise/DelegationChatCard";
 import { DesktopJobCard } from "./DesktopJobCard";
 import {
   ExternalDeliveryStatus,
@@ -101,6 +114,9 @@ import {
   writeChatDraft,
   writeChatDraftAttachments,
   type ChatDraftReply,
+  type DraftColleague,
+  canStartColleague,
+  intactColleague,
 } from "../../lib/chat-drafts";
 import type { Locale } from "../../lib/theme";
 import type {
@@ -174,7 +190,9 @@ import {
 
 interface ComposerMentionOption {
   id: string;
-  kind: "skill" | "bot" | "everyone";
+  kind: "skill" | "bot" | "everyone" | "colleague" | "delegation";
+  task?: DelegationOption;
+  colleague?: ColleagueOption;
   label: string;
   handle: string;
   description?: string | null;
@@ -184,18 +202,21 @@ interface ComposerMentionOption {
 }
 
 interface ActiveMentionQuery {
+  trigger: "@" | "#";
   start: number;
   end: number;
   query: string;
 }
 
-function detectMentionQuery(text: string, caretPos: number): ActiveMentionQuery | null {
+function detectMentionQuery(text: string, caretPos: number, colleagues: boolean): ActiveMentionQuery | null {
   const before = text.slice(0, Math.max(0, caretPos));
-  const match = before.match(/(?:^|\s)@([\p{L}\p{N}:._-]*)$/u);
+  const hash = colleagues && before.match(/#([\p{L}\p{M}\p{N}._'’-]*)$/u);
+  const employee = hash && canStartColleague(before.slice(0, hash.index)) && hash;
+  const match = employee || before.match(/(?:^|\s)@([\p{L}\p{N}:._-]*)$/u);
   if (!match) return null;
   const query = match[1] ?? "";
   const start = caretPos - query.length - 1;
-  return { start, end: caretPos, query: query.toLocaleLowerCase("en-US") };
+  return { trigger: employee ? "#" : "@", start, end: caretPos, query: employee ? query : query.toLocaleLowerCase("en-US") };
 }
 
 function getMessageCopyText(msg: ChatMessage): string {
@@ -297,7 +318,7 @@ export interface ChatViewProps {
   /** Optional preview opener injected by the shell. */
   onPreviewAttachment?: (doc: PreviewDocumentTarget) => void;
   /** Optional follow-up draft pushed from the preview modal. */
-  queuedPrompt?: { id: number; text: string; file?: IncomingAttachmentFile } | null;
+  queuedPrompt?: { id: number; text: string; file?: IncomingAttachmentFile; colleague?: DraftColleague } | null;
   onPromptConsumed?: () => void;
   /** Opens the inspector's activity log for a bot (clicked from the live status row). */
   onOpenActivity?: (target: { botId: string; runId: string | null }) => void;
@@ -366,6 +387,7 @@ export function ChatView({
   onStartSideChatFromMessage,
 }: ChatViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
+  const entT = useEntT(locale);
   const isGroupChat = channelKind === "group";
   const botsById = useMemo(() => new Map(bots.map((bot) => [bot.id, bot])), [bots]);
   const resolveBotForMessage = useCallback(
@@ -465,7 +487,7 @@ export function ChatView({
   }
 
   const updateDraft = useCallback(
-    (nextOrUpdater: string | ((prev: string) => string), options?: { immediate?: boolean }) => {
+    (nextOrUpdater: string | ((prev: string) => string), options?: { immediate?: boolean; colleague?: DraftColleague | null }) => {
       const { authScope: scope, draftKey: key, bridge: host } = draftTargetRef.current;
       const prev = draftTextRef.current;
       const next = typeof nextOrUpdater === "function" ? nextOrUpdater(prev) : nextOrUpdater;
@@ -474,7 +496,7 @@ export function ChatView({
       writeChatDraft(
         scope,
         key,
-        { text: next, replyTo: replyToRef.current },
+        { text: next, replyTo: replyToRef.current, colleague: options?.colleague },
         { bridge: host, immediate: options?.immediate },
       );
     },
@@ -694,7 +716,7 @@ export function ChatView({
   const [expandedRoutineTriggerIds, setExpandedRoutineTriggerIds] = useState<Record<string, boolean>>({});
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerInputRef = useRef<ComposerInput | null>(null);
   const composerFormRef = useRef<HTMLFormElement | null>(null);
 
   const insertTranscriptAtCaret = useCallback((text: string) => {
@@ -872,6 +894,21 @@ export function ChatView({
     };
   }, [api]);
 
+  const canMentionColleague = Boolean(
+    isEnterprise && !enterprisePaused && channelKind === "bot_dm" && channelId &&
+    defaultBotId && botsById.get(defaultBotId)?.isPrimary && api?.requestJson,
+  );
+  const pickingColleague = canMentionColleague && mentionQuery?.trigger === "#";
+  const enterpriseClient = useMemo(
+    () => canMentionColleague ? createEnterpriseClient(api ?? null) : null,
+    [api, canMentionColleague],
+  );
+  const picker = useColleaguePicker(api, enterpriseClient, pickingColleague ? draftTargetId : null);
+  const [quickTask, setQuickTask] = useState<{ task: DelegationOption; target: string; offset: number } | null>(null);
+  useEffect(() => { setQuickTask(null); }, [draftTargetId, channelId, enterpriseClient]);
+  const selectedColleague = canMentionColleague && draft.includes("#")
+    ? intactColleague(draft, readChatDraft(authScope, draftKey)?.colleague)
+    : undefined;
   const mentionGroupId = isGroupChat && mentionQuery ? channelId : null;
   const [mentionRoster, setMentionRoster] = useState<{
     channelId: string;
@@ -904,6 +941,27 @@ export function ChatView({
   const filteredMentions = useMemo<ComposerMentionOption[]>(() => {
     if (!mentionQuery || loadingMembers) return [];
     const q = mentionQuery.query;
+    if (mentionQuery.trigger === "#") {
+      const matches = picker?.search?.(q);
+      if (!matches) return [];
+      const tasks: ComposerMentionOption[] = matches.delegations.map(({ delegation, counterpart }) => ({
+        id: "delegation:" + delegation.id,
+        kind: "delegation",
+        label: delegation.title || entT("untitledDelegation"),
+        handle: delegation.id,
+        description: [entT(statusKey(delegation.status)), colleagueName(counterpart), counterpart.description]
+          .filter(Boolean).join(" · "),
+        task: { delegation, counterpart },
+      }));
+      return [...tasks, ...matches.colleagues.map((colleague) => ({
+        id: "colleague:" + colleague.userId,
+        kind: "colleague" as const,
+        label: colleague.displayName,
+        handle: colleague.displayName,
+        description: colleague.description,
+        colleague,
+      }))];
+    }
     const candidates = isGroupChat
       ? (memberIds ?? []).flatMap((id) => botsById.get(id) ?? [])
       : bots;
@@ -945,20 +1003,69 @@ export function ChatView({
         opt.handle.toLocaleLowerCase("en-US").includes(q) ||
         (opt.description ?? "").toLocaleLowerCase("en-US").includes(q),
     );
-  }, [bots, botsById, isGroupChat, loadingMembers, memberIds, mentionQuery, skills]);
+  }, [bots, botsById, isGroupChat, loadingMembers, memberIds, mentionQuery, picker, entT, skills]);
+
+  const mentionListId = useId();
+  const mentionPopoverRef = useRef<HTMLDivElement | null>(null);
+  const mentionListRef = useRef<HTMLDivElement | null>(null);
+  const activeOptionId = filteredMentions[mentionIndex] ? mentionListId + "-" + mentionIndex : undefined;
+  useLayoutEffect(() => {
+    // Scroll only the results. scrollIntoView can also move the header and chat.
+    const list = mentionListRef.current;
+    const active = list?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!list || !active) return;
+    const top = active.offsetTop;
+    const bottom = top + active.offsetHeight;
+    if (mentionIndex === 0) list.scrollTop = 0;
+    else if (top < list.scrollTop) list.scrollTop = top;
+    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
+  }, [mentionIndex, mentionQuery, picker]);
+
+  const changeColleagueSearch = (query: string) => {
+    // Keep the original # range intact until the user chooses a result.
+    setMentionQuery((prev) => prev && { ...prev, query });
+    setMentionIndex(0);
+  };
+  const handleMentionBlur = (event: FocusEvent<HTMLElement>) => {
+    const next = event.relatedTarget;
+    if (next instanceof Node && (composerInputRef.current?.contains(next) || mentionPopoverRef.current?.contains(next))) return;
+    setMentionQuery(null);
+  };
 
   const syncMentionAtCaret = (nextValue: string, caretPos: number | null) => {
-    const found = detectMentionQuery(nextValue, caretPos ?? nextValue.length);
+    const found = detectMentionQuery(nextValue, caretPos ?? nextValue.length, canMentionColleague);
     setMentionQuery(found);
     setMentionIndex(0);
   };
 
   const applyMentionOption = (option: ComposerMentionOption) => {
     if (!mentionQuery) return;
-    const inserted = `@${option.handle} `;
-    const nextDraft = `${draft.slice(0, mentionQuery.start)}${inserted}${draft.slice(mentionQuery.end)}`;
-    const nextCaret = mentionQuery.start + inserted.length;
-    updateDraft(nextDraft);
+    const inserted = `${mentionQuery.trigger}${option.handle} `;
+    let before = draft.slice(0, mentionQuery.start);
+    let after = draft.slice(mentionQuery.end);
+    if (option.task && draftTargetId) {
+      // Keep private drafts and attachments out of the shared response.
+      updateDraft(before + after);
+      setMentionQuery(null);
+      setMentionIndex(0);
+      setQuickTask({ task: option.task, target: draftTargetId, offset: before.length });
+      return;
+    }
+    if (option.colleague && selectedColleague) {
+      // A human delegation has one recipient. A second selection replaces the first.
+      const previous = "#" + selectedColleague.displayName;
+      const start = draft.indexOf(previous);
+      if (mentionQuery.start === start) {
+        // The caret may be in the middle of the selected name.
+        after = draft.slice(start + previous.length).replace(/^ /, "");
+      } else {
+        const remove = (part: string) => part.replace(previous + " ", "").replace(previous, "");
+        before = remove(before);
+        after = remove(after);
+      }
+    }
+    const nextCaret = before.length + inserted.length;
+    updateDraft(before + inserted + after, { colleague: option.colleague });
     setMentionQuery(null);
     setMentionIndex(0);
     window.requestAnimationFrame(() => {
@@ -970,32 +1077,31 @@ export function ChatView({
     });
   };
 
-  const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+  const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement | HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    const inSearch = event.currentTarget instanceof HTMLInputElement;
+    if (mentionQuery && event.key === "Escape") {
+      event.preventDefault();
+      setMentionQuery(null);
+      if (inSearch) composerInputRef.current?.focus();
+      return;
+    }
+    if (pickingColleague && !inSearch && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+      setMentionQuery(null);
+      return;
+    }
     if (!mentionQuery || filteredMentions.length === 0) {
-      if (mentionQuery && event.key === "Escape") {
-        event.preventDefault();
-        setMentionQuery(null);
-        return;
-      }
       // Enter sends, Shift+Enter inserts a newline; ignore while an IME is composing.
       if (
         event.key === "Enter" &&
         !event.shiftKey &&
-        !event.altKey &&
-        !event.nativeEvent.isComposing &&
-        event.keyCode !== 229
+        !event.altKey
       ) {
         event.preventDefault();
-        if (!loadingMembers) composerFormRef.current?.requestSubmit();
+        if (!loadingMembers && !pickingColleague) composerFormRef.current?.requestSubmit();
       }
       return;
     }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      setMentionQuery(null);
-      return;
-    }
-    if (filteredMentions.length === 0) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       setMentionIndex((i) => (i + 1) % filteredMentions.length);
@@ -1087,7 +1193,7 @@ export function ChatView({
   // Auto-grow the composer textarea with its content, capped at 6 lines by CSS max-height.
   useLayoutEffect(() => {
     const el = composerInputRef.current;
-    if (!el) return;
+    if (!(el instanceof HTMLTextAreaElement)) return;
     el.style.height = "auto";
     const maxHeight = Number.parseFloat(window.getComputedStyle(el).maxHeight);
     const next = el.scrollHeight;
@@ -1370,7 +1476,12 @@ export function ChatView({
   useEffect(() => {
     if (!queuedPrompt?.text || consumedPrompt.current === queuedPrompt.id) return;
     consumedPrompt.current = queuedPrompt.id;
-    updateDraft(current => current ? current + "\n" + queuedPrompt.text : queuedPrompt.text);
+    const colleague = queuedPrompt.colleague;
+    updateDraft((current) => {
+      const previous = colleague && intactColleague(current, readChatDraft(authScope, draftKey)?.colleague);
+      const rest = previous ? current.replace("#" + previous.displayName, "").trimEnd() : current;
+      return rest ? rest + "\n" + queuedPrompt.text : queuedPrompt.text;
+    }, { colleague });
     const file = queuedPrompt.file;
     if (file) {
       const size = file.kind === "preuploaded" ? file.byteSize : file.bytes.byteLength;
@@ -1380,7 +1491,7 @@ export function ChatView({
         : result.errors[0]?.code === "VIDEO_TOO_LARGE" ? "attachLimitVideoTooLarge" : "attachLimitFileTooLarge"));
     }
     onPromptConsumed?.();
-  }, [queuedPrompt, onPromptConsumed, locale, updateDraft, updatePendingFiles]);
+  }, [queuedPrompt, onPromptConsumed, locale, updateDraft, updatePendingFiles, authScope, draftKey]);
 
   useEffect(() => {
     setContextMenu(null);
@@ -1593,6 +1704,26 @@ export function ChatView({
     entry.retryCount === 0 &&
     (entry.status === "queued" || entry.status === "uploading" || entry.status === "sending");
   const inFlightQueue = useMemo(() => channelQueue.filter(isInFlight), [channelQueue]);
+  // Resolve only references from this primary DM. No per-bubble directory requests.
+  const hasDelegationPeers = useMemo(() => canMentionColleague && (
+    inFlightQueue.some((entry) => entry.delegationRecipientId) ||
+    mainMessages.some((message) => {
+      if (message.senderKind === "user") return Boolean(message.metadata?.delegationRecipientId);
+      const data = message.metadata?.delegationChat;
+      return message.senderKind === "bot" && message.senderBotId === defaultBotId &&
+        data && typeof data === "object" && (("counterpart" in data && data.counterpart) ||
+          ("recipient" in data && data.recipient && "state" in data && data.state === "pending"));
+    })
+  ), [mainMessages, inFlightQueue, canMentionColleague, defaultBotId]);
+  const delegationContacts = useDelegationContacts(api, hasDelegationPeers ? draftTargetId : null);
+  const [sentPerson, setSentPerson] = useState<{ target: string; person: DraftColleague }>();
+  const messageTaskIds = useMemo(() => canMentionColleague ? [
+    ...mainMessages.flatMap((msg) => msg.senderKind === "user" ? taskIds(msg.content) : []),
+    ...inFlightQueue.flatMap((entry) => taskIds(entry.content)),
+  ] : [], [canMentionColleague, mainMessages, inFlightQueue]);
+  const referencedIds = canMentionColleague
+    ? [...new Set([...messageTaskIds, ...taskIds(draft)])].sort().join(",") : "";
+  const delegationTasks = useDelegationTasks(enterpriseClient, draftTargetId, referencedIds);
   const channelPendingQueue = useMemo(
     () => channelQueue.filter((entry) => !isInFlight(entry)),
     [channelQueue],
@@ -1807,7 +1938,7 @@ export function ChatView({
     void addFiles(selected);
   };
 
-  const handleComposerPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+  const handleComposerPaste = (event: ClipboardEvent<HTMLTextAreaElement | HTMLDivElement>) => {
     const files = filesFromClipboard(event.clipboardData);
     if (files.length === 0) return;
     event.preventDefault();
@@ -1894,6 +2025,7 @@ export function ChatView({
     if (
       !api ||
       !channelId ||
+      pickingColleague ||
       (!trimmed && pendingFiles.length === 0) ||
       enterprisePaused ||
       sending
@@ -1905,6 +2037,10 @@ export function ChatView({
     const targetDraftKey = draftKey;
     const targetDraftId = draftTargetId;
     const rawDraft = draft;
+    const boundRecipient = canMentionColleague && intactColleague(draft, readChatDraft(authScope, draftKey)?.colleague);
+    const recipient = boundRecipient ? { delegationRecipientId: boundRecipient.userId } : {};
+    // Show the selected avatar immediately while the directory is still loading.
+    if (boundRecipient && targetDraftId) setSentPerson({ target: targetDraftId, person: boundRecipient });
     const filesToSend = pendingFiles;
     const replyTarget = replyTo;
     const replyPreview: ReplyQuoteSnapshot | null = replyTarget
@@ -1938,6 +2074,7 @@ export function ChatView({
           content: trimmed,
           replyToId: replyTarget?.id ?? null,
           replyPreview,
+          ...recipient,
           attachments: filesToSend,
         });
       } else if (localSchedulerRef.current) {
@@ -1946,11 +2083,13 @@ export function ChatView({
           content: trimmed,
           replyToId: replyTarget?.id ?? null,
           replyPreview,
+          ...recipient,
           attachments: filesToSend,
         });
       } else {
         const created = await api.sendChannelMessage(targetChannelId, trimmed, replyTarget?.id ?? null, {
           replyPreview,
+          ...recipient,
         });
         setLoadedDetail((prev) => ({
           authScope,
@@ -1975,7 +2114,7 @@ export function ChatView({
         writeChatDraft(
           targetDraftScope,
           targetDraftKey,
-          { text: nextText, replyTo: nextReply },
+          { text: nextText, replyTo: nextReply, colleague: nextText === rawDraft ? selectedColleague : undefined },
           { bridge, immediate: true },
         );
         if (filesToSend.length > 0 && pendingFilesRef.current.length === 0) {
@@ -1987,7 +2126,7 @@ export function ChatView({
           writeChatDraft(
             targetDraftScope,
             targetDraftKey,
-            { text: rawDraft, replyTo: replyTarget },
+            { text: rawDraft, replyTo: replyTarget, colleague: selectedColleague },
             { bridge, immediate: true },
           );
         }
@@ -2083,6 +2222,22 @@ export function ChatView({
         animate={options?.streaming}
         streamTail={options?.streaming}
       />
+    );
+  };
+
+  const renderUserMessage = (text: string, recipientId: unknown) => {
+    const body = renderMarkdown(text, true, { richBlocks: false, streaming: false });
+    if (!canMentionColleague) return body;
+    const recent = sentPerson?.target === draftTargetId ? sentPerson.person : undefined;
+    const contact = typeof recipientId === "string"
+      ? delegationContacts?.get(recipientId) ?? (recent?.userId === recipientId ? recent : undefined)
+      : undefined;
+    const person = intactColleague(text, contact);
+    if (!person && !taskIds(text).length) return body;
+    return (
+      <MessageReferences locale={locale} person={person} tasks={delegationTasks}>
+        {body}
+      </MessageReferences>
     );
   };
 
@@ -2359,12 +2514,15 @@ export function ChatView({
     const showDesktopJob = Boolean(
       options.interactive && msg.senderKind === "bot" && api && msg.metadata?.desktopJob != null,
     );
+    const delegationChat = options.interactive && isEnterprise && channelKind === "bot_dm" &&
+      msg.senderKind === "bot" && msg.senderBotId === defaultBotId && api
+      ? msg.metadata?.delegationChat : null;
     const isStandaloneBotTemplate = Boolean(msg.card?.kind === "bot_template");
     const caption = msg.card && isCardCaption(msg.card, msg.content)
       ? ""
       : attachmentCaption(msg.content, msg.attachments);
     const hasBubble =
-      hasPresentation || (!showDesktopJob && !isStandaloneBotTemplate && Boolean(caption));
+      hasPresentation || (!delegationChat && !showDesktopJob && !isStandaloneBotTemplate && Boolean(caption));
     const attachments =
       hasAttachments && !hasBubble ? (
         <MessageAttachments
@@ -2401,6 +2559,7 @@ export function ChatView({
     const hasReadReceiptFooter = Boolean(msg.senderKind === "user" && msg.readReceipt);
     const hasReactionsFooter = reactions.length > 0;
     const hasFooter =
+      Boolean(delegationChat) ||
       hasDesktopJobFooter ||
       hasCardFooter ||
       Boolean(externalSource) ||
@@ -2485,6 +2644,8 @@ export function ChatView({
           <>
             {msg.senderKind === "bot" && msg.presentation && renderPresentation ? (
               renderPresentation(msg.presentation)
+            ) : msg.senderKind === "user" && options.interactive ? (
+              renderUserMessage(caption, msg.metadata?.delegationRecipientId)
             ) : options.streamed ? (
               renderStreamContent(caption, false)
             ) : (
@@ -2518,6 +2679,19 @@ export function ChatView({
         footer={
           hasFooter ? (
             <>
+              {delegationChat != null && api && (
+                <DelegationChatCard
+                  key={msg.id}
+                  data={delegationChat}
+                  contacts={delegationContacts}
+                  messageId={msg.id}
+                  api={api}
+                  locale={locale}
+                  paused={enterprisePaused}
+                  onReply={() => handleReplyMessage(msg)}
+                  refresh={() => setLocalRefreshSeq((n) => n + 1)}
+                />
+              )}
               {hasDesktopJobFooter && api && msg.metadata?.desktopJob != null && (
                 <div className="w-full" style={{ maxWidth: "min(100%, 640px)" }}>
                   <DesktopJobCard
@@ -2612,6 +2786,16 @@ export function ChatView({
       : null) ??
     t("a2aAgentFallback");
   const exchangeSelfName = exchangeSelf?.name ?? channelTitle;
+
+  const composerPlaceholder = enterprisePaused
+      ? t("composerEnterprisePausedPlaceholder")
+      : pendingFiles.length > 0
+        ? t("composerAttachmentPlaceholder")
+        : channelKind === "bot_side_chat"
+          ? tv("composerSideChatPlaceholder", {
+              name: emptyStateBot?.name ?? channelTitle,
+            })
+          : `${t("composerSendToPrefix")} ${channelTitle} ${t("composerSendToSuffix")}${canMentionColleague ? t("mentionColleaguePlaceholder") : ""}`;
 
   return (
     <div
@@ -2885,7 +3069,8 @@ export function ChatView({
                       <PendingMessageAttachments attachments={entry.attachments} />
                     ) : undefined
                   }
-                  bubble={attachmentCaption(entry.content, entry.attachments) ? renderMarkdown(entry.content, true) : null}
+                  bubble={attachmentCaption(entry.content, entry.attachments)
+                    ? renderUserMessage(entry.content, entry.delegationRecipientId) : null}
                   status={
                     <span
                       className="bs-delivery-sending"
@@ -3132,100 +3317,168 @@ export function ChatView({
         {aboveComposerBar}
 
         <div className="max-w-[var(--bs-chat-max,760px)] mx-auto bs-composer-glass px-3.5 py-2 space-y-2">
-          {/* Inline @ Skill & Bot Mention Popover */}
-          {mentionQuery !== null && (
+          {mentionQuery !== null && (mentionQuery.trigger === "@" || pickingColleague) && (
             <div
-              role="listbox"
-              aria-label={t("mentionSuggestionsLabel")}
+              ref={mentionPopoverRef}
               data-testid="composer-mention-popover"
-              className="bs-mention-popover bs-glass-overlay"
+              className={pickingColleague ? "bs-mention-popover bs-colleague-picker" : "bs-mention-popover bs-glass-overlay"}
+              onBlur={handleMentionBlur}
+              onMouseDown={(event) => {
+                if (!(event.target instanceof HTMLInputElement)) event.preventDefault();
+              }}
             >
-              {loadingMembers ? (
-                <div className="px-3 py-2.5 text-body-sm text-[var(--text-tertiary)]">{t("loading")}</div>
-              ) : filteredMentions.length === 0 ? (
-                <div className="px-3 py-2.5 space-y-0.5">
-                  <div className="text-body-sm text-[var(--text-primary)]">
-                    {isGroupChat && !memberIds
-                      ? t("mentionMembersUnavailable")
-                      : mentionQuery.query ? t("mentionNoMatches") : t("mentionEmptyQuery")}
-                  </div>
-                  <div className="text-micro text-[var(--text-tertiary)]">
-                    {t("mentionEscHint")}
-                  </div>
-                </div>
-              ) : (
-                <div className="max-h-[268px] overflow-y-auto p-1.5 space-y-0.5">
-                  {filteredMentions.map((option, idx) => {
-                    const active = idx === mentionIndex;
-                    return (
-                      <button
-                        key={option.id}
-                        type="button"
-                        role="option"
-                        aria-selected={active}
-                        data-testid={`mention-option-${option.handle}`}
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          applyMentionOption(option);
-                        }}
-                        onPointerMove={() => setMentionIndex(idx)}
-                        className={`w-full flex items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
-                          active
-                            ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
-                            : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        <span className="size-5 shrink-0 grid place-items-center overflow-hidden rounded-full">
-                          {option.kind === "bot" ? (
-                            <BotAvatar
-                              icon={option.icon}
-                              color={option.color}
-                              avatarUrl={option.avatarUrl}
-                              fallbackName={option.label}
-                              size={20}
-                            >
-                              <span
-                                className="size-5 rounded-full inline-flex items-center justify-center text-[10px] font-semibold"
-                                style={{
-                                  background: "var(--avatar-indigo)",
-                                  color: "var(--avatar-fg)",
-                                }}
-                              >
-                                {option.label.slice(0, 1).toUpperCase()}
-                              </span>
-                            </BotAvatar>
-                          ) : (
-                            <span className="size-5 rounded-full inline-flex items-center justify-center bg-[var(--bg-surface-subtle)] border border-[var(--border-hairline)] text-[11px] font-semibold text-[var(--text-secondary)]">
-                              {option.kind === "skill" ? (
-                                <Sparkles className="size-3" strokeWidth={1.75} />
-                              ) : (
-                                "@"
-                              )}
-                            </span>
-                          )}
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <span className="block truncate text-[13px] font-medium leading-[18px] text-[var(--text-primary)]">
-                            {option.label}
-                          </span>
-                          {option.description ? (
-                            <span className="block truncate text-[11px] leading-[15px] text-[var(--text-tertiary)]">
-                              {option.description}
-                            </span>
-                          ) : null}
-                        </span>
-                        <Badge tone={option.kind === "skill" ? "info" : "neutral"} size="sm">
-                          {option.kind === "skill"
-                            ? t("mentionTypeSkill")
-                            : option.kind === "everyone"
-                              ? t("mentionTypeEveryone")
-                              : t("mentionTypeBot")}
-                        </Badge>
-                      </button>
-                    );
-                  })}
+              {pickingColleague && (
+                <div className="shrink-0 px-2 pt-2">
+                  <SearchInput
+                    aria-label={t("mentionColleagueHint")}
+                    aria-controls={mentionListId}
+                    aria-activedescendant={activeOptionId}
+                    placeholder={t("mentionColleagueHint")}
+                    shortcutHint=""
+                    value={mentionQuery.query}
+                    onChange={(event) => changeColleagueSearch(event.target.value)}
+                    onClear={() => changeColleagueSearch("")}
+                    clearLabel={t("mentionColleagueClear")}
+                    onKeyDown={handleComposerKeyDown}
+                  />
                 </div>
               )}
+              <div
+                id={mentionListId}
+                ref={mentionListRef}
+                role="listbox"
+                aria-label={t(pickingColleague ? "mentionColleagues" : "mentionSuggestionsLabel")}
+                className="bs-mention-results"
+              >
+                {loadingMembers || (pickingColleague && (!picker || (picker.directoryPending && !filteredMentions.length))) ? (
+                  <div className="px-3 py-2.5 text-body-sm text-[var(--text-tertiary)]">{t("loading")}</div>
+                ) : filteredMentions.length === 0 ? (
+                  <div className="px-3 py-2.5 space-y-0.5">
+                    <div className="text-body-sm text-[var(--text-primary)]">
+                      {pickingColleague && picker?.directoryFailed
+                        ? t("mentionColleagueUnavailable")
+                        : pickingColleague && picker?.delegationsFailed
+                        ? entT("delegationsUnavailable")
+                        : isGroupChat && !memberIds
+                        ? t("mentionMembersUnavailable")
+                        : mentionQuery.query ? t("mentionNoMatches") : t("mentionEmptyQuery")}
+                    </div>
+                    <div className="text-micro text-[var(--text-tertiary)]">
+                      {t("mentionEscHint")}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-1.5 space-y-0.5">
+                    {pickingColleague && (picker?.directoryFailed || picker?.delegationsFailed) && (
+                      <div role="status" className="px-2 py-1 text-caption text-[var(--text-secondary)]">
+                        {picker.directoryFailed ? t("mentionColleagueUnavailable") : entT("delegationsUnavailable")}
+                      </div>
+                    )}
+                    {filteredMentions.map((option, idx) => {
+                      const active = idx === mentionIndex;
+                      const group = option.task && idx === 0 ? entT("openTasks")
+                        : option.colleague && filteredMentions[idx - 1]?.task ? entT("navDirectory") : null;
+                      return (
+                        <Fragment key={option.id}>
+                          {group && (
+                            <div className="px-2.5 py-1 text-caption font-medium text-[var(--text-tertiary)]">
+                              {group}
+                            </div>
+                          )}
+                          <button
+                            id={mentionListId + "-" + idx}
+                            type="button"
+                            role="option"
+                            tabIndex={-1}
+                            aria-selected={active}
+                            data-testid={`mention-option-${option.colleague?.userId ?? option.handle}`}
+                            title={option.task ? [option.label, option.description].join(" · ")
+                              : option.colleague && [option.description, option.colleague.userId].filter(Boolean).join(" · ")}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              applyMentionOption(option);
+                            }}
+                            onClick={(e) => {
+                              if (e.detail === 0) applyMentionOption(option);
+                            }}
+                            onPointerMove={() => setMentionIndex(idx)}
+                            className={`w-full flex items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                              active
+                                ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
+                                : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                            }`}
+                          >
+                            {option.colleague ? (
+                              <span className="flex min-w-0 flex-1 items-center">
+                                <ColleagueTag person={{
+                                  ...option.colleague,
+                                  description: option.description || t("mentionColleagueNoPosition"),
+                                }}>
+                                  <InstanceStatusDot status={option.colleague.instanceStatus} t={entT} />
+                                </ColleagueTag>
+                              </span>
+                            ) : (
+                              <>
+                                <span className="size-5 shrink-0 grid place-items-center overflow-hidden rounded-full">
+                                  {option.kind === "bot" ? (
+                                    <BotAvatar
+                                      icon={option.icon}
+                                      color={option.color}
+                                      avatarUrl={option.avatarUrl}
+                                      fallbackName={option.label}
+                                      size={20}
+                                    >
+                                      <span
+                                        className="size-5 rounded-full inline-flex items-center justify-center text-[10px] font-semibold"
+                                        style={{
+                                          background: "var(--avatar-indigo)",
+                                          color: "var(--avatar-fg)",
+                                        }}
+                                      >
+                                        {option.label.slice(0, 1).toUpperCase()}
+                                      </span>
+                                    </BotAvatar>
+                                  ) : (
+                                    <span className="size-5 rounded-full inline-flex items-center justify-center bg-[var(--bg-surface-subtle)] border border-[var(--border-hairline)] text-[11px] font-semibold text-[var(--text-secondary)]">
+                                      {option.kind === "skill" ? (
+                                        <Sparkles className="size-3" strokeWidth={1.75} />
+                                      ) : (
+                                        option.task ? <Reply className="size-3" /> : "@"
+                                      )}
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="min-w-0 flex-1">
+                                  <span className="flex items-center gap-1 text-[13px] font-medium leading-[18px] text-[var(--text-primary)]">
+                                    <span className="truncate">{option.label}</span>
+                                  </span>
+                                  {option.description ? (
+                                    <span className="block truncate text-[11px] leading-[15px] text-[var(--text-tertiary)]">
+                                      {option.description}
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </>
+                            )}
+                            <Badge tone={option.kind === "skill" ? "info" : "neutral"} size="sm">
+                              {option.task ? entT(option.task.delegation.direction)
+                                : option.colleague ? t("mentionTypeColleague")
+                                : option.kind === "skill"
+                                ? t("mentionTypeSkill")
+                                : option.kind === "everyone"
+                                  ? t("mentionTypeEveryone")
+                                  : t("mentionTypeBot")}
+                            </Badge>
+                          </button>
+                        </Fragment>
+                      );
+                    })}
+                    {pickingColleague && picker?.directoryPending && (
+                      <div role="status" className="px-2.5 py-1 text-caption text-[var(--text-tertiary)]">{t("loading")}</div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -3349,38 +3602,50 @@ export function ChatView({
                   )}
                 </DropdownMenuContent>
               </DropdownMenu>
-              <textarea
-                ref={composerInputRef}
-                rows={1}
-                value={draft}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  updateDraft(next);
-                  syncMentionAtCaret(next, e.target.selectionStart);
-                }}
-                onClick={(e) => {
-                  const el = e.currentTarget;
-                  syncMentionAtCaret(el.value, el.selectionStart);
-                }}
-                onKeyDown={handleComposerKeyDown}
-                onPaste={handleComposerPaste}
-                onBlur={() => {
-                  window.setTimeout(() => setMentionQuery(null), 120);
-                }}
-                disabled={enterprisePaused}
-                placeholder={
-                  enterprisePaused
-                    ? t("composerEnterprisePausedPlaceholder")
-                    : pendingFiles.length > 0
-                      ? t("composerAttachmentPlaceholder")
-                      : channelKind === "bot_side_chat"
-                        ? tv("composerSideChatPlaceholder", {
-                            name: emptyStateBot?.name ?? channelTitle,
-                          })
-                        : `${t("composerSendToPrefix")} ${channelTitle} ${t("composerSendToSuffix")}`
-                }
-                className="bs-composer-textarea flex-1 min-w-0 text-body text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none disabled:cursor-not-allowed"
-              />
+              {canMentionColleague && draftTargetId ? (
+                <InlineComposer
+                  ref={composerInputRef}
+                  target={draftTargetId}
+                  value={draft}
+                  tasks={delegationTasks}
+                  colleague={selectedColleague}
+                  locale={locale}
+                  controls={mentionQuery ? mentionListId : undefined}
+                  activeOption={activeOptionId}
+                  placeholder={composerPlaceholder}
+                  onChange={(next, caret, colleague) => {
+                    updateDraft(next, { colleague: colleague ?? null });
+                    syncMentionAtCaret(next, caret);
+                  }}
+                  onCaret={syncMentionAtCaret}
+                  onKeyDown={handleComposerKeyDown}
+                  onPaste={handleComposerPaste}
+                  onBlur={handleMentionBlur}
+                />
+              ) : (
+                <textarea
+                  ref={(element) => { composerInputRef.current = element; }}
+                  rows={1}
+                  value={draft}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    updateDraft(next);
+                    syncMentionAtCaret(next, e.target.selectionStart);
+                  }}
+                  onClick={(e) => {
+                    const el = e.currentTarget;
+                    syncMentionAtCaret(el.value, el.selectionStart);
+                  }}
+                  onKeyDown={handleComposerKeyDown}
+                  onPaste={handleComposerPaste}
+                  onBlur={handleMentionBlur}
+                  aria-controls={mentionQuery ? mentionListId : undefined}
+                  aria-activedescendant={activeOptionId}
+                  disabled={enterprisePaused}
+                  placeholder={composerPlaceholder}
+                  className="bs-composer-textarea flex-1 min-w-0 text-body text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none disabled:cursor-not-allowed"
+                />
+              )}
               {voiceNote.available && !enterprisePaused && (
                 <IconButton
                   type="button"
@@ -3399,7 +3664,7 @@ export function ChatView({
                   variant="primary"
                   size="md"
                   pill
-                  disabled={enterprisePaused || sending || (!draft.trim() && pendingFiles.length === 0)}
+                  disabled={enterprisePaused || sending || pickingColleague || (!draft.trim() && pendingFiles.length === 0)}
                 >
                   <ArrowUp strokeWidth={2} />
                 </IconButton>
@@ -3422,6 +3687,28 @@ export function ChatView({
           </div>
         )}
       </form>
+
+      {quickTask && quickTask.target === draftTargetId && enterpriseClient && (
+        <QuickDelegationDialog
+          selection={quickTask.task}
+          client={enterpriseClient}
+          t={entT}
+          locale={locale}
+          bots={bots}
+          onClose={() => setQuickTask(null)}
+          onChat={(prompt) => {
+            setQuickTask(null);
+            const { offset } = quickTask;
+            const inserted = prompt + " ";
+            updateDraft(draft.slice(0, offset) + inserted + draft.slice(offset));
+            window.requestAnimationFrame(() => {
+              const el = composerInputRef.current;
+              el?.focus();
+              el?.setSelectionRange(offset + inserted.length, offset + inserted.length);
+            });
+          }}
+        />
+      )}
 
       {activeStoragePicker && (
         <RemoteFilePickerModal
