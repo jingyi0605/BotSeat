@@ -243,6 +243,8 @@ pub struct SeatAuthorizationRequest {
     pub ownership_epoch: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_avatar_ref: Option<String>,
 }
 
 /// Request sent to Hub `POST /api/v1/projects/{id}/messages`.
@@ -567,7 +569,11 @@ pub struct ProjectScheduleView {
 #[serde(rename_all = "camelCase")]
 pub struct ProjectScheduleListResult {
     #[serde(default)]
-    pub items: Vec<ProjectScheduleView>,
+    pub schedules: Vec<ProjectScheduleView>,
+}
+
+fn default_schedule_enabled() -> bool {
+    true
 }
 
 /// Request sent by an instance to `PUT /api/v1/projects/{id}/schedules/{routineRef}` (`Hub Spec 015` §3.3).
@@ -585,7 +591,8 @@ pub struct ProjectScheduleUpsert {
     pub interval_seconds: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
-    pub status: ProjectScheduleStatus,
+    #[serde(default = "default_schedule_enabled")]
+    pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<String>,
 }
@@ -600,8 +607,6 @@ pub struct ProjectScheduleRunReport {
     pub ran_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_summary: Option<String>,
 }
 
 /// Action carried by `project.schedule_changed` inbound events (`Hub Spec 015` §3.3).
@@ -794,9 +799,14 @@ mod tests {
             primary_bot_id: Some("bot-1".to_owned()),
             ownership_epoch: Some(1),
             bot_display_name: Some("Jarvis".to_owned()),
+            bot_avatar_ref: Some(r#"{"icon":"robot-v1-cat-0-1-0-0","color":"teal"}"#.to_owned()),
         };
         let auth_val = serde_json::to_value(&auth_req).expect("serialize auth_req");
         assert_eq!(auth_val["action"], json!("authorize"));
+        assert_eq!(
+            auth_val["botAvatarRef"],
+            json!(r#"{"icon":"robot-v1-cat-0-1-0-0","color":"teal"}"#)
+        );
         assert_eq!(
             serde_json::from_value::<SeatAuthorizationRequest>(auth_val).expect("decode auth_req"),
             auth_req
@@ -1040,15 +1050,23 @@ mod tests {
             last_run_status: Some(ProjectScheduleRunStatus::Succeeded),
             updated_at: "2026-12-31T01:05:00Z".to_owned(),
         };
-        let list = ProjectScheduleListResult { items: vec![view] };
+        let list = ProjectScheduleListResult {
+            schedules: vec![view],
+        };
         let list_val = serde_json::to_value(&list).expect("serialize schedule list");
-        assert_eq!(list_val["items"][0]["scheduleId"], json!("sched-1"));
-        assert_eq!(list_val["items"][0]["routineRef"], json!("rt-1"));
-        assert_eq!(list_val["items"][0]["ownedByMe"], json!(true));
-        assert_eq!(list_val["items"][0]["scheduleKind"], json!("cron"));
-        assert_eq!(list_val["items"][0]["cronExpression"], json!("0 9 * * 1-5"));
-        assert_eq!(list_val["items"][0]["status"], json!("enabled"));
-        assert_eq!(list_val["items"][0]["lastRunStatus"], json!("succeeded"));
+        assert_eq!(list_val["schedules"][0]["scheduleId"], json!("sched-1"));
+        assert_eq!(list_val["schedules"][0]["routineRef"], json!("rt-1"));
+        assert_eq!(list_val["schedules"][0]["ownedByMe"], json!(true));
+        assert_eq!(list_val["schedules"][0]["scheduleKind"], json!("cron"));
+        assert_eq!(
+            list_val["schedules"][0]["cronExpression"],
+            json!("0 9 * * 1-5")
+        );
+        assert_eq!(list_val["schedules"][0]["status"], json!("enabled"));
+        assert_eq!(
+            list_val["schedules"][0]["lastRunStatus"],
+            json!("succeeded")
+        );
         assert_eq!(
             serde_json::from_value::<ProjectScheduleListResult>(list_val)
                 .expect("deserialize schedule list"),
@@ -1063,13 +1081,15 @@ mod tests {
             cron_expression: None,
             interval_seconds: Some(3600),
             timezone: Some("UTC".to_owned()),
-            status: ProjectScheduleStatus::Enabled,
+            enabled: true,
             next_run_at: Some("2026-12-31T12:00:00Z".to_owned()),
         };
         let upsert_val = serde_json::to_value(&upsert).expect("serialize upsert");
         assert_eq!(upsert_val["seatId"], json!("seat-1"));
         assert_eq!(upsert_val["scheduleKind"], json!("interval"));
         assert_eq!(upsert_val["intervalSeconds"], json!(3600));
+        assert_eq!(upsert_val["enabled"], json!(true));
+        assert!(upsert_val.get("status").is_none());
         assert!(upsert_val.get("cronExpression").is_none());
         assert_eq!(
             serde_json::from_value::<ProjectScheduleUpsert>(upsert_val)
@@ -1082,11 +1102,11 @@ mod tests {
             status: ProjectScheduleRunStatus::SkippedUnauthorized,
             ran_at: Some("2026-12-31T12:00:00Z".to_owned()),
             next_run_at: Some("2026-12-31T13:00:00Z".to_owned()),
-            error_summary: Some("Seat authorization revoked".to_owned()),
         };
         let report_val = serde_json::to_value(&report).expect("serialize run report");
         assert_eq!(report_val["seatId"], json!("seat-1"));
         assert_eq!(report_val["status"], json!("skipped_unauthorized"));
+        assert!(report_val.get("errorSummary").is_none());
         assert_eq!(
             serde_json::from_value::<ProjectScheduleRunReport>(report_val)
                 .expect("deserialize run report"),
