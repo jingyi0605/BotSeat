@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Badge, Banner, Button, Card, Input, Modal, Select, Switch } from "../../components/ui";
 import type { BotSummary } from "../../lib/types";
 import type { Locale } from "../../lib/theme";
 import { BotSeatApiError } from "../../lib/api-client";
 import type { EnterpriseClient } from "./client";
+import { ProjectPicker } from "./ProjectPicker";
 import {
   EmptyState,
   ErrorBar,
@@ -15,7 +16,7 @@ import {
   useLoad,
   type EntT,
 } from "./shared";
-import type { AutoAcceptRuleView } from "./types";
+import type { AutoAcceptRuleView, ProjectSummaryView } from "./types";
 
 export interface AutoAcceptPanelProps {
   client: EnterpriseClient;
@@ -23,19 +24,23 @@ export interface AutoAcceptPanelProps {
   locale: Locale;
   bots: BotSummary[];
   paused: boolean;
+  /** Optional preloaded project list when embedded inside ProjectSpacesCenter. */
+  projects?: ProjectSummaryView[];
+  /** Compact heading style when embedded inside the unified project spaces page. */
+  embedded?: boolean;
 }
 
 interface Draft {
   id?: string;
   name: string;
   senders: string;
-  projects: string;
+  projects: string[];
   executor: string;
   enabled: boolean;
   expiresAt: string;
 }
 
-const EMPTY: Draft = { name: "", senders: "", projects: "", executor: "", enabled: true, expiresAt: "" };
+const EMPTY: Draft = { name: "", senders: "", projects: [], executor: "", enabled: true, expiresAt: "" };
 
 /** `YYYY-MM-DD` in local time, matching how the date is rebuilt on save (`T23:59:59` local). */
 function localDateInput(iso: string): string {
@@ -50,15 +55,29 @@ function toDraft(rule: AutoAcceptRuleView): Draft {
     id: rule.id,
     name: rule.name,
     senders: rule.allowedSenderUserIds.join(", "),
-    projects: rule.allowedProjectIds.join(", "),
+    projects: [...rule.allowedProjectIds],
     executor: rule.executorBotId ?? "",
     enabled: rule.enabled,
     expiresAt: rule.expiresAt ? localDateInput(rule.expiresAt) : "",
   };
 }
 
-export function AutoAcceptPanel({ client, t, locale, bots, paused }: AutoAcceptPanelProps) {
+export function AutoAcceptPanel({
+  client,
+  t,
+  locale,
+  bots,
+  paused,
+  projects: providedProjects,
+  embedded = false,
+}: AutoAcceptPanelProps) {
   const list = useLoad(() => client.listRules(), true, [client]);
+  const loadedProjects = useLoad(() => client.listProjects(), providedProjects === undefined, [client]);
+  const allProjects = providedProjects ?? loadedProjects.data ?? [];
+  const projectNameById = useMemo(
+    () => new Map(allProjects.map((p) => [p.projectId, p.name])),
+    [allProjects],
+  );
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -72,7 +91,7 @@ export function AutoAcceptPanel({ client, t, locale, bots, paused }: AutoAcceptP
         {
           name: d.name.trim(),
           allowedSenderUserIds: splitList(d.senders),
-          allowedProjectIds: splitList(d.projects),
+          allowedProjectIds: d.projects,
           enabled: d.enabled,
           ...(d.executor ? { executorBotId: d.executor } : {}),
           ...(d.expiresAt ? { expiresAt: new Date(`${d.expiresAt}T23:59:59`).toISOString() } : {}),
@@ -126,7 +145,7 @@ export function AutoAcceptPanel({ client, t, locale, bots, paused }: AutoAcceptP
   const policyDenied = error instanceof BotSeatApiError && error.code === "enterprise_auto_accept_disabled";
 
   return (
-    <div data-testid="enterprise-rules">
+    <div data-testid="enterprise-rules" data-embedded={embedded ? "true" : undefined}>
       <PanelHeader
         title={t("navRules")}
         intro={t("rulesIntro")}
@@ -169,7 +188,10 @@ export function AutoAcceptPanel({ client, t, locale, bots, paused }: AutoAcceptP
                 </div>
                 <div className="mt-1 text-[12px] text-[var(--text-tertiary)]">
                   {t("allowedSenders")}: {r.allowedSenderUserIds.join(", ") || t("anyone")} ·{" "}
-                  {t("allowedProjects")}: {r.allowedProjectIds.join(", ") || t("anyProject")}
+                  {t("allowedProjects")}:{" "}
+                  {r.allowedProjectIds.length > 0
+                    ? r.allowedProjectIds.map((id) => projectNameById.get(id) ?? id).join(", ")
+                    : t("anyProject")}
                 </div>
                 <div className="mt-0.5 text-[12px] text-[var(--text-tertiary)]">
                   {t("matchCount")}: {r.matchCount}
@@ -241,10 +263,15 @@ export function AutoAcceptPanel({ client, t, locale, bots, paused }: AutoAcceptP
               value={draft.senders}
               onChange={(e) => setDraft({ ...draft, senders: e.target.value })}
             />
-            <Input
-              label={t("allowedProjectsHint")}
+            <ProjectPicker
+              multiple
+              client={client}
+              t={t}
+              label={t("allowedProjects")}
               value={draft.projects}
-              onChange={(e) => setDraft({ ...draft, projects: e.target.value })}
+              onChange={(projects) => setDraft({ ...draft, projects })}
+              projects={allProjects}
+              disabled={paused}
             />
             <div>
               <FieldLabel>{t("executorBot")}</FieldLabel>

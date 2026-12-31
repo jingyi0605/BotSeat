@@ -14,6 +14,12 @@ function mount(routes: Record<string, RouteHandler | unknown>, props: { paused?:
   const fake = fakeEnterpriseApi({
     [`GET ${BASE}/catalog`]: { items: [role, workflow] },
     [`GET ${BASE}/provenance`]: { provenance: [] },
+    "GET /api/enterprise/projects": {
+      projects: [
+        { projectId: "proj-1", enterpriseId: "ent-1", name: "Alpha Project", status: "ACTIVE", participation: "member" },
+        { projectId: "proj-2", enterpriseId: "ent-1", name: "Beta Project", status: "ACTIVE", participation: "member" },
+      ],
+    },
     ...routes,
   });
   render(
@@ -85,10 +91,12 @@ describe("TemplateCenterPanel", () => {
   it("invalidates a passed preflight as soon as any checked input changes", async () => {
     mount({ [`POST ${BASE}/tpl-flow/preflight`]: { allowed: true, passed: true } });
     const form = await openTemplate("tpl-flow");
-    fireEvent.change(within(form).getByLabelText(T("projectId")), { target: { value: "proj-1" } });
+    fireEvent.click(within(form).getByRole("combobox", { name: T("projectId") }));
+    fireEvent.click(await screen.findByRole("option", { name: /Alpha Project/ }));
     fireEvent.click(within(form).getByRole("button", { name: T("runPreflight") }));
     await within(form).findByText(T("preflightPassed"));
-    fireEvent.change(within(form).getByLabelText(T("projectId")), { target: { value: "proj-2" } });
+    fireEvent.click(within(form).getByRole("combobox", { name: T("projectId") }));
+    fireEvent.click(await screen.findByRole("option", { name: /Beta Project/ }));
     expect(await within(form).findByText(T("preflightStale"))).toBeVisible();
     expect(within(form).getByRole("button", { name: T("instantiateWorkflow") })).toBeDisabled();
   });
@@ -113,7 +121,8 @@ describe("TemplateCenterPanel", () => {
     const form = await openTemplate("tpl-flow");
     const preflight = within(form).getByRole("button", { name: T("runPreflight") });
     expect(preflight).toBeDisabled();
-    fireEvent.change(within(form).getByLabelText(T("projectId")), { target: { value: "proj-1" } });
+    fireEvent.click(within(form).getByRole("combobox", { name: T("projectId") }));
+    fireEvent.click(await screen.findByRole("option", { name: /Alpha Project/ }));
     expect(preflight).toBeEnabled();
     fireEvent.click(preflight);
     await within(form).findByText(T("preflightPassed"));
@@ -134,7 +143,8 @@ describe("TemplateCenterPanel", () => {
       [`POST ${BASE}/tpl-flow/instantiate-outcome`]: { outcome: { id: "oc-1", title: "Weekly Report" }, provenance: null },
     });
     const form = await openTemplate("tpl-flow");
-    fireEvent.change(within(form).getByLabelText(T("projectId")), { target: { value: "proj-1" } });
+    fireEvent.click(within(form).getByRole("combobox", { name: T("projectId") }));
+    fireEvent.click(await screen.findByRole("option", { name: /Alpha Project/ }));
     fireEvent.change(within(form).getByLabelText(T("executionEnvironmentId")), { target: { value: "env-1" } });
     fireEvent.change(within(form).getByLabelText(T("roleSlotName")), { target: { value: "author" } });
     fireEvent.change(within(form).getByLabelText(T("roleSlotAssignee")), { target: { value: "bob" } });

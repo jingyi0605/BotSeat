@@ -34,7 +34,24 @@ export function errorText(err: unknown, t: EntT): string {
     case "delegation_acceptance_forbidden":
       return t("errNotParty");
     case "guest_action_forbidden":
+    case "guest_cannot_hold_seat":
       return t("errGuest");
+    case "seat_not_authorized":
+      return t("errSeatNotAuthorized");
+    case "primary_bot_required":
+      return t("errPrimaryBotRequired");
+    case "project_archived":
+      return t("errProjectArchived");
+    case "project_access_forbidden":
+      return t("errProjectAccessForbidden");
+    case "pair_decision_required":
+      return t("errPairDecisionRequired");
+    case "mention_target_not_found":
+      return t("errMentionTargetNotFound");
+    case "admin_cannot_post":
+      return t("errAdminCannotPost");
+    case "enterprise_session_required":
+      return t("errEnterpriseSessionRequired");
     case "enterprise_auto_accept_disabled":
       return t("errAutoAcceptDisabled");
     case "template_reauth_required":

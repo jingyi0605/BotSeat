@@ -28,6 +28,7 @@ import {
   ChevronRight,
   Eraser,
   FolderInput,
+  FolderKanban,
   FolderMinus,
   FolderPlus,
   LogOut,
@@ -129,7 +130,12 @@ import {
   resolveDeepLinkTab,
 } from "../features/settings/settingsNavigation";
 import type { PluginCenterView } from "../features/workspace/PluginsView";
+import type { EnterprisePanelId } from "../features/enterprise/EnterpriseCenterModal";
+import { ProjectChatView } from "../features/enterprise/ProjectChatView";
+import { createEnterpriseClient } from "../features/enterprise/client";
+import type { ProjectSummaryView } from "../features/enterprise/types";
 import { useEnterpriseBadge } from "../features/enterprise/useEnterpriseBadge";
+import { useEnterpriseProjects } from "../features/enterprise/useEnterpriseProjects";
 import { entTranslate } from "../i18n/enterprise";
 import { useSidebarLayout } from "../features/workspace/useSidebarLayout";
 import {
@@ -187,6 +193,21 @@ function GroupAvatar({ index, large = false }: { index: number; large?: boolean 
   );
 }
 
+function ProjectAvatar({ large = false }: { large?: boolean }) {
+  return (
+    <span
+      className="size-full rounded-[10px] inline-flex items-center justify-center"
+      style={{
+        background: "var(--status-enterprise-bg)",
+        color: "var(--status-enterprise-fg)",
+        boxShadow: "inset 0 0 0 1px color-mix(in srgb, var(--status-enterprise-fg) 22%, transparent)",
+      }}
+    >
+      <FolderKanban size={large ? 21 : 17} strokeWidth={1.85} />
+    </span>
+  );
+}
+
 function decodeBase64ToBytes(b64: string): Uint8Array {
   const binary = atob(b64);
   const out = new Uint8Array(binary.length);
@@ -223,9 +244,10 @@ function formatMessagePreview(raw: string | null | undefined): string {
 
 interface SidebarRosterItem {
   id: string;
-  kind: "bot" | "group";
+  kind: "bot" | "group" | "project";
   channelId: string;
   bot?: BotSummary;
+  project?: ProjectSummaryView;
   name: string;
   preview: string;
   unread: number;
@@ -1162,6 +1184,9 @@ export function WorkspaceShell({
   const [connectFocus, setConnectFocus] = useState(false);
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [enterpriseCenterOpen, setEnterpriseCenterOpen] = useState(false);
+  const [enterpriseCenterPanel, setEnterpriseCenterPanel] = useState<EnterprisePanelId>("delegations");
+  const [enterpriseCenterFocusProjectId, setEnterpriseCenterFocusProjectId] = useState<string | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [pluginsInitialView, setPluginsInitialView] = useState<PluginCenterView>("featured");
   const [storageComposerRefreshSeq, setStorageComposerRefreshSeq] = useState(0);
   const connectExpanded = pluginsOpen || connectHover || connectFocus;
@@ -1305,6 +1330,27 @@ export function WorkspaceShell({
     isEnterprise,
     enterpriseRefresh,
   );
+  const {
+    participatingProjects,
+    reload: reloadEnterpriseProjects,
+  } = useEnterpriseProjects(
+    api,
+    isEnterprise,
+    enterprisePaused,
+    enterpriseRefresh,
+    session?.token,
+  );
+  const enterpriseClient = useMemo(
+    () => (isEnterprise && api ? createEnterpriseClient(api, session?.token) : null),
+    [isEnterprise, api, session?.token],
+  );
+  useEffect(() => {
+    if (!isEnterprise) setSelectedProjectId(null);
+  }, [isEnterprise, session?.authScope]);
+  const selectedProject =
+    isEnterprise && selectedProjectId
+      ? participatingProjects.find((p) => p.projectId === selectedProjectId) ?? null
+      : null;
 
   const selectedChannel =
     snapshot?.channels.find((c) => c.id === selectedChannelId) ?? snapshot?.channels[0] ?? null;
@@ -1420,10 +1466,33 @@ export function WorkspaceShell({
         });
       });
 
+    if (isEnterprise) {
+      participatingProjects.forEach((proj, idx) => {
+        const localCid = proj.localChannelId;
+        const latest = localCid ? latestByChannel.get(localCid) : undefined;
+        const localUnread = localCid ? (unreadByChannel[localCid] ?? 0) : 0;
+        const preview = formatMessagePreview(latest?.content) || proj.description || "";
+        items.push({
+          id: `project:${proj.projectId}`,
+          kind: "project",
+          channelId: localCid ?? proj.chatChannelId ?? proj.projectId,
+          project: proj,
+          name: proj.name,
+          preview,
+          unread: Math.max(proj.unreadCount, localUnread),
+          muted: false,
+          isWorking: localCid ? activeChannelIds.has(localCid) : false,
+          updatedAt: latest?.createdAt ?? proj.updatedAt ?? "",
+          lastMessageAt: latest?.createdAt ?? proj.updatedAt ?? null,
+          avatarIndex: snapshot.bots.length + idx,
+        });
+      });
+    }
+
     return items.sort(
       (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id),
     );
-  }, [snapshot, unreadByChannel]);
+  }, [snapshot, unreadByChannel, isEnterprise, participatingProjects]);
 
   // Use the roster before pinning or filtering so each unmuted conversation counts once.
   const trayUnread = rosterItems.reduce((sum, item) => sum + (item.muted ? 0 : item.unread), 0);
@@ -1465,9 +1534,12 @@ export function WorkspaceShell({
   const renderRosterRow = (item: SidebarRosterItem) => {
     const selected =
       activeSection === "chat" &&
-      (item.kind === "bot"
-        ? selectedBot?.id === item.bot?.id
-        : selectedChannelId === item.channelId);
+      (item.kind === "project"
+        ? selectedProject?.projectId === item.project?.projectId
+        : selectedProject === null &&
+          (item.kind === "bot"
+            ? selectedBot?.id === item.bot?.id
+            : selectedChannelId === item.channelId));
     const initial = item.name.trim().slice(0, 1).toUpperCase() || "B";
     const showUnread = item.unread > 0 && !item.muted;
     const rosterTime = formatRosterTime(item.lastMessageAt, locale);
@@ -1480,12 +1552,24 @@ export function WorkspaceShell({
         <button
           type="button"
           data-selected={selected ? "true" : undefined}
+          data-roster-kind={item.kind}
+          data-testid={
+            item.kind === "project" && item.project
+              ? `project-chat-item-${item.project.projectId}`
+              : undefined
+          }
           onClick={() => handleSelectRosterItem(item)}
           className="bs-bot-row bs-touch-target"
         >
           <span className="relative inline-flex shrink-0">
-            <span className="w-9 h-9 rounded-full overflow-hidden inline-flex items-center justify-center">
-              {item.bot ? (
+            <span
+              className={`w-9 h-9 overflow-hidden inline-flex items-center justify-center ${
+                item.kind === "project" ? "rounded-[10px]" : "rounded-full"
+              }`}
+            >
+              {item.kind === "project" ? (
+                <ProjectAvatar />
+              ) : item.bot ? (
                 <BotAvatar
                   icon={item.bot.icon}
                   color={item.bot.color}
@@ -1534,6 +1618,16 @@ export function WorkspaceShell({
                     {t("groupTag")}
                   </Badge>
                 )}
+                {item.kind === "project" && (
+                  <Badge tone="enterprise" size="sm">
+                    {entTranslate(locale, "projectTag")}
+                  </Badge>
+                )}
+                {item.kind === "project" && item.project?.status === "ARCHIVED" && (
+                  <Badge tone="neutral" size="sm">
+                    {entTranslate(locale, "projectArchivedTag")}
+                  </Badge>
+                )}
               </span>
               <span className="bs-roster-meta">
                 {item.muted && (
@@ -1580,6 +1674,13 @@ export function WorkspaceShell({
   };
 
   const handleSelectRosterItem = (item: SidebarRosterItem) => {
+    if (item.kind === "project" && item.project) {
+      setSelectedProjectId(item.project.projectId);
+      setActiveSection("chat");
+      closeSidebarOnMobile();
+      return;
+    }
+    setSelectedProjectId(null);
     if (item.kind === "bot" && item.bot) {
       selectBot(item.bot.id);
     } else {
@@ -1863,8 +1964,8 @@ export function WorkspaceShell({
 
   const searchShortcutHint = formatBindingForDisplay(shortcuts.bindings.globalSearch);
 
-  const chat: InspectorTarget | null = group ?? selectedBot;
-  const inspector = group ?? activityBot;
+  const chat: InspectorTarget | null = selectedProject ? null : (group ?? selectedBot);
+  const inspector = selectedProject ? null : (group ?? activityBot);
   useChatColumnWidthLock(
     mainCanvasRef,
     !sidebarCollapsed,
@@ -2039,9 +2140,12 @@ export function WorkspaceShell({
                   {pinnedRosterItems.map((item) => {
                     const selected =
                       activeSection === "chat" &&
-                      (item.kind === "bot"
-                        ? selectedBot?.id === item.bot?.id
-                        : selectedChannelId === item.channelId);
+                      (item.kind === "project"
+                        ? selectedProject?.projectId === item.project?.projectId
+                        : selectedProject === null &&
+                          (item.kind === "bot"
+                            ? selectedBot?.id === item.bot?.id
+                            : selectedChannelId === item.channelId));
                     const initial = item.name.trim().slice(0, 1).toUpperCase() || "B";
                     return (
                       <div
@@ -2052,12 +2156,19 @@ export function WorkspaceShell({
                         <button
                           type="button"
                           data-selected={selected ? "true" : undefined}
+                          data-roster-kind={item.kind}
                           onClick={() => handleSelectRosterItem(item)}
                           className="bs-pinned-tile bs-touch-target"
                         >
                           <span className="relative inline-flex shrink-0">
-                            <span className="w-[52px] h-[52px] rounded-full overflow-hidden inline-flex items-center justify-center">
-                              {item.bot ? (
+                            <span
+                              className={`w-[52px] h-[52px] overflow-hidden inline-flex items-center justify-center ${
+                                item.kind === "project" ? "rounded-[14px]" : "rounded-full"
+                              }`}
+                            >
+                              {item.kind === "project" ? (
+                                <ProjectAvatar large />
+                              ) : item.bot ? (
                                 <BotAvatar
                                   icon={item.bot.icon}
                                   color={item.bot.color}
@@ -2328,10 +2439,27 @@ export function WorkspaceShell({
                   </DropdownMenuItem>
                   {isEnterprise && (
                     <DropdownMenuItem
+                      icon={<FolderKanban strokeWidth={1.75} />}
+                      disabled={busy}
+                      data-testid="account-menu-project-spaces"
+                      onSelect={() => {
+                        setEnterpriseCenterFocusProjectId(null);
+                        setEnterpriseCenterPanel("projects");
+                        setEnterpriseCenterOpen(true);
+                        closeSidebarOnMobile();
+                      }}
+                    >
+                      {entTranslate(locale, "navProjectSpaces")}
+                    </DropdownMenuItem>
+                  )}
+                  {isEnterprise && (
+                    <DropdownMenuItem
                       icon={<Building2 strokeWidth={1.75} />}
                       disabled={busy}
                       data-testid="account-menu-enterprise"
                       onSelect={() => {
+                        setEnterpriseCenterFocusProjectId(null);
+                        setEnterpriseCenterPanel("delegations");
                         setEnterpriseCenterOpen(true);
                         closeSidebarOnMobile();
                       }}
@@ -2575,6 +2703,41 @@ export function WorkspaceShell({
 
         {/* Section Body */}
         {activeSection === "chat" || activeSection === "settings" || activeSection === "plugins" ? (() => {
+          if (selectedProject && enterpriseClient) {
+            const localCid = selectedProject.localChannelId;
+            return (
+              <ProjectChatView
+                project={selectedProject}
+                client={enterpriseClient}
+                locale={locale}
+                paused={enterprisePaused}
+                refreshSeq={enterpriseRefresh + (localCid ? (channelEventSeq[localCid] ?? 0) : 0)}
+                currentUserId={session?.user?.id ?? null}
+                onOpenProjectSpaces={(pid) => {
+                  setEnterpriseCenterFocusProjectId(pid);
+                  setEnterpriseCenterPanel("projects");
+                  setEnterpriseCenterOpen(true);
+                }}
+                onChanged={() => {
+                  reloadEnterpriseProjects();
+                  void refreshSnapshot();
+                }}
+                onMarkRead={(cid) => {
+                  const u = serverUnread?.[cid];
+                  if (api?.markChannelRead && u) {
+                    void api
+                      .markChannelRead(cid, u.throughSequence, u.throughNotificationSequence)
+                      .then(() => {
+                        refreshUnread();
+                        reloadEnterpriseProjects();
+                      })
+                      .catch(() => {});
+                  }
+                }}
+              />
+            );
+          }
+
           const botSideChats = selectedBot ? (sideChatsByBot[selectedBot.id] ?? []) : [];
           const botTasks = selectedBot ? (botTasksByBot[selectedBot.id] ?? []) : [];
           const activeSideChatId = selectedBot ? (activeSideChatByBot[selectedBot.id] ?? null) : null;
@@ -3137,15 +3300,27 @@ export function WorkspaceShell({
               onOpenChange={setEnterpriseCenterOpen}
               isEnterprise={isEnterprise}
               api={api}
+              sessionToken={session?.token ?? null}
               locale={locale}
               bots={snapshot?.bots ?? []}
               enterprisePaused={enterprisePaused}
               refreshSeq={enterpriseRefresh}
+              initialPanel={enterpriseCenterPanel}
+              focusProjectId={enterpriseCenterFocusProjectId}
               onOpenBot={(botId) => {
+                setSelectedProjectId(null);
                 selectBot(botId);
                 setActiveSection("chat");
               }}
-              onChanged={() => void refreshSnapshot()}
+              onOpenProjectChat={(projectId) => {
+                setSelectedProjectId(projectId);
+                setActiveSection("chat");
+                reloadEnterpriseProjects();
+              }}
+              onChanged={() => {
+                reloadEnterpriseProjects();
+                void refreshSnapshot();
+              }}
             />
           </Suspense>
         </ChunkErrorBoundary>

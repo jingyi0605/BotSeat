@@ -19,10 +19,23 @@ import type {
   ImportBotInput,
   InstantiateOutcomeInput,
   OriginChainView,
+  PairRoundView,
   PendingVerificationView,
   PolicySyncResult,
   PreflightInput,
   PreflightResult,
+  ProjectCardRefView,
+  ProjectMentionTarget,
+  ProjectMessageType,
+  ProjectMessageView,
+  ProjectMessagesResult,
+  ProjectParticipantView,
+  ProjectParticipation,
+  ProjectSeatView,
+  ProjectSeatsResult,
+  ProjectSenderKind,
+  ProjectSummaryView,
+  ReviewProjectDeliverableInput,
   RuleInput,
   SanitizationBlocker,
   ScopeView,
@@ -317,6 +330,191 @@ export function normalizeManifest(raw: unknown): HandoverManifestView {
   };
 }
 
+export function normalizeProjectSeat(raw: unknown): ProjectSeatView {
+  const o = rec(raw);
+  const rawStatus = str(pick(o, "status"), "PENDING_AUTHORIZATION").trim().toUpperCase();
+  return {
+    seatId: str(pick(o, "seatId", "seat_id", "id")),
+    projectId: str(pick(o, "projectId", "project_id")),
+    instanceId: str(pick(o, "instanceId", "instance_id")),
+    ownerMemberId: str(pick(o, "ownerMemberId", "owner_member_id")),
+    ownerDisplayName: optStr(pick(o, "ownerDisplayName", "owner_display_name")),
+    primaryBotId: optStr(pick(o, "primaryBotId", "primary_bot_id")),
+    ownershipEpoch:
+      pick(o, "ownershipEpoch", "ownership_epoch") !== undefined
+        ? num(pick(o, "ownershipEpoch", "ownership_epoch"))
+        : null,
+    botDisplayName: optStr(pick(o, "botDisplayName", "bot_display_name")),
+    mentionHandle: optStr(pick(o, "mentionHandle", "mention_handle")),
+    status: rawStatus || "PENDING_AUTHORIZATION",
+    authorizedAt: optStr(pick(o, "authorizedAt", "authorized_at")),
+    authorizedBy: optStr(pick(o, "authorizedBy", "authorized_by")),
+    revokedAt: optStr(pick(o, "revokedAt", "revoked_at")),
+    instanceHealth: optStr(pick(o, "instanceHealth", "instance_health")),
+    createdAt: optStr(pick(o, "createdAt", "created_at")),
+    updatedAt: optStr(pick(o, "updatedAt", "updated_at")),
+  };
+}
+
+export function normalizeProjectSummary(raw: unknown): ProjectSummaryView {
+  const o = rec(raw);
+  const rawPart = str(pick(o, "participation"), "member").trim().toLowerCase();
+  const participation: ProjectParticipation = rawPart === "discoverable" ? "discoverable" : "member";
+  const rawStatus = str(pick(o, "status"), "ACTIVE").trim().toUpperCase();
+  return {
+    projectId: str(pick(o, "projectId", "project_id", "id")),
+    enterpriseId: str(pick(o, "enterpriseId", "enterprise_id")),
+    name: str(pick(o, "name"), str(pick(o, "projectId", "project_id", "id"))),
+    description: optStr(pick(o, "description")),
+    status: rawStatus || "ACTIVE",
+    visibilityScope: optStr(pick(o, "visibilityScope", "visibility_scope")),
+    chatChannelId: optStr(pick(o, "chatChannelId", "chat_channel_id")),
+    localChannelId: optStr(pick(o, "localChannelId", "local_channel_id")),
+    participation,
+    myRole: optStr(pick(o, "myRole", "my_role")),
+    mySeats: arr(pick(o, "mySeats", "my_seats")).map(normalizeProjectSeat),
+    pendingTaskCount: num(pick(o, "pendingTaskCount", "pending_task_count"), 0),
+    seatCount: num(pick(o, "seatCount", "seat_count"), 0),
+    authorizedSeatCount: num(pick(o, "authorizedSeatCount", "authorized_seat_count"), 0),
+    unreadCount: num(pick(o, "unreadCount", "unread_count"), 0),
+    lastSyncedSequence: num(pick(o, "lastSyncedSequence", "last_synced_sequence"), 0),
+    pairRoundLimit:
+      pick(o, "pairRoundLimit", "pair_round_limit") !== undefined
+        ? num(pick(o, "pairRoundLimit", "pair_round_limit"))
+        : null,
+    seatTextLimit:
+      pick(o, "seatTextLimit", "seat_text_limit") !== undefined
+        ? num(pick(o, "seatTextLimit", "seat_text_limit"))
+        : null,
+    historyBackfillLimit:
+      pick(o, "historyBackfillLimit", "history_backfill_limit") !== undefined
+        ? num(pick(o, "historyBackfillLimit", "history_backfill_limit"))
+        : null,
+    updatedAt: optStr(pick(o, "updatedAt", "updated_at")),
+  };
+}
+
+export function normalizeProjectParticipant(raw: unknown): ProjectParticipantView | null {
+  const o = rec(raw);
+  const memberId = str(pick(o, "memberId", "member_id", "userId", "user_id", "id"));
+  if (!memberId) return null;
+  const role = optStr(pick(o, "projectRole", "project_role", "role", "memberRole"));
+  // Guests never appear in project chat or mention pickers.
+  if (role && role.trim().toUpperCase() === "GUEST") return null;
+  return {
+    memberId,
+    displayName: str(pick(o, "displayName", "display_name", "name"), memberId),
+    projectRole: role,
+  };
+}
+
+export function normalizeProjectMention(raw: unknown): ProjectMentionTarget | null {
+  const o = rec(raw);
+  const kind = str(o.kind).trim().toLowerCase();
+  if (kind === "seat") {
+    const seatId = str(pick(o, "seatId", "seat_id"));
+    if (!seatId) return null;
+    return {
+      kind: "seat",
+      seatId,
+      handle: optStr(o.handle),
+      displayName: optStr(pick(o, "displayName", "display_name")),
+    };
+  }
+  if (kind === "member") {
+    const memberId = str(pick(o, "memberId", "member_id"));
+    if (!memberId) return null;
+    return {
+      kind: "member",
+      memberId,
+      displayName: optStr(pick(o, "displayName", "display_name")),
+    };
+  }
+  return null;
+}
+
+function normalizeProjectCardRef(raw: unknown): ProjectCardRefView | null {
+  const o = rec(raw);
+  if (!Object.keys(o).length) return null;
+  return {
+    delegationId: optStr(pick(o, "delegationId", "delegation_id")),
+    deliveryId: optStr(pick(o, "deliveryId", "delivery_id")),
+    deliveryVersion:
+      pick(o, "deliveryVersion", "delivery_version") !== undefined
+        ? num(pick(o, "deliveryVersion", "delivery_version"))
+        : null,
+    reworkRound:
+      pick(o, "reworkRound", "rework_round") !== undefined
+        ? num(pick(o, "reworkRound", "rework_round"))
+        : null,
+    referencedMessageIds: strList(pick(o, "referencedMessageIds", "referenced_message_ids")),
+  };
+}
+
+function normalizePairRound(raw: unknown): PairRoundView | null {
+  const o = rec(raw);
+  if (!Object.keys(o).length) return null;
+  return {
+    current: num(o.current, 0),
+    limit: num(o.limit, 5),
+    final: bool(pick(o, "final", "isFinal", "is_final"), false),
+  };
+}
+
+export function normalizeProjectMessage(raw: unknown, index = 0): ProjectMessageView {
+  const o = rec(raw);
+  const rawSender = str(pick(o, "senderKind", "sender_kind"), "HUMAN").trim().toUpperCase();
+  const senderKind: ProjectSenderKind =
+    rawSender === "PRIMARY_BOT" ? "PRIMARY_BOT" : rawSender === "SYSTEM" ? "SYSTEM" : "HUMAN";
+  const rawType = str(pick(o, "messageType", "message_type"), "text").trim().toLowerCase();
+  const messageType: ProjectMessageType =
+    rawType === "task_card" ||
+    rawType === "delivery_card" ||
+    rawType === "decision_request" ||
+    rawType === "system"
+      ? rawType
+      : "text";
+  const metadataRaw = o.metadata;
+  const metadata =
+    metadataRaw && typeof metadataRaw === "object" && !Array.isArray(metadataRaw)
+      ? (metadataRaw as Record<string, unknown>)
+      : null;
+  const cardStatus =
+    optStr(pick(o, "cardStatus", "card_status")) ??
+    (metadata ? optStr(pick(metadata, "status", "cardStatus", "card_status")) : null);
+  return {
+    messageId: str(pick(o, "messageId", "message_id", "id"), `pmsg-${index}`),
+    projectId: str(pick(o, "projectId", "project_id")),
+    channelId: optStr(pick(o, "channelId", "channel_id")),
+    sequence: num(o.sequence, index),
+    senderKind,
+    senderMemberId: str(pick(o, "senderMemberId", "sender_member_id")),
+    senderSeatId: optStr(pick(o, "senderSeatId", "sender_seat_id")),
+    senderInstanceId: optStr(pick(o, "senderInstanceId", "sender_instance_id")),
+    senderBotId: optStr(pick(o, "senderBotId", "sender_bot_id")),
+    senderDisplay: str(pick(o, "senderDisplay", "sender_display"), "—"),
+    ownerDisplay: optStr(pick(o, "ownerDisplay", "owner_display")),
+    messageType,
+    content: str(o.content),
+    mentions: arr(o.mentions)
+      .map(normalizeProjectMention)
+      .filter((m): m is ProjectMentionTarget => m !== null),
+    cardRef: normalizeProjectCardRef(pick(o, "cardRef", "card_ref")),
+    cardStatus,
+    pairRound: normalizePairRound(pick(o, "pairRound", "pair_round")),
+    clientRequestId: optStr(pick(o, "clientRequestId", "client_request_id")),
+    metadata,
+    createdAt: str(pick(o, "createdAt", "created_at")),
+  };
+}
+
+/** True when a project summary represents a participating non-guest project chat. */
+export function isParticipatingProjectChat(project: ProjectSummaryView): boolean {
+  if (project.participation !== "member") return false;
+  if (project.myRole && project.myRole.trim().toUpperCase() === "GUEST") return false;
+  return Boolean(project.projectId);
+}
+
 // ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
@@ -329,6 +527,7 @@ export interface KnowledgeDownload {
 }
 
 const BASE = "/api/enterprise";
+const HEADER_ENTERPRISE_SESSION = "x-botseat-enterprise-session";
 const enc = encodeURIComponent;
 const jsonBody = (body: unknown): RequestInit => ({ body: JSON.stringify(body) });
 
@@ -361,13 +560,22 @@ export class KnowledgeIntegrityError extends Error {
 }
 
 /** Typed wrapper over the BotSeat Server `/api/enterprise/*` routes (never talks to Hub directly). */
-export function createEnterpriseClient(api: WorkspaceApi | null) {
+export function createEnterpriseClient(api: WorkspaceApi | null, enterpriseSessionToken?: string | null) {
   const requestJson = api?.requestJson?.bind(api);
   const requestRaw = api?.requestRaw?.bind(api);
   if (!requestJson || !requestRaw) return null;
-  const get = <T>(path: string) => requestJson<T>(path, { method: "GET" });
-  const send = <T>(method: string, path: string, body?: unknown) =>
-    requestJson<T>(path, { method, ...(body === undefined ? {} : jsonBody(body)) });
+  const sessionHeaders = (): Record<string, string> | undefined => {
+    const token = (enterpriseSessionToken ?? api?.getAuthToken?.() ?? "").trim();
+    return token ? { [HEADER_ENTERPRISE_SESSION]: token } : undefined;
+  };
+  const get = <T>(path: string, extraHeaders?: Record<string, string>) =>
+    requestJson<T>(path, { method: "GET", ...(extraHeaders ? { headers: extraHeaders } : {}) });
+  const send = <T>(method: string, path: string, body?: unknown, extraHeaders?: Record<string, string>) =>
+    requestJson<T>(path, {
+      method,
+      ...(body === undefined ? {} : jsonBody(body)),
+      ...(extraHeaders ? { headers: extraHeaders } : {}),
+    });
 
   return {
     // ---- collaboration ----
@@ -608,6 +816,120 @@ export function createEnterpriseClient(api: WorkspaceApi | null) {
     async resumeHandoverManifest(outcomeRef: string): Promise<HandoverManifestView> {
       const raw = await send<Rec>("POST", `${BASE}/collab/handover-manifests/${enc(outcomeRef)}/resume`);
       return normalizeManifest(rec(raw).manifest);
+    },
+
+    // ---- project spaces & cross-instance project group chat (Hub Spec 014 / Spec 024) ----
+    async listProjects(): Promise<ProjectSummaryView[]> {
+      const raw = await get<unknown>(`${BASE}/projects`, sessionHeaders());
+      return listFrom(raw, "projects", "workspaces").map(normalizeProjectSummary);
+    },
+    async listProjectSeats(projectId: string): Promise<ProjectSeatsResult> {
+      const raw = rec(await get<unknown>(`${BASE}/projects/${enc(projectId)}/seats`, sessionHeaders()));
+      const seats = arr(raw.seats)
+        .map(normalizeProjectSeat)
+        .filter((s) => s.status !== "REMOVED");
+      const rawParticipants = arr(raw.participants ?? raw.members)
+        .map(normalizeProjectParticipant)
+        .filter((p): p is ProjectParticipantView => p !== null);
+      // Merge unique non-guest owners from active seats into participants so human owners are always mentionable.
+      const seenMembers = new Set(rawParticipants.map((p) => p.memberId));
+      const participants = [...rawParticipants];
+      for (const s of seats) {
+        if (s.ownerMemberId && !seenMembers.has(s.ownerMemberId)) {
+          seenMembers.add(s.ownerMemberId);
+          participants.push({
+            memberId: s.ownerMemberId,
+            displayName: s.ownerDisplayName || s.ownerMemberId,
+            projectRole: null,
+          });
+        }
+      }
+      return {
+        projectId: str(pick(raw, "projectId", "project_id"), projectId),
+        seats,
+        participants,
+      };
+    },
+    async setProjectSeatAuthorization(
+      projectId: string,
+      seatId: string,
+      action: "authorize" | "revoke",
+    ): Promise<ProjectSeatView> {
+      const raw = rec(
+        await send<unknown>(
+          "POST",
+          `${BASE}/projects/${enc(projectId)}/seats/${enc(seatId)}/authorization`,
+          { action },
+          sessionHeaders(),
+        ),
+      );
+      return normalizeProjectSeat(raw.seat ?? raw);
+    },
+    async listProjectMessages(
+      projectId: string,
+      opts?: { afterSequence?: number; limit?: number },
+    ): Promise<ProjectMessagesResult> {
+      const params = new URLSearchParams();
+      if (opts?.afterSequence !== undefined) params.set("afterSequence", String(opts.afterSequence));
+      if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+      const qs = params.toString();
+      const raw = rec(
+        await get<unknown>(
+          `${BASE}/projects/${enc(projectId)}/messages${qs ? `?${qs}` : ""}`,
+          sessionHeaders(),
+        ),
+      );
+      const messages = arr(raw.messages).map((m, idx) => normalizeProjectMessage(m, idx));
+      return {
+        projectId: str(pick(raw, "projectId", "project_id"), projectId),
+        channelId: optStr(pick(raw, "channelId", "channel_id")),
+        localChannelId: optStr(pick(raw, "localChannelId", "local_channel_id")),
+        afterSequence: num(pick(raw, "afterSequence", "after_sequence"), opts?.afterSequence ?? 0),
+        latestSequence: num(
+          pick(raw, "latestSequence", "latest_sequence"),
+          messages.reduce((max, m) => Math.max(max, m.sequence), opts?.afterSequence ?? 0),
+        ),
+        messages,
+      };
+    },
+    async postProjectMessage(
+      projectId: string,
+      input: { content: string; mentions?: ProjectMentionTarget[]; clientRequestId?: string },
+    ): Promise<{ message: ProjectMessageView; created: boolean }> {
+      const body: Record<string, unknown> = { content: input.content };
+      if (input.mentions && input.mentions.length > 0) body.mentions = input.mentions;
+      if (input.clientRequestId) body.clientRequestId = input.clientRequestId;
+      const raw = rec(
+        await send<unknown>(
+          "POST",
+          `${BASE}/projects/${enc(projectId)}/messages`,
+          body,
+          sessionHeaders(),
+        ),
+      );
+      return {
+        message: normalizeProjectMessage(raw.message ?? raw, 0),
+        created: bool(raw.created, true),
+      };
+    },
+    async reviewProjectDeliverable(
+      projectId: string,
+      deliveryId: string,
+      input: ReviewProjectDeliverableInput,
+    ): Promise<Record<string, unknown>> {
+      const body: Record<string, unknown> = { decision: input.decision };
+      if (input.comment?.trim()) body.comment = input.comment.trim();
+      if (input.expectedLockVersion !== undefined) {
+        body.expectedLockVersion = input.expectedLockVersion;
+      }
+      return rec(
+        await send<unknown>(
+          "POST",
+          `${BASE}/projects/${enc(projectId)}/deliveries/${enc(deliveryId)}/review`,
+          body,
+          sessionHeaders(),
+        ),
+      );
     },
   };
 }

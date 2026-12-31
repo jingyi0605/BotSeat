@@ -154,7 +154,15 @@ describe("AutoAcceptPanel", () => {
   };
 
   function mount(routes: Record<string, RouteHandler | unknown>, paused = false) {
-    const fake = fakeEnterpriseApi({ [`GET ${C}/auto-accept-rules`]: { rules: [rule] }, ...routes });
+    const fake = fakeEnterpriseApi({
+      [`GET ${C}/auto-accept-rules`]: { rules: [rule] },
+      "GET /api/enterprise/projects": {
+        projects: [
+          { projectId: "proj-1", enterpriseId: "ent-1", name: "Alpha Project", status: "ACTIVE", participation: "member" },
+        ],
+      },
+      ...routes,
+    });
     wrap(<AutoAcceptPanel client={createEnterpriseClient(fake.api)!} t={t} locale="en-US" bots={[]} paused={paused} />);
     return fake;
   }

@@ -303,3 +303,146 @@ export interface PreflightInput {
   executionEnvironmentId?: string;
   authorizedPlugins?: string[];
 }
+
+// ---------------------------------------------------------------------------
+// Project Space Primary-Bot Cross-Instance Group Chat (Hub Spec 014 / Spec 024)
+// ---------------------------------------------------------------------------
+
+export type ProjectSeatStatus =
+  | "PENDING_AUTHORIZATION"
+  | "AUTHORIZED"
+  | "REVOKED"
+  | "REMOVED"
+  | (string & {});
+
+export type ProjectParticipation = "member" | "discoverable";
+
+export interface ProjectSeatView {
+  seatId: string;
+  projectId: string;
+  instanceId: string;
+  ownerMemberId: string;
+  ownerDisplayName: string | null;
+  primaryBotId: string | null;
+  ownershipEpoch: number | null;
+  botDisplayName: string | null;
+  mentionHandle: string | null;
+  status: ProjectSeatStatus;
+  authorizedAt: string | null;
+  authorizedBy: string | null;
+  revokedAt: string | null;
+  instanceHealth: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface ProjectSummaryView {
+  projectId: string;
+  enterpriseId: string;
+  name: string;
+  description: string | null;
+  status: "ACTIVE" | "ARCHIVED" | (string & {});
+  visibilityScope: string | null;
+  chatChannelId: string | null;
+  localChannelId: string | null;
+  participation: ProjectParticipation;
+  myRole: string | null;
+  mySeats: ProjectSeatView[];
+  pendingTaskCount: number;
+  seatCount: number;
+  authorizedSeatCount: number;
+  unreadCount: number;
+  lastSyncedSequence: number;
+  pairRoundLimit: number | null;
+  seatTextLimit: number | null;
+  historyBackfillLimit: number | null;
+  updatedAt: string | null;
+}
+
+export interface ProjectParticipantView {
+  memberId: string;
+  displayName: string;
+  projectRole: string | null;
+}
+
+export interface ProjectSeatsResult {
+  projectId: string;
+  seats: ProjectSeatView[];
+  participants: ProjectParticipantView[];
+}
+
+export type ProjectSenderKind = "HUMAN" | "PRIMARY_BOT" | "SYSTEM";
+
+export type ProjectMessageType =
+  | "text"
+  | "task_card"
+  | "delivery_card"
+  | "decision_request"
+  | "system";
+
+export type ProjectMentionTarget =
+  | {
+      kind: "seat";
+      seatId: string;
+      handle?: string | null;
+      displayName?: string | null;
+    }
+  | {
+      kind: "member";
+      memberId: string;
+      displayName?: string | null;
+    };
+
+export interface ProjectCardRefView {
+  delegationId: string | null;
+  deliveryId: string | null;
+  deliveryVersion: number | null;
+  reworkRound: number | null;
+  referencedMessageIds: string[];
+}
+
+export interface PairRoundView {
+  current: number;
+  limit: number;
+  final: boolean;
+}
+
+export interface ProjectMessageView {
+  messageId: string;
+  projectId: string;
+  channelId: string | null;
+  sequence: number;
+  senderKind: ProjectSenderKind;
+  senderMemberId: string;
+  senderSeatId: string | null;
+  senderInstanceId: string | null;
+  senderBotId: string | null;
+  senderDisplay: string;
+  ownerDisplay: string | null;
+  messageType: ProjectMessageType;
+  content: string;
+  mentions: ProjectMentionTarget[];
+  cardRef: ProjectCardRefView | null;
+  cardStatus: string | null;
+  pairRound: PairRoundView | null;
+  clientRequestId: string | null;
+  metadata: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+export interface ProjectMessagesResult {
+  projectId: string;
+  channelId: string | null;
+  localChannelId: string | null;
+  afterSequence: number;
+  latestSequence: number;
+  messages: ProjectMessageView[];
+}
+
+export type ProjectDeliverableReviewDecision = "accept" | "rework" | "reject";
+
+export interface ReviewProjectDeliverableInput {
+  decision: ProjectDeliverableReviewDecision;
+  comment?: string;
+  expectedLockVersion?: number;
+}

@@ -901,6 +901,8 @@ export interface WorkspaceApi {
   requestJson?<T = unknown>(path: string, init?: RequestInit): Promise<T>;
   /** Generic authenticated request returning the raw `Response` (multipart upload / binary download). */
   requestRaw?(path: string, init?: RequestInit): Promise<Response>;
+  /** Current bearer/session token used by the HTTP transport, if any. */
+  getAuthToken?(): string | null;
   // Spec 004 core endpoints
   getAuthConfig(): Promise<AuthConfigResponse>;
   getEnterpriseInstanceProvisionStatus?(
@@ -1717,6 +1719,10 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   getBaseUrl(): string {
     return this.baseUrl;
+  }
+
+  getAuthToken(): string | null {
+    return this.getToken();
   }
 
   buildHeaders(extra?: Record<string, string>): HeadersInit {

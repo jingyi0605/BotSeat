@@ -1,13 +1,13 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import {
   BookOpen,
   Contact,
   FileUp,
+  FolderKanban,
   Hash,
   PackageOpen,
   Send,
-  ShieldCheck,
   Wand2,
   X,
 } from "lucide-react";
@@ -17,18 +17,19 @@ import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import type { BotSummary } from "../../lib/types";
 import type { EntKey } from "../../i18n/enterprise";
-import { AutoAcceptPanel } from "./AutoAcceptPanel";
 import { ChannelsPanel } from "./ChannelsPanel";
 import { createEnterpriseClient } from "./client";
 import { DelegationsPanel } from "./DelegationsPanel";
 import { DirectoryPanel } from "./DirectoryPanel";
 import { HandoverPanel } from "./HandoverPanel";
+import { ProjectSpacesCenter } from "./ProjectSpacesCenter";
 import { SkillsPanel } from "./SkillsPanel";
 import { SubmissionPanel } from "./SubmissionPanel";
 import { TemplateCenterPanel } from "./TemplateCenterPanel";
 import { useEntT } from "./shared";
 
 export type EnterprisePanelId =
+  | "projects"
   | "delegations"
   | "directory"
   | "channels"
@@ -38,16 +39,20 @@ export type EnterprisePanelId =
   | "skills"
   | "handover";
 
-const NAV: { id: EnterprisePanelId; icon: LucideIcon; label: EntKey }[] = [
+const NAV: { id: Exclude<EnterprisePanelId, "rules">; icon: LucideIcon; label: EntKey }[] = [
+  { id: "projects", icon: FolderKanban, label: "navProjectSpaces" },
   { id: "delegations", icon: Send, label: "navDelegations" },
   { id: "directory", icon: Contact, label: "navDirectory" },
   { id: "channels", icon: Hash, label: "navChannels" },
-  { id: "rules", icon: ShieldCheck, label: "navRules" },
   { id: "templates", icon: BookOpen, label: "navTemplates" },
   { id: "submit", icon: FileUp, label: "navSubmit" },
   { id: "skills", icon: Wand2, label: "navSkills" },
   { id: "handover", icon: PackageOpen, label: "navHandover" },
 ];
+
+function normalizePanel(panel: EnterprisePanelId): Exclude<EnterprisePanelId, "rules"> {
+  return panel === "rules" ? "projects" : panel;
+}
 
 export interface EnterpriseCenterModalProps {
   open: boolean;
@@ -55,6 +60,8 @@ export interface EnterpriseCenterModalProps {
   /** Enterprise-space gate: personal spaces render nothing and never fetch. */
   isEnterprise: boolean;
   api: WorkspaceApi | null;
+  /** Optional Hub enterprise session token forwarded on project-space API calls. */
+  sessionToken?: string | null;
   locale: Locale;
   bots: BotSummary[];
   /** Fail-closed pause flag: panels stay readable but writes are disabled. */
@@ -63,29 +70,47 @@ export interface EnterpriseCenterModalProps {
   refreshSeq: number;
   /** Select a bot and switch to its chat; the modal closes afterwards. */
   onOpenBot: (botId: string) => void;
+  /** Select a project chat in the main workspace; the modal closes afterwards. */
+  onOpenProjectChat?: (projectId: string) => void;
+  /** Optional project to highlight inside the Project Spaces & Collaboration center. */
+  focusProjectId?: string | null;
   /** Called after a write so the shell can refresh its badge and bot list. */
   onChanged?: () => void;
   initialPanel?: EnterprisePanelId;
 }
 
-/** Enterprise collaboration center (Spec 011.1). Only reachable in enterprise spaces. */
+/** Enterprise collaboration center (Spec 011.1 / Spec 024). Only reachable in enterprise spaces. */
 export function EnterpriseCenterModal({
   open,
   onOpenChange,
   isEnterprise,
   api,
+  sessionToken,
   locale,
   bots,
   enterprisePaused,
   refreshSeq,
   onOpenBot,
+  onOpenProjectChat,
+  focusProjectId = null,
   onChanged,
   initialPanel = "delegations",
 }: EnterpriseCenterModalProps) {
   const t = useEntT(locale);
-  const client = useMemo(() => (api ? createEnterpriseClient(api) : null), [api]);
-  const [panel, setPanel] = useState<EnterprisePanelId>(initialPanel);
+  const client = useMemo(
+    () => (api ? createEnterpriseClient(api, sessionToken) : null),
+    [api, sessionToken],
+  );
+  const [panel, setPanel] = useState<Exclude<EnterprisePanelId, "rules">>(() =>
+    normalizePanel(initialPanel),
+  );
   const [composeFor, setComposeFor] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setPanel(normalizePanel(initialPanel));
+    }
+  }, [open, initialPanel]);
 
   if (!isEnterprise) return null;
 
@@ -94,6 +119,12 @@ export function EnterpriseCenterModal({
     onOpenChange(false);
     onOpenBot(botId);
   };
+  const openProjectChat = onOpenProjectChat
+    ? (projectId: string) => {
+        onOpenChange(false);
+        onOpenProjectChat(projectId);
+      }
+    : undefined;
 
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
@@ -153,6 +184,18 @@ export function EnterpriseCenterModal({
                   <Banner tone="info" data-testid="enterprise-demo-unsupported">
                     {t("demoUnsupported")}
                   </Banner>
+                ) : panel === "projects" ? (
+                  <ProjectSpacesCenter
+                    client={client}
+                    t={t}
+                    locale={locale}
+                    bots={bots}
+                    paused={enterprisePaused}
+                    refreshSeq={refreshSeq}
+                    focusProjectId={focusProjectId}
+                    onOpenProjectChat={openProjectChat}
+                    onChanged={changed}
+                  />
                 ) : panel === "delegations" ? (
                   <DelegationsPanel
                     client={client}
@@ -177,8 +220,6 @@ export function EnterpriseCenterModal({
                   />
                 ) : panel === "channels" ? (
                   <ChannelsPanel client={client} t={t} locale={locale} paused={enterprisePaused} />
-                ) : panel === "rules" ? (
-                  <AutoAcceptPanel client={client} t={t} locale={locale} bots={bots} paused={enterprisePaused} />
                 ) : panel === "templates" ? (
                   <TemplateCenterPanel
                     client={client}

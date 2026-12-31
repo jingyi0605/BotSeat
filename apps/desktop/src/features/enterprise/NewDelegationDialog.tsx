@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button, Input, Modal, Select, Textarea } from "../../components/ui";
 import { generateUuidV4 } from "../../lib/uuid-polyfill";
 import type { EnterpriseClient } from "./client";
+import { ProjectPicker } from "./ProjectPicker";
 import { ErrorBar, FieldLabel, splitList, useLoad, type EntT } from "./shared";
 import type { DelegationView } from "./types";
 
@@ -132,7 +133,15 @@ export function NewDelegationDialog({
           />
         </div>
         <p className="text-[12px] text-[var(--text-tertiary)]">{t("scopeCeilingHint")}</p>
-        <Input label={t("scopeProject")} value={project} onChange={(e) => setProject(e.target.value)} />
+        <ProjectPicker
+          client={client}
+          t={t}
+          label={t("scopeProject")}
+          value={project}
+          onChange={setProject}
+          allowEmpty
+          disabled={paused}
+        />
         <Input label={t("scopeResourcesHint")} value={resources} onChange={(e) => setResources(e.target.value)} />
         <Input
           label={t("maxForwardDepth")}
