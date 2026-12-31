@@ -11,10 +11,10 @@ use crate::error::CoreError;
 
 pub use botseat_hub_protocol::policy::{
     DEFAULT_BLOCKED_ENTERPRISE_PLUGINS, DEFAULT_ENTERPRISE_PLUGIN_POLICY_TTL_MS,
-    EnterpriseMcpConfig, EnterprisePluginPolicyStatus, HubEffectivePluginItem,
-    MAX_ENTERPRISE_PLUGIN_POLICY_TTL_MS, MIN_ENTERPRISE_PLUGIN_POLICY_TTL_MS,
-    clamp_plugin_policy_ttl_ms, is_default_blocked_enterprise_plugin,
-    normalize_enterprise_plugin_key,
+    EnterpriseMcpConfig, EnterpriseMcpSetupField, EnterprisePluginPolicyStatus,
+    HubEffectivePluginItem, MAX_ENTERPRISE_PLUGIN_POLICY_TTL_MS,
+    MIN_ENTERPRISE_PLUGIN_POLICY_TTL_MS, clamp_plugin_policy_ttl_ms,
+    is_default_blocked_enterprise_plugin, normalize_enterprise_plugin_key,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -147,10 +147,10 @@ pub struct SynthesizedEnterpriseMcpDefinition {
 pub fn synthesize_enterprise_mcp_definition(
     item: &HubEffectivePluginItem,
 ) -> Result<SynthesizedEnterpriseMcpDefinition, CoreError> {
-    if item.source_origin != "enterprise_mcp" {
+    if !matches!(item.source_origin.as_str(), "enterprise_mcp" | "online_mcp") {
         return Err(CoreError::validation(
             "invalid_request",
-            "Item is not an enterprise_mcp plugin",
+            "Item is not a managed enterprise/online MCP plugin",
         ));
     }
     let mcp = item.mcp_config.as_ref().ok_or_else(|| {
@@ -168,15 +168,19 @@ pub fn synthesize_enterprise_mcp_definition(
         ));
     }
     let auth_mode = match mcp.auth.trim().to_ascii_lowercase().as_str() {
-        "none" => "none",
-        "token" => "token",
-        "oauth" => "oauth",
+        "" | "none" => "none",
+        "token" | "bearer" | "bearer_personal" | "api_key" => "token",
+        "oauth" | "oauth2" => "oauth",
         other => {
             return Err(CoreError::validation(
                 "invalid_request",
                 format!("Unsupported enterprise_mcp auth mode '{other}'"),
             ));
         }
+    };
+    let transport = match mcp.transport.trim().to_ascii_lowercase().as_str() {
+        "sse" => "sse",
+        _ => "http",
     };
 
     let plugin_key = normalize_enterprise_plugin_key(&item.plugin_key);
@@ -191,7 +195,8 @@ pub fn synthesize_enterprise_mcp_definition(
         .clone()
         .unwrap_or_else(|| format!("企业内网 HTTP-MCP 服务（{display_name_zh}）"));
     let version = item.version.clone().unwrap_or_else(|| "1.0.0".to_owned());
-    let requires_personal_credentials = auth_mode != "none";
+    let requires_personal_credentials =
+        auth_mode != "none" && mcp.credential_mode != "enterprise_shared";
 
     let manifest = json!({
         "pluginKey": plugin_key,
@@ -200,14 +205,16 @@ pub fn synthesize_enterprise_mcp_definition(
         "description": description,
         "descriptionZh": description_zh,
         "version": version,
-        "sourceOrigin": "enterprise_mcp",
+        "sourceOrigin": item.source_origin,
         "mcp": {
-            "transport": "http",
+            "transport": transport,
             "endpoint": endpoint,
             "auth": auth_mode,
             "headers": mcp.headers,
+            "credentialMode": mcp.credential_mode,
         },
         "credentialGuidanceZh": match auth_mode {
+            "token" if mcp.credential_mode == "enterprise_shared" => "企业管理员已配置共享凭据，安装后将自动连通",
             "token" => "请输入您本人的企业内网访问令牌（仅加密保存在您的个人实例，绝不与他人共享）",
             "oauth" => "请完成本人企业账号 OAuth 授权以连接此内网 MCP 服务",
             _ => "无需额外个人凭据，可直接连接使用",
@@ -222,8 +229,8 @@ pub fn synthesize_enterprise_mcp_definition(
         description,
         description_zh,
         version,
-        source_origin: "enterprise_mcp".to_owned(),
-        transport: "http".to_owned(),
+        source_origin: item.source_origin.clone(),
+        transport: transport.to_owned(),
         endpoint: endpoint.to_owned(),
         auth_mode: auth_mode.to_owned(),
         headers: mcp.headers.clone(),
@@ -270,7 +277,9 @@ mod tests {
                 transport: "http".to_owned(),
                 auth: "token".to_owned(),
                 headers: BTreeMap::new(),
+                ..Default::default()
             }),
+            ..Default::default()
         };
         allowed.insert("corp-erp-mcp".to_owned(), mcp_item.clone());
 

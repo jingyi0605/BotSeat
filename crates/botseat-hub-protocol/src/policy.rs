@@ -110,7 +110,42 @@ pub enum EnterprisePluginPolicyStatus {
     Unavailable,
 }
 
+/// Guided credential / setup field for an enterprise or curated online MCP plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnterpriseMcpSetupField {
+    pub key: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// `"header"` (default) or `"env"`
+    #[serde(default = "default_field_target")]
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_template: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+}
+
+fn default_field_target() -> String {
+    "header".to_owned()
+}
+
+fn default_credential_mode() -> String {
+    "employee_personal".to_owned()
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EnterpriseMcpConfig {
     pub endpoint: String,
@@ -120,6 +155,28 @@ pub struct EnterpriseMcpConfig {
     pub auth: String,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// `"employee_personal"` (default) | `"enterprise_shared"`
+    #[serde(default = "default_credential_mode")]
+    pub credential_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documentation_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oauth_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_fields: Vec<EnterpriseMcpSetupField>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_shared_secrets: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_secret_header_names: Vec<String>,
+    /// Decrypted enterprise-shared headers — ONLY delivered on real-time `install-check`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_headers: BTreeMap<String, String>,
 }
 
 fn default_http_transport() -> String {
@@ -130,7 +187,7 @@ fn default_mcp_auth() -> String {
     "none".to_owned()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HubEffectivePluginItem {
     pub plugin_key: String,
@@ -146,7 +203,15 @@ pub struct HubEffectivePluginItem {
     pub version: Option<String>,
     #[serde(default)]
     pub category: Option<String>,
-    /// `"builtin"` | `"enterprise_custom"` | `"enterprise_mcp"`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_app_id: Option<String>,
+    /// `"builtin"` | `"enterprise_custom"` | `"enterprise_mcp"` | `"online_mcp"` | `"online_package"`
     #[serde(default = "default_source_origin")]
     pub source_origin: String,
     #[serde(default = "default_true")]
@@ -177,4 +242,80 @@ pub struct PluginInstallCheckResponse {
     pub reason: Option<String>,
     #[serde(default)]
     pub policy_version: Option<i64>,
+    #[serde(default)]
+    pub plugin: Option<HubEffectivePluginItem>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_hub_spec014_superset_json_payloads_and_legacy_payloads() {
+        // Cross-repo contract test: Hub Spec 014 `HubEffectivePluginItemView` output
+        let hub_json = serde_json::json!({
+            "pluginKey": "online-mcp-crm",
+            "name": "Acme CRM",
+            "displayNameZh": "Acme 客户管理",
+            "description": "Remote CRM",
+            "descriptionZh": "远程 CRM",
+            "version": "1.3.0",
+            "category": "mcp",
+            "components": ["mcp"],
+            "iconUrl": "https://cdn.example/crm.png",
+            "onlineSource": "mcp_registry",
+            "onlineAppId": "mcp:io.acme/crm",
+            "sourceOrigin": "online_mcp",
+            "enabled": true,
+            "mcpConfig": {
+                "endpoint": "https://crm.acme.example/sse",
+                "transport": "sse",
+                "auth": "token",
+                "headers": { "X-Tenant": "hq" },
+                "credentialMode": "enterprise_shared",
+                "setupTitle": "连接 Acme CRM",
+                "setupDescription": "由企业统一配置共享密钥",
+                "documentationUrl": "https://docs.acme.example",
+                "setupFields": [{
+                    "key": "API_KEY",
+                    "label": "API Key",
+                    "target": "header",
+                    "headerName": "X-API-Key",
+                    "valueTemplate": "Key {{value}}",
+                    "required": true,
+                    "secret": true
+                }],
+                "hasSharedSecrets": true,
+                "sharedHeaders": { "Authorization": "Bearer shared-123" }
+            }
+        });
+        let item: HubEffectivePluginItem = serde_json::from_value(hub_json).unwrap();
+        assert_eq!(item.source_origin, "online_mcp");
+        assert_eq!(item.online_source.as_deref(), Some("mcp_registry"));
+        let mcp = item.mcp_config.unwrap();
+        assert_eq!(mcp.transport, "sse");
+        assert_eq!(mcp.credential_mode, "enterprise_shared");
+        assert!(mcp.has_shared_secrets);
+        assert_eq!(
+            mcp.shared_headers.get("Authorization").map(String::as_str),
+            Some("Bearer shared-123")
+        );
+        assert_eq!(mcp.setup_fields.len(), 1);
+        assert_eq!(
+            mcp.setup_fields[0].header_name.as_deref(),
+            Some("X-API-Key")
+        );
+
+        // Legacy 4-field payload stays compatible
+        let legacy_json = serde_json::json!({
+            "pluginKey": "legacy-mcp",
+            "sourceOrigin": "enterprise_mcp",
+            "mcpConfig": { "endpoint": "https://legacy.internal/mcp" }
+        });
+        let legacy: HubEffectivePluginItem = serde_json::from_value(legacy_json).unwrap();
+        let lmcp = legacy.mcp_config.unwrap();
+        assert_eq!(lmcp.credential_mode, "employee_personal");
+        assert_eq!(lmcp.transport, "http");
+        assert!(lmcp.shared_headers.is_empty());
+    }
 }

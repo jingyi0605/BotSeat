@@ -416,6 +416,8 @@ fn convert_foreign_plugin_package(
                         .and_then(Value::as_str)
                         .map(str::to_owned),
                     placeholder: None,
+                    header_name: None,
+                    value_template: None,
                     i18n: BTreeMap::new(),
                 });
             }
@@ -566,6 +568,8 @@ fn convert_foreign_plugin_package(
                             format: None,
                             description: None,
                             placeholder: None,
+                            header_name: None,
+                            value_template: None,
                             i18n: BTreeMap::new(),
                         },
                         PluginFieldDef {
@@ -578,6 +582,8 @@ fn convert_foreign_plugin_package(
                             format: None,
                             description: None,
                             placeholder: None,
+                            header_name: None,
+                            value_template: None,
                             i18n: BTreeMap::new(),
                         },
                     ],
@@ -621,6 +627,7 @@ fn convert_foreign_plugin_package(
                 },
                 oauth: oauth_def,
                 endpoint: url,
+                headers: Default::default(),
                 command: cmd,
                 args,
                 cwd,

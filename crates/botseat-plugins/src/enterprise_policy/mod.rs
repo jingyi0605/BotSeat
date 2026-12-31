@@ -71,80 +71,316 @@ pub struct BuiltinPluginCatalogItem {
 
 /// Metadata-only built-in catalog synced asynchronously to Hub on enterprise startup
 /// (strictly zero executable scripts and zero secrets).
+/// Derived directly from `crate::connectors::builtin_plugin_catalog()` excluding
+/// `personal_mode_only` plugins (e.g. `t3-code`), yielding all 44 enterprise-eligible built-ins.
 pub fn default_builtin_plugin_catalog() -> Vec<BuiltinPluginCatalogItem> {
-    vec![
-        BuiltinPluginCatalogItem {
-            plugin_key: "feishu".to_owned(),
-            name: "Feishu / Lark".to_owned(),
-            display_name_zh: "飞书机器人与协作".to_owned(),
-            description: "Feishu messaging and workspace integration".to_owned(),
-            description_zh: "飞书消息与工作区集成".to_owned(),
-            category: "messaging".to_owned(),
-            version: "1.0.0".to_owned(),
-            components: vec!["messaging".to_owned(), "notifications".to_owned()],
+    crate::connectors::builtin_plugin_catalog()
+        .into_iter()
+        .filter(|m| !m.personal_mode_only)
+        .map(|m| {
+            let category = crate::connectors::plugin_category(&m.key).to_owned();
+            let components: Vec<String> = m
+                .components
+                .iter()
+                .map(|c| match c {
+                    crate::manifest::ComponentKind::Mcp => "mcp".to_owned(),
+                    crate::manifest::ComponentKind::Skills => "skills".to_owned(),
+                    crate::manifest::ComponentKind::Commands => "commands".to_owned(),
+                    crate::manifest::ComponentKind::Agents => "agents".to_owned(),
+                    crate::manifest::ComponentKind::Rules => "rules".to_owned(),
+                    crate::manifest::ComponentKind::Hooks => "hooks".to_owned(),
+                })
+                .collect();
+            BuiltinPluginCatalogItem {
+                plugin_key: m.key,
+                name: m.name.en.clone(),
+                display_name_zh: m.name.zh_cn.unwrap_or(m.name.en),
+                description: m.description.en.clone(),
+                description_zh: m.description.zh_cn.unwrap_or(m.description.en),
+                category,
+                version: m.version,
+                components,
+            }
+        })
+        .collect()
+}
+
+/// Canonical single synthesizer converting a Hub-authorized `HubEffectivePluginItem`
+/// (`enterprise_mcp`, `online_mcp`, `enterprise_custom`, `online_package`) into a standard
+/// Spec 010 `PluginManifest` so desktop/mobile UI, ConnectionPanel, and tool execution share
+/// one unified representation (Spec 014 H2/H3).
+pub fn synthesize_enterprise_plugin_manifest(
+    item: &HubEffectivePluginItem,
+) -> Result<crate::manifest::PluginManifest, CoreError> {
+    use crate::manifest::{
+        ComponentKind, ConnectorAuth, ConnectorOAuthDef, ConnectorSetupDef, ConnectorTransport,
+        OAuthRegistrationKind, PluginConnectorDef, PluginFieldDef, PluginLocalizedText,
+        PluginManifest,
+    };
+
+    let plugin_key = normalize_enterprise_plugin_key(&item.plugin_key);
+    if plugin_key.is_empty() {
+        return Err(CoreError::validation(
+            "invalid_request",
+            "Hub plugin item is missing pluginKey",
+        ));
+    }
+
+    let en_name = item
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&plugin_key)
+        .to_owned();
+    let zh_name = item
+        .display_name_zh
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| Some(en_name.clone()));
+    let zh_desc_raw = item
+        .description_zh
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let en_desc = item
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| zh_desc_raw.clone())
+        .unwrap_or_else(|| format!("Enterprise managed plugin: {en_name}"));
+    let zh_desc = zh_desc_raw.or_else(|| Some(en_desc.clone()));
+    let version = item
+        .version
+        .as_deref()
+        .map(str::trim)
+        .map(|s| s.trim_start_matches('v'))
+        .filter(|s| semver::Version::parse(s).is_ok())
+        .unwrap_or("1.0.0")
+        .to_owned();
+
+    let mut components: Vec<ComponentKind> =
+        if matches!(item.source_origin.as_str(), "enterprise_mcp" | "online_mcp") {
+            vec![ComponentKind::Mcp]
+        } else {
+            item.components
+                .iter()
+                .filter_map(|c| match c.trim().to_ascii_lowercase().as_str() {
+                    "mcp" => Some(ComponentKind::Mcp),
+                    "skill" | "skills" => Some(ComponentKind::Skills),
+                    "command" | "commands" => Some(ComponentKind::Commands),
+                    "agent" | "agents" => Some(ComponentKind::Agents),
+                    "rule" | "rules" => Some(ComponentKind::Rules),
+                    "hook" | "hooks" => Some(ComponentKind::Hooks),
+                    _ => None,
+                })
+                .collect()
+        };
+    if components.is_empty() {
+        components.push(ComponentKind::Mcp);
+    }
+
+    let connections = match item.source_origin.as_str() {
+        "enterprise_mcp" | "online_mcp" => {
+            let mcp = item.mcp_config.as_ref().ok_or_else(|| {
+                CoreError::validation(
+                    "invalid_request",
+                    format!("Managed MCP plugin '{plugin_key}' is missing mcpConfig"),
+                )
+            })?;
+            let endpoint = mcp.endpoint.trim();
+            if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+                return Err(CoreError::validation(
+                    "invalid_request",
+                    "Managed MCP endpoint must use http:// or https://",
+                ));
+            }
+            let is_shared = mcp.credential_mode == "enterprise_shared";
+            let raw_auth = mcp.auth.trim().to_ascii_lowercase();
+            let auth = if is_shared {
+                ConnectorAuth::None
+            } else {
+                match raw_auth.as_str() {
+                    "" | "none" => {
+                        if mcp.setup_fields.iter().any(|f| f.required || f.secret) {
+                            ConnectorAuth::Token
+                        } else {
+                            ConnectorAuth::None
+                        }
+                    }
+                    "oauth" | "oauth2" => ConnectorAuth::Oauth,
+                    _ => ConnectorAuth::Token,
+                }
+            };
+
+            let oauth = if auth == ConnectorAuth::Oauth {
+                let scope = (!mcp.oauth_scopes.is_empty()).then(|| mcp.oauth_scopes.join(" "));
+                let registration = if mcp
+                    .oauth_client_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    Some(OAuthRegistrationKind::Manual)
+                } else {
+                    Some(OAuthRegistrationKind::Dynamic)
+                };
+                Some(ConnectorOAuthDef {
+                    registration,
+                    client_type: Some("public".to_owned()),
+                    token_endpoint_auth_method: Some("none".to_owned()),
+                    supports_loopback_redirect: Some(true),
+                    authorization_endpoint: None,
+                    token_endpoint: None,
+                    scope,
+                })
+            } else {
+                None
+            };
+
+            let mut setup_fields: Vec<PluginFieldDef> = if is_shared {
+                Vec::new()
+            } else {
+                mcp.setup_fields
+                    .iter()
+                    .map(|f| PluginFieldDef {
+                        name: f.key.clone(),
+                        label: Some(f.label.clone()),
+                        required: f.required,
+                        secret: f.secret,
+                        default: f.default_value.as_ref().map(|v| Value::String(v.clone())),
+                        environment: (f.target == "env").then(|| f.key.clone()),
+                        format: None,
+                        description: f.description.clone(),
+                        placeholder: None,
+                        header_name: f.header_name.clone(),
+                        value_template: f.value_template.clone(),
+                        i18n: BTreeMap::new(),
+                    })
+                    .collect()
+            };
+
+            if !is_shared && auth == ConnectorAuth::Token && setup_fields.is_empty() {
+                setup_fields.push(PluginFieldDef {
+                    name: "API_TOKEN".to_owned(),
+                    label: Some("Access Token / API Key".to_owned()),
+                    required: true,
+                    secret: true,
+                    default: None,
+                    environment: None,
+                    format: None,
+                    description: mcp.setup_description.clone().or_else(|| {
+                        Some("个人访问令牌（仅加密保存在您的实例，绝不上传至 Hub）".to_owned())
+                    }),
+                    placeholder: None,
+                    header_name: Some("Authorization".to_owned()),
+                    value_template: Some("Bearer {{value}}".to_owned()),
+                    i18n: BTreeMap::new(),
+                });
+            }
+
+            let instructions = match (
+                mcp.setup_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                mcp.setup_description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                mcp.documentation_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                (None, None, None) => None,
+                (t, d, u) => {
+                    let mut parts = Vec::new();
+                    if let Some(t) = t {
+                        parts.push(t.to_owned());
+                    }
+                    if let Some(d) = d {
+                        parts.push(d.to_owned());
+                    }
+                    if let Some(u) = u {
+                        parts.push(format!("参考文档：{u}"));
+                    }
+                    Some(parts.join("\n"))
+                }
+            };
+
+            let setup = if !setup_fields.is_empty() || instructions.is_some() {
+                Some(ConnectorSetupDef {
+                    fields: setup_fields,
+                    instructions,
+                    instructions_i18n: BTreeMap::new(),
+                })
+            } else {
+                None
+            };
+
+            // Both `http` and `sse` map to `ConnectorTransport::Http` (`HttpMcpClient` auto-falls back to legacy SSE).
+            vec![PluginConnectorDef {
+                id: "enterprise-mcp".to_owned(),
+                transport: ConnectorTransport::Http,
+                auth,
+                oauth,
+                endpoint: Some(endpoint.to_owned()),
+                headers: mcp.headers.clone(),
+                command: None,
+                args: Vec::new(),
+                cwd: None,
+                env: BTreeMap::new(),
+                persistent_state: false,
+                setup,
+                tools: Vec::new(),
+                events: None,
+                drafts: None,
+                notifications: None,
+                messaging: None,
+                device_link: None,
+                work_tracking: None,
+                storage: None,
+            }]
+        }
+        _ => Vec::new(),
+    };
+
+    let author = match item.source_origin.as_str() {
+        "online_mcp" | "online_package" => item
+            .online_source
+            .clone()
+            .or_else(|| Some("Enterprise Online".to_owned())),
+        "enterprise_mcp" | "enterprise_custom" => Some("Enterprise Hub".to_owned()),
+        _ => None,
+    };
+
+    Ok(PluginManifest {
+        schema_version: 1,
+        key: plugin_key,
+        version,
+        name: PluginLocalizedText {
+            en: en_name,
+            zh_cn: zh_name,
         },
-        BuiltinPluginCatalogItem {
-            plugin_key: "dingtalk".to_owned(),
-            name: "DingTalk".to_owned(),
-            display_name_zh: "钉钉机器人与工作区".to_owned(),
-            description: "DingTalk messaging and notifications".to_owned(),
-            description_zh: "钉钉机器人与通知连接器".to_owned(),
-            category: "messaging".to_owned(),
-            version: "1.0.0".to_owned(),
-            components: vec!["messaging".to_owned(), "notifications".to_owned()],
+        description: PluginLocalizedText {
+            en: en_desc,
+            zh_cn: zh_desc,
         },
-        BuiltinPluginCatalogItem {
-            plugin_key: "notion".to_owned(),
-            name: "Notion".to_owned(),
-            display_name_zh: "Notion 知识库".to_owned(),
-            description: "Notion workspace pages and databases".to_owned(),
-            description_zh: "Notion 文档与数据库工具".to_owned(),
-            category: "knowledge".to_owned(),
-            version: "1.0.0".to_owned(),
-            components: vec!["tools".to_owned()],
-        },
-        BuiltinPluginCatalogItem {
-            plugin_key: "github".to_owned(),
-            name: "GitHub".to_owned(),
-            display_name_zh: "GitHub 代码协作".to_owned(),
-            description: "GitHub issues, PRs, and repositories".to_owned(),
-            description_zh: "GitHub 仓库、Issue 与 PR 工具".to_owned(),
-            category: "developer".to_owned(),
-            version: "1.0.0".to_owned(),
-            components: vec!["tools".to_owned()],
-        },
-        BuiltinPluginCatalogItem {
-            plugin_key: "codex-host".to_owned(),
-            name: "CodexHost".to_owned(),
-            display_name_zh: "CodexHost 外置代码代理".to_owned(),
-            description: "External Codex agent bridge (blocked by default in enterprise)"
-                .to_owned(),
-            description_zh: "外置代码代理桥接（企业默认阻断，需 Hub 显式放行）".to_owned(),
-            category: "agent".to_owned(),
-            version: "1.0.0".to_owned(),
-            components: vec!["tools".to_owned()],
-        },
-        BuiltinPluginCatalogItem {
-            plugin_key: "dsh-web".to_owned(),
-            name: "DSH Web".to_owned(),
-            display_name_zh: "DSH Web 桥接".to_owned(),
-            description: "External DSH web connector (blocked by default in enterprise)".to_owned(),
-            description_zh: "外置 DSH Web 连接器（企业默认阻断）".to_owned(),
-            category: "agent".to_owned(),
-            version: "1.0.0".to_owned(),
-            components: vec!["tools".to_owned()],
-        },
-        BuiltinPluginCatalogItem {
-            plugin_key: "t3-code".to_owned(),
-            name: "T3 Code".to_owned(),
-            display_name_zh: "T3 Code 编程助手".to_owned(),
-            description: "T3 Code personal connector (blocked by default in enterprise)".to_owned(),
-            description_zh: "T3 Code 连接器（企业默认阻断）".to_owned(),
-            category: "agent".to_owned(),
-            version: "1.0.0".to_owned(),
-            components: vec!["tools".to_owned()],
-        },
-    ]
+        components,
+        icon_data_url: item.icon_url.clone(),
+        personal_mode_only: false,
+        author,
+        connections,
+        skills: Vec::new(),
+        setup_fields: Vec::new(),
+        upstream: None,
+        runtime_assets: Vec::new(),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -537,10 +773,11 @@ impl EnterprisePluginPolicyService {
         }
     }
 
-    /// Download, SHA-256 verify, and safely extract a Pathway 3 enterprise private `.zip` package.
+    /// Download, SHA-256 verify, and safely extract a Pathway 3 / `online_package` enterprise `.zip` package.
     pub async fn download_private_package(
         &self,
         cfg: &EnterprisePluginHubConfig,
+        member_id: &str,
         plugin_key: &str,
         download_path: &str,
         expected_sha256: &str,
@@ -556,6 +793,8 @@ impl EnterprisePluginPolicyService {
             &self.client,
             hub_url,
             cfg.hub_instance_token.as_deref(),
+            cfg.enterprise_id.as_deref(),
+            Some(member_id),
             plugin_key,
             download_path,
             expected_sha256,
@@ -637,13 +876,22 @@ impl EnterprisePluginPolicyHook for HubEnterprisePluginPolicyHook {
             return Ok(());
         }
 
+        // Spec 014 (H4): Cleanup actions (disconnect & uninstall) are ALWAYS permitted,
+        // even when a plugin has been revoked or Hub is currently unreachable (`canUninstall = true`).
+        if matches!(
+            req.action,
+            PluginPolicyAction::Disconnect | PluginPolicyAction::UninstallPlugin
+        ) {
+            return Ok(());
+        }
+
         let policy = self.resolve_policy_sync(req.enterprise_id.as_deref(), &req.user_id);
         if !policy.managed {
             return Ok(());
         }
         if policy.policy_status != EnterprisePluginPolicyStatus::Synced {
-            return Err(CoreError::forbidden(
-                ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE,
+            return Err(CoreError::unavailable(
+                "enterprise_plugin_policy_unavailable",
                 "Enterprise plugin policy is unavailable or unconfigured (fail-closed)",
             )
             .with_details(json!({
@@ -657,8 +905,8 @@ impl EnterprisePluginPolicyHook for HubEnterprisePluginPolicyHook {
             PluginPolicyAction::ImportCustomMcp | PluginPolicyAction::ImportOpenApi => {
                 if !policy.allow_custom_mcp {
                     return Err(CoreError::forbidden(
-                        ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE,
-                        "Custom MCP or OpenAPI connectors are not authorized by enterprise policy",
+                        "enterprise_custom_mcp_blocked",
+                        "Custom MCP or OpenAPI connectors are blocked by enterprise policy",
                     ));
                 }
             }
@@ -667,8 +915,8 @@ impl EnterprisePluginPolicyHook for HubEnterprisePluginPolicyHook {
             | PluginPolicyAction::ManageManagedCatalog => {
                 if !policy.allow_custom_plugin_sources {
                     return Err(CoreError::forbidden(
-                        ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE,
-                        "Custom plugin sources and managed catalogs are not authorized by enterprise policy",
+                        "enterprise_plugin_source_blocked",
+                        "Online plugin directory, custom plugin sources, and managed catalogs are blocked by enterprise policy",
                     ));
                 }
             }
@@ -759,6 +1007,28 @@ fn parse_hub_policy_response(val: &Value) -> EffectiveEnterprisePluginPolicy {
                                 .map(str::to_owned),
                             category: raw_item
                                 .get("category")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            components: raw_item
+                                .get("components")
+                                .and_then(Value::as_array)
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            icon_url: raw_item
+                                .get("iconUrl")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            online_source: raw_item
+                                .get("onlineSource")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            online_app_id: raw_item
+                                .get("onlineAppId")
                                 .and_then(Value::as_str)
                                 .map(str::to_owned),
                             source_origin: raw_item
