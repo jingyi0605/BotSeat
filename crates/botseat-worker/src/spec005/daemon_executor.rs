@@ -3211,7 +3211,14 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 let seq: i64 = msg_row.try_get("sequence")?;
                 let content: String = msg_row.try_get("content")?;
                 let metadata: Value = msg_row.try_get("metadata")?;
-                let formatted = format_channel_message_content(content, &metadata);
+                let mut formatted = format_channel_message_content(content, &metadata);
+                if is_enterprise
+                    && bot.is_primary
+                    && channel_kind == Some(ChannelKind::BotDm)
+                    && req.origin == "user"
+                {
+                    append_selected_colleague(&mut formatted, &metadata);
+                }
                 (Some(seq), Some(formatted))
             } else {
                 // For non-user turns (e.g. background_revival / question_answered), cap upper_seq
@@ -5190,6 +5197,18 @@ async fn write_bytes_to_sandbox(
     sandbox.write_file_bytes(handle, box_path, bytes).await
 }
 
+// Bind the picker selection only to the exact current user message, never to quoted history.
+fn append_selected_colleague(content: &mut String, metadata: &Value) {
+    if let Some(id) = metadata["delegationRecipientId"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+    {
+        content.push_str(&format!(
+            "\n[Selected enterprise colleague for this message: {id}. For human delegation use FindEnterpriseColleagues and PrepareEnterpriseDelegation. Only the owner can confirm the card.]"
+        ));
+    }
+}
+
 /// Format a channel message together with its quoted reply, attachments, secret receipts,
 /// user forms, and card status annotations so exact `user_message_id` targeting produces
 /// the same rich prompt representation as `load_recent_channel_history`.
@@ -5509,6 +5528,24 @@ impl StepBoundaryHook for SubagentStepHook {
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
+
+    #[test]
+    fn delegation_chat_only_formats_a_valid_direct_selection() {
+        let mut content = "#Ana".to_owned();
+        let id = uuid::Uuid::new_v4();
+        super::append_selected_colleague(
+            &mut content,
+            &serde_json::json!({
+                "delegationRecipientId":"invalid", "replyPreview":{"delegationRecipientId":id}
+            }),
+        );
+        assert_eq!(content, "#Ana");
+        super::append_selected_colleague(
+            &mut content,
+            &serde_json::json!({"delegationRecipientId":id}),
+        );
+        assert!(content.contains(&id.to_string()));
+    }
 
     #[test]
     fn host_screen_extracts_nested_result_image_and_strips_base64() {

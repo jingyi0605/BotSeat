@@ -3,6 +3,7 @@
 
 pub mod bot_registration;
 pub mod collab_routes;
+pub(crate) mod delegation_chat;
 pub mod handover_routes;
 pub mod hub_client;
 pub mod ownership_guard;
@@ -110,6 +111,10 @@ pub fn mount_enterprise_routes(router: Router<AppState>) -> Router<AppState> {
             "/api/enterprise/collab/channels/{id}/messages",
             get(collab_routes::sync_enterprise_channel)
                 .post(collab_routes::send_enterprise_channel_message),
+        )
+        .route(
+            "/api/enterprise/collab/chat/{message_id}",
+            post(delegation_chat::decide),
         )
         .route(
             "/api/enterprise/collab/delegations",
